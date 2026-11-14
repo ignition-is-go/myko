@@ -17,7 +17,7 @@ use hyphae::{
     Cell, CellImmutable, CellValue, Gettable as _, Signal, SubscriptionGuard, Watchable as _,
 };
 use myko_federation::{
-    LiveCollection, LiveCollectionRevision, LiveCollectionRevisionStream, LiveSubscription,
+    AuthorizationBlock, LiveCollection, LiveCollectionRevision, LiveCollectionRevisionStream, LiveSubscription,
     LiveSubscriptionState, SubscriptionLiveness,
 };
 
@@ -63,6 +63,13 @@ pub fn project_subscription_liveness(liveness: &SubscriptionLiveness) -> (String
         SubscriptionLiveness::Connecting => ("connecting".to_owned(), None),
         SubscriptionLiveness::Resynchronizing { reason } => {
             ("resynchronizing".to_owned(), Some(reason.clone()))
+        }
+        SubscriptionLiveness::AuthorizationBlocked { block } => {
+            let reason = match block {
+                AuthorizationBlock::Denied(_) => "denied",
+                AuthorizationBlock::Challenge { .. } => "challenge",
+            };
+            ("authorization_blocked".to_owned(), Some(reason.to_owned()))
         }
         SubscriptionLiveness::Invalid { reason } => ("invalid".to_owned(), Some(reason.clone())),
     }

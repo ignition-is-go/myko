@@ -181,6 +181,7 @@ pub enum MykoAccessOperation {
     CancelCommand,
     ApproveAuthority,
     AdministerAuthority,
+    AdministerExecution,
     DelegateAuthority,
 }
 
@@ -601,6 +602,7 @@ impl From<MykoAccessOperation> for AccessOperation {
             MykoAccessOperation::CancelCommand => Self::CancelCommand,
             MykoAccessOperation::ApproveAuthority => Self::ApproveAuthority,
             MykoAccessOperation::AdministerAuthority => Self::AdministerAuthority,
+            MykoAccessOperation::AdministerExecution => Self::AdministerExecution,
             MykoAccessOperation::DelegateAuthority => Self::DelegateAuthority,
         }
     }
@@ -623,6 +625,7 @@ impl From<AccessOperation> for MykoAccessOperation {
             AccessOperation::CancelCommand => Self::CancelCommand,
             AccessOperation::ApproveAuthority => Self::ApproveAuthority,
             AccessOperation::AdministerAuthority => Self::AdministerAuthority,
+            AccessOperation::AdministerExecution => Self::AdministerExecution,
             AccessOperation::DelegateAuthority => Self::DelegateAuthority,
         }
     }

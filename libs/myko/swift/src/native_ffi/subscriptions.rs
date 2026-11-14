@@ -113,7 +113,7 @@ pub struct MykoNearbyNodesSubscription {
 /// Live report for one durable discovered-node pairing attempt.
 #[derive(uniffi::Object)]
 pub struct MykoPairingInitiationSubscription {
-    pub(super) subscription: BlockingSubscription<Option<PairingInitiation>>,
+    pub(super) subscription: BlockingSubscription<Option<PairingInitiation>, serde_json::Value>,
 }
 
 crate::export_blocking_subscription! {
@@ -309,7 +309,7 @@ fn pairing_receipts_update(
 }
 
 fn pairing_initiation_update(
-    state: LiveSubscriptionState<Option<PairingInitiation>, LogPosition>,
+    state: LiveSubscriptionState<Option<PairingInitiation>, serde_json::Value>,
 ) -> Result<MykoPairingInitiationUpdate, MykoFederationError> {
     let (lifecycle, reason) = crate::project_subscription_liveness(&state.liveness);
     let Some(initiation) = state.value.flatten() else {
