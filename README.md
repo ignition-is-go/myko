@@ -1,183 +1,345 @@
-# Myko 7
+# Myko
 
-Myko 7 is a greenfield application framework for typed, event-sourced,
-federated applications. Application code declares entities, commands, scopes,
-queries, and authorization policy; Myko owns immutable history, persistence,
-current-state materialization, native replication, resumable subscriptions,
-Hyphae reactivity, and transport cursors.
+**Rust-first state, reactive queries, and live clients.** Myko is an event-sourcing
+and CQRS framework for applications that need authoritative server state and
+clients that stay synchronized as that state changes.
 
-The v7 alpha lives beside the legacy v6 crates while the new model is proven.
-Ordinary Cargo commands at this repository root target the v7 native
-stack. Legacy v6 packages and the optional WebSocket gateway remain available
-through explicit package or `--workspace` commands.
+Define domain entities and operations in Rust. Myko supplies typed IDs, generated
+queries and commands, reactive reports and views, graph relationships, persistence,
+WebSocket subscriptions, and generated cross-language contracts. The reactive
+engine is [Hyphae](https://github.com/ignition-is-go/hyphae).
 
-## Foundation
+## How it fits together
 
 ```text
-application command
-        |
-        v
-typed Myko context -----> immutable atomic batch -----> typed projections
-        |                           |                         |
-        |                           +---- Redb history        +---- app views
-        |                           +---- Iroh federation     +---- subscriptions
-        v
-typed result
-
-optional short-lived edge: WebSocket gateway -> the same Myko node
+Client command → handler → entity events → canonical stores
+                                  ├→ persistence and replication
+                                  └→ reactive queries, views and reports → client diffs
 ```
 
-The v7 boundary is deliberately not a socket protocol:
+- **Items** are current entity state with typed identity. SET and DEL events
+  update their stores; persistence supports replay and history.
+- **Commands** validate application intent and emit mutations. Relationship
+  effects can produce additional mutations, with causal work limits and loop
+  suppression in the server pipeline.
+- **Queries** select entities; **views** can produce computed rows; **reports**
+  compute reactive results. Clients subscribe instead of polling for each change.
+- **Relationships** express ownership, lifecycle dependencies and graph edges.
+- **Clients** receive initial state followed by live changes, and resubscribe
+  after reconnecting.
 
-- `#[myko_service(...)]` groups typed item modules into one atomicity boundary.
-- `#[myko_item(service = ServiceType, ...)]` declares an entity's typed owning
-  service, generated ID, schema version, and scope placement.
-- `#[myko_command(Result, item = ItemType)]` declares a typed command owned by
-  one item module; its service and wire identity are generated.
-- command contexts enforce service and scope atomicity, encode mutations, and
-  durably commit or reject work;
-- current-state queries and follows infer service from the item schema;
-- Redb and Iroh are replaceable framework adapters;
-- WebSocket is an opt-in transport edge for short-lived clients, not a
-  dependency of nodes, persistence, commands, federation, or native clients.
+Postgres durability, peer federation, authentication, and graph projections are
+configured by the host application. Myko does not require a separate graph database.
 
-## V7 crates
+## Start with an entity
 
-| Crate | Responsibility |
-| --- | --- |
-| `myko` | retained application handlers, clients, sessions, reactive stores, and durable federation host |
-| `myko-items-macros` | `#[myko_service]`, `#[myko_item]`, and `#[myko_command]` generation |
-| `myko-items` | typed item, mutation, projection, and query contracts |
-| `myko-federation` | transport-neutral nodes, commands, history, scopes, and Hyphae subscription lifecycle |
-| `myko-redb` | durable immutable journal and replication checkpoints |
-| `myko-iroh` | authenticated native replication, control, and typed streams |
-| `myko-local` | owner-local Unix peer transport for typed state and command follows |
-| `myko-node` | restartable Redb + Iroh node composition and peer supervision |
-| `myko-ratatui` | non-visual Hyphae lifecycle and coalesced redraw helpers |
-
-## Declaring application state
+Add `myko` to your application. Add `myko-server` and Tokio when hosting a server;
+use `myko-leptos` or `myko-gpui` for the corresponding Rust UI integration.
+Package versions live in the individual crate manifests and npm package manifests;
+the root workspace version is not the release version of every package.
 
 ```rust
-use myko_items::{myko_command, myko_item, myko_service};
+use myko::prelude::*;
 
-#[myko_service(Project, Task)]
-pub struct PlanningService;
+#[myko_item]
+pub struct Camera {
+    #[searchable]
+    #[myko_rename]
+    pub name: String,
+}
 
-#[myko_item(service = PlanningService, scope_root)]
+let camera = Camera {
+    id: CameraId::from("camera-1"),
+    name: "Front of house".into(),
+};
+```
+
+`#[myko_item]` adds an `id: CameraId` field and generates the `CameraId` string
+newtype. IDs serialize as strings; the macro does not add a public `hash` field.
+The declaration also registers serialization, reflection and type-generation
+metadata, plus these operations:
+
+| Generated API                      | Purpose                                        |
+| ---------------------------------- | ---------------------------------------------- |
+| `GetAllCameras`                    | Query all cameras                              |
+| `GetCamerasByIds`                  | Query a set of typed IDs                       |
+| `CameraQuery`, `GetCamerasByQuery` | Typed filters and filtered query               |
+| `GetCameraById`                    | Report returning an optional camera            |
+| `CountAllCameras`                  | Count report                                   |
+| `DeleteCamera`, `DeleteCameras`    | Delete commands                                |
+| `RenameCamera`                     | Rename command, opted in with `#[myko_rename]` |
+
+Use `#[myko_command]`, `#[myko_query]`, `#[myko_view]` and `#[myko_report]` for
+application operations. Handlers use a request context to read state and emit
+changes. Keep domain types in Rust and generate their client contracts.
+
+### Ownership and lifecycle
+
+Relationship fields use the referenced entity's typed ID:
+
+```rust
+use myko::prelude::*;
+
+#[myko_item]
 pub struct Project {
-    pub title: String,
+    pub name: String,
 }
 
-#[myko_item(service = PlanningService, scoped_by = Project)]
-pub struct Task {
+#[myko_item]
+pub struct Device {
+    #[belongs_to(Project)]
     pub project_id: ProjectId,
-    pub title: String,
-    pub complete: bool,
-}
-
-#[myko_command(Task, item = Task)]
-pub struct CreateTask {
-    pub project_id: ProjectId,
-    pub title: String,
+    pub name: String,
 }
 ```
 
-The macros generate typed IDs and baseline queries. An application activates
-`PlanningService` once; Myko registers both item modules and their linked
-handlers. Item mutations also carry the generated owning-service identity.
-Myko rejects a handler write or forged raw batch when its
-item service differs from the command's service, preventing one Rust entity
-from silently splitting into unrelated service namespaces.
+Deleting the project cascades to its devices. `#[owns_many(...)]` describes owned
+collections, and `#[ensure_for(...)]` creates dependent entities as prerequisites
+appear. `#[myko_setter]` opts fields into generated setter commands;
+`#[searchable]` opts supported fields into search indexing.
 
-## Native nodes and clients
+### Graph edges
 
-`myko-node::Node` restores a stable Myko identity, Iroh key, Redb
-journal, configured peers, and source-aware follower cursors from one data
-directory. `myko-iroh` exposes authenticated command clients, bounded typed
-current-state reads, cursor-stable snapshot-then-live item and command streams,
-scope-filtered history, and provisional live topics.
+An ordinary item can also be a typed edge. Its existing ID, fields and events
+remain its canonical storage representation:
 
-`myko_iroh::load_or_create_secret_key` gives lightweight clients the same
-owner-only persistent transport identity handling without requiring Redb or a
-durable replication node. This lets an application grant a TUI or mobile client
-once and retain that authenticated principal across launches while keeping its
-Myko projection ephemeral.
+```rust
+use myko::prelude::*;
 
-Native bootstrap uses a versioned descriptor that binds the authenticated Iroh
-endpoint to the expected Myko source log. Clients can verify that pair through
-a bounded identity handshake before submitting commands, and durable pinned
-followers reject a source mismatch without ingesting history.
+#[myko_item]
+pub struct Vertex {
+    pub name: String,
+}
 
-Myko also supplies a versioned, bounded pairing protocol on a separate Iroh
-ALPN. A node issues an expiring one-use bearer while retaining only its SHA-256
-verifier. Redemption authenticates the remote Iroh endpoint, binds both Iroh
-and Myko identities into an HMAC transcript, and gives both operators the same
-six-digit comparison code. It does not install a durable follower or grant any
-application capability; applications make those decisions explicitly after
-confirmation. The outer ticket, QR, file, or discovery encoding remains
-application-selectable, and restarting the issuing node safely invalidates its
-in-memory outstanding invitations.
+#[myko_item]
+pub struct Link {
+    pub from_id: VertexId,
+    pub to_id: VertexId,
+}
 
-Native and owner-local applications do not import raw event history or poll current state just
-to render a screen. Embedded Redb nodes and authenticated Iroh peers can
-materialize typed snapshot-then-live queries as one coherent Hyphae cell
-containing the value, source cursor, and liveness state. `myko-local` carries
-the same typed snapshot/follow contract over a protected Unix socket without
-making the local app an Iroh endpoint. `myko` registers application-owned
-query, report, and view handlers, retains their long-lived dependency drivers,
-and erases them only at a transport boundary. Handler subscriptions may use a
-single log cursor or an application-defined composite frontier. Transport-backed
-reactive subscriptions retain their last coherent value while disconnected,
-publish `Resynchronizing`, and restore the same Hyphae cell from a fresh gap-free
-snapshot/follow boundary after the peer returns. `myko-ratatui` retains those cell
-subscriptions and emits bounded, coalesced redraw wakeups; it does not provide
-widgets or copy Myko data into a second UI store. Replicas use the separate
-durable history follower.
+#[myko_edge]
+impl GraphEdge for Link {
+    type Ends = Directed<ConcreteEndpoint<Vertex>, ConcreteEndpoint<Vertex>>;
 
-Starting or linking a durable/native node does not bind a WebSocket listener.
-The retained `myko-server` crate owns the WebSocket transport when an
-application needs one; old wire compatibility is not a supported contract.
+    fn ends(&self) -> (VertexId, VertexId) {
+        (self.from_id.clone(), self.to_id.clone())
+    }
 
-The retained v6 Postgres server bounds startup catch-up with
-`MYKO_POSTGRES_CATCH_UP_TIMEOUT_SECS` (300 seconds by default; `0` disables the
-timeout).
+    const PAIR_POLICY: PairPolicy = PairPolicy::Unique;
+    const PAIR_PROJECTION: PairProjectionPolicy = PairProjectionPolicy::Eager;
+}
+```
 
-## Development
+Graph macros generate endpoint and exact-pair queries, connect/ensure/disconnect
+commands, synchronization helpers and client metadata. Categories
+(`#[myko_category]`, `#[myko_in(...)]`) let endpoints accept an open set of entity
+types. Policies control uniqueness, scope, self-loops and endpoint deletion.
+Adjacency is demand-driven by default; eager indexes are opt-in, including
+per-endpoint projection. Observational validation can introduce graph metadata to
+existing items while retaining invalid history and recording diagnostics.
 
-The default commands exercise the v7 native foundation:
+See the [graph architecture and benchmark reference](docs/superpowers/specs/2026-08-13-graph-edges-and-entity-categories-design.md)
+for policies, generated APIs, traversal and projection tradeoffs.
 
-```bash
-cargo check
-cargo flux run test
+## Run a server
+
+This starts a server with in-memory state when no Postgres URL is supplied and
+uses Postgres when `MYKO_POSTGRES_URL` is set:
+
+```rust
+use myko_server::{MykoServer, postgres::PostgresConfig};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let _telemetry = myko_server::telemetry::init_from_env();
+    let mut builder = MykoServer::builder()
+        .with_bind_addr("127.0.0.1:5155".parse()?);
+
+    if let Some(postgres) = PostgresConfig::try_from_env()? {
+        builder = builder.with_postgres(postgres);
+    }
+
+    builder.build().run().await
+}
+```
+
+Link your application's entity and operation crates into the host so their
+inventory registrations are included. Use `after_init` for services that need the
+initialized context, or `try_after_init` for fallible initialization that must
+abort startup on failure.
+
+| Endpoint    | Transport                               |
+| ----------- | --------------------------------------- |
+| `/myko`     | Myko WebSocket gateway                  |
+| `/myko/mcp` | MCP Streamable HTTP, WebSocket, and SSE |
+
+The server shares one TCP listener across these routes. Rust and TypeScript
+clients default to JSON and can opt into CBOR. The server accepts both formats.
+Autosocket supplies reconnecting native and WASM transport.
+
+### Authentication and permissions
+
+Myko 6.12 adds app-owned authentication and local operation authorization:
+
+| Package                   | Responsibility                                                           |
+| ------------------------- | ------------------------------------------------------------------------ |
+| `myko-auth`               | Authenticator/authorizer contracts, sessions, operation scopes           |
+| `myko-auth0`              | Auth0 authentication and machine credential support                      |
+| `myko-permissions`        | Persisted principals, groups, roles, grants and protected administration |
+| `myko-permissions-leptos` | Leptos permission administration UI                                      |
+
+Configure a `MykoAuthProvider` with `MykoServer::builder().with_auth_provider(...)`.
+`ScopedAuthorizer` resolves generated entity read/write/delete requirements and
+ownership inheritance against local policy. Custom commands and reports declare
+requirements with `#[myko_scope(...)]`; unmapped operations are denied by that
+authorizer. These permissions apply to entity types and operations, not individual
+project instances or query rows.
+
+**Raw client SET/DEL events require explicit entity opt-in**, even without an
+auth provider:
+
+```rust
+use myko::prelude::*;
+
+#[myko_item]
+#[myko_external(SET)]
+pub struct Observation {
+    pub value: String,
+}
+```
+
+Use `#[myko_external(SET, DEL)]` when both are intended. This schema declaration
+does not bypass authorization. Authorized command handlers can still perform
+server-side mutations without enabling raw events. Without an auth provider,
+commands, queries, views and reports retain their existing trusted-entry behavior.
+
+Start with [authentication and authorization](docs/auth/design.md),
+[persisted permissions and bootstrap](docs/auth/permissions.md), and
+[Leptos permission administration](docs/auth/leptos-permissions.md).
+
+## Live clients and UI integration
+
+The Rust client exposes list and fine-grained map watches for queries and views.
+`watch_query_state` and `watch_view_state` distinguish waiting for an initial
+response from a successful empty result. Readiness resets for a new reconnect
+epoch. Identical Rust query/view watches share subscriptions and decoded state
+until their final consumer drops.
+
+| Integration  | Location and role                                                                                                |
+| ------------ | ---------------------------------------------------------------------------------------------------------------- |
+| Rust client  | `myko`, native and WASM                                                                                          |
+| Leptos       | `myko-leptos`: live queries, views, reports and fine-grained stores                                              |
+| GPUI         | [`myko-gpui`](libs/myko/gpui/README.md): foreground-thread state updates, observation and command state          |
+| TypeScript   | `@myko/core`, in `libs/myko/ts`: client plus generated contracts                                                 |
+| Svelte / Vue | [`ui-svelte`](libs/myko/ui-svelte/README.md), [`ui-vue`](libs/myko/ui-vue/README.md): TypeScript client adapters |
+| Python       | [`py`](libs/myko/py/README.md), [`python`](libs/myko/python/README.md)                                           |
+| C++ / C#     | [`cpp`](libs/myko/cpp/README.md), [`csharp`](libs/myko/csharp/README.md)                                         |
+
+The Python, C++ and C# integrations have their own build instructions and release
+state; they are not members of the root Rust workspace. Do not assume all
+bindings expose every Rust API or share its package version.
+
+## MCP for application operations
+
+The server exposes `search`, `execute` and `connection_status` tools. Search
+registered queries, views, reports and commands; request `details: true` for wire
+arguments, result wrappers and validated examples. Execute a JavaScript async
+function body to combine operations:
+
+```javascript
+const cameras = await myko.query("GetAllCameras", {});
+return { count: cameras.items.length };
+```
+
+Query/view results contain `items` and `count`; command/report payloads are in
+`result`. Each call validates arguments against the operation's compiled
+serialization contract. Schema resources are available at
+`myko://schema/<kind>/<id>`.
+
+Connect an MCP HTTP client to `http://localhost:5155/myko/mcp`. The stdio bridge is
+also available through `myko::mcp::McpServer::run_stdio`, using `MYKO_ADDRESS` to
+reach a running server.
+
+Clients can narrow discovery and execution with
+`X-Myko-Tool-Visibility-Allow` / `-Deny` name patterns and
+`X-Myko-Tool-Callable-Allow` / `-Deny` argument constraints. Stdio equivalents are
+`MYKO_MCP_TOOL_VISIBILITY_ALLOW`, `MYKO_MCP_TOOL_VISIBILITY_DENY`,
+`MYKO_MCP_TOOL_CALLABLE_ALLOW`, and `MYKO_MCP_TOOL_CALLABLE_DENY`.
+These client-selected restrictions narrow access; configure server authentication
+and authorization to establish the caller's authority. See the
+[MCP Code Mode guide](docs/mcp-code-mode.md) for input contracts, output schemas,
+and domain discovery.
+
+## Persistence, telemetry and diagnostics
+
+The Postgres persister supplies durable events, startup hydration and catch-up.
+`PostgresConfig::try_from_env()` loads `MYKO_POSTGRES_URL`, optional
+`MYKO_POSTGRES_TABLE` (default `myko_events`) and `MYKO_POSTGRES_CHANNEL` (default
+`myko_events_notify`). `MYKO_POSTGRES_CATCH_UP_TIMEOUT_SECS` bounds startup wait
+(default 300 seconds; 0 disables the limit).
+
+`myko-telemetry` is independently usable by applications and SDK hosts; the server
+re-exports it. Initialize once and retain the guard through shutdown. It provides
+console logging and optional OpenTelemetry logs, traces and metrics over OTLP
+HTTP/protobuf:
+
+```sh
+OTEL_SERVICE_NAME=my-application
+OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example.com
+RUST_LOG=info
+```
+
+Without an exporter endpoint, logging stays local. Per-signal OTel endpoint
+variables override the base endpoint; `MYKO_TRACING_ENDPOINT` is a legacy fallback.
+Client delivery diagnostics are opt-in: see the
+[delivery metrics guide](docs/observability/client-delivery.md).
+For view sampling behavior, see [view sampling](docs/view-sampling.md); graph
+benchmarks are recorded in the graph architecture reference linked above.
+
+## Myko 7 federation
+
+This branch also carries the Myko 7 crates, which let nodes share data directly
+with no central server: `myko-federation`, `myko-node`, `myko-iroh`,
+`myko-local`, `myko-redb`, `myko-authority`, `myko-discovery`, `myko-wire`,
+`myko-items`, `myko-ratatui`, and `myko-swift`. Most of the design is not built
+yet. It is described in [the design one-pager](docs/design-one-pager.md).
+
+## Develop this repository
+
+Use the pinned toolchain in [`rust-toolchain.toml`](rust-toolchain.toml), Bun, and
+[Cargo Flux](https://github.com/ignition-is-go/cargo-flux) (CI installs 0.11.5).
+Native GPUI checks need platform libraries; the
+[quality-gate workflow](.github/workflows/quality-gates.yml) lists the Linux packages.
+Postgres is needed for durable server use, not every unit test.
+
+```sh
+bun install --frozen-lockfile
+cargo flux run check                       # includes generation prerequisites
 cargo flux run lint
+RUST_TEST_THREADS=1 cargo flux run test
+cargo flux run check-wasm
+cargo flux run check-auth-format            # Rust formatting check
+cargo flux run format-rust                  # apply Rust formatting
 ```
 
-To include every workspace member, use `--workspace` explicitly. To exercise
-the durable adapter matrix directly, name the packages:
+Hyphae's reactive scheduler is process-global, so Rust tests run serially within
+each test binary. Check `.bacon-locations` before duplicating background checks.
+Focused tasks, including auth, permissions, Postgres and MCP checks, are defined
+in [`flux.toml`](flux.toml). Contributor and agent conventions live in
+[`AGENTS.md`](AGENTS.md).
 
-```bash
-cargo test \
-  -p myko -p myko-items-macros -p myko-items -p myko-federation \
-  -p myko-redb -p myko-iroh -p myko-local -p myko-node -p myko-ratatui \
-  --all-features
-```
+For exported Rust contract changes, run `cargo flux run gen` from the appropriate
+package. Do not hand-edit generated TypeScript. Coordinate generation with any
+active watcher rather than running a second generator against the same files.
 
-The strict workspace lint policy forbids unsafe code, panics, unchecked
-indexing, unchecked arithmetic, TODO stubs, and related shortcuts in the new
-foundation.
+Releases use the [release](.github/workflows/release.yml) and
+[publish](.github/workflows/publish.yml) workflows: `main` is the production
+channel and `dev` is canary. Rust and npm packages are published in dependency
+order; publication can resume after a partial release.
 
-## Design status
+## License
 
-The current implementation proves native command control, typed entities,
-durable journals, authenticated Iroh replication, paginated typed state,
-snapshot-then-live reactive subscriptions, scoped access control, revocation, peer
-supervision, identity-bound one-use pairing, registered query/report/view handlers,
-owner-local handler streams, gap-free service wakeups, and
-optional WebSocket edges.
-
-Multi-writer reconciliation, scoped readiness, coordinated invariants, richer
-discovery and pairing UX, snapshots, retention, richer cross-source derived views,
-and production mobile/TUI clients are still active design and implementation work. The design is in
-[the design one-pager](docs/design-one-pager.md).
-
-License: AGPL-3.0-or-later.
+Check each package's manifest. The current framework, server, auth, UI bridge and
+Autosocket Rust crates declare **AGPL-3.0-or-later**. `myko-telemetry` declares
+**MIT OR Apache-2.0**. JavaScript packages and other bindings carry their own
+license declarations.

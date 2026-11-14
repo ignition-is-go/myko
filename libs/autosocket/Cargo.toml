@@ -1,6 +1,6 @@
 [package]
 name = "autosocket"
-version = "6.5.10"
+version = "6.16.1"
 edition = "2024"
 description = "Auto-reconnecting WebSocket transport adapters shared by myko clients"
 license = "AGPL-3.0-or-later"
@@ -13,6 +13,9 @@ workspace = true
 tasks = ["check", "build", "test", "lint", "publish", "check-wasm"]
 
 [dependencies]
+myko-auth.workspace = true
+futures.workspace = true
+base64 = "0.22"
 tracing.workspace = true
 url.workspace = true
 serde.workspace = true
@@ -20,8 +23,11 @@ hyphae.workspace = true
 flume.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-dashmap.workspace = true
 tungstenite.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { version = "0.3", features = [
@@ -29,8 +35,10 @@ web-sys = { version = "0.3", features = [
     "BinaryType", "Window", "console",
 ] }
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 send_wrapper = "0.6"
+gloo-timers = { version = "0.3", features = ["futures"] }
 
 [features]
 default = []

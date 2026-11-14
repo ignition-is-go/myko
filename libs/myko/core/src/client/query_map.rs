@@ -45,9 +45,16 @@ type WindowQueryState<T> = Arc<Mutex<HashMap<Arc<str>, Arc<T>>>>;
 pub struct QueryMapWatch<T: hyphae::CellValue> {
     map: CellMap<Arc<str>, Arc<T>, CellImmutable>,
     ready: Cell<bool, CellImmutable>,
+    error: Cell<Option<String>, CellImmutable>,
 }
 
 impl<T: hyphae::CellValue> QueryMapWatch<T> {
+    /// Latest server rejection; existing data remains available separately.
+    #[must_use]
+    pub const fn error(&self) -> &Cell<Option<String>, CellImmutable> {
+        &self.error
+    }
+
     #[must_use]
     pub const fn map(&self) -> &CellMap<Arc<str>, Arc<T>, CellImmutable> {
         &self.map
@@ -293,7 +300,7 @@ impl MykoClient {
                 <<E::Ends as crate::graph::TypedEdgeEnds>::B as crate::graph::EntityEndpointSpec>::Entity,
                 MapKey = Arc<str>,
             >,
-    {
+{
         self.watch_query_map_state(E::targets_from_query(endpoint))
     }
 
@@ -316,7 +323,7 @@ impl MykoClient {
                 <<E::Ends as crate::graph::TypedEdgeEnds>::B as crate::graph::EntityEndpointSpec>::Entity,
                 MapKey = Arc<str>,
             >,
-    {
+{
         self.watch_query_map_state(E::targets_from_many_query(endpoints))
     }
 
@@ -338,7 +345,7 @@ impl MykoClient {
                 <<E::Ends as crate::graph::TypedEdgeEnds>::A as crate::graph::EntityEndpointSpec>::Entity,
                 MapKey = Arc<str>,
             >,
-    {
+{
         self.watch_query_map_state(E::sources_to_query(endpoint))
     }
 
@@ -361,7 +368,7 @@ impl MykoClient {
                 <<E::Ends as crate::graph::TypedEdgeEnds>::A as crate::graph::EntityEndpointSpec>::Entity,
                 MapKey = Arc<str>,
             >,
-    {
+{
         self.watch_query_map_state(E::sources_to_many_query(endpoints))
     }
 
@@ -383,7 +390,7 @@ impl MykoClient {
                 <<E::Ends as crate::graph::TypedEdgeEnds>::A as crate::graph::EntityEndpointSpec>::Entity,
                 MapKey = Arc<str>,
             >,
-    {
+{
         self.watch_query_map_state(E::neighbors_query(endpoint))
     }
 
@@ -713,9 +720,9 @@ impl MykoClient {
             .map_watch_cache_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((map, ready)) = self.cached_map_watch(&cache_key) {
+        if let Some((map, ready, error, _)) = self.cached_map_watch(&cache_key) {
             debug!("watch_query_map_state: cache hit for {cache_key}");
-            return QueryMapWatch { map, ready };
+            return QueryMapWatch { map, ready, error };
         }
         self.inner.map_watch_cache.remove(&cache_key);
 
@@ -735,6 +742,7 @@ impl MykoClient {
             return QueryMapWatch {
                 map: map.lock(),
                 ready: ready_read,
+                error: self.subscription_error(&tx),
             };
         };
 
@@ -753,7 +761,7 @@ impl MykoClient {
 
         // Duplicate explicit transaction IDs must not replace another watch;
         // otherwise dropping the older watch could remove the newer handler.
-        let handler: super::QueryHandler = Box::new(move |response_value: Value| {
+        let handler: super::QueryHandler = Arc::new(move |response_value: Value| {
             let Some(map_writer) = map_weak.upgrade() else {
                 return;
             };
@@ -814,6 +822,7 @@ impl MykoClient {
             return QueryMapWatch {
                 map: map.lock(),
                 ready: ready_read,
+                error: self.subscription_error(&tx),
             };
         }
 
@@ -825,6 +834,7 @@ impl MykoClient {
             return QueryMapWatch {
                 map: map.lock(),
                 ready: ready_read,
+                error: self.subscription_error(&tx),
             };
         };
 
@@ -865,8 +875,9 @@ impl MykoClient {
         let watch = QueryMapWatch {
             map: map.lock(),
             ready: ready_read,
+            error: self.subscription_error(&tx),
         };
-        self.cache_map_watch(cache_key, tx, &watch.map, &watch.ready);
+        self.cache_map_watch(cache_key, tx, &watch.map, &watch.ready, None);
         watch
     }
 
@@ -925,6 +936,7 @@ impl MykoClient {
         let early_watch = WindowedQueryWatch {
             items: items.clone().lock(),
             ready: ready.clone().lock(),
+            error: self.subscription_error(&tx),
             total_count: total_count.clone().lock(),
             window: window.clone().lock(),
             state: page_state.clone().lock(),
@@ -953,7 +965,7 @@ impl MykoClient {
         let total_count_for_handler = total_count.clone();
         let window_for_handler = window.clone();
         let page_state_for_handler = page_state.clone();
-        let handler: super::QueryHandler = Box::new(move |response_value: Value| {
+        let handler: super::QueryHandler = Arc::new(move |response_value: Value| {
             let Some(items_writer) = items_weak.upgrade() else {
                 return;
             };
@@ -1117,6 +1129,7 @@ impl MykoClient {
         let watch = WindowedQueryWatch {
             items: items.lock(),
             ready: ready.lock(),
+            error: early_watch.error,
             total_count: total_count.lock(),
             window: window.lock(),
             state: page_state.lock(),
@@ -1989,6 +2002,73 @@ mod tests {
                 .filter(|frame| matches!(frame, WsFrame::Text(text) if text.contains("ws:m:view-cancel")))
                 .count(),
             1
+        );
+    }
+
+    #[cfg(feature = "demo")]
+    #[test]
+    fn sampled_view_updates_rate_in_place_and_retains_it_on_reconnect() {
+        use crate::{view::ViewRequest, wire::ViewSampleRate};
+        let transport = Arc::new(MockTransport::new());
+        let client = MykoClient::with_transport(transport.clone());
+        let request = ViewRequest::new(GetDemoTasksWithStatus {})
+            .with_sample_rate(Some(ViewSampleRate::try_from(30.0).unwrap()));
+        let watch = client.watch_view_map_state(request.clone());
+        let shared = client.watch_view_map_state(request);
+        transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
+        let frames = || {
+            transport
+                .sent_frames()
+                .iter()
+                .filter_map(|frame| {
+                    let WsFrame::Text(text) = frame else {
+                        return None;
+                    };
+                    serde_json::from_str::<serde_json::Value>(text).ok()
+                })
+                .collect::<Vec<_>>()
+        };
+        let initial = frames();
+        let views: Vec<_> = initial
+            .iter()
+            .filter(|frame| frame["event"] == "ws:m:view")
+            .collect();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["data"]["sampleRate"], 30.0);
+        let tx = views[0]["data"]["view"]["tx"].clone();
+        watch
+            .set_sample_rate(Some(ViewSampleRate::try_from(60.0).unwrap()))
+            .unwrap();
+        shared
+            .set_sample_rate(Some(ViewSampleRate::try_from(60.0).unwrap()))
+            .unwrap();
+        let updates = frames();
+        let updates: Vec<_> = updates
+            .iter()
+            .filter(|frame| frame["event"] == "ws:m:view-sample-rate")
+            .collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["data"]["tx"], tx);
+        assert_eq!(updates[0]["data"]["sampleRate"], 60.0);
+        transport.set_status(SocketConnectionStatus::Idle);
+        watch
+            .set_sample_rate(Some(ViewSampleRate::try_from(29.97).unwrap()))
+            .unwrap();
+        transport.set_status(SocketConnectionStatus::Connected(
+            "ws://reconnected".to_owned(),
+        ));
+        let frames = frames();
+        let resumed = frames
+            .iter()
+            .rev()
+            .find(|frame| frame["event"] == "ws:m:view")
+            .unwrap();
+        assert_eq!(resumed["data"]["sampleRate"], 29.97);
+        assert_eq!(resumed["data"]["view"]["tx"], tx);
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["event"] == "ws:m:view-cancel")
         );
     }
 

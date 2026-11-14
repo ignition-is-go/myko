@@ -589,6 +589,7 @@ fn generate_delete_commands(input: &DeleteGeneration<'_>) -> TokenStream {
     let delete_many_ident = format_ident!("Delete{}s", input.name_str);
     let delete_many_result = format_ident!("Delete{}sResult", input.name_str);
     let name_str = input.name_str;
+    let entity = format_ident!("{}", name_str);
     let id = input.id_type_ident;
     let get_one = input.get_by_id_ident;
     let get_many = input.get_by_ids_ident;
@@ -600,6 +601,7 @@ fn generate_delete_commands(input: &DeleteGeneration<'_>) -> TokenStream {
         #krate::register_typegen_type!(#delete_result);
 
         #[#krate::myko_command(#delete_result)]
+        #[myko_scope(#entity, delete)]
         pub struct #delete_ident { pub id: #id }
         impl #krate::command::CommandHandler for #delete_ident {
             fn execute(self, ctx: #krate::prelude::CommandContext) -> Result<#delete_result, #krate::prelude::CommandError> {
@@ -620,6 +622,7 @@ fn generate_delete_commands(input: &DeleteGeneration<'_>) -> TokenStream {
         #krate::register_typegen_type!(#delete_many_result);
 
         #[#krate::myko_command(#delete_many_result)]
+        #[myko_scope(#entity, delete)]
         pub struct #delete_many_ident { pub ids: Vec<#id> }
         impl #krate::command::CommandHandler for #delete_many_ident {
             fn execute(self, ctx: #krate::prelude::CommandContext) -> Result<#delete_many_result, #krate::prelude::CommandError> {
@@ -685,7 +688,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<Prepare
             pub #parent_id: <#parent as #krate::MykoItem>::Id
         });
     }
-    let relationships = relationship::collect_relationships(&input_struct);
+    let relationships = relationship::collect_relationships(&input_struct)?;
     let setters = setter::collect_setter_fields(&input_struct);
     let ingest_registration = args.ingest_buffer_ms.map(|window_ms| quote! {
         #krate::submit! {
@@ -944,6 +947,8 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
     } = input;
     let krate = &ctx.krate;
     let id_type = generate_id_type(&name, &id_type_ident, &ctx);
+    let entity_description =
+        crate::operation_contract::entity_description_tokens(&input_struct, krate);
     quote! {
         use #krate::prelude::Query as _;
         use #krate::hyphae::MapExt as _;
@@ -954,6 +959,8 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         #post_deserialize
         #krate::register_typegen_type!(#id_type_ident, #name);
         #krate::submit! { #item_registration }
+        #[cfg(not(target_arch = "wasm32"))]
+        #krate::submit! { #krate::auth::EntityScopeRegistration { entity_type: #name_str } }
         #ingest_registration
 
         impl #krate::item::Eventable for #name {
@@ -977,6 +984,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         #federated_item_impls
         #(#foreign_key_impls)*
         #(#generated_items)*
+        #entity_description
     }
 }
 
@@ -1162,8 +1170,17 @@ fn required_belongs_to(
 
 // This is the single assembly point for the established item macro fragments;
 // splitting it would add indirection without reducing generated complexity.
+pub fn myko_item_impl(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<TokenStream> {
+    let krate = DeriveCtx::new().krate;
+    let external_events = crate::client_events::take_declaration(&mut input_struct, &krate)?;
+    let registration = crate::public_access::take_public_events(&mut input_struct, &krate)?;
+    let queries = crate::public_access::take_public_queries(&mut input_struct, &krate)?;
+    let expanded = expand_prepared_item(args, prepare_item(args, input_struct)?)?;
+    Ok(quote!(#expanded #registration #queries #external_events))
+}
+
 #[allow(clippy::too_many_lines)]
-pub fn myko_item_impl(args: &ItemArgs, input_struct: ItemStruct) -> Result<TokenStream> {
+fn expand_prepared_item(args: &ItemArgs, prepared: PreparedItem) -> Result<TokenStream> {
     let PreparedItem {
         input_struct,
         relationships: rel_info,
@@ -1177,7 +1194,7 @@ pub fn myko_item_impl(args: &ItemArgs, input_struct: ItemStruct) -> Result<Token
         partial_eq_impl,
         post_deserialize: post_deserialize_impl,
         ingest_registration: ingest_buffer_registration,
-    } = prepare_item(args, input_struct)?;
+    } = prepared;
     let name = &name;
     let krate = &ctx.krate;
 
@@ -1304,6 +1321,16 @@ pub fn myko_item_impl(args: &ItemArgs, input_struct: ItemStruct) -> Result<Token
         TokenStream::new()
     };
 
+    let permission_registrations = crate::permission::entity_metadata(
+        name,
+        &rel_info,
+        &[
+            count_all_report_ident,
+            count_report_ident,
+            get_by_id_report_ident,
+        ],
+        krate,
+    );
     let item_registration = generate_item_registration(name, &name_str, krate);
 
     // Generate relationship registrations
@@ -1339,6 +1366,7 @@ pub fn myko_item_impl(args: &ItemArgs, input_struct: ItemStruct) -> Result<Token
         foreign_key_impls: has_foreign_key_impls,
         federated_item_impls,
         generated_items: vec![
+            permission_registrations,
             get_all_query,
             get_by_ids_query,
             filter_struct,

@@ -17,8 +17,8 @@ use hyphae::{
     Cell, CellImmutable, CellValue, Gettable as _, Signal, SubscriptionGuard, Watchable as _,
 };
 use myko_federation::{
-    AuthorizationBlock, LiveCollection, LiveCollectionRevision, LiveCollectionRevisionStream, LiveSubscription,
-    LiveSubscriptionState, SubscriptionLiveness,
+    AuthorizationBlock, LiveCollection, LiveCollectionRevision, LiveCollectionRevisionStream,
+    LiveSubscription, LiveSubscriptionState, SubscriptionLiveness,
 };
 
 #[cfg(feature = "embedded-node")]

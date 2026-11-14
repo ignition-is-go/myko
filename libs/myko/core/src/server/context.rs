@@ -50,7 +50,7 @@ use crate::{
         AnyOutput, ReportBuildOutput as _, ReportContext, ReportHandler, ReportId, ReportValue,
         WeakReportValue,
     },
-    request::RequestContext,
+    request::{RequestCacheScope, RequestContext},
     search::SearchIndex,
     store::StoreRegistry,
     view::{FilteredViewCellMap, TypedViewCellMap, ViewFactory},
@@ -145,11 +145,61 @@ struct CausalCounters {
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
-struct TransitionKey {
+struct TransitionIdentity {
     entity_type: &'static str,
     id: Arc<str>,
     operation: u8,
-    content_hash: u64,
+}
+
+// Entity snapshots are immutable. Retain the first occurrence cheaply; only a
+// repeated identity needs the existing serialized-content comparison. Release
+// that snapshot once its fingerprint is cached so old payloads do not accumulate.
+enum SeenContent {
+    First(Arc<dyn AnyItem>),
+    Fingerprints(HashSet<u64>),
+}
+
+#[derive(Default)]
+struct SeenTransitions(HashMap<TransitionIdentity, SeenContent>);
+
+impl SeenTransitions {
+    fn insert(&mut self, item: &Arc<dyn AnyItem>, change: MEventType) -> bool {
+        let identity = TransitionIdentity {
+            entity_type: item.entity_type(),
+            id: item.id(),
+            operation: match change {
+                MEventType::SET => 1,
+                MEventType::DEL => 2,
+            },
+        };
+        match self.0.entry(identity) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(SeenContent::First(item.clone()));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                SeenContent::First(first) if Arc::ptr_eq(first, item) => false,
+                SeenContent::First(first) => {
+                    let mut fingerprints = HashSet::from([Self::fingerprint(first.as_ref())]);
+                    let inserted = fingerprints.insert(Self::fingerprint(item.as_ref()));
+                    *entry.get_mut() = SeenContent::Fingerprints(fingerprints);
+                    inserted
+                }
+                SeenContent::Fingerprints(fingerprints) => {
+                    fingerprints.insert(Self::fingerprint(item.as_ref()))
+                }
+            },
+        }
+    }
+
+    fn fingerprint(item: &dyn AnyItem) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        match serde_json::to_vec(item) {
+            Ok(bytes) => bytes.hash(&mut hasher),
+            Err(_) => item.id().hash(&mut hasher),
+        }
+        hasher.finish()
+    }
 }
 
 enum PendingMutationKind {
@@ -173,9 +223,11 @@ struct PendingMutation {
 }
 
 struct CausalState {
+    // Cloned contexts share counters; distinct servers must never share a queue.
+    owner: Arc<CausalCounters>,
     root_tx: Uuid,
     queue: VecDeque<PendingMutation>,
-    seen: HashSet<TransitionKey>,
+    seen: SeenTransitions,
     derived_count: usize,
     current_depth: Option<usize>,
     current_mode: Option<EdgeApplyMode>,
@@ -183,7 +235,7 @@ struct CausalState {
 }
 
 thread_local! {
-    static CAUSAL_STATE: RefCell<Option<CausalState>> = const { RefCell::new(None) };
+    static CAUSAL_STATES: RefCell<Vec<CausalState>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Weak-ref report cache entry. The cell stays alive as long as someone is
@@ -392,6 +444,7 @@ pub struct MykoServerContext {
     peer_clients_tick: Cell<u64, CellMutable>,
     /// Optional event sink used to fan out applied events to saga runtimes.
     event_sink: Option<flume::Sender<MEvent>>,
+    event_sink_filter: Option<Arc<EventSinkFilter>>,
     // AHash on the cache + dispatch maps below: every subscriber and every
     // applied event goes through one or more of these. Bench: ~1.6× faster
     // DashMap lookups vs default SipHash.
@@ -415,6 +468,8 @@ pub struct MykoServerContext {
     #[cfg(not(target_arch = "wasm32"))]
     federated: Option<Arc<crate::server::federated_source::FederatedRuntime>>,
 }
+
+type EventSinkFilter = dyn Fn(&str, MEventType) -> bool + Send + Sync;
 
 pub struct MykoServerRuntime {
     pub peer_clients: Arc<DashMap<Arc<str>, Arc<MykoClient>>>,
@@ -589,6 +644,7 @@ impl MykoServerContext {
             peer_clients,
             peer_clients_tick: Cell::new(0).with_name("peer_clients_tick"),
             event_sink,
+            event_sink_filter: None,
             query_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             view_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
             report_cache: Arc::new(DashMap::with_hasher(ahash::RandomState::new())),
@@ -654,12 +710,47 @@ impl MykoServerContext {
         params: &T,
         request: &RequestContext,
     ) -> String {
+        Self::cache_key_with_scope(kind, id, params, request, RequestCacheScope::Shared)
+    }
+
+    fn cache_key_with_scope<T: CacheKey>(
+        kind: &str,
+        id: &str,
+        params: &T,
+        request: &RequestContext,
+        scope: RequestCacheScope,
+    ) -> String {
         let payload_hash = params.cache_key_hash();
-        format!(
-            "{}:{kind}:{}:{id}:{payload_hash:016x}",
-            request.host_id,
-            std::any::type_name::<T>()
-        )
+        let type_name = std::any::type_name::<T>();
+        if let Some(auth) = &request.auth {
+            return format!(
+                "{}:{kind}:{type_name}:{id}:{payload_hash:016x}:auth:{}",
+                request.host_id,
+                auth.id()
+            );
+        }
+        match scope {
+            RequestCacheScope::Shared => {
+                format!(
+                    "{}:{kind}:{type_name}:{id}:{payload_hash:016x}",
+                    request.host_id
+                )
+            }
+            RequestCacheScope::PerClient => request.client_id.as_deref().map_or_else(
+                || {
+                    format!(
+                        "{}:{kind}:{type_name}:{id}:{payload_hash:016x}:request-server",
+                        request.host_id
+                    )
+                },
+                |client_id| {
+                    format!(
+                        "{}:{kind}:{type_name}:{id}:{payload_hash:016x}:request-client:{client_id}",
+                        request.host_id
+                    )
+                },
+            ),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1414,23 +1505,6 @@ impl MykoServerContext {
         }
     }
 
-    fn transition_key(item: &dyn AnyItem, change: MEventType) -> TransitionKey {
-        let mut hasher = DefaultHasher::new();
-        match serde_json::to_vec(item) {
-            Ok(bytes) => bytes.hash(&mut hasher),
-            Err(_) => item.id().hash(&mut hasher),
-        }
-        TransitionKey {
-            entity_type: item.entity_type(),
-            id: item.id(),
-            operation: match change {
-                MEventType::SET => 1,
-                MEventType::DEL => 2,
-            },
-            content_hash: hasher.finish(),
-        }
-    }
-
     #[allow(clippy::needless_pass_by_value)]
     fn causal_error(item: &dyn AnyItem, message: String) -> PersistError {
         PersistError {
@@ -1456,9 +1530,12 @@ impl MykoServerContext {
             .causal_limits
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        CAUSAL_STATE.with(|slot| {
+        CAUSAL_STATES.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(state) = slot.as_mut() else {
+            let Some(state) = slot
+                .iter_mut()
+                .find(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))
+            else {
                 return Err(Self::causal_error(
                     first.as_ref(),
                     "internal causal state was not initialized".to_string(),
@@ -1487,8 +1564,7 @@ impl MykoServerContext {
 
             let mut accepted = Vec::with_capacity(items.len());
             for item in items {
-                let key = Self::transition_key(item.as_ref(), change);
-                if !state.seen.insert(key) {
+                if !state.seen.insert(&item, change) {
                     self.causal_counters
                         .duplicate_transitions_suppressed
                         .fetch_add(1, Ordering::Relaxed);
@@ -1559,9 +1635,12 @@ impl MykoServerContext {
             .causal_limits
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        CAUSAL_STATE.with(|slot| {
+        CAUSAL_STATES.with(|slot| {
             let mut slot = slot.borrow_mut();
-            let Some(state) = slot.as_mut() else {
+            let Some(state) = slot
+                .iter_mut()
+                .find(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))
+            else {
                 return Err(Self::causal_error(
                     first.as_ref(),
                     "internal causal state was not initialized".to_string(),
@@ -1591,8 +1670,7 @@ impl MykoServerContext {
             let mut accept = |items: Vec<Arc<dyn AnyItem>>, change| {
                 let mut accepted = Vec::with_capacity(items.len());
                 for item in items {
-                    let key = Self::transition_key(item.as_ref(), change);
-                    if !state.seen.insert(key) {
+                    if !state.seen.insert(&item, change) {
                         self.causal_counters
                             .duplicate_transitions_suppressed
                             .fetch_add(1, Ordering::Relaxed);
@@ -1671,7 +1749,11 @@ impl MykoServerContext {
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
-        let nested = CAUSAL_STATE.with(|slot| slot.borrow().is_some());
+        let nested = CAUSAL_STATES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .any(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))
+        });
         if nested {
             return self.enqueue_causal(items, change, origin, mode);
         }
@@ -1696,11 +1778,12 @@ impl MykoServerContext {
         }
 
         self.causal_counters.roots.fetch_add(1, Ordering::Relaxed);
-        CAUSAL_STATE.with(|slot| {
-            *slot.borrow_mut() = Some(CausalState {
+        CAUSAL_STATES.with(|slot| {
+            slot.borrow_mut().push(CausalState {
+                owner: self.causal_counters.clone(),
                 root_tx: Uuid::new_v4(),
                 queue: VecDeque::new(),
-                seen: HashSet::new(),
+                seen: SeenTransitions::default(),
                 derived_count: 0,
                 current_depth: None,
                 current_mode: None,
@@ -1711,9 +1794,11 @@ impl MykoServerContext {
         let result = (|| {
             self.enqueue_causal(items, change, origin, mode)?;
             loop {
-                let pending = CAUSAL_STATE.with(|slot| {
+                let pending = CAUSAL_STATES.with(|slot| {
                     let mut slot = slot.borrow_mut();
-                    let state = slot.as_mut()?;
+                    let state = slot
+                        .iter_mut()
+                        .find(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))?;
                     let pending = state.queue.pop_front();
                     if let Some(pending) = &pending {
                         state.current_depth = Some(pending.depth);
@@ -1751,7 +1836,10 @@ impl MykoServerContext {
             }
             Ok(())
         })();
-        CAUSAL_STATE.with(|slot| drop(slot.borrow_mut().take()));
+        CAUSAL_STATES.with(|slot| {
+            slot.borrow_mut()
+                .retain(|state| !Arc::ptr_eq(&state.owner, &self.causal_counters));
+        });
         result
     }
 
@@ -1776,7 +1864,11 @@ impl MykoServerContext {
         if upserts.is_empty() && deletes.is_empty() {
             return Ok(true);
         }
-        if CAUSAL_STATE.with(|slot| slot.borrow().is_some()) {
+        if CAUSAL_STATES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .any(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))
+        }) {
             if expected_graph_generation.is_some() {
                 return Ok(false);
             }
@@ -1791,11 +1883,12 @@ impl MykoServerContext {
         }
 
         self.causal_counters.roots.fetch_add(1, Ordering::Relaxed);
-        CAUSAL_STATE.with(|slot| {
-            *slot.borrow_mut() = Some(CausalState {
+        CAUSAL_STATES.with(|slot| {
+            slot.borrow_mut().push(CausalState {
+                owner: self.causal_counters.clone(),
                 root_tx: Uuid::new_v4(),
                 queue: VecDeque::new(),
-                seen: HashSet::new(),
+                seen: SeenTransitions::default(),
                 derived_count: 0,
                 current_depth: None,
                 current_mode: None,
@@ -1812,9 +1905,11 @@ impl MykoServerContext {
                 expected_graph_generation,
             )?;
             loop {
-                let pending = CAUSAL_STATE.with(|slot| {
+                let pending = CAUSAL_STATES.with(|slot| {
                     let mut slot = slot.borrow_mut();
-                    let state = slot.as_mut()?;
+                    let state = slot
+                        .iter_mut()
+                        .find(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))?;
                     let pending = state.queue.pop_front();
                     if let Some(pending) = &pending {
                         state.current_depth = Some(pending.depth);
@@ -1854,7 +1949,10 @@ impl MykoServerContext {
             }
             Ok(true)
         })();
-        CAUSAL_STATE.with(|slot| drop(slot.borrow_mut().take()));
+        CAUSAL_STATES.with(|slot| {
+            slot.borrow_mut()
+                .retain(|state| !Arc::ptr_eq(&state.owner, &self.causal_counters));
+        });
         result
     }
 
@@ -2468,6 +2566,31 @@ impl MykoServerContext {
         Ok(())
     }
 
+    /// Filter the optional event sink before constructing its JSON event.
+    ///
+    /// Durable persisters are unaffected. Contexts without a filter retain all
+    /// sink events. Clones share the filter; install it before sharing a context.
+    #[must_use]
+    pub fn with_event_sink_filter(
+        mut self,
+        filter: impl Fn(&str, MEventType) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.event_sink_filter = Some(Arc::new(filter));
+        self
+    }
+
+    fn matching_event_sink(
+        &self,
+        entity_type: &str,
+        change: MEventType,
+    ) -> Option<&flume::Sender<MEvent>> {
+        self.event_sink.as_ref().filter(|_| {
+            self.event_sink_filter
+                .as_ref()
+                .is_none_or(|filter| filter(entity_type, change))
+        })
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // durable backend production (private)
     // ─────────────────────────────────────────────────────────────────────────
@@ -2480,11 +2603,12 @@ impl MykoServerContext {
     fn produce_dyn(
         &self,
         item: &Arc<dyn AnyItem>,
+        change: MEventType,
         build: impl Fn() -> MEvent,
     ) -> Result<(), PersistError> {
         match (
             self.persisters.resolve(item.entity_type()),
-            &self.event_sink,
+            self.matching_event_sink(item.entity_type(), change),
         ) {
             (None, None) => {}
             (Some(persister), None) => persister.persist(build())?,
@@ -2512,8 +2636,13 @@ impl MykoServerContext {
         Ok(())
     }
 
-    fn send_dyn_to_sink(&self, build: impl FnOnce() -> MEvent) {
-        if let Some(sink) = &self.event_sink {
+    fn send_dyn_to_sink(
+        &self,
+        entity_type: &str,
+        change: MEventType,
+        build: impl FnOnce() -> MEvent,
+    ) {
+        if let Some(sink) = self.matching_event_sink(entity_type, change) {
             let _ = sink.send(build());
         }
     }
@@ -2529,21 +2658,25 @@ impl MykoServerContext {
     }
 
     fn send_del_to_sink(&self, item: &Arc<dyn AnyItem>) {
-        self.send_dyn_to_sink(|| MEvent::del_from_any(item, &self.host_id_str));
+        self.send_dyn_to_sink(item.entity_type(), MEventType::DEL, || {
+            MEvent::del_from_any(item, &self.host_id_str)
+        });
     }
 
     fn send_set_to_sink(&self, item: &Arc<dyn AnyItem>) {
-        self.send_dyn_to_sink(|| {
+        self.send_dyn_to_sink(item.entity_type(), MEventType::SET, || {
             MEvent::set_from_value(item.entity_type(), item.to_value(), &self.host_id_str)
         });
     }
 
     fn produce_del_dyn(&self, item: &Arc<dyn AnyItem>) -> Result<(), PersistError> {
-        self.produce_dyn(item, || MEvent::del_from_any(item, &self.host_id_str))
+        self.produce_dyn(item, MEventType::DEL, || {
+            MEvent::del_from_any(item, &self.host_id_str)
+        })
     }
 
     fn produce_set_dyn(&self, item: &Arc<dyn AnyItem>) -> Result<(), PersistError> {
-        self.produce_dyn(item, || {
+        self.produce_dyn(item, MEventType::SET, || {
             MEvent::set_from_value(item.entity_type(), item.to_value(), &self.host_id_str)
         })
     }
@@ -2921,7 +3054,13 @@ impl MykoServerContext {
         V: ViewFactory + Clone + Send + Sync + 'static,
         V::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        let mut key = Self::cache_key("view", V::view_id_static().as_ref(), &view, &request);
+        let mut key = Self::cache_key_with_scope(
+            "view",
+            V::view_id_static().as_ref(),
+            &view,
+            &request,
+            V::request_cache_scope(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         Self::append_federated_cache_key(&mut key, federated.as_ref());
         self.compute_or_cache_value(&key, &self.view_cache, || {
@@ -2981,7 +3120,13 @@ impl MykoServerContext {
         V: ViewFactory + Clone + Send + Sync + 'static,
         V::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        let mut key = Self::cache_key("view", V::view_id_static().as_ref(), &view, &request);
+        let mut key = Self::cache_key_with_scope(
+            "view",
+            V::view_id_static().as_ref(),
+            &view,
+            &request,
+            V::request_cache_scope(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         Self::append_federated_cache_key(&mut key, federated.as_ref());
         let untyped = self.view_map_untyped_routed(
@@ -3074,7 +3219,13 @@ impl MykoServerContext {
     where
         R: ReportHandler + ReportId + CacheKey + Clone + serde::Serialize + 'static,
     {
-        let mut key = Self::cache_key("report", report.report_id().as_ref(), &report, &request);
+        let mut key = Self::cache_key_with_scope(
+            "report",
+            report.report_id().as_ref(),
+            &report,
+            &request,
+            R::request_cache_scope(),
+        );
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(route) = federated.as_ref() {
             use std::fmt::Write as _;
@@ -3194,6 +3345,7 @@ impl MykoServerContext {
     #[must_use]
     pub fn new_server_transaction(&self) -> Arc<RequestContext> {
         Arc::new(RequestContext {
+            auth: None,
             tx: Arc::<str>::from(Uuid::new_v4().to_string()),
             client_id: None,
             lineage: vec![],
@@ -3223,7 +3375,7 @@ mod tests {
 
     use super::{MykoServerContext, MykoServerRuntime};
     use crate::{
-        common::with_id::WithId,
+        common::{to_value::ToValue, with_id::WithId},
         core::item::{
             AnyItem, Eventable, IngestBufferPolicy, IngestBufferRegistration, ItemRegistration,
         },
@@ -3517,6 +3669,428 @@ mod tests {
         assert!(ctx.open_native_map(&handler, request).is_err());
         assert!(ctx.compute_gates.is_empty());
         assert!(ctx.query_cache.is_empty());
+    }
+
+    #[derive(Clone, Debug)]
+    struct FingerprintTestItem {
+        id: Arc<str>,
+        value: u64,
+        family: &'static str,
+        fail_serialization: bool,
+        serializations: Arc<AtomicUsize>,
+    }
+
+    impl Serialize for FingerprintTestItem {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.serializations.fetch_add(1, Ordering::Relaxed);
+            if self.fail_serialization {
+                return Err(serde::ser::Error::custom("deliberate fingerprint failure"));
+            }
+            (&self.id, self.value).serialize(serializer)
+        }
+    }
+    impl WithId for FingerprintTestItem {
+        fn id(&self) -> Arc<str> {
+            self.id.clone()
+        }
+    }
+    impl AnyItem for FingerprintTestItem {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn entity_type(&self) -> &'static str {
+            self.family
+        }
+        fn equals(&self, other: &dyn AnyItem) -> bool {
+            other.as_any().downcast_ref::<Self>().is_some_and(|other| {
+                self.id == other.id
+                    && self.value == other.value
+                    && self.family == other.family
+                    && self.fail_serialization == other.fail_serialization
+            })
+        }
+    }
+    fn fingerprint_test_item(id: &str, value: u64, count: &Arc<AtomicUsize>) -> Arc<dyn AnyItem> {
+        Arc::new(FingerprintTestItem {
+            id: id.into(),
+            value,
+            family: "FingerprintTestItem",
+            fail_serialization: false,
+            serializations: count.clone(),
+        })
+    }
+
+    #[test]
+    fn causal_unique_identities_do_not_serialize_payloads() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut seen = super::SeenTransitions::default();
+        for index in 0..1000 {
+            let item = fingerprint_test_item(&format!("unique-{index}"), index, &count);
+            assert!(seen.insert(&item, MEventType::SET));
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn causal_same_snapshot_replay_does_not_serialize() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let item = fingerprint_test_item("same", 1, &count);
+        let mut seen = super::SeenTransitions::default();
+        assert!(seen.insert(&item, MEventType::SET));
+        assert!(!seen.insert(&item, MEventType::SET));
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn causal_repeated_identity_fingerprints_once_then_releases_first_snapshot() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let first = fingerprint_test_item("same", 1, &count);
+        let first_weak = Arc::downgrade(&first);
+        let mut seen = super::SeenTransitions::default();
+        assert!(seen.insert(&first, MEventType::SET));
+        drop(first);
+        assert!(first_weak.upgrade().is_some());
+        let repeated = fingerprint_test_item("same", 1, &count);
+        assert!(!seen.insert(&repeated, MEventType::SET));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        assert!(first_weak.upgrade().is_none());
+        assert!(seen.insert(&fingerprint_test_item("same", 2, &count), MEventType::SET));
+        assert!(!seen.insert(&repeated, MEventType::SET));
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+        assert!(seen.insert(&repeated, MEventType::DEL));
+        assert_eq!(count.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn causal_lazy_fingerprints_match_eager_reference_including_serialization_failures() {
+        use std::hash::{Hash, Hasher};
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut lazy = super::SeenTransitions::default();
+        let mut eager = std::collections::HashSet::new();
+        let mut seed = 17_u64;
+        for _ in 0..5000 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let item: Arc<dyn AnyItem> = Arc::new(FingerprintTestItem {
+                id: format!("id-{}", seed.checked_rem(7).unwrap_or_default()).into(),
+                value: seed
+                    .checked_shr(8)
+                    .unwrap_or_default()
+                    .checked_rem(11)
+                    .unwrap_or_default(),
+                family: if seed & 1 == 0 {
+                    "FirstFamily"
+                } else {
+                    "SecondFamily"
+                },
+                fail_serialization: seed.checked_rem(13) == Some(0),
+                serializations: count.clone(),
+            });
+            let (operation, change) = if seed & 2 == 0 {
+                (1_u8, MEventType::SET)
+            } else {
+                (2_u8, MEventType::DEL)
+            };
+            // Preserve the previous eager algorithm as the independent oracle.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            match serde_json::to_vec(item.as_ref()) {
+                Ok(bytes) => bytes.hash(&mut hasher),
+                Err(_) => item.id().hash(&mut hasher),
+            }
+            let expected =
+                eager.insert((item.entity_type(), item.id(), operation, hasher.finish()));
+            assert_eq!(lazy.insert(&item, change), expected);
+        }
+    }
+
+    #[test]
+    fn event_sink_filter_skips_unmatched_serialization_and_keeps_matches() -> anyhow::Result<()> {
+        let (tx, rx) = flume::unbounded();
+        let mut ctx = make_ctx()
+            .with_event_sink_filter(|ty, op| ty == "ImmediateTestItem" && op == MEventType::DEL);
+        ctx.event_sink = Some(tx);
+        let item: Arc<dyn AnyItem> = Arc::new(ImmediateTestItem {
+            id: "filter".into(),
+            value: 7,
+        });
+        let builds = AtomicUsize::new(0);
+        let build = || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            MEvent::del_from_any(&item, &ctx.host_id_str)
+        };
+        ctx.produce_dyn(&item, MEventType::SET, build)?;
+        ctx.send_dyn_to_sink("Other", MEventType::DEL, build);
+        anyhow::ensure!(builds.load(Ordering::Relaxed) == 0);
+        anyhow::ensure!(rx.is_empty());
+        ctx.produce_del_dyn(&item)?;
+        ctx.send_del_to_sink(&item);
+        anyhow::ensure!(rx.len() == 2);
+        anyhow::ensure!(
+            rx.try_iter()
+                .all(|event| event.change_type == MEventType::DEL
+                    && event.item_type.as_ref() == "ImmediateTestItem")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn event_sink_filter_preserves_durable_delivery_and_single_construction() -> anyhow::Result<()>
+    {
+        struct Capture(flume::Sender<MEvent>);
+        impl Persister for Capture {
+            fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+                let _ = self.0.send(event);
+                Ok(())
+            }
+        }
+        for accept in [false, true] {
+            let (tx, rx) = flume::unbounded();
+            let mut ctx = make_ctx().with_event_sink_filter(move |_, _| accept);
+            ctx.event_sink = Some(tx);
+            let (durable_tx, durable_rx) = flume::unbounded();
+            let mut router = PersisterRouter::default();
+            router.set_default(Some(Arc::new(Capture(durable_tx))));
+            ctx.persisters = Arc::new(router);
+            let item: Arc<dyn AnyItem> = Arc::new(ImmediateTestItem {
+                id: "durable".into(),
+                value: 9,
+            });
+            let builds = AtomicUsize::new(0);
+            ctx.produce_dyn(&item, MEventType::SET, || {
+                builds.fetch_add(1, Ordering::Relaxed);
+                MEvent::set_from_value(item.entity_type(), item.to_value(), &ctx.host_id_str)
+            })?;
+            anyhow::ensure!(builds.load(Ordering::Relaxed) == 1);
+            anyhow::ensure!(durable_rx.len() == 1);
+            anyhow::ensure!(rx.len() == usize::from(accept));
+            if accept {
+                anyhow::ensure!(rx.recv()?.tx == durable_rx.recv()?.tx);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn event_sink_filter_defaults_to_unfiltered_delivery() -> anyhow::Result<()> {
+        let (tx, rx) = flume::unbounded();
+        let mut ctx = make_ctx();
+        ctx.event_sink = Some(tx);
+        let item: Arc<dyn AnyItem> = Arc::new(ImmediateTestItem {
+            id: "default".into(),
+            value: 1,
+        });
+        ctx.produce_set_dyn(&item)?;
+        ctx.produce_del_dyn(&item)?;
+        anyhow::ensure!(rx.len() == 2);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum ForwardMutation {
+        Set,
+        Replace,
+    }
+
+    struct ForwardingPersister {
+        destination: MykoServerContext,
+        mutation: ForwardMutation,
+    }
+
+    impl Persister for ForwardingPersister {
+        fn persist(&self, _event: MEvent) -> Result<(), PersistError> {
+            let item = ImmediateTestItem {
+                id: "forwarded".into(),
+                value: 2,
+            };
+            match self.mutation {
+                ForwardMutation::Set => self.destination.set(&item),
+                ForwardMutation::Replace => {
+                    let item: Arc<dyn AnyItem> = Arc::new(item);
+                    self.destination.replace_batch_any([item], [])
+                }
+            }
+        }
+    }
+
+    fn nested_server_mutation(mutation: ForwardMutation) {
+        let _serial = scheduler_test_serial();
+        let destination = make_ctx();
+        let registry = Arc::new(StoreRegistry::new());
+        let mut persister = PersisterRouter::default();
+        persister.set_default(Some(Arc::new(ForwardingPersister {
+            destination: destination.clone(),
+            mutation,
+        })));
+        let source = MykoServerContext::new(
+            Uuid::new_v4(),
+            registry.clone(),
+            Arc::new(HandlerRegistry::new()),
+            Arc::new(RelationshipManager::new()),
+            Arc::new(persister),
+            Arc::new(SearchIndex::new()),
+            MykoServerRuntime {
+                peer_clients: Arc::new(dashmap::DashMap::new()),
+                event_sink: None,
+                history_replay: None,
+            },
+        );
+        assert!(
+            source
+                .replace_batch_any([immediate_item("source", 1)], [])
+                .is_ok()
+        );
+        let destination_items = destination.registry.get_or_create("ImmediateTestItem");
+        assert!(
+            destination_items
+                .get(&Arc::from("forwarded"))
+                .materialize()
+                .get()
+                .is_some(),
+            "nested mutation must reach its destination server"
+        );
+        let source_items = registry.get_or_create("ImmediateTestItem");
+        assert!(
+            source_items
+                .get(&Arc::from("source"))
+                .materialize()
+                .get()
+                .is_some()
+        );
+        assert!(
+            source_items
+                .get(&Arc::from("forwarded"))
+                .materialize()
+                .get()
+                .is_none(),
+            "a foreign server's mutation must not enter the source queue"
+        );
+        assert_eq!(source.causal_diagnostics().roots, 1);
+    }
+
+    #[test]
+    fn nested_server_set_uses_destination_causal_queue() {
+        nested_server_mutation(ForwardMutation::Set);
+    }
+
+    #[test]
+    fn nested_server_replace_uses_destination_causal_queue() {
+        nested_server_mutation(ForwardMutation::Replace);
+    }
+
+    fn immediate_item(id: &str, value: i32) -> Arc<dyn AnyItem> {
+        Arc::new(ImmediateTestItem {
+            id: Arc::from(id),
+            value,
+        })
+    }
+
+    #[test]
+    fn reactive_writes_keep_their_server_context() {
+        let _serial = scheduler_test_serial();
+        for replace in [false, true] {
+            let source = make_ctx();
+            let receiver = Arc::new(make_ctx());
+            let store = source.registry.get_or_create("ImmediateTestItem");
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_callback = fired.clone();
+            let receiver_callback = receiver.clone();
+            let source_callback = store.clone();
+            let _subscription = store.subscribe_keys(move |_| {
+                if source_callback.snapshot().is_empty()
+                    || fired_callback.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                let item = ImmediateTestItem {
+                    id: Arc::from("receiver"),
+                    value: 2,
+                };
+                if replace {
+                    let item_arc: Arc<dyn AnyItem> = Arc::new(item);
+                    assert!(
+                        receiver_callback.replace_batch_any([item_arc], []).is_ok(),
+                        "receiver replacement"
+                    );
+                } else {
+                    assert!(receiver_callback.set(&item).is_ok(), "receiver write");
+                }
+            });
+            assert!(
+                source
+                    .replace_batch_any([immediate_item("source", 1)], [],)
+                    .is_ok(),
+                "source replacement"
+            );
+            assert!(fired.load(Ordering::SeqCst));
+            assert_eq!(
+                store.snapshot().len(),
+                1,
+                "receiver data entered source store"
+            );
+            assert_eq!(
+                receiver
+                    .registry
+                    .get("ImmediateTestItem")
+                    .map_or(0, |store| store.snapshot().len()),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn cross_context_reentry_keeps_the_outer_causal_queue() {
+        let _serial = scheduler_test_serial();
+        let source = make_ctx();
+        let receiver = Arc::new(make_ctx());
+        let source_store = source.registry.get_or_create("ImmediateTestItem");
+        let receiver_store = receiver.registry.get_or_create("ImmediateTestItem");
+        let source_callback = source.clone();
+        let receiver_snapshot = receiver_store.clone();
+        let returned = Arc::new(AtomicBool::new(false));
+        let returned_callback = returned.clone();
+        let _receiver_subscription = receiver_store.subscribe_keys(move |_| {
+            if receiver_snapshot.snapshot().is_empty()
+                || returned_callback.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            assert!(
+                source_callback
+                    .set(&ImmediateTestItem {
+                        id: Arc::from("returned"),
+                        value: 3,
+                    })
+                    .is_ok(),
+                "return to source context"
+            );
+        });
+        let sent = Arc::new(AtomicBool::new(false));
+        let source_snapshot = source_store.clone();
+        let receiver_callback = receiver.clone();
+        let _source_subscription = source_store.subscribe_keys(move |_| {
+            if source_snapshot.snapshot().is_empty() || sent.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            assert!(
+                receiver_callback
+                    .replace_batch_any([immediate_item("receiver", 2)], [],)
+                    .is_ok(),
+                "nested receiver root"
+            );
+        });
+        assert!(
+            source
+                .replace_batch_any([immediate_item("source", 1)], [],)
+                .is_ok(),
+            "outer source root"
+        );
+        assert!(returned.load(Ordering::SeqCst));
+        assert_eq!(source_store.snapshot().len(), 2);
+        assert_eq!(receiver_store.snapshot().len(), 1);
+        assert_eq!(source.causal_diagnostics().roots, 1);
+        assert_eq!(source.causal_diagnostics().derived_mutations, 1);
+        assert_eq!(receiver.causal_diagnostics().roots, 1);
+        assert_eq!(receiver.causal_diagnostics().derived_mutations, 0);
+        assert!(super::CAUSAL_STATES.with(|states| states.borrow().is_empty()));
     }
 
     struct OrderingPersister {
@@ -3815,6 +4389,221 @@ mod tests {
             diffs_seen.try_recv().is_err(),
             "batch delivered an unexpected extra diff"
         );
+    }
+
+    #[crate::myko_view(crate::entities::client::Client)]
+    struct CallerScopedClientView {}
+
+    #[test]
+    fn qualified_view_path_uses_canonical_item_name() {
+        assert_eq!(
+            <CallerScopedClientView as crate::prelude::ViewItemType>::view_item_type_static()
+                .as_ref(),
+            "Client"
+        );
+    }
+
+    impl crate::view::ViewHandler for CallerScopedClientView {
+        fn request_cache_scope() -> crate::request::RequestCacheScope {
+            crate::request::RequestCacheScope::PerClient
+        }
+
+        fn build_cell(
+            ctx: crate::view::ViewBuildArgs<Self>,
+        ) -> Result<impl crate::view::ViewBuildOutput<Item = Self::Item>, String> {
+            use crate::{
+                core::capability::RequestScoped,
+                entities::{client::ClientId, server::ServerId},
+                hyphae::CellMap,
+            };
+
+            let client_id = Arc::<str>::from(ctx.view_context.client_id().unwrap_or("server"));
+            let rows = CellMap::new();
+            rows.insert(
+                client_id.clone(),
+                Arc::new(crate::entities::client::Client {
+                    id: ClientId::from(client_id),
+                    server_id: ServerId::from(Arc::<str>::from(
+                        ctx.view_context.host_id().to_string(),
+                    )),
+                    address: None,
+                    windback: None,
+                }),
+            );
+            Ok(crate::view::LocalView::new(rows.lock()))
+        }
+    }
+
+    fn request_for(
+        host_id: Uuid,
+        tx: &str,
+        client_id: Option<&str>,
+    ) -> Arc<crate::request::RequestContext> {
+        Arc::new(client_id.map_or_else(
+            || crate::request::RequestContext::internal(Arc::<str>::from(tx), host_id, "test"),
+            |client_id| {
+                crate::request::RequestContext::from_client(
+                    Arc::<str>::from(tx),
+                    Arc::<str>::from(client_id),
+                    host_id,
+                )
+            },
+        ))
+    }
+
+    #[test]
+    fn request_scoped_view_cache_partitions_callers_but_not_transactions() -> Result<(), String> {
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        let first = ctx.view(
+            CallerScopedClientView {},
+            request_for(ctx.host_id, "tx-a-1", Some("client-a")),
+        )?;
+        let same_caller = ctx.view(
+            CallerScopedClientView {},
+            request_for(ctx.host_id, "tx-a-2", Some("client-a")),
+        )?;
+        assert_eq!(
+            ctx.view_cache_len(),
+            1,
+            "transaction IDs must not split a caller cache"
+        );
+        assert!(
+            same_caller
+                .get_value(&Arc::<str>::from("client-a"))
+                .is_some()
+        );
+
+        let other_caller = ctx.view(
+            CallerScopedClientView {},
+            request_for(ctx.host_id, "tx-b", Some("client-b")),
+        )?;
+        assert_eq!(ctx.view_cache_len(), 2);
+        assert!(
+            other_caller
+                .get_value(&Arc::<str>::from("client-b"))
+                .is_some()
+        );
+        assert!(
+            other_caller
+                .get_value(&Arc::<str>::from("client-a"))
+                .is_none()
+        );
+
+        let server = ctx.view(
+            CallerScopedClientView {},
+            request_for(ctx.host_id, "tx-server", None),
+        )?;
+        assert_eq!(
+            ctx.view_cache_len(),
+            3,
+            "internal callers need their own cache scope"
+        );
+        assert!(server.get_value(&Arc::<str>::from("server")).is_some());
+        assert!(first.get_value(&Arc::<str>::from("server")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn context_free_handlers_remain_shared_across_callers() -> Result<(), String> {
+        use crate::entities::client::{ClientId, ClientStatus, ConnectedClients};
+
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        let first = request_for(ctx.host_id, "tx-a", Some("client-a"));
+        let second = request_for(ctx.host_id, "tx-b", Some("client-b"));
+
+        let first_view = ctx.view(ConnectedClients {}, first.clone())?;
+        let second_view = ctx.view(ConnectedClients {}, second.clone())?;
+        assert_eq!(ctx.view_cache_len(), 1);
+        assert_eq!(
+            first_view.len().materialize().get(),
+            second_view.len().materialize().get()
+        );
+
+        let report = ClientStatus {
+            client_id: ClientId::from(Arc::<str>::from("unconnected-client")),
+        };
+        let first_report = ctx.report(report.clone(), first)?;
+        let second_report = ctx.report(report, second)?;
+        assert_eq!(ctx.report_cache_len(), 1);
+        assert_eq!(first_report.read_current()?, second_report.read_current()?);
+        Ok(())
+    }
+
+    #[test]
+    fn request_scoped_report_cache_partitions_callers_but_not_transactions() -> Result<(), String> {
+        use crate::{
+            entities::{
+                client::{Client, ClientId, WindbackStatus},
+                server::ServerId,
+            },
+            request::RequestContext,
+        };
+
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        let clients = ctx.registry.get_or_create(Client::ENTITY_NAME_STATIC);
+        for (id, windback) in [
+            ("client-a", "2026-01-01T00:00:00Z"),
+            ("client-b", "2026-02-01T00:00:00Z"),
+        ] {
+            let client: Arc<dyn AnyItem> = Arc::new(Client {
+                id: ClientId::from(Arc::<str>::from(id)),
+                server_id: ServerId::from(Arc::<str>::from(ctx.host_id.to_string())),
+                address: None,
+                windback: Some(Arc::<str>::from(windback)),
+            });
+            clients.insert(Arc::<str>::from(id), client);
+        }
+
+        let first = ctx.report(
+            WindbackStatus {},
+            request_for(ctx.host_id, "tx-a-1", Some("client-a")),
+        )?;
+        let same_caller = ctx.report(
+            WindbackStatus {},
+            request_for(ctx.host_id, "tx-a-2", Some("client-a")),
+        )?;
+        assert_eq!(
+            ctx.report_cache_len(),
+            1,
+            "transaction IDs must not split a caller cache"
+        );
+        assert_eq!(
+            first.read_current()?.windback.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            same_caller.read_current()?.windback.as_deref(),
+            Some("2026-01-01T00:00:00Z")
+        );
+
+        let other_caller = ctx.report(
+            WindbackStatus {},
+            request_for(ctx.host_id, "tx-b", Some("client-b")),
+        )?;
+        assert_eq!(ctx.report_cache_len(), 2);
+        assert_eq!(
+            other_caller.read_current()?.windback.as_deref(),
+            Some("2026-02-01T00:00:00Z")
+        );
+
+        let server = ctx.report(
+            WindbackStatus {},
+            Arc::new(RequestContext::internal(
+                Arc::<str>::from("tx-server"),
+                ctx.host_id,
+                "test",
+            )),
+        )?;
+        assert_eq!(
+            ctx.report_cache_len(),
+            3,
+            "internal callers need their own cache scope"
+        );
+        assert_eq!(server.read_current()?.windback, None);
+        Ok(())
     }
 
     #[test]

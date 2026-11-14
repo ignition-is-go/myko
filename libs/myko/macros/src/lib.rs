@@ -9,10 +9,14 @@ use syn::{
     punctuated::Punctuated,
 };
 
+mod client_events;
 mod command;
 mod graph;
 mod item;
 mod message_events;
+mod operation_contract;
+mod permission;
+mod public_access;
 mod query;
 mod relationship;
 mod report;
@@ -20,6 +24,18 @@ mod saga;
 mod service;
 mod setter;
 mod view;
+
+/// Permit explicitly selected raw client entity events: SET, DEL, or both.
+///
+/// Raw client events are denied by default. Application authorization still applies.
+/// Command handlers and other server-side mutations are unaffected.
+#[proc_macro_attribute]
+pub fn myko_external(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let changes = parse_macro_input!(attr as client_events::Changes);
+    let input = parse_macro_input!(input as syn::ItemStruct);
+    let registration = client_events::registration(&input.ident, &myko_path(), changes);
+    quote!(#input #registration).into()
+}
 
 /// Declare an open, downstream-defined Myko entity category.
 #[proc_macro_attribute]
@@ -309,38 +325,6 @@ pub(crate) fn extract_doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join(" "))
 }
 
-/// Build a `&[#krate::reflection::OperationArgField]` token stream
-/// describing `fields`'s named members — captured directly from the struct
-/// definition at macro-expansion time (field name, its Rust type as
-/// written, and whether it's `Option<...>`) rather than re-derived from
-/// generated ts-rs output. See `myko::reflection` for why.
-pub(crate) fn field_metadata_tokens(
-    fields: &syn::Fields,
-    krate: &syn::Path,
-) -> proc_macro2::TokenStream {
-    let entries: Vec<_> = match fields {
-        syn::Fields::Named(named) => named
-            .named
-            .iter()
-            .filter_map(|f| {
-                let name = f.ident.as_ref()?.to_string();
-                let ty = &f.ty;
-                let rust_type = quote!(#ty).to_string();
-                let optional = is_option_type(ty);
-                Some(quote! {
-                    #krate::reflection::OperationArgField {
-                        name: #name,
-                        rust_type: #rust_type,
-                        optional: #optional,
-                    }
-                })
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    quote! { &[ #(#entries),* ] }
-}
-
 pub(crate) fn operation_metadata_tokens(
     input: &syn::ItemStruct,
     krate: &syn::Path,
@@ -349,7 +333,10 @@ pub(crate) fn operation_metadata_tokens(
     let description = description
         .as_ref()
         .map_or_else(|| quote!(None), |value| quote!(Some(#value)));
-    (description, field_metadata_tokens(&input.fields, krate))
+    (
+        description,
+        operation_contract::field_metadata_tokens(input, krate),
+    )
 }
 
 pub(crate) fn gate_field_ts_attrs(fields: &mut syn::Fields) {

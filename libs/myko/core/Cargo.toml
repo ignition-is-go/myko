@@ -1,6 +1,6 @@
 [package]
 name = "myko"
-version = "6.5.10"
+version = "6.16.1"
 edition = "2024"
 description = "myko in rust"
 license = "AGPL-3.0-or-later"
@@ -16,10 +16,13 @@ tasks = ["check", "build", "test", "lint", "publish", "check-wasm"]
 
 [dependencies]
 thiserror.workspace = true
+myko-auth.workspace = true
 num-traits.workspace = true
 # Core deps (available on all targets)
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error = "0.1.20"
+schemars = { version = "1.2.1", features = ["chrono04", "uuid1"] }
 uuid.workspace = true
 futures.workspace = true
 async-stream.workspace = true
@@ -129,6 +132,7 @@ typegen = []
 # formatter, and typegen/docgen binaries. Runtime/default Myko builds do not
 # compile or link ts-rs or dprint.
 codegen-ts = [
+  "myko-auth/codegen-ts",
   "typegen",
   "dep:ts-rs",
   "dep:dprint-plugin-typescript",

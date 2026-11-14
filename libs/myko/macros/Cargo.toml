@@ -1,6 +1,6 @@
 [package]
 name = "myko-macros"
-version = "6.5.10"
+version = "6.16.1"
 edition = "2024"
 description = "myko macros"
 license = "AGPL-3.0-or-later"
@@ -21,6 +21,7 @@ proc-macro = true
 proc-macro2.workspace = true
 syn.workspace = true
 quote.workspace = true
+serde_derive_internals = "0.29.1"
 
 [features]
 default = []

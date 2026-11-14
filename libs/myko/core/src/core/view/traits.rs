@@ -5,7 +5,8 @@ use serde_json::Value;
 
 use super::context::ViewBuildContext;
 use crate::{
-    cache::CacheKey, common::with_transaction::WithTransaction, item::AnyItem, wire::WrappedView,
+    cache::CacheKey, common::with_transaction::WithTransaction, item::AnyItem,
+    request::RequestCacheScope, wire::WrappedView,
 };
 
 pub trait ViewId {
@@ -173,6 +174,16 @@ impl<TView: ViewItemType> ViewBuildArgs<TView> {
 /// `format!("{sort_field}\x1F{unique_id}")` where `\x1F` (Unit Separator) sorts
 /// before all printable characters.
 pub trait ViewHandler: ViewItemType + Sized {
+    /// Select cache partitioning for this view.
+    ///
+    /// Override this with [`RequestCacheScope::PerClient`] when `build_cell`
+    /// reads request-scoped caller identity. The default preserves shared
+    /// materialization for context-free views.
+    #[must_use]
+    fn request_cache_scope() -> RequestCacheScope {
+        RequestCacheScope::Shared
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn source_node(&self, local_node: myko_federation::NodeId) -> Option<myko_federation::NodeId> {
         Some(local_node)
@@ -233,6 +244,7 @@ impl From<&dyn AnyView> for WrappedView {
             view_id: view.view_id(),
             view_item_type: view.view_item_type(),
             window: None,
+            sample_rate: None,
         }
     }
 }

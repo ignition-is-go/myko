@@ -30,8 +30,13 @@ members = [
   "libs/myko/ratatui",
   "libs/myko/swift",
   "libs/myko/redb",
+  "libs/myko/auth",
+  "libs/myko/auth0",
+  "libs/myko/permissions",
+  "libs/myko/permissions-leptos",
   "libs/myko/macros",
   "libs/myko/server",
+  "libs/myko/telemetry",
   "libs/myko/leptos",
   "libs/myko/gpui",
   "libs/autosocket",
@@ -131,10 +136,10 @@ parking_lot = "0.12"
 
 # The scheduler is required by Myko's batched store propagation. Keep the
 # Leptos adapter on the same Hyphae major so its extension traits share types.
-hyphae = { version = "^3.1", features = ["scheduler"] }
-hyphae-leptos = { version = "^3.1" }
+hyphae = { version = "^3.1.11", features = ["scheduler"] }
+hyphae-leptos = { version = "^3.1.11" }
 # Pin the published bridge so Myko and Hyphae share one GPUI type universe.
-hyphae-gpui = "=3.1.2"
+hyphae-gpui = "=3.1.11"
 iroh = "1.1"
 
 # GPUI native/web stack. Pin the unofficial packages so every adapter shares one type universe.
@@ -142,11 +147,14 @@ gpui = { package = "gpui-unofficial", version = "=1.16.1" }
 gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.16.1" }
 
 # Internal crates
-autosocket = { version = "6.5.10", path = "libs/autosocket" }
-myko-gpui = { version = "6.5.10", path = "libs/myko/gpui" }
-myko-leptos = { version = "6.5.10", path = "libs/myko/leptos" }
-myko-macros = { version = "6.5.10", path = "libs/myko/macros" }
-myko = { version = "6.5.10", path = "libs/myko/core" }
+myko-auth = { version = "6.16.1", path = "libs/myko/auth" }
+myko-permissions = { version = "6.16.1", path = "libs/myko/permissions", default-features = false }
+myko-permissions-leptos = { path = "libs/myko/permissions-leptos", version = "6.16.1" }
+autosocket = { version = "6.16.1", path = "libs/autosocket" }
+myko-gpui = { version = "6.16.1", path = "libs/myko/gpui" }
+myko-leptos = { version = "6.16.1", path = "libs/myko/leptos" }
+myko-macros = { version = "6.16.1", path = "libs/myko/macros" }
+myko = { version = "6.16.1", path = "libs/myko/core" }
 myko-authority = { version = "7.0.0-alpha.1", path = "libs/myko/authority" }
 myko-discovery = { version = "7.0.0-alpha.1", path = "libs/myko/discovery" }
 myko-wire = { version = "7.0.0-alpha.1", path = "libs/myko/wire" }
@@ -159,7 +167,7 @@ myko-node = { version = "7.0.0-alpha.1", path = "libs/myko/node" }
 myko-ratatui = { version = "7.0.0-alpha.1", path = "libs/myko/ratatui" }
 myko-swift = { version = "7.0.0-alpha.1", path = "libs/myko/swift" }
 myko-redb = { version = "7.0.0-alpha.1", path = "libs/myko/redb" }
-myko-server = { version = "6.5.10", path = "libs/myko/server" }
+myko-server = { version = "6.16.1", path = "libs/myko/server" }
 
 [patch.crates-io]
 # Test the Git-distributed GPUI bridge against this workspace's Myko core.

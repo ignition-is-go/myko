@@ -116,6 +116,10 @@ pub struct WindbackStatus {}
 impl ReportHandler for WindbackStatus {
     type Output = WindbackStatusOutput;
 
+    fn request_cache_scope() -> RequestCacheScope {
+        RequestCacheScope::PerClient
+    }
+
     fn compute(
         &self,
         ctx: ReportContext,

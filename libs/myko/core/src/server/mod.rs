@@ -47,6 +47,7 @@ mod federated_session;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod federated_source;
 mod handler_registry;
+pub mod history_feed;
 pub mod history_replay;
 pub mod persister;
 mod protocol;
@@ -75,6 +76,9 @@ pub use federated_source::{SourcedItem, SourcedItemKey, SourcedItemMap, SourcedI
 #[cfg(not(target_arch = "wasm32"))]
 pub use handler_registry::HandlerAuthority;
 pub use handler_registry::HandlerRegistry;
+pub use history_feed::{
+    HistoryFeedRow, HistoryFilter, HistoryResetReason, HistorySubscription, HistoryUpdate,
+};
 pub use history_replay::{
     CommittedHistoryEvent, EntityHistory, HistoryEntityKey, HistoryEvent, HistoryPage,
     HistoryReplayProvider,

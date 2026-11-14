@@ -19,6 +19,7 @@ struct ViewExpansion<'a> {
     item_type: &'a Path,
     service_id: &'a TokenStream,
     cache_key_impl: &'a TokenStream,
+    scope_registration: &'a TokenStream,
 }
 
 fn expand_view(expansion: &ViewExpansion<'_>) -> TokenStream {
@@ -31,10 +32,13 @@ fn expand_view(expansion: &ViewExpansion<'_>) -> TokenStream {
         item_type,
         service_id,
         cache_key_impl,
+        scope_registration,
     } = expansion;
+    let item_type_name = item_type.segments.last().map(|segment| &segment.ident);
     quote! {
         #derives
         #input_struct
+        #scope_registration
 
         #[cfg(not(target_arch = "wasm32"))]
         #krate::submit! {
@@ -65,7 +69,7 @@ fn expand_view(expansion: &ViewExpansion<'_>) -> TokenStream {
             }
 
             fn view_item_type_static() -> std::sync::Arc<str> {
-                stringify!(#item_type).into()
+                stringify!(#item_type_name).into()
             }
         }
 
@@ -113,7 +117,7 @@ pub fn myko_view_item_impl(mut input_struct: ItemStruct) -> TokenStream {
     let schema = ctx.schema_derive();
     let krate = &ctx.krate;
     let serde_path = &ctx.serde_path;
-    let serde_rename_attr = ctx.serde_attr(&quote!(rename_all = "camelCase"));
+    let serde_rename_attr = crate::operation_contract::serde_rename_attr(&ctx, &input_struct.attrs);
 
     crate::gate_ts_attrs(&mut input_struct.attrs);
     for field in &mut input_struct.fields {
@@ -129,6 +133,7 @@ pub fn myko_view_item_impl(mut input_struct: ItemStruct) -> TokenStream {
         #input_struct
 
         #krate::register_typegen_type!(#name);
+
 
         impl #krate::prelude::WithId for #name {
             fn id(&self) -> std::sync::Arc<str> {
@@ -164,15 +169,22 @@ pub fn myko_view_item_impl(mut input_struct: ItemStruct) -> TokenStream {
 
         impl #krate::prelude::Eventable for #name {
             const ENTITY_NAME_STATIC: &'static str = stringify!(#name);
+            const HAS_ENTITY_PERMISSIONS: bool = false;
         }
     }
 }
 
 pub fn myko_view_impl(args: ViewArgs, mut input_struct: ItemStruct) -> TokenStream {
+    let (extra_scopes, public) =
+        match crate::public_access::take_operation_access(&mut input_struct) {
+            Ok(access) => access,
+            Err(error) => return error.to_compile_error(),
+        };
     let manual_cache_key = crate::take_manual_cache_key_attr(&mut input_struct);
     let non_hash_cache_key = crate::take_non_hash_cache_key_attr(&mut input_struct);
     let struct_name = &input_struct.ident;
     let item_type = args.item_type;
+    let item_type_name = item_type.segments.last().map(|segment| &segment.ident);
     let ctx = crate::DeriveCtx::new();
     let krate = &ctx.krate;
     let schema = args.service_item.as_ref().map(|_| ctx.schema_derive());
@@ -180,8 +192,16 @@ pub fn myko_view_impl(args: ViewArgs, mut input_struct: ItemStruct) -> TokenStre
         || quote!(None),
         |_| quote!(Some(#krate::schema::HandlerPayloadSchema::rows::<#struct_name, #item_type>)),
     ));
+    let scope_registration = crate::public_access::view_read_registration(
+        struct_name,
+        &item_type,
+        &extra_scopes,
+        public,
+        krate,
+    );
+
     let serde_path = &ctx.serde_path;
-    let serde_rename_attr = ctx.serde_attr(&quote!(rename_all = "camelCase"));
+    let serde_rename_attr = crate::operation_contract::serde_rename_attr(&ctx, &input_struct.attrs);
     let service_id = args.service_item.map_or_else(
         || quote!(None),
         |service_item| quote!(Some(<#service_item as #krate::MykoItem>::SERVICE_ID)),
@@ -233,7 +253,7 @@ pub fn myko_view_impl(args: ViewArgs, mut input_struct: ItemStruct) -> TokenStre
             #schema_field
             view_id: stringify!(#struct_name),
             service_id: #service_id,
-            view_item_type: stringify!(#item_type),
+            view_item_type: stringify!(#item_type_name),
             crate_name: module_path!(),
             parse: <#struct_name as #krate::view::ViewFactory>::parse,
             cell_factory: <#struct_name as #krate::view::ViewFactory>::cell_factory,
@@ -273,5 +293,36 @@ pub fn myko_view_impl(args: ViewArgs, mut input_struct: ItemStruct) -> TokenStre
         item_type: &item_type,
         service_id: &service_id,
         cache_key_impl: &cache_key_impl,
+        scope_registration: &scope_registration,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn computed_view_items_do_not_register_entity_scopes() {
+        let expanded = super::myko_view_item_impl(syn::parse_quote! {
+            pub struct DerivedRow { pub id: std::sync::Arc<str> }
+        })
+        .to_string();
+        assert!(!expanded.contains("EntityScopeRegistration"));
+        assert!(expanded.contains("register_typegen_type"));
+    }
+
+    #[test]
+    fn computed_views_map_to_explicit_source_entities() {
+        let expanded = super::myko_view_impl(
+            super::ViewArgs {
+                item_type: syn::parse_quote!(DerivedRow),
+                service_item: None,
+            },
+            syn::parse_quote! {
+                #[myko_scope(SourceEntity, read)]
+                pub struct DerivedView {}
+            },
+        )
+        .to_string();
+        assert!(expanded.contains("< SourceEntity as"));
+        assert!(expanded.contains("HAS_ENTITY_PERMISSIONS"));
+    }
 }
