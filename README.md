@@ -6,8 +6,8 @@ queries, and authorization policy; Myko owns immutable history, persistence,
 current-state materialization, native replication, resumable subscriptions,
 Hyphae reactivity, and transport cursors.
 
-The v7 alpha lives beside the legacy v6 crates while the new model is proven by
-Forrest. Ordinary Cargo commands at this repository root target the v7 native
+The v7 alpha lives beside the legacy v6 crates while the new model is proven.
+Ordinary Cargo commands at this repository root target the v7 native
 stack. Legacy v6 packages and the optional WebSocket gateway remain available
 through explicit package or `--workspace` commands.
 
@@ -173,13 +173,11 @@ durable journals, authenticated Iroh replication, paginated typed state,
 snapshot-then-live reactive subscriptions, scoped access control, revocation, peer
 supervision, identity-bound one-use pairing, registered query/report/view handlers,
 owner-local handler streams, gap-free service wakeups, and
-optional WebSocket edges. Forrest is the application-level proof: it
-multiplexes many harness sessions per node and uses Myko for durable messages,
-commands, agent mail, access grants, federation, and native clients.
+optional WebSocket edges.
 
 Multi-writer reconciliation, scoped readiness, coordinated invariants, richer
 discovery and pairing UX, snapshots, retention, richer cross-source derived views,
-and production mobile/TUI clients are still active design and implementation work. The governing constraints are in
-[the federation first-principles document](docs/superpowers/specs/2026-08-22-myko-federation-first-principles.md).
+and production mobile/TUI clients are still active design and implementation work. The design is in
+[the design one-pager](docs/design-one-pager.md).
 
 License: AGPL-3.0-or-later.
