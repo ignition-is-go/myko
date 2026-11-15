@@ -36,17 +36,17 @@ async fn open_loopback_allow(
     .await
 }
 
-fn watch_peers(node: &Node) -> Result<myko::view::TypedViewCellMap<Peer>, String> {
+fn watch_peers(node: &Node) -> Result<myko_federation::LiveCollection<Peer>, String> {
     node.application()
-        .watch_view(&PeersView {
+        .watch_view_live(&PeersView {
             source_node: node.node().node_id(),
         })
         .map_err(|error| error.to_string())
 }
 
-fn watch_node_statuses(node: &Node) -> Result<myko::view::TypedViewCellMap<NodeStatus>, String> {
+fn watch_node_statuses(node: &Node) -> Result<myko_federation::LiveCollection<NodeStatus>, String> {
     node.application()
-        .watch_view(&NodeStatusView {
+        .watch_view_live(&NodeStatusView {
             source_node: node.node().node_id(),
         })
         .map_err(|error| error.to_string())
@@ -568,11 +568,11 @@ async fn connected_client_places_a_command_on_a_capable_peer() -> Result<(), Str
     let remote_node = remote.node().node_id();
     let services = remote
         .application()
-        .watch_view(&AdvertisedServicesView {
+        .watch_view_live(&AdvertisedServicesView {
             source_node: remote_node,
         })
         .map_err(|error| error.to_string())?;
-    let advertised = services.snapshot();
+    let advertised = services.rows().snapshot();
     if !advertised
         .iter()
         .any(|(_, service)| service.is::<ReactiveService>())
@@ -707,7 +707,7 @@ async fn typed_peer_commands_drive_live_view_and_report() -> Result<(), String> 
     let descriptor = source.descriptor();
     let configured_peer_id = peer_id(descriptor.endpoint.id);
     let view = application
-        .watch_view(&PeersView {
+        .watch_view_live(&PeersView {
             source_node: target_node,
         })
         .map_err(|error| error.to_string())?;
@@ -732,7 +732,8 @@ async fn typed_peer_commands_drive_live_view_and_report() -> Result<(), String> 
     wait_for(
         "typed peer live surfaces did not observe the added peer",
         || {
-            view.snapshot()
+            view.rows()
+                .snapshot()
                 .iter()
                 .any(|(_, peer)| peer.id == configured_peer_id && peer.replication_enabled)
                 && report
@@ -779,7 +780,8 @@ async fn typed_peer_commands_drive_live_view_and_report() -> Result<(), String> 
     .await
     .map_err(|error| error.to_string())?;
     wait_for("typed peer live surfaces did not observe removal", || {
-        view.snapshot().is_empty() && report.read_current().is_ok_and(|value| value.is_none())
+        view.rows().snapshot().is_empty()
+            && report.read_current().is_ok_and(|value| value.is_none())
     })
     .await?;
     target.shutdown().await.map_err(|error| error.to_string())?;
@@ -821,6 +823,7 @@ async fn peer_replication_selection_survives_restart() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let peers = watch_peers(&reopened)?;
     if !peers
+        .rows()
         .snapshot()
         .iter()
         .any(|(_, peer)| peer.replication_selection == selection)
@@ -927,14 +930,15 @@ async fn complete_pairing_redemption(
 }
 
 async fn receive_pairing_receipt(
-    inbound: &myko::view::TypedViewCellMap<PairingReceiptRow>,
+    inbound: &myko_federation::LiveCollection<PairingReceiptRow>,
     expected: &PairingReceipt,
 ) -> Result<PairingReceipt, String> {
     wait_for("source did not observe the pairing receipt view", || {
-        !inbound.snapshot().is_empty()
+        !inbound.rows().snapshot().is_empty()
     })
     .await?;
     let receipts = inbound
+        .rows()
         .snapshot()
         .into_iter()
         .map(|(_, row)| row.receipt.clone())
@@ -1002,12 +1006,12 @@ async fn complete_pairing_initiation(
 }
 
 fn require_peer_state(
-    peers: &myko::view::TypedViewCellMap<Peer>,
+    peers: &myko_federation::LiveCollection<Peer>,
     source_node: NodeId,
     replication_enabled: bool,
     error: &str,
 ) -> Result<(), String> {
-    let snapshot = peers.snapshot();
+    let snapshot = peers.rows().snapshot();
     let valid = snapshot.first().is_some_and(|(_, peer)| {
         peer.source_node == Some(source_node) && peer.replication_enabled == replication_enabled
     });
@@ -1027,7 +1031,7 @@ async fn confirmed_pairing_remembers_pinned_peers_before_replication() -> Result
         .map_err(|error| error.to_string())?;
     let inbound = source
         .application()
-        .watch_view(&PairingReceiptsView {})
+        .watch_view_live(&PairingReceiptsView {})
         .map_err(|error| error.to_string())?;
     let invitation = myko_federation::CommandWatchingClient::exec_typed_command(
         source.application(),
@@ -1108,17 +1112,18 @@ async fn typed_pairing_initiation_is_live_and_requires_mutual_confirmation() -> 
         .map_err(|error| error.to_string())?;
     let source_receipts = source
         .application()
-        .watch_view(&PairingReceiptsView {})
+        .watch_view_live(&PairingReceiptsView {})
         .map_err(|error| error.to_string())?;
     let target_receipts = target
         .application()
-        .watch_view(&PairingReceiptsView {})
+        .watch_view_live(&PairingReceiptsView {})
         .map_err(|error| error.to_string())?;
 
     let receipt = complete_pairing_initiation(&source, target.descriptor()).await?;
     let source_receipt = receive_pairing_receipt(&source_receipts, &receipt).await?;
     let target_receipt = receive_pairing_receipt(&target_receipts, &receipt).await?;
-    if !watch_peers(&source)?.snapshot().is_empty() || !watch_peers(&target)?.snapshot().is_empty()
+    if !watch_peers(&source)?.rows().snapshot().is_empty()
+        || !watch_peers(&target)?.rows().snapshot().is_empty()
     {
         return Err("pairing initiation implicitly trusted a peer".to_owned());
     }
@@ -1156,7 +1161,7 @@ async fn pending_pairing_receipt_survives_recipient_restart() -> Result<(), Stri
         .map_err(|error| error.to_string())?;
     let target_receipts = target
         .application()
-        .watch_view(&PairingReceiptsView {})
+        .watch_view_live(&PairingReceiptsView {})
         .map_err(|error| error.to_string())?;
 
     let receipt = complete_pairing_initiation(&source, target.descriptor()).await?;
@@ -1168,13 +1173,13 @@ async fn pending_pairing_receipt_survives_recipient_restart() -> Result<(), Stri
         .map_err(|error| error.to_string())?;
     let reopened_receipts = reopened
         .application()
-        .watch_view(&PairingReceiptsView {})
+        .watch_view_live(&PairingReceiptsView {})
         .map_err(|error| error.to_string())?;
     let restored = receive_pairing_receipt(&reopened_receipts, &receipt).await?;
     if restored != receipt {
         return Err("recipient restart restored the wrong pairing receipt".to_owned());
     }
-    if !watch_peers(&reopened)?.snapshot().is_empty() {
+    if !watch_peers(&reopened)?.rows().snapshot().is_empty() {
         return Err("recipient restart implicitly trusted the pending peer".to_owned());
     }
     reopened
@@ -1214,8 +1219,8 @@ async fn restart_restores_identities_peers_and_durable_cursor() -> Result<(), St
     }
     let reopened_peers = watch_peers(&reopened)?;
     let reopened_statuses = watch_node_statuses(&reopened)?;
-    let peer_rows = reopened_peers.snapshot();
-    let status_rows = reopened_statuses.snapshot();
+    let peer_rows = reopened_peers.rows().snapshot();
+    let status_rows = reopened_statuses.rows().snapshot();
     if !matches!(
         peer_rows
             .iter()
@@ -1245,8 +1250,9 @@ async fn restart_restores_identities_peers_and_durable_cursor() -> Result<(), St
         .map_err(|error| error.to_string())?;
     let remaining_peers = watch_peers(&after_removal)?;
     let remaining_statuses = watch_node_statuses(&after_removal)?;
-    if !remaining_peers.snapshot().is_empty()
+    if !remaining_peers.rows().snapshot().is_empty()
         || remaining_statuses
+            .rows()
             .snapshot()
             .iter()
             .any(|(_, status)| !status.local)
@@ -1299,7 +1305,7 @@ async fn pinned_peer_rejects_an_endpoint_serving_another_myko_history() -> Resul
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let statuses = status_view.snapshot();
+            let statuses = status_view.rows().snapshot();
             if statuses.iter().any(|(_, status)| {
                 status.source_node == Some(expected_source)
                     && status.last_error.as_deref().is_some_and(|error| {

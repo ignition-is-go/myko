@@ -812,30 +812,40 @@ impl ApplicationHost {
     where
         V: crate::view::ViewParams,
     {
-        let request = Arc::new(crate::request::RequestContext::internal(
-            Arc::from(uuid::Uuid::new_v4().to_string()),
-            self.server.host_id,
-            "node-view",
-        ));
         let rows = self
-            .application
-            .handlers
-            .open_federated_view(
-                <V as crate::view::ViewIdStatic>::SERVICE_ID.map(ServiceTypeId::as_str),
-                V::view_id_static().as_ref(),
-                serde_json::to_value(view).map_err(|error| error.to_string())?,
-                request,
-                Arc::clone(&self.server),
-                crate::server::federated_source::FederatedRequest {
-                    source_node,
-                    scope_id,
-                },
-            )?
+            .open_view_output(source_node, scope_id, view)?
             .into_local_map()?;
         Ok(crate::item::typed_map_arc_from_any_item::<V::Item>(
             rows,
             "ApplicationHost::watch_view",
         ))
+    }
+
+    fn open_view_output<V>(
+        &self,
+        source_node: Option<myko_federation::NodeId>,
+        scope_id: Option<myko_federation::ScopeId>,
+        view: &V,
+    ) -> Result<crate::view::RegisteredViewOutput, String>
+    where
+        V: crate::view::ViewParams,
+    {
+        let request = Arc::new(crate::request::RequestContext::internal(
+            Arc::from(uuid::Uuid::new_v4().to_string()),
+            self.server.host_id,
+            "node-view",
+        ));
+        self.application.handlers.open_federated_view(
+            <V as crate::view::ViewIdStatic>::SERVICE_ID.map(ServiceTypeId::as_str),
+            V::view_id_static().as_ref(),
+            serde_json::to_value(view).map_err(|error| error.to_string())?,
+            request,
+            Arc::clone(&self.server),
+            crate::server::federated_source::FederatedRequest {
+                source_node,
+                scope_id,
+            },
+        )
     }
 
     /// Open a typed local-map view using its declared source and scope.
@@ -855,16 +865,16 @@ impl ApplicationHost {
         )
     }
 
-    /// Open an in-process local-map view as a live collection.
+    /// Open an in-process view as a live collection with its lifecycle.
     ///
-    /// The row map remains the only mutable state. Its absent history cut and
-    /// local current state do not certify durable or federated completeness.
-    /// Retained publications must use the native handler subscription path.
+    /// A local-map view is always current and has no history cut. A retained
+    /// view keeps its cursor and liveness, and its rows change only while it
+    /// is current.
     ///
     /// # Errors
     ///
-    /// Returns an error when the typed view cannot be opened or returns a retained
-    /// publication, whose evidence this local-map adapter cannot preserve.
+    /// Returns an error when the typed view cannot be serialized, found, or
+    /// opened.
     pub fn watch_view_live<V>(
         &self,
         view: &V,
@@ -872,15 +882,30 @@ impl ApplicationHost {
     where
         V: crate::view::ViewParams,
     {
-        let rows = self.watch_view(view)?;
-        let state = hyphae::Cell::new(myko_federation::LiveCollectionState {
-            through: None::<myko_federation::LogPosition>,
-            liveness: myko_federation::SubscriptionLiveness::Current,
-        })
-        .lock();
-        Ok(myko_federation::CollectionPlan::materialize(
-            myko_federation::MapCollectionPlan::new(rows, state),
-        ))
+        let output = self.open_view_output(
+            view.source_node(self.node.node_id()),
+            view.scope_id(self.node.node_id()),
+            view,
+        )?;
+        match output {
+            crate::view::RegisteredViewOutput::LocalMap(rows) => {
+                let rows = crate::item::typed_map_arc_from_any_item::<V::Item>(
+                    rows,
+                    "ApplicationHost::watch_view_live",
+                );
+                let state = hyphae::Cell::new(myko_federation::LiveCollectionState {
+                    through: None::<myko_federation::LogPosition>,
+                    liveness: myko_federation::SubscriptionLiveness::Current,
+                })
+                .lock();
+                Ok(myko_federation::CollectionPlan::materialize(
+                    myko_federation::MapCollectionPlan::new(rows, state),
+                ))
+            }
+            crate::view::RegisteredViewOutput::RetainedPublication(publication) => {
+                Ok(retained_view_collection::<V::Item>(&publication))
+            }
+        }
     }
 
     /// Open one typed retained report against a durable source selection.
@@ -1472,4 +1497,82 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// Materializes a retained view publication as a keyed live collection.
+///
+/// Rows change only while the publication is current, so a collection that is
+/// connecting or catching up keeps its last complete rows and reports the
+/// lifecycle through its state cell.
+fn retained_view_collection<T>(
+    publication: &myko_federation::LiveSubscription<
+        BTreeMap<Arc<str>, Arc<dyn crate::item::AnyItem>>,
+    >,
+) -> myko_federation::LiveCollection<T>
+where
+    T: crate::item::AnyItem + hyphae::CellValue,
+{
+    use hyphae::{MapDiff, MapExt as _, Materialize as _, Watchable as _};
+
+    type Snapshot =
+        myko_federation::LiveSubscriptionState<BTreeMap<Arc<str>, Arc<dyn crate::item::AnyItem>>>;
+
+    let rows = hyphae::CellMap::<Arc<str>, Arc<T>>::new();
+    let weak = rows.downgrade();
+    let apply = move |state: &Snapshot| {
+        let Some(rows) = weak.upgrade() else { return };
+        if state.liveness != myko_federation::SubscriptionLiveness::Current {
+            return;
+        }
+        let Some(snapshot) = state.value.as_ref() else {
+            return;
+        };
+        let mut changes = Vec::new();
+        for (key, old_value) in rows.snapshot() {
+            if !snapshot.contains_key(&key) {
+                changes.push(MapDiff::Remove { key, old_value });
+            }
+        }
+        for (key, item) in snapshot {
+            let Some(new_value) =
+                crate::item::downcast_any_item_arc::<T>(item, "ApplicationHost::watch_view_live")
+            else {
+                continue;
+            };
+            match rows.get_value(key) {
+                Some(old_value) if old_value == new_value => {}
+                Some(old_value) => changes.push(MapDiff::Update {
+                    key: Arc::clone(key),
+                    old_value,
+                    new_value,
+                }),
+                None => changes.push(MapDiff::Insert {
+                    key: Arc::clone(key),
+                    value: new_value,
+                }),
+            }
+        }
+        if !changes.is_empty() {
+            rows.apply_diff_owned(MapDiff::Batch { changes });
+        }
+    };
+    apply(&publication.current());
+    let guard = publication.state().subscribe(move |signal| {
+        if let hyphae::Signal::Value(state) = signal {
+            apply(state);
+        }
+    });
+    rows.own_guard(guard);
+    let state = publication
+        .state()
+        .clone()
+        .map(|state| myko_federation::LiveCollectionState {
+            through: state.through,
+            liveness: state.liveness.clone(),
+        })
+        .materialize();
+    myko_federation::CollectionPlan::materialize(myko_federation::MapCollectionPlan::new(
+        rows.lock(),
+        state,
+    ))
 }
