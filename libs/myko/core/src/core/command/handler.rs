@@ -311,15 +311,48 @@ impl CommandContext {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    /// Emit one typed SET mutation in the active durable scope.
+    fn emit_set_on_server<T>(&self, item: &T) -> Result<(), CommandError>
+    where
+        T: myko_federation::MykoItem,
+    {
+        let server = self.server_ctx();
+        let event = crate::wire::MEvent {
+            item: serde_json::to_value(item)
+                .map_err(|error| CommandError::reject(error.to_string()))?,
+            change_type: crate::wire::MEventType::SET,
+            item_type: Arc::from(T::ITEM_TYPE),
+            created_at: Arc::from(chrono::Utc::now().to_rfc3339()),
+            tx: Arc::clone(&self.req.tx),
+            source_id: Some(Arc::from(server.host_id.to_string())),
+        };
+        match server.apply_event(event) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(CommandError::reject(format!(
+                "{} is not a registered entity on this server",
+                T::ITEM_TYPE
+            ))),
+            Err(error) => Err(CommandError::reject(error.to_string())),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Emit one typed SET mutation.
+    ///
+    /// On a durable node the mutation goes to the active durable scope. A
+    /// command running on a server with no durable node has no scope, so the
+    /// item is applied through the server's own event path.
     ///
     /// # Errors
     ///
-    /// Returns an error when the item belongs to another scope or emission fails.
+    /// Returns an error when the item belongs to another scope, is not a
+    /// registered entity on a server with no durable node, or emission fails.
     pub fn emit_set<T>(&self, item: &T) -> Result<(), CommandError>
     where
         T: myko_federation::MykoItem,
     {
+        if self.federation.is_none() {
+            return self.emit_set_on_server(item);
+        }
         let scope = self.durable_scope()?;
         if matches!(
             T::SCOPE,
