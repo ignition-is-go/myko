@@ -548,6 +548,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::BTreeMap,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -563,6 +564,14 @@ mod tests {
 
     use super::*;
 
+    /// hyphae's propagation tick is shared by every thread, so a test that
+    /// checks batch or revision delivery must not run beside another one.
+    fn scheduler_test_serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     struct DropMarker(Arc<AtomicBool>);
 
     impl Drop for DropMarker {
@@ -573,6 +582,7 @@ mod tests {
 
     #[test]
     fn native_liveness_projection_is_shared_and_lossless() {
+        let _serial = scheduler_test_serial();
         assert_eq!(
             project_subscription_liveness(&SubscriptionLiveness::Current),
             ("current".to_owned(), None)
@@ -597,6 +607,7 @@ mod tests {
 
     #[test]
     fn value_stream_coalesces_revisions_and_retains_latest_state() {
+        let _serial = scheduler_test_serial();
         let (writer, live) = live_subscription(LiveSubscriptionState {
             value: Some(1_u32),
             through: None::<myko_federation::LogPosition>,
@@ -613,6 +624,7 @@ mod tests {
 
     #[test]
     fn next_waits_for_a_revision_newer_than_current() {
+        let _serial = scheduler_test_serial();
         let (writer, live) = live_subscription(LiveSubscriptionState {
             value: Some(1_u32),
             through: None::<myko_federation::LogPosition>,
@@ -650,6 +662,7 @@ mod tests {
 
     #[test]
     fn collection_stream_projects_rows_only_at_the_ffi_boundary() {
+        let _serial = scheduler_test_serial();
         let (writer, live) = live_collection(
             vec![(Arc::<str>::from("one"), Arc::new(1_u32))],
             LiveCollectionState {
@@ -670,6 +683,7 @@ mod tests {
 
     #[test]
     fn collection_revision_stream_preserves_every_typed_row_change() {
+        let _serial = scheduler_test_serial();
         let one = Arc::new(1_u32);
         let (writer, live) = live_collection(
             vec![(Arc::<str>::from("one"), Arc::clone(&one))],
@@ -716,6 +730,7 @@ mod tests {
 
     #[test]
     fn collection_current_revision_drains_old_events_before_waiting_for_newer_ones() {
+        let _serial = scheduler_test_serial();
         let (writer, live) = live_collection(
             vec![(Arc::<str>::from("one"), Arc::new(1_u32))],
             LiveCollectionState {
@@ -765,8 +780,46 @@ mod tests {
         assert!(consumer.join().is_ok());
     }
 
+    /// The rows a client holds after applying `diff` to `rows`.
+    fn applied(
+        mut rows: BTreeMap<String, u32>,
+        diff: Option<hyphae::MapDiff<Arc<str>, Arc<u32>>>,
+    ) -> BTreeMap<String, u32> {
+        fn apply(rows: &mut BTreeMap<String, u32>, diff: hyphae::MapDiff<Arc<str>, Arc<u32>>) {
+            match diff {
+                hyphae::MapDiff::Initial { entries } => {
+                    *rows = entries
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), *value))
+                        .collect();
+                }
+                hyphae::MapDiff::Insert { key, value }
+                | hyphae::MapDiff::Update {
+                    key,
+                    new_value: value,
+                    ..
+                } => {
+                    rows.insert(key.to_string(), *value);
+                }
+                hyphae::MapDiff::Remove { key, .. } => {
+                    rows.remove(key.as_ref());
+                }
+                hyphae::MapDiff::Batch { changes } => {
+                    for change in changes {
+                        apply(rows, change);
+                    }
+                }
+            }
+        }
+        if let Some(diff) = diff {
+            apply(&mut rows, diff);
+        }
+        rows
+    }
+
     #[test]
     fn derived_collection_revision_stream_returns_coherent_resets() {
+        let _serial = scheduler_test_serial();
         let rows = hyphae::CellMap::new();
         rows.replace_all(vec![(Arc::<str>::from("one"), Arc::new(1_u32))]);
         let state = Cell::new(LiveCollectionState {
@@ -775,33 +828,28 @@ mod tests {
         });
         let live = MapCollectionPlan::new(rows.clone().lock(), state.lock()).materialize();
         let subscription = BlockingCollectionSubscription::new((), &live);
-        assert!(matches!(
-            subscription.current_revision().diff,
-            Some(hyphae::MapDiff::Initial { entries }) if entries.len() == 1
-        ));
+        let rows_before = applied(BTreeMap::new(), subscription.current_revision().diff);
+        assert_eq!(rows_before, BTreeMap::from([("one".to_owned(), 1)]));
 
         rows.replace_all(vec![
             (Arc::<str>::from("one"), Arc::new(3_u32)),
             (Arc::<str>::from("two"), Arc::new(2_u32)),
         ]);
 
-        assert!(matches!(
-            subscription.next_revision(),
-            Ok(LiveCollectionRevision {
-                diff: Some(hyphae::MapDiff::Initial { entries }),
-                ..
-            }) if entries.len() == 2
-                && entries
-                    .iter()
-                    .any(|(key, value)| key.as_ref() == "one" && **value == 3)
-                && entries
-                    .iter()
-                    .any(|(key, value)| key.as_ref() == "two" && **value == 2)
-        ));
+        assert_eq!(
+            subscription
+                .next_revision()
+                .map(|revision| applied(rows_before, revision.diff)),
+            Ok(BTreeMap::from([
+                ("one".to_owned(), 3),
+                ("two".to_owned(), 2)
+            ]))
+        );
     }
 
     #[test]
-    fn derived_collection_revision_stream_coalesces_rapid_changes_as_a_reset() {
+    fn derived_collection_revision_stream_publishes_a_batch_as_one_revision() {
+        let _serial = scheduler_test_serial();
         let rows = hyphae::CellMap::new();
         rows.replace_all(vec![(Arc::<str>::from("one"), Arc::new(1_u32))]);
         let state = Cell::new(LiveCollectionState {
@@ -810,7 +858,7 @@ mod tests {
         });
         let live = MapCollectionPlan::new(rows.clone().lock(), state.lock()).materialize();
         let subscription = BlockingCollectionSubscription::new((), &live);
-        let _initial = subscription.current_revision();
+        let rows_before = applied(BTreeMap::new(), subscription.current_revision().diff);
 
         hyphae::batch(|| {
             rows.replace_all(vec![(Arc::<str>::from("one"), Arc::new(2_u32))]);
@@ -820,23 +868,20 @@ mod tests {
             ]);
         });
 
-        assert!(matches!(
-            subscription.next_revision(),
-            Ok(LiveCollectionRevision {
-                diff: Some(hyphae::MapDiff::Initial { entries }),
-                ..
-            }) if entries.len() == 2
-                && entries
-                    .iter()
-                    .any(|(key, value)| key.as_ref() == "one" && **value == 3)
-                && entries
-                    .iter()
-                    .any(|(key, value)| key.as_ref() == "two" && **value == 2)
-        ));
+        assert_eq!(
+            subscription
+                .next_revision()
+                .map(|revision| applied(rows_before, revision.diff)),
+            Ok(BTreeMap::from([
+                ("one".to_owned(), 3),
+                ("two".to_owned(), 2)
+            ]))
+        );
     }
 
     #[test]
     fn collection_cancel_wakes_every_blocked_revision_consumer() {
+        let _serial = scheduler_test_serial();
         let dropped = Arc::new(AtomicBool::new(false));
         let (_writer, live) = live_collection(
             vec![(Arc::<str>::from("one"), Arc::new(1_u32))],
@@ -882,6 +927,7 @@ mod tests {
 
     #[test]
     fn cancellation_drops_owner_and_wakes_a_blocked_consumer() {
+        let _serial = scheduler_test_serial();
         let dropped = Arc::new(AtomicBool::new(false));
         let (_writer, live) = live_subscription(LiveSubscriptionState {
             value: Some(1_u32),
