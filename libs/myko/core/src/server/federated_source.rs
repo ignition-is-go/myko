@@ -3,7 +3,8 @@
 use std::{
     any::{Any, TypeId},
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 use hyphae::{Cell, CellImmutable, CellMap, CellMutable, Gettable as _, MapDiff, Mutable as _};
@@ -273,7 +274,7 @@ pub struct FederatedMapSource {
     rows: FilteredCellMap,
     snapshots: Arc<dyn Any + Send + Sync>,
     revision: Cell<MapRevision, CellImmutable>,
-    published: Arc<Mutex<MapRevision>>,
+    published: Arc<PublishedRevision>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -325,7 +326,7 @@ impl FederatedMapSource {
         };
         let revision_writer =
             Cell::new(initial_revision.clone()).with_name("myko.federated.revision");
-        let published = Arc::new(Mutex::new(initial_revision));
+        let published = Arc::new(PublishedRevision::new(initial_revision));
         let published_for_task = Arc::clone(&published);
         let rows = rows_writer.clone().lock();
         let revision = revision_writer.clone().lock();
@@ -351,9 +352,7 @@ impl FederatedMapSource {
                                 liveness: update.liveness,
                             });
                         });
-                        *published_for_task
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                        published_for_task.publish(next);
                     }
                     Err(error) => {
                         driver.invalidate(error.to_string());
@@ -367,9 +366,7 @@ impl FederatedMapSource {
                             },
                         };
                         revision_writer.set(invalid.clone());
-                        *published_for_task
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = invalid;
+                        published_for_task.publish(invalid);
                         return;
                     }
                 }
@@ -447,8 +444,57 @@ struct SourcedSourceKey {
     selection: ScopeSelection,
 }
 
+/// Longest a new open waits for a cached source to reach the local cut.
+const SOURCE_CATCH_UP_LIMIT: Duration = Duration::from_secs(5);
+
+/// The last revision a source's task published, with a signal for each advance.
+struct PublishedRevision {
+    revision: Mutex<MapRevision>,
+    advanced: Condvar,
+}
+
+impl PublishedRevision {
+    const fn new(revision: MapRevision) -> Self {
+        Self {
+            revision: Mutex::new(revision),
+            advanced: Condvar::new(),
+        }
+    }
+
+    fn current(&self) -> MapRevision {
+        self.revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn publish(&self, revision: MapRevision) {
+        *self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = revision;
+        self.advanced.notify_all();
+    }
+
+    /// Waits until the frontier reaches `cut`, the source stops, or `limit` passes.
+    fn await_frontier(&self, cut: Option<LogPosition>, limit: Duration) {
+        let Some(cut) = cut else { return };
+        let revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _waited = self
+            .advanced
+            .wait_timeout_while(revision, limit, |revision| {
+                !matches!(revision.liveness, SubscriptionLiveness::Invalid { .. })
+                    && revision.frontier.is_none_or(|frontier| frontier < cut)
+            });
+    }
+}
+
 struct DedicatedExecutor {
     handle: tokio::runtime::Handle,
+    thread_id: std::thread::ThreadId,
     shutdown: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -478,6 +524,7 @@ impl DedicatedExecutor {
         match ready_rx.recv() {
             Ok(Ok(handle)) => Ok(Self {
                 handle,
+                thread_id: thread.thread().id(),
                 shutdown: Mutex::new(Some(shutdown_tx)),
                 thread: Mutex::new(Some(thread)),
             }),
@@ -492,6 +539,12 @@ impl DedicatedExecutor {
                 ))
             }
         }
+    }
+}
+
+impl DedicatedExecutor {
+    fn is_current_thread(&self) -> bool {
+        std::thread::current().id() == self.thread_id
     }
 }
 
@@ -569,8 +622,22 @@ impl FederatedRuntime {
             .sources
             .lock()
             .map_err(|_| "federated source cache is poisoned".to_owned())?;
-        if let Some(source) = sources.get(&key) {
-            return Ok(Arc::clone(source));
+        if let Some(source) = sources.get(&key).map(Arc::clone) {
+            drop(sources);
+            // The source applies new history on the executor thread, so it can
+            // trail a save that already completed. Wait for it to consume the
+            // local cut so a new open sees that save, except on the executor
+            // thread itself, which is the one that must make the progress.
+            if !self.executor.is_current_thread() {
+                let local_cut = self
+                    .node
+                    .local_history_cut()
+                    .map_err(|error| error.to_string())?;
+                source
+                    .published
+                    .await_frontier(local_cut, SOURCE_CATCH_UP_LIMIT);
+            }
+            return Ok(source);
         }
         let source = Arc::new(FederatedMapSource::start::<T>(
             &self.node,
@@ -685,11 +752,7 @@ impl FederatedRuntime {
             .filter(|(key, _)| key.source_node == source_node && key.scope_id.as_ref() == scope_id)
         {
             matched = true;
-            let revision = source
-                .published
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
+            let revision = source.published.current();
             let reached_frontier = match frontier {
                 None => true,
                 Some(required) => revision.frontier.is_some_and(|current| current >= required),
