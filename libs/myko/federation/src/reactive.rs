@@ -346,16 +346,62 @@ where
         >::new())));
         let bootstrap_for_callback = Arc::clone(&bootstrap);
         let writer_for_callback = writer.clone();
-        let guard = publication.subscribe(move |signal| {
-            let Signal::Value(publication) = signal else {
+        // `publication` sees every diff, including several from one hyphae
+        // batch. `unapplied` keeps each one until it is applied, and the
+        // coalesced `settled` cell reads it once per batch, so downstream sees
+        // the batch as one change.
+        type Unapplied<T, C, K> = Arc<Vec<LivePublication<LiveCollectionRevision<T, C, K>>>>;
+        let applied_for_log = Arc::clone(&applied);
+        let unapplied = hyphae::scheduler::no_coalesce(|| {
+            publication
+                .clone()
+                .scan(
+                    Unapplied::<T, C, K>::default(),
+                    move |log: &Unapplied<T, C, K>, publication| {
+                        let floor = applied_for_log.load(Ordering::Acquire);
+                        let mut next = log
+                            .iter()
+                            .filter(|queued| queued.sequence > floor)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        next.push(publication.clone());
+                        Arc::new(next)
+                    },
+                )
+                .materialize()
+        })
+        .with_name("myko.live_collection.plan.unapplied");
+        let settled = unapplied
+            .map(|log| log.clone())
+            .materialize()
+            .with_name("myko.live_collection.plan.settled");
+        let guard = settled.subscribe(move |signal| {
+            let Signal::Value(log) = signal else {
                 return;
             };
             let mut bootstrap = bootstrap_for_callback.lock();
             if let Some(queued) = bootstrap.as_mut() {
-                queued.push(publication.as_ref().clone());
+                for publication in log.iter() {
+                    if !queued
+                        .iter()
+                        .any(|existing| existing.sequence == publication.sequence)
+                    {
+                        queued.push(publication.clone());
+                    }
+                }
                 return;
             }
             drop(bootstrap);
+            let floor = applied_for_callback.load(Ordering::Acquire);
+            let Some(publication) = merge_publications(
+                log.iter()
+                    .filter(|queued| queued.sequence > floor)
+                    .cloned()
+                    .collect(),
+            ) else {
+                return;
+            };
+            let publication = &publication;
             apply_plan_publication(
                 &writer_for_callback,
                 &source_rows_for_callback,
@@ -389,6 +435,49 @@ where
         output.revision.own(guard);
         output
     }
+}
+
+/// Folds the publications of one settled batch into one, in sequence order.
+///
+/// The latest state wins. Diffs are kept in order: one stays as it is, several
+/// become one `MapDiff::Batch`, and an `Initial` reset discards the diffs
+/// before it.
+fn merge_publications<T, C, K>(
+    mut publications: Vec<LivePublication<LiveCollectionRevision<T, C, K>>>,
+) -> Option<LivePublication<LiveCollectionRevision<T, C, K>>>
+where
+    T: hyphae::CellValue,
+    C: hyphae::CellValue,
+    K: hyphae::CellValue + std::hash::Hash + Eq,
+{
+    publications.sort_by_key(|publication| publication.sequence);
+    let last = publications.pop()?;
+    if publications.is_empty() {
+        return Some(last);
+    }
+    let mut changes = Vec::new();
+    for diff in publications
+        .into_iter()
+        .filter_map(|publication| publication.state.diff)
+        .chain(last.state.diff.clone())
+    {
+        if matches!(diff, MapDiff::Initial { .. }) {
+            changes.clear();
+        }
+        changes.push(diff);
+    }
+    let diff = match changes.len() {
+        0 => None,
+        1 => changes.pop(),
+        _ => Some(MapDiff::Batch { changes }),
+    };
+    Some(LivePublication {
+        sequence: last.sequence,
+        state: LiveCollectionRevision {
+            diff,
+            state: last.state.state,
+        },
+    })
 }
 
 fn apply_plan_publication<T, C, K>(
