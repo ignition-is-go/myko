@@ -32,20 +32,111 @@ use uuid::Uuid;
 
 use crate::entities::client::ClientId;
 
-/// How a view or report cache is partitioned across request callers.
+/// What a cached view or report may learn about the caller that builds it.
 ///
-/// Handlers that read [`RequestContext::client_id`] must use
-/// [`Self::PerClient`](RequestCacheScope::PerClient), because their reactive
-/// graph captures the caller that first materializes it. Transaction IDs are
-/// intentionally excluded: they correlate a request but do not change the
-/// graph a caller should share.
+/// A cached computation is built once and then served to every caller whose
+/// cache key matches. The scope fixes both halves together: the caller state
+/// installed in the [`RequestContext`] the handler receives, and the caller
+/// part of the cache key. Whatever a handler can read about its caller is
+/// therefore in its key. Transaction IDs, lineage and timestamps are request
+/// metadata and stay those of the caller that built the entry.
+///
+/// Authorization to subscribe is a separate, per-caller decision made by the
+/// transport for every subscription. A scope never grants access.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RequestCacheScope {
-    /// One graph is shared by every caller with identical operation parameters.
+    /// One graph for every caller with identical operation parameters.
+    ///
+    /// The handler receives [`myko_auth::AuthSession::withheld`] and
+    /// [`WITHHELD_CLIENT_ID`], so a handler that consults its caller is
+    /// denied instead of answering for whoever built the entry.
     #[default]
     Shared,
-    /// One graph per client identity, with internal/server callers in their own scope.
+    /// One graph per principal and effective permission revision.
+    ///
+    /// The handler receives
+    /// [`AuthSession::principal_scope`](myko_auth::AuthSession::principal_scope)
+    /// of the caller and [`WITHHELD_CLIENT_ID`]. Use it when the result
+    /// depends on who the caller is or on what the caller may do.
+    PerPrincipal,
+    /// One graph per connection. The handler receives the caller's request unchanged.
     PerClient,
+}
+
+/// The client ID of a computation that is not scoped to one connection.
+///
+/// It matches no connection, so a lookup or comparison against it finds
+/// nothing. `None` is not used for this because it means a trusted internal caller.
+pub const WITHHELD_CLIENT_ID: &str = "withheld-caller";
+
+/// The caller state one cached computation may observe.
+///
+/// The cache key and the handler's request are both derived from this value
+/// and from nothing else about the caller, which is what keeps a handler from
+/// reading caller state its key does not cover.
+pub(crate) struct CallerScope {
+    auth: Option<myko_auth::AuthSession>,
+    client_id: Option<ClientId>,
+}
+
+impl CallerScope {
+    pub(crate) fn of(request: &RequestContext, scope: RequestCacheScope) -> Self {
+        let withheld_client = || Some(ClientId::from(Arc::<str>::from(WITHHELD_CLIENT_ID)));
+        match scope {
+            RequestCacheScope::Shared => Self {
+                auth: Some(myko_auth::AuthSession::withheld()),
+                client_id: withheld_client(),
+            },
+            RequestCacheScope::PerPrincipal => Self {
+                auth: request
+                    .auth
+                    .as_ref()
+                    .map(myko_auth::AuthSession::principal_scope),
+                client_id: withheld_client(),
+            },
+            RequestCacheScope::PerClient => Self {
+                auth: request.auth.clone(),
+                client_id: request.client_id.clone(),
+            },
+        }
+    }
+
+    /// The caller part of a cache key: empty when nothing about the caller
+    /// is observable, otherwise an unambiguous rendering of both fields.
+    pub(crate) fn cache_partition(&self) -> String {
+        let auth = self.auth.as_ref().map(myko_auth::AuthSession::id);
+        let client_id = self.client_id.as_deref();
+        if auth == Some(myko_auth::AuthSession::withheld().id())
+            && client_id == Some(WITHHELD_CLIENT_ID)
+        {
+            return String::new();
+        }
+        format!(":client:{client_id:?}:auth:{auth:?}")
+    }
+
+    /// The request a handler built under this scope receives.
+    pub(crate) fn request(&self, source: Arc<RequestContext>) -> Arc<RequestContext> {
+        // Exhaustive on purpose: a new request field must be classified here
+        // as caller state or as metadata before this compiles.
+        let RequestContext {
+            auth: _,
+            client_id: _,
+            tx,
+            lineage,
+            host_id,
+            created_at,
+            windback,
+        } = Arc::unwrap_or_clone(source);
+        Arc::new(RequestContext {
+            auth: self.auth.clone(),
+            tx,
+            client_id: self.client_id.clone(),
+            lineage,
+            host_id,
+            created_at,
+            windback,
+        })
+    }
 }
 
 /// Context that propagates through request processing.

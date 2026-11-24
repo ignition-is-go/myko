@@ -150,11 +150,13 @@ impl Replaying for ReportContext {}
 /// }
 /// ```
 pub trait ReportHandler: Sized {
-    /// Select cache partitioning for this report.
+    /// Select what `compute` may learn about its caller.
     ///
-    /// Override this with [`RequestCacheScope::PerClient`] when `compute`
-    /// reads request-scoped caller identity. The default preserves shared
-    /// materialization for context-free reports.
+    /// The default shares one graph between all callers and withholds the
+    /// caller, so reading `ctx.req.auth`, `user_id()` or `client_id()` there
+    /// is denied. Declare [`RequestCacheScope::PerPrincipal`] when the result
+    /// depends on the caller's identity or permissions, and
+    /// [`RequestCacheScope::PerClient`] when it depends on the connection.
     #[must_use]
     fn request_cache_scope() -> RequestCacheScope {
         RequestCacheScope::Shared

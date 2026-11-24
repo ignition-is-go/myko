@@ -47,7 +47,7 @@ use crate::{
         QueryRequest, QueryTestContext,
     },
     report::{ReportContext, ReportHandler, ReportId},
-    request::{RequestCacheScope, RequestContext},
+    request::{CallerScope, RequestCacheScope, RequestContext},
     search::SearchIndex,
     store::StoreRegistry,
     view::{FilteredViewCellMap, TypedViewCellMap, ViewFactory},
@@ -462,49 +462,26 @@ impl MykoServerContext {
         }
     }
 
+    /// The key of a cached computation. `caller` is everything the
+    /// computation may observe about who asked, so the key covers it.
     fn cache_key<T: CacheKey>(
         kind: &str,
         id: &str,
         params: &T,
         request: &RequestContext,
-    ) -> String {
-        Self::cache_key_with_scope(kind, id, params, request, RequestCacheScope::Shared)
-    }
-
-    fn cache_key_with_scope<T: CacheKey>(
-        kind: &str,
-        id: &str,
-        params: &T,
-        request: &RequestContext,
-        scope: RequestCacheScope,
+        caller: &CallerScope,
     ) -> String {
         let payload_hash = params.cache_key_hash();
-        if let Some(auth) = &request.auth {
-            return format!(
-                "{}:{kind}:{id}:{payload_hash:016x}:auth:{}",
-                request.host_id,
-                auth.id()
-            );
-        }
-        match scope {
-            RequestCacheScope::Shared => {
-                format!("{}:{kind}:{id}:{payload_hash:016x}", request.host_id)
-            }
-            RequestCacheScope::PerClient => request.client_id.as_deref().map_or_else(
-                || {
-                    format!(
-                        "{}:{kind}:{id}:{payload_hash:016x}:request-server",
-                        request.host_id
-                    )
-                },
-                |client_id| {
-                    format!(
-                        "{}:{kind}:{id}:{payload_hash:016x}:request-client:{client_id}",
-                        request.host_id
-                    )
-                },
-            ),
-        }
+        let host_id = request.host_id;
+        let partition = caller.cache_partition();
+        request.windback.as_deref().map_or_else(
+            || format!("{host_id}:{kind}:{id}:{payload_hash:016x}{partition}"),
+            |windback| {
+                format!(
+                    "{host_id}:{kind}:{id}:{payload_hash:016x}{partition}:windback:{windback:?}"
+                )
+            },
+        )
     }
 
     /// Get the search index.
@@ -2723,7 +2700,7 @@ impl MykoServerContext {
             + Sync
             + 'static,
     {
-        let key = Self::cache_key("query", Q::query_id_static().as_ref(), &query, &request);
+        let key = Self::query_cache_key(&query, &request);
         // Hold the untyped map alive so the weak ref in the cache entry stays valid.
         let untyped = self.query_map_untyped(query, request);
         Self::typed_projection(&self.query_cache, &key, &untyped, |source| {
@@ -2782,7 +2759,7 @@ impl MykoServerContext {
         Q::Item:
             Eventable + WithId + DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        let key = Self::cache_key("query", Q::query_id_static().as_ref(), &query, &request);
+        let key = Self::query_cache_key(&query, &request);
         let untyped = self.query_map_untyped(query, request);
         Self::typed_projection(&self.query_cache, &key, &untyped, |source| {
             typed_map_arc_from_any_item(source, "MykoServerContext::query_map_by_str")
@@ -2812,8 +2789,17 @@ impl MykoServerContext {
         Q: QueryFactory + QueryHandler + QueryParams + Clone + Send + Sync + 'static,
         Q::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        let key = Self::cache_key("query", Q::query_id_static().as_ref(), &query, &request);
+        // Queries declare no scope, so a cached query never observes its caller.
+        let caller = CallerScope::of(&request, RequestCacheScope::Shared);
+        let key = Self::cache_key(
+            "query",
+            Q::query_id_static().as_ref(),
+            &query,
+            &request,
+            &caller,
+        );
         self.compute_or_cache(&key, &self.query_cache, || {
+            let request = caller.request(request);
             let query_req = QueryRequest::with_tx(query, request.tx.clone());
             let any_query: Arc<dyn crate::query::AnyQuery> = Arc::new(query_req);
             Q::cell_factory(
@@ -2831,6 +2817,16 @@ impl MykoServerContext {
                 CellMap::new().lock()
             })
         })
+    }
+
+    fn query_cache_key<Q: QueryParams>(query: &Q, request: &RequestContext) -> String {
+        Self::cache_key(
+            "query",
+            Q::query_id_static().as_ref(),
+            query,
+            request,
+            &CallerScope::of(request, RequestCacheScope::Shared),
+        )
     }
 
     /// Fast-path lookup shared by the query and view untyped-map caches:
@@ -2933,14 +2929,16 @@ impl MykoServerContext {
         V: ViewFactory + Clone + Send + Sync + 'static,
         V::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        let key = Self::cache_key_with_scope(
+        let caller = CallerScope::of(&request, V::request_cache_scope());
+        let key = Self::cache_key(
             "view",
             V::view_id_static().as_ref(),
             &view,
             &request,
-            V::request_cache_scope(),
+            &caller,
         );
         self.compute_or_cache(&key, &self.view_cache, || {
+            let request = caller.request(request);
             let view_req = crate::view::ViewRequest::with_tx(view, request.tx.clone());
             let any_view: Arc<dyn crate::view::AnyView> = Arc::new(view_req);
             V::cell_factory(
@@ -2966,12 +2964,12 @@ impl MykoServerContext {
         V: ViewFactory + Clone + Send + Sync + 'static,
         V::Item: DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
-        let key = Self::cache_key_with_scope(
+        let key = Self::cache_key(
             "view",
             V::view_id_static().as_ref(),
             &view,
             &request,
-            V::request_cache_scope(),
+            &CallerScope::of(&request, V::request_cache_scope()),
         );
         let untyped = self.view_map_untyped(view, request);
         if let Some(entry) = self.view_cache.get(&key)
@@ -3067,12 +3065,13 @@ impl MykoServerContext {
     where
         R: ReportHandler + ReportId + CacheKey + Clone + serde::Serialize + 'static,
     {
-        let key = Self::cache_key_with_scope(
+        let caller = CallerScope::of(&request, R::request_cache_scope());
+        let key = Self::cache_key(
             "report",
             report.report_id().as_ref(),
             &report,
             &request,
-            R::request_cache_scope(),
+            &caller,
         );
         let report_id = report.report_id();
 
@@ -3131,7 +3130,7 @@ impl MykoServerContext {
         // cache-miss materialization, not a per-subscriber-update hot path.
         let _span = tracing::trace_span!("myko.report", report = report_id.as_ref()).entered();
         crate::server::dispatch_metrics::record_report(report_id.as_ref(), request.origin());
-        let nested_ctx = ReportContext::new(request, Arc::new(self.clone()));
+        let nested_ctx = ReportContext::new(caller.request(request), Arc::new(self.clone()));
         // The trait returns `impl Pipeline<...>`; materialize once here so the
         // cache and downstream consumers get a concrete `Cell`. This is the only
         // materialization per report, regardless of how deep the inner chain is.
@@ -4459,6 +4458,180 @@ mod tests {
             "internal callers need their own cache scope"
         );
         assert_eq!(server.get().windback, None);
+    }
+
+    struct AllowAll;
+    impl myko_auth::Authorizer for AllowAll {
+        fn authorize(
+            &self,
+            _: &myko_auth::AuthenticatedIdentity,
+            _: myko_auth::AuthorizationRequest<'_>,
+        ) -> Result<(), myko_auth::AuthError> {
+            Ok(())
+        }
+    }
+
+    fn authenticated_request(
+        host_id: Uuid,
+        subject: &str,
+        client_id: &str,
+    ) -> Arc<crate::request::RequestContext> {
+        let session = myko_auth::AuthSession::new(
+            myko_auth::AuthenticatedIdentity {
+                user_id: None,
+                principal: myko_auth::Principal {
+                    issuer: "test".into(),
+                    subject: subject.into(),
+                    kind: myko_auth::PrincipalKind::User,
+                },
+                client_id: None,
+                scopes: Vec::new(),
+                delegation: Vec::new(),
+                claims: serde_json::Value::Null,
+                expires_at: std::time::SystemTime::now()
+                    .checked_add(std::time::Duration::from_mins(1))
+                    .unwrap_or_else(std::time::SystemTime::now),
+            },
+            Arc::new(AllowAll),
+        );
+        Arc::new(
+            crate::request::RequestContext::from_client(
+                Arc::<str>::from("tx"),
+                Arc::<str>::from(client_id),
+                host_id,
+            )
+            .with_auth(Some(session)),
+        )
+    }
+
+    fn observed_caller(request: &crate::request::RequestContext) -> Arc<str> {
+        let session = request
+            .auth
+            .as_ref()
+            .map_or("no session", |session| match session.check() {
+                Ok(()) => "a valid session",
+                Err(_) => "a refused session",
+            });
+        Arc::from(format!(
+            "{session} on {}",
+            request.client_id.as_deref().unwrap_or("no client")
+        ))
+    }
+
+    #[crate::myko_view(crate::entities::client::Client)]
+    struct UndeclaredCallerView {}
+
+    impl crate::view::ViewHandler for UndeclaredCallerView {
+        fn build_cell(
+            ctx: crate::view::ViewBuildArgs<Self>,
+        ) -> impl crate::hyphae::MapQuery<Key = Arc<str>, Value = Arc<Self::Item>> {
+            use crate::entities::{client::ClientId, server::ServerId};
+
+            let caller = observed_caller(&ctx.view_context.view_context.req);
+            let rows = crate::hyphae::CellMap::new();
+            rows.insert(
+                caller.clone(),
+                Arc::new(crate::entities::client::Client {
+                    id: ClientId::from(caller),
+                    server_id: ServerId::from(Arc::<str>::from("server")),
+                    address: None,
+                    windback: None,
+                }),
+            );
+            rows.lock()
+        }
+    }
+
+    #[crate::myko_query(crate::entities::client::Client)]
+    struct ClientsVisibleToCaller {}
+
+    impl crate::query::QueryHandler for ClientsVisibleToCaller {
+        fn test_entity(ctx: crate::query::QueryTestContext<Self>) -> bool {
+            ctx.query_context
+                .req
+                .auth
+                .as_ref()
+                .is_some_and(|session| session.check().is_ok())
+        }
+    }
+
+    #[test]
+    fn default_scope_withholds_the_caller_from_cached_views_and_queries() {
+        use crate::entities::{
+            client::{Client, ClientId},
+            server::ServerId,
+        };
+
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        let client: Arc<dyn AnyItem> = Arc::new(Client {
+            id: ClientId::from(Arc::<str>::from("client-a")),
+            server_id: ServerId::from(Arc::<str>::from("server")),
+            address: None,
+            windback: None,
+        });
+        ctx.registry
+            .get_or_create(Client::ENTITY_NAME_STATIC)
+            .insert(Arc::<str>::from("client-a"), client);
+        let alice = authenticated_request(ctx.host_id, "alice", "client-a");
+        let bob = authenticated_request(ctx.host_id, "bob", "client-b");
+        let internal = request_for(ctx.host_id, "tx-server", None);
+
+        for request in [&alice, &bob, &internal] {
+            let view = ctx.view(UndeclaredCallerView {}, request.clone());
+            assert_eq!(
+                view.snapshot()
+                    .into_iter()
+                    .map(|(key, _)| key.to_string())
+                    .collect::<Vec<_>>(),
+                ["a refused session on withheld-caller"]
+            );
+            assert!(
+                ctx.query_map_by_str(ClientsVisibleToCaller {}, request.clone())
+                    .snapshot()
+                    .is_empty()
+            );
+        }
+        assert_eq!((ctx.view_cache_len(), ctx.query_cache_len()), (1, 1));
+    }
+
+    #[test]
+    fn connection_scope_keeps_authenticated_connections_apart() {
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        let first = authenticated_request(ctx.host_id, "alice", "client-a");
+        let second = authenticated_request(ctx.host_id, "alice", "client-a");
+        for request in [&first, &second, &first] {
+            let view = ctx.view(CallerScopedClientView {}, request.clone());
+            assert!(view.get_value(&Arc::<str>::from("client-a")).is_some());
+        }
+        assert_eq!(
+            ctx.view_cache_len(),
+            2,
+            "two sessions never share a connection-scoped entry"
+        );
+    }
+
+    #[test]
+    fn windback_requests_do_not_share_with_live_ones() {
+        use crate::entities::client::{ClientId, ClientStatus};
+
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        let report = ClientStatus {
+            client_id: ClientId::from(Arc::<str>::from("unconnected-client")),
+        };
+        let live = request_for(ctx.host_id, "tx-live", Some("client-a"));
+        let wound_back = Arc::new(crate::request::RequestContext::from_client_with_windback(
+            Arc::<str>::from("tx-then"),
+            Arc::<str>::from("client-a"),
+            ctx.host_id,
+            Some(Arc::<str>::from("2026-01-01T00:00:00Z")),
+        ));
+        let _live = ctx.report(report.clone(), live);
+        let _then = ctx.report(report.clone(), wound_back.clone());
+        let _then_again = ctx.report(report, wound_back);
+        assert_eq!(ctx.report_cache_len(), 2);
     }
 
     #[test]

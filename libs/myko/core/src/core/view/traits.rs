@@ -39,11 +39,15 @@ pub struct ViewBuildArgs<TView: ViewItemType> {
 /// `format!("{sort_field}\x1F{unique_id}")` where `\x1F` (Unit Separator) sorts
 /// before all printable characters.
 pub trait ViewHandler: ViewItemType + Sized {
-    /// Select cache partitioning for this view.
+    /// Select what `build_cell` may learn about its caller when another
+    /// handler reads this view through the shared cache.
     ///
-    /// Override this with [`RequestCacheScope::PerClient`] when `build_cell`
-    /// reads request-scoped caller identity. The default preserves shared
-    /// materialization for context-free views.
+    /// The default shares one graph between all callers and withholds the
+    /// caller, so reading the caller's session or client ID there is denied.
+    /// Declare [`RequestCacheScope::PerPrincipal`] when the rows depend on the
+    /// caller's identity or permissions, and [`RequestCacheScope::PerClient`]
+    /// when they depend on the connection. A direct subscription is built per
+    /// subscription and always receives the subscriber's own request.
     #[must_use]
     fn request_cache_scope() -> RequestCacheScope {
         RequestCacheScope::Shared

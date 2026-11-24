@@ -273,6 +273,11 @@ pub struct EventsForTransaction {
 impl ReportHandler for EventsForTransaction {
     type Output = Result<Vec<crate::wire::MEvent>, String>;
 
+    // The result is restricted to the transaction's author.
+    fn request_cache_scope() -> crate::request::RequestCacheScope {
+        crate::request::RequestCacheScope::PerPrincipal
+    }
+
     fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
         Cell::new(Arc::new(super::undo::own_history(
             &ctx,
