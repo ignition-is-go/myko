@@ -330,11 +330,11 @@ fn custom_policy_reports_unsupported_without_dumping_a_fictional_policy() {
     assert!(structure.document.is_none() && structure.entities.is_empty());
     assert_eq!(
         GetPermissionStructure::request_cache_scope(),
-        RequestCacheScope::PerClient
+        RequestCacheScope::PerPrincipal
     );
     assert_eq!(
         InspectPermissionPrincipal::request_cache_scope(),
-        RequestCacheScope::PerClient
+        RequestCacheScope::PerPrincipal
     );
 }
 
