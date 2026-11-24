@@ -10,6 +10,7 @@ use syn::{
 pub struct Changes {
     pub set: bool,
     pub delete: bool,
+    pub dedupe_set: bool,
 }
 impl Parse for Changes {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
@@ -18,30 +19,41 @@ impl Parse for Changes {
             return Err(input.error("select SET, DEL, or both"));
         }
         let mut changes = Self::default();
-        for operation in operations {
+        for operation in &operations {
             match operation.to_string().as_str() {
                 "SET" if !changes.set => changes.set = true,
                 "DEL" if !changes.delete => changes.delete = true,
+                "dedupe" if !changes.dedupe_set => changes.dedupe_set = true,
                 _ => {
                     return Err(syn::Error::new_spanned(
                         operation,
-                        "expected distinct SET or DEL",
+                        "expected distinct SET, DEL, or dedupe",
                     ));
                 }
             }
+        }
+        if changes.dedupe_set && !changes.set {
+            return Err(syn::Error::new_spanned(
+                operations,
+                "dedupe applies to SET; declare SET as well",
+            ));
         }
         Ok(changes)
     }
 }
 
 pub fn registration(name: &Ident, krate: &Path, changes: Changes) -> TokenStream {
-    let Changes { set, delete } = changes;
+    let Changes {
+        set,
+        delete,
+        dedupe_set,
+    } = changes;
     quote! {
         #[cfg(not(target_arch = "wasm32"))]
         #krate::submit! {
             #krate::auth::client_events::ExternalEventRegistration {
                 entity_type: <#name as #krate::item::Eventable>::ENTITY_NAME_STATIC,
-                set: #set, delete: #delete,
+                set: #set, delete: #delete, dedupe_set: #dedupe_set,
             }
         }
     }
@@ -85,13 +97,18 @@ mod tests {
         let delete: Changes = syn::parse_quote!(DEL);
         assert!(!delete.set && delete.delete);
         let both: Changes = syn::parse_quote!(DEL, SET);
-        assert!(both.set && both.delete);
+        assert!(both.set && both.delete && !both.dedupe_set);
+        let deduped: Changes = syn::parse_quote!(SET, dedupe);
+        assert!(deduped.set && deduped.dedupe_set);
         for invalid in [
             quote!(),
             quote!(set),
             quote!(ALL),
             quote!(SET, SET),
             quote!(DEL, DEL),
+            quote!(dedupe),
+            quote!(DEL, dedupe),
+            quote!(SET, dedupe, dedupe),
         ] {
             assert!(syn::parse2::<Changes>(invalid).is_err());
         }

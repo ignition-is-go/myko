@@ -64,8 +64,12 @@ type AnyItemArc = Arc<dyn AnyItem>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// A command handler / server module emitting a new mutation here (also a
-    /// client event ingested over the WebSocket). Cascades and produces.
+    /// Cascades and produces.
     Local,
+    /// A raw client event ingested over the wire. Behaves as `Local`, except
+    /// that entities declared `#[myko_external(SET, dedupe)]` let the durable
+    /// backend drop a SET already at the head of its log.
+    External,
     /// A structural relationship product — a consequence of another mutation
     /// that must itself enforce relationships transitively.
     Cascade,
@@ -94,7 +98,7 @@ impl Origin {
     /// a cascade-deleted child cannot resurrect its already-removed parent.
     const fn should_cascade(self, _change: MEventType) -> bool {
         match self {
-            Self::Local | Self::Cascade => true,
+            Self::Local | Self::External | Self::Cascade => true,
             Self::RelationshipFixup | Self::Transient => false,
         }
     }
@@ -1025,7 +1029,7 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn apply_events_immediate(&self, events: Vec<MEvent>) -> Result<usize, PersistError> {
-        self.apply_event_batch_immediate(events)
+        self.apply_raw_events(events, Origin::Local)
     }
 
     ///
@@ -1068,6 +1072,10 @@ impl MykoServerContext {
     }
 
     fn apply_event_batch_immediate(&self, events: Vec<MEvent>) -> Result<usize, PersistError> {
+        self.apply_raw_events(events, Origin::External)
+    }
+
+    fn apply_raw_events(&self, events: Vec<MEvent>, origin: Origin) -> Result<usize, PersistError> {
         if events.is_empty() {
             return Ok(0);
         }
@@ -1111,13 +1119,13 @@ impl MykoServerContext {
             self.submit_mutation_mode(
                 set_items.clone(),
                 MEventType::SET,
-                Origin::Local,
+                origin,
                 EdgeApplyMode::Import,
             )?;
             self.submit_mutation_mode(
                 del_items.clone(),
                 MEventType::DEL,
-                Origin::Local,
+                origin,
                 EdgeApplyMode::Import,
             )?;
             Ok(())
@@ -1964,7 +1972,7 @@ impl MykoServerContext {
                     .map_err(|error| Self::graph_error(item.as_ref(), error))?;
             }
             let persist_result = if origin.should_produce() {
-                self.persist_mutation(&item, change, old.as_ref())
+                self.persist_mutation(&item, change, old.as_ref(), origin)
             } else {
                 Ok(())
             };
@@ -2172,6 +2180,7 @@ impl MykoServerContext {
                                 old_by_key
                                     .get(&(item.entity_type(), item.id()))
                                     .and_then(Option::as_ref),
+                                origin,
                             )?;
                         }
                     }
@@ -2378,6 +2387,7 @@ impl MykoServerContext {
                         old_by_key
                             .get(&(item.entity_type(), item.id()))
                             .and_then(Option::as_ref),
+                        origin,
                     )?;
                 }
             }
@@ -2397,6 +2407,7 @@ impl MykoServerContext {
                         old_by_key
                             .get(&(item.entity_type(), item.id()))
                             .and_then(Option::as_ref),
+                        origin,
                     )?;
                 }
             }
@@ -2618,6 +2629,7 @@ impl MykoServerContext {
         item: &Arc<dyn AnyItem>,
         change: MEventType,
         old: Option<&Arc<dyn AnyItem>>,
+        origin: Origin,
     ) -> Result<(), PersistError> {
         let Some(backend) = self.persisters.resolve(item.entity_type()) else {
             return Ok(());
@@ -2629,6 +2641,13 @@ impl MykoServerContext {
             MEventType::DEL => MEvent::del_from_any(item, &self.host_id_str),
         };
         let record = self.event_record(event);
+        if origin == Origin::External
+            && change == MEventType::SET
+            && record.provenance.is_none()
+            && myko_auth::client_events::dedupes_set(item.entity_type())
+        {
+            return backend.persist_unless_head(record);
+        }
         let preview = (backend.wants_undo_preview()
             && crate::item::is_undoable_entity(item.entity_type())
             && record

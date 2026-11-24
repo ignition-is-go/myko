@@ -43,6 +43,8 @@ pub struct PersistHealth {
     pub queued: AtomicU64,
     /// Lifetime count of successfully persisted events.
     pub total_persisted: AtomicU64,
+    /// Lifetime count of events dropped because they already headed the log.
+    pub total_skipped_unchanged: AtomicU64,
     /// Lifetime count of failed persist attempts.
     pub total_errors: AtomicU64,
     /// Consecutive failures since last success (resets to 0 on success).
@@ -60,6 +62,7 @@ impl Default for PersistHealth {
         Self {
             queued: AtomicU64::new(0),
             total_persisted: AtomicU64::new(0),
+            total_skipped_unchanged: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
             consecutive_errors: AtomicU64::new(0),
             last_error: std::sync::RwLock::new(None),
@@ -95,6 +98,13 @@ impl PersistHealth {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+    }
+
+    /// Record queued events that were not written because the log already held them.
+    pub fn record_skipped_unchanged(&self, count: u64) {
+        self.queued.fetch_sub(count, Ordering::Relaxed);
+        self.total_skipped_unchanged
+            .fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn record_error(&self, msg: String) {
@@ -180,6 +190,16 @@ pub trait Persister: Send + Sync + 'static {
     /// Returns an error when persistence cannot be queued.
     fn persist_record(&self, record: super::EventRecord) -> Result<(), PersistError> {
         self.persist(record.event)
+    }
+
+    /// Persist a provenance-free SET unless the log's latest event for the item
+    /// is already a provenance-free SET of an identical item from the same
+    /// source. Backends that cannot decide that against their log persist.
+    ///
+    /// # Errors
+    /// Returns the same queue errors as `persist_record`.
+    fn persist_unless_head(&self, record: super::EventRecord) -> Result<(), PersistError> {
+        self.persist_record(record)
     }
 
     /// Whether this backend consumes transient field-diff previews.

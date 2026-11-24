@@ -1,5 +1,5 @@
 inventory::submit! {
-    crate::client_events::ExternalEventRegistration { entity_type: "PublicEntity", set: true, delete: true }
+    crate::client_events::ExternalEventRegistration { entity_type: "PublicEntity", set: true, delete: true, dedupe_set: false }
 }
 use super::*;
 use std::{sync::atomic::AtomicU64, time::Duration};

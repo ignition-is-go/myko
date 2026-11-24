@@ -512,10 +512,18 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
     }
 }
 
+/// Whether a queued event must be appended or may be dropped as the log head.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Write {
+    Append,
+    UnlessHead,
+}
+
 enum ProducerRequest {
     Event(
         EventRecord,
         Option<Arc<myko::entities::undo::UndoPreviewInput>>,
+        Write,
     ),
     Barrier(flume::Sender<()>),
     Complete {
@@ -552,8 +560,16 @@ impl PostgresProducerHandle {
     }
     fn produce_record_with_preview(
         &self,
+        record: EventRecord,
+        preview: Option<Arc<myko::entities::undo::UndoPreviewInput>>,
+    ) -> Result<(), PersistError> {
+        self.enqueue(record, preview, Write::Append)
+    }
+    fn enqueue(
+        &self,
         mut record: EventRecord,
         preview: Option<Arc<myko::entities::undo::UndoPreviewInput>>,
+        write: Write,
     ) -> Result<(), PersistError> {
         // Caller labels are untrusted. PostgreSQL JSONB cannot encode NUL,
         // and retrying such a sidecar would poison an otherwise valid batch.
@@ -588,7 +604,7 @@ impl PostgresProducerHandle {
         let entity_type = event.item_type.clone();
         if self
             .sender
-            .send(ProducerRequest::Event(record, preview))
+            .send(ProducerRequest::Event(record, preview, write))
             .is_ok()
         {
             self.health.record_enqueue();
@@ -643,6 +659,10 @@ impl Persister for PostgresProducerHandle {
 
     fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
         self.produce_record(record)
+    }
+
+    fn persist_unless_head(&self, record: EventRecord) -> Result<(), PersistError> {
+        self.enqueue(record, None, Write::UnlessHead)
     }
 
     fn supports_provenance(&self) -> bool {
@@ -711,13 +731,15 @@ fn run_producer_loop(
     let mut client: Option<Client> = None;
     let mut batch = Vec::<EventRecord>::new();
     let mut previews = Vec::new();
+    let mut writes = Vec::new();
     let mut pending: Option<ProducerRequest> = None;
     loop {
         if batch.is_empty() && pending.is_none() {
             match rx.recv() {
-                Ok(ProducerRequest::Event(record, preview)) => {
+                Ok(ProducerRequest::Event(record, preview, write)) => {
                     batch.push(record);
                     previews.push(preview);
+                    writes.push(write);
                 }
                 Ok(request) => pending = Some(request),
                 Err(_) => break,
@@ -725,9 +747,10 @@ fn run_producer_loop(
         }
         while pending.is_none() && batch.len() < PG_PRODUCER_MAX_BATCH {
             match rx.try_recv() {
-                Ok(ProducerRequest::Event(record, preview)) => {
+                Ok(ProducerRequest::Event(record, preview, write)) => {
                     batch.push(record);
                     previews.push(preview);
+                    writes.push(write);
                 }
                 Ok(request) => pending = Some(request),
                 Err(_) => break,
@@ -740,9 +763,21 @@ fn run_producer_loop(
             .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut skipped = 0;
         let result = if let Some(client) = client.as_mut() {
-            insert_event_batch(client, config, &batch).and_then(|mut changes| {
-                for (change, preview) in changes.iter_mut().zip(&previews) { change.preview.clone_from(preview); }
+            unchanged_heads(client, config, &batch, &writes).map(|unchanged| {
+                let (kept, kept_previews): (Vec<_>, Vec<_>) = batch
+                    .iter()
+                    .zip(&previews)
+                    .zip(&unchanged)
+                    .filter(|(_, unchanged)| !**unchanged)
+                    .map(|((record, preview), _)| (record.clone(), preview.clone()))
+                    .unzip();
+                skipped = batch.len().saturating_sub(kept.len());
+                (kept, kept_previews)
+            }).and_then(|(kept, kept_previews)| {
+                let mut changes = insert_event_batch(client, config, &kept)?;
+                for (change, preview) in changes.iter_mut().zip(&kept_previews) { change.preview.clone_from(preview); }
                 undo_list.records(&mut sequence, changes);
                 if let Some(ProducerRequest::Complete { tx, user }) = &pending {
                     let completions = qi(&format!("{}_transactions", config.table));
@@ -762,9 +797,13 @@ fn run_producer_loop(
         drop(sequence);
         match result {
             Ok(()) => {
-                health.record_success_batch(u64::try_from(batch.len()).unwrap_or(u64::MAX));
+                let skipped = u64::try_from(skipped).unwrap_or(u64::MAX);
+                let total = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+                health.record_skipped_unchanged(skipped);
+                health.record_success_batch(total.saturating_sub(skipped));
                 batch.clear();
                 previews.clear();
+                writes.clear();
                 if let Some(ProducerRequest::Barrier(reply)) = pending.take() {
                     let _ = reply.send(());
                 }
@@ -796,6 +835,106 @@ fn connect_producer_client(config: &PostgresConfig) -> Option<Client> {
             None
         }
     }
+}
+
+/// Mark each `Write::UnlessHead` SET whose effect on the log would be nil: the item's
+/// latest event, as the log will stand when this batch's earlier rows are written, is
+/// already a provenance-free SET from the same source with the identical item. The new
+/// row would differ from it only in id, timestamp, and a fresh standalone tx.
+fn unchanged_heads(
+    client: &mut Client,
+    config: &PostgresConfig,
+    events: &[EventRecord],
+    writes: &[Write],
+) -> Result<Vec<bool>, ::postgres::Error> {
+    let mut unchanged = vec![false; events.len()];
+    let key = |record: &EventRecord| {
+        (
+            record.event.item_type.clone(),
+            record
+                .event
+                .item
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_owned),
+        )
+    };
+    let equivalent = |head: &EventRecord, record: &EventRecord| {
+        head.event.change_type == MEventType::SET
+            && head.provenance.is_none()
+            && head.event.source_id == record.event.source_id
+            && head.event.item == record.event.item
+    };
+    let mut in_batch = std::collections::HashMap::new();
+    let mut against_log = Vec::new();
+    for (index, (record, write)) in events.iter().zip(writes).enumerate() {
+        let key = key(record);
+        let candidate = *write == Write::UnlessHead
+            && record.event.change_type == MEventType::SET
+            && record.provenance.is_none()
+            && key.1.is_some();
+        if candidate {
+            match in_batch.get(&key) {
+                // NOTE(ts): The nearest earlier row for this key is written, or is itself
+                // equivalent to the head, so it stands for the head this row would follow.
+                Some(&earlier) => {
+                    if let Some(slot) = unchanged.get_mut(index) {
+                        *slot = events
+                            .get(earlier)
+                            .is_some_and(|head| equivalent(head, record));
+                    }
+                }
+                None => against_log.push(index),
+            }
+        }
+        in_batch.insert(key, index);
+    }
+    if against_log.is_empty() || !schema::latest_table_ready(client, &config.table)? {
+        return Ok(unchanged);
+    }
+    let (mut types, mut ids, mut sources, mut items) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for &index in &against_log {
+        let Some(record) = events.get(index) else {
+            continue;
+        };
+        types.push(record.event.item_type.to_string());
+        ids.push(key(record).1.unwrap_or_default());
+        sources.push(
+            record
+                .event
+                .source_id
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        items.push(serde_json::to_string(&record.event.item).unwrap_or_default());
+    }
+    // NOTE(ts): One READ COMMITTED statement sees every row committed before it starts.
+    // A row committed after that is ordered after this no-op, so skipping loses nothing.
+    let latest = qi(&format!("{}_latest", config.table));
+    let rows = client.query(
+        &format!(
+            "SELECT c.n FROM unnest($1::text[], $2::text[], $3::text[], $4::text[])
+                 WITH ORDINALITY AS c(item_type, item_id, source_id, item, n)
+             JOIN {latest} l ON l.item_type = c.item_type AND l.item_id = c.item_id
+             WHERE l.change_type = 'SET' AND l.event->'provenance' IS NULL
+               AND l.event->>'sourceId' = c.source_id
+               AND (l.event->'item')::text = (c.item::jsonb)::text"
+        ),
+        &[&types, &ids, &sources, &items],
+    )?;
+    for row in rows {
+        let n: i64 = row.get(0);
+        if let Some(&index) = usize::try_from(n)
+            .ok()
+            .and_then(|n| against_log.get(n.saturating_sub(1)))
+            && let Some(slot) = unchanged.get_mut(index)
+        {
+            *slot = true;
+        }
+    }
+    Ok(unchanged)
 }
 
 fn invalidate_transaction_completions(
@@ -1893,6 +2032,59 @@ mod provenance_tests {
             )?
             .get(0);
         anyhow::ensure!(count == 4, "indexed tx column agrees with envelope");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    fn record(change: &str, value: i32, source: &str) -> anyhow::Result<EventRecord> {
+        Ok(EventRecord {
+            event: serde_json::from_value(serde_json::json!({
+                "item": {"id": "x", "value": value}, "itemType": "Deduped", "changeType": change,
+                "createdAt": "2026-11-23T00:00:00Z", "tx": Uuid::new_v4().to_string(), "sourceId": source
+            }))?,
+            provenance: None,
+        })
+    }
+
+    #[test]
+    #[ignore = "requires MYKO_HISTORY_TEST_URL pointing to a dedicated temporary database"]
+    fn heads_follow_earlier_rows_of_the_same_batch() -> anyhow::Result<()> {
+        let url = std::env::var("MYKO_HISTORY_TEST_URL")?;
+        let table = format!("dedupe_{}", Uuid::new_v4().simple());
+        let config = PostgresConfig {
+            url,
+            channel: table.clone(),
+            table: table.clone(),
+        };
+        let mut client = connect_pg_client(&config, "test").map_err(anyhow::Error::msg)?;
+        ensure_schema(&mut client, &config)?;
+        let head = record("SET", 1, "a")?;
+        insert_event_batch(&mut client, &config, std::slice::from_ref(&head))
+            .map_err(anyhow::Error::msg)?;
+        let batch = [
+            record("SET", 1, "a")?,
+            record("DEL", 1, "a")?,
+            record("SET", 1, "a")?,
+            record("SET", 1, "a")?,
+            record("SET", 1, "b")?,
+        ];
+        let writes = [Write::UnlessHead; 5];
+        let unchanged = unchanged_heads(&mut client, &config, &batch, &writes);
+        let _ = client.batch_execute(&format!(
+            "DROP TABLE IF EXISTS {}, {}, {}, {} CASCADE",
+            qi(&table),
+            qi(&format!("{table}_latest")),
+            qi(&format!("{table}_transactions")),
+            qi(&format!("{table}_schema_migrations"))
+        ));
+        anyhow::ensure!(
+            unchanged? == [true, false, false, true, false],
+            "only SETs equal to the head as of their position are dropped"
+        );
         Ok(())
     }
 }

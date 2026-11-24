@@ -29,6 +29,10 @@ mod view;
 ///
 /// Raw client events are denied by default. Application authorization still applies.
 /// Command handlers and other server-side mutations are unaffected.
+///
+/// `#[myko_external(SET, dedupe)]` lets a durable backend drop a raw SET whose
+/// item already heads its log for that ID as written by this server without
+/// operation provenance. Local reduction, cascades and sagas still run.
 #[proc_macro_attribute]
 pub fn myko_external(attr: TokenStream, input: TokenStream) -> TokenStream {
     let changes = parse_macro_input!(attr as client_events::Changes);
