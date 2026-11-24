@@ -68,6 +68,9 @@ impl ViewHandler for PublicRecordsView {
 pub struct PublicCallerReport {}
 impl ReportHandler for PublicCallerReport {
     type Output = bool;
+    fn request_cache_scope() -> myko::request::RequestCacheScope {
+        myko::request::RequestCacheScope::PerPrincipal
+    }
     fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<bool>, Definite> {
         Cell::new(Arc::new(
             ctx.req

@@ -133,8 +133,9 @@ async fn first_snapshots(
     connection: usize,
     groups: usize,
     authenticated: bool,
-) -> AnyResult<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>
-{
+) -> AnyResult<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+> {
     let mut request = format!("ws://{addr}/myko").into_client_request()?;
     if authenticated {
         request
@@ -153,7 +154,10 @@ async fn first_snapshots(
     }
     let mut pending = groups;
     while pending > 0 {
-        let frame = socket.next().await.ok_or("closed before first snapshots")??;
+        let frame = socket
+            .next()
+            .await
+            .ok_or("closed before first snapshots")??;
         let message: MykoMessage = match frame {
             Message::Text(text) => serde_json::from_str(&text)?,
             Message::Binary(bytes) => ciborium::de::from_reader(bytes.as_ref())?,
