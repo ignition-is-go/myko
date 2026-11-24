@@ -185,6 +185,8 @@ pub struct MykoAuthProvider {
     live_permissions: bool,
     mcp_oauth: Option<OAuthResource>,
     oauth_server: Option<Arc<oauth::OAuthServer>>,
+    /// One instance per provider: principal scopes compare authorizers by address.
+    flow_authorizer: Option<Arc<dyn Authorizer>>,
 }
 impl MykoAuthProvider {
     pub fn new(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -195,6 +197,7 @@ impl MykoAuthProvider {
             live_permissions: false,
             mcp_oauth: None,
             oauth_server: None,
+            flow_authorizer: None,
         }
     }
     /// Require authenticated MCP admission and advertise its OAuth resource.
@@ -203,6 +206,7 @@ impl MykoAuthProvider {
     pub fn with_mcp_oauth(mut self, resource: OAuthResource) -> Self {
         self.mcp_oauth = Some(resource);
         self.oauth_server = None;
+        self.flow_authorizer = None;
         self
     }
 
@@ -216,6 +220,7 @@ impl MykoAuthProvider {
     pub fn with_oauth_server(mut self, server: Arc<oauth::OAuthServer>) -> Self {
         self.mcp_oauth = Some(server.resource().clone());
         self.oauth_server = Some(server);
+        self.flow_authorizer = Some(Arc::new(OAuthFlowAuthorizer(self.authorizer.clone())));
         self
     }
 
@@ -225,11 +230,9 @@ impl MykoAuthProvider {
     }
 
     fn session_authorizer(&self) -> Arc<dyn Authorizer> {
-        if self.oauth_server.is_some() {
-            Arc::new(OAuthFlowAuthorizer(self.authorizer.clone()))
-        } else {
-            self.authorizer.clone()
-        }
+        self.flow_authorizer
+            .clone()
+            .unwrap_or_else(|| self.authorizer.clone())
     }
 
     /// Inspect or complete a browser authorization handoff. Approval always
@@ -353,6 +356,8 @@ struct SessionInner {
     observed_policy_revision: AtomicU64,
     revoked: AtomicBool,
     authenticator: Option<Arc<dyn Authenticator>>,
+    /// Set only on [`AuthSession::withheld`]; every check and decision then denies.
+    withheld: bool,
 }
 impl fmt::Debug for AuthSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -400,6 +405,7 @@ impl AuthSession {
             observed_policy_revision: AtomicU64::new(policy_revision),
             revoked: AtomicBool::new(false),
             authenticator,
+            withheld: false,
         }))
     }
     fn anonymous(authorizer: Arc<dyn Authorizer>, live_permissions: bool) -> Self {
@@ -414,9 +420,100 @@ impl AuthSession {
             observed_policy_revision: AtomicU64::new(policy_revision),
             revoked: AtomicBool::new(false),
             authenticator: None,
+            withheld: false,
         }))
     }
 
+    /// The authority of a computation that must not learn who asked for it.
+    ///
+    /// It names no identity and denies every check and every decision, so a
+    /// computation shared by callers it cannot tell apart fails closed if it
+    /// consults its caller. It never stands for a transport session.
+    #[must_use]
+    pub fn withheld() -> Self {
+        static WITHHELD: std::sync::OnceLock<AuthSession> = std::sync::OnceLock::new();
+        WITHHELD
+            .get_or_init(|| {
+                Self(Arc::new(SessionInner {
+                    id: "withheld".into(),
+                    identity: None,
+                    authorizer: Arc::new(DenyAll),
+                    revision: 0,
+                    live_permissions: false,
+                    observed_policy_revision: AtomicU64::new(0),
+                    revoked: AtomicBool::new(true),
+                    authenticator: None,
+                    withheld: true,
+                }))
+            })
+            .clone()
+    }
+
+    /// The authority of a computation shared by every session of this principal.
+    ///
+    /// The result carries the same verified identity and the same authorizer,
+    /// detached from this session's transport: revoking or closing this
+    /// session does not disturb it, and it performs no authenticator liveness
+    /// check. Each subscriber's transport keeps enforcing its own session.
+    ///
+    /// Its [`id`](Self::id) is a digest of everything a computation can read
+    /// from it: the whole identity, expiry included, the authorizer instance,
+    /// the identity's current effective permission revision and the
+    /// live-permission mode. Two sessions therefore get equal ids only when a
+    /// computation could not tell them apart, and a permission change yields
+    /// a new id. An id never equals a transport session's id.
+    #[must_use]
+    pub fn principal_scope(&self) -> Self {
+        use sha2::{Digest, Sha256};
+        if self.0.withheld {
+            return Self::withheld();
+        }
+        let policy_revision = self.0.authorizer.revision();
+        let revision = self.0.authorizer.session_revision(self.0.identity.as_ref());
+        // An identity that cannot be rendered gets a unique id, so it shares with nobody.
+        let identity = serde_json::to_vec(&self.0.identity)
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().as_bytes().to_vec());
+        let mut digest = Sha256::new();
+        digest.update(
+            u64::try_from(identity.len())
+                .unwrap_or(u64::MAX)
+                .to_be_bytes(),
+        );
+        digest.update(&identity);
+        digest.update(
+            Arc::as_ptr(&self.0.authorizer)
+                .cast::<()>()
+                .addr()
+                .to_be_bytes(),
+        );
+        digest.update(revision.to_be_bytes());
+        digest.update([u8::from(self.0.live_permissions)]);
+        let digest = digest
+            .finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                use fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+        Self(Arc::new(SessionInner {
+            id: format!("principal:{digest}"),
+            identity: self.0.identity.clone(),
+            authorizer: self.0.authorizer.clone(),
+            revision,
+            live_permissions: self.0.live_permissions,
+            observed_policy_revision: AtomicU64::new(policy_revision),
+            revoked: AtomicBool::new(false),
+            authenticator: None,
+            withheld: false,
+        }))
+    }
+
+    /// Identifies what a computation holding this session can observe.
+    ///
+    /// Unique per transport session. Equal for two
+    /// [`principal_scope`](Self::principal_scope) results exactly when they
+    /// are interchangeable, and constant for [`withheld`](Self::withheld).
     #[must_use]
     pub fn id(&self) -> &str {
         &self.0.id
@@ -443,6 +540,9 @@ impl AuthSession {
     /// # Errors
     /// Returns an error when credentials expire or authority is invalidated.
     pub fn check(&self) -> Result<(), AuthError> {
+        if self.0.withheld {
+            return Err(AuthError::Forbidden);
+        }
         if self.0.revoked.load(Ordering::Acquire) {
             return Err(AuthError::Revoked);
         }
@@ -526,6 +626,20 @@ impl Authenticator for ParentAuthority {
     }
     fn validate_identity(&self, _identity: &AuthenticatedIdentity) -> Result<(), AuthError> {
         self.0.check()
+    }
+}
+
+struct DenyAll;
+impl Authorizer for DenyAll {
+    fn authorize(
+        &self,
+        _identity: &AuthenticatedIdentity,
+        _request: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::Forbidden)
+    }
+    fn authorize_anonymous(&self, _request: AuthorizationRequest<'_>) -> Result<(), AuthError> {
+        Err(AuthError::Forbidden)
     }
 }
 

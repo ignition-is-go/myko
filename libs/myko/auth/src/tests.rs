@@ -416,3 +416,114 @@ fn live_permissions_reauthorize_without_revoking_credentials() -> Result<(), Aut
     assert_eq!(authenticator.authenticated.load(Ordering::Acquire), 1);
     Ok(())
 }
+
+fn open_policy() -> Arc<Policy> {
+    Arc::new(Policy {
+        revision: AtomicU64::new(0),
+        allow: AtomicBool::new(true),
+    })
+}
+const READ: AuthorizationRequest<'static> = AuthorizationRequest::Discover {
+    kind: OperationKind::Query,
+    operation: "GetThings",
+};
+
+#[test]
+fn withheld_authority_names_nobody_and_denies_everything() {
+    let withheld = AuthSession::withheld();
+    assert!(withheld.identity().is_none());
+    assert_eq!(withheld.check(), Err(AuthError::Forbidden));
+    assert_eq!(withheld.authorize(READ), Err(AuthError::Forbidden));
+    assert_eq!(
+        withheld.authorize(AuthorizationRequest::ClientEvent {
+            entity_type: "PublicEntity",
+            change: EventChange::Set,
+            proposed: &Value::Null,
+        }),
+        Err(AuthError::Forbidden)
+    );
+    assert!(withheld.with_deadline(SystemTime::now()).is_err());
+    assert_eq!(withheld.principal_scope().id(), withheld.id());
+    assert_eq!(AuthSession::withheld().id(), withheld.id());
+}
+
+#[test]
+fn principal_scope_is_shared_only_by_indistinguishable_sessions() {
+    let policy = open_policy();
+    let expires = SystemTime::now() + Duration::from_mins(1);
+    let session = |identity| AuthSession::from_identity(identity, policy.clone(), None, true);
+    let first = session(identity(expires));
+    let second = session(identity(expires));
+    assert_ne!(first.id(), second.id());
+    let scope = first.principal_scope();
+    assert_eq!(scope.id(), second.principal_scope().id());
+    assert_ne!(scope.id(), first.id());
+    assert_eq!(scope.authorize(READ), Ok(()));
+    assert_eq!(
+        scope.identity().map(|identity| &identity.principal),
+        first.identity().map(|identity| &identity.principal)
+    );
+
+    let mut other_subject = identity(expires);
+    other_subject.principal.subject = "service-2".into();
+    let mut other_issuer = identity(expires);
+    other_issuer.principal.issuer = "elsewhere".into();
+    let mut fewer_scopes = identity(expires);
+    fewer_scopes.scopes.clear();
+    let mut other_claims = identity(expires);
+    other_claims.claims = serde_json::json!({"role": "admin"});
+    let mut delegated = identity(expires);
+    delegated.delegation.push(other_subject.principal.clone());
+    let mut other_user = identity(expires);
+    other_user.user_id = Some("user-2".into());
+    for different in [
+        other_subject,
+        other_issuer,
+        fewer_scopes,
+        other_claims,
+        delegated,
+        other_user,
+        identity(expires + Duration::from_secs(1)),
+    ] {
+        assert_ne!(scope.id(), session(different).principal_scope().id());
+    }
+
+    let other_authorizer = AuthSession::from_identity(identity(expires), open_policy(), None, true);
+    assert_ne!(scope.id(), other_authorizer.principal_scope().id());
+    let snapshot_mode = AuthSession::from_identity(identity(expires), policy.clone(), None, false);
+    assert_ne!(scope.id(), snapshot_mode.principal_scope().id());
+    let anonymous = AuthSession::anonymous(policy.clone(), true);
+    assert_ne!(scope.id(), anonymous.principal_scope().id());
+    assert_eq!(
+        anonymous.principal_scope().id(),
+        AuthSession::anonymous(policy.clone(), true)
+            .principal_scope()
+            .id()
+    );
+    assert!(anonymous.principal_scope().identity().is_none());
+
+    policy.revision.store(1, Ordering::Release);
+    assert_ne!(scope.id(), first.principal_scope().id());
+}
+
+#[test]
+fn principal_scope_outlives_the_session_it_came_from_but_not_its_permissions() {
+    let policy = open_policy();
+    let expires = SystemTime::now() + Duration::from_mins(1);
+    let live = AuthSession::from_identity(identity(expires), policy.clone(), None, true);
+    let scope = live.principal_scope();
+    live.revoke();
+    assert_eq!(live.check(), Err(AuthError::Revoked));
+    assert_eq!(scope.authorize(READ), Ok(()));
+    policy.allow.store(false, Ordering::Release);
+    assert_eq!(scope.authorize(READ), Err(AuthError::Forbidden));
+
+    let snapshot = AuthSession::from_identity(identity(expires), policy.clone(), None, false);
+    let scope = snapshot.principal_scope();
+    assert_eq!(scope.check(), Ok(()));
+    policy.revision.store(1, Ordering::Release);
+    assert_eq!(scope.check(), Err(AuthError::Revoked));
+
+    let lapsed = AuthSession::from_identity(identity(SystemTime::UNIX_EPOCH), policy, None, true);
+    assert_eq!(lapsed.principal_scope().check(), Err(AuthError::Expired));
+}
