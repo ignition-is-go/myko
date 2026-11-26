@@ -11,6 +11,7 @@ use crate::{DeriveCtx, relationship, setter};
 
 #[derive(Default)]
 pub struct ItemArgs {
+    pub undoable: bool,
     pub ingest_buffer_ms: Option<u64>,
     pub post_deserialize: Option<ExprPath>,
     pub service: Option<Path>,
@@ -26,6 +27,18 @@ impl Parse for ItemArgs {
 
         while !input.is_empty() {
             let ident: syn::Ident = input.parse()?;
+            if ident == "undoable" {
+                args.undoable = if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    input.parse::<syn::LitBool>()?.value
+                } else {
+                    true
+                };
+                if !input.is_empty() {
+                    input.parse::<Token![,]>()?;
+                }
+                continue;
+            }
             if ident == "ingest_buffer_ms" {
                 input.parse::<Token![=]>()?;
                 let value: LitInt = input.parse()?;
@@ -146,6 +159,13 @@ fn generate_get_all_query(
                         ctx.federated_items::<#name>()?,
                     ).materialize_query()));
                 }
+                if let Some(source) = #krate::query::registered_entity_source(
+                    &ctx.query_context,
+                    <#name as #krate::prelude::Eventable>::ENTITY_NAME_STATIC,
+                    ctx.query.as_ref(),
+                ) {
+                    return Ok(Some(source.materialize_query()));
+                }
                 // Registry stores are already partitioned by entity type, so returning
                 // the raw map avoids installing a no-op `select(|_| true)` runtime.
                 Ok(Some(
@@ -189,6 +209,13 @@ fn generate_get_by_ids_query(
             {
                 use #krate::prelude::RegistryScoped as _;
                 use #krate::query::QueryBuildOutput as _;
+                if ctx.federated.is_none() {
+                    if let Some(source) = #krate::query::registered_entity_source(
+                        &ctx.query_context, #name_str, ctx.query.as_ref(),
+                    ) {
+                        return Ok(Some(source.materialize_query()));
+                    }
+                }
                 let ids: Vec<std::sync::Arc<str>> = ctx.query.ids.iter()
                     .map(|id| std::sync::Arc::<str>::from(id.clone()))
                     .collect();
@@ -428,8 +455,11 @@ fn generate_filter_query(
                         }),
                     ).materialize_query()));
                 }
-                let Some(route) = ctx.query.0.query_route() else { return Ok(None) };
-                let source = match route {
+                let source = if let Some(source) = #krate::query::registered_entity_source(
+                    &ctx.query_context, #name_str, ctx.query.as_ref(),
+                ) { source } else {
+                    let Some(route) = ctx.query.0.query_route() else { return Ok(None) };
+                    match route {
                     #krate::query::QueryRoute::Ids(ids) => {
                         let store = ctx.query_context.registry().get_or_create(#name_str);
                         #krate::query::build_ids_source_map(&store, &ids)
@@ -441,7 +471,7 @@ fn generate_filter_query(
                             #name_str, route.field_names, route.extract_fk, route.keys,
                         )
                     }
-                };
+                }};
                 Ok(Some(#krate::query::filter_query_over_source::<#query_ident>(
                     source, ctx.query.clone(), ctx.query_context.query_context.clone(),
                 ).materialize_query()))
@@ -562,7 +592,7 @@ fn generate_get_by_id_report(
                         }),
                     ).materialize_report());
                 }
-                let store = ctx.registry().get_or_create(#name::ENTITY_NAME_STATIC);
+                let store = ctx.entity_query_source(#name::ENTITY_NAME_STATIC, self);
                 Ok(store.get(&id).map(move |item| std::sync::Arc::new(
                     item.as_ref().and_then(|item| item.as_any().downcast_ref::<#name>())
                         .map(|typed| std::sync::Arc::new(typed.clone()))
@@ -637,6 +667,7 @@ fn generate_delete_commands(input: &DeleteGeneration<'_>) -> TokenStream {
 }
 
 struct PreparedItem {
+    undoable: bool,
     input_struct: ItemStruct,
     relationships: relationship::RelationshipInfo,
     setters: Vec<setter::SetterField>,
@@ -788,6 +819,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<Prepare
         }
     });
     Ok(PreparedItem {
+        undoable: args.undoable,
         input_struct,
         relationships,
         setters,
@@ -912,6 +944,7 @@ fn generate_id_type(name: &syn::Ident, id: &syn::Ident, ctx: &DeriveCtx) -> Toke
 }
 
 struct ItemExpansion {
+    undoable: bool,
     name: syn::Ident,
     name_str: String,
     id_type_ident: syn::Ident,
@@ -930,6 +963,7 @@ struct ItemExpansion {
 
 fn expand_item(input: ItemExpansion) -> TokenStream {
     let ItemExpansion {
+        undoable,
         name,
         name_str,
         id_type_ident,
@@ -947,6 +981,11 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
     } = input;
     let krate = &ctx.krate;
     let id_type = generate_id_type(&name, &id_type_ident, &ctx);
+    let undo_registration = undoable.then(|| {
+        quote! {
+            #krate::submit! { #krate::item::UndoableRegistration { entity_type: #name_str } }
+        }
+    });
     let entity_description =
         crate::operation_contract::entity_description_tokens(&input_struct, krate);
     quote! {
@@ -962,6 +1001,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         #[cfg(not(target_arch = "wasm32"))]
         #krate::submit! { #krate::auth::EntityScopeRegistration { entity_type: #name_str } }
         #ingest_registration
+        #undo_registration
 
         impl #krate::item::Eventable for #name {
             const ENTITY_NAME_STATIC: &'static str = #name_str;
@@ -1182,6 +1222,7 @@ pub fn myko_item_impl(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<T
 #[allow(clippy::too_many_lines)]
 fn expand_prepared_item(args: &ItemArgs, prepared: PreparedItem) -> Result<TokenStream> {
     let PreparedItem {
+        undoable,
         input_struct,
         relationships: rel_info,
         setters: setter_fields,
@@ -1352,6 +1393,7 @@ fn expand_prepared_item(args: &ItemArgs, prepared: PreparedItem) -> Result<Token
         krate,
     );
     Ok(expand_item(ItemExpansion {
+        undoable,
         name: name.clone(),
         name_str,
         id_type_ident,

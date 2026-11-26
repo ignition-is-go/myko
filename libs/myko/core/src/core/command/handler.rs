@@ -31,9 +31,41 @@ pub struct CommandContext {
     resources: ApplicationResources,
     #[cfg(not(target_arch = "wasm32"))]
     scope_id: Option<myko_federation::ScopeId>,
+    // Durable federation commands have no server runtime, so no transaction activity.
+    _activity: Option<Arc<crate::store::transactions::CommandActivity>>,
+    inherited_provenance: Option<crate::server::OperationProvenance>,
+    undo_of_tx: Option<Arc<str>>,
 }
 
 impl CommandContext {
+    pub(crate) fn inherit_causation(&mut self, causation: &crate::store::CommandCausation) {
+        self.inherited_provenance.clone_from(&causation.provenance);
+    }
+
+    pub(crate) fn for_undo(mut self, transaction_id: Arc<str>) -> Self {
+        self.undo_of_tx = Some(transaction_id);
+        self
+    }
+
+    fn operation_provenance(&self) -> crate::server::OperationProvenance {
+        crate::server::OperationProvenance {
+            request_tx: self.req.tx.clone(),
+            actor_user_id: self.req.user_id().ok().cloned().or_else(|| {
+                self.inherited_provenance
+                    .as_ref()
+                    .and_then(|p| p.actor_user_id.clone())
+            }),
+            undo_of_tx: self.undo_of_tx.clone().or_else(|| {
+                self.inherited_provenance
+                    .as_ref()
+                    .and_then(|p| p.undo_of_tx.clone())
+            }),
+            unverified_client_id: self.req.client_id.as_deref().map(Arc::from),
+            command_id: self.command_id.clone(),
+            lineage: self.req.lineage.clone(),
+        }
+    }
+
     /// Resolve the authenticated application user from this request.
     /// # Errors
     /// Returns a command error if no live authenticated user is available.
@@ -54,6 +86,10 @@ impl CommandContext {
         req: Arc<RequestContext>,
         server_ctx: Arc<MykoServerContext>,
     ) -> Self {
+        let activity = server_ctx
+            .registry
+            .transactions
+            .begin(req.tx.clone(), req.user_id().ok().cloned());
         Self {
             req,
             command_id,
@@ -63,6 +99,9 @@ impl CommandContext {
             resources: ApplicationResources::default(),
             #[cfg(not(target_arch = "wasm32"))]
             scope_id: None,
+            _activity: Some(activity),
+            inherited_provenance: None,
+            undo_of_tx: None,
         }
     }
 
@@ -96,6 +135,9 @@ impl CommandContext {
         Q::Item: DeserializeOwned + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         {
+            let _operation = self
+                .server_ctx()
+                .operation_scope(self.operation_provenance());
             Ok(self
                 .server_ctx()
                 .query_snapshot(query, self.req.clone())
@@ -117,6 +159,9 @@ impl CommandContext {
         Q::Item: DeserializeOwned + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         {
+            let _operation = self
+                .server_ctx()
+                .operation_scope(self.operation_provenance());
             Ok(self
                 .server_ctx()
                 .query_snapshot(query, self.req.clone())
@@ -146,6 +191,9 @@ impl CommandContext {
             scope_id: Some(request.scope_id.clone()),
             federation: Some(inner),
             resources,
+            _activity: None,
+            inherited_provenance: None,
+            undo_of_tx: None,
         }
     }
 
@@ -316,6 +364,7 @@ impl CommandContext {
         T: myko_federation::MykoItem,
     {
         let server = self.server_ctx();
+        let _operation = server.operation_scope(self.operation_provenance());
         let event = crate::wire::MEvent {
             item: serde_json::to_value(item)
                 .map_err(|error| CommandError::reject(error.to_string()))?,
@@ -430,6 +479,9 @@ impl CommandContext {
     where
         R: crate::report::ReportParams + Clone,
     {
+        let _operation = self
+            .server_ctx()
+            .operation_scope(self.operation_provenance());
         Ok(self
             .server_ctx()
             .report(report, self.req.clone())
@@ -540,6 +592,9 @@ impl CommandContext {
             core::item::{AnyItem, downcast_any_item_arc},
             graph::{EdgeEnds, EdgeScope},
         };
+        let _operation = self
+            .server_ctx()
+            .operation_scope(self.operation_provenance());
 
         let graph = self
             .server_ctx()
@@ -674,6 +729,9 @@ impl crate::core::capability::ServerScoped for CommandContext {
     }
 }
 impl crate::core::capability::EventPublishing for CommandContext {
+    fn __operation_provenance(&self) -> Option<crate::server::OperationProvenance> {
+        Some(self.operation_provenance())
+    }
     fn __command_id(&self) -> &Arc<str> {
         &self.command_id
     }

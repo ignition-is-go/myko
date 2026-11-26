@@ -12,6 +12,7 @@ mod cbor_json;
 mod durable_handler;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod entity_sync;
+mod lifecycle;
 mod map_response;
 mod query_map;
 mod view_map;
@@ -28,6 +29,7 @@ use hyphae::{
     Cell, CellImmutable, CellMap, CellMutable, CellValue, Gettable, JoinExt, MapExt, Materialize,
     Mutable, SubscriptionGuard, Watchable, WeakCellMap, flat,
 };
+pub use lifecycle::CommandLifecycle;
 pub use query_map::QueryMapWatch;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -564,6 +566,10 @@ impl<T: CellValue> WindowedQueryWatch<T> {
 /// Response handler for incoming command responses (one-shot).
 type CommandResponseHandler = Box<dyn FnOnce(Result<Value, String>) + Send>;
 
+/// A registered response handler plus the command id, captured only when a
+/// lifecycle observer existed at send time.
+type PendingCommandResponse = (Option<Arc<str>>, CommandResponseHandler);
+
 /// Handler for incoming query responses.
 type QueryHandler = Arc<dyn Fn(Value) + Send + Sync>;
 
@@ -1003,6 +1009,28 @@ impl Default for MykoClientOptions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingFlushPhase {
+    Idle,
+    Requested,
+    Draining,
+    DrainingWithRequest,
+}
+
+impl PendingFlushPhase {
+    const fn request(&mut self) {
+        *self = match self {
+            Self::Idle | Self::Requested => Self::Requested,
+            Self::Draining | Self::DrainingWithRequest => Self::DrainingWithRequest,
+        };
+    }
+}
+
+struct ConnectionReadiness {
+    ready: bool,
+    flush: PendingFlushPhase,
+}
+
 struct MykoClientInner {
     socket: Arc<dyn SocketTransport>,
     protocol: Arc<AtomicU8>,
@@ -1020,8 +1048,9 @@ struct MykoClientInner {
     query_handlers: DashMap<Arc<str>, QueryHandler>,
     report_handlers: DashMap<Arc<str>, ReportHandler>,
     report_result_handlers: DashMap<Arc<str>, ReportResultHandler>,
-    command_response_handlers: Mutex<HashMap<String, CommandResponseHandler>>,
+    command_response_handlers: Mutex<HashMap<String, PendingCommandResponse>>,
     command_request_handlers: DashMap<Arc<str>, CommandRequestHandler>,
+    command_observers: lifecycle::CommandObservers,
 
     // Report subscription cache — keyed by report_id:params_hash
     report_cache: DashMap<String, Box<dyn ClientReportCacheEntryDyn>>,
@@ -1037,6 +1066,7 @@ struct MykoClientInner {
     // Lossless frames queued while disconnected, capped at an explicit
     // admission boundary.
     pending_sends: Mutex<VecDeque<WsFrame>>,
+    readiness: Mutex<ConnectionReadiness>,
 
     // One pending report outcome per subscription. A capacity-one wake channel
     // coalesces bursts without allowing response memory to grow per frame.
@@ -1047,6 +1077,7 @@ struct MykoClientInner {
     _read_guard: CallbackGuard,
     _report_dispatch_guard: CallbackGuard,
     _status_guard: SubscriptionGuard,
+    _intended_guard: SubscriptionGuard,
 }
 
 impl Default for MykoClient {
@@ -1352,7 +1383,7 @@ impl MykoClient {
 
         let query_handlers: DashMap<Arc<str>, QueryHandler> = DashMap::new();
         let report_handlers: DashMap<Arc<str>, ReportHandler> = DashMap::new();
-        let command_response_handlers: Mutex<HashMap<String, CommandResponseHandler>> =
+        let command_response_handlers: Mutex<HashMap<String, PendingCommandResponse>> =
             Mutex::new(HashMap::new());
         let command_request_handlers: DashMap<Arc<str>, CommandRequestHandler> = DashMap::new();
         let pending_sends = Mutex::new(VecDeque::with_capacity(MAX_DISCONNECTED_SENDS));
@@ -1397,15 +1428,16 @@ impl MykoClient {
                         inner.ping_ms.set(None);
                     }
 
-                    // Flush pending sends on connect
-                    if let ConnectionStatus::Connected(_) = conn_status {
-                        let mut pending = inner
-                            .pending_sends
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        for frame in pending.drain(..) {
-                            let _ = inner.socket.send(frame);
-                        }
+                    update_connection_readiness(&inner);
+                });
+            let weak_for_intended = weak.clone();
+            let intended_guard = transport
+                .intended_connection_state()
+                .subscribe(move |signal| {
+                    if signal.value_ref().is_some()
+                        && let Some(inner) = weak_for_intended.upgrade()
+                    {
+                        update_connection_readiness(&inner);
                     }
                 });
 
@@ -1426,6 +1458,7 @@ impl MykoClient {
                 report_result_handlers: DashMap::new(),
                 command_response_handlers,
                 command_request_handlers,
+                command_observers: lifecycle::CommandObservers::default(),
                 report_cache: DashMap::new(),
                 list_watch_cache: DashMap::new(),
                 list_watch_cache_gate: Mutex::new(()),
@@ -1433,10 +1466,15 @@ impl MykoClient {
                 map_watch_cache_gate: Mutex::new(()),
                 pending_sends,
                 report_dispatch_pending,
+                readiness: Mutex::new(ConnectionReadiness {
+                    ready: false,
+                    flush: PendingFlushPhase::Idle,
+                }),
                 report_dispatch_tx,
                 _read_guard: read_guard,
                 _report_dispatch_guard: report_dispatch_guard,
                 _status_guard: status_guard,
+                _intended_guard: intended_guard,
             }
         });
 
@@ -1445,6 +1483,7 @@ impl MykoClient {
             #[cfg(not(target_arch = "wasm32"))]
             handler_connector: None,
         };
+        update_connection_readiness(&client.inner);
 
         if options.app_ping {
             Self::spawn_ping_loop(Arc::downgrade(&client.inner));
@@ -1669,33 +1708,12 @@ impl MykoClient {
             "ws:m:command-response" => {
                 if let Ok(response) = serde_json::from_value::<crate::wire::CommandResponse>(data())
                 {
-                    // Release the lock BEFORE invoking the one-shot handler. The
-                    // handler runs app callbacks synchronously (cell.set → hyphae
-                    // subscribers), which may re-enter `send_command` and re-lock
-                    // this same mutex → recursive-lock panic (WASM abort). `tx` is a
-                    // unique per-request id, so remove-then-call loses no atomicity.
-                    let handler = inner
-                        .command_response_handlers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&response.tx);
-                    if let Some(handler) = handler {
-                        handler(Ok(response.response));
-                    }
+                    Self::resolve_command(inner, &response.tx, Ok(response.response));
                 }
             }
             "ws:m:command-error" => {
                 if let Ok(err) = serde_json::from_value::<crate::wire::CommandError>(data()) {
-                    // Same as command-response: drop the lock before the callback so
-                    // a command issued from it doesn't recursively re-lock.
-                    let handler = inner
-                        .command_response_handlers
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&err.tx);
-                    if let Some(handler) = handler {
-                        handler(Err(err.message));
-                    }
+                    Self::resolve_command(inner, &err.tx, Err(err.message));
                 }
             }
             "ws:m:command" => {
@@ -1779,6 +1797,33 @@ impl MykoClient {
     }
 
     /// Decode a WebSocket frame according to its type.
+    /// Run the one-shot handler for `tx`, then report its resolution.
+    fn resolve_command(inner: &MykoClientInner, tx: &str, result: Result<Value, String>) {
+        // Release the lock BEFORE invoking the one-shot handler. The handler runs
+        // app callbacks synchronously (cell.set → hyphae subscribers), which may
+        // re-enter `send_command` and re-lock this same mutex → recursive-lock panic
+        // (WASM abort). `tx` is a unique per-request id, so remove-then-call loses
+        // no atomicity.
+        let pending = inner
+            .command_response_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tx);
+        let Some((command_id, handler)) = pending else {
+            return;
+        };
+        let outcome = command_id.as_ref().map(|_| {
+            result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|message| Arc::<str>::from(message.as_str()))
+        });
+        handler(result);
+        if let Some(outcome) = outcome {
+            Self::emit_resolved(inner, tx, command_id, outcome);
+        }
+    }
+
     fn decode_message(frame: &WsFrame) -> Option<Value> {
         match frame {
             WsFrame::Text(content) => serde_json::from_str::<Value>(content).ok(),
@@ -1948,15 +1993,14 @@ impl MykoClient {
     /// Send a frame, or queue it if disconnected.
     fn send_or_queue(&self, frame: WsFrame) -> Result<(), String> {
         let admission = admit_send(&self.inner.pending_sends, frame, || {
-            matches!(
-                self.inner.socket.actual_connection_state().get(),
-                ConnectionStatus::Connected(_)
-            )
+            connection_matches_intent(&self.inner)
         })?;
         match admission {
             SendAdmission::Send(frame) => self.inner.socket.send(frame),
             SendAdmission::Queued(len) => {
-                if len == 1 {
+                if connection_matches_intent(&self.inner) {
+                    flush_pending_sends(&self.inner);
+                } else if len == 1 {
                     warn!(
                         "MykoClient queued frame while disconnected; pending_sends={}",
                         len
@@ -2771,19 +2815,21 @@ impl MykoClient {
     {
         let request = CommandRequest::new(command.clone());
         let tx = request.tx.to_string();
+        let observed_id = self
+            .inner
+            .command_observers
+            .is_observed()
+            .then(|| command.command_id());
 
-        let wrapped = match wrap_command_request(&request) {
-            Ok(w) => w,
-            Err(e) => {
-                let cell = Cell::new(Some(Err(e.to_string())));
-                return cell.lock();
-            }
-        };
-
-        let msg = MykoMessage::Command(wrapped);
-        let frame = match self.encode_message(&msg) {
+        let frame = match wrap_command_request(&request)
+            .map_err(|e| e.to_string())
+            .and_then(|wrapped| self.encode_message(&MykoMessage::Command(wrapped)))
+        {
             Ok(f) => f,
             Err(e) => {
+                if let Some(command_id) = observed_id {
+                    self.emit_local_failure(&tx, command_id, &e);
+                }
                 let cell = Cell::new(Some(Err(e)));
                 return cell.lock();
             }
@@ -2800,17 +2846,24 @@ impl MykoClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             handlers.insert(
-                tx,
-                Box::new(move |result: Result<Value, String>| {
-                    let mapped = result.and_then(|value| {
-                        serde_json::from_value::<R>(value).map_err(|e| e.to_string())
-                    });
-                    cell_writer.set(Some(mapped));
-                }),
+                tx.clone(),
+                (
+                    observed_id.clone(),
+                    Box::new(move |result: Result<Value, String>| {
+                        let mapped = result.and_then(|value| {
+                            serde_json::from_value::<R>(value).map_err(|e| e.to_string())
+                        });
+                        cell_writer.set(Some(mapped));
+                    }),
+                ),
             );
         }
 
+        if let Some(command_id) = observed_id.clone() {
+            self.emit_sent(&tx, command_id);
+        }
         if let Err(error) = self.send_or_queue(frame) {
+            self.fail_rejected_command(&tx, observed_id, &error);
             cell.set(Some(Err(error)));
         }
 
@@ -2820,6 +2873,62 @@ impl MykoClient {
     // ─────────────────────────────────────────────────────────────────────────
     // Handle Command — callback-based
     // ─────────────────────────────────────────────────────────────────────────
+
+    /// Observe every command this client sends, from any call site.
+    ///
+    /// The observer sees [`CommandLifecycle::Sent`] once the response handler is
+    /// registered and [`CommandLifecycle::Resolved`] after the per-command result
+    /// has been delivered. Commands sent before the observer was registered are
+    /// not reported. Observers run synchronously on the sending or WS read thread,
+    /// outside client locks, so they may send commands themselves; keep them cheap.
+    ///
+    /// Returns a `CallbackGuard` — drop it to unregister the observer. With no
+    /// observers registered, sending a command costs one atomic load extra.
+    pub fn on_command_lifecycle<F>(&self, observer: F) -> CallbackGuard
+    where
+        F: Fn(&CommandLifecycle) + Send + Sync + 'static,
+    {
+        let id = self.inner.command_observers.add(Arc::new(observer));
+        let inner = self.inner.clone();
+        CallbackGuard::new(move || inner.command_observers.remove(id))
+    }
+
+    fn emit_sent(&self, tx: &str, command_id: Arc<str>) {
+        self.inner.command_observers.emit(&CommandLifecycle::Sent {
+            tx: tx.into(),
+            command_id,
+        });
+    }
+
+    // The send queue refused the frame, so no response will ever retire the handler.
+    fn fail_rejected_command(&self, tx: &str, command_id: Option<Arc<str>>, message: &str) {
+        self.inner
+            .command_response_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(tx);
+        Self::emit_resolved(&self.inner, tx, command_id, Err(message.into()));
+    }
+
+    fn emit_local_failure(&self, tx: &str, command_id: Arc<str>, message: &str) {
+        self.emit_sent(tx, command_id.clone());
+        Self::emit_resolved(&self.inner, tx, Some(command_id), Err(message.into()));
+    }
+
+    fn emit_resolved(
+        inner: &MykoClientInner,
+        tx: &str,
+        command_id: Option<Arc<str>>,
+        result: Result<(), Arc<str>>,
+    ) {
+        if let Some(command_id) = command_id {
+            inner.command_observers.emit(&CommandLifecycle::Resolved {
+                tx: tx.into(),
+                command_id,
+                result,
+            });
+        }
+    }
 
     /// Register a handler for incoming commands of a specific type.
     ///
@@ -3145,6 +3254,11 @@ impl MykoClient {
             .and_then(|v| v.as_str())
             .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
 
+        let observed_id: Option<Arc<str>> = self
+            .inner
+            .command_observers
+            .is_observed()
+            .then(|| command.command_id.as_str().into());
         let cell = Cell::new(None).with_name(format!("cmd:{}", command.command_id).as_str());
         let cell_writer = cell.clone();
 
@@ -3155,19 +3269,36 @@ impl MykoClient {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             handlers.insert(
-                tx,
-                Box::new(move |result: Result<Value, String>| {
-                    cell_writer.set(Some(result));
-                }),
+                tx.clone(),
+                (
+                    observed_id.clone(),
+                    Box::new(move |result: Result<Value, String>| {
+                        cell_writer.set(Some(result));
+                    }),
+                ),
             );
         }
 
         if let Ok(frame) = self.encode_message(&MykoMessage::Command(command)) {
+            if let Some(command_id) = observed_id.clone() {
+                self.emit_sent(&tx, command_id);
+            }
             if let Err(error) = self.send_or_queue(frame) {
+                self.fail_rejected_command(&tx, observed_id, &error);
                 cell.set(Some(Err(error)));
             }
         } else {
-            cell.set(Some(Err("Could not serialize command".to_string())));
+            // The frame never left, so no response will ever retire the handler.
+            self.inner
+                .command_response_handlers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&tx);
+            let message = "Could not serialize command";
+            if let Some(command_id) = observed_id {
+                self.emit_local_failure(&tx, command_id, message);
+            }
+            cell.set(Some(Err(message.to_string())));
         }
 
         cell.lock()
@@ -4058,6 +4189,81 @@ mod address_tests {
     }
 }
 
+fn connection_matches_intent(inner: &MykoClientInner) -> bool {
+    matches!(
+        (inner.socket.intended_connection_state().get(), inner.socket.actual_connection_state().get()),
+        (ConnectionStatus::Connected(intended), ConnectionStatus::Connected(actual)) if intended == actual
+    )
+}
+
+fn update_connection_readiness(inner: &MykoClientInner) {
+    let mut readiness = inner
+        .readiness
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ready = connection_matches_intent(inner);
+    if ready && !readiness.ready {
+        readiness.flush.request();
+    }
+    readiness.ready = ready;
+    drop(readiness);
+    drain_requested_flushes(inner);
+}
+
+fn flush_pending_sends(inner: &MykoClientInner) {
+    inner
+        .readiness
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .flush
+        .request();
+    drain_requested_flushes(inner);
+}
+
+fn drain_requested_flushes(inner: &MykoClientInner) {
+    {
+        let mut readiness = inner
+            .readiness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if readiness.flush != PendingFlushPhase::Requested {
+            return;
+        }
+        readiness.flush = PendingFlushPhase::Draining;
+    }
+    loop {
+        flush_pending_sends_once(inner);
+        let mut readiness = inner
+            .readiness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if readiness.flush == PendingFlushPhase::DrainingWithRequest {
+            readiness.flush = PendingFlushPhase::Draining;
+            drop(readiness);
+        } else {
+            readiness.flush = PendingFlushPhase::Idle;
+            drop(readiness);
+            return;
+        }
+    }
+}
+
+fn flush_pending_sends_once(inner: &MykoClientInner) {
+    let mut pending = inner
+        .pending_sends
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut queued = std::mem::take(&mut *pending).into_iter();
+    while let Some(frame) = queued.next() {
+        if !connection_matches_intent(inner) || inner.socket.send(frame.clone()).is_err() {
+            pending.push_back(frame);
+            pending.extend(queued);
+            drop(pending);
+            return;
+        }
+    }
+}
+
 // The status check and enqueue share the reconnect drain's mutex. Otherwise a
 // sender can observe Disconnected before the drain, then enqueue after it.
 fn admit_send(
@@ -4068,7 +4274,7 @@ fn admit_send(
     let mut pending = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if connected() {
+    if pending.is_empty() && connected() {
         Ok(SendAdmission::Send(frame))
     } else {
         enqueue_disconnected_frame(&mut pending, frame).map(SendAdmission::Queued)
@@ -4099,6 +4305,414 @@ fn queue_report_delivery(inner: &MykoClientInner, tx: Arc<str>, outcome: Result<
 mod send_admission_tests {
     use super::*;
 
+    struct RejectingTransport {
+        status: Cell<ConnectionStatus, CellMutable>,
+        intended: Cell<ConnectionStatus, CellMutable>,
+        reject: AtomicBool,
+        attempted: Mutex<Vec<WsFrame>>,
+        on_send: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl SocketTransport for RejectingTransport {
+        fn set_addr(&self, _: Option<String>) {}
+        fn close(&self) {}
+        fn intended_connection_state(&self) -> Cell<ConnectionStatus, CellImmutable> {
+            self.intended.clone().lock()
+        }
+        fn actual_connection_state(&self) -> Cell<ConnectionStatus, CellImmutable> {
+            self.status.clone().lock()
+        }
+        fn read_rx(&self) -> flume::Receiver<WsFrame> {
+            flume::unbounded().1
+        }
+        fn send(&self, frame: WsFrame) -> Result<(), String> {
+            self.attempted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(frame.clone());
+            let action = self
+                .on_send
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(action) = action {
+                action();
+            }
+            if self.reject.load(Ordering::SeqCst)
+                && matches!(frame, WsFrame::Binary(ref data) if data == &[2])
+            {
+                Err("connection retired".into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn pending_flush_resumes_when_intent_catches_up_to_actual_connection() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        let transport = Arc::new(RejectingTransport {
+            status: Cell::new(ConnectionStatus::Disconnected),
+            intended: Cell::new(ConnectionStatus::Idle),
+            reject: AtomicBool::new(false),
+            attempted: Mutex::new(Vec::new()),
+            on_send: Mutex::new(None),
+        });
+        let client = MykoClient::with_transport(transport.clone());
+        *client
+            .inner
+            .pending_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            VecDeque::from([WsFrame::Binary(vec![1])]);
+        transport
+            .status
+            .set(ConnectionStatus::Connected("fixture".into()));
+        transport
+            .intended
+            .set(ConnectionStatus::Connected("fixture".into()));
+        assert!(
+            client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "pending must flush once both states are ready"
+        );
+    }
+
+    #[test]
+    fn reconnect_retains_rejected_and_remaining_frames_in_order() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        let transport = Arc::new(RejectingTransport {
+            status: Cell::new(ConnectionStatus::Disconnected),
+            intended: Cell::new(ConnectionStatus::Connected("fixture".into())),
+            reject: AtomicBool::new(true),
+            attempted: Mutex::new(Vec::new()),
+            on_send: Mutex::new(None),
+        });
+        let client = MykoClient::with_transport(transport.clone());
+        *client
+            .inner
+            .pending_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            [1, 2, 3].map(|value| WsFrame::Binary(vec![value])).into();
+
+        transport
+            .status
+            .set(ConnectionStatus::Connected("fixture".into()));
+
+        let data_frames = |frames: &mut dyn Iterator<Item = &WsFrame>| {
+            frames
+                .filter_map(|frame| match frame {
+                    WsFrame::Binary(data) => Some(data.clone()),
+                    WsFrame::Text(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            data_frames(
+                &mut transport
+                    .attempted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+            ),
+            [vec![1], vec![2]]
+        );
+        assert_eq!(
+            data_frames(
+                &mut client
+                    .inner
+                    .pending_sends
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+            ),
+            [vec![2], vec![3]]
+        );
+
+        transport.reject.store(false, Ordering::SeqCst);
+        transport.status.set(ConnectionStatus::Disconnected);
+        transport
+            .status
+            .set(ConnectionStatus::Connected("fixture".into()));
+
+        assert_eq!(
+            data_frames(
+                &mut transport
+                    .attempted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+            ),
+            [vec![1], vec![2], vec![2], vec![3]]
+        );
+        assert!(
+            client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn connected_sender_retries_retained_frames_before_new_data() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        let transport = Arc::new(RejectingTransport {
+            status: Cell::new(ConnectionStatus::Disconnected),
+            intended: Cell::new(ConnectionStatus::Connected("fixture".into())),
+            reject: AtomicBool::new(true),
+            attempted: Mutex::new(Vec::new()),
+            on_send: Mutex::new(None),
+        });
+        let client = MykoClient::with_transport(transport.clone());
+        *client
+            .inner
+            .pending_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            [1, 2, 3].map(|value| WsFrame::Binary(vec![value])).into();
+        transport
+            .status
+            .set(ConnectionStatus::Connected("fixture".into()));
+        transport.reject.store(false, Ordering::SeqCst);
+
+        assert!(client.send_or_queue(WsFrame::Binary(vec![4])).is_ok());
+
+        let attempted: Vec<_> = transport
+            .attempted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|frame| match frame {
+                WsFrame::Binary(data) => Some(data.clone()),
+                WsFrame::Text(_) => None,
+            })
+            .collect();
+        assert_eq!(attempted, [vec![1], vec![2], vec![2], vec![3], vec![4]]);
+        assert!(
+            client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn stale_connected_publication_does_not_flush_after_intent_changes() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        for intended in [
+            ConnectionStatus::Idle,
+            ConnectionStatus::Connected("next".into()),
+        ] {
+            let transport = Arc::new(RejectingTransport {
+                status: Cell::new(ConnectionStatus::Connected("fixture".into())),
+                intended: Cell::new(intended),
+                reject: AtomicBool::new(false),
+                attempted: Mutex::new(Vec::new()),
+                on_send: Mutex::new(None),
+            });
+            let client = MykoClient::with_transport(transport.clone());
+            *client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                VecDeque::from([WsFrame::Binary(vec![1])]);
+
+            assert!(client.send_or_queue(WsFrame::Binary(vec![2])).is_ok());
+
+            assert!(
+                !transport
+                    .attempted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .iter()
+                    .any(|frame| matches!(frame, WsFrame::Binary(_)))
+            );
+            let pending = client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                matches!(pending.iter().collect::<Vec<_>>().as_slice(), [WsFrame::Binary(first), WsFrame::Binary(second)] if first == &[1] && second == &[2])
+            );
+            drop(pending);
+        }
+    }
+
+    #[test]
+    fn aliased_connection_inputs_only_attempt_a_rejected_flush_once() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        let status = Cell::new(ConnectionStatus::Disconnected);
+        let transport = Arc::new(RejectingTransport {
+            status: status.clone(),
+            intended: status.clone(),
+            reject: AtomicBool::new(true),
+            attempted: Mutex::new(Vec::new()),
+            on_send: Mutex::new(None),
+        });
+        let client = MykoClient::with_transport(transport.clone());
+        *client
+            .inner
+            .pending_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            VecDeque::from([WsFrame::Binary(vec![2])]);
+        status.set(ConnectionStatus::Connected("fixture".into()));
+        let attempted = transport
+            .attempted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            attempted
+                .iter()
+                .filter(|frame| matches!(frame, WsFrame::Binary(_)))
+                .count(),
+            1
+        );
+        drop(attempted);
+    }
+
+    #[test]
+    fn readiness_guards_do_not_retain_the_client() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        let transport: Arc<dyn SocketTransport> = Arc::new(RejectingTransport {
+            status: Cell::new(ConnectionStatus::Disconnected),
+            intended: Cell::new(ConnectionStatus::Idle),
+            reject: AtomicBool::new(false),
+            attempted: Mutex::new(Vec::new()),
+            on_send: Mutex::new(None),
+        });
+        let client = MykoClient::with_transport_and_options(
+            &transport,
+            MykoClientOptions {
+                app_ping: false,
+                ..MykoClientOptions::default()
+            },
+        );
+        let weak = Arc::downgrade(&client.inner);
+        drop(client);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    #[allow(
+        clippy::panic_in_result_fn,
+        reason = "assertions verify bounded reentrancy; Result propagates process setup errors"
+    )]
+    fn readiness_flush_can_reenter_close_and_readdress() -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::test_util::scheduler_test_serial();
+        const CHILD: &str = "MYKO_REENTRANT_READINESS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "client::send_admission_tests::readiness_flush_can_reenter_close_and_readdress",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let timed_out = loop {
+                if child.try_wait()?.is_some() {
+                    break false;
+                }
+                if std::time::Instant::now() >= deadline {
+                    child.kill()?;
+                    break true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let output = child.wait_with_output()?;
+            assert!(
+                !timed_out && output.status.success(),
+                "reentrancy timed_out={timed_out}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+        for changes in [
+            vec![ConnectionStatus::Idle],
+            vec![ConnectionStatus::Connected("next".into())],
+            vec![
+                ConnectionStatus::Idle,
+                ConnectionStatus::Connected("fixture".into()),
+            ],
+        ] {
+            let intended = Cell::new(ConnectionStatus::Idle);
+            let next_intended = intended.clone();
+            let transport = Arc::new(RejectingTransport {
+                status: Cell::new(ConnectionStatus::Connected("fixture".into())),
+                intended: intended.clone(),
+                reject: AtomicBool::new(false),
+                attempted: Mutex::new(Vec::new()),
+                on_send: Mutex::new(Some(Box::new(move || {
+                    for next in changes {
+                        next_intended.set(next);
+                    }
+                }))),
+            });
+            let transport_dyn: Arc<dyn SocketTransport> = transport.clone();
+            let client = MykoClient::with_transport_and_options(
+                &transport_dyn,
+                MykoClientOptions {
+                    app_ping: false,
+                    ..MykoClientOptions::default()
+                },
+            );
+            *client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                VecDeque::from([WsFrame::Binary(vec![1]), WsFrame::Binary(vec![3])]);
+            intended.set(ConnectionStatus::Connected("fixture".into()));
+            let pending = client
+                .inner
+                .pending_sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if connection_matches_intent(&client.inner) {
+                assert!(pending.is_empty());
+            } else {
+                assert!(
+                    matches!(pending.iter().collect::<Vec<_>>().as_slice(), [WsFrame::Binary(last)] if last == &[3])
+                );
+            }
+            drop(pending);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn connected_sender_queues_behind_retained_pending_frames() {
+        let _serial = crate::test_util::scheduler_test_serial();
+        let pending = Mutex::new(VecDeque::from([WsFrame::Binary(vec![1])]));
+        assert!(matches!(
+            admit_send(&pending, WsFrame::Binary(vec![2]), || true),
+            Ok(SendAdmission::Queued(2))
+        ));
+        let frames = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            matches!(frames.iter().collect::<Vec<_>>().as_slice(), [WsFrame::Binary(first), WsFrame::Binary(second)] if first == &[1] && second == &[2])
+        );
+        drop(frames);
+    }
+
     #[test]
     #[allow(
         clippy::panic_in_result_fn,
@@ -4106,6 +4720,7 @@ mod send_admission_tests {
     )]
     fn reconnect_cannot_drain_between_status_check_and_enqueue()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::test_util::scheduler_test_serial();
         let pending = Arc::new(Mutex::new(VecDeque::new()));
         let (checked_tx, checked_rx) = std::sync::mpsc::channel();
         let (continue_tx, continue_rx) = std::sync::mpsc::channel();
@@ -4149,6 +4764,7 @@ mod send_admission_tests {
 
     #[test]
     fn sender_after_reconnect_sends_instead_of_waiting_for_another_connect() {
+        let _serial = crate::test_util::scheduler_test_serial();
         let pending = Mutex::new(VecDeque::new());
         let frame = WsFrame::Text("registration".into());
         assert!(
@@ -4211,6 +4827,7 @@ mod report_result_tests {
     }
     #[test]
     fn subscription_errors_are_separate_shared_recoverable_and_cleaned_up() {
+        let _serial = crate::test_util::scheduler_test_serial();
         use crate::entities::client::GetAllClients;
         let (client, transport) = fixture();
         let list = client.watch_query_state(GetAllClients {});
@@ -4323,6 +4940,7 @@ mod report_result_tests {
     #[test]
     fn report_errors_and_values_travel_through_the_frame_dispatcher()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::test_util::scheduler_test_serial();
         let (client, transport) = fixture();
         let cell = client.watch_report_result::<_, bool>(report());
         let (sent, received) = mpsc::channel();
@@ -4369,6 +4987,7 @@ mod report_result_tests {
     #[test]
     fn reconnect_clears_data_and_retires_old_transactions_and_handlers()
     -> Result<(), Box<dyn std::error::Error>> {
+        let _serial = crate::test_util::scheduler_test_serial();
         let (client, transport) = fixture();
         let cell = client.watch_report_result::<_, bool>(report());
         transport

@@ -7,10 +7,7 @@
 //! - [`Executor::InProcess`] — talks directly to a [`MykoServerContext`]; used by the
 //!   HTTP/WS MCP endpoints hosted inside the server.
 
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex};
 
 use hyphae::{Gettable, Watchable};
 use myko::{
@@ -27,11 +24,6 @@ use myko_auth::{AuthError, AuthSession, AuthorizationRequest, OperationKind};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
-
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn take_mutex<T>(value: &Mutex<Option<T>>) -> Option<T> {
     value
@@ -54,6 +46,68 @@ pub enum Executor {
     },
 }
 
+pub(crate) enum Rows {
+    Native(Vec<Arc<dyn myko::item::AnyItem>>),
+    Client(Arc<Vec<Value>>),
+}
+
+// Retained views report how far the publication has read and whether it is current.
+struct ViewState {
+    through: Value,
+    liveness: Value,
+}
+
+pub(crate) struct SnapshotResult {
+    contract: &'static myko::operation_index::ResultContract,
+    id: String,
+    item_type: String,
+    view_state: Option<ViewState>,
+    pub rows: Rows,
+}
+
+impl SnapshotResult {
+    fn new(
+        contract: &'static myko::operation_index::ResultContract,
+        id: &str,
+        item_type: &str,
+        rows: Rows,
+    ) -> Self {
+        Self {
+            contract,
+            id: id.into(),
+            item_type: item_type.into(),
+            view_state: None,
+            rows,
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Value {
+        self.wrap(Vec::new())
+    }
+
+    fn wrap(&self, rows: Vec<Value>) -> Value {
+        let mut result = self
+            .contract
+            .wrap(&self.id, &self.item_type, Value::Array(rows));
+        if let (Some(state), Some(fields)) = (&self.view_state, result.as_object_mut()) {
+            fields.insert("through".to_string(), state.through.clone());
+            fields.insert("liveness".to_string(), state.liveness.clone());
+        }
+        result
+    }
+
+    fn into_value(mut self) -> Value {
+        let rows = match std::mem::replace(&mut self.rows, Rows::Native(Vec::new())) {
+            Rows::Native(rows) => rows
+                .into_iter()
+                .map(|item| serde_json::to_value(&*item).unwrap_or(Value::Null))
+                .collect(),
+            Rows::Client(rows) => Arc::unwrap_or_clone(rows),
+        };
+        self.wrap(rows)
+    }
+}
+
 fn operation_auth_error(error: AuthError, kind: &str, operation: &str) -> String {
     format!("{error} for {kind} {operation}")
 }
@@ -71,6 +125,33 @@ impl Executor {
             session.check().map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    pub(crate) fn authorize_result(
+        &self,
+        kind: &str,
+        operation: &str,
+        arguments: &Value,
+    ) -> Result<(), String> {
+        let Self::External { session, .. } = self else {
+            return Ok(());
+        };
+        if kind == "command" {
+            return self.check();
+        }
+        let kind_value = match kind {
+            "query" => OperationKind::Query,
+            "view" => OperationKind::View,
+            "report" => OperationKind::Report,
+            _ => return self.check(),
+        };
+        session
+            .authorize(AuthorizationRequest::Execute {
+                kind: kind_value,
+                operation,
+                arguments,
+            })
+            .map_err(|error| operation_auth_error(error, kind, operation))
     }
 
     pub(crate) fn can_discover(&self, kind: &str, operation: &str) -> bool {
@@ -118,6 +199,19 @@ impl Executor {
     ///
     /// Returns an error when the query cannot be executed.
     pub async fn execute_query(&self, query_id: &str, args: Value) -> Result<Value, String> {
+        let result = self
+            .execute_query_snapshot(query_id, args.clone())
+            .await
+            .map(SnapshotResult::into_value);
+        self.authorize_result("query", query_id, &args)?;
+        result
+    }
+
+    pub(crate) async fn execute_query_snapshot(
+        &self,
+        query_id: &str,
+        args: Value,
+    ) -> Result<SnapshotResult, String> {
         match self {
             Self::Client(client) => client_execute_query(client.clone(), query_id, args).await,
             Self::InProcess(ctx) => in_process_execute_query(ctx.clone(), query_id, args, None),
@@ -178,6 +272,19 @@ impl Executor {
     ///
     /// Returns an error when the view cannot be executed.
     pub async fn execute_view(&self, view_id: &str, args: Value) -> Result<Value, String> {
+        let result = self
+            .execute_view_snapshot(view_id, args.clone())
+            .await
+            .map(SnapshotResult::into_value);
+        self.authorize_result("view", view_id, &args)?;
+        result
+    }
+
+    pub(crate) async fn execute_view_snapshot(
+        &self,
+        view_id: &str,
+        args: Value,
+    ) -> Result<SnapshotResult, String> {
         match self {
             Self::Client(client) => client_execute_view(client.clone(), view_id, args).await,
             Self::InProcess(ctx) => in_process_execute_view(ctx.clone(), view_id, args, None),
@@ -275,7 +382,7 @@ async fn client_execute_query(
     client: Arc<MykoClient>,
     query_id: &str,
     arguments: Value,
-) -> Result<Value, String> {
+) -> Result<SnapshotResult, String> {
     let reg = unique_registration(
         inventory::iter::<QueryRegistration>
             .into_iter()
@@ -302,7 +409,7 @@ async fn client_execute_query(
     };
 
     let cell = client.watch_query_raw(wrapped);
-    let (result_tx, result_rx) = oneshot::channel::<Vec<Value>>();
+    let (result_tx, result_rx) = oneshot::channel::<Arc<Vec<Value>>>();
     let result_tx = Arc::new(Mutex::new(Some(result_tx)));
     let seen_initial = Arc::new(Mutex::new(false));
     let result_tx_sub = result_tx.clone();
@@ -321,16 +428,17 @@ async fn client_execute_query(
                 return;
             }
             if let Some(tx) = take_mutex(&result_tx_sub) {
-                let _ = tx.send((**items).clone());
+                let _ = tx.send(Arc::clone(items));
             }
         }
     });
 
-    match tokio::time::timeout(QUERY_TIMEOUT, result_rx).await {
-        Ok(Ok(items)) => Ok(myko::operation_index::QUERY_RESULT.wrap(
+    match crate::time_limits::MCP_QUERY_TIMEOUT.run(result_rx).await {
+        Ok(Ok(items)) => Ok(SnapshotResult::new(
+            &myko::operation_index::QUERY_RESULT,
             query_id,
             reg.query_item_type,
-            Value::Array(items),
+            Rows::Client(items),
         )),
         Ok(Err(_)) => Err("Query channel closed".to_string()),
         Err(_) => Err("Timeout waiting for query response".to_string()),
@@ -341,7 +449,7 @@ async fn client_execute_view(
     client: Arc<MykoClient>,
     view_id: &str,
     arguments: Value,
-) -> Result<Value, String> {
+) -> Result<SnapshotResult, String> {
     let reg = unique_registration(
         inventory::iter::<ViewRegistration>
             .into_iter()
@@ -369,7 +477,7 @@ async fn client_execute_view(
     };
 
     let cell = client.watch_view_raw(wrapped);
-    let (result_tx, result_rx) = oneshot::channel::<Vec<Value>>();
+    let (result_tx, result_rx) = oneshot::channel::<Arc<Vec<Value>>>();
     let result_tx = Arc::new(Mutex::new(Some(result_tx)));
     let seen_initial = Arc::new(Mutex::new(false));
     let result_tx_sub = result_tx.clone();
@@ -388,16 +496,17 @@ async fn client_execute_view(
                 return;
             }
             if let Some(tx) = take_mutex(&result_tx_sub) {
-                let _ = tx.send((**items).clone());
+                let _ = tx.send(Arc::clone(items));
             }
         }
     });
 
-    match tokio::time::timeout(QUERY_TIMEOUT, result_rx).await {
-        Ok(Ok(items)) => Ok(myko::operation_index::VIEW_RESULT.wrap(
+    match crate::time_limits::MCP_QUERY_TIMEOUT.run(result_rx).await {
+        Ok(Ok(items)) => Ok(SnapshotResult::new(
+            &myko::operation_index::VIEW_RESULT,
             view_id,
             reg.view_item_type,
-            Value::Array(items),
+            Rows::Client(items),
         )),
         Ok(Err(_)) => Err("View channel closed".to_string()),
         Err(_) => Err("Timeout waiting for view response".to_string()),
@@ -440,7 +549,7 @@ async fn client_execute_report(
         }
     });
 
-    match tokio::time::timeout(REPORT_TIMEOUT, result_rx).await {
+    match crate::time_limits::MCP_REPORT_TIMEOUT.run(result_rx).await {
         Ok(Ok(value)) => {
             Ok(myko::operation_index::REPORT_RESULT.wrap(report_id, reg.output_type, value))
         }
@@ -467,7 +576,8 @@ async fn client_execute_command(
             }
         });
 
-        let connected = tokio::time::timeout(CONNECT_TIMEOUT, rx_connected)
+        let connected = crate::time_limits::MCP_CONNECT_TIMEOUT
+            .run(rx_connected)
             .await
             .unwrap_or(Ok(false))
             .unwrap_or(false);
@@ -501,7 +611,7 @@ async fn client_execute_command(
         }
     });
 
-    match tokio::time::timeout(COMMAND_TIMEOUT, resp_rx).await {
+    match crate::time_limits::MCP_COMMAND_TIMEOUT.run(resp_rx).await {
         Ok(Ok(Ok(response))) => {
             Ok(myko::operation_index::COMMAND_RESULT.wrap(command_id, "", response))
         }
@@ -519,7 +629,7 @@ fn in_process_execute_query(
     query_id: &str,
     arguments: Value,
     session: Option<&AuthSession>,
-) -> Result<Value, String> {
+) -> Result<SnapshotResult, String> {
     let query_data = unique_registration(
         ctx.handler_registry
             .queries()
@@ -553,15 +663,19 @@ fn in_process_execute_query(
     )
     .map_err(|e| format!("Failed to build query cell: {e}"))?;
 
-    let items: Vec<Value> = output
+    let items = output
         .read_current()
         .map_err(|e| format!("Failed to read current query {query_id}: {e}"))?
         .into_values()
-        .map(|item| serde_json::to_value(&*item).unwrap_or(Value::Null))
         .collect();
     drop(ctx);
 
-    Ok(myko::operation_index::QUERY_RESULT.wrap(query_id, &item_type, Value::Array(items)))
+    Ok(SnapshotResult::new(
+        &myko::operation_index::QUERY_RESULT,
+        query_id,
+        &item_type,
+        Rows::Native(items),
+    ))
 }
 
 fn in_process_execute_view(
@@ -569,7 +683,7 @@ fn in_process_execute_view(
     view_id: &str,
     arguments: Value,
     session: Option<&AuthSession>,
-) -> Result<Value, String> {
+) -> Result<SnapshotResult, String> {
     let view_data = unique_registration(
         ctx.handler_registry
             .views()
@@ -606,22 +720,25 @@ fn in_process_execute_view(
     let (items, through, liveness) = view_output_snapshot(output);
     drop(ctx);
 
-    let mut result =
-        myko::operation_index::VIEW_RESULT.wrap(view_id, &item_type, Value::Array(items));
-    if let Some(fields) = result.as_object_mut() {
-        fields.insert("through".to_string(), json!(through));
-        fields.insert("liveness".to_string(), json!(liveness));
-    }
+    let mut result = SnapshotResult::new(
+        &myko::operation_index::VIEW_RESULT,
+        view_id,
+        &item_type,
+        Rows::Native(items),
+    );
+    result.view_state = Some(ViewState { through, liveness });
     Ok(result)
 }
 
-fn view_output_snapshot(output: myko::view::RegisteredViewOutput) -> (Vec<Value>, Value, Value) {
+fn view_output_snapshot(
+    output: myko::view::RegisteredViewOutput,
+) -> (Vec<Arc<dyn myko::item::AnyItem>>, Value, Value) {
     match output {
         myko::view::RegisteredViewOutput::LocalMap(cellmap) => {
             let items = cellmap
                 .snapshot()
                 .into_iter()
-                .map(|(_, item)| serde_json::to_value(&*item).unwrap_or(Value::Null))
+                .map(|(_, item)| item)
                 .collect();
             (
                 items,
@@ -632,12 +749,7 @@ fn view_output_snapshot(output: myko::view::RegisteredViewOutput) -> (Vec<Value>
         }
         myko::view::RegisteredViewOutput::RetainedPublication(publication) => {
             let snapshot = publication.current();
-            let items = snapshot
-                .value
-                .unwrap_or_default()
-                .into_values()
-                .map(|item| serde_json::to_value(&*item).unwrap_or(Value::Null))
-                .collect();
+            let items = snapshot.value.unwrap_or_default().into_values().collect();
             (
                 items,
                 serde_json::to_value(snapshot.through).unwrap_or(Value::Null),
@@ -794,6 +906,12 @@ mod tests {
         }
     }
 
+    fn row_values(rows: &[Arc<dyn AnyItem>]) -> Vec<Value> {
+        rows.iter()
+            .map(|row| serde_json::to_value(&**row).unwrap_or(Value::Null))
+            .collect()
+    }
+
     fn item(id: &str, value: u32) -> Arc<dyn AnyItem> {
         Arc::new(TestItem {
             id: id.into(),
@@ -809,7 +927,7 @@ mod tests {
 
         let (items, through, liveness) = view_output_snapshot(output);
 
-        assert_eq!(items, vec![json!({"id": "local", "value": 1})]);
+        assert_eq!(row_values(&items), vec![json!({"id": "local", "value": 1})]);
         assert_eq!(through, Value::Null);
         assert_eq!(
             liveness,
@@ -833,7 +951,10 @@ mod tests {
 
         let (items, through, liveness) = view_output_snapshot(output);
 
-        assert_eq!(items, vec![json!({"id": "retained", "value": 7})]);
+        assert_eq!(
+            row_values(&items),
+            vec![json!({"id": "retained", "value": 7})]
+        );
         assert_eq!(through, json!(9));
         assert_eq!(
             liveness,

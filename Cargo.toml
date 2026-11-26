@@ -147,14 +147,14 @@ gpui = { package = "gpui-unofficial", version = "=1.16.1" }
 gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.16.1" }
 
 # Internal crates
-myko-auth = { version = "6.16.1", path = "libs/myko/auth" }
-myko-permissions = { version = "6.16.1", path = "libs/myko/permissions", default-features = false }
-myko-permissions-leptos = { path = "libs/myko/permissions-leptos", version = "6.16.1" }
-autosocket = { version = "6.16.1", path = "libs/autosocket" }
-myko-gpui = { version = "6.16.1", path = "libs/myko/gpui" }
-myko-leptos = { version = "6.16.1", path = "libs/myko/leptos" }
-myko-macros = { version = "6.16.1", path = "libs/myko/macros" }
-myko = { version = "6.16.1", path = "libs/myko/core" }
+myko-auth = { version = "6.19.4", path = "libs/myko/auth" }
+myko-permissions = { version = "6.19.4", path = "libs/myko/permissions", default-features = false }
+myko-permissions-leptos = { path = "libs/myko/permissions-leptos", version = "6.19.4" }
+autosocket = { version = "6.19.4", path = "libs/autosocket" }
+myko-gpui = { version = "6.19.4", path = "libs/myko/gpui" }
+myko-leptos = { version = "6.19.4", path = "libs/myko/leptos" }
+myko-macros = { version = "6.19.4", path = "libs/myko/macros" }
+myko = { version = "6.19.4", path = "libs/myko/core" }
 myko-authority = { version = "7.0.0-alpha.1", path = "libs/myko/authority" }
 myko-discovery = { version = "7.0.0-alpha.1", path = "libs/myko/discovery" }
 myko-wire = { version = "7.0.0-alpha.1", path = "libs/myko/wire" }
@@ -167,7 +167,7 @@ myko-node = { version = "7.0.0-alpha.1", path = "libs/myko/node" }
 myko-ratatui = { version = "7.0.0-alpha.1", path = "libs/myko/ratatui" }
 myko-swift = { version = "7.0.0-alpha.1", path = "libs/myko/swift" }
 myko-redb = { version = "7.0.0-alpha.1", path = "libs/myko/redb" }
-myko-server = { version = "6.16.1", path = "libs/myko/server" }
+myko-server = { version = "6.19.4", path = "libs/myko/server" }
 
 [patch.crates-io]
 # Test the Git-distributed GPUI bridge against this workspace's Myko core.

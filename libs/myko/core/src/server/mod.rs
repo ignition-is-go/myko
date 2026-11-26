@@ -50,6 +50,8 @@ mod handler_registry;
 pub mod history_feed;
 pub mod history_replay;
 pub mod persister;
+mod provenance;
+pub use provenance::{EventRecord, OperationProvenance};
 mod protocol;
 mod relationship_manager;
 pub mod report_cache_stats;
@@ -80,8 +82,8 @@ pub use history_feed::{
     HistoryFeedRow, HistoryFilter, HistoryResetReason, HistorySubscription, HistoryUpdate,
 };
 pub use history_replay::{
-    CommittedHistoryEvent, EntityHistory, HistoryEntityKey, HistoryEvent, HistoryPage,
-    HistoryReplayProvider,
+    CommittedHistoryEvent, EntityHistory, EntityHistoryAliasRegistration, HistoryEntityKey,
+    HistoryEvent, HistoryPage, HistoryReplayProvider, history_storage_types,
 };
 pub use persister::{
     BlackholePersister, NullPersister, PersistError, PersistHealth, Persister, PersisterRouter,
@@ -94,3 +96,10 @@ pub use retained_evidence::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod native_map;
+
+mod proposed_state;
+mod transaction_history;
+pub use proposed_state::{
+    MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
+};
+pub use transaction_history::{TransactionChange, TransactionHistory, UserTransaction};
