@@ -68,7 +68,7 @@ fn joined_demo_tasks(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use hyphae::{CellMap, MapDiff, MapQuery as _};
+    use hyphae::{CellMap, MapDiff};
 
     use super::*;
     use crate::test_util::scheduler_test_serial;

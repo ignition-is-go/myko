@@ -2,7 +2,7 @@
 name = "myko-node"
 version = "7.0.0-alpha.1"
 edition.workspace = true
-description = "Restartable Redb and Iroh node runtime for Myko 7 federation"
+description = "Restartable Redb and Iroh node runtime for Myko federation"
 license = "AGPL-3.0-or-later"
 
 [lints]

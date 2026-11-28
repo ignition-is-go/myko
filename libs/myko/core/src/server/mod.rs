@@ -49,6 +49,11 @@ pub mod federated_source;
 mod handler_registry;
 pub mod history_feed;
 pub mod history_replay;
+mod log_load;
+pub use log_load::{LoadSummary, LogLoad};
+pub mod partition;
+mod pending_writes;
+pub use pending_writes::PendingWrites;
 pub mod persister;
 mod provenance;
 pub use provenance::{EventRecord, OperationProvenance};
@@ -59,7 +64,9 @@ pub mod report_cache_stats;
 mod retained_evidence;
 
 pub use client_registry::{client_registry, init_client_registry, try_client_registry};
-pub use client_session::{ClientSession, NodeFrameSend, PendingQueryResponse, SessionSink};
+pub use client_session::{
+    ClientSession, CommandValueKey, NodeFrameSend, PendingQueryResponse, SessionSink,
+};
 pub(crate) use context::Origin;
 pub use context::{CausalDiagnostics, CausalLimits, MykoServerContext, MykoServerRuntime};
 #[cfg(not(target_arch = "wasm32"))]
@@ -84,6 +91,11 @@ pub use history_feed::{
 pub use history_replay::{
     CommittedHistoryEvent, EntityHistory, EntityHistoryAliasRegistration, HistoryEntityKey,
     HistoryEvent, HistoryPage, HistoryReplayProvider, history_storage_types,
+};
+pub use partition::{
+    MergedAcrossPartitions, MergedViewRegistration, PartitionError, PartitionKey,
+    PartitionKeyField, PartitionKeyRegistration, PartitionSchema, PartitionServices, RouteInput,
+    SubscriptionWatch,
 };
 pub use persister::{
     BlackholePersister, NullPersister, PersistError, PersistHealth, Persister, PersisterRouter,

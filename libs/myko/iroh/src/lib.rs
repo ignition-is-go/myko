@@ -1,4 +1,4 @@
-//! Iroh transport adapter for Myko 7 immutable replication batches.
+//! Iroh transport adapter for Myko federation immutable replication batches.
 //!
 //! This crate owns peer connectivity only. Command admission, history,
 //! idempotency, and event ingestion remain in `myko-federation`. Explicit pulls

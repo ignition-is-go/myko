@@ -1,4 +1,4 @@
-# Myko 7 design in one page
+# Myko federation design in one page
 
 Status: the agreed design, recorded 2026-11-14 with the operator. Most of it is
 not implemented. The "today" column says what `feat/federation` does now, from

@@ -1,4 +1,4 @@
-//! Transport-neutral federation primitives for Myko 7.
+//! Transport-neutral federation primitives for Myko.
 //!
 //! This crate deliberately has no socket, HTTP, Iroh, Tokio, or storage-engine
 //! dependency. A node is an authenticated command/history endpoint. It also

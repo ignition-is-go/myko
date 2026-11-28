@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use hyphae::{MapQuery, traits::CellValue};
+use hyphae::{CellValue, MapQuery};
 
-use super::cell::{FilteredViewCellMap, erase_typed_view_map};
+use super::cell::{FilteredViewCellMap, materialize_erased_view};
 use crate::item::AnyItem;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -108,7 +108,7 @@ where
     type Item = T;
 
     fn into_registered(self) -> RegisteredViewOutput {
-        RegisteredViewOutput::LocalMap(erase_typed_view_map(self.query.materialize()))
+        RegisteredViewOutput::LocalMap(materialize_erased_view(self.query))
     }
 }
 

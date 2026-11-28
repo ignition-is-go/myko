@@ -1,4 +1,4 @@
-//! Durable embedded event journal for transport-neutral Myko 7 nodes.
+//! Durable embedded event journal for transport-neutral Myko federation nodes.
 //!
 //! The database stores only immutable node-local history and stable node
 //! identity. Myko rebuilds command and graph projections from that history on

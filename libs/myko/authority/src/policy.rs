@@ -47,7 +47,7 @@ impl AuthorityPolicy {
             .and_then(|retained| AuthorityFactSources::open(retained, source_node, &scope).ok())
             .map(Arc::new);
         let revision = Arc::new(AtomicU64::new(0));
-        let revision_writer = Cell::new(0_u64).with_name("myko.authority.revision");
+        let revision_writer = Cell::new(0_u64);
         let revision_cell = revision_writer.clone().lock();
         let revision_guards = facts
             .as_ref()

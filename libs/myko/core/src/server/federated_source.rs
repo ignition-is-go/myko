@@ -129,8 +129,7 @@ where
         let through = initial_snapshot.through();
         let initial = selected_snapshot_state::<T>(&initial_snapshot, &selection)?;
         let (writer, snapshots) = live_subscription(initial);
-        let rows_writer = CellMap::<SourcedItemKey<T::Id>, Arc<SourcedItem<T>>, CellMutable>::new()
-            .with_name("myko.federated.sourced_rows");
+        let rows_writer = CellMap::<SourcedItemKey<T::Id>, Arc<SourcedItem<T>>, CellMutable>::new();
         let rows = rows_writer.clone().lock();
         let mut publications = snapshots.watch_publications();
         let initial_publication = publications.recv().map_err(|error| error.to_string())?;
@@ -305,8 +304,7 @@ impl FederatedMapSource {
             writer,
             armed: true,
         };
-        let rows_writer = CellMap::<Arc<str>, Arc<dyn AnyItem>, CellMutable>::new()
-            .with_name("myko.federated.rows");
+        let rows_writer = CellMap::<Arc<str>, Arc<dyn AnyItem>, CellMutable>::new();
         let initial_rows = initial
             .projection
             .values()
@@ -324,8 +322,7 @@ impl FederatedMapSource {
             epoch: 0,
             liveness: initial.liveness,
         };
-        let revision_writer =
-            Cell::new(initial_revision.clone()).with_name("myko.federated.revision");
+        let revision_writer = Cell::new(initial_revision.clone());
         let published = Arc::new(PublishedRevision::new(initial_revision));
         let published_for_task = Arc::clone(&published);
         let rows = rows_writer.clone().lock();
@@ -927,7 +924,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
 
-    use hyphae::{Gettable as _, Signal, Watchable as _};
+    use hyphae::{Signal, Watchable as _};
     use myko_federation::{
         AuthorityPresentation, BatchId, ChangeBatch, CommandId, CommandRequest, ItemMutation,
         PrincipalId, ResourceClaim, ResourceClaimKind, ServiceId,

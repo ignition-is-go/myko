@@ -2,7 +2,7 @@
 name = "myko-redb"
 version = "7.0.0-alpha.1"
 edition.workspace = true
-description = "Durable embedded event journal for Myko 7 federation nodes"
+description = "Durable embedded event journal for Myko federation nodes"
 license = "AGPL-3.0-or-later"
 
 [lints]

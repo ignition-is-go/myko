@@ -2,7 +2,7 @@
 name = "myko-federation"
 version = "7.0.0-alpha.1"
 edition.workspace = true
-description = "Transport-neutral command, history, and subscription foundation for Myko 7"
+description = "Transport-neutral command, history, and subscription foundation for Myko federation"
 license = "AGPL-3.0-or-later"
 
 [lints]

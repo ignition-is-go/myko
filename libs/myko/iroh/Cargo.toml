@@ -2,7 +2,7 @@
 name = "myko-iroh"
 version = "7.0.0-alpha.1"
 edition.workspace = true
-description = "Iroh replication transport for Myko 7 federation batches"
+description = "Iroh replication transport for Myko federation batches"
 license = "AGPL-3.0-or-later"
 
 [lints]

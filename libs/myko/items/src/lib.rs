@@ -1,4 +1,4 @@
-//! Transport-neutral typed item contracts for Myko 7.
+//! Transport-neutral typed item contracts for Myko federation.
 //!
 //! This crate deliberately has no networking or runtime dependency. Domain
 //! crates define entities with [`myko_item`], federation logs carry

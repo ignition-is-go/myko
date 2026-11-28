@@ -208,8 +208,7 @@ where
                     queued: VecDeque::new(),
                     draining: false,
                 }),
-                publication: hyphae::scheduler::no_coalesce(|| Cell::new(latest))
-                    .with_name("myko.live_publication"),
+                publication: hyphae::scheduler::no_coalesce(|| Cell::new(latest)),
             }),
         }
     }
@@ -301,7 +300,7 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use hyphae::{Signal, Watchable as _};
+    use hyphae::Signal;
 
     use super::*;
     use crate::{LiveSubscriptionState, SubscriptionLiveness};

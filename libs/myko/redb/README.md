@@ -1,7 +1,7 @@
 # myko-redb
 
 `myko-redb` is the opt-in embedded durability adapter for the transport-neutral
-Myko 7 federation foundation.
+Myko federation foundation.
 
 It stores a stable node identity and the complete node-local immutable event
 log in Redb using immediate-durability transactions. It also stores monotonic,

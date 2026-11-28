@@ -1,4 +1,4 @@
-//! Restartable native node composition for Myko 7.
+//! Restartable native node composition for Myko federation.
 //!
 //! This crate combines the transport-neutral federation node, a durable Redb
 //! journal, and the native Iroh transport. It owns operational identity and

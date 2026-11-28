@@ -145,7 +145,7 @@ impl<T: AnyOutput + PartialEq, C: hyphae::CellValue + serde::Serialize> ReportBu
 }
 
 pub enum WeakReportValue<T: AnyOutput + PartialEq> {
-    LocalCell(hyphae::cell::WeakCell<Arc<T>, CellImmutable>),
+    LocalCell(hyphae::WeakCell<Arc<T>, CellImmutable>),
     #[cfg(not(target_arch = "wasm32"))]
     RetainedPublication(myko_federation::WeakLiveSubscription<Arc<T>, serde_json::Value>),
 }

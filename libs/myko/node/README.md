@@ -1,6 +1,6 @@
 # myko-node
 
-`myko-node` is the restartable native-node composition for Myko 7. It combines:
+`myko-node` is the restartable native-node composition for Myko federation. It combines:
 
 - a transport-neutral `myko-federation::Node`;
 - an immutable `myko-redb::RedbJournal` and source-aware peer checkpoints;

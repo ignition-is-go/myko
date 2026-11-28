@@ -317,8 +317,7 @@ where
         let fold = projected_diffs
             .join(state)
             .scan(initial, fold_collection_revision)
-            .materialize()
-            .with_name("myko.live_collection.plan.fold");
+            .materialize();
         let publication = hyphae::scheduler::no_coalesce(|| {
             fold.clone()
                 .map(|fold| LivePublication {
@@ -326,8 +325,7 @@ where
                     state: fold.revision.clone(),
                 })
                 .materialize()
-        })
-        .with_name("myko.live_collection.plan.publication");
+        });
         let (writer, output) = live_collection(
             Vec::new(),
             LiveCollectionState {
@@ -369,12 +367,8 @@ where
                     },
                 )
                 .materialize()
-        })
-        .with_name("myko.live_collection.plan.unapplied");
-        let settled = unapplied
-            .map(|log| log.clone())
-            .materialize()
-            .with_name("myko.live_collection.plan.settled");
+        });
+        let settled = unapplied.map(|log| log.clone()).materialize();
         let guard = settled.subscribe(move |signal| {
             let Signal::Value(log) = signal else {
                 return;
@@ -733,8 +727,7 @@ where
                     liveness: state.liveness.clone(),
                 }
             })
-            .materialize()
-            .with_name("myko.live_collection.as_subscription");
+            .materialize();
         LiveSubscription::from_state_cell(state)
     }
 
@@ -1335,7 +1328,7 @@ where
     }
     let revision_events = Arc::new(Mutex::new(Vec::new()));
     let revision_gate = Arc::new(ReentrantMutex::new(()));
-    let mutable_rows = CellMap::new().with_name("myko.live_collection.rows");
+    let mutable_rows = CellMap::new();
     mutable_rows.replace_all(rows.clone());
     let mutable_publication = hyphae::scheduler::no_coalesce(|| {
         Cell::new(LivePublication {
@@ -1345,19 +1338,16 @@ where
                 state,
             },
         })
-    })
-    .with_name("myko.live_collection.publication");
+    });
     let publication = mutable_publication.clone().lock();
     let revision = publication
         .clone()
         .map(|publication| publication.state.clone())
-        .materialize()
-        .with_name("myko.live_collection.revision");
+        .materialize();
     let state = revision
         .clone()
         .map(|revision| revision.state.clone())
-        .materialize()
-        .with_name("myko.live_collection.state");
+        .materialize();
     let readable = LiveCollection {
         rows: mutable_rows.clone().lock(),
         state,
@@ -1391,9 +1381,8 @@ where
 
 /// Weak cache reference preserving the original publication sequence.
 pub struct WeakLiveSubscription<T: hyphae::CellValue, C: hyphae::CellValue = LogPosition> {
-    state: hyphae::cell::WeakCell<LiveSubscriptionState<T, C>, CellImmutable>,
-    publication:
-        hyphae::cell::WeakCell<LivePublication<LiveSubscriptionState<T, C>>, CellImmutable>,
+    state: hyphae::WeakCell<LiveSubscriptionState<T, C>, CellImmutable>,
+    publication: hyphae::WeakCell<LivePublication<LiveSubscriptionState<T, C>>, CellImmutable>,
 }
 
 impl<T: hyphae::CellValue, C: hyphae::CellValue> WeakLiveSubscription<T, C> {
@@ -1567,8 +1556,7 @@ where
         let state = publication
             .clone()
             .map(|publication| publication.state.clone())
-            .materialize()
-            .with_name("myko.live_subscription.state");
+            .materialize();
         Self { state, publication }
     }
 
@@ -1624,8 +1612,7 @@ where
                 },
             )
             .map(|(_, state)| state.clone())
-            .materialize()
-            .with_name("myko.live_subscription.map_value");
+            .materialize();
         LiveSubscription::from_publication_cell(publication)
     }
 
@@ -1714,8 +1701,7 @@ where
             .clone()
             .join(other.state.clone())
             .scan(initial, coherent_join_state)
-            .materialize()
-            .with_name("myko.live_subscription.join_coherent");
+            .materialize();
         LiveSubscription::from_state_cell(state)
     }
 
@@ -1748,8 +1734,7 @@ where
             .clone()
             .join(other.state.clone())
             .scan(initial, frontier_join_state)
-            .materialize()
-            .with_name("myko.live_subscription.join_frontiers");
+            .materialize();
         LiveSubscription::from_state_cell(state)
     }
 }
@@ -2056,7 +2041,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use hyphae::{MapValuesExt as _, Signal, Watchable as _};
+    use hyphae::{MapValuesExt as _, Signal};
 
     use super::*;
 

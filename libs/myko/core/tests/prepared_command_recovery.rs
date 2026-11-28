@@ -102,7 +102,7 @@ impl std::fmt::Debug for EffectGate {
 
 impl EffectGate {
     fn new() -> Self {
-        let writer = Cell::new(0_u64).with_name("prepared-command-recovery-policy-revision");
+        let writer = Cell::new(0_u64);
         let revision = writer.clone().lock();
         Self {
             blocked: Mutex::new(BTreeSet::new()),

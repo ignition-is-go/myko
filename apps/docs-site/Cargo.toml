@@ -3,7 +3,7 @@ name = "myko-docs-site"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Interactive architecture field guide for Myko 7"
+description = "Interactive architecture field guide for Myko federation"
 
 [package.metadata.flux]
 tasks = ["check", "build", "check-wasm"]

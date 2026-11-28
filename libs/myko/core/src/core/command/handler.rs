@@ -116,6 +116,45 @@ impl CommandContext {
     // Convenience accessors
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// This command, run on the context of the open partition `key`: its
+    /// one-shot reads read that partition, and its reactive reads are built
+    /// there. Writes are routed by their items from any context.
+    ///
+    /// # Errors
+    /// Returns a command error when the partition is not open.
+    pub fn in_partition(&self, key: &crate::server::PartitionKey) -> Result<Self, CommandError> {
+        let server_ctx = self
+            .server_ctx()
+            .partition(key)
+            .ok_or_else(|| self.error(crate::server::PartitionError::NotOpen(key.clone())))?;
+        Ok(Self {
+            server_ctx: Some(Arc::new(server_ctx)),
+            ..self.clone()
+        })
+    }
+
+    /// The partition this command runs in. `None` on the root context.
+    #[must_use]
+    pub fn partition_key(&self) -> Option<&crate::server::PartitionKey> {
+        self.server_ctx.as_ref()?.partition_key()
+    }
+
+    fn error(&self, message: impl std::fmt::Display) -> CommandError {
+        CommandError::new(
+            self.req.tx.to_string(),
+            self.command_id.to_string(),
+            message.to_string(),
+        )
+    }
+
+    /// Run a one-shot read on this command's context, refused when it reads
+    /// a partitioned type from the root context, where it has no rows.
+    fn read<R>(&self, read: impl FnOnce() -> R) -> Result<R, CommandError> {
+        self.server_ctx()
+            .checked(read)
+            .map_err(|refused| self.error(refused))
+    }
+
     /// Get the request creation timestamp.
     #[must_use]
     pub fn created_at(&self) -> &str {
@@ -128,22 +167,14 @@ impl CommandContext {
     ///
     /// # Errors
     ///
-    /// Returns an error when the requested operation cannot be completed.
+    /// Returns an error when the query reads a partitioned type from the
+    /// root context.
     pub fn exec_query_first<Q>(&self, query: Q) -> Result<Option<Arc<Q::Item>>, CommandError>
     where
         Q: QueryParams,
         Q::Item: DeserializeOwned + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        {
-            let _operation = self
-                .server_ctx()
-                .operation_scope(self.operation_provenance());
-            Ok(self
-                .server_ctx()
-                .query_snapshot(query, self.req.clone())
-                .into_iter()
-                .next())
-        }
+        self.exec_query(query).map(|rows| rows.into_iter().next())
     }
 
     /// Execute a query and return all results.
@@ -152,22 +183,22 @@ impl CommandContext {
     ///
     /// # Errors
     ///
-    /// Returns an error when the requested operation cannot be completed.
+    /// Returns an error when the query reads a partitioned type from the
+    /// root context.
     pub fn exec_query<Q>(&self, query: Q) -> Result<Vec<Arc<Q::Item>>, CommandError>
     where
         Q: QueryParams,
         Q::Item: DeserializeOwned + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        {
-            let _operation = self
-                .server_ctx()
-                .operation_scope(self.operation_provenance());
-            Ok(self
-                .server_ctx()
+        let _operation = self
+            .server_ctx()
+            .operation_scope(self.operation_provenance());
+        self.read(|| {
+            self.server_ctx()
                 .query_snapshot(query, self.req.clone())
                 .into_iter()
-                .collect())
-        }
+                .collect()
+        })
     }
 
     /// Create a command context over a durable federation command.
@@ -365,23 +396,19 @@ impl CommandContext {
     {
         let server = self.server_ctx();
         let _operation = server.operation_scope(self.operation_provenance());
-        let event = crate::wire::MEvent {
-            item: serde_json::to_value(item)
-                .map_err(|error| CommandError::reject(error.to_string()))?,
-            change_type: crate::wire::MEventType::SET,
-            item_type: Arc::from(T::ITEM_TYPE),
-            created_at: Arc::from(chrono::Utc::now().to_rfc3339()),
-            tx: Arc::clone(&self.req.tx),
-            source_id: Some(Arc::from(server.host_id.to_string())),
-        };
-        match server.apply_event(event) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(CommandError::reject(format!(
+        // NOTE(ts): a command's save goes through the typed write path, not wire
+        // ingest, so a save equal to the stored row is still recorded.
+        let value =
+            serde_json::to_value(item).map_err(|error| CommandError::reject(error.to_string()))?;
+        let Some(parsed) = server.parse_item(T::ITEM_TYPE, value) else {
+            return Err(CommandError::reject(format!(
                 "{} is not a registered entity on this server",
                 T::ITEM_TYPE
-            ))),
-            Err(error) => Err(CommandError::reject(error.to_string())),
-        }
+            )));
+        };
+        server
+            .set_dyn(parsed)
+            .map_err(|error| CommandError::reject(error.to_string()))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -471,7 +498,8 @@ impl CommandContext {
     ///
     /// # Errors
     ///
-    /// Returns an error when the requested operation cannot be completed.
+    /// Returns an error when the report reads a partitioned type from the
+    /// root context.
     pub fn exec_report<R>(
         &self,
         report: R,
@@ -482,14 +510,16 @@ impl CommandContext {
         let _operation = self
             .server_ctx()
             .operation_scope(self.operation_provenance());
-        Ok(self
-            .server_ctx()
-            .report(report, self.req.clone())
-            .map_err(CommandError::reject)?
-            .read_current()
-            .map_err(CommandError::reject)?
-            .as_ref()
-            .clone())
+        self.read(|| -> Result<_, CommandError> {
+            Ok(self
+                .server_ctx()
+                .report(report, self.req.clone())
+                .map_err(CommandError::reject)?
+                .read_current()
+                .map_err(CommandError::reject)?
+                .as_ref()
+                .clone())
+        })?
     }
 
     /// Look up the existing edge occupying the candidate's unique pair and
