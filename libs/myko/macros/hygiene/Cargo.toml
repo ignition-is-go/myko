@@ -1,0 +1,17 @@
+[package]
+name = "myko-macros-hygiene"
+version = "0.1.0"
+edition.workspace = true
+description = "Compile test: generated item code must build in a crate that depends on myko alone"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# NOTE(ts): no `uuid` here and no prelude import in src/lib.rs. The crate exists to
+# prove generated code reaches those through `myko`; adding either would hide the
+# bugs it guards against. `serde` stays because serde's derive needs it by name.
+[dependencies]
+myko = { workspace = true, features = ["search"] }
+serde.workspace = true

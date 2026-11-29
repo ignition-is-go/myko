@@ -659,7 +659,7 @@ fn generate_ensure_for_registration(
                         exclude_from_tree: #exclude_from_tree,
                         make_entity: |dep_ids: &[std::sync::Arc<str>]| {
                             let mut entity = #local_type_ident::default();
-                            entity.id = uuid::Uuid::new_v4().to_string().into();
+                            entity.id = #krate::prelude::Uuid::new_v4().to_string().into();
                             #(#fk_field_assignments)*
                             #(#default_assignments)*
                             std::sync::Arc::new(entity) as std::sync::Arc<dyn #krate::item::AnyItem>
@@ -841,7 +841,7 @@ fn generate_search_report(local_type: &str) -> TokenStream {
                 &self,
                 ctx: #krate::prelude::ReportContext,
             ) -> Result<impl #krate::report::ReportBuildOutput<Self::Output>, String> {
-                let arc_ids = ctx.search(#local_type, &self.query, self.limit);
+                let arc_ids = #krate::prelude::Searching::search(&ctx, #local_type, &self.query, self.limit);
                 let ids: ::std::vec::Vec<#id_type_ident> = arc_ids
                     .into_iter()
                     .map(<#id_type_ident as ::std::convert::From<::std::sync::Arc<str>>>::from)
