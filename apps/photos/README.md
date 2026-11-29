@@ -2,7 +2,7 @@
 
 A shared photo library used to exercise Myko federation by hand. Each device (phone, laptop, home-box,
 gpu-box) is a real `myko_node::Node` with its own Redb journal and Iroh identity, talking Iroh over
-loopback. The design it exercises is `docs/design-one-pager.md`; most of that is not built yet, and this
+loopback. The design it exercises is on the docs site (`apps/docs-site/content/guide.html`); most of that is not built yet, and this
 app does not pretend otherwise (see the table below).
 
 ## Try it
@@ -63,7 +63,7 @@ name with a `.peer` file, or the short endpoint id `peers` prints for a peer fol
 
 ## What is real and what is a stand-in
 
-| one-pager                                   | as built here                                                                 |
+| design (docs site)                          | as built here                                                                 |
 | ------------------------------------------- | ----------------------------------------------------------------------------- |
 | storage follows watching, by role           | stand-in: copying is a per-peer switch (`AddPeer` / `SetPeerReplication`)      |
 | any copy-holder may do the work, by claims  | stand-in: `--auto-thumbs` on the gpu-box makes thumbnails for its work list   |
@@ -175,6 +175,7 @@ Not built or not verified yet:
 - The terminal UI has no keys for `whoami` / `follow-address` / `nearby`; use headless mode.
 - Pairing (`libs/myko/node/src/pairing.rs`) is not used. Following by address trusts whatever the line names, and
   every node still allows all access.
-- On a real phone: local-network permission, Bonjour, and relay behaviour are written but have not been run on
-  hardware. They have only been checked in the simulator and between two desktop machines.
+- Relay connections have not been run on hardware. The app has been installed and run on a real iPhone and a real
+  iPad (which uses the phone layout): each found other nodes by local-network discovery and exchanged albums, a
+  full-size photo and thumbnails with a desktop node.
 - A peer followed by address shows its short endpoint id, not a device name.

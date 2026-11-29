@@ -1,365 +1,399 @@
 use leptos::mount::mount_to_body;
 use leptos::prelude::*;
+use leptos::wasm_bindgen::JsCast;
 
-const SOURCE_REVISION: &str = env!("MYKO_SOURCE_REVISION");
-const SOURCE_BRANCH: &str = env!("MYKO_SOURCE_BRANCH");
-const SOURCE_STATE: &str = env!("MYKO_SOURCE_STATE");
 const REPOSITORY: &str = "https://github.com/ignition-is-go/myko";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FlowKind {
-    Command,
-    State,
-    Replication,
-}
+const GUIDE_HTML: &str = include_str!("../content/guide.html");
 
 #[derive(Clone, Copy)]
-struct FlowStep {
+struct NavSection {
+    id: &'static str,
     number: &'static str,
-    title: &'static str,
-    owner: &'static str,
-    detail: &'static str,
+    /// The top-level group a section opens, shown as a label before its chip.
+    group: Option<&'static str>,
+    label: &'static str,
 }
 
-const COMMAND_STEPS: &[FlowStep] = &[
-    FlowStep {
+// NOTE(ts): must list the `<section id>`s of content/guide.html in order; the scroll spy walks it.
+const SECTIONS: &[NavSection] = &[
+    NavSection {
+        id: "overview",
         number: "01",
-        title: "Declare intent",
-        owner: "application",
-        detail: "A typed command body names its service, output, and optional item boundary at compile time.",
+        group: Some("Start"),
+        label: "What Myko is",
     },
-    FlowStep {
+    NavSection {
+        id: "items",
         number: "02",
-        title: "Address the work",
-        owner: "client edge",
-        detail: "The app supplies a stable command ID, target scope, and authenticated principal context.",
+        group: Some("Building blocks"),
+        label: "Entities",
     },
-    FlowStep {
+    NavSection {
+        id: "commands",
         number: "03",
-        title: "Persist admission",
-        owner: "authoritative node",
-        detail: "Submission enters immutable history before execution. Conflicting reuse of an ID is rejected.",
+        group: None,
+        label: "Commands",
     },
-    FlowStep {
+    NavSection {
+        id: "reads",
         number: "04",
-        title: "Run once locally",
-        owner: "application node",
-        detail: "Only the origin node claims executable work. Replicated submissions remain observable projections.",
+        group: None,
+        label: "Views",
     },
-    FlowStep {
+    NavSection {
+        id: "reactive",
         number: "05",
-        title: "Commit one batch",
-        owner: "command context",
-        detail: "Typed mutations and the result commit atomically, or the command is rejected, retried, or cancelled.",
+        group: None,
+        label: "Reactive layer",
     },
-    FlowStep {
+    NavSection {
+        id: "search",
         number: "06",
-        title: "Wake the graph",
-        owner: "reactive runtime",
-        detail: "Item projections update at one log position; dependent queries, reports, views, and UI cells react.",
+        group: None,
+        label: "Search",
+    },
+    NavSection {
+        id: "federation",
+        number: "07",
+        group: Some("Nodes"),
+        label: "Nodes and types",
+    },
+    NavSection {
+        id: "graph",
+        number: "08",
+        group: None,
+        label: "Entities and edges",
+    },
+    NavSection {
+        id: "walks",
+        number: "09",
+        group: None,
+        label: "Walks",
+    },
+    NavSection {
+        id: "roles",
+        number: "10",
+        group: None,
+        label: "Roles",
+    },
+    NavSection {
+        id: "history",
+        number: "11",
+        group: None,
+        label: "History",
+    },
+    NavSection {
+        id: "work",
+        number: "12",
+        group: None,
+        label: "Work",
+    },
+    NavSection {
+        id: "collisions",
+        number: "13",
+        group: None,
+        label: "Collisions",
+    },
+    NavSection {
+        id: "strict",
+        number: "14",
+        group: None,
+        label: "Strict",
+    },
+    NavSection {
+        id: "storage",
+        number: "15",
+        group: Some("Running a node"),
+        label: "Storage",
+    },
+    NavSection {
+        id: "undo",
+        number: "16",
+        group: None,
+        label: "Undo",
+    },
+    NavSection {
+        id: "operations",
+        number: "17",
+        group: None,
+        label: "Operations",
+    },
+    NavSection {
+        id: "identity",
+        number: "18",
+        group: Some("People and access"),
+        label: "Ownership",
+    },
+    NavSection {
+        id: "auth",
+        number: "19",
+        group: None,
+        label: "Sign-in",
+    },
+    NavSection {
+        id: "access",
+        number: "20",
+        group: None,
+        label: "Access",
+    },
+    NavSection {
+        id: "removal",
+        number: "21",
+        group: None,
+        label: "Removal",
+    },
+    NavSection {
+        id: "connections",
+        number: "22",
+        group: None,
+        label: "Connections",
+    },
+    NavSection {
+        id: "modeling",
+        number: "23",
+        group: Some("Guides"),
+        label: "Modelling",
+    },
+    NavSection {
+        id: "photos",
+        number: "24",
+        group: None,
+        label: "Photo app",
+    },
+    NavSection {
+        id: "availability",
+        number: "25",
+        group: Some("Reference"),
+        label: "Availability",
     },
 ];
 
-const STATE_STEPS: &[FlowStep] = &[
-    FlowStep {
-        number: "01",
-        title: "Replay facts",
-        owner: "event journal",
-        detail: "Accepted command lifecycle events and atomic mutation batches are the durable source of truth.",
-    },
-    FlowStep {
-        number: "02",
-        title: "Materialize items",
-        owner: "federation node",
-        detail: "The node reconstructs current typed items by source, service, scope, type, and stable ID.",
-    },
-    FlowStep {
-        number: "03",
-        title: "Run typed queries",
-        owner: "myko-items",
-        detail: "ItemQuery receives a typed projection, never raw envelopes or transport cursors.",
-    },
-    FlowStep {
-        number: "04",
-        title: "Compose dependencies",
-        owner: "myko + Hyphae",
-        detail: "Registered queries feed application reports and views through a retained reactive graph.",
-    },
-    FlowStep {
-        number: "05",
-        title: "Snapshot, then follow",
-        owner: "session boundary",
-        detail: "A fixed log ceiling and a follow cursor form one gap-free current-then-live stream.",
-    },
-    FlowStep {
-        number: "06",
-        title: "Render coherent state",
-        owner: "UI adapter",
-        detail: "Leptos, Ratatui, or another adapter bridges the same cell; it does not create a second state store.",
-    },
-];
-
-const REPLICATION_STEPS: &[FlowStep] = &[
-    FlowStep {
-        number: "01",
-        title: "Verify identity",
-        owner: "Iroh endpoint",
-        detail: "A native descriptor binds the authenticated Iroh endpoint to the expected Myko source log.",
-    },
-    FlowStep {
-        number: "02",
-        title: "Resume a source cursor",
-        owner: "peer supervisor",
-        detail: "Each followed source retains an independent durable checkpoint across reconnects and restarts.",
-    },
-    FlowStep {
-        number: "03",
-        title: "Pull immutable batches",
-        owner: "myko-iroh",
-        detail: "Followers request complete history or a scope-filtered subset strictly after their checkpoint.",
-    },
-    FlowStep {
-        number: "04",
-        title: "Ingest without executing",
-        owner: "replica node",
-        detail: "Remote facts preserve their origin. A replica materializes them but never claims foreign commands.",
-    },
-    FlowStep {
-        number: "05",
-        title: "Project remote state",
-        owner: "typed state layer",
-        detail: "Queries can select one authoritative source or compose state across sources explicitly.",
-    },
-    FlowStep {
-        number: "06",
-        title: "Advance after ingest",
-        owner: "cursor store",
-        detail: "The checkpoint moves only after a valid batch is accepted, preventing acknowledged history loss.",
-    },
-];
-
+/// The availability marker every capability in the guide carries as `data-mk`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BuildTab {
-    Model,
-    Command,
-    Handler,
-    Compose,
+enum Marker {
+    Built,
+    Partly,
+    NotBuilt,
+    DesignOpen,
 }
 
-#[derive(Clone, Copy)]
-struct BuildExample {
-    eyebrow: &'static str,
-    title: &'static str,
-    detail: &'static str,
-    source: &'static str,
-    code: &'static str,
-}
+impl Marker {
+    const ALL: [Self; 4] = [Self::Built, Self::Partly, Self::NotBuilt, Self::DesignOpen];
 
-const MODEL_EXAMPLE: BuildExample = BuildExample {
-    eyebrow: "1 / model",
-    title: "Choose the atomicity boundary",
-    detail: "The service catalog and item live in different Forrest modules. Together they declare the atomicity boundary and the item's scope.",
-    source: "forrest-core/src/lib.rs + mailbox.rs",
-    code: r"// forrest-core/src/lib.rs
-#[myko_service(mailbox::AgentMessage)]
-pub struct MessagingService;
-
-// forrest-core/src/mailbox.rs
-#[myko_item(
-    service = crate::MessagingService,
-    scoped_by = Agent
-)]
-pub struct AgentMessage {
-    pub from: AgentId,
-    pub to: AgentId,
-    pub reply_to: Option<AgentMessageId>,
-    pub blocks: Vec<ContentBlock>,
-}",
-};
-
-const COMMAND_EXAMPLE: BuildExample = BuildExample {
-    eyebrow: "2 / intent",
-    title: "Declare a bounded operation",
-    detail: "The macro generates the stable service and command identities, serialization contract, and typed output association.",
-    source: "forrest-core/src/mailbox.rs",
-    code: r"#[myko_command(DeliveryStatus, item = AgentMessage)]
-pub struct SendAgentMessage {
-    pub message: AgentMessage,
-}",
-};
-
-const HANDLER_EXAMPLE: BuildExample = BuildExample {
-    eyebrow: "3 / execute",
-    title: "Enforce invariants, emit typed state",
-    detail: "The handler sees a scoped capability. It cannot silently write an item owned by another service or commit outside the command scope.",
-    source: "forrest-core/src/mailbox.rs",
-    code: r"impl CommandHandler for SendAgentMessage {
-    fn scope(&self, _node_id: NodeId) -> AgentId {
-        self.message.to.clone()
+    fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|marker| marker.key() == value)
     }
 
-    fn execute(
-        self,
-        context: CommandContext<MessagingService, Agent>,
-    ) -> Result<Self::Output, CommandError> {
-        validate_message_envelope(
-            &self.message,
-            context.scope_id(),
-            context.principal_id(),
-        )
-        .map_err(CommandError::reject)?;
-
-        context.emit_set(&self.message)?;
-        Ok(DeliveryStatus::Delivered)
+    const fn key(self) -> &'static str {
+        match self {
+            Self::Built => "built",
+            Self::Partly => "partly",
+            Self::NotBuilt => "not",
+            Self::DesignOpen => "open",
+        }
     }
-}",
-};
 
-const COMPOSE_EXAMPLE: BuildExample = BuildExample {
-    eyebrow: "4 / compose",
-    title: "Activate services once",
-    detail: "Forrest explicitly activates its service catalog, then attaches that immutable application declaration to whichever Myko node substrate it opens.",
-    source: "forrest-node/src/application.rs",
-    code: r"pub fn myko_application() -> MykoApplication {
-    MykoApplication::builder()
-        .service::<HostingService>()
-        .service::<AgentService>()
-        .service::<MessagingService>()
-        .service::<AccessService>()
-        .build()
-}
-
-pub fn application_host(node: Node) -> Result<ApplicationHost, String> {
-    ApplicationHost::new(node, myko_application())
-}",
-};
-
-#[derive(Clone, Copy)]
-struct CrateInfo {
-    name: &'static str,
-    layer: &'static str,
-    summary: &'static str,
-    path: &'static str,
-}
-
-const CRATES: &[CrateInfo] = &[
-    CrateInfo {
-        name: "myko-items",
-        layer: "contract",
-        summary: "Typed service, item, mutation, projection, and query contracts.",
-        path: "libs/myko/items",
-    },
-    CrateInfo {
-        name: "myko-items-macros",
-        layer: "contract",
-        summary: "Generates stable IDs and schemas for services, items, commands, and subtypes.",
-        path: "libs/myko/items-macros",
-    },
-    CrateInfo {
-        name: "myko",
-        layer: "application",
-        summary: "Service catalog, bounded handlers, resources, reactive queries, reports, and views.",
-        path: "libs/myko/core",
-    },
-    CrateInfo {
-        name: "myko-federation",
-        layer: "semantic core",
-        summary: "Transport-neutral nodes, command lifecycles, history, scopes, projections, and follows.",
-        path: "libs/myko/federation",
-    },
-    CrateInfo {
-        name: "myko-redb",
-        layer: "durability",
-        summary: "Crash-safe immutable event journal and durable replication checkpoints.",
-        path: "libs/myko/redb",
-    },
-    CrateInfo {
-        name: "myko-wire",
-        layer: "boundary",
-        summary: "Canonical, bounded, versioned request and frame envelopes.",
-        path: "libs/myko/wire",
-    },
-    CrateInfo {
-        name: "myko-session",
-        layer: "boundary",
-        summary: "Transport-neutral authorization, request routing, snapshots, and live stream lifecycle.",
-        path: "libs/myko/session",
-    },
-    CrateInfo {
-        name: "myko-iroh",
-        layer: "native network",
-        summary: "Authenticated commands, typed streams, pairing, and directional peer replication over Iroh.",
-        path: "libs/myko/iroh",
-    },
-    CrateInfo {
-        name: "myko-local",
-        layer: "local edge",
-        summary: "Owner-local Unix transport for apps that share a machine with a node.",
-        path: "libs/myko/local",
-    },
-    CrateInfo {
-        name: "myko-node",
-        layer: "composition",
-        summary: "Restartable Redb + Iroh runtime with stable identities and supervised peers.",
-        path: "libs/myko/node",
-    },
-    CrateInfo {
-        name: "myko-discovery",
-        layer: "bootstrap",
-        summary: "Bounded local-network discovery for native node descriptors.",
-        path: "libs/myko/discovery",
-    },
-    CrateInfo {
-        name: "myko-ratatui",
-        layer: "UI lifecycle",
-        summary: "Retains reactive cells and coalesces redraw wakeups without becoming a widget library.",
-        path: "libs/myko/ratatui",
-    },
-];
-
-const fn flow_steps(kind: FlowKind) -> &'static [FlowStep] {
-    match kind {
-        FlowKind::Command => COMMAND_STEPS,
-        FlowKind::State => STATE_STEPS,
-        FlowKind::Replication => REPLICATION_STEPS,
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Built => "Built",
+            Self::Partly => "Partly built",
+            Self::NotBuilt => "Not built",
+            Self::DesignOpen => "Design open",
+        }
     }
 }
 
-const fn flow_note(kind: FlowKind) -> (&'static str, &'static str) {
-    match kind {
-        FlowKind::Command => (
-            "The authority rule",
-            "The node that admitted a command is the only node allowed to execute it. Replication distributes the outcome, not duplicate work.",
-        ),
-        FlowKind::State => (
-            "The coherence rule",
-            "A snapshot and its follow stream share one boundary. Consumers never patch a race between a point-in-time query and a later subscription.",
-        ),
-        FlowKind::Replication => (
-            "The source rule",
-            "Every replicated fact keeps its authoritative source identity. A serving node and a source node are different dimensions in the state model.",
-        ),
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    built: usize,
+    partly: usize,
+    not_built: usize,
+    design_open: usize,
+}
+
+impl Tally {
+    const fn slot(&mut self, marker: Marker) -> &mut usize {
+        match marker {
+            Marker::Built => &mut self.built,
+            Marker::Partly => &mut self.partly,
+            Marker::NotBuilt => &mut self.not_built,
+            Marker::DesignOpen => &mut self.design_open,
+        }
+    }
+
+    const fn add(&mut self, marker: Marker) {
+        let slot = self.slot(marker);
+        *slot = slot.saturating_add(1);
+    }
+
+    const fn count(&self, marker: Marker) -> usize {
+        match marker {
+            Marker::Built => self.built,
+            Marker::Partly => self.partly,
+            Marker::NotBuilt => self.not_built,
+            Marker::DesignOpen => self.design_open,
+        }
+    }
+
+    const fn total(&self) -> usize {
+        self.built
+            .saturating_add(self.partly)
+            .saturating_add(self.not_built)
+            .saturating_add(self.design_open)
+    }
+
+    /// A section is built only when every capability in it is; open only when every one is unspecified.
+    const fn rollup(&self) -> Marker {
+        if self.count(Marker::Built) == self.total() {
+            Marker::Built
+        } else if self.count(Marker::Built) > 0 || self.count(Marker::Partly) > 0 {
+            Marker::Partly
+        } else if self.count(Marker::DesignOpen) == self.total() {
+            Marker::DesignOpen
+        } else {
+            Marker::NotBuilt
+        }
+    }
+
+    fn describe(&self) -> String {
+        Marker::ALL
+            .into_iter()
+            .filter(|marker| self.count(*marker) > 0)
+            .map(|marker| format!("{} {}", self.count(marker), marker.label().to_lowercase()))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
-const fn build_example(tab: BuildTab) -> BuildExample {
-    match tab {
-        BuildTab::Model => MODEL_EXAMPLE,
-        BuildTab::Command => COMMAND_EXAMPLE,
-        BuildTab::Handler => HANDLER_EXAMPLE,
-        BuildTab::Compose => COMPOSE_EXAMPLE,
+fn elements(root: &leptos::web_sys::Element, selector: &str) -> Vec<leptos::web_sys::Element> {
+    let Ok(list) = root.query_selector_all(selector) else {
+        return Vec::new();
+    };
+    (0..list.length())
+        .filter_map(|index| list.item(index))
+        .filter_map(|node| node.dyn_into::<leptos::web_sys::Element>().ok())
+        .collect()
+}
+
+fn pill(marker: Marker) -> Option<leptos::web_sys::Element> {
+    let pill = document().create_element("span").ok()?;
+    pill.set_class_name(&format!("mk mk-{}", marker.key()));
+    pill.set_text_content(Some(marker.label()));
+    Some(pill)
+}
+
+fn marker_of(element: &leptos::web_sys::Element) -> Option<Marker> {
+    element
+        .get_attribute("data-mk")
+        .as_deref()
+        .and_then(Marker::parse)
+}
+
+// NOTE(ts): the markers live only as `data-mk` in guide.html; pills, section markers and the summary
+// are all derived from them here, so the summary cannot disagree with the sections.
+fn render_markers() {
+    let Ok(Some(guide)) = document().query_selector(".guide") else {
+        return;
+    };
+    for item in elements(&guide, "[data-mk]") {
+        let Some(marker) = marker_of(&item) else {
+            continue;
+        };
+        for slot in elements(&item, "span.mk") {
+            slot.set_class_name(&format!("mk mk-{}", marker.key()));
+            slot.set_text_content(Some(marker.label()));
+        }
+    }
+
+    let Some(rows) = document().get_element_by_id("summary-rows") else {
+        return;
+    };
+    rows.set_inner_html("");
+    let mut rules = Tally::default();
+    let mut parts = Tally::default();
+    for section in elements(&guide, "section[data-part]") {
+        let mut tally = Tally::default();
+        for marker in elements(&section, "[data-mk]").iter().filter_map(marker_of) {
+            tally.add(marker);
+            rules.add(marker);
+        }
+        if tally.total() == 0 {
+            continue;
+        }
+        let rollup = tally.rollup();
+        parts.add(rollup);
+        if let (Ok(Some(slot)), Some(badge)) = (section.query_selector(".section-mk"), pill(rollup))
+        {
+            slot.set_inner_html("");
+            let _ = slot.append_child(&badge);
+        }
+        let _ = append_summary_row(&rows, &section, rollup, &tally);
+    }
+    if let Some(counts) = document().get_element_by_id("overview-counts") {
+        counts.set_text_content(Some(&format!(
+            "Of the {} capabilities on this page: {}.",
+            rules.total(),
+            rules.describe()
+        )));
+    }
+    if let Some(totals) = document().get_element_by_id("summary-totals") {
+        totals.set_text_content(Some(&format!(
+            "{} sections: {}. {} capabilities: {}.",
+            parts.total(),
+            parts.describe(),
+            rules.total(),
+            rules.describe()
+        )));
     }
 }
 
-fn source_url(path: &str) -> String {
-    let extension = std::path::Path::new(path)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str);
-    let is_file = extension.is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("rs") || extension.eq_ignore_ascii_case("md")
-    });
-    let view = if is_file { "blob" } else { "tree" };
-    format!("{REPOSITORY}/{view}/{SOURCE_REVISION}/{path}")
+fn append_summary_row(
+    rows: &leptos::web_sys::Element,
+    section: &leptos::web_sys::Element,
+    rollup: Marker,
+    tally: &Tally,
+) -> Option<()> {
+    let document = document();
+    let row = document.create_element("tr").ok()?;
+    row.set_attribute("data-mk", rollup.key()).ok()?;
+    let name = document.create_element("td").ok()?;
+    let link = document.create_element("a").ok()?;
+    link.set_attribute("href", &format!("#{}", section.id()))
+        .ok()?;
+    link.set_text_content(section.get_attribute("data-part").as_deref());
+    name.append_child(&link).ok()?;
+    let status = document.create_element("td").ok()?;
+    let badge = pill(rollup)?;
+    status.append_child(&badge).ok()?;
+    let counts = document.create_element("td").ok()?;
+    counts.set_text_content(Some(&tally.describe()));
+    for cell in [name, status, counts] {
+        row.append_child(&cell).ok()?;
+    }
+    rows.append_child(&row).ok()?;
+    Some(())
+}
+
+fn apply_marker_filter(event: &leptos::ev::MouseEvent) {
+    let Some(button) = event
+        .target()
+        .and_then(|target| target.dyn_into::<leptos::web_sys::Element>().ok())
+        .and_then(|element| element.closest("[data-f]").ok().flatten())
+    else {
+        return;
+    };
+    let (Some(filter), Ok(Some(guide))) = (
+        button.get_attribute("data-f"),
+        document().query_selector(".guide"),
+    ) else {
+        return;
+    };
+    let _ = guide.set_attribute("data-filter", &filter);
+    for other in elements(&guide, "[data-f]") {
+        let pressed = other.get_attribute("data-f").as_deref() == Some(filter.as_str());
+        let _ = other.set_attribute("aria-pressed", if pressed { "true" } else { "false" });
+    }
 }
 
 #[component]
@@ -420,138 +454,6 @@ fn MyceliumField() -> impl IntoView {
     }
 }
 
-#[component]
-fn SourceBadge(path: &'static str) -> impl IntoView {
-    let href = source_url(path);
-    view! {
-        <a class="source-badge" href=href target="_blank" rel="noreferrer">
-            <span class="source-dot"></span>
-            {path}
-        </a>
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
-    Today,
-    Design,
-}
-
-#[derive(Clone, Copy)]
-struct NavSection {
-    id: &'static str,
-    number: &'static str,
-    label: &'static str,
-}
-
-const TODAY_SECTIONS: &[NavSection] = &[
-    NavSection {
-        id: "model",
-        number: "01",
-        label: "Working model",
-    },
-    NavSection {
-        id: "runtime",
-        number: "02",
-        label: "Runtime traces",
-    },
-    NavSection {
-        id: "build",
-        number: "03",
-        label: "Building an app",
-    },
-    NavSection {
-        id: "federation",
-        number: "04",
-        label: "Nodes and transports",
-    },
-    NavSection {
-        id: "crates",
-        number: "05",
-        label: "Crate atlas",
-    },
-];
-
-const DESIGN_SECTIONS: &[NavSection] = &[
-    NavSection {
-        id: "start",
-        number: "06",
-        label: "Start here",
-    },
-    NavSection {
-        id: "words",
-        number: "07",
-        label: "Vocabulary",
-    },
-    NavSection {
-        id: "design",
-        number: "08",
-        label: "Federation design",
-    },
-    NavSection {
-        id: "rules",
-        number: "09",
-        label: "Rule status",
-    },
-    NavSection {
-        id: "partitions",
-        number: "10",
-        label: "Partitions (Myko 7)",
-    },
-    NavSection {
-        id: "meet",
-        number: "11",
-        label: "Where they meet",
-    },
-    NavSection {
-        id: "scopemap",
-        number: "12",
-        label: "Scope model: today",
-    },
-    NavSection {
-        id: "scopes",
-        number: "13",
-        label: "Scope model: rethink",
-    },
-    NavSection {
-        id: "crate-map",
-        number: "14",
-        label: "Crate map",
-    },
-    NavSection {
-        id: "state",
-        number: "15",
-        label: "Branch state",
-    },
-];
-
-// NOTE(ts): anchors inside the guide markup that are not top-level sections but are linked to.
-const DESIGN_SUB_ANCHORS: &[&str] = &[
-    "fed-roles",
-    "fed-saving",
-    "fed-work",
-    "fed-return",
-    "fed-ownership",
-];
-
-const RULE_FILTER_IDS: [&str; 4] = ["f-all", "f-ok", "f-mid", "f-no"];
-
-const GUIDE_HTML: &str = include_str!("../content/guide.html");
-
-const fn view_sections(view: View) -> &'static [NavSection] {
-    match view {
-        View::Today => TODAY_SECTIONS,
-        View::Design => DESIGN_SECTIONS,
-    }
-}
-
-fn view_for_anchor(anchor: &str) -> View {
-    let in_design = DESIGN_SECTIONS.iter().any(|section| section.id == anchor)
-        || DESIGN_SUB_ANCHORS.contains(&anchor)
-        || anchor == "guide";
-    if in_design { View::Design } else { View::Today }
-}
-
 fn current_anchor() -> String {
     window()
         .location()
@@ -561,46 +463,24 @@ fn current_anchor() -> String {
         .to_owned()
 }
 
-// NOTE(ts): both views stay mounted and the inactive one is `hidden`, so the browser's own
-// anchor jump can miss a section that was hidden when the hash changed; scroll after it shows.
+// NOTE(ts): the guide markup is injected after the first render, so the browser's own jump on load
+// can run before the target exists; scroll once it has rendered.
 fn scroll_to_anchor(anchor: String) {
-    // NOTE(ts): two frames, so the view switch has rendered before the browser measures the target.
     request_animation_frame(move || {
         request_animation_frame(move || {
-            let target = if anchor.is_empty() || anchor == "guide" {
+            let target = if anchor.is_empty() {
                 "top".to_owned()
             } else {
                 anchor
             };
             if let Some(element) = document().get_element_by_id(&target) {
+                if let Ok(Some(panel)) = element.closest("details") {
+                    let _ = panel.set_attribute("open", "");
+                }
                 element.scroll_into_view();
             }
         });
     });
-}
-
-fn apply_rule_filter(event: &leptos::ev::MouseEvent) {
-    use leptos::wasm_bindgen::JsCast;
-    let Some(button) = event
-        .target()
-        .and_then(|target| target.dyn_into::<leptos::web_sys::Element>().ok())
-        .and_then(|element| element.closest("[data-f]").ok().flatten())
-    else {
-        return;
-    };
-    let Some(filter) = button.get_attribute("data-f") else {
-        return;
-    };
-    let Some(board) = document().get_element_by_id("rules") else {
-        return;
-    };
-    let _ = board.set_attribute("data-filter", &filter);
-    for id in RULE_FILTER_IDS {
-        if let Some(other) = document().get_element_by_id(id) {
-            let pressed = other.get_attribute("data-f").as_deref() == Some(filter.as_str());
-            let _ = other.set_attribute("aria-pressed", if pressed { "true" } else { "false" });
-        }
-    }
 }
 
 fn reveal_current_chip() {
@@ -613,8 +493,12 @@ fn reveal_current_chip() {
     };
     let strip_box = strip.get_bounding_client_rect();
     let chip_box = chip.get_bounding_client_rect();
+    // NOTE(ts): the links scroll sideways as a strip on narrow screens and downwards as a sidebar on wide ones.
     if chip_box.left() < strip_box.left() || chip_box.right() > strip_box.right() {
         strip.scroll_by_with_x_and_y(chip_box.left() - strip_box.left() - 16.0, 0.0);
+    }
+    if chip_box.top() < strip_box.top() || chip_box.bottom() > strip_box.bottom() {
+        strip.scroll_by_with_x_and_y(0.0, chip_box.top() - strip_box.top() - strip_box.height() / 3.0);
     }
 }
 
@@ -622,11 +506,10 @@ fn reveal_current_chip() {
 // `scroll-padding-top` in style.css so a section counts as current once its heading clears the bars.
 const SPY_OFFSET_PX: f64 = 150.0;
 
-fn section_in_view(view: View) -> Option<&'static str> {
+fn section_in_view() -> Option<&'static str> {
     let document = document();
-    let sections = view_sections(view);
     // NOTE(ts): the last sections can be too short to reach the bar, so at the page end the
-    // threshold widens to half the viewport and the final section can still become current.
+    // threshold widens to the whole viewport and the last section on screen becomes current.
     let window = window();
     let viewport = window
         .inner_height()
@@ -639,12 +522,12 @@ fn section_in_view(view: View) -> Option<&'static str> {
         .map_or(0.0, |root| f64::from(root.scroll_height()));
     let at_end = scrolled + viewport >= page - 2.0;
     let threshold = if at_end {
-        SPY_OFFSET_PX.max(viewport / 2.0)
+        SPY_OFFSET_PX.max(viewport)
     } else {
         SPY_OFFSET_PX
     };
-    let mut current = sections.first().map(|section| section.id);
-    for section in sections {
+    let mut current = SECTIONS.first().map(|section| section.id);
+    for section in SECTIONS {
         let Some(element) = document.get_element_by_id(section.id) else {
             continue;
         };
@@ -658,31 +541,17 @@ fn section_in_view(view: View) -> Option<&'static str> {
 }
 
 #[component]
-fn DesignPointer(href: &'static str, children: Children) -> impl IntoView {
-    view! {
-        <a class="design-pointer" href=href>
-            <span class="design-pointer-tag">"Design changes this"</span>
-            <span class="design-pointer-text">{children()}</span>
-            <ArrowIcon />
-        </a>
-    }
-}
-
-#[component]
 fn App() -> impl IntoView {
     let (menu_open, set_menu_open) = signal(false);
-    let (active_flow, set_active_flow) = signal(FlowKind::Command);
-    let (active_build_tab, set_active_build_tab) = signal(BuildTab::Model);
     let initial_anchor = current_anchor();
-    let (active_view, set_active_view) = signal(view_for_anchor(&initial_anchor));
     let (active_anchor, set_active_anchor) = signal(initial_anchor.clone());
+    request_animation_frame(render_markers);
     if !initial_anchor.is_empty() {
         scroll_to_anchor(initial_anchor);
     }
 
     let hash_listener = window_event_listener(leptos::ev::hashchange, move |_| {
         let anchor = current_anchor();
-        set_active_view.set(view_for_anchor(&anchor));
         set_active_anchor.set(anchor.clone());
         set_menu_open.set(false);
         scroll_to_anchor(anchor);
@@ -699,7 +568,7 @@ fn App() -> impl IntoView {
         spy_queued.set_value(true);
         request_animation_frame(move || {
             spy_queued.set_value(false);
-            if let Some(anchor) = section_in_view(active_view.get_untracked())
+            if let Some(anchor) = section_in_view()
                 && active_anchor.get_untracked() != anchor
             {
                 set_active_anchor.set(anchor.to_owned());
@@ -708,595 +577,90 @@ fn App() -> impl IntoView {
     });
     on_cleanup(move || scroll_listener.remove());
 
-    // NOTE(ts): on narrow screens the strip scrolls sideways; keep the current chip visible in it.
+    // NOTE(ts): the section links scroll in their own box; keep the current one visible in it.
     Effect::new(move |_| {
         active_anchor.track();
-        active_view.track();
         request_animation_frame(reveal_current_chip);
     });
 
-    let view_link = move |view: View, href: &'static str, label: &'static str| {
-        view! {
-            <a
-                class="view-link"
-                href=href
-                class:active=move || active_view.get() == view
-                aria-current=move || if active_view.get() == view { "page" } else { "false" }
-            >{label}</a>
-        }
-    };
-
     view! {
-            <div class="page-shell">
-                <header class="topbar">
-                    <a class="brand" href="#top" on:click=move |_| set_menu_open.set(false)>
-                        <Mark />
-                        <span class="brand-word">"myko"</span>
-                        <span class="brand-version">"federation"</span>
+        <div class="page-shell">
+            <header class="topbar">
+                <a class="brand" href="#top" on:click=move |_| set_menu_open.set(false)>
+                    <Mark />
+                    <span class="brand-word">"myko"</span>
+                    <span class="brand-version">"docs"</span>
+                </a>
+
+                <button
+                    class="menu-toggle"
+                    class:is-open=move || menu_open.get()
+                    aria-label="Toggle navigation"
+                    aria-expanded=move || if menu_open.get() { "true" } else { "false" }
+                    on:click=move |_| set_menu_open.update(|open| *open = !*open)
+                >
+                    <span></span><span></span>
+                </button>
+
+                <nav class="topnav" class:is-open=move || menu_open.get() aria-label="Site">
+                    <a class="view-link" href="#availability">"Availability"</a>
+                    <a class="nav-source" href=REPOSITORY target="_blank" rel="noreferrer">
+                        "Source" <ArrowIcon />
                     </a>
+                </nav>
+            </header>
 
-                    <button
-                        class="menu-toggle"
-                        class:is-open=move || menu_open.get()
-                        aria-label="Toggle navigation"
-                        aria-expanded=move || if menu_open.get() { "true" } else { "false" }
-                        on:click=move |_| set_menu_open.update(|open| *open = !*open)
-                    >
-                        <span></span><span></span>
-                    </button>
-
-                    <nav class="topnav" class:is-open=move || menu_open.get() aria-label="Site views">
-                        {view_link(View::Today, "#model", "How it works today")}
-                        {view_link(View::Design, "#start", "Design and status")}
-                        <a class="nav-source" href=REPOSITORY target="_blank" rel="noreferrer">
-                            "Source" <ArrowIcon />
-                        </a>
-                    </nav>
-                </header>
-
-                <main id="top">
-                    <section class="doc-header section-pad">
-                        <MyceliumField />
-                        <div class="doc-header-copy">
-                            <div class="eyebrow-row">
-                                <span class="eyebrow">"Architecture field guide"</span>
-                                <span class="source-revision">
-                                    "branch " <b>{SOURCE_BRANCH}</b>
-                                    " · revision " <b>{SOURCE_REVISION}</b>
-                                    " · " <b>{SOURCE_STATE}</b>
-                                </span>
-                            </div>
-                            <h1>"Myko federation"</h1>
-                            <p class="doc-header-lede">
-                                "Myko is a typed application framework for building durable, reactive, federated systems—without making application code own replay, cursors, replication, or transport mechanics."
-                            </p>
+            <main id="top">
+                <div class="docs-layout">
+                <section class="doc-header section-pad">
+                    <MyceliumField />
+                    <div class="doc-header-copy">
+                        <div class="eyebrow-row">
+                            <span class="eyebrow">"Documentation"</span>
                         </div>
-                        <div class="view-cards" role="group" aria-label="Two halves of this guide">
-                            <a class="view-card view-card-today" href="#model" class:active=move || active_view.get() == View::Today>
-                                <span class="view-card-label">"01–05 · How it works today"</span>
-                                <b>"The system as built in September"</b>
-                                <small>"Model, runtime traces, application shape, topology, crates. Describes code that exists."</small>
-                            </a>
-                            <a class="view-card view-card-design" href="#start" class:active=move || active_view.get() == View::Design>
-                                <span class="view-card-label">"06–15 · The design and where it stands"</span>
-                                <b>"The agreed federation design, and its status"</b>
-                                <small>"Thirteen rules, most not built yet; partitions; the scope model; branch state as of 28 November."</small>
-                            </a>
-                        </div>
-                    </section>
-
-                    <nav class="section-strip" aria-label="Sections">
-                        <span class="section-strip-view">
-                            {move || match active_view.get() {
-                                View::Today => "Today",
-                                View::Design => "Design",
-                            }}
-                        </span>
-                        <div class="section-strip-links">
-                            <For
-                                each=move || view_sections(active_view.get()).iter().copied()
-                                key=|section| section.id
-                                children=move |section| view! {
-                                    <a
-                                        href=format!("#{}", section.id)
-                                        class:active=move || active_anchor.get() == section.id
-                                        aria-current=move || {
-                                            if active_anchor.get() == section.id { "location" } else { "false" }
-                                        }
-                                    >
-                                        <span>{section.number}</span>{section.label}
-                                    </a>
-                                }
-                            />
-                        </div>
-                    </nav>
-
-                    <div class="view view-today" hidden=move || active_view.get() != View::Today>
-    <section class="thesis section-pad" id="model">
-                        <div class="section-intro">
-                            <span class="section-number">"01"</span>
-                            <div>
-                                <p class="kicker">"The working model"</p>
-                                <h2>"The working model: services, execution, projections"</h2>
-                            </div>
-                            <p class="section-summary">
-                                "Myko keeps domain semantics in the application and pushes distributed-systems mechanics below a narrow typed boundary."
-                            </p>
-                        </div>
-
-                        <div class="truth-grid">
-                            <article class="truth-card truth-card-lime">
-                                <div class="truth-index">"A"</div>
-                                <div class="truth-graphic atomicity-graphic">
-                                    <span></span><span></span><span></span>
-                                    <div>"1 batch"</div>
-                                </div>
-                                <h3>"Services define atomicity"</h3>
-                                <p>"A service is a semantic boundary—not a process or crate. One command may atomically mutate the item modules owned by that service."</p>
-                                <div class="truth-foot">"service → items → commands"</div>
-                            </article>
-
-                            <article class="truth-card truth-card-orange">
-                                <div class="truth-index">"B"</div>
-                                <div class="truth-graphic authority-graphic">
-                                    <div class="authority-origin">"origin"</div>
-                                    <span></span>
-                                    <div class="authority-copy">"replica"</div>
-                                </div>
-                                <h3>"Execution stays authoritative"</h3>
-                                <p>"The node that admitted a command owns its execution. Other nodes may replicate and query the lifecycle, but never turn it into duplicate work."</p>
-                                <DesignPointer href="#fed-work">"In the agreed design nothing has a home node (rule 4, not built yet)."</DesignPointer>
-                                <div class="truth-foot">"facts travel · authority does not"</div>
-                            </article>
-
-                            <article class="truth-card truth-card-cyan">
-                                <div class="truth-index">"C"</div>
-                                <div class="truth-graphic projection-graphic">
-                                    <div class="event-dots"><i></i><i></i><i></i><i></i></div>
-                                    <span></span>
-                                    <div class="projection-box">"view"</div>
-                                </div>
-                                <h3>"Everything current is a projection"</h3>
-                                <p>"Durable history is replayed into typed item state. Queries, reports, views, and UI cells are retained projections over that state."</p>
-                                <div class="truth-foot">"history → state → reactive graph"</div>
-                            </article>
-                        </div>
-
-                        <div class="model-stack">
-                            <div class="model-stack-copy">
-                                <p class="kicker">"Separation of concerns"</p>
-                                <h3>"The application describes meaning; Myko carries time and distance."</h3>
-                                <p>"Application code owns types, invariants, scopes, handlers, queries, views, and access policy. Myko owns identity, immutable history, current-state materialization, resumable subscriptions, persistence, and replication."</p>
-                                <SourceBadge path="README.md" />
-                            </div>
-                            <div class="layer-stack" role="group" aria-label="Myko architecture layers">
-                                <div class="layer-row layer-app">
-                                    <span class="layer-no">"L0"</span>
-                                    <div><b>"Application vertical slices"</b><small>"services · items · commands · queries · reports · views"</small></div>
-                                    <code>"your crates"</code>
-                                </div>
-                                <div class="layer-row layer-runtime">
-                                    <span class="layer-no">"L1"</span>
-                                    <div><b>"Application runtime"</b><small>"catalog · handlers · resources · Hyphae graph"</small></div>
-                                    <code>"myko"</code>
-                                </div>
-                                <div class="layer-row layer-core">
-                                    <span class="layer-no">"L2"</span>
-                                    <div><b>"Federation semantics"</b><small>"command lifecycle · log · scopes · projections · follows"</small></div>
-                                    <code>"myko-federation"</code>
-                                </div>
-                                <div class="layer-row layer-session">
-                                    <span class="layer-no">"L3"</span>
-                                    <div><b>"Authorized sessions"</b><small>"versioned requests · routing · snapshot/live boundaries"</small></div>
-                                    <code>"wire + session"</code>
-                                </div>
-                                <div class="layer-row layer-adapters">
-                                    <span class="layer-no">"L4"</span>
-                                    <div><b>"Replaceable mechanisms"</b><small>"Redb · Iroh · Unix socket · WebSocket edge"</small></div>
-                                    <code>"adapters"</code>
-                                </div>
-                            </div>
-                        </div>
-                    </section>
-
-                    <section class="runtime section-pad section-dark" id="runtime">
-                        <div class="section-intro section-intro-light">
-                            <span class="section-number">"02"</span>
-                            <div>
-                                <p class="kicker">"Runtime traces"</p>
-                                <h2>"Runtime traces: command, reactive state, replication"</h2>
-                            </div>
-                            <p class="section-summary">
-                                "Each tab traces one path through the runtime as built. Execution, state, and replication take different paths on purpose."
-                            </p>
-                        </div>
-
-                        <div class="flow-tabs" role="tablist" aria-label="Runtime flow">
-                            <button
-                                role="tab"
-                                id="runtime-tab-command"
-                                aria-controls="runtime-panel"
-                                class:active=move || active_flow.get() == FlowKind::Command
-                                aria-selected=move || if active_flow.get() == FlowKind::Command { "true" } else { "false" }
-                                on:click=move |_| set_active_flow.set(FlowKind::Command)
-                            ><span>"01"</span>"Command"</button>
-                            <button
-                                role="tab"
-                                id="runtime-tab-state"
-                                aria-controls="runtime-panel"
-                                class:active=move || active_flow.get() == FlowKind::State
-                                aria-selected=move || if active_flow.get() == FlowKind::State { "true" } else { "false" }
-                                on:click=move |_| set_active_flow.set(FlowKind::State)
-                            ><span>"02"</span>"Reactive state"</button>
-                            <button
-                                role="tab"
-                                id="runtime-tab-replication"
-                                aria-controls="runtime-panel"
-                                class:active=move || active_flow.get() == FlowKind::Replication
-                                aria-selected=move || if active_flow.get() == FlowKind::Replication { "true" } else { "false" }
-                                on:click=move |_| set_active_flow.set(FlowKind::Replication)
-                            ><span>"03"</span>"Replication"</button>
-                        </div>
-
-                        <div
-                            class="flow-layout"
-                            id="runtime-panel"
-                            role="tabpanel"
-                            aria-labelledby=move || match active_flow.get() {
-                                FlowKind::Command => "runtime-tab-command",
-                                FlowKind::State => "runtime-tab-state",
-                                FlowKind::Replication => "runtime-tab-replication",
-                            }
-                        >
-                            <div class="flow-steps">
-                                <For
-                                    each=move || flow_steps(active_flow.get()).iter().copied()
-                                    key=|step| step.title
-                                    children=move |step| view! {
-                                        <article class="flow-step">
-                                            <div class="flow-number">{step.number}</div>
-                                            <div class="flow-body">
-                                                <div class="flow-heading">
-                                                    <h3>{step.title}</h3>
-                                                    <span>{step.owner}</span>
-                                                </div>
-                                                <p>{step.detail}</p>
-                                            </div>
-                                        </article>
-                                    }
-                                />
-                            </div>
-
-                            <div class="flow-aside" role="note">
-                                <div class="flow-culture" aria-hidden="true">
-                                    <MyceliumField />
-                                    <Mark />
-                                </div>
-                                <div class="flow-note">
-                                    <span class="note-label">{move || flow_note(active_flow.get()).0}</span>
-                                    <p>{move || flow_note(active_flow.get()).1}</p>
-                                </div>
-                                <Show when=move || active_flow.get() == FlowKind::Command>
-                                    <DesignPointer href="#rules">"Rule 4 of the design removes the owning node. See the rule status board."</DesignPointer>
-                                </Show>
-                                <SourceBadge path="libs/myko/federation/src/lib.rs" />
-                            </div>
-                        </div>
-
-                        <div class="lifecycle-strip">
-                            <div>
-                                <span class="lifecycle-dot lifecycle-dot-open"></span>
-                                <small>"submitted"</small>
-                            </div>
-                            <i></i>
-                            <div>
-                                <span class="lifecycle-dot lifecycle-dot-active"></span>
-                                <small>"executing"</small>
-                            </div>
-                            <i></i>
-                            <div class="lifecycle-terminal-group">
-                                <span class="lifecycle-dot lifecycle-dot-done"></span>
-                                <small>"committed"</small>
-                                <span class="lifecycle-alternates">"or rejected · retrying · cancelled"</span>
-                            </div>
-                            <div class="lifecycle-caption">"observable durable lifecycle"</div>
-                        </div>
-                    </section>
-
-                    <section class="build section-pad" id="build">
-                        <div class="section-intro">
-                            <span class="section-number">"03"</span>
-                            <div>
-                                <p class="kicker">"Application shape"</p>
-                                <h2>"Building an application: model, intent, handler, composition"</h2>
-                            </div>
-                            <p class="section-summary">
-                                "Forrest is the proof application: entities, commands, queries, and handlers live together; transport and supervision stay outside."
-                            </p>
-                        </div>
-
-                        <div class="build-workbench">
-                            <div class="build-tabs" role="tablist" aria-label="Application build steps">
-                                <button
-                                    role="tab"
-                                    id="build-tab-model"
-                                    aria-controls="build-panel"
-                                    aria-selected=move || if active_build_tab.get() == BuildTab::Model { "true" } else { "false" }
-                                    class:active=move || active_build_tab.get() == BuildTab::Model
-                                    on:click=move |_| set_active_build_tab.set(BuildTab::Model)
-                                ><span>"01"</span><b>"Model"</b><small>"service + item"</small></button>
-                                <button
-                                    role="tab"
-                                    id="build-tab-command"
-                                    aria-controls="build-panel"
-                                    aria-selected=move || if active_build_tab.get() == BuildTab::Command { "true" } else { "false" }
-                                    class:active=move || active_build_tab.get() == BuildTab::Command
-                                    on:click=move |_| set_active_build_tab.set(BuildTab::Command)
-                                ><span>"02"</span><b>"Intent"</b><small>"typed command"</small></button>
-                                <button
-                                    role="tab"
-                                    id="build-tab-handler"
-                                    aria-controls="build-panel"
-                                    aria-selected=move || if active_build_tab.get() == BuildTab::Handler { "true" } else { "false" }
-                                    class:active=move || active_build_tab.get() == BuildTab::Handler
-                                    on:click=move |_| set_active_build_tab.set(BuildTab::Handler)
-                                ><span>"03"</span><b>"Execute"</b><small>"bounded handler"</small></button>
-                                <button
-                                    role="tab"
-                                    id="build-tab-compose"
-                                    aria-controls="build-panel"
-                                    aria-selected=move || if active_build_tab.get() == BuildTab::Compose { "true" } else { "false" }
-                                    class:active=move || active_build_tab.get() == BuildTab::Compose
-                                    on:click=move |_| set_active_build_tab.set(BuildTab::Compose)
-                                ><span>"04"</span><b>"Compose"</b><small>"application node"</small></button>
-                            </div>
-
-                            <div
-                                class="build-example"
-                                id="build-panel"
-                                role="tabpanel"
-                                aria-labelledby=move || match active_build_tab.get() {
-                                    BuildTab::Model => "build-tab-model",
-                                    BuildTab::Command => "build-tab-command",
-                                    BuildTab::Handler => "build-tab-handler",
-                                    BuildTab::Compose => "build-tab-compose",
-                                }
-                            >
-                                <div class="example-copy">
-                                    <span class="example-eyebrow">{move || build_example(active_build_tab.get()).eyebrow}</span>
-                                    <h3>{move || build_example(active_build_tab.get()).title}</h3>
-                                    <p>{move || build_example(active_build_tab.get()).detail}</p>
-                                    <div class="example-source">
-                                        <span class="source-dot"></span>
-                                        {move || build_example(active_build_tab.get()).source}
-                                    </div>
-                                </div>
-                                <div class="code-window">
-                                    <div class="code-toolbar">
-                                        <span></span><span></span><span></span>
-                                        <em>"forrest / rust"</em>
-                                    </div>
-                                    <pre><code>{move || build_example(active_build_tab.get()).code}</code></pre>
-                                </div>
-                            </div>
-                        </div>
-
-                        <div class="boundary-callout">
-                            <div class="boundary-copy">
-                                <span class="callout-tag">"THE APPLICATION BOUNDARY"</span>
-                                <h3>"Domain intent goes in; Myko envelopes stay behind the adapter."</h3>
-                                <p>"Types like `DeclaredCommand<C>`, transport `CommandRequest`, replication cursors, and event envelopes are execution machinery. A feature-facing API should expose `messenger.send(message)` and construct those details at its Myko edge."</p>
-                            </div>
-                            <div class="boundary-diagram">
-                                <div class="boundary-public">
-                                    <small>"APP API"</small>
-                                    <code>"messenger.send(message)"</code>
-                                </div>
-                                <div class="boundary-gate">
-                                    <span></span><b>"adapter"</b><span></span>
-                                </div>
-                                <div class="boundary-internal">
-                                    <small>"MYKO INTERNAL"</small>
-                                    <code>"DeclaredCommand<SendAgentMessage>"</code>
-                                    <code>"CommandRequest + cursor"</code>
-                                </div>
-                            </div>
-                        </div>
-                    </section>
-
-                    <section class="federation section-pad section-cream" id="federation">
-                        <div class="section-intro">
-                            <span class="section-number">"04"</span>
-                            <div>
-                                <p class="kicker">"Distributed environment"</p>
-                                <h2>"Nodes, sessions and transports"</h2>
-                            </div>
-                            <p class="section-summary">
-                                "The node does not depend on a socket protocol. Sessions present one authorized request model across native, owner-local, and optional compatibility edges."
-                            </p>
-                        </div>
-
-                        <div class="mesh-stage" role="group" aria-label="Distributed Myko node topology">
-                            <MyceliumField />
-                            <div class="mesh-node mesh-node-authority">
-                                <div class="mesh-node-head">
-                                    <span class="mesh-status"></span>
-                                    <b>"Node A"</b>
-                                    <em>"authoritative"</em>
-                                </div>
-                                <div class="mesh-node-body">
-                                    <span>"ApplicationHost"</span>
-                                    <span>"Redb journal"</span>
-                                    <span>"Iroh endpoint"</span>
-                                </div>
-                                <div class="mesh-scope">"scope / agent:iris"</div>
-                            </div>
-
-                            <div class="mesh-node mesh-node-replica">
-                                <div class="mesh-node-head">
-                                    <span class="mesh-status mesh-status-cyan"></span>
-                                    <b>"Node B"</b>
-                                    <em>"follower"</em>
-                                </div>
-                                <div class="mesh-node-body">
-                                    <span>"Remote projection"</span>
-                                    <span>"Durable cursor"</span>
-                                    <span>"Peer supervisor"</span>
-                                </div>
-                                <div class="mesh-scope">"source / node:a"</div>
-                            </div>
-
-                            <div class="mesh-client mesh-client-native">
-                                <span>"native client"</span>
-                                <small>"Iroh typed streams"</small>
-                            </div>
-                            <div class="mesh-client mesh-client-local">
-                                <span>"local app"</span>
-                                <small>"protected Unix socket"</small>
-                            </div>
-                            <div class="mesh-client mesh-client-web">
-                                <span>"short-lived edge"</span>
-                                <small>"optional WebSocket"</small>
-                            </div>
-
-                            <div class="mesh-link mesh-link-replication">
-                                <i></i><span>"immutable batches + checkpoint"</span><i></i>
-                            </div>
-                            <div class="mesh-link mesh-link-native"><i></i></div>
-                            <div class="mesh-link mesh-link-local"><i></i></div>
-                            <div class="mesh-link mesh-link-web"><i></i></div>
-
-                            <div class="mesh-legend">
-                                <span><i class="legend-authority"></i>"executes local work"</span>
-                                <span><i class="legend-replica"></i>"materializes remote facts"</span>
-                                <span><i class="legend-edge"></i>"authorized request edge"</span>
-                            </div>
-                        </div>
-
-                        <p class="today-note">
-                            "This topology shows one authoritative node per scope, as built. "
-                            <a href="#design">"The federation design"</a>
-                            " replaces the authoritative node with work any holder of a copy can pick up."
+                        <h1>"Myko"</h1>
+                        <p class="doc-header-lede">
+                            "A Rust framework for applications whose state is shared and live. Every capability is marked with whether it is available today."
                         </p>
-
-                        <div class="federation-grid">
-                            <article>
-                                <span class="card-icon">"ID"</span>
-                                <h3>"Identity before topology"</h3>
-                                <p>"A native descriptor binds cryptographic transport identity to the stable source log. Pinned followers reject a different source before ingesting history."</p>
-                                <SourceBadge path="libs/myko/iroh/src/lib.rs" />
-                            </article>
-                            <article>
-                                <span class="card-icon">"AU"</span>
-                                <h3>"Authorization stays live"</h3>
-                                <p>"The principal comes from the authenticated session. Reads, pages, and open streams are authorized independently; policy revision can close a stream immediately."</p>
-                                <SourceBadge path="libs/myko/session/src/lib.rs" />
-                            </article>
-                            <article>
-                                <span class="card-icon">"RX"</span>
-                                <h3>"Reconnect is a state"</h3>
-                                <p>"Reactive clients keep their last coherent value, publish resynchronizing liveness, then rebuild from a fresh gap-free snapshot/follow boundary."</p>
-                                <SourceBadge path="libs/myko/federation/src/reactive.rs" />
-                            </article>
-                        </div>
-
-                        <div class="durable-node-band">
-                            <div>
-                                <p class="kicker">"The production composition"</p>
-                                <h3>"Node"</h3>
-                            </div>
-                            <p>"Restores a stable Myko node ID, Iroh secret, immutable Redb journal, configured peers, and source-aware follower cursors from one data directory."</p>
-                            <SourceBadge path="libs/myko/node/src/lib.rs" />
-                        </div>
-                    </section>
-
-                    <section class="crate-atlas section-pad" id="crates">
-                        <div class="section-intro section-intro-light">
-                            <span class="section-number">"05"</span>
-                            <div>
-                                <p class="kicker">"Implementation boundaries"</p>
-                                <h2>"Crate atlas"</h2>
-                            </div>
-                            <p class="section-summary">
-                                "The split keeps the semantic core transport-neutral while allowing storage, network, local, and UI mechanisms to evolve independently."
-                            </p>
-                        </div>
-
-                        <p class="today-note">
-                            "Which crates belong to Myko as shipped, to partitions, or to federation: "
-                            <a href="#crate-map">"crate map"</a>
-                            "."
-                        </p>
-
-                        <div class="crate-list">
-                            <For
-                                each=move || CRATES.iter().copied()
-                                key=|crate_info| crate_info.name
-                                children=move |crate_info| {
-                                    let href = source_url(crate_info.path);
-                                    view! {
-                                        <a class="crate-row" href=href target="_blank" rel="noreferrer">
-                                            <span class="crate-layer">{crate_info.layer}</span>
-                                            <h3>{crate_info.name}</h3>
-                                            <p>{crate_info.summary}</p>
-                                            <span class="crate-arrow"><ArrowIcon /></span>
-                                        </a>
-                                    }
-                                }
-                            />
-                        </div>
-
-                        <div class="status-grid">
-                            <article class="status-card status-shipped">
-                                <div class="status-card-head">
-                                    <span></span>
-                                    <h3>"Proven in the alpha"</h3>
-                                </div>
-                                <ul>
-                                    <li>"Typed services, items, commands, queries, reports, and views"</li>
-                                    <li>"Durable command control and atomic item batches"</li>
-                                    <li>"Redb restart recovery and source-aware Iroh followers"</li>
-                                    <li>"Paginated current state and snapshot-then-live subscriptions"</li>
-                                    <li>"Scoped access control, revocation, peer supervision, and pairing"</li>
-                                </ul>
-                            </article>
-                            <article class="status-card status-active">
-                                <div class="status-card-head">
-                                    <span></span>
-                                    <h3>"Active design surface"</h3>
-                                </div>
-                                <ul>
-                                    <li>"Multi-writer reconciliation and selective coordination"</li>
-                                    <li>"Scoped readiness and coordinated invariants"</li>
-                                    <li>"Snapshots, retention, and richer cross-source derived views"</li>
-                                    <li>"Discovery, pairing UX, and production mobile/TUI clients"</li>
-                                    <li>"A cleaner application facade over internal command mechanics"</li>
-                                </ul>
-                                <a class="status-card-link" href="#rules">"Where each design rule stands now" <ArrowIcon /></a>
-                            </article>
-                        </div>
-                    </section>
-
-    </div>
-
-                    <div
-                        class="view view-design"
-                        hidden=move || active_view.get() != View::Design
-                        on:click=|event| apply_rule_filter(&event)
-                        inner_html=GUIDE_HTML
-                    ></div>
-                </main>
-
-                <footer>
-                    <a class="brand brand-footer" href="#top"><Mark /><span class="brand-word">"myko"</span></a>
-                    <p>"Typed, event-sourced, federated applications."</p>
-                    <div class="footer-revision">
-                        <span class="source-dot"></span>
-                        {format!("source lens {SOURCE_BRANCH}@{SOURCE_REVISION} · {SOURCE_STATE}")}
                     </div>
-                </footer>
-            </div>
-        }
+                </section>
+
+                <nav class="section-strip" aria-label="Sections">
+                    <span class="section-strip-view">"Sections"</span>
+                    <div class="section-strip-links">
+                        <For
+                            each=move || SECTIONS.iter().copied()
+                            key=|section| section.id
+                            children=move |section| view! {
+                                {section.group.map(|group| view! { <span class="strip-group">{group}</span> })}
+                                <a
+                                    href=format!("#{}", section.id)
+                                    class:active=move || active_anchor.get() == section.id
+                                    aria-current=move || {
+                                        if active_anchor.get() == section.id { "location" } else { "false" }
+                                    }
+                                >
+                                    <span>{section.number}</span>{section.label}
+                                </a>
+                            }
+                        />
+                    </div>
+                </nav>
+
+                <div
+                    class="view view-design"
+                    on:click=|event| apply_marker_filter(&event)
+                    inner_html=GUIDE_HTML
+                ></div>
+                </div>
+            </main>
+
+            <footer>
+                <a class="brand brand-footer" href="#top"><Mark /><span class="brand-word">"myko"</span></a>
+                <p>"Typed, event-sourced applications on nodes that share data directly."</p>
+            </footer>
+        </div>
+    }
 }
 
 fn main() {

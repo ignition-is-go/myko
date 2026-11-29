@@ -10,7 +10,7 @@ tasks = ["check", "build", "check-wasm"]
 
 [dependencies]
 leptos = { version = "0.8.20", features = ["csr"] }
-web-sys = { version = "0.3.104", features = ["DomRect"] }
+web-sys = { version = "0.3.104", features = ["DomRect", "NodeList"] }
 
 [lints]
 workspace = true

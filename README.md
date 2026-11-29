@@ -407,7 +407,7 @@ This branch also carries the Myko federation crates, which let nodes share data 
 with no central server: `myko-federation`, `myko-node`, `myko-iroh`,
 `myko-local`, `myko-redb`, `myko-authority`, `myko-discovery`, `myko-wire`,
 `myko-items`, `myko-ratatui`, and `myko-swift`. Most of the design is not built
-yet. It is described in [the design one-pager](docs/design-one-pager.md).
+yet. It is described, with what is built today, in [the docs site](apps/docs-site/content/guide.html).
 
 ## Migrating to Myko 7.0
 

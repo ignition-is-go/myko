@@ -1,7 +1,7 @@
-//! One test per rule in `docs/design-one-pager.md`, plus roles/spans and the come-back flow.
+//! One test per numbered rule on the docs site (`apps/docs-site/rules.txt`), plus roles/spans and the come-back flow.
 //!
 //! Tests for behaviour that exists run. Tests for unbuilt rules are ignored
-//! specs whose reason quotes the one-pager, so `cargo test -- --ignored --list`
+//! specs whose reason quotes the design, so `cargo test -- --ignored --list`
 //! is the roadmap.
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -307,8 +307,9 @@ async fn rule_13_introduced_devices_connect_directly() -> TestResult {
 
 // ---- Roles and spans ---------------------------------------------------------------------------
 
+/// Today's stand-in: the cast only declares role labels; no node acts on a role.
 #[test]
-fn roles_the_cast_declares() {
+fn roles_today_the_cast_declares_labels() {
     assert_eq!(Device::HomeBox.role(), Role::Archive);
     assert_eq!(Device::Tv.role(), Role::Screen);
     for device in [Device::Phone, Device::Laptop, Device::GpuBox] {
