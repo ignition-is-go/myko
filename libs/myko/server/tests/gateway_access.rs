@@ -117,13 +117,34 @@ fn task(id: &str) -> Photo {
     }
 }
 
+mod client_event_fixture {
+    /// NOTE(ts): Raw client events are the feature under test; photo-app types accept commands only.
+    #[myko::prelude::myko_item]
+    #[myko::myko_external(SET)]
+    pub struct ClientEventFixture {
+        pub label: String,
+    }
+}
+use client_event_fixture::ClientEventFixture;
+
+fn client_item(id: &str) -> ClientEventFixture {
+    ClientEventFixture {
+        id: id.into(),
+        label: id.to_owned(),
+    }
+}
+
+/// Item types a mutation in these tests may write: photos by command, the fixture by raw event.
+fn is_mutated_type(item_type: &str) -> bool {
+    matches!(item_type, "Photo" | "ClientEventFixture")
+}
+
 fn count(server: &MykoServer) -> usize {
-    server
-        .ctx()
-        .registry
-        .get_or_create("Photo")
-        .snapshot()
-        .len()
+    let registry = server.ctx().registry;
+    ["Photo", "ClientEventFixture"]
+        .into_iter()
+        .map(|item_type| registry.get_or_create(item_type).snapshot().len())
+        .sum()
 }
 
 #[tokio::test]
@@ -143,18 +164,18 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                 command: serde_json::json!({"albumId":"summer","photoId":format!("command-{binary}"),"caption":"created","width":4,"height":3,"original":"","tx":"command"}),
             }),
             MykoMessage::Event(MEvent::from_item(
-                &task(&format!("event-{binary}")),
+                &client_item(&format!("event-{binary}")),
                 MEventType::SET,
                 "fixture",
             )),
             MykoMessage::EventBatch(vec![
                 MEvent::from_item(
-                    &task(&format!("batch-a-{binary}")),
+                    &client_item(&format!("batch-a-{binary}")),
                     MEventType::SET,
                     "fixture",
                 ),
                 MEvent::from_item(
-                    &task(&format!("batch-b-{binary}")),
+                    &client_item(&format!("batch-b-{binary}")),
                     MEventType::SET,
                     "fixture",
                 ),
@@ -169,7 +190,7 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .filter(|event| event.item_type.as_ref() == "Photo")
+                .filter(|event| is_mutated_type(event.item_type.as_ref()))
                 .count();
             send(&mut socket, &message, binary).await?;
             assert_rejection_keeps_connection(&mut socket, &message, binary).await?;
@@ -180,7 +201,7 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
-                    .filter(|event| event.item_type.as_ref() == "Photo")
+                    .filter(|event| is_mutated_type(event.item_type.as_ref()))
                     .count(),
                 before_journal
             );
@@ -210,7 +231,7 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
-                    .filter(|event| event.item_type.as_ref() == "Photo")
+                    .filter(|event| is_mutated_type(event.item_type.as_ref()))
                     .count()
                     != before_journal + expected_delta
                 {
@@ -359,7 +380,7 @@ async fn readonly_denies_result_injection_and_benchmark() -> Result {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
-                    .all(|event| event.item_type.as_ref() != "Photo")
+                    .all(|event| !is_mutated_type(event.item_type.as_ref()))
             );
         }
     }

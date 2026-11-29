@@ -1,5 +1,5 @@
 //! Steady-state WebSocket fan-out cost: sampled views, many report
-//! subscriptions and inbound event batches driven through the real router and
+//! subscriptions and inbound command batches driven through the real router and
 //! per-connection loop over loopback.
 //!
 //! Run:
@@ -9,7 +9,7 @@
 //! `FANOUT_VIEW_CLIENTS` [13] clients each sampling the view at
 //! `FANOUT_VIEW_HZ` [60], `FANOUT_REPORT_CLIENTS` [2] clients each holding
 //! `FANOUT_REPORTS` [44] report subscriptions, `FANOUT_BATCHES_PER_SEC` [360]
-//! inbound batches of `FANOUT_BATCH_EVENTS` [8] events, `FANOUT_SECS` [10]
+//! inbound batches of `FANOUT_BATCH_EVENTS` [8] `AddPhoto` commands that rewrite a photo, `FANOUT_SECS` [10]
 //! measured seconds, `FANOUT_CBOR` [0] to make every client speak CBOR.
 //!
 //! The server runs on its own runtime whose threads are named
@@ -42,7 +42,7 @@ use futures_util::{SinkExt, StreamExt};
 use myko::{
     prelude::*,
     report::{ReportContext, ReportHandler},
-    wire::{MEvent, MEventType, MykoMessage},
+    wire::{MykoMessage, command::WrappedCommand},
 };
 use myko_photos_core::{Album, AlbumId, Favorite, GetPhotosByIds, Photo, PhotoId};
 use myko_server::{MykoServer, NullPersister, router::route_connection};
@@ -299,20 +299,32 @@ fn steady_state_fanout() {
             let mut cursor = 0u64;
             while !stop.load(Ordering::Relaxed) {
                 ticker.tick().await;
-                let events = (0..batch_events)
-                    .map(|_| {
-                        let index = cursor % reports.max(1);
-                        cursor += 1;
-                        if index == 0 {
-                            round += 1;
-                        }
-                        MEvent::from_item(&photo(index, round), MEventType::SET, "bench")
-                    })
-                    .collect();
-                write
-                    .send(encode(&MykoMessage::EventBatch(events), cbor))
-                    .await
-                    .expect("send batch");
+                // NOTE(ts): Photos accept commands only. `SetCaption` reads the store and needs a
+                // durable node, so a bare server rewrites each photo with `AddPhoto` under its id.
+                for _ in 0..batch_events {
+                    let index = cursor % reports.max(1);
+                    cursor += 1;
+                    if index == 0 {
+                        round += 1;
+                    }
+                    let edited = photo(index, round);
+                    let command = MykoMessage::Command(WrappedCommand {
+                        command_id: "AddPhoto".into(),
+                        command: serde_json::json!({
+                            "albumId": edited.album_id,
+                            "photoId": edited.id,
+                            "caption": edited.caption,
+                            "width": edited.width,
+                            "height": edited.height,
+                            "original": "",
+                            "tx": format!("caption-{cursor}"),
+                        }),
+                    });
+                    write
+                        .send(encode(&command, cbor))
+                        .await
+                        .expect("send command");
+                }
                 sent_batches.fetch_add(1, Ordering::Relaxed);
             }
         })

@@ -91,7 +91,7 @@ impl Authorizer for Policy {
                 Ok(())
             }
             AuthorizationRequest::ClientEvent {
-                entity_type: "Photo",
+                entity_type: "ClientEventFixture",
                 change: myko_auth::EventChange::Set,
                 proposed,
             } if proposed.get("id").and_then(serde_json::Value::as_str) == Some("allowed") => {
@@ -172,6 +172,25 @@ async fn connect(fixture: &Fixture) -> TestResult<Socket> {
         .insert("Authorization", "Bearer service".parse()?);
     Ok(tokio_tungstenite::connect_async(request).await?.0)
 }
+mod client_event_fixture {
+    /// NOTE(ts): Raw client events are the feature under test; photo-app types accept commands only.
+    #[myko::prelude::myko_item]
+    #[myko::myko_external(SET)]
+    pub struct ClientEventFixture {
+        pub label: String,
+    }
+}
+use client_event_fixture::ClientEventFixture;
+fn client_event(id: &str) -> MEvent {
+    MEvent::from_item(
+        &ClientEventFixture {
+            id: id.into(),
+            label: id.into(),
+        },
+        MEventType::SET,
+        "untrusted",
+    )
+}
 fn event(id: &str) -> MEvent {
     MEvent::from_item(
         &Photo {
@@ -231,7 +250,7 @@ async fn rejected_event_batch_has_no_store_or_journal_effect_in_json_and_cbor() 
         let mut socket = connect(&f).await?;
         send(
             &mut socket,
-            &MykoMessage::EventBatch(vec![event("allowed"), event("denied")]),
+            &MykoMessage::EventBatch(vec![client_event("allowed"), client_event("denied")]),
             binary,
         )
         .await?;
@@ -249,22 +268,22 @@ async fn rejected_event_batch_has_no_store_or_journal_effect_in_json_and_cbor() 
                 .await?
                 .is_some_and(|frame| matches!(frame, Ok(Message::Text(_) | Message::Binary(_))))
         );
-        assert_eq!(f.server.registry.get_or_create("Photo").snapshot().len(), 0);
+        assert_eq!(f.server.registry.get_or_create("ClientEventFixture").snapshot().len(), 0);
         assert_eq!(
             f.journal
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .filter(|event| event.item_type.as_ref() == "Photo")
+                .filter(|event| event.item_type.as_ref() == "ClientEventFixture")
                 .count(),
             0
         );
     }
     let mut socket = connect(&f).await?;
-    send(&mut socket, &MykoMessage::Event(event("allowed")), false).await?;
+    send(&mut socket, &MykoMessage::Event(client_event("allowed")), false).await?;
     timeout(Duration::from_secs(3), async {
-        while f.server.registry.get_or_create("Photo").snapshot().len() != 1 {
+        while f.server.registry.get_or_create("ClientEventFixture").snapshot().len() != 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -290,7 +309,7 @@ async fn rejected_event_batch_has_no_store_or_journal_effect_in_json_and_cbor() 
 async fn read_only_ceiling_cannot_be_overridden_by_policy() -> TestResult {
     let f = fixture(GatewayAccess::ReadOnly).await?;
     let mut socket = connect(&f).await?;
-    send(&mut socket, &MykoMessage::Event(event("allowed")), false).await?;
+    send(&mut socket, &MykoMessage::Event(client_event("allowed")), false).await?;
     send(
         &mut socket,
         &MykoMessage::Ping(PingData {
@@ -305,7 +324,7 @@ async fn read_only_ceiling_cannot_be_overridden_by_policy() -> TestResult {
             .await?
             .is_some_and(|frame| matches!(frame, Ok(Message::Text(_) | Message::Binary(_))))
     );
-    assert_eq!(f.server.registry.get_or_create("Photo").snapshot().len(), 0);
+    assert_eq!(f.server.registry.get_or_create("ClientEventFixture").snapshot().len(), 0);
     Ok(())
 }
 #[tokio::test]
@@ -674,7 +693,7 @@ async fn undeclared_entities_reject_raw_events_without_auth_and_with_permissive_
                 attack.item_type = "Internal\0Fixture".into();
                 for message in [
                     MykoMessage::Event(attack.clone()),
-                    MykoMessage::EventBatch(vec![event("allowed"), attack.clone()]),
+                    MykoMessage::EventBatch(vec![client_event("allowed"), attack.clone()]),
                 ] {
                     send(&mut socket, &message, binary).await?;
                     send(
@@ -707,7 +726,13 @@ async fn undeclared_entities_reject_raw_events_without_auth_and_with_permissive_
                             .len(),
                         1
                     );
-                    assert!(server.registry.get_or_create("Photo").snapshot().is_empty());
+                    assert!(
+                        server
+                            .registry
+                            .get_or_create("ClientEventFixture")
+                            .snapshot()
+                            .is_empty()
+                    );
                 }
             }
             socket.close(None).await?;

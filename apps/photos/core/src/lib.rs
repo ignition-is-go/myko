@@ -30,10 +30,7 @@ pub struct Album {
 }
 
 /// A photo in one album. Caption edits can be undone.
-///
-/// A client connected to a single server may write photo events directly.
 #[myko_item(service = PhotosService, scoped_by = Album, undoable)]
-#[myko::myko_external(SET, DEL)]
 pub struct Photo {
     #[searchable]
     pub caption: String,
