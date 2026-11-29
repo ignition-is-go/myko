@@ -1,4 +1,5 @@
-//! One test per numbered rule on the docs site (`apps/docs-site/rules.txt`), plus roles/spans and the come-back flow.
+//! One test per numbered rule on the docs site (`apps/docs-site/content/guide.html`; list the rules with
+//! `python3 apps/docs-site/check_docs.py apps/docs-site --rules`), plus roles/spans and the come-back flow.
 //!
 //! Tests for behaviour that exists run. Tests for unbuilt rules are ignored
 //! specs whose reason quotes the design, so `cargo test -- --ignored --list`

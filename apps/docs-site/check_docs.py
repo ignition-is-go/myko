@@ -166,23 +166,33 @@ for pat in [r'DemoTask', r'DemoStatus', r'BundleStatus', r'TransactionSaga', r'\
 for pat in [r'\btasks?\b']:
     mm=re.search(pat, text, re.I)
     if mm: fail(f"old example domain {pat!r}: ...{text[max(0,mm.start()-40):mm.end()+40]!r}")
-ID=re.compile(r'^([TACYRWN][0-9]+|[0-9]+|Q[0-9]+|ROLE[0-9]+|SPAN[0-9]+|BACK[0-9]+)$')
-registry={}
-for n,line in enumerate(open(os.path.join(root, "rules.txt")).read().split("\n"), 1):
-    if not line.strip() or line.startswith('#'): continue
-    rid,_,title=line.partition("\t")
-    if not ID.match(rid) or not title.strip(): fail(f"rules.txt line {n} is not 'id<TAB>title': {line!r}")
-    if rid in registry: fail(f"rules.txt lists {rid} twice")
-    registry[rid]=title
+ID=re.compile(r'^([TACYRWNS][0-9]+|[0-9]+|Q[0-9]+|ROLE[0-9]+|SPAN[0-9]+|BACK[0-9]+)$')
 have=re.findall(r'<(?:li|tr) data-rule="([^"]+)" data-mk="(built|partly|not|open)"', html)
 if len(have)!=len(re.findall(r'data-rule=', html)): fail("a data-rule is not written as <li|tr data-rule=... data-mk=...>")
 marker=dict(have)
 have_ids=[r for r,_ in have]
 for r in have_ids:
     if not ID.match(r): fail(f"page rule id {r!r} is not well formed")
-for r in registry:
-    if have_ids.count(r)!=1: fail(f"registry rule {r} appears {have_ids.count(r)} times on the page")
-for r in set(have_ids)-set(registry): fail(f"page rule {r} is not in rules.txt")
+for r in sorted(set(have_ids)):
+    if have_ids.count(r)!=1: fail(f"rule {r} appears {have_ids.count(r)} times on the page")
+# The page is the only list of rules. A rule that was in the last committed page and is gone now fails,
+# unless it is named with --removed ID, so that removing a rule is deliberate.
+import subprocess
+allowed=set(sys.argv[i+1] for i,a in enumerate(sys.argv[:-1]) if a=='--removed')
+rel=os.path.relpath(os.path.join(root, "content", "guide.html"), repo)
+old=subprocess.run(["git","-C",repo,"show","HEAD:"+rel], capture_output=True, text=True)
+if old.returncode==0:
+    before=set(re.findall(r'<(?:li|tr) data-rule="([^"]+)"', old.stdout))
+    for r in sorted(before-set(have_ids)-allowed): fail(f"rule {r} was on the committed page and is gone; pass --removed {r} if that is intended")
+if '--rules' in sys.argv:
+    for rid,title in re.findall(r'<(?:li|tr) data-rule="([^"]+)"[^>]*>(?:<td[^>]*>|<p class="p-claim"><span class="mk"></span>(?:<span[^>]*></span>)*<strong>)(.*?)(?:</strong>|</td>)', html, re.S):
+        print(f"  {rid}\t{re.sub(r'<[^>]+>','',title).strip()}")
+# A security rule is an S id, and the page marks it with data-security so its pill shows.
+secure=set(re.findall(r'<li data-rule="([^"]+)" data-mk="[a-z]+" data-security>', html))
+if len(secure)!=len(re.findall(r'data-security', html)): fail("a data-security is not written as <li data-rule=... data-mk=... data-security>")
+for r in have_ids:
+    if bool(re.match(r'^S[0-9]+$', r))!=(r in secure): fail(f"rule {r}: S ids and data-security must go together")
+if 'li[data-security]' not in css: fail("no css for data-security")
 for m in re.finditer(r'<(?:li|tr)( data-rule="[^"]+")? data-mk="open"', html):
     if not m.group(1): fail("an open capability has no data-rule id")
 # Each rules.rs test names a site rule. Running tests pair with built or partly, ignored with not or partly.
@@ -205,5 +215,5 @@ for attrs,name in tests:
         mismatches.append(f"{name} is {'ignored' if ignored else 'running'} but {rid} is marked {marker[rid]}")
 for mm in mismatches: print("MISMATCH", mm)
 print("sketches:", sketches)
-print("registry rules:", len(registry), "on page:", len(have_ids), "tests mapped:", len(tests), "mismatches:", len(mismatches))
+print("rules on page:", len(have_ids), "tests mapped:", len(tests), "mismatches:", len(mismatches))
 print("OK" if ok else "FAILED"); sys.exit(0 if ok else 1)
