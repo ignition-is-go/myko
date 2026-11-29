@@ -1026,7 +1026,7 @@ mod tests {
     #[test]
     fn idle_send_rejects_frames_instead_of_filling_an_unconsumed_queue() {
         let socket = AutoReconnectSocket::new();
-        for _ in 0..OUTGOING_QUEUE_CAPACITY + 1 {
+        for _ in 0..=OUTGOING_QUEUE_CAPACITY {
             assert!(socket.send(WsFrame::Text("cancel".into())).is_err());
         }
         assert!(socket.write_tx().is_empty());
