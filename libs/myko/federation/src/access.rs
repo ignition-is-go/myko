@@ -692,7 +692,7 @@ impl AccessAttempt {
     }
 
     #[must_use]
-    pub fn scope_id(&self) -> Option<&ScopeId> {
+    pub const fn scope_id(&self) -> Option<&ScopeId> {
         match &self.target {
             AccessTarget::Scope(scope_id)
             | AccessTarget::ServiceScope { scope_id, .. }

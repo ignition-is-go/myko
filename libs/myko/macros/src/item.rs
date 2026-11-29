@@ -1248,7 +1248,7 @@ pub fn myko_item_impl(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<T
     let registration = crate::public_access::take_public_events(&mut input_struct, &krate)?;
     let queries = crate::public_access::take_public_queries(&mut input_struct, &krate)?;
     let indexes = crate::index::take_indexes(&mut input_struct)?;
-    let expanded = expand_prepared_item(args, prepare_item(args, input_struct)?, &indexes)?;
+    let expanded = expand_prepared_item(args, prepare_item(args, input_struct)?, &indexes);
     Ok(quote!(#expanded #registration #queries #external_events))
 }
 
@@ -1257,7 +1257,7 @@ fn expand_prepared_item(
     args: &ItemArgs,
     prepared: PreparedItem,
     indexes: &[crate::index::IndexDecl],
-) -> Result<TokenStream> {
+) -> TokenStream {
     let PreparedItem {
         undoable,
         input_struct,
@@ -1446,7 +1446,7 @@ fn expand_prepared_item(
         &get_by_ids_query_ident,
         krate,
     );
-    Ok(expand_item(ItemExpansion {
+    expand_item(ItemExpansion {
         undoable,
         name: name.clone(),
         name_str,
@@ -1475,5 +1475,5 @@ fn expand_prepared_item(
             setter_commands,
             relationship_registrations,
         ],
-    }))
+    })
 }

@@ -201,7 +201,7 @@ impl CommandDispatchGuard {
 
     // Guards share an async shutdown shape with transport/runtime guards even
     // though joining this dedicated thread is synchronous.
-    #[allow(clippy::unused_async)]
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn shutdown(mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {

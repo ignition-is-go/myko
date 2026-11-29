@@ -182,6 +182,7 @@ pub fn myko_view_item_impl(mut input_struct: ItemStruct) -> TokenStream {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn myko_view_impl(args: ViewArgs, mut input_struct: ItemStruct) -> TokenStream {
     let (extra_scopes, public) =
         match crate::public_access::take_operation_access(&mut input_struct) {

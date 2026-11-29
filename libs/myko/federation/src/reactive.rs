@@ -300,7 +300,9 @@ where
     /// Handler factories own this boundary. Application handlers should
     /// return the plan instead of calling this method themselves.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn materialize(self) -> LiveCollection<T, C, K> {
+        type Unapplied<T, C, K> = Arc<Vec<LivePublication<LiveCollectionRevision<T, C, K>>>>;
         let rows = self.rows.materialize();
         let state = self.state;
         let projected_diffs = rows.diffs().materialize();
@@ -348,7 +350,6 @@ where
         // batch. `unapplied` keeps each one until it is applied, and the
         // coalesced `settled` cell reads it once per batch, so downstream sees
         // the batch as one change.
-        type Unapplied<T, C, K> = Arc<Vec<LivePublication<LiveCollectionRevision<T, C, K>>>>;
         let applied_for_log = Arc::clone(&applied);
         let unapplied = hyphae::scheduler::no_coalesce(|| {
             publication
@@ -368,7 +369,7 @@ where
                 )
                 .materialize()
         });
-        let settled = unapplied.map(|log| log.clone()).materialize();
+        let settled = unapplied.map(Clone::clone).materialize();
         let guard = settled.subscribe(move |signal| {
             let Signal::Value(log) = signal else {
                 return;
