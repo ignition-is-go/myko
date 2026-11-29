@@ -41,7 +41,7 @@ C9	When a node's principal loses access, the node stops receiving it
 N1	Every node runs one runtime
 N2	Everything a type declares works on every node built with it
 N3	There are no clients
-N4	Storage is a choice per node
+N4	Whether storage is a choice per node
 N5	There are no sagas
 N6	The runtime builds for WebAssembly
 N7	Tooling compiles a node into a dynamic library for C++
@@ -63,6 +63,13 @@ Q13	How a commit node accepts a proposed change
 Q14	A proposed change while no commit node is reachable
 Q15	What decides, at sign-in, which environment a node is in
 Q16	The write role of native, C++ and Python nodes
+Q17	A voided write that comes back
+Q18	The size of a removal
+Q19	How an entry shows who wrote it
+Q20	Edges that hold one person's view of a thing
+Q21	A companion that takes no work to make
+Q22	Typed reasons
+Q23	Removing a device when the person has no other device
 R1	The view is the only read
 R2	A view can yield raw entity records
 R3	A count or a single value is a view
@@ -105,8 +112,8 @@ W8	Every change has one status an application can show
 W9	A node's write role follows the environment it runs in
 W10	A node's delegation states its write role
 Y1	A type is identified by its crate and name
-Y2	A type carries a generated fingerprint of its shape
+Y2	How nodes agree on the shape of a type
 Y3	A node holds and works on the types it was built with
 Y4	Applications share a type by depending on its crate
-Y5	A type's commands and checks live in its crate
+Y5	Where a type's commands and checks live
 Y6	"Service" means one thing
