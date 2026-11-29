@@ -1,0 +1,44 @@
+[package]
+name = "myko-photos"
+version = "0.1.0"
+edition.workspace = true
+description = "Terminal and headless node for the Myko photos test application"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "photos"
+path = "src/main.rs"
+required-features = ["terminal"]
+
+[features]
+# NOTE(ts): the terminal UI and CLI are off for the iOS core, which links only `App`.
+default = ["terminal"]
+terminal = ["dep:clap", "dep:ratatui"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+myko.workspace = true
+myko-federation.workspace = true
+myko-node.workspace = true
+myko-photos-core = { path = "../core" }
+myko-photos-harness = { path = "../harness" }
+ratatui = { version = "0.30", optional = true }
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "ui"
+required-features = ["terminal"]
+
+[[test]]
+name = "e2e"
+required-features = ["terminal"]

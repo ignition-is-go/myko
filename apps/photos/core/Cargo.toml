@@ -1,0 +1,19 @@
+[package]
+name = "myko-photos-core"
+version = "0.1.0"
+edition.workspace = true
+description = "Shared photo library domain used to exercise Myko federation"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+hex.workspace = true
+hyphae.workspace = true
+myko.workspace = true
+myko-federation.workspace = true
+myko-items.workspace = true
+serde.workspace = true
+sha2.workspace = true

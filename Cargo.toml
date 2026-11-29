@@ -15,9 +15,16 @@ default-members = [
   "libs/myko/ratatui",
   "libs/myko/swift",
   "libs/myko/redb",
+  "apps/photos/core",
+  "apps/photos/harness",
+  "apps/photos/node",
 ]
 members = [
   "apps/docs-site",
+  "apps/photos/core",
+  "apps/photos/harness",
+  "apps/photos/node",
+  "apps/photos/mobile",
   "libs/myko/authority",
   "libs/myko/discovery",
   "libs/myko/core",

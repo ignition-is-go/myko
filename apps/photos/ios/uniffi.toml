@@ -1,0 +1,5 @@
+[defaults.bindings.swift]
+ffi_module_name = "MykoPhotosMobileFFI"
+
+[crates.myko_photos_mobile.bindings.swift]
+ffi_module_filename = "myko_photos_mobileFFI"

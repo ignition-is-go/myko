@@ -1,0 +1,97 @@
+name: MykoPhotos
+configFiles:
+  Debug: Local.xcconfig
+  Release: Local.xcconfig
+options:
+  bundleIdPrefix: dev.myko.photos
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  MykoPhotos:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - MykoPhotos
+      - path: MykoPhotos/Samples
+        type: folder
+        buildPhase: resources
+      - Generated/myko_photos_mobile.swift
+    dependencies:
+      - framework: Generated/MykoPhotosMobileFFI.xcframework
+        embed: false
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.myko.photos
+        PRODUCT_NAME: MykoPhotos
+        INFOPLIST_KEY_CFBundleDisplayName: Myko Photos
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Info.plist
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        OTHER_LDFLAGS: ["-lc++"]
+  MykoPhotosUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - MykoPhotosUITests
+      - TestSupport
+    dependencies:
+      - target: MykoPhotos
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.myko.photos.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+  MykoPhotosTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - MykoPhotosTests
+      - TestSupport
+    dependencies:
+      - target: MykoPhotos
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.myko.photos.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MykoPhotos.app/MykoPhotos"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  MykoPhotos:
+    build:
+      targets:
+        MykoPhotos: all
+        MykoPhotosUITests: [test]
+        MykoPhotosTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - MykoPhotosTests
+        - MykoPhotosUITests

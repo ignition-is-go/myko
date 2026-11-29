@@ -1,0 +1,21 @@
+[package]
+name = "myko-photos-harness"
+version = "0.1.0"
+edition.workspace = true
+description = "Multi-node in-process harness for the Myko photos test application"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+hyphae.workspace = true
+myko.workspace = true
+myko-federation.workspace = true
+myko-node.workspace = true
+myko-photos-core = { path = "../core" }
+tempfile = "3"
+tokio.workspace = true
+base64 = "0.22"
+serde_json.workspace = true

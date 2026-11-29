@@ -1,0 +1,313 @@
+import PhotosUI
+import SwiftUI
+import UIKit
+
+struct NodeBanner: View {
+    @EnvironmentObject private var store: PhotoStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("This is the phone node")
+                .font(.headline)
+                .accessibilityIdentifier("node-banner")
+            Text("mesh dir: \(store.paths.meshDir.path)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            if !store.status.isEmpty {
+                Text(store.status)
+                    .font(.caption)
+                    .accessibilityIdentifier("status")
+                    .lineLimit(3)
+            }
+        }
+    }
+}
+
+struct AlbumsView: View {
+    @EnvironmentObject private var store: PhotoStore
+    @State private var naming = false
+    @State private var title = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section { NodeBanner() }
+                switch store.state {
+                case .opening:
+                    Text("Opening the phone node…")
+                case .failed(let reason):
+                    Text("The phone node failed to open: \(reason)").foregroundStyle(.red)
+                case .open:
+                    Section("Albums") {
+                        if store.snapshot?.albums.isEmpty ?? true {
+                            Text("No albums yet. Make one, or follow a peer.").foregroundStyle(.secondary)
+                        }
+                        ForEach(store.snapshot?.albums ?? [], id: \.id) { album in
+                            NavigationLink(value: album.id) {
+                                HStack {
+                                    Text(album.title)
+                                    Spacer()
+                                    Text("\(album.photos.count)").foregroundStyle(.secondary)
+                                }
+                            }
+                            .accessibilityIdentifier("album-\(album.title)")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Myko Photos")
+            .navigationDestination(for: String.self) { AlbumScreen(albumID: $0) }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    NavigationLink("Peers") { PeersScreen() }.accessibilityIdentifier("peers")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("New album") { naming = true }.accessibilityIdentifier("new-album")
+                }
+            }
+            .alert("New album", isPresented: $naming) {
+                TextField("Title", text: $title).accessibilityIdentifier("album-title")
+                Button("Create") {
+                    let name = title.trimmingCharacters(in: .whitespaces)
+                    title = ""
+                    if !name.isEmpty { store.run(["album new \(name)"]) }
+                }
+                .accessibilityIdentifier("create-album")
+                Button("Cancel", role: .cancel) { title = "" }
+            }
+        }
+    }
+}
+
+struct Thumb: View {
+    let photo: PhotoView
+
+    var body: some View {
+        ZStack {
+            Rectangle().fill(Color.gray.opacity(0.2))
+            if let bytes = photo.thumbnail, let image = UIImage(data: Data(bytes)) {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Text("no thumbnail").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipped()
+    }
+}
+
+struct AlbumScreen: View {
+    @EnvironmentObject private var store: PhotoStore
+    let albumID: String
+    @State private var picked: PhotosPickerItem?
+
+    var body: some View {
+        let album = store.album(albumID)
+        ScrollView {
+            NodeBanner().padding(.horizontal)
+            HStack {
+                Button("Add sample") {
+                    store.run(["album use \(albumID)", "add next"])
+                }
+                .accessibilityIdentifier("add-sample")
+                PhotosPicker("Pick photo", selection: $picked, matching: .images)
+                    .accessibilityIdentifier("pick-photo")
+                Button("Make thumbnails") { store.run(["thumbs"]) }
+                    .accessibilityIdentifier("make-thumbnails")
+                // NOTE(ts): a test hook; the UI test names an image file to push through the picker's path.
+                if let path = ProcessInfo.processInfo.environment["PHOTOS_PICK_FILE"] {
+                    Button("Pick file") {
+                        guard let data = FileManager.default.contents(atPath: path) else {
+                            store.status = "error: cannot read \(path)"
+                            return
+                        }
+                        store.addPicked(data, album: albumID)
+                    }
+                    .accessibilityIdentifier("pick-file")
+                }
+            }
+            .buttonStyle(.bordered)
+            .font(.footnote)
+            .padding(.horizontal)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+                ForEach(album?.photos ?? [], id: \.id) { photo in
+                    NavigationLink {
+                        PhotoScreen(photoID: photo.id)
+                    } label: {
+                        VStack(spacing: 2) {
+                            Thumb(photo: photo)
+                            Text(photo.caption).font(.caption).lineLimit(1)
+                            Text("chunks \(photo.chunksHeld)/\(photo.chunksTotal)")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("photo-\(photo.caption)")
+                }
+            }
+            .padding()
+        }
+        .navigationTitle(album?.title ?? "Album")
+        .onAppear { store.run(["album use \(albumID)"]) }
+        .onChange(of: picked) { _, item in
+            guard let item else { return }
+            picked = nil
+            Task {
+                do {
+                    guard let data = try await item.loadTransferable(type: Data.self) else {
+                        store.status = "error: the picker returned no image data"
+                        return
+                    }
+                    store.addPicked(data, album: albumID)
+                } catch {
+                    store.status = "error: \(error)"
+                }
+            }
+        }
+    }
+}
+
+struct PhotoScreen: View {
+    @EnvironmentObject private var store: PhotoStore
+    let photoID: String
+    @State private var caption = ""
+
+    var body: some View {
+        let photo = store.photo(photoID)
+        Form {
+            if let photo {
+                Thumb(photo: photo).frame(maxWidth: 240)
+                LabeledContent("Size", value: "\(photo.width)×\(photo.height)")
+                LabeledContent("Chunks on this phone", value: "\(photo.chunksHeld) of \(photo.chunksTotal)")
+                Section("Caption") {
+                    TextField("Caption", text: $caption).accessibilityIdentifier("caption-field")
+                    Button("Save caption") { store.run(["caption \(photoID) \(caption)"]) }
+                        .accessibilityIdentifier("save-caption")
+                }
+            } else {
+                Text("This photo is not on the phone.")
+            }
+        }
+        .navigationTitle(photo?.caption ?? "Photo")
+        .onAppear { caption = photo?.caption ?? "" }
+    }
+}
+
+struct PeersScreen: View {
+    @EnvironmentObject private var store: PhotoStore
+    @State private var pasted = ""
+
+    /// Followed peers that no `.peer` file names: the ones followed by address or from the nearby list.
+    private var followedElsewhere: [String] {
+        let published = Set(store.snapshot?.published ?? [])
+        return (store.snapshot?.peers ?? []).map(\.name).filter { !published.contains($0) }
+    }
+
+    var body: some View {
+        List {
+            Section {
+                NodeBanner()
+                Text("Copying is a per-peer switch: while it is on, this phone copies that peer's history.")
+                    .font(.footnote)
+                    .accessibilityIdentifier("copying-explainer")
+            }
+            Section("This phone's address (\(store.paths.network == .lan ? "lan" : "loopback"))") {
+                Text(store.address.isEmpty ? "…" : store.address)
+                    .font(.caption2.monospaced())
+                    .textSelection(.enabled)
+                    .lineLimit(4)
+                    .accessibilityIdentifier("own-address")
+                HStack {
+                    Button("Copy") { UIPasteboard.general.string = store.address }
+                        .accessibilityIdentifier("copy-address")
+                        .disabled(store.address.isEmpty)
+                    Spacer()
+                    Button("Refresh") { store.refreshAddress() }
+                }
+                .buttonStyle(.borderless)
+            }
+            Section("Follow by address") {
+                TextField("myko1:… from `whoami` on the other node", text: $pasted, axis: .vertical)
+                    .font(.caption2.monospaced())
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .lineLimit(1...4)
+                    .accessibilityIdentifier("address-field")
+                HStack {
+                    Button("Paste") { pasted = UIPasteboard.general.string ?? "" }
+                    Spacer()
+                    Button("Follow address") {
+                        let text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        pasted = ""
+                        if !text.isEmpty { store.followAddress(text) }
+                    }
+                    .accessibilityIdentifier("follow-address")
+                }
+                .buttonStyle(.borderless)
+                // NOTE(ts): the banner's status scrolls away above the paste field, so the reply shows here too.
+                if !store.status.isEmpty {
+                    Text(store.status).font(.caption).accessibilityIdentifier("peer-status")
+                }
+                ForEach(followedElsewhere, id: \.self) { name in
+                    PeerRow(device: name, link: store.link(for: name))
+                }
+            }
+            if store.paths.network == .lan {
+                Section("Nearby (LAN discovery)") {
+                    if store.nearby.isEmpty {
+                        Text("No other node is advertising on this network yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(store.nearby, id: \.number) { node in
+                        HStack {
+                            Text("\(node.name)@\(node.hostname)")
+                            Spacer()
+                            Button("Follow") { store.followNearby(node.number) }
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("follow-nearby-\(node.name)")
+                        }
+                    }
+                }
+            }
+            Section("Peers with a .peer file") {
+                if store.snapshot?.published.isEmpty ?? true {
+                    Text("No other node has started in this mesh dir.").foregroundStyle(.secondary)
+                }
+                ForEach(store.snapshot?.published ?? [], id: \.self) { device in
+                    PeerRow(device: device, link: store.link(for: device))
+                }
+            }
+        }
+        .navigationTitle("Peers")
+    }
+}
+
+struct PeerRow: View {
+    @EnvironmentObject private var store: PhotoStore
+    let device: String
+    let link: PeerLink
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text(device).font(.body.bold())
+                Spacer()
+                switch link {
+                case .notFollowed:
+                    Button("Follow") { store.run(["follow \(device)"]) }
+                        .accessibilityIdentifier("follow-\(device)")
+                case .followed:
+                    Button("Unfollow", role: .destructive) { store.run(["unfollow \(device)"]) }
+                        .accessibilityIdentifier("unfollow-\(device)")
+                }
+            }
+            .buttonStyle(.borderless)
+            if case .followed(let copying) = link {
+                Toggle("Copying", isOn: Binding(
+                    get: { copying == .on },
+                    set: { store.setCopying(device, $0 ? .on : .off) }
+                ))
+                .accessibilityIdentifier("copying-\(device)")
+            }
+        }
+    }
+}

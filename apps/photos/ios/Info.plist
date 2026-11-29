@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged with the generated Info.plist (GENERATE_INFOPLIST_FILE): only the keys a build setting cannot hold. -->
+<plist version="1.0">
+<dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Myko Photos talks to your other photo nodes on this network and finds them nearby.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_myko-node._udp</string>
+	</array>
+</dict>
+</plist>

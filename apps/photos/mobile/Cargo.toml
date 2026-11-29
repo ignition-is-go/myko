@@ -1,0 +1,33 @@
+[package]
+name = "myko-photos-mobile"
+version = "0.1.0"
+edition.workspace = true
+description = "UniFFI core that runs the photos phone node inside the iOS app"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen-swift"
+path = "uniffi-bindgen-swift.rs"
+required-features = ["bindgen-cli"]
+
+[dependencies]
+myko-photos = { path = "../node", default-features = false }
+myko-photos-core = { path = "../core" }
+myko-photos-harness = { path = "../harness" }
+thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"

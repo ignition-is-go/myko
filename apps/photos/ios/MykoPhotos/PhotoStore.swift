@@ -1,0 +1,205 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+/// Where the phone node keeps its data and where "Add photo" takes photos from.
+struct NodePaths {
+    let meshDir: URL
+    let photosDir: URL
+    let network: NetworkMode
+
+    /// NOTE(ts): the simulator shares the Mac's filesystem, so PHOTOS_MESH_DIR can name the same mesh dir a
+    /// Mac-native `photos` node uses; on a device it falls back to Application Support.
+    static func fromEnvironment() -> NodePaths {
+        let env = ProcessInfo.processInfo.environment
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let meshDir = env["PHOTOS_MESH_DIR"].map { URL(fileURLWithPath: $0) } ?? support.appendingPathComponent("mesh")
+        let bundled = Bundle.main.resourceURL?.appendingPathComponent("Samples") ?? support
+        let photosDir = env["PHOTOS_DIR"].map { URL(fileURLWithPath: $0) } ?? bundled
+        return NodePaths(meshDir: meshDir, photosDir: photosDir, network: network(env["PHOTOS_NETWORK"]))
+    }
+
+    /// NOTE(ts): the simulator sits beside Mac-native loopback nodes, so it defaults to loopback; a real phone has
+    /// no such neighbours and defaults to lan. PHOTOS_NETWORK=lan|loopback overrides either.
+    static func network(_ value: String?) -> NetworkMode {
+        switch value?.lowercased() {
+        case "lan": return .lan
+        case "loopback": return .loopback
+        default:
+            #if targetEnvironment(simulator)
+            return .loopback
+            #else
+            return .lan
+            #endif
+        }
+    }
+}
+
+enum NodeState {
+    case opening
+    case open(PhoneNode)
+    case failed(String)
+}
+
+/// How a device with a `.peer` file relates to this phone.
+enum PeerLink: Equatable {
+    case notFollowed
+    case followed(CopyingState)
+}
+
+/// The image formats the Rust side decodes.
+enum PickedImage {
+    /// Picked bytes as PNG or JPEG, with the file extension to name them by: PNG and JPEG pass through untouched,
+    /// anything UIKit can read (HEIC, ...) is re-encoded as JPEG, and anything else is `nil`.
+    static func decodable(_ data: Data) -> (Data, String)? {
+        let head = [UInt8](data.prefix(4))
+        if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return (data, "png") }
+        if head.starts(with: [0xFF, 0xD8, 0xFF]) { return (data, "jpg") }
+        guard let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) else { return nil }
+        return (jpeg, "jpg")
+    }
+}
+
+@MainActor
+final class PhotoStore: ObservableObject {
+    @Published private(set) var state: NodeState = .opening
+    @Published private(set) var snapshot: PhoneSnapshot?
+    @Published var status = ""
+    /// This node's address line for another node's `follow-address`; empty until the node has opened.
+    @Published private(set) var address = ""
+    @Published private(set) var nearby: [NearbyView] = []
+
+    let paths = NodePaths.fromEnvironment()
+    private var polling: Task<Void, Never>?
+
+    init() {
+        let paths = paths
+        Task {
+            let opened = await Task.detached { () -> NodeState in
+                do {
+                    try FileManager.default.createDirectory(at: paths.meshDir, withIntermediateDirectories: true)
+                    return .open(try PhoneNode.open(
+                        meshDir: paths.meshDir.path, photosDir: paths.photosDir.path, network: paths.network))
+                } catch {
+                    return .failed(String(describing: error))
+                }
+            }.value
+            state = opened
+            if case .open(let node) = opened {
+                startPolling(node)
+                refreshAddress()
+            }
+        }
+    }
+
+    private var node: PhoneNode? {
+        if case .open(let node) = state { return node }
+        return nil
+    }
+
+    /// Re-reads the node's local copy a few times a second, as the terminal UI does.
+    private func startPolling(_ node: PhoneNode) {
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                let (next, near) = await Task.detached { (try? node.snapshot(), try? node.nearby()) }.value
+                if let next { self?.snapshot = next }
+                if let near { self?.nearby = near }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+    }
+
+    /// Runs desktop command lines in order, stopping at the first error; the last reply becomes the status.
+    func run(_ lines: [String]) {
+        guard let node else { return }
+        Task {
+            let reply = await Task.detached { () -> String in
+                var last = ""
+                for line in lines {
+                    do {
+                        last = try node.run(line: line)
+                    } catch {
+                        return "error: \(error)"
+                    }
+                }
+                return last
+            }.value
+            status = reply
+        }
+    }
+
+    /// Adds picked image bytes to `album`. The Rust side decodes JPEG and PNG only, so anything else (HEIC, ...)
+    /// is re-encoded as JPEG first.
+    func addPicked(_ data: Data, album: String) {
+        guard let node else { return }
+        guard let (bytes, ext) = PickedImage.decodable(data) else {
+            status = "error: the picked image could not be read"
+            return
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let name = "picked-\(stamp).\(ext)"
+        Task {
+            let reply = await Task.detached { () -> String in
+                do {
+                    _ = try node.run(line: "album use \(album)")
+                    return try node.addPhoto(name: name, bytes: bytes)
+                } catch {
+                    return "error: \(error)"
+                }
+            }.value
+            status = reply
+        }
+    }
+
+    /// Re-reads the address; it can gain a relay or new interface addresses a moment after opening.
+    func refreshAddress() {
+        guard let node else { return }
+        Task {
+            let line = await Task.detached { try? node.address() }.value
+            if let line { address = line }
+        }
+    }
+
+    func followAddress(_ text: String) {
+        guard let node else { return }
+        Task {
+            let reply = await Task.detached { () -> String in
+                do { return try node.followAddress(text: text) } catch { return "error: \(error)" }
+            }.value
+            status = reply
+        }
+    }
+
+    func followNearby(_ number: UInt32) {
+        guard let node else { return }
+        Task {
+            let reply = await Task.detached { () -> String in
+                do { return try node.followNearby(number: number) } catch { return "error: \(error)" }
+            }.value
+            status = reply
+        }
+    }
+
+    func setCopying(_ device: String, _ copying: CopyingState) {
+        guard let node else { return }
+        Task {
+            let reply = await Task.detached { () -> String in
+                do { return try node.setCopying(device: device, copying: copying) } catch { return "error: \(error)" }
+            }.value
+            status = reply
+        }
+    }
+
+    func link(for device: String) -> PeerLink {
+        guard let peer = snapshot?.peers.first(where: { $0.name == device }) else { return .notFollowed }
+        return .followed(peer.copying)
+    }
+
+    func album(_ id: String) -> AlbumView? {
+        snapshot?.albums.first { $0.id == id }
+    }
+
+    func photo(_ id: String) -> PhotoView? {
+        snapshot?.albums.lazy.flatMap(\.photos).first { $0.id == id }
+    }
+}

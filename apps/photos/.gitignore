@@ -1,0 +1,9 @@
+photos/
+.mesh/
+.mesh-scratch/
+.mesh-ios/
+.mesh-ios-test/
+ios/Generated/
+ios/build/
+ios/screenshots/
+ios/Local.xcconfig
