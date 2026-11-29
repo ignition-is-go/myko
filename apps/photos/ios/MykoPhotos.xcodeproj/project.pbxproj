@@ -59,6 +59,7 @@
 		AD042755DD1997592BFDE7E5 /* MykoPhotosApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MykoPhotosApp.swift; sourceTree = "<group>"; };
 		BF093801383C01C78FA69B29 /* sample-2-lake.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "sample-2-lake.png"; sourceTree = "<group>"; };
 		BFF79E4544FD98CF64EE7E7B /* MykoPhotosMobileFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = MykoPhotosMobileFFI.xcframework; path = Generated/MykoPhotosMobileFFI.xcframework; sourceTree = "<group>"; };
+		C03B8AD975A18DFE996CF5D3 /* Local.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig; sourceTree = "<group>"; };
 		E89793A868A34BEB5A24AE18 /* MykoPhotosUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MykoPhotosUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		EC2F84053BBF32237FCEF6AF /* MykoPhotosTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MykoPhotosTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -107,6 +108,15 @@
 			path = Samples;
 			sourceTree = "<group>";
 		};
+		67290081F9A0BA7E5EB7762C /* ios */ = {
+			isa = PBXGroup;
+			children = (
+				C03B8AD975A18DFE996CF5D3 /* Local.xcconfig */,
+			);
+			name = ios;
+			path = .;
+			sourceTree = "<group>";
+		};
 		69004212839FDE9D7ADFA3B4 /* MykoPhotos */ = {
 			isa = PBXGroup;
 			children = (
@@ -131,6 +141,7 @@
 			children = (
 				2BBE61A1CB8945C78E972291 /* Samples */,
 				EE25C48770C0800C4BA086C7 /* Generated */,
+				67290081F9A0BA7E5EB7762C /* ios */,
 				69004212839FDE9D7ADFA3B4 /* MykoPhotos */,
 				F86A0869A986870012CACBA5 /* MykoPhotosTests */,
 				56B9AD1483B7770968BE83E5 /* MykoPhotosUITests */,
@@ -234,10 +245,17 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					04D114ABA82BF54C714E0023 = {
+						DevelopmentTeam = A7N2AHJ9R3;
 						ProvisioningStyle = Automatic;
 					};
 					56B07A43C66EAF84A1DE2A95 = {
+						DevelopmentTeam = A7N2AHJ9R3;
+						ProvisioningStyle = Automatic;
 						TestTargetID = 04D114ABA82BF54C714E0023;
+					};
+					8A5713489BD4B493B4F542FB = {
+						DevelopmentTeam = A7N2AHJ9R3;
+						ProvisioningStyle = Automatic;
 					};
 				};
 			};
@@ -326,7 +344,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -338,7 +358,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = dev.myko.photos.uitests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.9;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = MykoPhotos;
 			};
 			name = Release;
@@ -347,7 +367,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
@@ -356,6 +377,7 @@
 					"\"Generated\"",
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Myko Photos";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -372,7 +394,7 @@
 				PRODUCT_NAME = MykoPhotos;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.9;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -380,7 +402,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -392,13 +416,14 @@
 				PRODUCT_BUNDLE_IDENTIFIER = dev.myko.photos.tests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.9;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MykoPhotos.app/MykoPhotos";
 			};
 			name = Release;
 		};
 		77C0F4CA686905B5B4DFC918 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = C03B8AD975A18DFE996CF5D3 /* Local.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;
@@ -457,7 +482,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -469,7 +496,7 @@
 				PRODUCT_BUNDLE_IDENTIFIER = dev.myko.photos.tests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.9;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MykoPhotos.app/MykoPhotos";
 			};
 			name = Debug;
@@ -478,7 +505,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
@@ -487,6 +515,7 @@
 					"\"Generated\"",
 				);
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Myko Photos";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -503,7 +532,7 @@
 				PRODUCT_NAME = MykoPhotos;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.9;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
@@ -511,7 +540,9 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
-				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_IDENTITY = "Apple Development";
+				"CODE_SIGN_IDENTITY[sdk=iphonesimulator*]" = "-";
+				CODE_SIGN_STYLE = Automatic;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = x86_64;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -523,13 +554,14 @@
 				PRODUCT_BUNDLE_IDENTIFIER = dev.myko.photos.uitests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.9;
-				TARGETED_DEVICE_FAMILY = 1;
+				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_TARGET_NAME = MykoPhotos;
 			};
 			name = Debug;
 		};
 		E166BFCC63D8E4EEE605C1D8 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = C03B8AD975A18DFE996CF5D3 /* Local.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ANALYZER_NONNULL = YES;

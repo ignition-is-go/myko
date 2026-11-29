@@ -259,7 +259,7 @@ struct PeersScreen: View {
                     }
                     ForEach(store.nearby, id: \.number) { node in
                         HStack {
-                            Text("\(node.name)@\(node.hostname)")
+                            Text(node.hostname == "localhost" ? node.name : "\(node.name)@\(node.hostname)")
                             Spacer()
                             Button("Follow") { store.followNearby(node.number) }
                                 .buttonStyle(.borderless)

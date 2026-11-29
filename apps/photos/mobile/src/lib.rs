@@ -137,6 +137,7 @@ fn count(n: usize) -> u32 {
 #[uniffi::export]
 impl PhoneNode {
     /// Opens (or reopens) the phone's node under `mesh_dir`; `add next` takes photos from `photos_dir`.
+    /// Other nodes on the LAN see this device as `label`.
     ///
     /// # Errors
     ///
@@ -146,6 +147,7 @@ impl PhoneNode {
         mesh_dir: String,
         photos_dir: String,
         network: NetworkMode,
+        label: String,
     ) -> Result<Arc<Self>, PhotosError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -157,6 +159,7 @@ impl PhoneNode {
             PathBuf::from(photos_dir),
             ThumbMode::Manual,
             network.into(),
+            label,
         ))?;
         Ok(Arc::new(Self {
             runtime,
@@ -348,6 +351,7 @@ mod tests {
             dir.path().join("mesh").display().to_string(),
             dir.path().join("photos").display().to_string(),
             NetworkMode::Loopback,
+            "phone".to_owned(),
         )?;
         node.run("album new Phone")?;
         let mut png = Vec::new();

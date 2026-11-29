@@ -7,6 +7,8 @@ struct NodePaths {
     let meshDir: URL
     let photosDir: URL
     let network: NetworkMode
+    /// The name other nodes see for this device, "iPhone" or "iPad" unless PHOTOS_LABEL overrides it.
+    let label: String
 
     /// NOTE(ts): the simulator shares the Mac's filesystem, so PHOTOS_MESH_DIR can name the same mesh dir a
     /// Mac-native `photos` node uses; on a device it falls back to Application Support.
@@ -16,7 +18,9 @@ struct NodePaths {
         let meshDir = env["PHOTOS_MESH_DIR"].map { URL(fileURLWithPath: $0) } ?? support.appendingPathComponent("mesh")
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("Samples") ?? support
         let photosDir = env["PHOTOS_DIR"].map { URL(fileURLWithPath: $0) } ?? bundled
-        return NodePaths(meshDir: meshDir, photosDir: photosDir, network: network(env["PHOTOS_NETWORK"]))
+        return NodePaths(
+            meshDir: meshDir, photosDir: photosDir, network: network(env["PHOTOS_NETWORK"]),
+            label: env["PHOTOS_LABEL"] ?? UIDevice.current.model)
     }
 
     /// NOTE(ts): the simulator sits beside Mac-native loopback nodes, so it defaults to loopback; a real phone has
@@ -79,7 +83,8 @@ final class PhotoStore: ObservableObject {
                 do {
                     try FileManager.default.createDirectory(at: paths.meshDir, withIntermediateDirectories: true)
                     return .open(try PhoneNode.open(
-                        meshDir: paths.meshDir.path, photosDir: paths.photosDir.path, network: paths.network))
+                        meshDir: paths.meshDir.path, photosDir: paths.photosDir.path, network: paths.network,
+                        label: paths.label))
                 } catch {
                     return .failed(String(describing: error))
                 }

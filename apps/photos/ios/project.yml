@@ -35,7 +35,7 @@ targets:
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "Apple Development"
         "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
@@ -55,7 +55,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.myko.photos.uitests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.9"
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "Apple Development"
         "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
@@ -74,7 +74,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: dev.myko.photos.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.9"
-        TARGETED_DEVICE_FAMILY: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "Apple Development"
         "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
