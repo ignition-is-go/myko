@@ -1,0 +1,15 @@
+[package]
+name = "myko-photos-examples"
+version = "0.1.0"
+edition.workspace = true
+description = "Client examples over the photo library"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+leptos = { version = "0.8" }
+myko-leptos.workspace = true
+myko-photos-core = { path = "../core" }

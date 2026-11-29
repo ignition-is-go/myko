@@ -8,10 +8,10 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use myko::{
-    entities::demo::{DemoStatusId, DemoTask, DemoTaskId},
     server::{PersistError, Persister},
     wire::{MEvent, MEventType, MykoMessage, command::WrappedCommand},
 };
+use myko_photos_core::{AlbumId, Favorite, GetAllPhotos, Photo, PhotoId};
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_access};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -105,12 +105,15 @@ async fn assert_rejection_keeps_connection(
     Ok(())
 }
 
-fn task(id: &str) -> DemoTask {
-    DemoTask {
-        id: DemoTaskId::from(id),
-        title: id.to_owned(),
-        completed: false,
-        status_id: DemoStatusId::from("todo"),
+fn task(id: &str) -> Photo {
+    Photo {
+        id: PhotoId::from(id),
+        album_id: AlbumId::from("summer"),
+        caption: id.to_owned(),
+        favorite: Favorite::NotMarked,
+        width: 4,
+        height: 3,
+        original: Vec::new(),
     }
 }
 
@@ -118,7 +121,7 @@ fn count(server: &MykoServer) -> usize {
     server
         .ctx()
         .registry
-        .get_or_create("DemoTask")
+        .get_or_create("Photo")
         .snapshot()
         .len()
 }
@@ -136,8 +139,8 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
     for binary in [false, true] {
         let messages = [
             MykoMessage::Command(WrappedCommand {
-                command_id: "CreateDemoTask".into(),
-                command: serde_json::json!({"id":format!("command-{binary}"),"title":"created", "completed":false,"statusId":"todo","tx":"command"}),
+                command_id: "AddPhoto".into(),
+                command: serde_json::json!({"albumId":"summer","photoId":format!("command-{binary}"),"caption":"created","width":4,"height":3,"original":"","tx":"command"}),
             }),
             MykoMessage::Event(MEvent::from_item(
                 &task(&format!("event-{binary}")),
@@ -166,7 +169,7 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .filter(|event| event.item_type.as_ref() == "DemoTask")
+                .filter(|event| event.item_type.as_ref() == "Photo")
                 .count();
             send(&mut socket, &message, binary).await?;
             assert_rejection_keeps_connection(&mut socket, &message, binary).await?;
@@ -177,7 +180,7 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
-                    .filter(|event| event.item_type.as_ref() == "DemoTask")
+                    .filter(|event| event.item_type.as_ref() == "Photo")
                     .count(),
                 before_journal
             );
@@ -207,7 +210,7 @@ async fn readonly_denies_valid_mutations_in_both_encodings_before_store_or_journ
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
-                    .filter(|event| event.item_type.as_ref() == "DemoTask")
+                    .filter(|event| event.item_type.as_ref() == "Photo")
                     .count()
                     != before_journal + expected_delta
                 {
@@ -271,8 +274,8 @@ async fn readonly_query_updates_controls_cancel_and_reconnect() -> Result {
     let query = MykoMessage::Query(WrappedQuery {
         service_id: None,
         query: serde_json::json!({"tx":"live"}),
-        query_id: "GetDemoTasks".into(),
-        query_item_type: "DemoTask".into(),
+        query_id: "GetAllPhotos".into(),
+        query_item_type: "Photo".into(),
         window: None,
     });
     send(&mut socket, &query, false).await?;
@@ -337,7 +340,7 @@ async fn readonly_denies_result_injection_and_benchmark() -> Result {
     let (addr, task_handle) = gateway(server.clone(), GatewayAccess::ReadOnly).await?;
     let fixtures = [
         serde_json::json!({"event":"ws:m:command-response","data":{"tx":"injected","response":true}}),
-        serde_json::json!({"event":"ws:m:command-error","data":{"tx":"injected","commandId":"CreateDemoTask","message":"injected"}}),
+        serde_json::json!({"event":"ws:m:command-error","data":{"tx":"injected","commandId":"AddPhoto","message":"injected"}}),
         serde_json::json!({"event":"ws:m:query-response","data":{"tx":"injected","sequence":1,"deletes":[],"upserts":[]}}),
         serde_json::json!({"event":"ws:m:report-response","data":{"tx":"injected","response":null}}),
         serde_json::json!({"event":"ws:m:benchmark","data":{"bytes":"payload"}}),
@@ -356,7 +359,7 @@ async fn readonly_denies_result_injection_and_benchmark() -> Result {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .iter()
-                    .all(|event| event.item_type.as_ref() != "DemoTask")
+                    .all(|event| event.item_type.as_ref() != "Photo")
             );
         }
     }
@@ -366,13 +369,13 @@ async fn readonly_denies_result_injection_and_benchmark() -> Result {
 
 #[tokio::test]
 async fn typed_client_receives_readonly_initial_and_live_query_data() -> Result {
-    use myko::{client::MykoClient, entities::demo::GetDemoTasks, hyphae::Gettable};
+    use myko::{client::MykoClient, hyphae::Gettable};
     let server = Arc::new(MykoServer::builder().build());
     server.ctx().set(&task("typed-initial"))?;
     let (addr, task_handle) = gateway(server.clone(), GatewayAccess::ReadOnly).await?;
     let client = MykoClient::new_with_auto_reconnect(false);
     client.set_address(Some(format!("ws://{addr}/myko")));
-    let watch = client.watch_query_state(GetDemoTasks {});
+    let watch = client.watch_query_state(GetAllPhotos {});
     timeout(Duration::from_secs(3), async {
         while !watch.ready().get() {
             tokio::task::yield_now().await;
@@ -396,7 +399,7 @@ async fn typed_client_receives_readonly_initial_and_live_query_data() -> Result 
 static LIFETIME_REQUESTS: Mutex<Vec<std::sync::Weak<myko::request::RequestContext>>> =
     Mutex::new(Vec::new());
 
-#[myko::myko_query(DemoTask)]
+#[myko::myko_query(Photo)]
 struct GatewayLifetimeQuery {}
 
 impl myko::query::QueryHandler for GatewayLifetimeQuery {
@@ -438,7 +441,7 @@ async fn policy_router_owns_connection_lifetime_and_cancellation_cleanup() -> Re
                 service_id: None,
                 query: serde_json::json!({"tx":"lifetime"}),
                 query_id: "GatewayLifetimeQuery".into(),
-                query_item_type: "DemoTask".into(),
+                query_item_type: "Photo".into(),
                 window: None,
             }),
             false,

@@ -10,8 +10,8 @@ use std::{
 use myko_node::{NativeNodeDescriptor, Peer};
 use myko_photos_core::{
     AddPhoto, Album, AlbumId, Copying, CreateAlbum, Device, OriginalChunk, OriginalChunkId, Photo,
-    PhotoId, RecordThumbnail, SetCaption, Thumbnail, chunk_id, photos_missing_thumbnails,
-    reassemble,
+    PhotoId, RecordThumbnail, SetCaption, SetFavorite, Thumbnail, chunk_id,
+    photos_missing_thumbnails, reassemble,
 };
 use myko_photos_harness::{Network, PhotoNode};
 
@@ -28,7 +28,7 @@ const ADDRESS_SETTLE: Duration = Duration::from_secs(5);
 
 /// Whether this node makes thumbnails on its own as photos arrive.
 ///
-/// NOTE(ts): `Auto` stands in for the claims mechanism in the one-pager, which is not built.
+/// NOTE(ts): `Auto` stands in for the claims mechanism on the docs site, which is not built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThumbMode {
     Manual,
@@ -184,6 +184,7 @@ impl App {
         photos_dir: PathBuf,
         thumbs: ThumbMode,
         network: Network,
+        label: String,
     ) -> Result<Self, String> {
         fs::create_dir_all(&mesh.0).map_err(|error| error.to_string())?;
         // NOTE(ts): the screen role is not built. The TV stands in for it by
@@ -194,7 +195,7 @@ impl App {
         let node = PhotoNode::open(device, &mesh.node_dir(device), network).await?;
         mesh.publish(device, &node.node.descriptor())?;
         if network == Network::Lan {
-            node.enable_discovery(device.name().to_owned()).await?;
+            node.enable_discovery(label).await?;
         }
         let app = Self {
             device,
@@ -231,7 +232,11 @@ impl App {
     fn refuse_saves_on_screen(&self, command: &Command) -> Result<(), String> {
         let saves = matches!(
             command,
-            Command::NewAlbum { .. } | Command::Add(_) | Command::Caption { .. } | Command::Thumbs
+            Command::NewAlbum { .. }
+                | Command::Add(_)
+                | Command::Caption { .. }
+                | Command::Favorite { .. }
+                | Command::Thumbs
         );
         if self.device == Device::Tv && saves {
             return Err(
@@ -489,6 +494,20 @@ impl App {
                     })
                     .await?;
                 format!("caption {photo} {text:?}")
+            }
+            Command::Favorite { photo, favorite } => {
+                let snapshot = self.snapshot()?;
+                let row = snapshot
+                    .photo(&photo)
+                    .ok_or_else(|| format!("no photo {photo} on this node"))?;
+                self.node
+                    .exec(SetFavorite {
+                        album_id: row.photo.album_id.clone(),
+                        photo_id: photo.clone(),
+                        favorite,
+                    })
+                    .await?;
+                format!("favorite {photo} {favorite:?}")
             }
             Command::Thumbs => {
                 let (made, waiting) = self.make_thumbnails().await?;

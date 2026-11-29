@@ -112,6 +112,7 @@ async fn main() -> Result<(), String> {
         photos_dir,
         thumbs,
         args.network.into(),
+        device.name().to_owned(),
     )
     .await?;
     match ui {

@@ -3,7 +3,6 @@ use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use myko::common::to_value::ToValue;
 use myko::prelude::{EventPublishing, Querying, RequestScoped};
 use myko::{
-    entities::demo::{DemoStatusId, DemoTask, DemoTaskId},
     server::{PersistError, Persister},
     wire::{MEvent, MEventType, MykoMessage, message::PingData, query::WrappedQuery},
 };
@@ -11,6 +10,7 @@ use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer, Credentials,
     MykoAuthProvider, Principal, PrincipalKind,
 };
+use myko_photos_core::{AlbumId, Favorite, Photo, PhotoId};
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
 use std::{
     sync::{
@@ -78,22 +78,20 @@ impl Authorizer for Policy {
                 kind: myko_auth::OperationKind::Query,
                 operation,
                 ..
-            } if operation != "GetDemoTasks"
-                || self.0.load(Ordering::Acquire).is_multiple_of(2) =>
-            {
+            } if operation != "GetAllPhotos" || self.0.load(Ordering::Acquire).is_multiple_of(2) => {
                 Ok(())
             }
             AuthorizationRequest::Execute {
                 kind: myko_auth::OperationKind::Report,
                 operation,
                 ..
-            } if operation != "CountAllDemoTasks"
+            } if operation != "CountAllPhotos"
                 || self.0.load(Ordering::Acquire).is_multiple_of(2) =>
             {
                 Ok(())
             }
             AuthorizationRequest::ClientEvent {
-                entity_type: "DemoTask",
+                entity_type: "Photo",
                 change: myko_auth::EventChange::Set,
                 proposed,
             } if proposed.get("id").and_then(serde_json::Value::as_str) == Some("allowed") => {
@@ -176,11 +174,14 @@ async fn connect(fixture: &Fixture) -> TestResult<Socket> {
 }
 fn event(id: &str) -> MEvent {
     MEvent::from_item(
-        &DemoTask {
-            id: DemoTaskId::from(id),
-            title: id.into(),
-            completed: false,
-            status_id: DemoStatusId::from("todo"),
+        &Photo {
+            id: PhotoId::from(id),
+            album_id: AlbumId::from("summer"),
+            caption: id.into(),
+            favorite: Favorite::NotMarked,
+            width: 4,
+            height: 3,
+            original: Vec::new(),
         },
         MEventType::SET,
         "untrusted",
@@ -248,17 +249,14 @@ async fn rejected_event_batch_has_no_store_or_journal_effect_in_json_and_cbor() 
                 .await?
                 .is_some_and(|frame| matches!(frame, Ok(Message::Text(_) | Message::Binary(_))))
         );
-        assert_eq!(
-            f.server.registry.get_or_create("DemoTask").snapshot().len(),
-            0
-        );
+        assert_eq!(f.server.registry.get_or_create("Photo").snapshot().len(), 0);
         assert_eq!(
             f.journal
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .filter(|event| event.item_type.as_ref() == "DemoTask")
+                .filter(|event| event.item_type.as_ref() == "Photo")
                 .count(),
             0
         );
@@ -266,7 +264,7 @@ async fn rejected_event_batch_has_no_store_or_journal_effect_in_json_and_cbor() 
     let mut socket = connect(&f).await?;
     send(&mut socket, &MykoMessage::Event(event("allowed")), false).await?;
     timeout(Duration::from_secs(3), async {
-        while f.server.registry.get_or_create("DemoTask").snapshot().len() != 1 {
+        while f.server.registry.get_or_create("Photo").snapshot().len() != 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -307,10 +305,7 @@ async fn read_only_ceiling_cannot_be_overridden_by_policy() -> TestResult {
             .await?
             .is_some_and(|frame| matches!(frame, Ok(Message::Text(_) | Message::Binary(_))))
     );
-    assert_eq!(
-        f.server.registry.get_or_create("DemoTask").snapshot().len(),
-        0
-    );
+    assert_eq!(f.server.registry.get_or_create("Photo").snapshot().len(), 0);
     Ok(())
 }
 #[tokio::test]
@@ -322,8 +317,8 @@ async fn policy_change_closes_subscription_without_another_identity_provider_cal
         &MykoMessage::Query(WrappedQuery {
             service_id: None,
             query: serde_json::json!({"tx":"live"}),
-            query_id: "GetDemoTasks".into(),
-            query_item_type: "DemoTask".into(),
+            query_id: "GetAllPhotos".into(),
+            query_item_type: "Photo".into(),
             window: None,
         }),
         false,
@@ -352,9 +347,9 @@ async fn policy_change_closes_subscription_without_another_identity_provider_cal
     Ok(())
 }
 
-#[myko::myko_query(DemoTask)]
-struct CallerTasks {}
-impl myko::query::QueryHandler for CallerTasks {
+#[myko::myko_query(Photo)]
+struct CallerPhotos {}
+impl myko::query::QueryHandler for CallerPhotos {
     fn test_entity(ctx: myko::query::QueryTestContext<Self>) -> bool {
         ctx.query_context
             .req
@@ -376,8 +371,8 @@ async fn scoped_snapshot(f: &Fixture, token: &str) -> TestResult<Vec<serde_json:
         &MykoMessage::Query(WrappedQuery {
             service_id: None,
             query: serde_json::json!({"tx":"same"}),
-            query_id: "CallerTasks".into(),
-            query_item_type: "DemoTask".into(),
+            query_id: "CallerPhotos".into(),
+            query_item_type: "Photo".into(),
             window: None,
         }),
         false,
@@ -454,7 +449,7 @@ async fn typed_client_authenticates_before_subscribing() -> TestResult {
     let client = myko::client::MykoClient::new_with_auto_reconnect(false);
     client.set_bearer_token("service".into())?;
     client.set_address(Some(format!("ws://{}/myko", f.addr)));
-    let watch = client.watch_query_state(CallerTasks {});
+    let watch = client.watch_query_state(CallerPhotos {});
     timeout(Duration::from_secs(3), async {
         while !watch.ready().get() {
             tokio::task::yield_now().await;
@@ -482,7 +477,7 @@ fn live_query(tx: &str, operation: &str) -> MykoMessage {
         service_id: None,
         query: serde_json::json!({"tx":tx}),
         query_id: operation.into(),
-        query_item_type: "DemoTask".into(),
+        query_item_type: "Photo".into(),
         window: None,
     })
 }
@@ -493,16 +488,16 @@ async fn live_permission_edits_stop_denied_data_but_keep_socket_and_other_subscr
     for binary in [false, true] {
         let f = fixture_mode(GatewayAccess::Full, true).await?;
         let mut socket = connect(&f).await?;
-        send(
-            &mut socket,
-            &live_query("restricted", "GetDemoTasks"),
-            binary,
-        )
-        .await?;
+        send(&mut socket, &live_query("restricted", "GetAllPhotos"), binary).await?;
         assert!(
             matches!(next_message(&mut socket).await?, MykoMessage::QueryResponse(response) if response.tx.as_ref() == "restricted")
         );
-        send(&mut socket, &live_query("unaffected", "OtherTasks"), binary).await?;
+        send(
+            &mut socket,
+            &live_query("unaffected", "OtherPhotos"),
+            binary,
+        )
+        .await?;
         assert!(
             matches!(next_message(&mut socket).await?, MykoMessage::QueryResponse(response) if response.tx.as_ref() == "unaffected")
         );
@@ -517,7 +512,7 @@ async fn live_permission_edits_stop_denied_data_but_keep_socket_and_other_subscr
         );
         send(
             &mut socket,
-            &live_query("still-denied", "GetDemoTasks"),
+            &live_query("still-denied", "GetAllPhotos"),
             binary,
         )
         .await?;
@@ -537,7 +532,7 @@ async fn live_permission_edits_stop_denied_data_but_keep_socket_and_other_subscr
             matches!(next_message(&mut socket).await?, MykoMessage::Ping(ping) if ping.id == "alive")
         );
         f.policy.0.store(2, Ordering::Release);
-        send(&mut socket, &live_query("restored", "GetDemoTasks"), binary).await?;
+        send(&mut socket, &live_query("restored", "GetAllPhotos"), binary).await?;
         assert!(
             matches!(next_message(&mut socket).await?, MykoMessage::QueryResponse(response) if response.tx.as_ref() == "restored" && response.upserts.len() == 1)
         );
@@ -556,9 +551,11 @@ async fn live_permission_edits_stop_pre_encoded_report_frames() -> TestResult {
         &mut socket,
         &MykoMessage::Report(myko::wire::WrappedReport {
             // NOTE(ts): generated item reports live in their item's service namespace.
-            service_id: Some(<myko::entities::demo::DemoTask as myko::MykoItem>::SERVICE_ID.into()),
+            service_id: Some(
+                <myko_photos_core::Photo as myko::MykoItem>::SERVICE_ID.into(),
+            ),
             report: serde_json::json!({"tx": "count"}),
-            report_id: "CountAllDemoTasks".into(),
+            report_id: "CountAllPhotos".into(),
         }),
         false,
     )
@@ -710,13 +707,7 @@ async fn undeclared_entities_reject_raw_events_without_auth_and_with_permissive_
                             .len(),
                         1
                     );
-                    assert!(
-                        server
-                            .registry
-                            .get_or_create("DemoTask")
-                            .snapshot()
-                            .is_empty()
-                    );
+                    assert!(server.registry.get_or_create("Photo").snapshot().is_empty());
                 }
             }
             socket.close(None).await?;

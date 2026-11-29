@@ -5,41 +5,41 @@ use std::{
 
 use myko::{
     command::{CommandContext, CommandError},
-    entities::demo::{DemoStatus, DemoStatusId},
     event::{MEvent, MEventType},
     myko_saga,
     saga::{SagaCommand, SagaContext, SagaHandler},
 };
+use myko_photos_core::{Album, AlbumId};
 use myko_server::{MykoServer, NullPersister};
 
 static OBSERVED: LazyLock<(flume::Sender<String>, flume::Receiver<String>)> =
     LazyLock::new(|| flume::bounded(2));
 
-struct RecordStatus(String);
+struct RecordAlbum(String);
 
-impl SagaCommand for RecordStatus {
+impl SagaCommand for RecordAlbum {
     fn execute_boxed(self: Box<Self>, _ctx: CommandContext) -> Result<(), CommandError> {
         OBSERVED
             .0
             .try_send(self.0)
-            .map_err(|error| CommandError::new("saga-test", "RecordStatus", error.to_string()))
+            .map_err(|error| CommandError::new("saga-test", "RecordAlbum", error.to_string()))
     }
 
     fn command_name(&self) -> &'static str {
-        "RecordStatus"
+        "RecordAlbum"
     }
 }
 
 #[myko_saga]
-struct StatusSaga;
+struct AlbumSaga;
 
-impl SagaHandler for StatusSaga {
-    type EventItem = DemoStatus;
-    type Command = RecordStatus;
+impl SagaHandler for AlbumSaga {
+    type EventItem = Album;
+    type Command = RecordAlbum;
     const EVENT_TYPE: MEventType = MEventType::SET;
 
-    fn handle(item: DemoStatus, _event: MEvent, _ctx: Arc<SagaContext>) -> Option<Self::Command> {
-        Some(RecordStatus(item.name))
+    fn handle(item: Album, _event: MEvent, _ctx: Arc<SagaContext>) -> Option<Self::Command> {
+        Some(RecordAlbum(item.title))
     }
 }
 
@@ -53,13 +53,11 @@ async fn registered_saga_receives_prestart_and_running_updates()
             .build(),
     );
     let ctx = server.ctx();
-    let mut status = DemoStatus {
-        id: DemoStatusId::from("observed-status"),
-        name: "before-start".into(),
-        color: String::new(),
-        emoji: String::new(),
+    let mut album = Album {
+        id: AlbumId::from("observed-album"),
+        title: "before-start".into(),
     };
-    ctx.set(&status)?;
+    ctx.set(&album)?;
     let running = server.clone();
     let task = tokio::spawn(async move { running.run().await.map_err(|error| error.to_string()) });
     let first = tokio::time::timeout(Duration::from_secs(5), OBSERVED.1.recv_async()).await;
@@ -68,8 +66,8 @@ async fn registered_saga_receives_prestart_and_running_updates()
         task.abort();
         return Err(format!("expected before-start saga event, got {first}").into());
     }
-    status.name = "after-start".into();
-    ctx.set(&status)?;
+    album.title = "after-start".into();
+    ctx.set(&album)?;
     let second = tokio::time::timeout(Duration::from_secs(5), OBSERVED.1.recv_async()).await;
     task.abort();
     let second = second??;

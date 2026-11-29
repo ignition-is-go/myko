@@ -93,6 +93,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 [dev-dependencies]
 ahash = "0.8"
 criterion = { version = "0.5", features = ["html_reports"] }
+myko-photos-core = { path = "../../../apps/photos/core" }
 myko-redb.workspace = true
 tempfile = "3"
 
@@ -114,10 +115,6 @@ required-features = ["bench"]
 [features]
 default = []
 schema = ["myko-items/schema", "myko-federation/schema", "myko-macros/schema"]
-# Canonical domain used only by integration demos and examples. Keeping it
-# opt-in prevents application-specific entities from entering Myko inventories
-# or generated API surfaces in normal framework builds.
-demo = []
 bench = []
 doc-gen = []
 # Full-text entity search. Used to gate the tantivy backend; with tantivy

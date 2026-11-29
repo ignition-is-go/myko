@@ -13,6 +13,10 @@ use myko_federation::{
 use myko_items::myko_service;
 use sha2::{Digest as _, Sha256};
 
+mod with_album;
+
+pub use with_album::{GetPhotosWithAlbum, PhotoWithAlbum};
+
 /// Largest original chunk. Originals larger than this split into several chunk items.
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -21,12 +25,21 @@ pub struct PhotosService;
 
 #[myko_item(service = PhotosService, scope_root)]
 pub struct Album {
+    #[searchable]
     pub title: String,
 }
 
-#[myko_item(service = PhotosService, scoped_by = Album)]
+/// A photo in one album. Caption edits can be undone.
+///
+/// A client connected to a single server may write photo events directly.
+#[myko_item(service = PhotosService, scoped_by = Album, undoable)]
+#[myko::myko_external(SET, DEL)]
 pub struct Photo {
+    #[searchable]
     pub caption: String,
+    /// Marked by the person browsing. Photos saved before favourites existed read as not marked.
+    #[serde(default)]
+    pub favorite: Favorite,
     pub width: u32,
     pub height: u32,
     /// Ordered chunk ids that reassemble the original bytes.
@@ -200,6 +213,7 @@ impl CommandHandler for AddPhoto {
             id: self.photo_id,
             album_id: self.album_id,
             caption: self.caption,
+            favorite: Favorite::NotMarked,
             width: self.width,
             height: self.height,
             original: chunks.into_iter().map(|chunk| chunk.id).collect(),
@@ -234,6 +248,63 @@ impl CommandHandler for SetCaption {
             .next()
             .ok_or_else(|| CommandError::reject("photo is not in this album"))?;
         photo.caption = self.caption;
+        context.emit_set(&photo)?;
+        Ok(photo)
+    }
+}
+
+/// Whether a photo is one of the person's favourites.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+    myko::TS,
+    myko::schemars::JsonSchema,
+)]
+#[ts(crate = "myko::ts_rs")]
+#[schemars(crate = "myko::schemars")]
+#[serde(rename_all = "camelCase")]
+pub enum Favorite {
+    Marked,
+    #[default]
+    NotMarked,
+}
+
+myko::impl_filterable_eq!(Favorite);
+
+#[myko_command(Photo, item = Album)]
+pub struct SetFavorite {
+    pub album_id: AlbumId,
+    pub photo_id: PhotoId,
+    pub favorite: Favorite,
+}
+
+impl CommandHandler for SetFavorite {
+    fn scope(&self, _local_node: NodeId) -> AlbumId {
+        self.album_id.clone()
+    }
+
+    fn authority_claims(&self, _local_node: NodeId) -> Vec<ResourceClaim> {
+        album_claims(&self.album_id)
+    }
+
+    fn execute(self, context: CommandContext) -> Result<Photo, CommandError> {
+        let mut photo = context
+            .exec_item_query(GetPhotosByIds {
+                ids: vec![self.photo_id],
+            })?
+            .into_iter()
+            .next()
+            .ok_or_else(|| CommandError::reject("photo is not in this album"))?;
+        photo.favorite = self.favorite;
         context.emit_set(&photo)?;
         Ok(photo)
     }
@@ -313,7 +384,7 @@ pub enum Device {
     Tv,
 }
 
-/// How much of what a node watches it keeps (one-pager, "Roles"). A label only: nothing enforces it yet.
+/// How much of what a node watches it keeps (docs site, "Roles"). A label only: nothing enforces it yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Screen,
@@ -447,6 +518,7 @@ mod tests {
             id: PhotoId::from("p"),
             album_id: album,
             caption: String::new(),
+            favorite: Favorite::NotMarked,
             width: 1,
             height: 1,
             original: chunks.iter().map(|chunk| chunk.id.clone()).collect(),
@@ -462,6 +534,7 @@ mod tests {
             id: PhotoId::from(id),
             album_id: album.clone(),
             caption: String::new(),
+            favorite: Favorite::NotMarked,
             width: 1,
             height: 1,
             original: Vec::new(),

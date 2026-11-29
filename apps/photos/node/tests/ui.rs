@@ -8,7 +8,9 @@ use myko_photos::{
     images,
     ui::{self, Focus, View},
 };
-use myko_photos_core::{Album, AlbumId, Copying, Device, OriginalChunkId, Photo, PhotoId};
+use myko_photos_core::{
+    Album, AlbumId, Copying, Device, Favorite, OriginalChunkId, Photo, PhotoId,
+};
 use ratatui::{Terminal, backend::TestBackend, style::Color};
 
 fn photo(album: &AlbumId, id: &str, caption: &str, chunks: usize) -> Photo {
@@ -16,6 +18,7 @@ fn photo(album: &AlbumId, id: &str, caption: &str, chunks: usize) -> Photo {
         id: PhotoId::from(id),
         album_id: album.clone(),
         caption: caption.to_owned(),
+        favorite: Favorite::NotMarked,
         width: 1600,
         height: 1067,
         original: (0..chunks)
@@ -41,7 +44,10 @@ fn screen_shows_album_photos_thumbnail_and_peer() {
                     chunks_held: 3,
                 },
                 PhotoRow {
-                    photo: photo(&album_id, "p2", "mountain", 4),
+                    photo: Photo {
+                        favorite: Favorite::Marked,
+                        ..photo(&album_id, "p2", "mountain", 4)
+                    },
                     thumbnail: None,
                     chunks_held: 1,
                 },
@@ -76,7 +82,7 @@ fn screen_shows_album_photos_thumbnail_and_peer() {
         "1600x1067",
         "thumb",
         "3/3",
-        "mountain",
+        "* mountain",
         "1/4",
         "home-box copying off",
         "n album",

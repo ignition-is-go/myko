@@ -1122,9 +1122,26 @@ fn saga_event_matches(entity_type: &str, change: MEventType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use myko::entities::demo::{DemoStatus, DemoStatusId, GetDemoStatuses};
+    use myko::prelude::*;
 
     use super::*;
+
+    // NOTE(ts): these tests reach the server's private saga queue, so they stay unit tests and use an
+    // item of their own; the photo library types are a dev-dependency only integration tests can link.
+    #[myko_item]
+    pub struct Revision {
+        pub number: String,
+        pub payload: String,
+    }
+
+    #[myko_query(Revision)]
+    pub struct GetRevisions {}
+
+    impl QueryHandler for GetRevisions {
+        fn test_entity(_ctx: QueryTestContext<Self>) -> bool {
+            true
+        }
+    }
 
     #[test]
     fn no_default_persister_and_no_sagas_do_not_retain_same_id_updates()
@@ -1133,31 +1150,30 @@ mod tests {
             return Err("test binary unexpectedly registers a saga".into());
         }
         let server = MykoServer::builder().build();
-        if server.persisters.resolve("DemoStatus").is_some() {
+        if server.persisters.resolve(Revision::ENTITY_NAME_STATIC).is_some() {
             return Err("default-none fixture unexpectedly has a persister".into());
         }
         server.start_saga_runtime();
         let ctx = server.ctx();
-        let id = DemoStatusId::from("stable-live-status");
+        let id = RevisionId::from("stable-live-revision");
         let payload = "x".repeat(4096);
         for update in 0..1000 {
-            ctx.set(&DemoStatus {
+            ctx.set(&Revision {
                 id: id.clone(),
-                name: update.to_string(),
-                color: payload.clone(),
-                emoji: String::new(),
+                number: update.to_string(),
+                payload: payload.clone(),
             })?;
         }
         let latest = ctx.query_snapshot(
-            GetDemoStatuses {},
+            GetRevisions {},
             Arc::new(RequestContext::internal(
                 "no-saga-retention-test".into(),
                 server.host_id,
                 "test",
             )),
         );
-        if !matches!(latest.as_slice(), [status] if status.id == id && status.name == "999") {
-            return Err(format!("expected one latest status 999, got {latest:?}").into());
+        if !matches!(latest.as_slice(), [revision] if revision.id == id && revision.number == "999") {
+            return Err(format!("expected one latest revision 999, got {latest:?}").into());
         }
         let (queued, retained_payload_bytes) = {
             let receiver = server
@@ -1171,7 +1187,7 @@ mod tests {
                     .map(|event| {
                         event
                             .item
-                            .get("color")
+                            .get("payload")
                             .and_then(serde_json::Value::as_str)
                             .map_or(0, str::len)
                     })
@@ -1199,20 +1215,17 @@ mod tests {
             .build();
         server.start_saga_runtime();
         let ctx = server.ctx();
-        let id = DemoStatusId::from("stable-status");
+        let id = RevisionId::from("stable-revision");
         for update in 0..1000 {
-            ctx.set(&DemoStatus {
+            ctx.set(&Revision {
                 id: id.clone(),
-                name: update.to_string(),
-                color: String::new(),
-                emoji: String::new(),
+                number: update.to_string(),
+                payload: String::new(),
             })?;
         }
-        let latest = ctx
-            .entity_snapshot::<DemoStatus>(&id)
-            .ok_or("status missing")?;
-        if latest.name != "999" {
-            return Err(format!("expected latest status 999, got {}", latest.name).into());
+        let latest = ctx.entity_snapshot::<Revision>(&id).ok_or("revision missing")?;
+        if latest.number != "999" {
+            return Err(format!("expected latest revision 999, got {}", latest.number).into());
         }
         let queued = server
             .saga_event_rx
@@ -1236,20 +1249,17 @@ mod tests {
             .build();
         server.start_saga_runtime();
         let ctx = server.ctx();
-        let id = DemoStatusId::from("transient-status");
+        let id = RevisionId::from("transient-revision");
         for update in 0..1000 {
-            ctx.set_transient(&DemoStatus {
+            ctx.set_transient(&Revision {
                 id: id.clone(),
-                name: update.to_string(),
-                color: String::new(),
-                emoji: String::new(),
+                number: update.to_string(),
+                payload: String::new(),
             })?;
         }
-        let latest = ctx
-            .entity_snapshot::<DemoStatus>(&id)
-            .ok_or("status missing")?;
-        if latest.name != "999" {
-            return Err(format!("expected latest status 999, got {}", latest.name).into());
+        let latest = ctx.entity_snapshot::<Revision>(&id).ok_or("revision missing")?;
+        if latest.number != "999" {
+            return Err(format!("expected latest revision 999, got {}", latest.number).into());
         }
         let queued = server
             .saga_event_rx

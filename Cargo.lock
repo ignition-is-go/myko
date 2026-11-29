@@ -6003,6 +6003,7 @@ dependencies = [
  "myko-federation",
  "myko-items",
  "myko-macros",
+ "myko-photos-core",
  "myko-redb",
  "myko-wire",
  "nucleo-matcher",
@@ -6155,6 +6156,7 @@ dependencies = [
  "gpui-unofficial",
  "hyphae-gpui",
  "myko",
+ "myko-photos-core",
  "serde",
  "serde_json",
  "uuid",
@@ -6195,6 +6197,7 @@ dependencies = [
 name = "myko-items"
 version = "7.0.0-alpha.1"
 dependencies = [
+ "base64 0.22.1",
  "myko-items-macros",
  "schemars",
  "serde",
@@ -6255,6 +6258,14 @@ dependencies = [
  "quote",
  "serde_derive_internals 0.29.1",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "myko-macros-hygiene"
+version = "0.1.0"
+dependencies = [
+ "myko",
+ "serde",
 ]
 
 [[package]]
@@ -6348,6 +6359,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "myko-photos-examples"
+version = "0.1.0"
+dependencies = [
+ "leptos",
+ "myko-leptos",
+ "myko-photos-core",
+]
+
+[[package]]
 name = "myko-photos-harness"
 version = "0.1.0"
 dependencies = [
@@ -6417,6 +6437,7 @@ dependencies = [
  "myko",
  "myko-auth",
  "myko-federation",
+ "myko-photos-core",
  "myko-telemetry",
  "num-traits",
  "opentelemetry",

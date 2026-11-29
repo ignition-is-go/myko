@@ -22,6 +22,7 @@ default-members = [
 members = [
   "apps/docs-site",
   "apps/photos/core",
+  "apps/photos/examples",
   "apps/photos/harness",
   "apps/photos/node",
   "apps/photos/mobile",
@@ -42,6 +43,7 @@ members = [
   "libs/myko/permissions",
   "libs/myko/permissions-leptos",
   "libs/myko/macros",
+  "libs/myko/macros/hygiene",
   "libs/myko/server",
   "libs/myko/telemetry",
   "libs/myko/bench-suite",

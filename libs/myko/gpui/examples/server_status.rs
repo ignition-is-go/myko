@@ -1,4 +1,4 @@
-// Shared native/Wasm demo. Styling remains consumer-owned.
+// Shared native/Wasm photo library. Styling remains consumer-owned.
 
 use std::sync::{
     Arc,
@@ -9,34 +9,30 @@ use gpui::{
     App, Bounds, Context, Entity, SharedString, WindowBounds, WindowOptions, div, prelude::*, px,
     rgb, size,
 };
-use myko::entities::{
-    demo::{
-        CreateDemoStatus, CreateDemoTask, DeleteDemoStatusResult, DeleteDemoTask,
-        DeleteDemoTaskResult, DeleteUnreferencedDemoStatus, DemoStatus, DemoTask,
-        DemoTaskWithStatus, GetDemoStatuses, GetDemoTasksWithStatus, RenameDemoStatus,
-        RenameDemoTask, SetDemoTaskStatus,
-    },
-    server::{GetConnectedServer, GetPeerServers, Server},
-};
+use myko::entities::server::{GetConnectedServer, GetPeerServers, Server};
 use myko_gpui::{
     CommandSlot, CommandState, CrudCommands, CrudController, CrudRowActions, FineQueryList,
     LoadState, MapEntry, QueryStore, Remote, command, connection_status,
     fine_query_list_from_store_with_key, live_query, live_query_store, live_view_store,
     observe_crud_store, observe_remote, provide_myko,
 };
+use myko_photos_core::{
+    AddPhoto, Album, CreateAlbum, DeleteAlbum, DeleteAlbumResult, DeletePhoto, DeletePhotoResult,
+    Favorite, GetAllAlbums, GetPhotosWithAlbum, Photo, PhotoWithAlbum, SetCaption, SetFavorite,
+};
 
-type TaskCrud = CrudController<DemoTask, CreateDemoTask, String, bool, bool, DeleteDemoTaskResult>;
-type StatusCrud =
-    CrudController<DemoStatus, CreateDemoStatus, String, bool, bool, DeleteDemoStatusResult>;
+type PhotoCrud = CrudController<PhotoWithAlbum, AddPhoto, String, Photo, Photo, DeletePhotoResult>;
+// NOTE(ts): albums have no rename command, so the rename slot is never configured.
+type AlbumCrud = CrudController<Album, CreateAlbum, (), Album, (), DeleteAlbumResult>;
 
 struct ServerStatus {
     connection: Entity<Remote<myko::client::ConnectionStatus>>,
     connected: Entity<Remote<Vec<Arc<Server>>>>,
     peers: Entity<Remote<Vec<Arc<Server>>>>,
-    tasks: Entity<FineQueryList<DemoTaskWithStatus, DemoTaskRow>>,
-    statuses: Entity<FineQueryList<DemoStatus, DemoStatusRow>>,
-    task_crud: Entity<TaskCrud>,
-    status_crud: Entity<StatusCrud>,
+    photos: Entity<FineQueryList<PhotoWithAlbum, PhotoRow>>,
+    albums: Entity<FineQueryList<Album, AlbumRow>>,
+    photo_crud: Entity<PhotoCrud>,
+    album_crud: Entity<AlbumCrud>,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -59,156 +55,85 @@ const fn command_label<R: myko::hyphae::CellValue>(
     }
 }
 
-fn presentation_color(value: &str) -> u32 {
-    u32::from_str_radix(value.trim_start_matches('#'), 16).unwrap_or(0x71_80_96)
-}
-
-struct DemoTaskRow {
+struct PhotoRow {
     key: Arc<str>,
-    entry: Entity<MapEntry<Arc<DemoTaskWithStatus>>>,
-    status_store: Entity<QueryStore<DemoStatus>>,
-    crud: Entity<TaskCrud>,
-    actions: Entity<CrudRowActions<bool, DeleteDemoTaskResult>>,
+    entry: Entity<MapEntry<Arc<PhotoWithAlbum>>>,
+    crud: Entity<PhotoCrud>,
+    actions: Entity<CrudRowActions<Photo, DeletePhotoResult>>,
     _action_observation: gpui::Subscription,
-    status_option_ids: Vec<Arc<str>>,
-    status_option_observations: Vec<gpui::Subscription>,
-    set_status: CommandSlot<bool>,
+    set_favorite: CommandSlot<Photo>,
     _entry_observation: gpui::Subscription,
-    _status_store_observation: gpui::Subscription,
 }
 
-impl DemoTaskRow {
+impl PhotoRow {
     fn new(
         key: Arc<str>,
-        entry: Entity<MapEntry<Arc<DemoTaskWithStatus>>>,
-        status_store: Entity<QueryStore<DemoStatus>>,
-        crud: Entity<TaskCrud>,
+        entry: Entity<MapEntry<Arc<PhotoWithAlbum>>>,
+        crud: Entity<PhotoCrud>,
         cx: &mut Context<Self>,
     ) -> Self {
         let entry_observation = cx.observe(&entry, |_row, _entry, cx| cx.notify());
-        let status_store_observation = cx.observe(&status_store, |_row, _store, cx| cx.notify());
         let actions = crud.update(cx, |crud, cx| crud.row_actions_for(key.clone(), cx));
         let action_observation = cx.observe(&actions, |_row, _actions, cx| cx.notify());
         Self {
             key,
             entry,
-            status_store,
             crud,
             actions,
             _action_observation: action_observation,
-            status_option_ids: Vec::new(),
-            status_option_observations: Vec::new(),
-            set_status: CommandSlot::new(),
+            set_favorite: CommandSlot::new(),
             _entry_observation: entry_observation,
-            _status_store_observation: status_store_observation,
         }
     }
 
-    fn task_input(task: &DemoTaskWithStatus) -> Arc<DemoTask> {
-        Arc::new(DemoTask {
-            id: task.id.as_ref().into(),
-            title: task.title.clone(),
-            completed: task.completed,
-            status_id: task.status_id.clone(),
-        })
-    }
-
     fn rename(&self, cx: &mut Context<Self>) {
-        let Some(task) = self.entry.read(cx).value().cloned() else {
+        let Some(photo) = self.entry.read(cx).value().cloned() else {
             return;
         };
-        let title = format!("{} (renamed)", task.title);
+        let caption = format!("{} (renamed)", photo.caption);
         self.crud.update(cx, |crud, cx| {
-            crud.rename(self.key.clone(), Self::task_input(&task), title, cx);
+            crud.rename(self.key.clone(), photo, caption, cx);
         });
     }
 
     fn delete(&self, cx: &mut Context<Self>) {
-        let Some(task) = self.entry.read(cx).value().cloned() else {
+        let Some(photo) = self.entry.read(cx).value().cloned() else {
             return;
         };
         self.crud.update(cx, |crud, cx| {
-            crud.delete(self.key.clone(), Self::task_input(&task), cx);
+            crud.delete(self.key.clone(), photo, cx);
         });
     }
 
-    fn set_status(&mut self, status_id: &Arc<str>, cx: &mut Context<Self>) {
-        let Some(task) = self.entry.read(cx).value().cloned() else {
+    fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
+        let Some(photo) = self.entry.read(cx).value().cloned() else {
             return;
         };
-        let request = SetDemoTaskStatus {
-            id: task.id.as_ref().into(),
-            status_id: status_id.as_ref().into(),
+        let request = SetFavorite {
+            album_id: photo.album_id.clone(),
+            photo_id: photo.id.as_ref().into(),
+            favorite: match photo.favorite {
+                Favorite::Marked => Favorite::NotMarked,
+                Favorite::NotMarked => Favorite::Marked,
+            },
         };
-        self.set_status
+        self.set_favorite
             .try_start(cx, move |cx| command(&request, cx));
-    }
-
-    fn cycle_status(&mut self, cx: &mut Context<Self>) {
-        let Some(task) = self.entry.read(cx).value().cloned() else {
-            return;
-        };
-        let mut keys = self.status_store.read(cx).keys().to_vec();
-        keys.sort();
-        let next = keys
-            .iter()
-            .position(|key| key.as_ref() == task.status_id.as_ref())
-            .and_then(|index| keys.get(index.saturating_add(1)))
-            .or_else(|| keys.first())
-            .cloned();
-        if let Some(status_id) = next {
-            self.set_status(&status_id, cx);
-        }
-    }
-
-    fn status_options(&mut self, cx: &mut Context<Self>) -> Vec<Arc<DemoStatus>> {
-        let mut ids = self.status_store.read(cx).keys().to_vec();
-        ids.sort();
-        if ids != self.status_option_ids {
-            let entries = {
-                let store = self.status_store.read(cx);
-                ids.iter()
-                    .filter_map(|id| store.entry(id))
-                    .collect::<Vec<_>>()
-            };
-            self.status_option_observations = entries
-                .iter()
-                .map(|entry| cx.observe(entry, |_row, _entry, cx| cx.notify()))
-                .collect();
-            self.status_option_ids = ids;
-        }
-        let entries = {
-            let store = self.status_store.read(cx);
-            self.status_option_ids
-                .iter()
-                .filter_map(|id| store.entry(id))
-                .collect::<Vec<_>>()
-        };
-        entries
-            .iter()
-            .filter_map(|entry| entry.read(cx).value().cloned())
-            .collect()
     }
 }
 
-impl Render for DemoTaskRow {
+impl Render for PhotoRow {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(task) = self.entry.read(cx).value().cloned() else {
+        let Some(photo) = self.entry.read(cx).value().cloned() else {
             return div();
         };
-        let status_options = self.status_options(cx);
         let (rename_state, delete_state) = self.actions.read_with(cx, |actions, cx| {
             (
                 command_label(actions.rename_state(cx)),
                 command_label(actions.delete_state(cx)),
             )
         });
-        let set_state = command_label(self.set_status.state(cx));
-        let status_text = format!(
-            "{} {} · {}",
-            task.status_emoji, task.status_name, task.status_color
-        );
-        let color = presentation_color(&task.status_color);
+        let favorite_state = command_label(self.set_favorite.state(cx));
         div()
             .flex()
             .gap(px(10.))
@@ -216,43 +141,28 @@ impl Render for DemoTaskRow {
             .border_1()
             .border_color(rgb(0x40_40_4a))
             .rounded(px(6.))
-            .child(if task.completed { "✓" } else { "○" })
-            .child(task.title.clone())
             .child(
                 div()
-                    .id(SharedString::from(format!("status-demo-task-{}", self.key)))
+                    .id(SharedString::from(format!(
+                        "favorite-library-photo-{}",
+                        self.key
+                    )))
                     .cursor_pointer()
-                    .px(px(7.))
-                    .rounded(px(4.))
-                    .bg(rgb(color))
-                    .on_click(cx.listener(|row, _, _window, cx| row.cycle_status(cx)))
-                    .child(status_text),
+                    .on_click(cx.listener(|row, _, _window, cx| row.toggle_favorite(cx)))
+                    .child(match photo.favorite {
+                        Favorite::Marked => "✓",
+                        Favorite::NotMarked => "○",
+                    }),
             )
+            .child(photo.caption.clone())
+            .child(photo.album_title.clone())
+            .child(format!("favorite: {favorite_state}"))
             .child(
                 div()
-                    .flex()
-                    .gap(px(4.))
-                    .children(status_options.into_iter().map(|status| {
-                        let status_id: Arc<str> = status.id.clone().into();
-                        div()
-                            .id(SharedString::from(format!(
-                                "select-demo-task-status-{}-{status_id}",
-                                self.key
-                            )))
-                            .cursor_pointer()
-                            .px(px(5.))
-                            .rounded(px(4.))
-                            .bg(rgb(presentation_color(&status.color)))
-                            .on_click(cx.listener(move |row, _, _window, cx| {
-                                row.set_status(&status_id, cx);
-                            }))
-                            .child(format!("{} {}", status.emoji, status.name))
-                    })),
-            )
-            .child(format!("set: {set_state}"))
-            .child(
-                div()
-                    .id(SharedString::from(format!("rename-demo-task-{}", self.key)))
+                    .id(SharedString::from(format!(
+                        "rename-library-photo-{}",
+                        self.key
+                    )))
                     .cursor_pointer()
                     .on_click(cx.listener(|row, _, _window, cx| row.rename(cx)))
                     .child("Rename"),
@@ -260,7 +170,10 @@ impl Render for DemoTaskRow {
             .child(rename_state.to_owned())
             .child(
                 div()
-                    .id(SharedString::from(format!("delete-demo-task-{}", self.key)))
+                    .id(SharedString::from(format!(
+                        "delete-library-photo-{}",
+                        self.key
+                    )))
                     .cursor_pointer()
                     .on_click(cx.listener(|row, _, _window, cx| row.delete(cx)))
                     .child("Delete"),
@@ -269,20 +182,20 @@ impl Render for DemoTaskRow {
     }
 }
 
-struct DemoStatusRow {
+struct AlbumRow {
     key: Arc<str>,
-    entry: Entity<MapEntry<Arc<DemoStatus>>>,
-    crud: Entity<StatusCrud>,
-    actions: Entity<CrudRowActions<bool, DeleteDemoStatusResult>>,
+    entry: Entity<MapEntry<Arc<Album>>>,
+    crud: Entity<AlbumCrud>,
+    actions: Entity<CrudRowActions<(), DeleteAlbumResult>>,
     _action_observation: gpui::Subscription,
     _entry_observation: gpui::Subscription,
 }
 
-impl DemoStatusRow {
+impl AlbumRow {
     fn new(
         key: Arc<str>,
-        entry: Entity<MapEntry<Arc<DemoStatus>>>,
-        crud: Entity<StatusCrud>,
+        entry: Entity<MapEntry<Arc<Album>>>,
+        crud: Entity<AlbumCrud>,
         cx: &mut Context<Self>,
     ) -> Self {
         let entry_observation = cx.observe(&entry, |_row, _entry, cx| cx.notify());
@@ -298,66 +211,41 @@ impl DemoStatusRow {
         }
     }
 
-    fn rename(&self, cx: &mut Context<Self>) {
-        let Some(status) = self.entry.read(cx).value().cloned() else {
-            return;
-        };
-        let name = format!("{} (renamed)", status.name);
-        self.crud.update(cx, |crud, cx| {
-            crud.rename(self.key.clone(), status, name, cx);
-        });
-    }
-
     fn delete(&self, cx: &mut Context<Self>) {
-        let Some(status) = self.entry.read(cx).value().cloned() else {
+        let Some(album) = self.entry.read(cx).value().cloned() else {
             return;
         };
         self.crud.update(cx, |crud, cx| {
-            crud.delete(self.key.clone(), status, cx);
+            crud.delete(self.key.clone(), album, cx);
         });
     }
 }
 
-impl Render for DemoStatusRow {
+impl Render for AlbumRow {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(status) = self.entry.read(cx).value() else {
+        let Some(album) = self.entry.read(cx).value() else {
             return div();
         };
-        let (rename_state, delete_state) = self.actions.read_with(cx, |actions, cx| {
-            (
-                command_label(actions.rename_state(cx)),
-                command_label(actions.delete_state(cx)),
-            )
-        });
+        let delete_state = self
+            .actions
+            .read_with(cx, |actions, cx| command_label(actions.delete_state(cx)));
         div()
             .flex()
             .gap(px(10.))
             .p(px(10.))
+            .border_1()
+            .border_color(rgb(0x40_40_4a))
             .rounded(px(6.))
-            .bg(rgb(presentation_color(&status.color)))
-            .child(status.emoji.clone())
-            .child(status.name.clone())
-            .child(status.color.clone())
+            .child(album.title.clone())
             .child(
                 div()
                     .id(SharedString::from(format!(
-                        "rename-demo-status-{}",
-                        self.key
-                    )))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|row, _, _window, cx| row.rename(cx)))
-                    .child("Rename deterministic"),
-            )
-            .child(format!("rename: {rename_state}"))
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "delete-demo-status-{}",
+                        "delete-library-album-{}",
                         self.key
                     )))
                     .cursor_pointer()
                     .on_click(cx.listener(|row, _, _window, cx| row.delete(cx)))
-                    .child("Delete"),
+                    .child("Delete with its photos"),
             )
             .child(format!("delete: {delete_state}"))
     }
@@ -401,39 +289,39 @@ impl Render for ServerStatus {
             .child(
                 div()
                     .text_size(px(18.))
-                    .child("Demo tasks · click a colored status to cycle"),
+                    .child("Photos · click the mark to toggle favourite"),
             )
             .child(
                 div()
-                    .id("create-demo-task")
+                    .id("create-library-photo")
                     .cursor_pointer()
-                    .on_click(cx.listener(|status, _, window, cx| {
-                        status.task_crud.update(cx, |crud, cx| {
+                    .on_click(cx.listener(|album, _, window, cx| {
+                        album.photo_crud.update(cx, |crud, cx| {
                             crud.create_from_provider(window, cx);
                         });
                     }))
                     .child(format!(
-                        "Create deterministic task · {}",
-                        command_label(self.task_crud.read(cx).create_state(cx))
+                        "Add photo · {}",
+                        command_label(self.photo_crud.read(cx).create_state(cx))
                     )),
             )
-            .child(self.tasks.clone())
-            .child(div().text_size(px(18.)).child("Status styling + CRUD"))
+            .child(self.photos.clone())
+            .child(div().text_size(px(18.)).child("Albums"))
             .child(
                 div()
-                    .id("create-demo-status")
+                    .id("create-library-album")
                     .cursor_pointer()
-                    .on_click(cx.listener(|status, _, window, cx| {
-                        status.status_crud.update(cx, |crud, cx| {
+                    .on_click(cx.listener(|album, _, window, cx| {
+                        album.album_crud.update(cx, |crud, cx| {
                             crud.create_from_provider(window, cx);
                         });
                     }))
                     .child(format!(
-                        "Create status via provider · {}",
-                        command_label(self.status_crud.read(cx).create_state(cx))
+                        "Create album · {}",
+                        command_label(self.album_crud.read(cx).create_state(cx))
                     )),
             )
-            .child(self.statuses.clone())
+            .child(self.albums.clone())
             .child(div().text_size(px(18.)).child("Connected server"))
             .children(
                 connected
@@ -469,35 +357,38 @@ fn server_address() -> String {
     "ws://127.0.0.1:5155/myko".to_owned()
 }
 
-fn task_crud(status_store: Entity<QueryStore<DemoStatus>>, cx: &mut App) -> Entity<TaskCrud> {
-    let next_task = Arc::new(AtomicUsize::new(1));
+fn photo_crud(album_store: Entity<QueryStore<Album>>, cx: &mut App) -> Entity<PhotoCrud> {
+    let next_photo = Arc::new(AtomicUsize::new(1));
     let commands = CrudCommands::new()
-        .with_create(|input: CreateDemoTask, cx| command(&input, cx))
+        .with_create(|input: AddPhoto, cx| command(&input, cx))
         .with_create_input(move |_window, cx| {
-            let mut keys = status_store.read(cx).keys().to_vec();
+            let mut keys = album_store.read(cx).keys().to_vec();
             keys.sort();
-            let status_id = keys.first()?.as_ref().into();
-            let number = next_task.fetch_add(1, Ordering::Relaxed);
-            Some(CreateDemoTask {
-                id: format!("gpui-task-{number}").into(),
-                title: format!("Generated task {number}"),
-                completed: false,
-                status_id,
+            let album_id = keys.first()?.as_ref().into();
+            let number = next_photo.fetch_add(1, Ordering::Relaxed);
+            Some(AddPhoto {
+                album_id,
+                photo_id: format!("gpui-photo-{number}").into(),
+                caption: format!("Photo {number}"),
+                width: 4,
+                height: 3,
+                original: Vec::new(),
             })
         })
-        .with_rename(|task: Arc<DemoTask>, title: String, cx| {
+        .with_rename(|photo: Arc<PhotoWithAlbum>, caption: String, cx| {
             command(
-                &RenameDemoTask {
-                    id: task.id.clone(),
-                    title,
+                &SetCaption {
+                    album_id: photo.album_id.clone(),
+                    photo_id: photo.id.as_ref().into(),
+                    caption,
                 },
                 cx,
             )
         })
-        .with_delete(|task: Arc<DemoTask>, cx| {
+        .with_delete(|photo: Arc<PhotoWithAlbum>, cx| {
             command(
-                &DeleteDemoTask {
-                    id: task.id.clone(),
+                &DeletePhoto {
+                    id: photo.id.as_ref().into(),
                 },
                 cx,
             )
@@ -505,38 +396,21 @@ fn task_crud(status_store: Entity<QueryStore<DemoStatus>>, cx: &mut App) -> Enti
     cx.new(|_| CrudController::new(commands))
 }
 
-fn status_crud(cx: &mut App) -> Entity<StatusCrud> {
-    let next_status = Arc::new(AtomicUsize::new(1));
+fn album_crud(cx: &mut App) -> Entity<AlbumCrud> {
+    let next_album = Arc::new(AtomicUsize::new(1));
     let commands = CrudCommands::new()
-        .with_create(|input: CreateDemoStatus, cx| command(&input, cx))
+        .with_create(|input: CreateAlbum, cx| command(&input, cx))
         .with_create_input(move |_window, _cx| {
-            let number = next_status.fetch_add(1, Ordering::Relaxed);
-            let (color, emoji) = match number.rem_euclid(4) {
-                1 => ("#805ad5", "◆"),
-                2 => ("#3182ce", "●"),
-                3 => ("#dd6b20", "▲"),
-                _ => ("#d53f8c", "♥"),
-            };
-            Some(CreateDemoStatus {
-                id: format!("gpui-status-{number}").into(),
-                name: format!("Generated {number}"),
-                color: color.to_owned(),
-                emoji: emoji.to_owned(),
+            let number = next_album.fetch_add(1, Ordering::Relaxed);
+            Some(CreateAlbum {
+                album_id: format!("gpui-album-{number}").into(),
+                title: format!("Album {number}"),
             })
         })
-        .with_rename(|status: Arc<DemoStatus>, name: String, cx| {
+        .with_delete(|album: Arc<Album>, cx| {
             command(
-                &RenameDemoStatus {
-                    id: status.id.clone(),
-                    name,
-                },
-                cx,
-            )
-        })
-        .with_delete(|status: Arc<DemoStatus>, cx| {
-            command(
-                &DeleteUnreferencedDemoStatus {
-                    id: status.id.clone(),
+                &DeleteAlbum {
+                    id: album.id.clone(),
                 },
                 cx,
             )
@@ -552,7 +426,7 @@ fn launch(cx: &mut App) {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Myko GPUI Demo".into()),
+                title: Some("Myko GPUI Photos".into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -561,45 +435,39 @@ fn launch(cx: &mut App) {
             let connection = connection_status(cx);
             let connected = live_query(GetConnectedServer {}, cx);
             let peers = live_query(GetPeerServers {}, cx);
-            let status_store = live_query_store(GetDemoStatuses {}, cx);
+            let album_store = live_query_store(GetAllAlbums {}, cx);
 
-            let task_crud = task_crud(status_store.clone(), cx);
-            let status_crud = status_crud(cx);
+            let photo_crud = photo_crud(album_store.clone(), cx);
+            let album_crud = album_crud(cx);
 
-            let task_store = live_view_store(GetDemoTasksWithStatus {}, cx);
-            let tasks = fine_query_list_from_store_with_key(
-                task_store.clone(),
+            let photo_store = live_view_store(GetPhotosWithAlbum {}, cx);
+            let photos = fine_query_list_from_store_with_key(
+                photo_store.clone(),
                 {
-                    let task_crud = task_crud.clone();
-                    let status_store = status_store.clone();
+                    let photo_crud = photo_crud.clone();
                     move |key, entry, cx| {
-                        let task_crud = task_crud.clone();
-                        let status_store = status_store.clone();
-                        cx.new(|cx| DemoTaskRow::new(key, entry, status_store, task_crud, cx))
+                        let photo_crud = photo_crud.clone();
+                        cx.new(|cx| PhotoRow::new(key, entry, photo_crud, cx))
                     }
                 },
-                || {
-                    div()
-                        .text_color(rgb(0x9b_9b_a7))
-                        .child("Loading demo tasks")
-                },
+                || div().text_color(rgb(0x9b_9b_a7)).child("Loading photos"),
                 |message| div().text_color(rgb(0xe0_60_60)).child(message.to_owned()),
-                || div().text_color(rgb(0x9b_9b_a7)).child("No demo tasks"),
+                || div().text_color(rgb(0x9b_9b_a7)).child("No photos"),
                 |rows| div().flex().flex_col().gap(px(6.)).children(rows),
                 cx,
             );
-            let statuses = fine_query_list_from_store_with_key(
-                status_store.clone(),
+            let albums = fine_query_list_from_store_with_key(
+                album_store.clone(),
                 {
-                    let status_crud = status_crud.clone();
+                    let album_crud = album_crud.clone();
                     move |key, entry, cx| {
-                        let status_crud = status_crud.clone();
-                        cx.new(|cx| DemoStatusRow::new(key, entry, status_crud, cx))
+                        let album_crud = album_crud.clone();
+                        cx.new(|cx| AlbumRow::new(key, entry, album_crud, cx))
                     }
                 },
-                || div().text_color(rgb(0x9b_9b_a7)).child("Loading statuses"),
+                || div().text_color(rgb(0x9b_9b_a7)).child("Loading albums"),
                 |message| div().text_color(rgb(0xe0_60_60)).child(message.to_owned()),
-                || div().text_color(rgb(0x9b_9b_a7)).child("No statuses"),
+                || div().text_color(rgb(0x9b_9b_a7)).child("No albums"),
                 |rows| div().flex().flex_col().gap(px(6.)).children(rows),
                 cx,
             );
@@ -608,26 +476,26 @@ fn launch(cx: &mut App) {
                     observe_remote(&connection, cx),
                     observe_remote(&connected, cx),
                     observe_remote(&peers, cx),
-                    cx.observe(&task_crud, |_status, _crud, cx| cx.notify()),
-                    cx.observe(&status_crud, |_status, _crud, cx| cx.notify()),
-                    observe_crud_store(&task_crud, &task_store, cx),
-                    observe_crud_store(&status_crud, &status_store, cx),
+                    cx.observe(&photo_crud, |_album, _crud, cx| cx.notify()),
+                    cx.observe(&album_crud, |_album, _crud, cx| cx.notify()),
+                    observe_crud_store(&photo_crud, &photo_store, cx),
+                    observe_crud_store(&album_crud, &album_store, cx),
                 ];
                 ServerStatus {
                     connection,
                     connected,
                     peers,
-                    tasks,
-                    statuses,
-                    task_crud,
-                    status_crud,
+                    photos,
+                    albums,
+                    photo_crud,
+                    album_crud,
                     _subscriptions: subscriptions,
                 }
             })
         },
     );
     if let Err(error) = window {
-        myko::tracing::error!(%error, "failed to open Myko GPUI demo window");
+        myko::tracing::error!(%error, "failed to open Myko GPUI photos window");
         cx.quit();
         return;
     }

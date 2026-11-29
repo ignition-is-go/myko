@@ -1149,8 +1149,7 @@ mod tests {
     use hyphae::{Cell, CellImmutable, CellMap, CellMutable, Gettable, Mutable, Watchable as _};
 
     use super::apply_incremental_map_update;
-    #[cfg(feature = "demo")]
-    use crate::entities::demo::GetDemoTasksWithStatus;
+    use crate::entities::client::ConnectedClients;
     use crate::{
         client::MykoClient,
         entities::client::GetAllClients,
@@ -1923,12 +1922,11 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "demo")]
     #[test]
     fn view_list_watch_does_not_treat_the_local_seed_as_ready() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_view_state(GetDemoTasksWithStatus {});
+        let watch = client.watch_view_state(ConnectedClients {});
         assert!(!watch.ready().get());
         assert!(watch.items().get().is_empty());
 
@@ -1966,13 +1964,12 @@ mod tests {
         assert!(watch.ready().get());
     }
 
-    #[cfg(feature = "demo")]
     #[test]
     fn view_list_apis_share_one_wire_subscription() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let first = client.watch_view_state(GetDemoTasksWithStatus {});
-        let second = client.watch_view(GetDemoTasksWithStatus {});
+        let first = client.watch_view_state(ConnectedClients {});
+        let second = client.watch_view(ConnectedClients {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         assert_eq!(
@@ -2001,13 +1998,15 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "demo")]
     #[test]
+    // NOTE(ts): this test was compiled only with the old example feature, so clippy never saw
+    // its frame parsing; it reads fixed mock frames, where a panic is the failure report.
+    #[expect(clippy::unwrap_used, clippy::indexing_slicing)]
     fn sampled_view_updates_rate_in_place_and_retains_it_on_reconnect() {
         use crate::{view::ViewRequest, wire::ViewSampleRate};
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let request = ViewRequest::new(GetDemoTasksWithStatus {})
+        let request = ViewRequest::new(ConnectedClients {})
             .with_sample_rate(Some(ViewSampleRate::try_from(30.0).unwrap()));
         let watch = client.watch_view_map_state(request.clone());
         let shared = client.watch_view_map_state(request);
@@ -2068,13 +2067,12 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "demo")]
     #[test]
     fn view_map_apis_share_one_wire_subscription() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let state = client.watch_view_map_state(GetDemoTasksWithStatus {});
-        let map = client.watch_view_map(GetDemoTasksWithStatus {});
+        let state = client.watch_view_map_state(ConnectedClients {});
+        let map = client.watch_view_map(ConnectedClients {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let view_frames = transport

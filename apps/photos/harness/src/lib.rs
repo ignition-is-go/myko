@@ -19,7 +19,8 @@ use myko_node::{
     RemovePeer, SetPeerReplication, endpoint_principal_id, peer_id,
 };
 use myko_photos_core::{
-    AlbumId, AlbumPhotos, GetAllAlbums, GetAllPhotos, GetAllThumbnails, album_scope,
+    AlbumId, AlbumPhotos, GetAllAlbums, GetAllPhotos, GetAllThumbnails, GetPhotosWithAlbum,
+    PhotoId, PhotoWithAlbum, SearchPhoto, album_scope,
 };
 
 pub use myko_photos_core as core;
@@ -337,6 +338,57 @@ impl PhotoNode {
         })
         .await
         .map_err(|_| "remote photo read timed out".to_owned())?
+    }
+
+    /// Photos on this node whose caption matches `text`, best match first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the search cannot be opened or times out.
+    pub async fn search_captions(&self, text: &str) -> Result<Vec<PhotoId>, String> {
+        let client = self
+            .node
+            .application_client(self.node_id())
+            .map_err(|error| error.to_string())?;
+        let report = SearchPhoto {
+            query: text.to_owned(),
+            limit: myko::search::default_search_limit(),
+        };
+        tokio::time::timeout(SETTLE, async {
+            let subscription = client
+                .follow_report(&report)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(subscription
+                .current()
+                .value
+                .clone()
+                .map(|result| result.ids)
+                .unwrap_or_default())
+        })
+        .await
+        .map_err(|_| "caption search timed out".to_owned())?
+    }
+
+    /// Every photo on this node with the title of its album.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the view cannot be opened or times out.
+    pub async fn photos_with_album(&self) -> Result<Vec<PhotoWithAlbum>, String> {
+        let client = self
+            .node
+            .application_client(self.node_id())
+            .map_err(|error| error.to_string())?;
+        tokio::time::timeout(SETTLE, async {
+            let subscription = client
+                .follow_view(&GetPhotosWithAlbum {})
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(subscription.current().value.clone().unwrap_or_default())
+        })
+        .await
+        .map_err(|_| "photo list timed out".to_owned())?
     }
 
     /// Replaces this node's serving policy with direct grants on albums.

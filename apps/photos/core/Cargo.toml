@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 hex.workspace = true
 hyphae.workspace = true
-myko.workspace = true
+myko = { workspace = true, features = ["search"] }
 myko-federation.workspace = true
 myko-items.workspace = true
 serde.workspace = true

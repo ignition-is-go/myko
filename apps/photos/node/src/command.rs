@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use myko_node::NativeNodeDescriptor;
-use myko_photos_core::{AlbumId, Copying, Device, PhotoId};
+use myko_photos_core::{AlbumId, Copying, Device, Favorite, PhotoId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -16,6 +16,10 @@ pub enum Command {
     Caption {
         photo: PhotoId,
         text: String,
+    },
+    Favorite {
+        photo: PhotoId,
+        favorite: Favorite,
     },
     Thumbs,
     Follow(Device),
@@ -90,7 +94,7 @@ pub enum Count {
     Thumbs,
 }
 
-pub const HELP: &str = "commands: album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | \
+pub const HELP: &str = "commands: album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | favorite <photo-id> on|off | \
                         thumbs | follow <device> | whoami | follow-address <text> | nearby | follow-nearby <n> | \
                         copying <peer> on|off | unfollow <peer> | ls | peers | wait albums|photos|complete|thumbs <n> | quit";
 
@@ -125,6 +129,16 @@ impl Command {
                 },
                 None => return Err("usage: caption <photo-id> <text>".to_owned()),
             },
+            "favorite" => {
+                let usage = "usage: favorite <photo-id> on|off";
+                let photo = PhotoId::from(args.next().ok_or(usage)?);
+                let favorite = match args.next() {
+                    Some("on") => Favorite::Marked,
+                    Some("off") => Favorite::NotMarked,
+                    _ => return Err(usage.to_owned()),
+                };
+                Self::Favorite { photo, favorite }
+            }
             "thumbs" => Self::Thumbs,
             "follow" => Self::Follow(device_arg(args.next())?),
             "follow-address" => Self::FollowAddress(myko_photos_harness::parse_address(rest)?),
@@ -194,6 +208,14 @@ mod tests {
                 text: "a red door".to_owned()
             })
         );
+        assert_eq!(
+            Command::parse("favorite abc on"),
+            Ok(Command::Favorite {
+                photo: PhotoId::from("abc"),
+                favorite: Favorite::Marked
+            })
+        );
+        assert!(Command::parse("favorite abc maybe").is_err());
         assert_eq!(
             Command::parse("wait photos 2"),
             Ok(Command::Wait {

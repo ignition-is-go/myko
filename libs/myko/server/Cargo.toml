@@ -62,8 +62,8 @@ myko-telemetry = { version = "6.19.4", path = "../telemetry" }
 anyhow.workspace = true
 prost = "0.14"
 opentelemetry-proto = { version = "0.32", default-features = false, features = ["gen-tonic-messages", "metrics"] }
-# Demo entities belong to examples, not the published server runtime.
-myko = { workspace = true, features = ["demo"] }
+# The photo app's library is the domain the server tests and examples run on.
+myko-photos-core = { path = "../../../apps/photos/core" }
 # Loopback integration test only — no TLS toolchain needed.
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 

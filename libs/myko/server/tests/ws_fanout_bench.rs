@@ -40,11 +40,11 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use myko::{
-    entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId, GetDemoTasksByIds},
     prelude::*,
     report::{ReportContext, ReportHandler},
     wire::{MEvent, MEventType, MykoMessage},
 };
+use myko_photos_core::{Album, AlbumId, Favorite, GetPhotosByIds, Photo, PhotoId};
 use myko_server::{MykoServer, NullPersister, router::route_connection};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -53,14 +53,14 @@ use tokio_tungstenite::tungstenite::Message;
 #[myko_report_output]
 pub struct FanoutTaskOut {
     pub id: Arc<str>,
-    pub title: String,
-    pub completed: bool,
+    pub caption: String,
+    pub favorite: Favorite,
 }
 
-/// One task's title, recomputed whenever that task changes.
+/// One photo's caption, recomputed whenever that photo changes.
 #[myko_report(FanoutTaskOut)]
 pub struct FanoutTask {
-    pub id: DemoTaskId,
+    pub id: PhotoId,
 }
 
 impl ReportHandler for FanoutTask {
@@ -72,16 +72,16 @@ impl ReportHandler for FanoutTask {
     ) -> Result<impl myko::report::ReportBuildOutput<Self::Output>, String> {
         Ok({
             let id = self.id.0.clone();
-            ctx.query_map(GetDemoTasksByIds {
+            ctx.query_map(GetPhotosByIds {
                 ids: vec![self.id.clone()],
             })?
             .items()
             .map(move |items| {
-                let task = items.first();
+                let photo = items.first();
                 Arc::new(FanoutTaskOut {
                     id: id.clone(),
-                    title: task.map_or_else(String::new, |task| task.title.clone()),
-                    completed: task.is_some_and(|task| task.completed),
+                    caption: photo.map_or_else(String::new, |photo| photo.caption.clone()),
+                    favorite: photo.map_or(Favorite::NotMarked, |photo| photo.favorite),
                 })
             })
             .materialize()
@@ -96,12 +96,19 @@ fn env(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-fn task(index: u64, round: u64) -> DemoTask {
-    DemoTask {
-        id: DemoTaskId::from(format!("task-{index:05}")),
-        title: format!("task {index} round {round}"),
-        completed: round % 2 == 1,
-        status_id: DemoStatusId::from("todo"),
+fn photo(index: u64, round: u64) -> Photo {
+    Photo {
+        id: PhotoId::from(format!("photo-{index:05}")),
+        album_id: AlbumId::from("summer"),
+        caption: format!("photo {index} round {round}"),
+        favorite: if round % 2 == 1 {
+            Favorite::Marked
+        } else {
+            Favorite::NotMarked
+        },
+        width: 4,
+        height: 3,
+        original: Vec::new(),
     }
 }
 
@@ -182,15 +189,13 @@ fn steady_state_fanout() {
                 .build(),
         );
         let ctx = server.ctx();
-        ctx.set(&DemoStatus {
-            id: DemoStatusId::from("todo"),
-            name: "Todo".into(),
-            color: "#000000".into(),
-            emoji: "o".into(),
+        ctx.set(&Album {
+            id: AlbumId::from("summer"),
+            title: "Summer".into(),
         })
-        .expect("status");
+        .expect("album");
         for index in 0..rows {
-            ctx.set(&task(index, 0)).expect("task");
+            ctx.set(&photo(index, 0)).expect("photo");
         }
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -214,8 +219,8 @@ fn steady_state_fanout() {
                 "event": "ws:m:view",
                 "data": {
                     "view": { "tx": format!("view-{client}") },
-                    "viewId": "GetDemoTasksWithStatus",
-                    "viewItemType": "DemoTaskWithStatus",
+                    "viewId": "GetPhotosWithAlbum",
+                    "viewItemType": "PhotoWithAlbum",
                     "sampleRate": view_hz,
                 },
             }))
@@ -231,7 +236,7 @@ fn steady_state_fanout() {
                         "data": {
                             "report": {
                                 "tx": format!("report-{client}-{index}"),
-                                "id": format!("task-{index:05}"),
+                                "id": format!("photo-{index:05}"),
                             },
                             "reportId": "FanoutTask",
                         },
@@ -301,7 +306,7 @@ fn steady_state_fanout() {
                         if index == 0 {
                             round += 1;
                         }
-                        MEvent::from_item(&task(index, round), MEventType::SET, "bench")
+                        MEvent::from_item(&photo(index, round), MEventType::SET, "bench")
                     })
                     .collect();
                 write

@@ -12,7 +12,8 @@ path = "main.rs"
 
 [dependencies]
 myko-gpui = { path = "../.." }
-myko = { path = "../../../core", features = ["demo"] }
+myko = { path = "../../../core" }
+myko-photos-core = { path = "../../../../../apps/photos/core" }
 gpui = { package = "gpui-unofficial", version = "=1.16.1" }
 gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.16.1" }
 

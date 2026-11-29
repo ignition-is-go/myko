@@ -1,6 +1,6 @@
 //! Terminal screen: a pure render of a [`Snapshot`] plus key handling that yields [`Command`]s.
 
-use myko_photos_core::{Copying, Device, PhotoId};
+use myko_photos_core::{Copying, Device, Favorite, PhotoId};
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -98,10 +98,10 @@ pub enum KeyAction {
     PickPeer,
 }
 
-pub const LEGEND: &str = "n new album · a add next photo · c caption · t thumbs · f follow · w my address · p paste address · space copying · u unfollow · tab focus · q quit";
+pub const LEGEND: &str = "n new album · a add next photo · c caption · v favourite · t thumbs · f follow · w my address · p paste address · space copying · u unfollow · tab focus · q quit";
 /// The same keys, short enough for a pane a third of a terminal wide.
 pub const SHORT_LEGEND: &str =
-    "n album · a add · c caption · t thumbs · f follow · w/p address · space copy · q quit";
+    "n album · a add · c caption · v fav · t thumbs · f follow · w/p address · space copy · q quit";
 
 /// Translates one key into view changes and commands.
 // NOTE(ts): some terminals and multiplexers deliver Enter as Ctrl+J or Ctrl+M,
@@ -229,6 +229,18 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
             }
             KeyAction::None
         }
+        KeyCode::Char('v') => view
+            .selected_photo(snapshot)
+            .map_or(KeyAction::None, |row| {
+                let favorite = match row.photo.favorite {
+                    Favorite::Marked => Favorite::NotMarked,
+                    Favorite::NotMarked => Favorite::Marked,
+                };
+                KeyAction::Run(vec![Command::Favorite {
+                    photo: row.photo.id.clone(),
+                    favorite,
+                }])
+            }),
         KeyCode::Char('t') => KeyAction::Run(vec![Command::Thumbs]),
         KeyCode::Char('f') => KeyAction::PickPeer,
         KeyCode::Char('w') => KeyAction::Run(vec![Command::Whoami]),
@@ -355,7 +367,10 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
         .iter()
         .map(|row| {
             Row::new(vec![
-                Cell::from(row.photo.caption.clone()),
+                Cell::from(match row.photo.favorite {
+                    Favorite::Marked => format!("* {}", row.photo.caption),
+                    Favorite::NotMarked => row.photo.caption.clone(),
+                }),
                 Cell::from(format!("{}x{}", row.photo.width, row.photo.height)),
                 Cell::from(if row.thumbnail.is_some() {
                     "thumb"

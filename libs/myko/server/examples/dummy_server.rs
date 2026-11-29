@@ -8,10 +8,8 @@
 
 use std::{env, net::SocketAddr, sync::Arc};
 
-use myko::{
-    entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId},
-    tracing,
-};
+use myko::tracing;
+use myko_photos_core::{Album, AlbumId, Favorite, Photo, PhotoId};
 use myko_server::{MykoServer, NullPersister, peer_registry::PeerRegistryConfig};
 
 #[tokio::main]
@@ -33,52 +31,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_default_persister(Arc::new(NullPersister))
         .after_init(|server| {
             let ctx = server.ctx();
-            let statuses = [
-                ("demo-status-todo", "Todo", "#718096", "○"),
-                ("demo-status-doing", "Doing", "#d69e2e", "◐"),
-                ("demo-status-done", "Done", "#38a169", "✓"),
+            let albums = [
+                ("album-summer", "Summer"),
+                ("album-winter", "Winter"),
+                ("album-garden", "Garden"),
             ];
-            for (id, name, color, emoji) in statuses {
-                let status = DemoStatus {
-                    id: DemoStatusId::from(id),
-                    name: name.to_owned(),
-                    color: color.to_owned(),
-                    emoji: emoji.to_owned(),
+            for (id, title) in albums {
+                let album = Album {
+                    id: AlbumId::from(id),
+                    title: title.to_owned(),
                 };
-                if let Err(error) = ctx.set(&status) {
-                    tracing::error!(%error, status_id = id, "failed to seed demo status");
+                if let Err(error) = ctx.set(&album) {
+                    tracing::error!(%error, album_id = id, "failed to seed album");
                 }
             }
 
-            let tasks = [
-                (
-                    "demo-task-1",
-                    "Start the dummy server",
-                    true,
-                    "demo-status-done",
-                ),
-                (
-                    "demo-task-2",
-                    "Connect the GPUI client",
-                    true,
-                    "demo-status-done",
-                ),
-                (
-                    "demo-task-3",
-                    "Watch live task updates",
-                    false,
-                    "demo-status-doing",
-                ),
+            let photos = [
+                ("photo-1", "Harbour at dusk", Favorite::Marked, "album-summer"),
+                ("photo-2", "Beach morning", Favorite::Marked, "album-summer"),
+                ("photo-3", "First snow", Favorite::NotMarked, "album-winter"),
             ];
-            for (id, title, completed, status_id) in tasks {
-                let task = DemoTask {
-                    id: DemoTaskId::from(id),
-                    title: title.to_owned(),
-                    completed,
-                    status_id: DemoStatusId::from(status_id),
+            for (id, caption, favorite, album_id) in photos {
+                let photo = Photo {
+                    id: PhotoId::from(id),
+                    album_id: AlbumId::from(album_id),
+                    caption: caption.to_owned(),
+                    favorite,
+                    width: 1600,
+                    height: 1067,
+                    original: Vec::new(),
                 };
-                if let Err(error) = ctx.set(&task) {
-                    tracing::error!(%error, task_id = id, "failed to seed demo task");
+                if let Err(error) = ctx.set(&photo) {
+                    tracing::error!(%error, photo_id = id, "failed to seed photo");
                 }
             }
         })
