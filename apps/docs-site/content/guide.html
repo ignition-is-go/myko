@@ -1,0 +1,874 @@
+<div class="guide">
+<section class="g-section section-pad" id="start">
+  <div class="section-intro">
+    <span class="section-number">06</span>
+    <div>
+      <p class="kicker">Start here</p>
+      <h2>Three separate things are in play. Only one of them is ours.</h2>
+    </div>
+    <p class="section-summary">The branch carries Myko as it ships today, a partitioning feature that will ship as Myko 7, and the federation work. They are easy to blur because all three touch the same server code.</p>
+  </div>
+  <div class="g-body">
+
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 250" role="img" aria-label="Release order: Myko 6 ships today, partitions land next as Myko 7, federation lands after that. The feat/federation branch already contains all three.">
+      <defs>
+        <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="box k-core thick" x="20" y="40" width="210" height="96" rx="6"/>
+      <text class="t-b" x="34" y="64">Myko 6</text>
+      <text class="t-s t-m" x="34" y="82">main, v6.19.4 — shipped</text>
+      <text class="t-s" x="34" y="104">One server. Commands, events,</text>
+      <text class="t-s" x="34" y="119">queries, views, reports, sagas.</text>
+
+      <rect class="box k-part thick" x="275" y="40" width="210" height="96" rx="6"/>
+      <text class="t-b" x="289" y="64">Myko 7</text>
+      <text class="t-s t-m" x="289" y="82">PR 160 — open, lands next</text>
+      <text class="t-s" x="289" y="104">Partitions inside one server,</text>
+      <text class="t-s" x="289" y="119">on Hyphae 4. Not our work.</text>
+
+      <rect class="box k-fed thick" x="530" y="40" width="210" height="96" rx="6"/>
+      <text class="t-b" x="544" y="64">Myko federation</text>
+      <text class="t-s t-m" x="544" y="82">this branch — lands after 7</text>
+      <text class="t-s" x="544" y="104">Many nodes sharing data with</text>
+      <text class="t-s" x="544" y="119">no central server.</text>
+
+      <line class="ln" x1="230" y1="88" x2="273" y2="88" marker-end="url(#a1)"/>
+      <line class="ln" x1="485" y1="88" x2="528" y2="88" marker-end="url(#a1)"/>
+      <text class="t-s t-m" x="20" y="24">release order →</text>
+
+      <path class="ln" d="M20 160 V176 H740 V160"/>
+      <text class="t-b" x="380" y="200" text-anchor="middle">feat/federation contains all three today</text>
+      <text class="t-s t-m" x="380" y="218" text-anchor="middle">main v6.19.4 merged 26 Nov · PR 160 head merged 28 Nov · both local, nothing pushed</text>
+    </svg>
+    </div>
+    <figcaption>Release order, left to right. The federation branch already has main and the open PR 160 merged in, so it is built on what Myko 7 will be.</figcaption>
+  </figure>
+
+  <div class="g-cols">
+    <div>
+      <h3 class="c-core">Myko as it ships</h3>
+      <p>An event-sourcing server. A command is validated, emits events, events become state, and queries, views and reports read that state live. Main recently added transaction undo and operation provenance.</p>
+    </div>
+    <div>
+      <h3 class="c-part">Partitions</h3>
+      <p>One server process split into independent runtimes so one busy tenant cannot stall the others. This is about <strong>speed inside one machine</strong>. It does nothing across machines.</p>
+    </div>
+    <div>
+      <h3 class="c-fed">Federation</h3>
+      <p>Several machines that each hold copies of data and share it directly. This is about <strong>who holds what, who may do work, and what happens when two machines disagree</strong>.</p>
+    </div>
+  </div>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="words">
+  <div class="section-intro">
+    <span class="section-number">07</span>
+    <div>
+      <p class="kicker">Vocabulary</p>
+      <h2>The words, grouped by which thing they belong to</h2>
+    </div>
+    <p class="section-summary">Several pairs sound alike and mean different things. The two to keep apart are <strong>scope</strong> (federation) and <strong>partition</strong> (Myko 7).</p>
+  </div>
+  <div class="g-body">
+
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Word</th><th>Belongs to</th><th>Meaning</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Item</td><td><span class="c-core">Myko</span></td><td>A typed record with an id, declared with <code>#[myko_item]</code>. The design doc calls it a "thing".</td></tr>
+      <tr><td class="term">Command</td><td><span class="c-core">Myko</span></td><td>A request to change state. Its handler validates and emits events.</td></tr>
+      <tr><td class="term">Query, view, report</td><td><span class="c-core">Myko</span></td><td>Live reads. A query is a filtered set of one item type, a view is a derived set of rows, a report is one derived value.</td></tr>
+      <tr><td class="term">Saga</td><td><span class="c-core">Myko</span></td><td>Code that reacts to events by sending commands. Stays single-server.</td></tr>
+      <tr><td class="term">Hyphae</td><td><span class="c-core">Myko</span></td><td>The reactive dataflow library underneath. Cells and maps that recompute when inputs change.</td></tr>
+      <tr><td class="term">Root</td><td><span class="c-part">Partitions</span></td><td>The part of a partitioned server that holds shared data. Every partition can read it.</td></tr>
+      <tr><td class="term">Shared type</td><td><span class="c-part">Partitions</span></td><td>An item type that lives in root. Everything is shared unless the application says otherwise.</td></tr>
+      <tr><td class="term">Partition</td><td><span class="c-part">Partitions</span></td><td>One independent runtime inside a server, named by a <code>PartitionKey</code>, with its own stores and caches.</td></tr>
+      <tr><td class="term">Domain</td><td><span class="c-part">Partitions</span></td><td>A Hyphae scheduling domain. Each partition has one, so its recomputation does not wait for another's.</td></tr>
+      <tr><td class="term">Routed type</td><td><span class="c-part">Partitions</span></td><td>A partitioned type whose partition is chosen by an application function that reads shared data.</td></tr>
+      <tr><td class="term">Merged view</td><td><span class="c-part">Partitions</span></td><td>A view built once per partition and delivered to a subscriber as the union.</td></tr>
+      <tr><td class="term">Node</td><td><span class="c-fed">Federation</span></td><td>A login on a machine running Myko. A phone, a laptop, an always-on home box.</td></tr>
+      <tr><td class="term">Scope</td><td><span class="c-fed">Federation</span></td><td>A named group of items that is copied and granted as a unit, such as one album with its photos, thumbnails and originals.</td></tr>
+      <tr><td class="term">Role</td><td><span class="c-fed">Federation</span></td><td>How much a node keeps of what it watches: screen, cached, or archive.</td></tr>
+      <tr><td class="term">Span</td><td><span class="c-fed">Federation</span></td><td>The stretch of history a node holds reliably. A node only answers within its span.</td></tr>
+      <tr><td class="term">Slip (grant)</td><td><span class="c-fed">Federation</span></td><td>A signed statement that another party may watch, change, or pass on a scope. <code>ScopeGrant</code> in code.</td></tr>
+      <tr><td class="term">Work list</td><td><span class="c-fed">Federation</span></td><td>A view of what is missing, such as "photos with no thumbnail". Doing an item removes it.</td></tr>
+      <tr><td class="term">Claim, line of candidates</td><td><span class="c-fed">Federation</span></td><td>The ordered list of nodes that could do one work item. The first one does it.</td></tr>
+      <tr><td class="term">Pending alternate</td><td><span class="c-fed">Federation</span></td><td>The losing side of a collision, kept as a question for a person instead of being discarded.</td></tr>
+      <tr><td class="term">Relaxed, strict</td><td><span class="c-fed">Federation</span></td><td>Per-type policy. Relaxed: anyone may act and splits are shown. Strict: one node acts or the action is refused.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="design">
+  <div class="section-intro">
+    <span class="section-number">08</span>
+    <div>
+      <p class="kicker">Federation: the design</p>
+      <h2>The design, using the shared photo library</h2>
+    </div>
+    <p class="section-summary">The running example is the test app in <code>apps/photos</code>: a family's photo albums shared by a phone, a laptop, an always-on home box, a GPU box, and a TV that only shows them.</p>
+  </div>
+  <div class="g-body">
+
+  <h3 class="g-sub" id="fed-roles">Roles: how much each node keeps</h3>
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 300" role="img" aria-label="Five nodes and the history each keeps. The TV keeps nothing, the phone, laptop and GPU box keep recent history, the home box keeps all history.">
+      <text class="t-s t-m" x="150" y="22">history of the album, from its beginning</text>
+      <text class="t-s t-m" x="740" y="22" text-anchor="end">now</text>
+      <line class="ln" x1="150" y1="30" x2="740" y2="30"/>
+      <line class="ln" x1="150" y1="26" x2="150" y2="34"/><line class="ln" x1="740" y1="26" x2="740" y2="34"/>
+
+      <g>
+        <text class="t-b" x="20" y="66">TV</text><text class="t-s t-m" x="20" y="82">Screen</text>
+        <rect class="sunk" x="150" y="54" width="590" height="26" rx="3"/>
+        <text class="t-s t-m" x="445" y="71" text-anchor="middle">keeps nothing — shows what a node sends it</text>
+      </g>
+      <g>
+        <text class="t-b" x="20" y="116">Phone</text><text class="t-s t-m" x="20" y="132">Cached</text>
+        <rect class="sunk" x="150" y="104" width="590" height="26" rx="3"/>
+        <rect class="f-fed" x="600" y="104" width="140" height="26" rx="3"/>
+      </g>
+      <g>
+        <text class="t-b" x="20" y="166">Laptop</text><text class="t-s t-m" x="20" y="182">Cached</text>
+        <rect class="sunk" x="150" y="154" width="590" height="26" rx="3"/>
+        <rect class="f-fed" x="440" y="154" width="300" height="26" rx="3"/>
+      </g>
+      <g>
+        <text class="t-b" x="20" y="216">GPU box</text><text class="t-s t-m" x="20" y="232">Cached</text>
+        <rect class="sunk" x="150" y="204" width="590" height="26" rx="3"/>
+        <rect class="f-fed" x="520" y="204" width="220" height="26" rx="3"/>
+      </g>
+      <g>
+        <text class="t-b" x="20" y="266">Home box</text><text class="t-s t-m" x="20" y="282">Archive</text>
+        <rect class="f-fed" x="150" y="254" width="590" height="26" rx="3"/>
+      </g>
+    </svg>
+    </div>
+    <figcaption>The teal bar is each node's span: the history it holds and will answer for. A cached node may drop old history only once an archive holds it. With no archive in the mesh, nothing is dropped. <span class="tag no">not built</span> Today every node keeps everything.</figcaption>
+  </figure>
+
+  <h3 class="g-sub" id="fed-saving">Saving and copying</h3>
+  <ul>
+    <li>A save shows up right away on the node that made it. <span class="tag ok">built</span></li>
+    <li>Every node watching something keeps a copy, according to its role. <span class="tag no">not built</span> Copying is a separate per-peer switch today.</li>
+    <li>A save is marked "not backed up" only while no other node has it. <span class="tag mid">partly</span> The states exist; nothing reports a copy back.</li>
+  </ul>
+
+  <h3 class="g-sub" id="fed-work">Work: nothing has a home node</h3>
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 270" role="img" aria-label="A work list is a view of missing results. Each item has an ordered line of candidates. The first candidate does the work and saves a result, and the saved result removes the item from the list.">
+      <defs>
+        <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="box" x="20" y="40" width="200" height="150" rx="6"/>
+      <text class="t-b" x="34" y="62">Work list (a view)</text>
+      <text class="t-s t-m" x="34" y="78">photos with no thumbnail</text>
+      <rect class="sunk" x="34" y="92" width="172" height="24" rx="3"/><text class="t-mono" x="42" y="108">photo p4</text>
+      <rect class="box k-fed thick" x="34" y="122" width="172" height="24" rx="3"/><text class="t-mono" x="42" y="138">photo p7</text>
+      <rect class="sunk" x="34" y="152" width="172" height="24" rx="3"/><text class="t-mono" x="42" y="168">photo p9</text>
+
+      <line class="ln" x1="206" y1="134" x2="278" y2="134" marker-end="url(#a2)"/>
+      <text class="t-s t-m" x="242" y="126" text-anchor="middle">for p7</text>
+
+      <rect class="box" x="280" y="40" width="220" height="150" rx="6"/>
+      <text class="t-b" x="294" y="62">Line of candidates</text>
+      <text class="t-s t-m" x="294" y="78">node + resource, lowest cost first</text>
+      <rect class="box k-fed thick" x="294" y="92" width="192" height="24" rx="3"/><text class="t-mono" x="302" y="108">1  gpu box / gpu</text>
+      <rect class="sunk" x="294" y="122" width="192" height="24" rx="3"/><text class="t-mono" x="302" y="138">2  laptop / cpu</text>
+      <rect class="sunk" x="294" y="152" width="192" height="24" rx="3"/><text class="t-mono" x="302" y="168">3  phone / cpu</text>
+
+      <line class="ln" x1="486" y1="104" x2="558" y2="104" marker-end="url(#a2)"/>
+      <text class="t-s t-m" x="522" y="96" text-anchor="middle">first does it</text>
+
+      <rect class="box" x="560" y="74" width="180" height="60" rx="6"/>
+      <text class="t-b" x="574" y="98">Saved result</text>
+      <text class="t-s t-m" x="574" y="116">thumbnail for p7</text>
+
+      <path class="ln dash" d="M650 134 V228 H120 V192" marker-end="url(#a2)"/>
+      <text class="t-s" x="385" y="246" text-anchor="middle">the saved result removes p7 from every node's list</text>
+    </svg>
+    </div>
+    <figcaption>Every node holding a copy computes the same list and the same line, because the line only reads data in the mesh: the item's id, who can do it, and an application-supplied cost. If the first candidate goes away, the next steps in. <span class="tag no">not built</span> Commands still route to the node that advertises the service.</figcaption>
+  </figure>
+  <p>Work is <strong>repeatable</strong> by default: a second result is simply dropped. Work that changes something outside the mesh, such as emailing an album to someone, is marked <strong>not repeatable</strong>: another node may step in only if it never started, otherwise a person decides.</p>
+
+  <h3 class="g-sub" id="fed-return">When a node comes back</h3>
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 290" role="img" aria-label="A returning laptop receives what the mesh did, sends its saves that do not collide, and sends a colliding save as a pending alternate that a person decides on.">
+      <defs>
+        <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <text class="t-b" x="20" y="64">The mesh</text>
+      <text class="t-b" x="20" y="214">Laptop,</text><text class="t-b" x="20" y="230">back online</text>
+      <line class="ln" x1="120" y1="60" x2="740" y2="60"/>
+      <line class="ln" x1="120" y1="220" x2="740" y2="220"/>
+
+      <line class="ln" x1="180" y1="60" x2="180" y2="218" marker-end="url(#a3)"/>
+      <text class="t-s" x="188" y="132">1 · receives what</text><text class="t-s" x="188" y="147">it missed</text>
+
+      <circle class="f-fed" cx="330" cy="220" r="6"/>
+      <text class="t-s" x="330" y="246" text-anchor="middle">2 · compares its</text><text class="t-s" x="330" y="261" text-anchor="middle">unsent saves</text>
+
+      <line class="ln k-fed thick" x1="440" y1="220" x2="440" y2="62" marker-end="url(#a3)"/>
+      <text class="t-s" x="448" y="132">3 · saves that do not</text><text class="t-s" x="448" y="147">collide go out</text>
+
+      <line class="ln k-no thick dash" x1="600" y1="220" x2="600" y2="62" marker-end="url(#a3)"/>
+      <text class="t-s" x="608" y="132">4 · a colliding save goes</text><text class="t-s" x="608" y="147">as a pending alternate</text>
+
+      <rect class="box k-no" x="560" y="14" width="180" height="30" rx="4"/>
+      <text class="t-s" x="650" y="33" text-anchor="middle">5 · a person picks one</text>
+    </svg>
+    </div>
+    <figcaption>The mesh's version stays in effect while the question waits, and other nodes copy the alternate so it is backed up. Changes to different fields of one item do not collide, so most returns end at step 3. <span class="tag no">not built</span> Today concurrent edits resolve by node id with no signal, and a save replaces the whole item.</figcaption>
+  </figure>
+
+  <h3 class="g-sub" id="fed-ownership">Ownership, sharing and sign-in</h3>
+  <ul>
+    <li>People and teams own things; devices only hold copies. <span class="tag no">not built</span></li>
+    <li>Each device has its own identity and carries a slip saying which person or team it acts as. <span class="tag mid">partly</span></li>
+    <li>Sharing is a signed slip: watch, change, pass on. Taking it back stops anything newer. <span class="tag ok">largely built</span></li>
+    <li>A team is an identity with its own signed member list. <span class="tag no">not built</span></li>
+    <li>Removing a device needs a fresh sign-in, so a stolen device cannot lock its owner out. <span class="tag mid">partly</span></li>
+    <li>Devices that share anything connect directly after an introduction. <span class="tag no">not built</span></li>
+  </ul>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="rules">
+  <div class="section-intro">
+    <span class="section-number">09</span>
+    <div>
+      <p class="kicker">Rule status board</p>
+      <h2>The 13 rules, and what the code does today</h2>
+    </div>
+    <p class="section-summary">From <code>docs/design-one-pager.md</code>, recorded 14 November by reading source. Nothing since has moved a rule: the later commits are fixes and the two merges.</p>
+  </div>
+  <div class="g-body">
+  <div class="g-filters" role="group" aria-label="Filter rules by status">
+    <button type="button" id="f-all" data-f="all" aria-pressed="true">All</button>
+    <button type="button" id="f-ok" data-f="ok" aria-pressed="false">Built</button>
+    <button type="button" id="f-mid" data-f="mid" aria-pressed="false">Partly</button>
+    <button type="button" id="f-no" data-f="no" aria-pressed="false">Not built</button>
+  </div>
+  <div class="tablewrap">
+  <table id="ruleboard">
+    <thead><tr><th>#</th><th>Rule</th><th>Status</th><th>Today</th></tr></thead>
+    <tbody>
+      <tr data-s="ok"><td class="n">1</td><td>A save shows up right away.</td><td><span class="tag ok">built</span></td><td>Current behaviour.</td></tr>
+      <tr data-s="no"><td class="n">2</td><td>Every node watching something keeps a copy, by role.</td><td><span class="tag no">not built</span></td><td>Copying is a per-peer switch (<code>SetPeerReplication</code>), separate from watching. No roles, spans or history dropping.</td></tr>
+      <tr data-s="mid"><td class="n">3</td><td>"Not backed up" only while no other node has it.</td><td><span class="tag mid">partly</span></td><td><code>CommandState</code> has <code>Replicating</code> and <code>Replicated</code>; nothing in production reports a copy back.</td></tr>
+      <tr data-s="no"><td class="n">4</td><td>Nothing has a home node.</td><td><span class="tag no">not built</span></td><td>Commands route to the node that advertises the service or holds an execution assignment.</td></tr>
+      <tr data-s="no"><td class="n">5</td><td>Work is a view of what is missing.</td><td><span class="tag no">not built</span></td><td>Views, items and commands exist; the pattern does not.</td></tr>
+      <tr data-s="no"><td class="n">6</td><td>Each work item has a line of candidates ordered by cost.</td><td><span class="tag no">not built</span></td><td>No claims, costs, or repeatable and non-repeatable work.</td></tr>
+      <tr data-s="no"><td class="n">7</td><td>A colliding save is never applied without a person choosing.</td><td><span class="tag no">not built</span></td><td>Histories converge, but collisions are not detected and there are no pending alternates.</td></tr>
+      <tr data-s="mid"><td class="n">8</td><td>Each kind of thing is relaxed or strict.</td><td><span class="tag mid">partly</span></td><td>The voting primitive exists (<code>control_quorum</code>, <code>control_chain</code>). A general strict command does not.</td></tr>
+      <tr data-s="no"><td class="n">9</td><td>People and teams own things. Devices hold copies.</td><td><span class="tag no">not built</span></td><td>Grants name a principal; a person across devices is not modelled.</td></tr>
+      <tr data-s="mid"><td class="n">10</td><td>Every device has its own identity and a slip for who it acts as.</td><td><span class="tag mid">partly</span></td><td>Nodes have identities and <code>DelegationRecord</code> exists. Nothing ties a device to a person.</td></tr>
+      <tr data-s="ok"><td class="n">11</td><td>Sharing is a signed slip that cannot be unsent, only stopped.</td><td><span class="tag ok">largely built</span></td><td><code>ScopeGrant</code>: read, subscribe, write, reshare; exact or subtree. Removal-before-newer-data ordering is missing.</td></tr>
+      <tr data-s="no"><td class="n">12</td><td>A team is an identity with a signed member list.</td><td><span class="tag no">not built</span></td><td>Myko 6 groups, roles and memberships live outside the event log.</td></tr>
+      <tr data-s="no"><td class="n">13</td><td>Devices that share anything connect directly.</td><td><span class="tag no">not built</span></td><td>Peers are added one at a time (<code>AddPeer</code>). LAN discovery exists.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="g-note g-note-fed">What does exist and stays: typed wire messages, Iroh and local transports, reactive handles with liveness states, per-scope grants, Redb journals, and histories that converge because every node replays saves in the same order.</p>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="partitions">
+  <div class="section-intro">
+    <span class="section-number">10</span>
+    <div>
+      <p class="kicker">Partitions (Myko 7)</p>
+      <h2>Several independent runtimes inside one server</h2>
+    </div>
+    <p class="section-summary">PR 160 exists because a server ran every client's state in one propagation domain, so one heavy session could delay all the others. An application now declares which item types are partitioned and how an item maps to a partition key. Everything else is shared.</p>
+  </div>
+  <div class="g-body">
+
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 330" role="img" aria-label="A partitioned server: a root domain holding shared data, and partitions each with their own stores, caches and domain. Partitions read root. Root never reads a partition.">
+      <defs>
+        <marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="box dash" x="10" y="10" width="740" height="310" rx="8"/>
+      <text class="t-s t-m" x="24" y="30">one server process</text>
+
+      <rect class="box k-core thick" x="200" y="44" width="360" height="74" rx="6"/>
+      <text class="t-b" x="214" y="66">Root domain</text>
+      <text class="t-s t-m" x="214" y="82">shared types: users, settings, tags</text>
+      <text class="t-s" x="214" y="102">applies shared writes · resolves where rows go</text>
+
+      <rect class="box k-part thick" x="40" y="200" width="200" height="96" rx="6"/>
+      <text class="t-b" x="54" y="222">Partition "a"</text>
+      <text class="t-s" x="54" y="242">own stores for partitioned types</text>
+      <text class="t-s" x="54" y="258">own caches and compute gates</text>
+      <text class="t-s" x="54" y="274">own scheduling domain</text>
+
+      <rect class="box k-part thick" x="280" y="200" width="200" height="96" rx="6"/>
+      <text class="t-b" x="294" y="222">Partition "b"</text>
+      <text class="t-s" x="294" y="242">same shape, nothing shared</text>
+      <text class="t-s" x="294" y="258">with "a"</text>
+
+      <rect class="box dash" x="520" y="200" width="200" height="96" rx="6"/>
+      <text class="t-b t-m" x="534" y="222">Partition "c" (closed)</text>
+      <text class="t-s t-m" x="534" y="242">routed rows wait outside every</text>
+      <text class="t-s t-m" x="534" y="258">domain until it opens</text>
+
+      <line class="ln thick" x1="140" y1="198" x2="262" y2="120" marker-end="url(#a4)"/>
+      <text class="t-s" x="182" y="160" text-anchor="end">reads shared data</text>
+      <line class="ln thick" x1="380" y1="198" x2="380" y2="120" marker-end="url(#a4)"/>
+
+      <line class="ln k-no dash" x1="500" y1="120" x2="600" y2="196" marker-end="url(#a4)"/>
+      <line class="ln k-no thick" x1="538" y1="146" x2="562" y2="170"/><line class="ln k-no thick" x1="562" y1="146" x2="538" y2="170"/>
+      <text class="t-s" x="576" y="152">root never reads a partition</text>
+
+      <line class="ln k-no dash" x1="242" y1="262" x2="278" y2="262" marker-end="url(#a4)"/>
+      <line class="ln k-no thick" x1="252" y1="254" x2="268" y2="270"/><line class="ln k-no thick" x1="268" y1="254" x2="252" y2="270"/>
+    </svg>
+    </div>
+    <figcaption>Reads only flow one way: a partition may read shared data in root, and nothing reads a partition from root or from another partition. Hyphae rejects such a dependency when it is built. Without <code>with_partitions(schema)</code>, a server behaves exactly as before.</figcaption>
+  </figure>
+
+  <h3 class="g-sub">Where a write goes</h3>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>The item is…</th><th>It is applied…</th><th>If the target is not open</th></tr></thead>
+    <tbody>
+      <tr><td>a shared type</td><td>in root, as without partitions</td><td>n/a</td></tr>
+      <tr><td>declared with <code>partition_by</code></td><td>in the partition its key names</td><td>the write is refused</td></tr>
+      <tr><td>declared with <code>route</code></td><td>in the partition an application resolver names, read from shared data</td><td>the row is held, and enters a partition when one opens or the answer changes</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Every admitted write is recorded once in the event log when it is admitted, whatever its placement. Placement only decides which store holds the row, and moving a row records nothing.</p>
+
+  <h3 class="g-sub">What else PR 160 brings</h3>
+  <ul>
+    <li><strong>Hyphae 4.</strong> Removes <code>with_name</code>, the <code>scheduler</code> feature and <code>interval_precise*</code>. Pinned to a git revision until Hyphae releases scheduling domains.</li>
+    <li><strong>Shared view maps.</strong> Subscribers with the same parameters read one cached graph (<code>ErasedViewMap</code>, <code>ViewHandler::subscribe</code>).</li>
+    <li><strong>Placement hooks.</strong> <code>subscribe_in</code> places a client subscription, <code>command_in</code> places a command, <code>span</code> declares a merged view.</li>
+    <li><strong>Services per partition.</strong> <code>in_each_partition</code> runs a service once in every open partition.</li>
+    <li><strong>A no-drop command queue</strong>, field indexes, 1 GiB WebSocket frames, and OAuth grants that survive restarts.</li>
+  </ul>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="meet">
+  <div class="section-intro">
+    <span class="section-number">11</span>
+    <div>
+      <p class="kicker">Where the two meet</p>
+      <h2>A scope and a partition are different cuts of the same data</h2>
+    </div>
+    <p class="section-summary">A scope says <strong>what is copied between machines</strong>. A partition says <strong>where it runs inside one machine</strong>. Nothing relates the two yet.</p>
+  </div>
+  <div class="g-body">
+
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 300" role="img" aria-label="Left: a federation scope is the same album copied between two nodes. Right: a partition is one album's runtime inside a single server. The open question is whether one key should name both.">
+      <defs>
+        <marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+        <marker id="a5b" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10 0L0 5L10 10z" fill="currentColor"/></marker>
+      </defs>
+      <text class="t-b" x="20" y="28">Federation: a scope</text>
+      <text class="t-s t-m" x="20" y="46">across machines</text>
+      <rect class="box" x="20" y="64" width="140" height="150" rx="6"/><text class="t-s t-m" x="34" y="84">laptop</text>
+      <rect class="box k-fed thick" x="34" y="100" width="112" height="44" rx="4"/>
+      <text class="t-mono" x="90" y="120" text-anchor="middle">scope</text><text class="t-mono" x="90" y="134" text-anchor="middle">album-1</text>
+      <rect class="box" x="220" y="64" width="140" height="150" rx="6"/><text class="t-s t-m" x="234" y="84">home box</text>
+      <rect class="box k-fed thick" x="234" y="100" width="112" height="44" rx="4"/>
+      <text class="t-mono" x="290" y="120" text-anchor="middle">scope</text><text class="t-mono" x="290" y="134" text-anchor="middle">album-1</text>
+      <rect class="box k-fed" x="234" y="154" width="112" height="44" rx="4"/>
+      <text class="t-mono" x="290" y="174" text-anchor="middle">scope</text><text class="t-mono" x="290" y="188" text-anchor="middle">album-2</text>
+      <line class="ln k-fed thick" x1="148" y1="122" x2="232" y2="122" marker-end="url(#a5)" marker-start="url(#a5b)"/>
+      <text class="t-s" x="190" y="112" text-anchor="middle">copied</text>
+
+      <line class="ln dash" x1="390" y1="20" x2="390" y2="226"/>
+
+      <text class="t-b" x="420" y="28">Myko 7: a partition</text>
+      <text class="t-s t-m" x="420" y="46">inside one machine</text>
+      <rect class="box" x="420" y="64" width="320" height="150" rx="6"/><text class="t-s t-m" x="434" y="84">home box, one server process</text>
+      <rect class="box k-core" x="434" y="96" width="292" height="30" rx="4"/><text class="t-s" x="580" y="116" text-anchor="middle">root: shared data</text>
+      <rect class="box k-part thick" x="434" y="146" width="138" height="52" rx="4"/>
+      <text class="t-mono" x="503" y="168" text-anchor="middle">partition</text><text class="t-mono" x="503" y="183" text-anchor="middle">album-1</text>
+      <rect class="box k-part thick" x="588" y="146" width="138" height="52" rx="4"/>
+      <text class="t-mono" x="657" y="168" text-anchor="middle">partition</text><text class="t-mono" x="657" y="183" text-anchor="middle">album-2</text>
+
+      <text class="t-b" x="380" y="252" text-anchor="middle">Open decision: should one key name both?</text>
+      <text class="t-s t-m" x="380" y="272" text-anchor="middle">Federation items carry a scope (scope_root, scoped_by). Partitioned items carry a PartitionKey. Today they can disagree.</text>
+    </svg>
+    </div>
+    <figcaption>If a node treated each scope it holds as a partition, "this node keeps a copy of album-1 while something watches it" becomes "partition album-1 is open". That mapping is a proposal, not something the code does.</figcaption>
+  </figure>
+
+  <div class="g-cols">
+    <div>
+      <h3 class="g-sub">What partitions make easier</h3>
+      <ul>
+        <li><strong>Storage follows watching (rule 2).</strong> Partitions open and close at runtime and release their graphs on close.</li>
+        <li><strong>Isolation between scopes.</strong> A large inbound copy for one scope would not stall the others.</li>
+        <li><strong>Mesh records vs app data.</strong> Grants, roles and member lists fit as shared; application data as partitioned.</li>
+        <li><strong>Work lists (rule 5).</strong> <code>in_each_partition</code> and merged views are a base for "computed wherever a copy is held".</li>
+        <li><strong>Backed-up tracking (rule 3).</strong> Admitted writes are recorded once, in order, and can be waited on.</li>
+      </ul>
+    </div>
+    <div>
+      <h3 class="g-sub">What they make harder</h3>
+      <ul>
+        <li><strong>Two keys.</strong> Scope and partition key are unrelated until someone decides how they map.</li>
+        <li><strong>Root is local.</strong> Placement is decided by one process's root. A mesh has no home node (rule 4).</li>
+        <li><strong>Coherent cuts.</strong> A write to shared and partitioned items applies in two steps; federation publishes one batch as one revision.</li>
+        <li><strong>Federated sources.</strong> They are built outside the partition domains today, so a partitioned type cannot use one yet.</li>
+        <li><strong>Durable commands</strong> have no server context, so partition placement does not apply to them.</li>
+        <li><strong>Upkeep.</strong> Both efforts rewrite <code>context.rs</code> and <code>ws_handler.rs</code>, so every sync with main is costly.</li>
+      </ul>
+    </div>
+  </div>
+  <p class="g-note">Rules 8 to 13 (strict, ownership, teams, sign-in, direct connections) are unaffected by partitions either way.</p>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="scopemap">
+  <div class="section-intro">
+    <span class="section-number">12</span>
+    <div>
+      <p class="kicker">Scope model: today</p>
+      <h2>How scope works in the code right now</h2>
+    </div>
+    <p class="section-summary">A map made by reading the source, with file references. Nothing was run for it. Points marked <span class="inf">inferred</span> are conclusions from the code, not something the code or docs state. Paths are relative to <code>libs/myko/</code> unless they start with <code>apps/</code>.</p>
+  </div>
+  <div class="g-body">
+
+  <details open>
+    <summary><span class="g-num">01</span><span class="g-sum">What a scope id is</span></summary>
+    <ul>
+      <li>A <code>ScopeId</code> is a string. It is built from its root item as <code>service/item_type:item_id</code>. <span class="ref">federation/src/access.rs:133, 156-187</span></li>
+      <li>It is deterministic and stable. It is not a content hash and not random. Any string is also accepted, and tests use that.</li>
+      <li>A "service scope" is not its own type; it is always the pair of a service and a scope. <span class="ref">history.rs:231 · access.rs:457</span></li>
+      <li>A service is documented as the "handler-ownership and atomicity boundary": one service batch may update several scopes atomically. <span class="ref">items/src/lib.rs:171-188</span></li>
+      <li>A scope embeds its root's service but can still contain items from other services. <span class="ref">items/src/lib.rs:197-202</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">02</span><span class="g-sum">How an item declares its scope</span></summary>
+    <ul>
+      <li>Four kinds: <code>Unscoped</code> (the default), <code>Root</code> (each item roots its own scope), <code>ScopedBy</code> (lives in a parent's scope), and <code>RootScopedBy</code> (roots a scope nested under a parent). <span class="ref">items/src/lib.rs:62-103</span></li>
+      <li><code>scoped_by = P</code> in the item macro adds a parent-id field and may appear once, so <strong>an item type has exactly one parent type</strong>. <span class="ref">macros/src/item.rs:17-66, 724-749</span></li>
+      <li>A command checks that a scoped item's parent matches the command's scope. Unscoped and root items are not checked; deletes are not checked. <span class="ref">core/src/core/command/handler.rs:425-463</span></li>
+      <li>A nested root cannot be moved to another parent. <span class="ref">federation/src/history.rs:104-108</span></li>
+      <li><span class="inf">inferred</span> Nothing stops a plain scoped item being saved again under a different parent, and the old row stays in the old scope's view. <span class="ref">federation/src/item.rs:652-662</span></li>
+      <li>Item identity is per type: a projection is a map keyed by item id. <span class="ref">items/src/lib.rs:648-651</span></li>
+      <li><span class="inf">inferred</span> Reads that merge several scopes key only by id, so the same id in two scopes collides and the later one wins. No check prevents it. The photo app reproduced this. <span class="ref">federation/src/node.rs:4294-4321, 4387</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">03</span><span class="g-sum">The tree of scopes</span></summary>
+    <ul>
+      <li>The topology is a map from child to parent: <strong>one parent per scope</strong>. <span class="ref">federation/src/history.rs:33-39</span></li>
+      <li>A parent link is created only when a nested root item is saved, and the save must also touch the parent scope. <span class="ref">history.rs:56-96</span></li>
+      <li>A scope cannot be its own parent, cannot be re-parented, and cannot form a cycle. <span class="ref">history.rs:99-116</span></li>
+      <li>The tree is not stored. It is recomputed from history, and the link lives in the <strong>child's</strong> history. <span class="ref">federation/src/node.rs:282-293, 3786</span></li>
+      <li>Copying ships a minimal proof of the parent links, which the receiver validates. <span class="ref">history.rs:178-205, 416-419</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">04</span><span class="g-sum">Selections: exact or subtree</span></summary>
+    <ul>
+      <li>A selection is one exact scope or a scope with everything nested under it. <span class="ref">federation/src/history.rs:250-289</span></li>
+      <li>Selections are accepted by copying, per-peer copy settings, grants, authority records, command claims, command reads, selected reads and watches, and multi-source views.</li>
+      <li>Copying includes an event only if <strong>every</strong> scope it touches is selected, so a save spanning two scopes is not copied to a node that selects one. <span class="ref">history.rs:306-353</span></li>
+      <li>These take only one exact scope: plain item reads and watches, <code>watch_items_reactive_in</code>, item follow requests, scope export and ingest, a command's scope, and a view's or query's scope hook. <span class="ref">node/src/lib.rs:1442-1454 · core/src/core/view/traits.rs:60-104, 193</span></li>
+      <li>A node can list the scopes it holds, but only as paged snapshots. <strong>Nothing watches the set of scopes live.</strong> <span class="ref">federation/src/node.rs:3752-3778</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">05</span><span class="g-sum">The source node</span></summary>
+    <ul>
+      <li>Every event records the node that first accepted it. A read given a source node shows only that node's writes. <span class="ref">federation/src/history.rs:9-11 · node.rs:4347</span></li>
+      <li>So one scope's data is split by which node wrote it. Reading "across sources" replays everything in causal order into one map.</li>
+      <li>Merge order is causal height, then node id, then sequence. Two nodes writing the same id collapse into one row with no signal. <span class="ref">federation/src/causal.rs:164-200</span></li>
+      <li>There is one implicit causal chain per author node, service and write scope. <span class="ref">causal.rs:215-245</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">06</span><span class="g-sum">Commands and scope</span></summary>
+    <ul>
+      <li>A command names one scope, derived from a root item's id. <span class="ref">core/src/core/command/handler.rs:804-813, 924-937</span></li>
+      <li>A command declares claims: what it will read and write. Each actual read or write must be covered by a declared claim. <span class="ref">federation/src/authority.rs:186-254 · node.rs:1363-1382</span></li>
+      <li>The default claim is stamped with the command's own item type only, so <strong>a command cannot write a second item type</strong> unless it declares it. The photo app declares one claim per type to get round this. <span class="ref">handler.rs:862-907 · apps/photos/core/src/lib.rs:106-125</span></li>
+      <li>A nested command must be in the same service and within what the outer command declared. <span class="ref">handler.rs:471-493</span></li>
+      <li>One command produces one batch for one service. The batch may place items in several scopes. <strong>The service is the atomic unit, not the scope.</strong> <span class="ref">node.rs:4237-4244</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">07</span><span class="g-sum">Access and scope</span></summary>
+    <ul>
+      <li>Permissions: read state, read history, subscribe, write, reshare, admin. <span class="ref">federation/src/access.rs:388-407, 546-593</span></li>
+      <li>A <code>ScopeGrant</code> names a scope, exact or subtree, a grantee and permissions. It is direct and does not pass on. <span class="ref">access.rs:490-515</span></li>
+      <li><span class="inf">inferred</span> The subtree check compares root ids only and does not consult the tree, so a subtree grant on a parent does not authorise a request that names a child scope exactly. <span class="ref">access.rs:535-543</span></li>
+      <li>A grant policy is an immutable set. Revoking means replacing the whole policy, and open watches recheck on a timer. <span class="ref">access.rs:600-617 · node.rs:3478-3505</span></li>
+      <li>Durable grants and delegations exist as items, with a <code>revoked_at</code> time, but they live in a node-local authority realm scope, <strong>not in the scope they grant</strong>. <span class="ref">authority/src/domain.rs:22-45, 112-154</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">08</span><span class="g-sum">Storage and copying by scope</span></summary>
+    <ul>
+      <li>The journal on disk has no table keyed by scope. Scope indexes are rebuilt in memory from the journal. <span class="ref">redb/src/lib.rs:18-22 · federation/src/memory.rs:17-19, 147-188</span></li>
+      <li>The copy cursor is per transport and peer, not per scope. <span class="ref">federation/src/history.rs:553-592</span></li>
+      <li>The "latest position in a scope" index is updated only for writes made locally, keyed by the command's main scope. <span class="ref">memory.rs:162-180</span></li>
+      <li>Dropping old history, spans and the archive check are not built. Every node keeps everything.</li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">09</span><span class="g-sum">Coordination by scope</span></summary>
+    <ul>
+      <li>Voting slots and the control chain are anchored on a scope, called a realm. <span class="ref">federation/src/control_quorum.rs:32-45 · control_chain.rs:21-52</span></li>
+      <li>Execution assignment is keyed by exact scope and service, with no inheritance down a subtree. <span class="ref">federation/src/execution_assignment.rs:20-37, 117-170</span></li>
+      <li>A node advertising a service does not imply it is assigned or ready for any particular scope. <span class="ref">node/src/peer.rs:35-71</span></li>
+    </ul>
+  </details>
+
+  <details>
+    <summary><span class="g-num">10</span><span class="g-sum">Limits the code and docs state themselves</span></summary>
+    <ul>
+      <li>Opening a watch does not add a scope to what is copied; copying is a per-peer switch.</li>
+      <li>A view or query takes one scope and one source node. A multi-source view requires a concrete scope. <span class="ref">core/src/core/view/traits.rs:101-104, 188-195</span></li>
+      <li><span class="inf">inferred</span> There is no cross-scope or cross-type join beyond what an application composes by hand.</li>
+      <li>Re-parenting, cycles, and creating a child without touching its parent in the same save are errors.</li>
+      <li>Assignments have no inheritance, and advertising does not establish readiness.</li>
+    </ul>
+  </details>
+
+  <h3 class="g-sub">What is keyed by scope, and what overlaps with it</h3>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th style="width:45%">Keyed by scope</th><th>Keyed by something that overlaps</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>A command's target and its batch · where each item is placed · the tree · copy selections · grants and delegations · claims · item reads, follows and watches · the scope catalog · the per-scope position index · causal chains · voting realms · execution assignment · each node's peer list</td>
+        <td><strong>Service:</strong> the atomic unit, embedded in every scope id.<br><strong>Source node:</strong> splits reads and copy cursors.<br><strong>Partition key:</strong> a separate, server-local model that never refers to scopes.<br><strong>Principal:</strong> who a grant is for; ownership by a person is not modelled.<br><strong>Item type:</strong> limits claims and fixes the one parent type.<br><strong>Realm:</strong> a scope used to group authority, separate from the scopes it governs.</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="scopes">
+  <div class="section-intro">
+    <span class="section-number">13</span>
+    <div>
+      <p class="kicker">Scope model: a rethink <span class="tag prop">proposal, not built</span></p>
+      <h2>No declared scopes: entities, edges, and walks through them</h2>
+    </div>
+    <p class="section-summary">Building the photo app showed that "scope" does eight jobs through one single-parent tree. This is the third version of the response, reached by working through two objections. Nothing here is built.</p>
+  </div>
+  <div class="g-body">
+
+  <h3 class="g-sub">What a scope does today</h3>
+  <p>From a read of the code. A <code>ScopeId</code> is the string <code>service/item_type:item_id</code> of a root item; scopes nest in a tree where a child has exactly one parent and can never move.</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Job</th><th>How scope is used</th><th>Where it strains</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Copy unit</td><td>Replication selects exact scopes or subtrees.</td><td>A write touching two scopes is copied only to nodes that select both.</td></tr>
+      <tr><td class="term">Grant unit</td><td><code>ScopeGrant</code>, exact or subtree.</td><td>Grants are node-local policy, not data in the scope, so they do not travel with what they grant. The subtree check compares root ids only.</td></tr>
+      <tr><td class="term">Command target</td><td>A command names one scope and declares claims.</td><td>By default a command may write only its own item type. The atomic unit is the service, which can span scopes.</td></tr>
+      <tr><td class="term">Live read unit</td><td>A live watch takes one exact scope and one source node.</td><td>No live "all albums I hold". Reads are split by which node wrote the data, against "nothing has a home node".</td></tr>
+      <tr><td class="term">Listing</td><td>Children are found by scanning the tree; the parent edge lives in the child's history.</td><td>Listing is a paged snapshot. Nothing watches the set of scopes live.</td></tr>
+      <tr><td class="term">Membership</td><td>An item type has one parent type, fixed in the macro.</td><td>A photo cannot be in two albums. The same id in two scopes collides in merged reads; re-saving an item into another scope leaves a ghost row behind.</td></tr>
+      <tr><td class="term">Causal chain</td><td>One chain per author, service and write scope.</td><td>The position index only tracks local writes, keyed by the command's main scope.</td></tr>
+      <tr><td class="term">Strict realm</td><td>Voting and execution assignment are anchored on a scope.</td><td>No inheritance: a subtree does not share its parent's assignment.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>Three things the design needs have no home in this model at all: <strong>who owns a thing</strong> (rule 9), <strong>what a node holds and why</strong> (rule 2), and <strong>a thing being in two places</strong>.</p>
+
+  <h3 class="g-sub">How the proposal got here</h3>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Version</th><th>Idea</th><th>What was wrong with it</th></tr></thead>
+    <tbody>
+      <tr><td class="term">1</td><td>A scope is exactly one log. Owners, links between scopes and holdings are data about scopes.</td><td>Size, appearing in two places and finer sharing each force more scopes, until most entities are one. A scope in that version is heavy.</td></tr>
+      <tr><td class="term">2</td><td>Every entity is the root of its own scope: the entity plus everything that belongs to it.</td><td>Fewer concepts, but still a tree. A photo cannot be in two albums without a second mechanism.</td></tr>
+      <tr><td class="term">3</td><td>Use the graph. Entities and edges; what you copy, watch or grant is a walk from a root.</td><td>Current version, below.</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3 class="g-sub">The proposal: entities, edges, walks</h3>
+  <figure class="g-figure">
+    <div class="g-key" aria-label="Colour key"><span><i class="k-dot core"></i>Myko as it ships today</span><span><i class="k-dot part"></i>Partitions (Myko 7)</span><span><i class="k-dot fed"></i>Federation (this branch)</span></div>
+    <div class="scroll">
+    <svg viewBox="0 0 760 300" role="img" aria-label="The photo library as a graph. A family owns two albums and a photo. The photo is in both albums through two edges. A thumbnail belongs to the photo and the photo's bytes are a blob outside the log. Holding album A reaches the album, its edge, the photo and the thumbnail.">
+      <defs>
+        <marker id="a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <rect class="box" x="20" y="74" width="130" height="52" rx="6"/>
+      <text class="t-b" x="34" y="96">The family</text><text class="t-s t-m" x="34" y="113">a team</text>
+
+      <rect class="box k-fed thick" x="250" y="24" width="130" height="52" rx="6"/>
+      <text class="t-b" x="264" y="46">Album A</text><text class="t-s t-m" x="264" y="63">held by the phone</text>
+      <rect class="box k-fed" x="250" y="124" width="130" height="52" rx="6"/>
+      <text class="t-b" x="264" y="146">Album B</text><text class="t-s t-m" x="264" y="163">shared with a friend</text>
+
+      <rect class="box k-fed thick" x="490" y="74" width="120" height="52" rx="6"/>
+      <text class="t-b" x="504" y="96">Photo P</text><text class="t-s t-m" x="504" y="113">exists once</text>
+
+      <rect class="box k-fed thick" x="660" y="24" width="90" height="46" rx="6"/>
+      <text class="t-b" x="672" y="44">Thumbnail</text><text class="t-s t-m" x="672" y="60">of P</text>
+      <rect class="box dash" x="660" y="130" width="90" height="46" rx="6"/>
+      <text class="t-b" x="672" y="150">Blob</text><text class="t-s t-m" x="672" y="166">not in log</text>
+
+      <line class="ln" x1="150" y1="88" x2="248" y2="54" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="188" y="60">owns</text>
+      <line class="ln" x1="150" y1="112" x2="248" y2="146" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="188" y="146">owns</text>
+
+      <line class="ln k-fed thick" x1="380" y1="54" x2="488" y2="88" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="412" y="56">in album</text>
+      <line class="ln" x1="380" y1="146" x2="488" y2="112" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="412" y="150">in album</text>
+
+      <line class="ln k-fed thick" x1="610" y1="88" x2="658" y2="56" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="616" y="64">has</text>
+      <line class="ln dash" x1="610" y1="112" x2="658" y2="144" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="612" y="146">hash</text>
+
+      <rect class="box" x="20" y="214" width="130" height="52" rx="6"/>
+      <text class="t-b" x="34" y="236">A friend</text><text class="t-s t-m" x="34" y="253">a person</text>
+      <path class="ln" d="M150 240 H314 V178" marker-end="url(#a8)"/>
+      <text class="t-s t-xs" x="200" y="232">may view</text>
+
+      <text class="t-s t-m" x="400" y="232">Thick teal: what "holding album A" reaches.</text>
+      <text class="t-s t-m" x="400" y="250">The friend reaches P through album B's edge.</text>
+    </svg>
+    </div>
+    <figcaption>Photo P is one entity with one history, in two albums through two edges. Its thumbnail is made once. Nothing here is declared as a scope: the phone holds "album A and what its edges reach".</figcaption>
+  </figure>
+
+  <div class="g-cols">
+    <div>
+      <h3 class="g-sub">1 · Entities and edges only</h3>
+      <p>An edge is an ordinary entity with two typed ends. Myko's graph already models this on the server side, with uniqueness rules and a delete policy per end. Parent links are one kind of edge. There is no <code>scope_root</code>, no <code>scoped_by</code>, and no separate scope tree.</p>
+    </div>
+    <div>
+      <h3 class="g-sub">2 · A walk replaces a scope</h3>
+      <p>Copying, watching and granting all take the same thing: a root entity plus which edge types to follow. "Holding album A" is the album, its edges, the photos at the other end, and what hangs off them. Walks are bounded: only edge types marked as followed are followed.</p>
+    </div>
+    <div>
+      <h3 class="g-sub">3 · Access is reachability</h3>
+      <p>Slips, team membership and ownership are edges. You can read something if you can reach it from yourself along edges that carry read. Adding a photo to an album needs <strong>write on the album and reshare on the photo</strong>, so nobody gains access by pointing at something. Removing an edge removes that path.</p>
+    </div>
+    <div>
+      <h3 class="g-sub">4 · One owner, and holdings as data</h3>
+      <p>Every entity has exactly one owner edge, a person or a team. That is the one strict rule, and the natural partition on a node. Each node publishes the roots it holds, with a role and a reason; copying follows that list.</p>
+    </div>
+  </div>
+
+  <h3 class="g-sub">What each edge type declares</h3>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Edge in the photo app</th><th>Lifetime</th><th>Copying</th><th>Authority</th></tr></thead>
+    <tbody>
+      <tr><td class="term">owner → entity</td><td>Entity outlives nothing; ownership can be transferred explicitly.</td><td>Holding an owner's home reaches what they own.</td><td>Full control flows from owner to entity.</td></tr>
+      <tr><td class="term">album → photo (in album)</td><td>Deleting the album deletes the edge, not the photo. Deleting the photo deletes the edge.</td><td>Holding the album reaches the photo.</td><td>Read flows from album to photo. Creating the edge needs reshare on the photo.</td></tr>
+      <tr><td class="term">photo → thumbnail</td><td>Deleting the photo deletes the thumbnail.</td><td>Holding the photo reaches the thumbnail.</td><td>Same access as the photo.</td></tr>
+      <tr><td class="term">person → team (member)</td><td>Leaving removes the edge.</td><td>Not followed.</td><td>The team's access flows to the member. Removal wins.</td></tr>
+      <tr><td class="term">person → album (may view)</td><td>Removing it revokes the path.</td><td>Followed when the person's device watches the album.</td><td>Read, not reshare.</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3 class="g-sub">History and atomicity</h3>
+  <p><strong>One entity change is one history entry</strong>, with its own id and its own "came after" links. A command that changes several entities writes several entries that share a group id. Nothing is ever delivered in part: a holder has whole entries for the entities it holds.</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Promise</th><th>Kept?</th></tr></thead>
+    <tbody>
+      <tr><td class="term">A save is all-or-nothing where the command runs</td><td>Yes. A command runs on a node that holds everything it reads and writes.</td></tr>
+      <tr><td class="term">A holder never sees half of what it holds</td><td>Yes. A holder applies together whichever entries of a group it has.</td></tr>
+      <tr><td class="term">Nobody ever sees half of a save across holders</td><td>No. A node holding one of two affected albums sees its part.</td></tr>
+      <tr><td class="term">Rules spanning several entities always hold</td><td>Only among entities held together. Across holders they are eventual, through a work item, or use the strict mode (rule 8).</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>This is the trade PR 160 already makes inside one server: a write to shared data and a partition is recorded once and applied in two steps. Per-entity "came after" links are also what collision detection (rule 7) needs.</p>
+
+  <h3 class="g-sub">Why not split today's saves for partial holders</h3>
+  <p>That was traced through the code first. It is a format change either way, and splitting is the worse one:</p>
+  <ul>
+    <li>A save's identity is the node plus its log position, and the store detects tampering by comparing whole contents. A partial copy and a fuller copy of the same save conflict, so a node could never fetch the rest later. <span class="ref">federation/src/memory.rs:1123-1163</span></li>
+    <li>Individual events are not signed, and a change inside a save has no id or hash of its own, only its index. <span class="ref">items/src/lib.rs:457-473 · federation/src/commitment.rs:9-97</span></li>
+    <li>Cause and effect is recorded per save. A partial holder's saves would point at parents it can never fully have, and copying stops at the first unresolved one. <span class="ref">federation/src/causal.rs:322-359 · node.rs:3949-3975</span></li>
+    <li>A command's "committed" state assumes the holder has all of its effects. <span class="ref">federation/src/memory.rs:353-364</span></li>
+  </ul>
+
+  <h3 class="g-sub">What each of today's problems becomes</h3>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Problem</th><th>Under the proposal</th></tr></thead>
+    <tbody>
+      <tr><td>No live list of the albums a node has</td><td>A live walk from the owner (what exists) and the node's own holdings list (what is here).</td></tr>
+      <tr><td>Adding a photo to a second album moved it</td><td>A second edge. The photo is one entity with a globally checked id.</td></tr>
+      <tr><td>Work list cannot be a live view</td><td>Views join across entity types on the node's own consistent cut, as the classic server does. A photo's thumbnail is made once however many albums it is in.</td></tr>
+      <tr><td>Phone must keep originals to keep an album</td><td>Originals are blobs outside the log; what a node keeps of them is a holding choice.</td></tr>
+      <tr><td>Grants do not travel; removal is not ordered with data</td><td>A grant is an edge, in the same history as the data.</td></tr>
+      <tr><td>Reads are split by which node wrote</td><td>An entity's state is the merge of all its writers.</td></tr>
+      <tr><td>A two-scope write is copied only to nodes holding both</td><td>Each entity change is its own entry; a holder gets the ones it holds.</td></tr>
+      <tr><td>Scope and partition key are unrelated</td><td>The partition is the owner, the one edge every entity has exactly one of.</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h3 class="g-sub">Replacing <code>belongs_to</code> and <code>owns_many</code> with edges <span class="tag prop">under discussion</span></h3>
+  <p>If relationships are edges, the two parent-link attributes are a second mechanism for the same thing. An inventory of what they do today, read from source, against what the graph offers:</p>
+  <div class="tablewrap">
+  <table>
+    <thead><tr><th>Parent links do this today</th><th>Graph today</th><th>What is missing</th></tr></thead>
+    <tbody>
+      <tr><td class="term">Deleting a parent deletes its children</td><td><span class="tag no">no</span></td><td>Deleting an endpoint can delete the edge, never the entity at the other end. <span class="ref">core/src/core/graph.rs:3147</span></td></tr>
+      <tr><td class="term">A child has a parent, and at most one</td><td><span class="tag no">no</span></td><td>Uniqueness is per pair of endpoints, not per endpoint. Nothing requires an edge to exist.</td></tr>
+      <tr><td class="term">Ordered children (<code>owns_many</code>)</td><td><span class="tag no">no</span></td><td>Edges are returned in id order; there is no position. <span class="ref">graph.rs:4434</span></td></tr>
+      <tr><td class="term">Works on federated items</td><td><span class="tag no">no</span></td><td>The graph index, queries and delete policies exist only on the server context. Federation has an unused, metadata-only edge type. <span class="ref">items/src/lib.rs:342-413</span></td></tr>
+      <tr><td class="term">Fast "children of X" queries</td><td><span class="tag mid">partly</span></td><td>Edge queries are live and indexed, but compound keys are not supported, and nothing has measured edges against the current path.</td></tr>
+      <tr><td class="term">Startup cleanup of orphans</td><td><span class="tag mid">partly</span></td><td>The index is rebuilt at boot; dangling ends are not reconciled.</td></tr>
+      <tr><td class="term">Tree export, MCP domain description</td><td><span class="tag no">no</span></td><td>Both read relationships and ignore edges.</td></tr>
+      <tr><td class="term">Fixing the parent's list when a child is deleted</td><td><span class="tag ok">better</span></td><td>No list exists to fix. Today this scans the whole parent store. <span class="ref">server/relationship_manager.rs:980-997</span></td></tr>
+      <tr><td class="term">Checks at write, refusing a delete, set replacement</td><td><span class="tag ok">better</span></td><td>Parent links check nothing when a child is written.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <ul>
+    <li><strong>Usage in this repo is small:</strong> 16 <code>belongs_to</code> declarations outside tests, one <code>owns_many</code>, and 23 federated items using <code>scoped_by</code>. Applications built on Myko elsewhere are not counted.</li>
+    <li><strong>What a parent link really is:</strong> an indexed parent-id field plus delete behaviour. The fast query path is the one any <code>#[indexed]</code> field already gets.</li>
+    <li><strong>Performance is unmeasured.</strong> The graph's own spec reports about 5.9 times the write cost for a batch of indexed edges against plain items, and edges add one stored item per child. No benchmark compares edges with the parent-link query path.</li>
+  </ul>
+  <ol class="steps">
+    <li><strong>Add three behaviours to the graph:</strong> cascade to the other endpoint, per-endpoint cardinality (required, at most one), and edge position.</li>
+    <li><strong>Benchmark edges against the current path</strong> on the existing bench scenario. This is the step that could change the answer.</li>
+    <li><strong>Bring the graph to federated items.</strong> The largest piece; the proposal needs it regardless.</li>
+    <li><strong>Re-express <code>belongs_to</code> as shorthand for an edge type</strong>, then remove it once nothing depends on the shorthand.</li>
+  </ol>
+  <p>If edges cost several times more on writes for plain one-to-many, the end state may be "edges are the model, and a parent-id field is an optimisation the engine derives" rather than full removal.</p>
+
+  <h3 class="g-sub">Costs and open problems</h3>
+  <ul>
+    <li><strong>Access checks become graph reachability.</strong> That needs an index, careful caching, and handling for cycles such as teams containing teams.</li>
+    <li><strong>What a node must copy is no longer static.</strong> Adding an edge can pull new entities into what a holder needs. The graph has live watches that track edges moving in and out, but replication does not use them today.</li>
+    <li><strong>Revoking a path does not recall data</strong> that was already copied. The design accepts this ("cannot be unsent").</li>
+    <li><strong>References a reader cannot see</strong> need a defined appearance: an edge whose other end is not readable.</li>
+    <li><strong>The graph is not in federation yet.</strong> It exists on the server side of Myko; the federation crates barely reference it.</li>
+  </ul>
+
+  <h3 class="g-sub">What would change in the code, roughly in order</h3>
+  <ol class="steps">
+    <li><strong>Check item identity at write time</strong> across the node. Small, and closes two silent bugs.</li>
+    <li><strong>Blobs outside the log</strong>, referenced by hash. Medium. Also removes the replay cost the photo app hit.</li>
+    <li><strong>Bring the graph into federation:</strong> edges as federated items, with the three declarations per edge type. Medium to large.</li>
+    <li><strong>History per entity change</strong>, grouped by command, with per-entity "came after" links. Large; a format change.</li>
+    <li><strong>Walk selections</strong> for copying and live reads, replacing exact-or-subtree scope selections. Large.</li>
+    <li><strong>A node's holdings list as live data</strong>, with copying derived from it. Medium to large. This is rule 2.</li>
+    <li><strong>Access as reachability</strong>, with slips, membership and ownership as edges. Large. This is rules 9 to 12.</li>
+    <li><strong>Partition by owner</strong> on a node. Medium.</li>
+  </ol>
+
+  <h3 class="g-sub">Decisions that are yours</h3>
+  <ul>
+    <li><strong>Invariants only among what is held together.</strong> Whether "eventual across holders, strict mode when it must be exact" is a rule you are willing to hand to application authors. Everything else follows from it.</li>
+    <li><strong>Does "service" survive?</strong> Today it is the atomic unit. Here it would be a namespace for code and type names.</li>
+    <li><strong>Which edges carry authority, and which way.</strong> I propose owner and containing edges carry it downward, and that creating any authority-carrying edge needs reshare on its target.</li>
+    <li><strong>Transfer of ownership.</strong> Needed eventually. Not designed here.</li>
+  </ul>
+
+  <p class="g-note g-note-fed">Sources: the scope map was made by reading <code>libs/myko/federation</code>, <code>libs/myko/items</code>, <code>libs/myko/core</code> and <code>libs/myko/authority</code>; nothing was run for it. Two of the strains in the first table (same-id collisions in merged reads, and ghost rows after a re-save) are inferred from the code, and the photo app reproduced the first.</p>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="crate-map">
+  <div class="section-intro">
+    <span class="section-number">14</span>
+    <div>
+      <p class="kicker">Crate map</p>
+      <h2>Which crate is which</h2>
+    </div>
+  </div>
+  <div class="g-body"><div class="tablewrap">
+  <table>
+    <thead><tr><th>Crate</th><th>Belongs to</th><th>What it is</th></tr></thead>
+    <tbody>
+      <tr><td class="term"><code>myko</code></td><td><span class="c-core">Myko</span></td><td>Core: items, commands, queries, views, reports, the server context. Partitions live here (<code>server/partition.rs</code>).</td></tr>
+      <tr><td class="term"><code>myko-macros</code></td><td><span class="c-core">Myko</span></td><td><code>#[myko_item]</code> and friends.</td></tr>
+      <tr><td class="term"><code>myko-server</code></td><td><span class="c-core">Myko</span></td><td>WebSocket, Postgres, MCP.</td></tr>
+      <tr><td class="term"><code>myko-auth</code>, <code>myko-permissions</code></td><td><span class="c-core">Myko</span></td><td>Sign-in, gateways, groups and roles (Myko 6 model).</td></tr>
+      <tr><td class="term"><code>myko-items</code>, <code>myko-items-macros</code></td><td><span class="c-fed">Federation</span></td><td>Transport-neutral typed item contracts and their macros.</td></tr>
+      <tr><td class="term"><code>myko-federation</code></td><td><span class="c-fed">Federation</span></td><td>Command, history and subscription foundation: scopes, grants, live subscriptions.</td></tr>
+      <tr><td class="term"><code>myko-wire</code></td><td><span class="c-fed">Federation</span></td><td>Versioned messages nodes send each other.</td></tr>
+      <tr><td class="term"><code>myko-redb</code></td><td><span class="c-fed">Federation</span></td><td>Durable event journal on disk.</td></tr>
+      <tr><td class="term"><code>myko-iroh</code></td><td><span class="c-fed">Federation</span></td><td>Replication transport between machines.</td></tr>
+      <tr><td class="term"><code>myko-local</code></td><td><span class="c-fed">Federation</span></td><td>Transport for apps on the same machine as a node.</td></tr>
+      <tr><td class="term"><code>myko-node</code></td><td><span class="c-fed">Federation</span></td><td>The restartable node: Redb plus Iroh, identities, peers.</td></tr>
+      <tr><td class="term"><code>myko-discovery</code></td><td><span class="c-fed">Federation</span></td><td>Finding nodes on the local network.</td></tr>
+      <tr><td class="term"><code>myko-authority</code></td><td><span class="c-fed">Federation</span></td><td>Durable authority service: delegations, the voting primitive behind strict.</td></tr>
+      <tr><td class="term"><code>myko-ratatui</code>, <code>myko-swift</code></td><td><span class="c-fed">Federation</span></td><td>Lifecycle helpers for terminal and Swift clients.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p>The test app in <code>apps/photos</code> is built on these crates: <code>myko-photos-core</code> (albums, photos, thumbnails, original chunks), <code>myko-photos-harness</code> (starts a mesh of nodes for tests), and <code>myko-photos</code> (the runnable node).</p>
+  </div>
+</section>
+
+<section class="g-section section-pad" id="state">
+  <div class="section-intro">
+    <span class="section-number">15</span>
+    <div>
+      <p class="kicker">Branch state</p>
+      <h2>Where the branch is, as of 28 November</h2>
+    </div>
+  </div>
+  <div class="g-body"><div class="tablewrap">
+  <table>
+    <thead><tr><th>Item</th><th>State</th></tr></thead>
+    <tbody>
+      <tr><td>Checkout</td><td><code>~/Code/myko-federation</code> (was <code>myko-7</code>). No symlink.</td></tr>
+      <tr><td>main v6.19.4</td><td>Merged, local commit <code>575e8465</code>.</td></tr>
+      <tr><td>PR 160</td><td>Head <code>5079d817</code> merged, local commit <code>ac75db7f</code>. The whole workspace compiles on Hyphae 4.</td></tr>
+      <tr><td>Pushed</td><td>Nothing. The branch is 279 commits ahead of its remote.</td></tr>
+      <tr><td>Tests failing before either merge</td><td>Four TypeScript codegen tests, <code>myko-node</code> pairing preflight, <code>myko-permissions</code> host setup.</td></tr>
+      <tr><td>Open after the PR 160 merge</td><td>Core unit tests all pass one at a time but 8 to 18 fail per parallel run. One proof test (<code>split_cells_can_publish_crossed_source_and_evidence_versions</code>) no longer reproduces its hazard on Hyphae 4. Typed-client tests in <code>gateway_access</code> fail about one run in four.</td></tr>
+      <tr><td>Swift and iOS</td><td>Built on a Mac build host (Xcode 26.6, iOS 26.5 simulator). <code>myko-swift</code> builds for macOS and the iOS simulator; 17 of 18 Swift package tests pass, the other needs an unlocked keychain.</td></tr>
+      <tr><td>Test app</td><td>A shared photo library under <code>apps/photos</code>: a terminal node (<code>apps/photos/mesh.sh</code> starts five), an iPhone node for the simulator, and one test per design rule (6 pass, 14 are ignored specs for rules that are not built).</td></tr>
+      <tr><td>Speed finding from the test app</td><td>A node replays its whole history for each command and each read, copying every event. Alone, a new album takes about 15 ms and a 1600 px photo about 90 ms; with four peers pulling from it, up to 80 ms and 200 ms. Both grow as history grows. Photo bytes are stored as hex strings because the JSON default (one number per byte) made every copy many times larger.</td></tr>
+      <tr><td>Old docs site</td><td><code>apps/docs-site</code> (September) describes the earlier design, where execution has an owner. It contradicts rule 4. That material is now the <a href="#model">How it works today</a> half of this site.</td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="g-note">PR 160 is still open. If it changes before it lands, or lands as a squash, the next merge from main will conflict again in the same files.</p>
+  <p class="g-note g-sources">Sources: <code>docs/design-one-pager.md</code>, the PR 160 description, <code>libs/myko/core/src/server/partition.rs</code>, and the merge work on this branch. Statuses come from reading source, not from running the system.</p>
+  </div>
+</section>
+</div>

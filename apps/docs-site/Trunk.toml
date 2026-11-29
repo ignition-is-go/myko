@@ -6,7 +6,7 @@ filehash = true
 minify = "on_release"
 
 [watch]
-watch = ["src", "style.css", "../../README.md", "../../libs/myko"]
+watch = ["src", "content", "style.css", "../../README.md", "../../libs/myko"]
 ignore = ["../../target"]
 
 [serve]
