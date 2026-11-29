@@ -35,6 +35,9 @@ impl ServiceKey {
     }
 }
 
+const FIRST_RESOLVE_RETRY: Duration = Duration::from_secs(2);
+const LAST_RESOLVE_RETRY: Duration = Duration::from_secs(30);
+
 pub fn start(
     advertisement: &LanAdvertisement,
     announce_interval: Duration,
@@ -89,8 +92,22 @@ pub fn start(
 
         let mut browser = async_dnssd::browse(MYKO_BONJOUR_SERVICE_TYPE);
         let mut services = BTreeMap::<ServiceKey, String>::new();
+        // NOTE(ts): Bonjour reports a service once. A peer that is asleep or slow when it is first seen fails
+        // resolution and would stay invisible, so a failed resolution schedules a fresh browse, which reports
+        // every current service again.
+        let mut retry_delay = FIRST_RESOLVE_RETRY;
+        let mut retry_at: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
+                () = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    retry_at = None;
+                    browser = async_dnssd::browse(MYKO_BONJOUR_SERVICE_TYPE);
+                }
                 result = browser.next() => {
                     let Some(Ok(result)) = result else { break };
                     let key = ServiceKey::from_result(&result);
@@ -101,8 +118,13 @@ pub fn start(
                             resolution.next(),
                         ).await else {
                             tracing::trace!(service = %result.service_name, "Bonjour service resolution failed or timed out");
+                            if retry_at.is_none() {
+                                retry_at = Some(tokio::time::Instant::now() + retry_delay);
+                                retry_delay = (retry_delay * 2).min(LAST_RESOLVE_RETRY);
+                            }
                             continue;
                         };
+                        retry_delay = FIRST_RESOLVE_RETRY;
                         let Some(txt) = TxtRecord::parse(&resolved.txt) else { continue };
                         let mut fields = BonjourTxt::default();
                         for (key, value) in &txt {
