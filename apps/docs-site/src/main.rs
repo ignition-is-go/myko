@@ -292,6 +292,130 @@ fn marker_of(element: &leptos::web_sys::Element) -> Option<Marker> {
 
 // NOTE(ts): the markers live only as `data-mk` in guide.html; pills, section markers and the summary
 // are all derived from them here, so the summary cannot disagree with the sections.
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "false", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static",
+    "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+];
+
+fn push_escaped(out: &mut String, text: &str) {
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn push_token(out: &mut String, class: &str, text: &str) {
+    out.push_str("<span class=\"tok-");
+    out.push_str(class);
+    out.push_str("\">");
+    push_escaped(out, text);
+    out.push_str("</span>");
+}
+
+// NOTE(ts): a small Rust tokenizer, enough to colour the excerpts on this page. It marks comments, strings,
+// attributes, keywords, type names, macro and function calls, numbers and lifetimes, and leaves the rest as text.
+fn highlight_rust(source: &str) -> String {
+    let mut out = String::with_capacity(source.len().saturating_mul(2));
+    let mut chars = source.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '/' && chars.peek() == Some(&'/') {
+            let mut text = String::from(character);
+            while let Some(next) = chars.next_if(|next| *next != '\n') {
+                text.push(next);
+            }
+            push_token(&mut out, "com", &text);
+        } else if character == '"' {
+            let mut text = String::from(character);
+            let mut escaped = false;
+            for next in chars.by_ref() {
+                text.push(next);
+                if escaped {
+                    escaped = false;
+                } else if next == '\\' {
+                    escaped = true;
+                } else if next == '"' {
+                    break;
+                }
+            }
+            push_token(&mut out, "str", &text);
+        } else if character == '#' && matches!(chars.peek(), Some('[' | '!')) {
+            let mut text = String::from(character);
+            let mut depth = 0_u32;
+            for next in chars.by_ref() {
+                text.push(next);
+                if next == '[' {
+                    depth = depth.saturating_add(1);
+                } else if next == ']' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            push_token(&mut out, "attr", &text);
+        } else if character.is_alphabetic() || character == '_' {
+            let mut word = String::from(character);
+            while let Some(next) = chars.next_if(|next| next.is_alphanumeric() || *next == '_') {
+                word.push(next);
+            }
+            let class = if RUST_KEYWORDS.contains(&word.as_str()) {
+                Some("kw")
+            } else if chars.peek() == Some(&'!') {
+                Some("mac")
+            } else if word.chars().next().is_some_and(char::is_uppercase) {
+                Some("ty")
+            } else if chars.peek() == Some(&'(') {
+                Some("fn")
+            } else {
+                None
+            };
+            match class {
+                Some(class) => push_token(&mut out, class, &word),
+                None => push_escaped(&mut out, &word),
+            }
+        } else if character.is_ascii_digit() {
+            let mut number = String::from(character);
+            while let Some(next) = chars.next_if(|next| next.is_alphanumeric() || *next == '_') {
+                number.push(next);
+            }
+            push_token(&mut out, "num", &number);
+        } else if character == '\'' {
+            let mut text = String::from(character);
+            while let Some(next) = chars.next_if(|next| next.is_alphanumeric() || *next == '_') {
+                text.push(next);
+            }
+            if chars.next_if_eq(&'\'').is_some() {
+                text.push('\'');
+                push_token(&mut out, "str", &text);
+            } else if text.len() > 1 {
+                push_token(&mut out, "ty", &text);
+            } else {
+                push_escaped(&mut out, &text);
+            }
+        } else {
+            let mut buffer = [0_u8; 4];
+            push_escaped(&mut out, character.encode_utf8(&mut buffer));
+        }
+    }
+    out
+}
+
+fn highlight_code_blocks() {
+    let Ok(Some(guide)) = document().query_selector(".guide") else {
+        return;
+    };
+    for block in elements(&guide, "pre code") {
+        if let Some(text) = block.text_content() {
+            block.set_inner_html(&highlight_rust(&text));
+        }
+    }
+}
+
 fn render_markers() {
     let Ok(Some(guide)) = document().query_selector(".guide") else {
         return;
@@ -546,6 +670,7 @@ fn App() -> impl IntoView {
     let initial_anchor = current_anchor();
     let (active_anchor, set_active_anchor) = signal(initial_anchor.clone());
     request_animation_frame(render_markers);
+    request_animation_frame(highlight_code_blocks);
     if !initial_anchor.is_empty() {
         scroll_to_anchor(initial_anchor);
     }

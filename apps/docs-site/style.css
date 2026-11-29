@@ -3029,6 +3029,26 @@ footer > p {
   color: var(--cyan);
 }
 
+/* NOTE(ts): a security rule carries data-security, and shows a second pill ahead of its availability pill. */
+.guide li[data-security] > .p-claim::before {
+  background: rgba(232, 106, 122, 0.14);
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: #e86a7a;
+  content: "Security";
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  margin-right: 6px;
+  padding: 1px 8px;
+  text-transform: uppercase;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+
 .guide .section-mk .mk {
   margin-left: 4px;
 }
@@ -3499,4 +3519,35 @@ footer > p {
   .guide li[data-rule]:target::after {
     color: var(--lime);
   }
+}
+
+/* Syntax colours for code blocks, applied by highlight_rust in src/main.rs. */
+.guide pre .tok-com {
+  color: #6d7a70;
+  font-style: italic;
+}
+
+.guide pre .tok-kw {
+  color: #c9a0f0;
+}
+
+.guide pre .tok-ty {
+  color: #8fd3c1;
+}
+
+.guide pre .tok-str {
+  color: #e2c58a;
+}
+
+.guide pre .tok-attr {
+  color: #b9df68;
+}
+
+.guide pre .tok-mac,
+.guide pre .tok-fn {
+  color: #8ab4f0;
+}
+
+.guide pre .tok-num {
+  color: #f0a878;
 }
