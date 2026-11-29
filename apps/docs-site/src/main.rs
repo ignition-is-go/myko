@@ -2,7 +2,6 @@ use leptos::mount::mount_to_body;
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
 
-const REPOSITORY: &str = "https://github.com/ignition-is-go/myko";
 
 const GUIDE_HTML: &str = include_str!("../content/guide.html");
 
@@ -531,15 +530,6 @@ fn Mark() -> impl IntoView {
 }
 
 #[component]
-fn ArrowIcon() -> impl IntoView {
-    view! {
-        <svg viewBox="0 0 18 18" aria-hidden="true">
-            <path d="M3 9h11M10 5l4 4-4 4"></path>
-        </svg>
-    }
-}
-
-#[component]
 fn MyceliumField() -> impl IntoView {
     view! {
         <svg class="mycelium-field" viewBox="0 0 900 700" aria-hidden="true">
@@ -720,19 +710,12 @@ fn App() -> impl IntoView {
                 <button
                     class="menu-toggle"
                     class:is-open=move || menu_open.get()
-                    aria-label="Toggle navigation"
+                    aria-label="Sections"
                     aria-expanded=move || if menu_open.get() { "true" } else { "false" }
                     on:click=move |_| set_menu_open.update(|open| *open = !*open)
                 >
                     <span></span><span></span>
                 </button>
-
-                <nav class="topnav" class:is-open=move || menu_open.get() aria-label="Site">
-                    <a class="view-link" href="#availability">"Availability"</a>
-                    <a class="nav-source" href=REPOSITORY target="_blank" rel="noreferrer">
-                        "Source" <ArrowIcon />
-                    </a>
-                </nav>
             </header>
 
             <main id="top">
@@ -750,7 +733,7 @@ fn App() -> impl IntoView {
                     </div>
                 </section>
 
-                <nav class="section-strip" aria-label="Sections">
+                <nav class="section-strip" class:is-open=move || menu_open.get() aria-label="Sections">
                     <span class="section-strip-view">"Sections"</span>
                     <div class="section-strip-links">
                         <For
@@ -760,6 +743,7 @@ fn App() -> impl IntoView {
                                 {section.group.map(|group| view! { <span class="strip-group">{group}</span> })}
                                 <a
                                     href=format!("#{}", section.id)
+                                    on:click=move |_| set_menu_open.set(false)
                                     class:active=move || active_anchor.get() == section.id
                                     aria-current=move || {
                                         if active_anchor.get() == section.id { "location" } else { "false" }

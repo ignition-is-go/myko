@@ -3551,3 +3551,81 @@ footer > p {
 .guide pre .tok-num {
   color: #f0a878;
 }
+
+/* NOTE(ts): below the sidebar's width the section list lives behind the menu button, as a drawer under the top bar. */
+@media (max-width: 1120px) {
+  html {
+    scroll-padding-top: 88px;
+  }
+
+  .menu-toggle {
+    display: block;
+    position: relative;
+    z-index: 2;
+  }
+
+  .menu-toggle.is-open span:first-child {
+    transform: translateY(4px) rotate(45deg);
+  }
+
+  .menu-toggle.is-open span:last-child {
+    transform: translateY(-4px) rotate(-45deg);
+  }
+
+  .docs-layout > .section-strip {
+    align-items: stretch;
+    backdrop-filter: none;
+    background: #111812;
+    border: 0;
+    bottom: 0;
+    flex-direction: column;
+    gap: 10px;
+    left: 0;
+    opacity: 0;
+    padding: 20px 20px 0;
+    pointer-events: none;
+    position: fixed;
+    right: 0;
+    top: 72px;
+    transform: translateY(-10px);
+    transition: opacity 180ms ease, transform 180ms ease;
+    visibility: hidden;
+    z-index: 95;
+  }
+
+  .docs-layout > .section-strip.is-open {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0);
+    visibility: visible;
+  }
+
+  .docs-layout .section-strip-links {
+    flex: 1;
+    flex-direction: column;
+    gap: 1px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding: 0 0 32px;
+    scrollbar-color: #2c382f transparent;
+    scrollbar-width: thin;
+  }
+
+  .docs-layout .section-strip-links a {
+    border-radius: 8px;
+    font-size: 14px;
+    padding: 9px 10px;
+  }
+
+  .docs-layout .section-strip-links .strip-group,
+  .docs-layout .section-strip-links .strip-group:first-child {
+    align-self: stretch;
+    border-left: 0;
+    margin: 16px 0 4px;
+    padding: 0 10px;
+  }
+
+  .docs-layout .section-strip-links .strip-group:first-child {
+    margin-top: 0;
+  }
+}
