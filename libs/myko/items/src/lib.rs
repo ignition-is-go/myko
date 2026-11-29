@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub use serde_json;
 use thiserror::Error;
 
+pub mod bytes;
 #[cfg(feature = "schema")]
 pub mod schema;
 
@@ -469,6 +470,7 @@ pub struct ItemMutation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_id: Option<String>,
     pub operation: MutationOperation,
+    #[serde(with = "crate::bytes::option")]
     pub payload: Option<Vec<u8>>,
 }
 

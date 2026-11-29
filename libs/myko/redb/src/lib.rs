@@ -130,7 +130,8 @@ impl EventJournal for RedbJournal {
     }
 
     fn append(&self, event: &EventEnvelope) -> Result<(), NodeError> {
-        let encoded = serde_json::to_vec(event).map_err(backend_error)?;
+        let encoded =
+            myko_federation::bytes::compact(|| serde_json::to_vec(event)).map_err(backend_error)?;
         let origin = serde_json::to_vec(&event.origin).map_err(backend_error)?;
         let mut write = self.database.begin_write().map_err(backend_error)?;
         write

@@ -167,7 +167,9 @@ pub async fn write_request_envelope(
     send: &mut SendStream,
     request: &NodeRequestEnvelope,
 ) -> Result<(), IrohReplicationError> {
-    let encoded = serde_json::to_vec(&WireEnvelope::new(request.clone()))?;
+    let encoded = myko_federation::bytes::compact(|| {
+        serde_json::to_vec(&WireEnvelope::new(request.clone()))
+    })?;
     send.write_all(&encoded)
         .await
         .map_err(|error| IrohReplicationError::Stream(error.to_string()))?;
@@ -197,7 +199,8 @@ async fn write_frame(
     send: &mut SendStream,
     frame: &ReplicationFrame,
 ) -> Result<(), IrohReplicationError> {
-    let encoded = serde_json::to_vec(&WireEnvelope::new(frame.clone()))?;
+    let encoded =
+        myko_federation::bytes::compact(|| serde_json::to_vec(&WireEnvelope::new(frame.clone())))?;
     if encoded.len() > MAX_FRAME_BYTES {
         return Err(IrohReplicationError::Stream(format!(
             "replication frame exceeds {MAX_FRAME_BYTES} bytes"

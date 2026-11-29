@@ -275,6 +275,7 @@ pub struct CommandRequest {
     pub application_capabilities: Vec<CapabilityId>,
     pub arguments_digest: Option<String>,
     pub command_type: String,
+    #[serde(with = "myko_items::bytes")]
     pub payload: Vec<u8>,
 }
 
@@ -286,6 +287,7 @@ pub struct CommandSubmission {
     pub id: CommandId,
     pub service_id: ServiceId,
     pub command_type: String,
+    #[serde(with = "myko_items::bytes")]
     pub payload: Vec<u8>,
 }
 

@@ -1627,7 +1627,7 @@ pub async fn write_frame<T: Serialize + Sync, W: AsyncWrite + Unpin>(
     stream: &mut W,
     value: &T,
 ) -> Result<(), LocalPeerError> {
-    let encoded = serde_json::to_vec(value)?;
+    let encoded = myko_federation::bytes::compact(|| serde_json::to_vec(value))?;
     if encoded.len() > MAX_FRAME_BYTES {
         return Err(LocalPeerError::Protocol(format!(
             "local peer frame exceeds {MAX_FRAME_BYTES} bytes"

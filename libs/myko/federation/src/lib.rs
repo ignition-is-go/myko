@@ -78,7 +78,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub use myko_items::{
-    __snapshot_item_query, BelongsTo, ConcreteEndpoint, Directed, EdgeEnds, EndpointSpec,
+    __snapshot_item_query, BelongsTo, bytes, ConcreteEndpoint, Directed, EdgeEnds, EndpointSpec,
     EntityRef, GeneratedItemQuery, GraphEdge, ItemMutation, ItemProjection, ItemQuery,
     ItemQueryResult, ItemScope, ItemState, MutationOperation, MykoCommand, MykoCommandContract,
     MykoItem, MykoOperation, MykoService, ServiceTypeId, TypedEdgeEnds, Undirected,

@@ -12,6 +12,7 @@ workspace = true
 schema = ["dep:schemars", "myko-items-macros/schema"]
 
 [dependencies]
+base64 = "0.22"
 myko-items-macros.workspace = true
 schemars = { workspace = true, optional = true }
 serde.workspace = true

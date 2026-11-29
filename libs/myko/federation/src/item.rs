@@ -1131,6 +1131,7 @@ pub struct LiveEvent {
     /// Monotonic sequence within `topic` for this source node.
     pub sequence: u64,
     pub topic: String,
+    #[serde(with = "myko_items::bytes")]
     pub payload: Vec<u8>,
 }
 

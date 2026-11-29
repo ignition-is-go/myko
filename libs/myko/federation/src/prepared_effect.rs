@@ -9,6 +9,7 @@ use super::*;
 pub struct PreparedCommandEffect {
     command_updated_at: EventId,
     batch: Box<ChangeBatch>,
+    #[serde(with = "myko_items::bytes")]
     result: Vec<u8>,
     resource_claims: Vec<ResourceClaim>,
     application_capabilities: Vec<CapabilityId>,

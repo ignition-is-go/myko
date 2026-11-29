@@ -47,6 +47,7 @@ pub enum CommandState {
     AuthorizationPending {
         challenge_id: ChallengeId,
         batch: Box<ChangeBatch>,
+        #[serde(with = "myko_items::bytes")]
         result: Vec<u8>,
         /// Immutable approvals accumulated while advancing an exact parked
         /// effect through multiple obligations.
@@ -121,6 +122,7 @@ impl CommandState {
 pub struct CommandSnapshot {
     pub request: CommandRequest,
     pub state: CommandState,
+    #[serde(with = "myko_items::bytes::option")]
     pub result: Option<Vec<u8>>,
     pub updated_at: EventId,
 }

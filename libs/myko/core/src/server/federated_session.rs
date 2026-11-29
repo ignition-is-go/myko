@@ -1507,14 +1507,6 @@ impl FederatedSession {
                 AuthorizationPhase::Continuation,
             )
             .map_err(|decision| decision.public_message())?;
-        let initial = self
-            .node
-            .export_selected(initial_selection, after)
-            .map_err(|error| error.to_string())?;
-        let mut events = self
-            .node
-            .subscribe(initial.through)
-            .map_err(|error| error.to_string())?;
         emit(
             send,
             NodeFrame::Hello {
@@ -1522,14 +1514,38 @@ impl FederatedSession {
             },
         )
         .await?;
-        emit(
-            send,
-            NodeFrame::SelectedBatch {
-                batch: Box::new(initial.clone()),
-            },
-        )
-        .await?;
-        let mut cursor = initial.through;
+        // NOTE(ts): one export holds a whole page of history, which can exceed a
+        // transport frame; send it one event per frame and drain every page now
+        // instead of waiting for the next append to fetch the rest.
+        let mut cursor = after;
+        let mut first_page = true;
+        loop {
+            let page = self
+                .node
+                .export_selected(initial_selection.clone(), cursor)
+                .map_err(|error| error.to_string())?;
+            let advanced = page.through != cursor;
+            if advanced || first_page {
+                cursor = page.through;
+                for batch in per_event_batches(page) {
+                    emit(
+                        send,
+                        NodeFrame::SelectedBatch {
+                            batch: Box::new(batch),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            first_page = false;
+            if !advanced {
+                break;
+            }
+        }
+        let mut events = self
+            .node
+            .subscribe(cursor)
+            .map_err(|error| error.to_string())?;
         let mut authorization = self.authorization_pulse();
         loop {
             tokio::select! {
@@ -1552,7 +1568,9 @@ impl FederatedSession {
                         .map_err(|error| error.to_string())?;
                     if batch.through != cursor {
                         cursor = batch.through;
-                        emit(send, NodeFrame::SelectedBatch { batch: Box::new(batch) }).await?;
+                        for batch in per_event_batches(batch) {
+                            emit(send, NodeFrame::SelectedBatch { batch: Box::new(batch) }).await?;
+                        }
                     }
                 }
                 _ = authorization.changed() => {
@@ -2333,6 +2351,55 @@ fn policy_denial(
         },
         visibility: ResourceVisibility::Unauthorized,
     })
+}
+
+/// Splits one selected export into consecutive single-event batches.
+///
+/// Each batch keeps the export's topology proof, and the last one carries the
+/// export's `through`, which may advance past unselected trailing events. An
+/// export with no events stays one batch so the cursor still moves.
+fn per_event_batches(
+    export: myko_federation::SelectedReplicationBatch,
+) -> Vec<myko_federation::SelectedReplicationBatch> {
+    let myko_federation::SelectedReplicationBatch {
+        source_node,
+        selection,
+        after,
+        through,
+        topology,
+        events,
+    } = export;
+    let count = events.len().max(1);
+    let mut batches = Vec::with_capacity(count);
+    let mut cursor = after;
+    let mut events = events.into_iter().peekable();
+    while let Some(event) = events.next() {
+        let event_through = if events.peek().is_some() {
+            Some(event.position)
+        } else {
+            through
+        };
+        batches.push(myko_federation::SelectedReplicationBatch {
+            source_node,
+            selection: selection.clone(),
+            after: cursor,
+            through: event_through,
+            topology: topology.clone(),
+            events: vec![event],
+        });
+        cursor = event_through;
+    }
+    if batches.is_empty() {
+        batches.push(myko_federation::SelectedReplicationBatch {
+            source_node,
+            selection,
+            after,
+            through,
+            topology,
+            events: Vec::new(),
+        });
+    }
+    batches
 }
 
 async fn emit(send: &flume::Sender<NodeFrame>, frame: NodeFrame) -> Result<(), String> {
@@ -3322,17 +3389,30 @@ mod tests {
                 .is_err()
         );
         fixture.node.ingest(fixture.parent).unwrap();
-        let Some(NodeFrame::SelectedBatch { batch: released }) =
+        let Some(NodeFrame::SelectedBatch { batch: first }) =
             tokio::time::timeout(Duration::from_secs(1), frames.recv())
                 .await
                 .unwrap()
         else {
             panic!("selected follow did not release the pending page");
         };
-        assert_eq!(released.after, initial.through);
+        assert_eq!(first.after, initial.through);
+        // NOTE(ts): the release arrives one event per frame; each frame chains
+        // from the previous one's cursor.
+        let mut through = first.through;
+        let mut released = first.events;
+        while let Ok(Some(frame)) =
+            tokio::time::timeout(Duration::from_millis(25), frames.recv()).await
+        {
+            let NodeFrame::SelectedBatch { batch } = frame else {
+                panic!("selected follow sent a non-batch frame while releasing");
+            };
+            assert_eq!(batch.after, through);
+            through = batch.through;
+            released.extend(batch.events);
+        }
         assert_eq!(
             released
-                .events
                 .iter()
                 .filter(|event| matches!(
                     event.event,
@@ -3341,7 +3421,7 @@ mod tests {
                 .count(),
             2
         );
-        assert!(released.through > initial.through);
+        assert!(through > initial.through);
     }
 
     #[tokio::test]
