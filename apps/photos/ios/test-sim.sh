@@ -27,6 +27,11 @@ cargo build -p myko-photos --bin photos
 target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 photos_bin="$target_dir/debug/photos"
 
+# NOTE(ts): the tv deletes its copy when it quits, so its tv.peer names a node that never answers again: the stale
+# peer the join screen must not offer once the phone has linked it.
+echo quit | "$photos_bin" run --device tv --mesh-dir "$mesh_dir" --photos-dir "$script_dir/MykoPhotos/Samples" \
+    --headless >/dev/null 2>"$test_root/tv.err"
+
 fifo="$test_root/laptop.in"
 mkfifo "$fifo"
 "$photos_bin" run --device laptop --mesh-dir "$mesh_dir" --photos-dir "$script_dir/MykoPhotos/Samples" --headless \

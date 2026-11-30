@@ -64,9 +64,21 @@ final class PhoneNodeUITests: XCTestCase {
             app.staticTexts["me-explainer"].firstMatch.waitForExistence(timeout: 20),
             "a new phone acts for nobody and says so"
         )
+        let joinLaptop = app.buttons["me-join-laptop"].firstMatch
+        XCTAssertTrue(joinLaptop.waitForExistence(timeout: 20), "the laptop that started here is offered unlinked")
         shoot(app, "01-launched")
 
         app.buttons["peers"].firstMatch.tap()
+        let linkTV = app.buttons["link-tv"].firstMatch
+        XCTAssertTrue(linkTV.waitForExistence(timeout: 20), "tv.peer names a node that is gone")
+        linkTV.tap()
+        // NOTE(ts): the list builds rows only as they scroll into view, and the tv's row sits below the fold.
+        app.swipeUp()
+        let neverReached = app.staticTexts["contact-tv"].firstMatch
+        XCTAssertTrue(neverReached.waitForExistence(timeout: 20), "a linked node that never answered says so")
+        XCTAssertEqual(neverReached.label, "never reached")
+        XCTAssertEqual(app.staticTexts["reach-tv"].firstMatch.label, "away")
+        shoot(app, "02a-stale-peer-never-reached")
         let link = app.buttons["link-laptop"].firstMatch
         XCTAssertTrue(link.waitForExistence(timeout: 20), "laptop.peer should be listed")
         shoot(app, "02-peers-before-link")
@@ -85,14 +97,29 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertFalse(app.buttons["album-Holiday"].exists, "a link alone lists nothing")
         let join = app.buttons["me-join-laptop"].firstMatch
         XCTAssertTrue(join.waitForExistence(timeout: 20), "the phone offers to join the linked laptop")
+        expectation(for: NSPredicate(format: "label CONTAINS 'Join Ada, through laptop'"), evaluatedWith: join)
+        waitForExpectations(timeout: 20)
+        XCTAssertFalse(app.buttons["me-join-tv"].exists, "a linked node that is away is not offered")
+        shoot(app, "03a-join-offers")
         join.tap()
-        waitForStatus(app, containing: "asked", timeout: 20)
+        let waiting = app.staticTexts["join-state"].firstMatch
+        XCTAssertTrue(waiting.waitForExistence(timeout: 20), "asking says what the phone waits for")
+        XCTAssertTrue(
+            waiting.label.hasPrefix("Asked laptop. Waiting for it to confirm this is one of Ada's devices"),
+            "\(waiting.label)"
+        )
+        shoot(app, "03b-join-waiting")
         // NOTE(ts): the script vouches for the phone on the laptop once this file exists.
         try Data().write(to: mesh.appendingPathComponent("phone-asked"))
         let me = app.staticTexts["me-name"].firstMatch
         XCTAssertTrue(me.waitForExistence(timeout: 60), "the phone should take the slip the laptop wrote")
         XCTAssertTrue(me.label.hasPrefix("Ada"), "the phone acts for the laptop's person: \(me.label)")
         XCTAssertFalse(app.staticTexts["me-explainer"].exists)
+        XCTAssertFalse(app.staticTexts["join-state"].exists, "nothing still says the phone is waiting")
+        XCTAssertFalse(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'asked'")).firstMatch.exists,
+            "no stale asked status stays after joining"
+        )
 
         let holiday = app.buttons["album-Holiday"].firstMatch
         XCTAssertTrue(holiday.waitForExistence(timeout: 60), "the laptop's album is listed with nothing shared")
@@ -106,6 +133,9 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertTrue(machine.label.hasSuffix("cached"), "the laptop says how much it keeps: \(machine.label)")
         XCTAssertEqual(app.staticTexts["whose-laptop"].firstMatch.label, "yours")
         shoot(app, "04b-laptop-is-mine")
+        app.swipeUp()
+        app.buttons["unlink-tv"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["link-tv"].firstMatch.waitForExistence(timeout: 20), "one tap unlinks a stale peer")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         watch.tap()

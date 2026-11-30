@@ -43,16 +43,60 @@ struct WhoSection: View {
                 .accessibilityIdentifier("me-explainer")
             Button("I'm new here") { naming = true }
                 .accessibilityIdentifier("me-new")
-            ForEach(store.snapshot?.peers ?? [], id: \.shortId) { peer in
-                Button("This is my phone: join \(peer.device ?? peer.name)") { store.join(through: peer) }
-                    .accessibilityIdentifier("me-join-\(peer.device ?? peer.name)")
+            if let waiting = store.snapshot?.joining.waitingText {
+                Text(waiting)
+                    .font(.callout)
+                    .accessibilityIdentifier("join-state")
             }
-            if store.snapshot?.peers.isEmpty ?? true {
-                Text("To join a device that is already yours, link it under Peers first.")
+            ForEach(store.snapshot?.joinOffers ?? [], id: \.peer) { offer in
+                Button {
+                    store.join(through: offer)
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text(offer.title)
+                        if let machine = offer.machine {
+                            Text(machine).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .accessibilityIdentifier("me-join-\(offer.name)")
+            }
+            if store.snapshot?.joinOffers.isEmpty ?? true {
+                Text("No device of yours is in reach. Open Myko Photos on one on this network, or link it under Peers.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("join-none")
             }
         }
+    }
+}
+
+extension JoinState {
+    /// What the phone is waiting for after asking to join, in plain words; nil before it asks and once it joins.
+    var waitingText: String? {
+        switch self {
+        case .notAsked, .joined:
+            return nil
+        case .waiting(on: .anyLinkedNode):
+            return "Asked your linked devices. Waiting for one of them to confirm this device; tap one below to ask it."
+        case .waiting(on: .node(let name, .away, _)):
+            return "Asked \(name), but it is not connected. It confirms once it is back, or ask another device below."
+        case .waiting(on: .node(let name, .connected, let principal?)):
+            return "Asked \(name). Waiting for it to confirm this is one of \(principal)'s devices."
+        case .waiting(on: .node(let name, .connected, nil)):
+            return "Asked \(name). Waiting for it to vouch for this device."
+        }
+    }
+}
+
+extension JoinOfferView {
+    var title: String {
+        principal.map { "Join \($0), through \(name)" } ?? "Join through \(name)"
+    }
+
+    var machine: String? {
+        let parts = [model, hostname].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -392,6 +436,12 @@ struct PeerRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("whose-\(device)")
+                if peer.contact == .neverReached {
+                    Text("never reached")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("contact-\(device)")
+                }
             }
             Spacer()
             switch link {

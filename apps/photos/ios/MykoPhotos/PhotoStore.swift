@@ -194,10 +194,22 @@ final class PhotoStore: ObservableObject {
     /// Starts a principal on this phone, which then acts for it.
     func startPrincipal(_ name: String) { perform { try $0.startPrincipal(name: name) } }
 
-    /// Asks a linked peer that already acts for someone to vouch for this phone.
-    func join(through peer: PeerView) {
-        let id = peer.shortId
-        perform { try $0.joinThrough(place: id) }
+    /// Asks a node that acts for someone to vouch for this phone, linking it first. The snapshot's `joining` says
+    /// what the phone waits for, so only a refusal becomes the status.
+    func join(through offer: JoinOfferView) {
+        guard let node else { return }
+        let peer = offer.peer
+        Task {
+            let refused = await Task.detached { () -> String? in
+                do {
+                    _ = try node.joinThrough(place: peer)
+                    return nil
+                } catch {
+                    return "error: \(error)"
+                }
+            }.value
+            if let refused { status = refused }
+        }
     }
 
     /// Says a linked peer is another device of the principal this phone acts for.
