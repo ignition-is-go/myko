@@ -948,6 +948,15 @@ mod tests {
         Ok(address)
     }
 
+    /// A label only this test's directory uses. Discovery spans the machine, so another test, or another run of
+    /// the tests, may advertise a node of the same plain label at the same time.
+    fn lan_label(dir: &std::path::Path, base: &str) -> String {
+        let unique = dir
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        format!("{base}-{unique}")
+    }
+
     fn ensure(holds: bool, what: impl FnOnce() -> String) -> Result<(), PhotosError> {
         if holds { Ok(()) } else { Err(what().into()) }
     }
@@ -973,7 +982,8 @@ mod tests {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let stale = stale_address(dir.path())?;
         let phone = open_in(dir.path(), "iPad", NetworkMode::Lan)?;
-        let desktop = open_in(dir.path(), "home-box", NetworkMode::Lan)?;
+        let label = lan_label(dir.path(), "home-box");
+        let desktop = open_in(dir.path(), &label, NetworkMode::Lan)?;
         phone.link(&stale)?;
         let stale_short = phone
             .snapshot()?
@@ -991,14 +1001,14 @@ mod tests {
                 .snapshot()?
                 .join_offers
                 .iter()
-                .any(|offer| offer.name == "home-box"))
+                .any(|offer| offer.name == label))
         })?;
         let offered = phone.snapshot()?;
         let desktop_offer = offered
             .join_offers
             .iter()
-            .find(|offer| offer.name == "home-box")
-            .ok_or_else(|| "home-box left the offers".to_owned())?;
+            .find(|offer| offer.name == label)
+            .ok_or_else(|| format!("{label} left the offers"))?;
         let reply = phone.join_through(&desktop_offer.peer)?;
         let asked = phone.snapshot()?.joining;
         eventually("the phone acts for Trevor", || {
@@ -1029,10 +1039,11 @@ mod tests {
                 .all(|offer| offer.peer != stale_short),
             || format!("the dead node is not offered: {:?}", offered.join_offers),
         )?;
-        ensure(reply.starts_with("asked home-box"), || reply.clone())?;
+        ensure(reply.starts_with(&format!("asked {label}")), || {
+            reply.clone()
+        })?;
         ensure(
-            asked == JoinState::Joined
-                || waiting_on(&asked).is_some_and(|(name, _)| name == "home-box"),
+            asked == JoinState::Joined || waiting_on(&asked).is_some_and(|(name, _)| name == label),
             || format!("{asked:?}"),
         )?;
         ensure(joined.join_offers.is_empty(), || {
@@ -1047,19 +1058,20 @@ mod tests {
     fn a_linked_node_leaves_nearby() -> Result<(), PhotosError> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let phone = open_in(dir.path(), "iPad", NetworkMode::Lan)?;
-        let desktop = open_in(dir.path(), "home-box", NetworkMode::Lan)?;
+        let label = lan_label(dir.path(), "home-box");
+        let desktop = open_in(dir.path(), &label, NetworkMode::Lan)?;
         desktop.start_principal("Trevor")?;
         let near = |phone: &PhoneNode| -> Result<Option<u32>, PhotosError> {
             Ok(phone
                 .nearby()?
                 .into_iter()
-                .find(|node| node.name == "home-box")
+                .find(|node| node.name == label)
                 .map(|node| node.number))
         };
         eventually("the phone finds the desktop nearby", || {
             Ok(near(&phone)?.is_some())
         })?;
-        let number = near(&phone)?.ok_or_else(|| "home-box left nearby".to_owned())?;
+        let number = near(&phone)?.ok_or_else(|| format!("{label} left nearby"))?;
         phone.link(&number.to_string())?;
         eventually("the desktop says whom it acts for", || {
             Ok(phone.snapshot()?.peers.iter().any(|peer| {
@@ -1090,11 +1102,10 @@ mod tests {
                 )
             },
         )?;
-        ensure(
-            still_near.iter().all(|node| node.name != "home-box"),
-            || format!("a linked node is not offered nearby: {still_near:?}"),
-        )?;
-        ensure(!reply.contains("home-box"), || {
+        ensure(still_near.iter().all(|node| node.name != label), || {
+            format!("a linked node is not offered nearby: {still_near:?}")
+        })?;
+        ensure(!reply.contains(&label), || {
             format!("`nearby` leaves out a linked node: {reply}")
         })?;
         Ok(())
