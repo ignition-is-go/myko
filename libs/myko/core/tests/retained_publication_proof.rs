@@ -1,5 +1,6 @@
-//! Scheduler experiments comparing a rejected split-cell design with an atomic
-//! publication. Production handler wiring is covered by
+//! Scheduler experiments comparing a split-cell design with an atomic
+//! publication. Hyphae 4 keeps a batch atomic across threads, so both stay
+//! paired under interleaved writers. Production handler wiring is covered by
 //! `registered_retained_view_gates_cached_output_and_preserves_publications`.
 
 use std::sync::{Arc, Barrier, Mutex, MutexGuard, OnceLock};
@@ -113,7 +114,7 @@ fn joined_evidence_tracks_a_deeper_dependency_selected_in_the_same_tick() {
 }
 
 #[test]
-fn split_cells_can_publish_crossed_source_and_evidence_versions() {
+fn split_cells_written_in_one_batch_never_publish_crossed_versions() {
     let _scheduler_guard = isolate_scheduler();
     let source = Cell::new(0_u64);
     let evidence = Cell::new(0_u64);
@@ -151,12 +152,15 @@ fn split_cells_can_publish_crossed_source_and_evidence_versions() {
         assert!(handle.join().is_ok(), "publication worker must finish");
     }
 
-    assert_eq!(publication.get(), (2, 1));
+    let (source_version, evidence_version) = publication.get();
+    assert_eq!(source_version, evidence_version);
+    assert_eq!((source.get(), evidence.get()), publication.get());
     assert!(
         observed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&(2, 1))
+            .iter()
+            .all(|(source, evidence)| source == evidence)
     );
 }
 
