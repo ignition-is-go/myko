@@ -105,7 +105,7 @@ Auto-generates: `GetAllTargets`, `GetTargetsByIds`, `GetTargetsByQuery`, `CountA
 #[owns_many(BindingNode)] // Parent DEL → delete children; Child DEL → update parent
 #[ensure_for(Project)]    // Auto-create entity per dependency
 #[searchable]             // Full-text search indexing
-#[myko_client_id]         // Auto-populate with WebSocket client ID
+#[myko_node_key]          // Auto-populate with the connected node's key
 ```
 
 ## Important Notes
