@@ -51,7 +51,7 @@ use iroh::{
     endpoint::{BindOpts, Connection, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
-pub use iroh::{EndpointAddr, EndpointId, SecretKey};
+pub use iroh::{EndpointAddr, EndpointId, SecretKey, Watcher};
 use myko::{
     ApplicationHost,
     client::{HandlerClientError, HandlerConnection, HandlerConnector, HandlerFrame, MykoClient},

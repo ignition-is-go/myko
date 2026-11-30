@@ -84,6 +84,14 @@ pub enum NodeAddress {
     Listener { host: String, port: u16 },
     /// The remote socket a connected node was seen from. Nothing dials it.
     Remote { socket: String },
+    /// A native endpoint, dialled by the node's key: the history it serves,
+    /// the relays that forward to it and the sockets it was bound to when it
+    /// wrote this.
+    Endpoint {
+        history: String,
+        relays: Vec<String>,
+        direct: Vec<String>,
+    },
 }
 
 /// Where a node is right now. Its id is the node's key, so a node has at most
@@ -110,7 +118,7 @@ impl NodePresence {
     pub fn listener(&self) -> Option<(&str, u16)> {
         self.addresses.iter().find_map(|address| match address {
             NodeAddress::Listener { host, port } => Some((host.as_str(), *port)),
-            NodeAddress::Remote { .. } => None,
+            NodeAddress::Remote { .. } | NodeAddress::Endpoint { .. } => None,
         })
     }
 

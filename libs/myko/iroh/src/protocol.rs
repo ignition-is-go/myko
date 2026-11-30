@@ -738,6 +738,12 @@ impl IrohReplicator {
         self.router.endpoint().addr()
     }
 
+    /// Follows this endpoint's address as relays and sockets come and go.
+    #[must_use]
+    pub fn watch_address(&self) -> impl iroh::Watcher<Value = EndpointAddr> + use<> {
+        self.router.endpoint().watch_addr()
+    }
+
     /// Returns this endpoint paired with its stable Myko history identity.
     #[must_use]
     pub fn descriptor(&self) -> NativeNodeDescriptor {
