@@ -275,12 +275,11 @@ impl Auth0Authenticator {
             );
             AuthError::Unauthenticated
         })?;
-        let key = self.key(&kid).await.map_err(|error| {
+        let key = self.key(&kid).await.inspect_err(|_| {
             tracing::warn!(
                 reason = "signing_key_unavailable_or_rejected",
                 "identity assertion rejected"
             );
-            error
         })?;
         let mut validation = Validation::new(Algorithm::RS256);
         validation.leeway = 0;
