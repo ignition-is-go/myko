@@ -280,7 +280,7 @@ until their final consumer drops.
 | Leptos       | `myko-leptos`: live queries, views, reports and fine-grained stores                                              |
 | GPUI         | [`myko-gpui`](libs/myko/gpui/README.md): foreground-thread state updates, observation and command state          |
 | TypeScript   | `@myko/core`, in `libs/myko/ts`: client plus generated contracts                                                 |
-| Svelte / Vue | [`ui-svelte`](libs/myko/ui-svelte/README.md), [`ui-vue`](libs/myko/ui-vue/README.md): TypeScript client adapters |
+| Vue | [`ui-vue`](libs/myko/ui-vue/README.md): TypeScript client adapter |
 | Python       | [`py`](libs/myko/py/README.md), [`python`](libs/myko/python/README.md)                                           |
 | C++ / C#     | [`cpp`](libs/myko/cpp/README.md), [`csharp`](libs/myko/csharp/README.md)                                         |
 

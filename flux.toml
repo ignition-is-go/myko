@@ -9,7 +9,7 @@ main = "production"
 dev = { channel = "canary", prerelease = true }
 
 [selections.transaction-clients]
-roots = ["@myko/core", "@myko/ui-svelte"]
+roots = ["@myko/core"]
 
 [tasks.check]
 workspace_batchable = true

@@ -492,7 +492,7 @@ export class MykoClient {
 
   // Lighter-weight direct-callback routing for `subscribeReport` — avoids
   // allocating an RxJS Subject per anchor when the consumer just needs a
-  // single callback (which is the case for liveReport in the Svelte runtime).
+  // single callback (which is the case for liveReport in a UI runtime).
   private reportValueCallbacks = new Map<
     string,
     (msg: ReportResponseMessage) => void
@@ -1695,7 +1695,7 @@ export class MykoClient {
    * a Subject per tx, and walks Subscriber chains on emission. This bypass
    * stores callbacks in a flat Map and lets routeMessage call them directly,
    * which matters when a workspace mounts hundreds of anchor subscriptions
-   * in a single Svelte microtask.
+   * in a single microtask.
    *
    * Caller gets a dispose function. No deduplication — the caller owns the
    * subscription lifetime.

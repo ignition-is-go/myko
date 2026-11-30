@@ -29,12 +29,8 @@ Cargo.lock
 **/*.conf
 **/browserslist
 
-# svelte output
-**/.svelte-kit
 **/build
 
-# svelte input
-**/.svelte
 
 # submodules
 **/.gitmodules

@@ -2,7 +2,7 @@
 
 ## Overview
 
-**Myko** is an event-sourcing CQRS framework with implementations in multiple languages. The canonical implementation is in Rust, with bindings/ports for TypeScript, Python, C++, C#, Leptos, Svelte, and Vue.
+**Myko** is an event-sourcing CQRS framework with implementations in multiple languages. The canonical implementation is in Rust, with bindings/ports for TypeScript, Python, C++, C#, Leptos and Vue.
 
 - **Principle**: Logic should live in Rust. Any cross-language duplication (types, validation, serialization) must be **generated**, not manually maintained.
 

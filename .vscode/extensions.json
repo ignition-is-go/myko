@@ -1,7 +1,6 @@
 {
   "recommendations": [
     "esbenp.prettier-vscode",
-    "svelte.svelte-vscode",
     "usernamehw.errorlens",
     "bradlc.vscode-tailwindcss"
   ]

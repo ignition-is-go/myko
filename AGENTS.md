@@ -1,6 +1,6 @@
 # Agent Instructions
 
-Myko event-sourcing CQRS framework. Rust-first with multi-language bindings (TS, Python, C++, C#, Leptos, Svelte, Vue). Generate cross-language types from Rust instead of duplicating them by hand.
+Myko event-sourcing CQRS framework. Rust-first with multi-language bindings (TS, Python, C++, C#, Leptos, Vue). Generate cross-language types from Rust instead of duplicating them by hand.
 
 ## Rule Sources
 
