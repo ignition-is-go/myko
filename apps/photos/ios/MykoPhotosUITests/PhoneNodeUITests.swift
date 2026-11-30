@@ -288,7 +288,8 @@ final class PhoneNodeUITests: XCTestCase {
                 .waitForExistence(timeout: 20),
             "the pasted node is listed as linked"
         )
-        XCTAssertFalse(app.buttons["link-nearby-home-box"].exists, "a linked node is not offered nearby too")
+        // NOTE(ts): the build host also runs a real node called home-box, so Nearby may rightly list one by that
+        // name; the phone crate's test proves a linked node leaves Nearby.
         shoot(app, "13a-linked-not-nearby")
         // NOTE(ts): the script reads the phone's address from this file and shares Far with it.
         try phoneAddress.write(to: lan.appendingPathComponent("phone-address"), atomically: true, encoding: .utf8)
