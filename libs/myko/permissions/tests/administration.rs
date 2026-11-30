@@ -110,7 +110,7 @@ fn command_context(
     operation: &str,
 ) -> TestResult<CommandContext> {
     let session = AuthSession::new(identity(subject)?, fixture.authorizer.clone());
-    let request = RequestContext::from_client(
+    let request = RequestContext::from_node(
         "fixture-tx".into(),
         "fixture-client".into(),
         fixture.context.host_id,

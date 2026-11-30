@@ -1,5 +1,5 @@
 [watch]
-watch = ["../../src", "../server_status.rs", "../../Cargo.toml", "../../../core/src", "../../../core/Cargo.toml", "../../../../autosocket/src", "../../../../autosocket/Cargo.toml"]
+watch = ["../../src", "../node_status.rs", "../../Cargo.toml", "../../../core/src", "../../../core/Cargo.toml", "../../../../autosocket/src", "../../../../autosocket/Cargo.toml"]
 
 [serve]
 addresses = ["127.0.0.1"]

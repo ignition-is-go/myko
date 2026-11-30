@@ -99,7 +99,7 @@ fn make_ctx() -> MykoServerContext {
 }
 
 fn request(ctx: &MykoServerContext) -> Arc<RequestContext> {
-    Arc::new(RequestContext::from_client(
+    Arc::new(RequestContext::from_node(
         Arc::from("tx"),
         Arc::from("client"),
         ctx.host_id,

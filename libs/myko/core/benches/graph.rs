@@ -373,7 +373,7 @@ fn bench_watch_initialization(c: &mut Criterion) {
         .expect("seed watch graph edges");
     let store = context.registry.get_or_create("BenchGraphEdge");
     let from = BenchGraphNodeId::from("node-0");
-    let request = Arc::new(RequestContext::from_client(
+    let request = Arc::new(RequestContext::from_node(
         "graph-benchmark".into(),
         "graph-benchmark-client".into(),
         context.host_id,
@@ -459,7 +459,7 @@ fn bench_many_endpoint_watch_initialization(c: &mut Criterion) {
     let b_endpoints = (0..selected_count)
         .map(|ordinal| BenchGraphNodeId::from(format!("node-{}", source_count + ordinal)))
         .collect::<Vec<_>>();
-    let window_request = Arc::new(RequestContext::from_client(
+    let window_request = Arc::new(RequestContext::from_node(
         "many-window-bench".into(),
         "many-window-bench-client".into(),
         context.host_id,
@@ -730,7 +730,7 @@ fn bench_high_degree_window_initialization(c: &mut Criterion) {
         .batch_set(&edges(edge_count))
         .expect("seed high-degree graph edges");
     let from = BenchGraphNodeId::from("node-0");
-    let request = Arc::new(RequestContext::from_client(
+    let request = Arc::new(RequestContext::from_node(
         "graph-window-benchmark".into(),
         "graph-window-benchmark-client".into(),
         context.host_id,
@@ -825,7 +825,7 @@ fn bench_high_degree_exact_edge_initialization(c: &mut Criterion) {
     let context = seeded(edge_count);
     let from = BenchGraphNodeId::from("node-0");
     let edge_id = BenchGraphEdgeId::from("edge-9999");
-    let request = Arc::new(RequestContext::from_client(
+    let request = Arc::new(RequestContext::from_node(
         "graph-exact-edge-benchmark".into(),
         "graph-exact-edge-benchmark-client".into(),
         context.host_id,
@@ -989,7 +989,7 @@ fn bench_high_degree_window_update_churn(c: &mut Criterion) {
             })
             .expect("seed alternate churn endpoint");
     }
-    let request = Arc::new(RequestContext::from_client(
+    let request = Arc::new(RequestContext::from_node(
         "graph-window-churn-benchmark".into(),
         "graph-window-churn-benchmark-client".into(),
         watched.host_id,
@@ -1280,7 +1280,7 @@ fn bench_exact_pair_lookup(c: &mut Criterion) {
     };
     let ensure_context = CommandContext::new(
         "EnsureBenchGraphEdge".into(),
-        Arc::new(RequestContext::from_client(
+        Arc::new(RequestContext::from_node(
             "graph-ensure-benchmark".into(),
             "graph-benchmark-client".into(),
             context.host_id,
@@ -1441,7 +1441,7 @@ fn bench_endpoint_sync(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let context = Arc::new(seeded(N));
-                let request = Arc::new(RequestContext::from_client(
+                let request = Arc::new(RequestContext::from_node(
                     Uuid::new_v4().to_string().into(),
                     "graph-sync-benchmark".into(),
                     context.host_id,

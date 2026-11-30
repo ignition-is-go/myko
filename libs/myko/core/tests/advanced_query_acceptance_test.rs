@@ -14,16 +14,18 @@ use myko::{
         BenchCompoundChild, BenchCompoundChildQuery, BenchParentAId, BenchParentBId,
         GetBenchCompoundChildsByQuery,
     },
-    entities::{
-        client::{Client, ClientQuery, GetClientsByQuery},
-        server::ServerId,
-    },
     query::{IdFilter, query_runtime_metrics_by_id},
     server::{HandlerRegistry, MykoServerContext, RelationshipManager, persister::PersisterRouter},
     store::StoreRegistry,
     wire::{MEvent, MEventType},
 };
 use uuid::Uuid;
+use venue::{GetSeatsByQuery, Seat, SeatQuery, VenueId};
+
+mod venue;
+
+#[allow(unused_imports, reason = "the item macros in `venue` resolve their paths from this crate's root")]
+use myko::*;
 
 /// hyphae's scheduler tick queue is process-wide — serialize against other
 /// tests in this binary the same way `query_cache_leak_test.rs` does.
@@ -49,12 +51,12 @@ fn make_ctx() -> MykoServerContext {
     )
 }
 
-fn insert_client(ctx: &MykoServerContext, id: &str, server_id: &str) {
-    let client = Client {
+fn insert_client(ctx: &MykoServerContext, id: &str, venue_id: &str) {
+    let client = Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from(venue_id)),
+        label: None,
+        held_until: None,
     };
     let event = MEvent::from_item(&client, MEventType::SET, &format!("tx-{id}"));
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
@@ -78,7 +80,7 @@ fn insert_compound_child(
 }
 
 fn request(ctx: &MykoServerContext, tx: &str) -> Arc<myko::request::RequestContext> {
-    Arc::new(myko::request::RequestContext::from_client(
+    Arc::new(myko::request::RequestContext::from_node(
         Arc::from(tx),
         Arc::from("client-1"),
         ctx.host_id,
@@ -128,14 +130,14 @@ fn writes_to_non_matching_belongs_to_buckets_do_not_change_the_result() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::In(vec![ServerId::from(Arc::<str>::from(
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![VenueId::from(Arc::<str>::from(
             "server-A",
         ))])),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     assert_eq!(cell.snapshot().len(), 1);
 
@@ -162,14 +164,14 @@ fn item_moving_out_of_the_in_set_disappears() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::In(vec![ServerId::from(Arc::<str>::from(
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![VenueId::from(Arc::<str>::from(
             "server-A",
         ))])),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     assert_eq!(cell.snapshot().len(), 1);
 
@@ -189,14 +191,14 @@ fn item_moving_into_the_in_set_appears() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-Z"); // starts outside the In set
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::In(vec![ServerId::from(Arc::<str>::from(
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![VenueId::from(Arc::<str>::from(
             "server-A",
         ))])),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     assert_eq!(cell.snapshot().len(), 0);
 
@@ -222,39 +224,39 @@ fn permuted_in_filters_share_one_query_cell() {
 
     let before = query_runtime_metrics_by_id(usize::MAX)
         .into_iter()
-        .find(|m| m.query_id.as_ref() == "GetClientsByQuery")
+        .find(|m| m.query_id.as_ref() == "GetSeatsByQuery")
         .map_or(0, |m| m.cell_factories_created);
 
     // Two DIFFERENT call sites, same logical filter, permuted + duplicated
     // In array — must canonicalize to the SAME cache key.
-    let filter_a = ClientQuery {
-        server_id: Some(IdFilter::In(vec![
-            ServerId::from(Arc::<str>::from("server-A")),
-            ServerId::from(Arc::<str>::from("server-B")),
+    let filter_a = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![
+            VenueId::from(Arc::<str>::from("server-A")),
+            VenueId::from(Arc::<str>::from("server-B")),
         ])),
         ..Default::default()
     };
-    let filter_b = ClientQuery {
-        server_id: Some(IdFilter::In(vec![
-            ServerId::from(Arc::<str>::from("server-B")),
-            ServerId::from(Arc::<str>::from("server-A")),
-            ServerId::from(Arc::<str>::from("server-B")),
+    let filter_b = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![
+            VenueId::from(Arc::<str>::from("server-B")),
+            VenueId::from(Arc::<str>::from("server-A")),
+            VenueId::from(Arc::<str>::from("server-B")),
         ])),
         ..Default::default()
     };
 
     let cell_a = ctx
-        .query_map(GetClientsByQuery(filter_a), request(&ctx, "tx-a"))
+        .query_map(GetSeatsByQuery(filter_a), request(&ctx, "tx-a"))
         .expect("first client query builds");
     let cell_b = ctx
-        .query_map(GetClientsByQuery(filter_b), request(&ctx, "tx-b"))
+        .query_map(GetSeatsByQuery(filter_b), request(&ctx, "tx-b"))
         .expect("second client query builds");
     assert_eq!(cell_a.snapshot().len(), 2);
     assert_eq!(cell_b.snapshot().len(), 2);
 
     let after = query_runtime_metrics_by_id(usize::MAX)
         .into_iter()
-        .find(|m| m.query_id.as_ref() == "GetClientsByQuery")
+        .find(|m| m.query_id.as_ref() == "GetSeatsByQuery")
         .map_or(0, |m| m.cell_factories_created);
 
     assert_eq!(
@@ -274,27 +276,27 @@ fn distinct_filters_do_not_share_a_query_cell() {
 
     let before = query_runtime_metrics_by_id(usize::MAX)
         .into_iter()
-        .find(|m| m.query_id.as_ref() == "GetClientsByQuery")
+        .find(|m| m.query_id.as_ref() == "GetSeatsByQuery")
         .map_or(0, |m| m.cell_factories_created);
 
-    let filter_a = ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-A")))),
+    let filter_a = SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-A")))),
         ..Default::default()
     };
-    let filter_c = ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-C")))),
+    let filter_c = SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-C")))),
         ..Default::default()
     };
     let _cell_a = ctx
-        .query_map(GetClientsByQuery(filter_a), request(&ctx, "tx-a"))
+        .query_map(GetSeatsByQuery(filter_a), request(&ctx, "tx-a"))
         .expect("first client query builds");
     let _cell_c = ctx
-        .query_map(GetClientsByQuery(filter_c), request(&ctx, "tx-c"))
+        .query_map(GetSeatsByQuery(filter_c), request(&ctx, "tx-c"))
         .expect("second client query builds");
 
     let after = query_runtime_metrics_by_id(usize::MAX)
         .into_iter()
-        .find(|m| m.query_id.as_ref() == "GetClientsByQuery")
+        .find(|m| m.query_id.as_ref() == "GetSeatsByQuery")
         .map_or(0, |m| m.cell_factories_created);
 
     assert_eq!(

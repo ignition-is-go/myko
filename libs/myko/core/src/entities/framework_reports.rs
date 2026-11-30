@@ -209,13 +209,13 @@ impl ReportHandler for Loggers {
     }
 }
 
-/// Report that returns the current log level for a server.
+/// Report that returns the current log level of a node.
 #[myko_macros::myko_report(LogLevel)]
-pub struct ServerLogLevel {
-    pub server_id: Arc<str>,
+pub struct NodeLogLevel {
+    pub node_id: Arc<str>,
 }
 
-impl ReportHandler for ServerLogLevel {
+impl ReportHandler for NodeLogLevel {
     type Output = LogLevel;
 
     fn compute(
@@ -229,10 +229,10 @@ impl ReportHandler for ServerLogLevel {
     }
 }
 
-/// Command to set the log level for a server.
+/// Command to set the log level of a node.
 #[myko_macros::myko_command(bool)]
 pub struct SetLogLevel {
-    pub server_id: Arc<str>,
+    pub node_id: Arc<str>,
     pub level: LogLevel,
 }
 

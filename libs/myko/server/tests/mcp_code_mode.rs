@@ -282,7 +282,7 @@ async fn assert_tool_discovery(client: &reqwest::Client, url: &str) {
         post_with_retry(
             client,
             url,
-            &tool_call(2, "search", serde_json::json!({ "query": "GetAllServers" })),
+            &tool_call(2, "search", serde_json::json!({ "query": "GetAllNodes" })),
         )
         .await,
         "search response"
@@ -305,10 +305,10 @@ async fn assert_tool_discovery(client: &reqwest::Client, url: &str) {
     );
     assert!(
         ops.iter().any(
-            |op| op.get("id") == Some(&serde_json::json!("GetAllServers"))
+            |op| op.get("id") == Some(&serde_json::json!("GetAllNodes"))
                 && op.get("kind") == Some(&serde_json::json!("query"))
         ),
-        "expected GetAllServers in search results, got {ops:?}"
+        "expected GetAllNodes in search results, got {ops:?}"
     );
 }
 
@@ -319,7 +319,7 @@ async fn assert_query_execution(client: &reqwest::Client, url: &str) {
         &tool_call(
             3,
             "execute",
-            serde_json::json!({ "code": "const r = await myko.query('GetAllServers', {}); return r.count;" }),
+            serde_json::json!({ "code": "const r = await myko.query('GetAllNodes', {}); return r.count;" }),
         ),
     )
     .await, "execute response");

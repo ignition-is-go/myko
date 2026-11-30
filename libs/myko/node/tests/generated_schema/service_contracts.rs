@@ -104,7 +104,7 @@ fn activated_contracts_combine_items_and_all_handler_kinds() -> TestResult {
         if contract
             .handlers
             .keys()
-            .any(|(_, id)| id.as_ref() == "ConnectedClients")
+            .any(|(_, id)| id.as_ref() == "ConnectedNodes")
         {
             return Err("global handler leaked into a service contract".into());
         }

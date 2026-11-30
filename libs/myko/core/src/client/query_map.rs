@@ -1149,10 +1149,10 @@ mod tests {
     use hyphae::{Cell, CellImmutable, CellMap, CellMutable, Gettable, Mutable, Watchable as _};
 
     use super::apply_incremental_map_update;
-    use crate::entities::client::ConnectedClients;
+    use crate::entities::node::ConnectedNodes;
     use crate::{
         client::MykoClient,
-        entities::client::GetAllClients,
+        entities::node::GetAllNodes,
         test_util::scheduler_test_serial,
         wire::{QueryWindow, QueryWindowUpdate},
     };
@@ -1276,7 +1276,7 @@ mod tests {
     fn reconnect_resends_same_query_and_restores_ready_snapshot() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_map_state(GetAllClients {});
+        let watch = client.watch_query_map_state(GetAllNodes {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let first_frames = transport.wait_for_sent_frames(
@@ -1312,11 +1312,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-1",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1352,11 +1353,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-2",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1376,7 +1378,7 @@ mod tests {
     fn live_authoritative_resnapshot_replaces_query_map() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_map_state(GetAllClients {});
+        let watch = client.watch_query_map_state(GetAllNodes {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let frames = transport.sent_frames();
@@ -1406,11 +1408,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-1",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1426,11 +1429,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-2",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1446,11 +1450,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-3",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1469,7 +1474,7 @@ mod tests {
     fn list_watch_readiness_tracks_authoritative_response_epochs() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         assert!(!watch.ready().get());
         assert!(watch.items().get().is_empty());
 
@@ -1520,11 +1525,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "stale-client",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1547,11 +1553,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "fresh-client",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1577,8 +1584,8 @@ mod tests {
     fn query_list_apis_share_one_wire_subscription() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let first = client.watch_query_state(GetAllClients {});
-        let second = client.watch_query(GetAllClients {});
+        let first = client.watch_query_state(GetAllNodes {});
+        let second = client.watch_query(GetAllNodes {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let query_frames = transport.wait_for_sent_frames(
@@ -1611,11 +1618,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "shared-client",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]
             }
         });
@@ -1654,8 +1662,8 @@ mod tests {
             offset: 0,
             limit: 1,
         };
-        let first = client.watch_query_windowed(GetAllClients {}, initial_window.clone());
-        let second = client.watch_query_windowed(GetAllClients {}, initial_window);
+        let first = client.watch_query_windowed(GetAllNodes {}, initial_window.clone());
+        let second = client.watch_query_windowed(GetAllNodes {}, initial_window);
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let query_frames: Vec<_> = transport
@@ -1694,11 +1702,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-b",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }],
                 "changes": [{
                     "kind": "windowOrder",
@@ -1793,11 +1802,12 @@ mod tests {
                 "upserts": [{
                     "item": {
                         "id": "client-c",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "name": "fixture",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }],
                 "changes": [{
                     "kind": "windowOrder",
@@ -1926,7 +1936,7 @@ mod tests {
     fn view_list_watch_does_not_treat_the_local_seed_as_ready() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_view_state(ConnectedClients {});
+        let watch = client.watch_view_state(ConnectedNodes {});
         assert!(!watch.ready().get());
         assert!(watch.items().get().is_empty());
 
@@ -1968,8 +1978,8 @@ mod tests {
     fn view_list_apis_share_one_wire_subscription() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let first = client.watch_view_state(ConnectedClients {});
-        let second = client.watch_view(ConnectedClients {});
+        let first = client.watch_view_state(ConnectedNodes {});
+        let second = client.watch_view(ConnectedNodes {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         assert_eq!(
@@ -2006,7 +2016,7 @@ mod tests {
         use crate::{view::ViewRequest, wire::ViewSampleRate};
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let request = ViewRequest::new(ConnectedClients {})
+        let request = ViewRequest::new(ConnectedNodes {})
             .with_sample_rate(Some(ViewSampleRate::try_from(30.0).unwrap()));
         let watch = client.watch_view_map_state(request.clone());
         let shared = client.watch_view_map_state(request);
@@ -2071,8 +2081,8 @@ mod tests {
     fn view_map_apis_share_one_wire_subscription() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let state = client.watch_view_map_state(ConnectedClients {});
-        let map = client.watch_view_map(ConnectedClients {});
+        let state = client.watch_view_map_state(ConnectedNodes {});
+        let map = client.watch_view_map(ConnectedNodes {});
 
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let view_frames = transport
@@ -2129,7 +2139,7 @@ mod tests {
     fn malformed_initial_snapshot_is_atomic_and_does_not_become_ready() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_map_state(GetAllClients {});
+        let watch = client.watch_query_map_state(GetAllNodes {});
         transport.set_status(SocketConnectionStatus::Connected("ws://test".to_owned()));
         let frames = transport.wait_for_sent_frames(
             1,
@@ -2159,8 +2169,8 @@ mod tests {
                 "sequence": 0,
                 "deletes": [],
                 "upserts": [
-                    {"item": {"id": "client-1", "serverId": "server-1", "address": null, "windback": null}, "itemType": "client"},
-                    {"item": {"malformed": true}, "itemType": "client"}
+                    {"item": {"id": "client-1", "name": "fixture", "hardware": {"model": null, "hostname": null}, "keeping": "Cached", "writing": "Propose"}, "itemType": "Node"},
+                    {"item": {"malformed": true}, "itemType": "Node"}
                 ]
             }
         });
@@ -2174,7 +2184,7 @@ mod tests {
                 "tx": tx,
                 "sequence": 0,
                 "deletes": [],
-                "upserts": [{"item": {"id": "client-2", "serverId": "server-1", "address": null, "windback": null}, "itemType": "client"}]
+                "upserts": [{"item": {"id": "client-2", "name": "fixture", "hardware": {"model": null, "hostname": null}, "keeping": "Cached", "writing": "Propose"}, "itemType": "Node"}]
             }
         });
         MykoClient::handle_frame(&client.inner, &WsFrame::Text(valid.to_string()));
@@ -2187,7 +2197,7 @@ mod tests {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
         let supplied = crate::query::QueryRequest::with_tx(
-            GetAllClients {},
+            GetAllNodes {},
             Arc::<str>::from("caller-supplied-duplicate"),
         );
         let state = client.watch_query_map_state(&supplied);
@@ -2220,7 +2230,7 @@ mod tests {
                 "tx": tx,
                 "sequence": 0,
                 "deletes": [],
-                "upserts": [{"item": {"id": "client-2", "serverId": "server-1", "address": null, "windback": null}, "itemType": "client"}]
+                "upserts": [{"item": {"id": "client-2", "name": "fixture", "hardware": {"model": null, "hostname": null}, "keeping": "Cached", "writing": "Propose"}, "itemType": "Node"}]
             }
         });
         MykoClient::handle_frame(&client.inner, &WsFrame::Text(initial.to_string()));
@@ -2255,7 +2265,7 @@ mod tests {
             let barrier = barrier.clone();
             handles.push(thread::spawn(move || {
                 barrier.wait();
-                client.watch_query_map_state(GetAllClients {})
+                client.watch_query_map_state(GetAllNodes {})
             }));
         }
         let watches = handles

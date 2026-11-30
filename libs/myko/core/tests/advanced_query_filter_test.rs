@@ -44,7 +44,7 @@ fn insert_bench_item(ctx: &MykoServerContext, id: &str, category: &str, value: i
 }
 
 fn request(ctx: &MykoServerContext, tx: &str) -> Arc<myko::request::RequestContext> {
-    Arc::new(myko::request::RequestContext::from_client(
+    Arc::new(myko::request::RequestContext::from_node(
         Arc::from(tx),
         Arc::from("client-1"),
         ctx.host_id,

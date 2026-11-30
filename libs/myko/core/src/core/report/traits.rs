@@ -81,7 +81,7 @@ impl From<&Arc<dyn AnyReport>> for WrappedReport {
 
 /// Marker trait for report parameter structs.
 ///
-/// This is implemented by the user-defined report struct (e.g., `ServerStats`).
+/// This is implemented by the user-defined report struct (e.g., `LocalNodeStats`).
 /// It combines identity traits without requiring transaction metadata.
 ///
 /// The full `Report` trait is implemented on `ReportRequest<R>` where `R: ReportParams`.

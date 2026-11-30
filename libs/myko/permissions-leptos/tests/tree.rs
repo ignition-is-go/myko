@@ -25,12 +25,12 @@ fn row(name: &str, parents: &[&str]) -> PermissionMatrixRow<String> {
 fn hierarchy() -> Vec<PermissionMatrixRow<String>> {
     vec![
         row("RemoteCamera", &["StudioProject"]),
-        row("Client", &["Server"]),
+        row("NodePresence", &["Node"]),
         row("PermissionRole", &["PermissionAuthority"]),
         row("StudioProject", &[]),
         row("PermissionAuthority", &[]),
         row("PermissionPrincipal", &["PermissionAuthority"]),
-        row("Server", &[]),
+        row("Node", &[]),
     ]
 }
 fn structure() -> PermissionStructure {
@@ -78,11 +78,11 @@ fn declared_hierarchies_are_grouped_with_parent_before_sorted_children() {
     assert_eq!(
         names,
         [
+            ("Node", 0),
+            ("NodePresence", 1),
             ("PermissionAuthority", 0),
             ("PermissionPrincipal", 1),
             ("PermissionRole", 1),
-            ("Server", 0),
-            ("Client", 1),
             ("StudioProject", 0),
             ("RemoteCamera", 1)
         ]
@@ -91,7 +91,7 @@ fn declared_hierarchies_are_grouped_with_parent_before_sorted_children() {
         rows.iter()
             .filter(|item| item.has_children)
             .map(|item| item.row.entity_type.as_str())
-            .eq(["PermissionAuthority", "Server", "StudioProject"])
+            .eq(["Node", "PermissionAuthority", "StudioProject"])
     );
     assert_eq!(
         rows.last().and_then(|item| item.display_parent.as_deref()),
@@ -197,7 +197,7 @@ fn default_tree_rows_keep_one_aligned_read_write_delete_cell_per_entity() {
                     .count(),
                 1
             );
-            assert!(matches!((editor.find("data-entity=\"Server\""), editor.find("data-entity=\"Client\"")), (Some(parent), Some(child)) if parent < child));
+            assert!(matches!((editor.find("data-entity=\"Node\""), editor.find("data-entity=\"NodePresence\"")), (Some(parent), Some(child)) if parent < child));
             assert!(editor.contains("data-depth=\"1\""));
         }
     });

@@ -1511,18 +1511,15 @@ mod tests {
     fn old_partial_query_payload_still_deserializes() {
         // The end-to-end promise: a whole pre-6.0 `PartialClient`-shaped
         // query — bare values per field — deserializes into the new
-        // `ClientQuery` with eq semantics on each supplied field, and
+        // `NodeQuery` with eq semantics on each supplied field, and
         // omitted fields stay unconstrained (None).
-        use crate::entities::client::ClientQuery;
-        let q: ClientQuery = require_ok!(serde_json::from_value(serde_json::json!({
-            "address": "192.168.1.5:54320",
+        use crate::entities::node::NodeQuery;
+        let q: NodeQuery = require_ok!(serde_json::from_value(serde_json::json!({
+            "name": "stage left",
         })));
-        assert_eq!(
-            q.address,
-            Some(StringFilter::Eq(Arc::from("192.168.1.5:54320")))
-        );
-        assert_eq!(q.server_id, None);
-        assert_eq!(q.windback, None);
+        assert_eq!(q.name, Some(StringFilter::Eq(Arc::from("stage left"))));
+        assert_eq!(q.keeping, None);
+        assert_eq!(q.writing, None);
         assert_eq!(q.id, None);
     }
 

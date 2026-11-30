@@ -243,9 +243,9 @@ pub fn is_id_field(entity_type: &str, field_name: &str) -> bool {
         .contains(&(entity_type, field_name))
 }
 
-/// Registration for entities that have a `client_id` field.
-/// When present, the server will auto-populate this field with the `client_id`
-/// of the WebSocket connection that sent the event.
+/// Registration for entities with a `#[myko_node_key]` field.
+/// When present, the receiving node fills this field with the key of the
+/// connected node that sent the event.
 ///
 /// # Example
 ///
@@ -254,41 +254,41 @@ pub fn is_id_field(entity_type: &str, field_name: &str) -> bool {
 ///
 /// #[myko_item]
 /// pub struct Instance {
-///     #[myko_client_id]
-///     pub client_id: Option<String>,
+///     #[myko_node_key]
+///     pub sent_by: Option<String>,
 /// }
 /// ```
-pub struct ClientIdRegistration {
-    /// Entity type that has the `client_id` field
+pub struct NodeKeyRegistration {
+    /// Entity type that has the `#[myko_node_key]` field
     pub entity_type: &'static str,
     /// Field name in JSON (camelCase)
     pub field_name_json: &'static str,
 }
 
-// Collect all client_id registrations at compile time
-inventory::collect!(ClientIdRegistration);
+// Collect all `#[myko_node_key]` registrations at compile time
+inventory::collect!(NodeKeyRegistration);
 
-/// Iterator over all registered `client_id` fields
-pub fn iter_client_id_registrations() -> impl Iterator<Item = &'static ClientIdRegistration> {
-    inventory::iter::<ClientIdRegistration>()
+/// Iterator over all registered `#[myko_node_key]` fields
+pub fn iter_node_key_registrations() -> impl Iterator<Item = &'static NodeKeyRegistration> {
+    inventory::iter::<NodeKeyRegistration>()
 }
 
-/// Registration for fields decorated with `#[server_owned]`.
-/// The framework auto-populates these with a valid `ServerId` and
-/// redistributes when servers join/leave the cluster.
-pub struct ServerOwnedRegistration {
-    /// Entity type that has the `server_owned` field
+/// Registration for fields decorated with `#[node_owned]`.
+/// The framework fills these with the key of a node that has presence and
+/// gives them to another node when the owner's presence goes.
+pub struct NodeOwnedRegistration {
+    /// Entity type that has the `node_owned` field
     pub entity_type: &'static str,
     /// Field name in JSON (camelCase)
     pub field_name_json: &'static str,
 }
 
-// Collect all server_owned registrations at compile time
-inventory::collect!(ServerOwnedRegistration);
+// Collect all node_owned registrations at compile time
+inventory::collect!(NodeOwnedRegistration);
 
-/// Iterator over all registered `server_owned` fields
-pub fn iter_server_owned_registrations() -> impl Iterator<Item = &'static ServerOwnedRegistration> {
-    inventory::iter::<ServerOwnedRegistration>()
+/// Iterator over all registered `node_owned` fields
+pub fn iter_node_owned_registrations() -> impl Iterator<Item = &'static NodeOwnedRegistration> {
+    inventory::iter::<NodeOwnedRegistration>()
 }
 
 /// Registration for a field that should fall back to the entity's own `id` if null/missing.

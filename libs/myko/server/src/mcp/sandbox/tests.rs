@@ -616,7 +616,7 @@ async fn can_chain_multiple_myko_calls_in_one_script() {
 async fn filter_denies_hidden_operation_before_dispatch() {
     let filter = ClientFilters::from_strings(None, Some("query_*"), None, None);
     let result = execute(
-        "try { await myko.query('GetAllServers', {}); return 'no-throw'; } \
+        "try { await myko.query('GetAllNodes', {}); return 'no-throw'; } \
          catch (e) { return e.message; }",
         dummy_executor(),
         filter,
@@ -628,28 +628,28 @@ async fn filter_denies_hidden_operation_before_dispatch() {
     };
     assert_eq!(
         result,
-        serde_json::json!("Unknown operation: query_GetAllServers")
+        serde_json::json!("Unknown operation: query_GetAllNodes")
     );
 }
 
 #[tokio::test]
 async fn describe_obeys_operation_visibility() {
     let result = execute(
-        "try { return myko.describe('query', 'GetAllServers'); } catch (e) { return e.message; }",
+        "try { return myko.describe('query', 'GetAllNodes'); } catch (e) { return e.message; }",
         dummy_executor(),
         ClientFilters::from_strings(None, Some("query_*"), None, None),
     )
     .await;
     assert_eq!(
         result,
-        Ok(serde_json::json!("Unknown operation: query_GetAllServers"))
+        Ok(serde_json::json!("Unknown operation: query_GetAllNodes"))
     );
 }
 
 #[tokio::test]
 async fn invalid_client_arguments_fail_before_connection() {
     let result = execute(
-        "try { await myko.command('DeleteServer', []); return 'accepted'; } catch (e) { return e.message; }",
+        "try { await myko.command('DeleteNode', []); return 'accepted'; } catch (e) { return e.message; }",
         dummy_executor(),
         ClientFilters::allow_all(),
     ).await;
@@ -659,7 +659,7 @@ async fn invalid_client_arguments_fail_before_connection() {
             .ok()
             .and_then(Value::as_str)
             .is_some_and(
-                |error| error.contains("Invalid arguments for command_DeleteServer")
+                |error| error.contains("Invalid arguments for command_DeleteNode")
                     && error.contains("arguments must be an object")
             )
     );
@@ -668,7 +668,7 @@ async fn invalid_client_arguments_fail_before_connection() {
 #[tokio::test]
 async fn client_defers_typed_argument_validation_to_remote_server() {
     let result = execute(
-        "try { await myko.command('DeleteServer', {}); } catch(e) { return e.message; }",
+        "try { await myko.command('DeleteNode', {}); } catch(e) { return e.message; }",
         dummy_executor(),
         ClientFilters::allow_all(),
     )

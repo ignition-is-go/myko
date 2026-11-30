@@ -241,7 +241,7 @@ fn handle_tools_list(id: Value, filter: &ClientFilters) -> McpResponse {
                 {query_id|view_id, item_type, count, items} (items is the payload); \
                 report resolves to {report_id, output_type, result} (result is the payload); \
                 command resolves to {command_id, success, result} (result is the payload). \
-                E.g. `(await myko.report('ServerStats', {})).result`, not `.serverStats`."
+                E.g. `(await myko.report('LocalNodeStats', {})).result`, not `.serverStats`."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -365,7 +365,7 @@ async fn execute_tool(
         SEARCH_TOOL => handle_search(&args, filter, &info.operation_index, executor),
         EXECUTE_TOOL => handle_execute(&args, executor, filter, info.operation_index.clone()).await,
         // Most commonly hit by a client with a cached pre-Code-Mode tool
-        // name (e.g. `report_ServerStats`) from before this server
+        // name (e.g. `report_LocalNodeStats`) from before this server
         // collapsed to search/execute — point it at the fix directly
         // rather than leaving it to guess from a bare "unknown tool".
         _ => Err(format!(
@@ -810,19 +810,19 @@ mod tests {
             operation_index: Arc::new(vec![
                 OperationSchema {
                     required_scopes: None,
-                    id: "GetAllServers".to_string(),
+                    id: "GetAllNodes".to_string(),
                     kind: "query".to_string(),
                     description: Some("All servers".to_string()),
                     args: vec![],
-                    output_type: "Server[]".to_string(),
+                    output_type: "Node[]".to_string(),
                 },
                 OperationSchema {
                     required_scopes: None,
-                    id: "DeleteServer".to_string(),
+                    id: "DeleteNode".to_string(),
                     kind: "command".to_string(),
                     description: Some("Delete a server".to_string()),
                     args: vec![],
-                    output_type: "DeleteServerResult".to_string(),
+                    output_type: "DeleteNodeResult".to_string(),
                 },
             ]),
             ..Default::default()
@@ -880,7 +880,7 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(
             ops.first().and_then(|op| op.get("id")),
-            Some(&json!("DeleteServer"))
+            Some(&json!("DeleteNode"))
         );
     }
 
@@ -914,7 +914,7 @@ mod tests {
             .iter()
             .filter_map(|operation| operation.get("id").and_then(Value::as_str))
             .collect();
-        assert_eq!(ids, vec!["GetAllServers"]);
+        assert_eq!(ids, vec!["GetAllNodes"]);
     }
 
     #[tokio::test]
@@ -1015,7 +1015,7 @@ mod tests {
         // allow the operations the list actually names.
         // Allows only the query, not the command — so the assertion below
         // actually exercises scoping (not just "search still works").
-        let filter = ClientFilters::from_strings(Some("query_GetAllServers"), None, None, None);
+        let filter = ClientFilters::from_strings(Some("query_GetAllNodes"), None, None, None);
         let info = info_with_index();
         let executor = dummy_executor();
 
@@ -1060,8 +1060,8 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            vec!["GetAllServers"],
-            "search must only surface the allow-listed query, not the un-listed DeleteServer command"
+            vec!["GetAllNodes"],
+            "search must only surface the allow-listed query, not the un-listed DeleteNode command"
         );
 
         // execute itself is reachable (op-level allow list doesn't hide
@@ -1069,7 +1069,7 @@ mod tests {
         let execute_resp = handle_request(
             make_tool_call(
                 "execute",
-                json!({ "code": "try { await myko.command('DeleteServer', {id: 'x'}); return 'no-throw'; } catch (e) { return e.message; }" }),
+                json!({ "code": "try { await myko.command('DeleteNode', {id: 'x'}); return 'no-throw'; } catch (e) { return e.message; }" }),
             ),
             &filter,
             &executor,
@@ -1089,7 +1089,7 @@ mod tests {
         // per-call inside the sandbox.
         assert_eq!(
             message.trim(),
-            "\"Unknown operation: command_DeleteServer\""
+            "\"Unknown operation: command_DeleteNode\""
         );
     }
 }

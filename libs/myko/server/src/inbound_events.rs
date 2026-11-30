@@ -14,8 +14,8 @@ use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 use myko::{
     core::item::AnyItem,
     relationship::{
-        iter_client_id_registrations, iter_fallback_to_id_registrations,
-        iter_server_owned_registrations,
+        iter_node_key_registrations, iter_fallback_to_id_registrations,
+        iter_node_owned_registrations,
     },
     server::MykoServerContext,
     wire::{MEvent, MEventType},
@@ -34,16 +34,16 @@ pub fn prepare_incoming_event(event: &mut MEvent, client_id: &str, host_id: uuid
     };
     let item_type = &*event.item_type;
 
-    // #[myko_client_id] fields carry the connection's client id.
-    if let Some(reg) = iter_client_id_registrations().find(|reg| reg.entity_type == item_type) {
+    // #[myko_node_key] fields carry the key of the connected node.
+    if let Some(reg) = iter_node_key_registrations().find(|reg| reg.entity_type == item_type) {
         obj.insert(
             reg.field_name_json.to_owned(),
             serde_json::Value::String(client_id.to_owned()),
         );
     }
 
-    // #[server_owned] fields default to this server's id.
-    if let Some(reg) = iter_server_owned_registrations().find(|reg| reg.entity_type == item_type) {
+    // #[node_owned] fields default to this node's key.
+    if let Some(reg) = iter_node_owned_registrations().find(|reg| reg.entity_type == item_type) {
         let field = reg.field_name_json;
         if obj
             .get(field)
@@ -232,10 +232,10 @@ fn fill_framework_fields(
     client_id: &str,
     host_id: uuid::Uuid,
 ) -> Filled {
-    let client_field = iter_client_id_registrations()
+    let client_field = iter_node_key_registrations()
         .find(|reg| reg.entity_type == item_type)
         .map(|reg| reg.field_name_json);
-    let server_field = iter_server_owned_registrations()
+    let server_field = iter_node_owned_registrations()
         .find(|reg| reg.entity_type == item_type)
         .map(|reg| reg.field_name_json);
     let mut fallback_fields = iter_fallback_to_id_registrations()

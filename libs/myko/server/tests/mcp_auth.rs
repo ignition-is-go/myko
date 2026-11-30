@@ -42,7 +42,7 @@ impl CommandHandler for CallerIdentity {
             .map_or("missing", |identity| identity.principal.subject.as_str());
         Ok(format!(
             "{identity}:{}",
-            ctx.req.client_id.as_deref().unwrap_or("internal")
+            ctx.req.node.as_deref().unwrap_or("internal")
         ))
     }
 }

@@ -664,7 +664,7 @@ impl Client {
     fn begin(&self) -> (Sub, Arc<RequestContext>) {
         let slot = self.bench.sink.alloc_slot();
         let tx: Arc<str> = Arc::from(format!("{slot:x}"));
-        let request = Arc::new(RequestContext::from_client(
+        let request = Arc::new(RequestContext::from_node(
             tx.clone(),
             self.id.clone(),
             self.bench.ctx.host_id,

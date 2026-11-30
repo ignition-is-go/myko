@@ -326,7 +326,7 @@ where
 /// All queries implement this via the `#[myko_query]` macro.
 pub trait AnyQuery: WithTransaction + QueryId + Debug + Send + Sync + 'static {
     fn service_id(&self) -> Option<crate::ServiceTypeId>;
-    /// Returns the item type this query targets (e.g., "Server", "Client").
+    /// Returns the item type this query targets (e.g., "Node", "`NodePresence`").
     fn query_item_type(&self) -> Arc<str>;
 
     /// Serialize this query to a JSON Value.

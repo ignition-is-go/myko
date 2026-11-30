@@ -69,7 +69,7 @@ fn count_all_report_sees_correct_count_on_first_compute() {
         insert_bench_item(&ctx, &format!("item-{i}"), "cat", i64::from(i));
     }
 
-    let request = Arc::new(myko::request::RequestContext::from_client(
+    let request = Arc::new(myko::request::RequestContext::from_node(
         Arc::from("tx-1"),
         Arc::from("client-1"),
         ctx.host_id,
@@ -106,7 +106,7 @@ fn count_all_report_correct_under_concurrent_fresh_reads() {
                 let ctx = ctx.clone();
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
-                    let request = Arc::new(myko::request::RequestContext::from_client(
+                    let request = Arc::new(myko::request::RequestContext::from_node(
                         Arc::from(format!("tx-{round}-{t}")),
                         Arc::from(format!("client-{round}-{t}")),
                         ctx.host_id,
@@ -145,7 +145,7 @@ fn count_all_report_tracks_writes_after_the_computing_call_returns() {
     let ctx = make_ctx();
     insert_bench_item(&ctx, "item-0", "cat", 0);
 
-    let request = Arc::new(myko::request::RequestContext::from_client(
+    let request = Arc::new(myko::request::RequestContext::from_node(
         Arc::from("tx-1"),
         Arc::from("client-1"),
         ctx.host_id,

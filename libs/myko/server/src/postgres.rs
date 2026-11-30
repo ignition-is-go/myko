@@ -1543,10 +1543,7 @@ mod provenance_tests {
     fn command_transaction_survives_cascades_and_durable_history() -> anyhow::Result<()> {
         use myko::{
             command::CommandContext,
-            entities::{
-                client::Client as ConnectedClient,
-                server::{Server, ServerId},
-            },
+            entities::node::{KeepingRole, Node, NodeKey, NodePresence, WriteRole},
             prelude::EventPublishing,
             request::RequestContext,
             search::SearchIndex,
@@ -1581,26 +1578,22 @@ mod provenance_tests {
                 history_replay: None,
             },
         ));
-        let request = Arc::new(RequestContext::from_client(
+        let request = Arc::new(RequestContext::from_node(
             "originating-command-tx".into(),
             "connection".into(),
             host_id,
         ));
         let ctx = CommandContext::new("EditTree".into(), request, server);
-        let parent = Server {
-            id: "parent".into(),
-            version: "test".into(),
-            address: "test".into(),
-            port: 0,
-            started_at: "test".into(),
-        };
+        let parent = Node::new("parent", "test", KeepingRole::Archive, WriteRole::Commit);
         ctx.emit_set(&parent)
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        ctx.emit_set(&ConnectedClient {
+        ctx.emit_set(&NodePresence {
             id: "child".into(),
-            server_id: ServerId::from(Arc::<str>::from("parent")),
-            address: None,
-            windback: None,
+            node_id: NodeKey::from(Arc::<str>::from("parent")),
+            seen_by: NodeKey::from(Arc::<str>::from("parent")),
+            addresses: Vec::new(),
+            version: None,
+            started_at: "test".into(),
         })
         .map_err(|error| anyhow::anyhow!(error.message))?;
         ctx.emit_del(&parent)
@@ -1630,7 +1623,7 @@ mod provenance_tests {
             records
                 .iter()
                 .any(|(_, record)| record.event.change_type == MEventType::DEL
-                    && record.event.item_type.as_ref() == "Client")
+                    && record.event.item_type.as_ref() == <NodePresence as myko::item::Eventable>::ENTITY_NAME_STATIC)
         );
         let count: i64 = client
             .query_one(

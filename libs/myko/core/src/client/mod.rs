@@ -41,7 +41,7 @@ use crate::{
     command::{CommandId, CommandRequest, WrappedCommand},
     common::with_id::WithId,
     core::item::Eventable,
-    entities::server::{GetPeerServers, Server},
+    entities::node::{GetPeerPresences, NodePresence},
     query::{QueryParams, QueryRequest},
     report::{ReportIdStatic, ReportParams, ReportRequest},
     view::{ViewParams, ViewRequest},
@@ -1515,7 +1515,7 @@ impl MykoClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status_guard);
 
-        let discovery = self.watch_query(GetPeerServers {});
+        let discovery = self.watch_query(GetPeerPresences {});
         let this = self.clone();
         let discovery_guard = discovery.subscribe(move |signal| {
             if let hyphae::Signal::Value(servers) = signal {
@@ -1529,7 +1529,7 @@ impl MykoClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(discovery_guard);
     }
 
-    fn update_known_servers_from_peers(&self, peers: &[Arc<Server>]) {
+    fn update_known_servers_from_peers(&self, peers: &[Arc<NodePresence>]) {
         let current = self
             .inner
             .current_address
@@ -1543,11 +1543,11 @@ impl MykoClient {
             next.push(current);
         }
 
-        for server in peers {
+        for (host, port) in peers.iter().filter_map(|peer| peer.listener()) {
             let addr = if use_wss {
-                format!("wss://{}:{}/myko", server.address, server.port)
+                format!("wss://{host}:{port}/myko")
             } else {
-                format!("ws://{}:{}/myko", server.address, server.port)
+                format!("ws://{host}:{port}/myko")
             };
             if !next.iter().any(|x| x == &addr) {
                 next.push(addr);
@@ -3326,7 +3326,7 @@ mod query_trace_tests {
         ConnectionStatus, MykoClient, QueryTrace, QueryTraceEmitter, QueryTraceErrorKind,
         QueryTracePhase, QueryTraceSeenPhases, QueryWatch,
     };
-    use crate::entities::client::{Client, GetAllClients};
+    use crate::entities::node::{GetAllNodes, Node};
 
     struct MockTransport {
         status: Cell<SocketConnectionStatus, CellMutable>,
@@ -3387,7 +3387,7 @@ mod query_trace_tests {
         }
     }
 
-    fn trace(watch: &QueryWatch<Client>) -> QueryTrace {
+    fn trace(watch: &QueryWatch<Node>) -> QueryTrace {
         let Some(trace) = watch.query_trace().and_then(Gettable::get) else {
             panic!("query watch exposes its latest trace");
         };
@@ -3418,8 +3418,8 @@ mod query_trace_tests {
     fn cache_hit_and_reconnect_share_one_trace_transaction() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let first = client.watch_query_state(GetAllClients {});
-        let second = client.watch_query_state(GetAllClients {});
+        let first = client.watch_query_state(GetAllNodes {});
+        let second = client.watch_query_state(GetAllNodes {});
 
         transport.connect("ws://first");
         let first_trace = trace(&first);
@@ -3437,7 +3437,7 @@ mod query_trace_tests {
     fn rejected_responses_publish_metadata_without_payloads() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         transport.connect("ws://test");
         let tx = trace(&watch).tx;
 
@@ -3454,7 +3454,7 @@ mod query_trace_tests {
             &query_response(
                 &tx,
                 0,
-                &serde_json::json!([{"item": {"id": "missing-fields"}, "itemType": "client"}]),
+                &serde_json::json!([{"item": {"id": "missing-fields"}, "itemType": "Node"}]),
             ),
         );
         assert_eq!(trace(&watch).phase, QueryTracePhase::ItemRejected);
@@ -3480,7 +3480,7 @@ mod query_trace_tests {
     fn rejection_trace_emits_once_per_kind_and_attempt() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         let Some(trace_cell) = watch.query_trace() else {
             panic!("query trace cell");
         };
@@ -3506,7 +3506,7 @@ mod query_trace_tests {
                 &query_response(
                     &tx,
                     0,
-                    &serde_json::json!([{"item": {"id": "missing-fields"}, "itemType": "client"}]),
+                    &serde_json::json!([{"item": {"id": "missing-fields"}, "itemType": "Node"}]),
                 ),
             );
         }
@@ -3586,7 +3586,7 @@ mod query_trace_tests {
     fn initial_snapshot_is_traced_once_and_healthy_diffs_do_not_replace_it() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         transport.connect("ws://test");
         let tx = trace(&watch).tx;
 
@@ -3611,7 +3611,7 @@ mod query_trace_tests {
     fn trace_callback_reconnect_does_not_relabel_an_old_snapshot() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         let Some(trace_cell) = watch.query_trace() else {
             panic!("query trace cell");
         };
@@ -3644,7 +3644,7 @@ mod query_trace_tests {
     fn trace_callback_disconnect_does_not_install_an_old_snapshot() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         let Some(trace_cell) = watch.query_trace() else {
             panic!("query trace cell");
         };
@@ -3668,12 +3668,13 @@ mod query_trace_tests {
                 0,
                 &serde_json::json!([{
                     "item": {
-                        "id": "client-from-old-attempt",
-                        "serverId": "server-1",
-                        "address": null,
-                        "windback": null
+                        "id": "node-from-old-attempt",
+                        "name": "old attempt",
+                        "hardware": {"model": null, "hostname": null},
+                        "keeping": "Cached",
+                        "writing": "Propose"
                     },
-                    "itemType": "client"
+                    "itemType": "Node"
                 }]),
             ),
         );
@@ -3692,7 +3693,7 @@ mod query_trace_tests {
     fn snapshot_trace_preserves_each_boundary_inside_a_batch() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
         transport.connect("ws://first");
         let tx = trace(&watch).tx;
         let emitted = Arc::new(Mutex::new(Vec::new()));
@@ -3736,13 +3737,13 @@ mod query_trace_tests {
     fn denied_query_error_clears_on_reconnect_with_trace_alive() {
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let watch = client.watch_query_state(GetAllClients {});
-        let cached = client.watch_query_state(GetAllClients {});
+        let watch = client.watch_query_state(GetAllNodes {});
+        let cached = client.watch_query_state(GetAllNodes {});
         transport.connect("ws://first");
         let sent = trace(&watch);
         let frame = serde_json::json!({
             "event": "ws:m:query-error",
-            "data": {"tx": sent.tx, "queryId": "GetAllClients", "message": "permission denied"}
+            "data": {"tx": sent.tx, "queryId": "GetAllNodes", "message": "permission denied"}
         });
         MykoClient::handle_frame(&client.inner, &WsFrame::Text(frame.to_string()));
         assert_eq!(watch.error().get().as_deref(), Some("permission denied"));
@@ -4833,28 +4834,28 @@ mod report_result_tests {
     #[test]
     fn subscription_errors_are_separate_shared_recoverable_and_cleaned_up() {
         let _serial = crate::test_util::scheduler_test_serial();
-        use crate::entities::client::GetAllClients;
+        use crate::entities::node::GetAllNodes;
         let (client, transport) = fixture();
-        let list = client.watch_query_state(GetAllClients {});
-        let map = client.watch_query_map_state(GetAllClients {});
-        let cached = client.watch_query_map_state(GetAllClients {});
+        let list = client.watch_query_state(GetAllNodes {});
+        let map = client.watch_query_map_state(GetAllNodes {});
+        let cached = client.watch_query_map_state(GetAllNodes {});
         let raw_query = client.watch_query_raw_state(WrappedQuery {
             service_id: None,
             query: serde_json::json!({}),
-            query_id: Arc::from("GetAllClients"),
-            query_item_type: Arc::from("Client"),
+            query_id: Arc::from("GetAllNodes"),
+            query_item_type: Arc::from("Node"),
             window: None,
         });
         let raw_view = client.watch_view_raw_state(WrappedView {
             service_id: None,
             view: serde_json::json!({}),
             view_id: Arc::from("Fixture"),
-            view_item_type: Arc::from("Client"),
+            view_item_type: Arc::from("Node"),
             window: None,
             sample_rate: None,
         });
         let window = client.watch_query_windowed(
-            GetAllClients {},
+            GetAllNodes {},
             QueryWindow {
                 offset: 0,
                 limit: 10,
@@ -4871,7 +4872,7 @@ mod report_result_tests {
             .collect();
         assert_eq!(transactions.len(), 5);
         for tx in &transactions {
-            let frame = serde_json::json!({"event":"ws:m:query-error", "data":{"tx":tx,"queryId":"GetAllClients","message":"permission denied"}});
+            let frame = serde_json::json!({"event":"ws:m:query-error", "data":{"tx":tx,"queryId":"GetAllNodes","message":"permission denied"}});
             MykoClient::handle_frame(&client.inner, &WsFrame::Text(frame.to_string()));
         }
         for error in [

@@ -222,7 +222,7 @@ where
                 .into_local_map()
                 .map(ErasedViewMap::from);
         }
-        // Subscribers with the same parameters (and, for a `PerClient` view,
+        // Subscribers with the same parameters (and, for a `PerNode` view,
         // the same caller) read one cached graph, so N identical
         // subscriptions maintain one view, and the rows they are sent are the
         // same allocations, which lets the wire layer encode each row once.

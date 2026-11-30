@@ -241,7 +241,7 @@ mod tests {
     use std::time::Instant;
 
     use myko::{
-        entities::{client::Client as Entity, server::ServerId},
+        entities::node::{KeepingRole, Node as Entity, WriteRole},
         item::Eventable,
         server::{HistoryEntityKey, HistoryReplayProvider},
         wire::{MEvent, MEventType},
@@ -270,12 +270,7 @@ mod tests {
         }
 
         fn insert(&mut self, id: i64, item_id: &str, kind: MEventType, item_type: &str) {
-            let item = Entity {
-                id: item_id.into(),
-                server_id: ServerId::from("fixture"),
-                address: None,
-                windback: None,
-            };
+            let item = Entity::new(item_id, "fixture", KeepingRole::Cached, WriteRole::Propose);
             let event = MEvent::from_item(&item, kind, "fixture");
             let payload = serde_json::to_string(&event).expect("typed event");
             self.client

@@ -1,6 +1,6 @@
-//! Claiming orphaned `#[server_owned]` rows of a partitioned entity type.
+//! Claiming orphaned `#[node_owned]` rows of a partitioned entity type.
 //!
-//! Startup runs `ServerOwnershipManager::claim_orphaned` on the root context.
+//! Startup runs `NodeOwnershipManager::claim_orphaned` on the root context.
 //! A partitioned type's rows live only in its partitions, so reading it from
 //! the root store panics; the claim must read and write each row in the
 //! partition that holds it.
@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use myko::{
-    entities::server::{Server, ServerId},
+    entities::node::{KeepingRole, Node, NodeKey, NodePresence, WriteRole},
     item::AnyItem,
     server::{
         HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
@@ -18,7 +18,7 @@ use myko::{
     },
     store::StoreRegistry,
 };
-use myko_server::ServerOwnershipManager;
+use myko_server::NodeOwnershipManager;
 use uuid::Uuid;
 
 pub mod session {
@@ -41,8 +41,8 @@ pub mod active {
     pub struct SoActive {
         #[myko_partition_key]
         pub session: Arc<str>,
-        #[server_owned]
-        pub server_id: Arc<str>,
+        #[node_owned]
+        pub owner: Arc<str>,
     }
 }
 
@@ -71,14 +71,23 @@ fn an_orphaned_row_in_a_partition_is_claimed_without_a_root_read() {
     let host = Uuid::new_v4();
     let root = root_context(host);
     let live: Arc<str> = Arc::from(host.to_string());
-    root.set(&Server {
-        id: ServerId::from(Arc::clone(&live)),
-        version: "1".into(),
-        address: "127.0.0.1".into(),
-        port: 0,
+    let key = NodeKey::from(Arc::clone(&live));
+    root.set(&Node::new(
+        key.clone(),
+        "live",
+        KeepingRole::Archive,
+        WriteRole::Commit,
+    ))
+    .expect("live node");
+    root.set(&NodePresence {
+        id: Arc::clone(&live).into(),
+        node_id: key.clone(),
+        seen_by: key,
+        addresses: Vec::new(),
+        version: None,
         started_at: "2026-11-25T00:00:00Z".into(),
     })
-    .expect("live server");
+    .expect("live presence");
     root.set(&SoSession {
         id: "s1".into(),
         label: "s1".into(),
@@ -90,20 +99,20 @@ fn an_orphaned_row_in_a_partition_is_claimed_without_a_root_read() {
     s1.set(&SoActive {
         id: "row".into(),
         session: "s1".into(),
-        server_id: "gone".into(),
+        owner: "gone".into(),
     })
     .expect("orphaned row");
     root.settle();
 
     assert!(root.is_partitioned("SoActive"));
-    ServerOwnershipManager::claim_orphaned(&root).expect("claim");
+    NodeOwnershipManager::claim_orphaned(&root).expect("claim");
     root.settle();
 
     let rows = root.partitioned_snapshot("SoActive");
     let owners: Vec<Option<String>> = rows
         .iter()
         .flat_map(|(_, items)| items.iter())
-        .map(|item| AnyItem::server_owner(item.as_ref()).map(str::to_owned))
+        .map(|item| AnyItem::node_owner(item.as_ref()).map(str::to_owned))
         .collect();
     assert_eq!(owners, vec![Some(live.to_string())]);
 }

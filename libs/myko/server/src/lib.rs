@@ -24,7 +24,8 @@ pub mod peer_persister;
 pub mod peer_registry;
 pub mod postgres;
 pub mod router;
-pub mod server_ownership;
+pub mod node_ownership;
+mod node_presence;
 pub mod telemetry;
 pub mod ws_handler;
 pub mod ws_timing;
@@ -53,7 +54,7 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 pub use peer_persister::PeerPersister;
-pub use server_ownership::ServerOwnershipManager;
+pub use node_ownership::NodeOwnershipManager;
 use uuid::Uuid;
 
 const CACHE_SWEEP_INTERVAL: Duration = Duration::from_mins(1);
@@ -376,8 +377,10 @@ pub struct MykoServer {
     saga_event_rx: std::sync::Mutex<Option<flume::Receiver<MEvent>>>,
     /// Saga tasks kept alive for server lifetime.
     saga_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Server ownership death-watch guard (kept alive for server lifetime).
-    server_ownership_guard: std::sync::Mutex<Option<hyphae::SubscriptionGuard>>,
+    /// Ownership death-watch guard (kept alive for server lifetime).
+    node_ownership_guard: std::sync::Mutex<Option<hyphae::SubscriptionGuard>>,
+    /// Keeps this runtime's own `Node` and presence published.
+    local_node_guard: std::sync::Mutex<Option<hyphae::SubscriptionGuard>>,
     /// Memoized server context. Built once on first `ctx()` and shared by
     /// every caller — the caches (`query_cache`/`view_cache`/`report_cache`/
     /// `compute_gates`/`ingest_buffers`) and the `peer_clients_tick` cell are
@@ -515,7 +518,8 @@ impl MykoServer {
             saga_event_tx,
             saga_event_rx: std::sync::Mutex::new(Some(saga_event_rx)),
             saga_tasks: std::sync::Mutex::new(Vec::new()),
-            server_ownership_guard: std::sync::Mutex::new(None),
+            node_ownership_guard: std::sync::Mutex::new(None),
+            local_node_guard: std::sync::Mutex::new(None),
             ctx_cache: std::sync::OnceLock::new(),
             partitions: std::sync::Mutex::new(None),
             partitioned: false,
@@ -535,12 +539,38 @@ impl MykoServer {
 
         if let Some(peer_config) = peer_config {
             tracing::info!("Starting peer registry");
+            self.advertise_local_node(Some(&peer_config))?;
             let pr = peer_registry::PeerRegistry::new(self.ctx(), peer_config)?;
             *self
                 .peer_registry_instance
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pr);
         }
+        Ok(())
+    }
+
+    /// Publishes this runtime's own `Node` and its presence, and keeps them
+    /// published. With a listener, other nodes can dial this one.
+    fn advertise_local_node(
+        &self,
+        listener: Option<&peer_registry::PeerRegistryConfig>,
+    ) -> Result<(), String> {
+        use myko::entities::node::KeepingRole;
+
+        // NOTE(ts): a runtime with a durable log keeps all history; without
+        // one it holds current state only.
+        let keeping = if self.config.postgres.is_some() || self.config.default_persister.is_some() {
+            KeepingRole::Archive
+        } else {
+            KeepingRole::Cached
+        };
+        let ctx = self.ctx();
+        let guard =
+            node_presence::LocalNode::describe(&ctx, keeping, listener).advertise(&ctx)?;
+        *self
+            .local_node_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
         Ok(())
     }
 
@@ -896,14 +926,24 @@ impl MykoServer {
         tracing::info!("Establishing relations...");
         self.establish_relations();
 
-        // Claim orphaned server-owned items and start death watch
-        tracing::info!("Checking server-owned item ownership...");
-        if let Err(e) = ServerOwnershipManager::claim_orphaned(&self.ctx()) {
-            tracing::error!("Failed to claim orphaned server-owned items: {}", e);
+        let advertised = self
+            .local_node_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if !advertised {
+            self.advertise_local_node(self.config.peer_registry.as_ref())?;
         }
-        let ownership_guard = ServerOwnershipManager::watch_peer_deaths(&self.ctx())?;
+        node_presence::withdraw_unconfirmable(&self.ctx());
+
+        // Claim orphaned node-owned items and start death watch
+        tracing::info!("Checking node-owned item ownership...");
+        if let Err(e) = NodeOwnershipManager::claim_orphaned(&self.ctx()) {
+            tracing::error!("Failed to claim orphaned node-owned items: {}", e);
+        }
+        let ownership_guard = NodeOwnershipManager::watch_peer_deaths(&self.ctx())?;
         *self
-            .server_ownership_guard
+            .node_ownership_guard
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ownership_guard);
 
@@ -1333,7 +1373,7 @@ mod tests {
             "ctx_sharing_test",
         ));
         // Hold the map so its cache entry (weak-referenced) stays live.
-        let _held = ctx1.query_map(myko::entities::client::GetAllClients {}, req);
+        let _held = ctx1.query_map(myko::entities::node::GetAllNodes {}, req);
 
         assert!(
             ctx1.query_cache_len() >= 1,

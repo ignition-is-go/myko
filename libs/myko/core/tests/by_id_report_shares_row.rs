@@ -5,15 +5,17 @@
 use std::sync::Arc;
 
 use myko::{
-    entities::{
-        client::{Client, GetClientById},
-        server::ServerId,
-    },
     prelude::AnyItem,
     server::{HandlerRegistry, MykoServerContext, RelationshipManager, persister::PersisterRouter},
     store::StoreRegistry,
 };
 use uuid::Uuid;
+use venue::{GetSeatById, Seat, VenueId};
+
+mod venue;
+
+#[allow(unused_imports, reason = "the item macros in `venue` resolve their paths from this crate's root")]
+use myko::*;
 
 #[test]
 fn a_by_id_report_returns_the_stored_row() {
@@ -30,21 +32,21 @@ fn a_by_id_report_returns_the_stored_row() {
             history_replay: None,
         },
     );
-    let client = Client {
+    let client = Seat {
         id: "c1".into(),
-        server_id: ServerId::from(Arc::<str>::from("server-A")),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from("server-A")),
+        label: None,
+        held_until: None,
     };
     assert!(ctx.set(&client).is_ok());
     let stored: Arc<dyn AnyItem> = ctx
         .registry
-        .get_or_create("Client")
+        .get_or_create("Seat")
         .get_value(&Arc::from("c1"))
         .expect("stored row");
 
     let report = ctx.report(
-        GetClientById { id: "c1".into() },
+        GetSeatById { id: "c1".into() },
         ctx.new_server_transaction(),
     );
     let output = report

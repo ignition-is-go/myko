@@ -468,7 +468,7 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 ///
 /// | Type | Description |
 /// |------|-------------|
-/// | `{Entity}Id` | Entity-specific ID wrapper over `Arc<str>` (TypeScript: `string`) |
+/// | `{Entity}Id` | Entity-specific ID wrapper over `Arc<str>` (TypeScript: `string`); `#[myko_item(id = Name)]` names it `Name` instead |
 /// | `{Entity}Query` | Per-field filter struct, for `Get{Entity}sByQuery`/`Count{Entity}s`/`ctx.query_live(...)` |
 /// | `{Entity}Count` | Count result with `count: usize` field |
 /// | `Delete{Entity}Result` | Single delete result with `deleted: bool` field |
@@ -545,14 +545,14 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 /// // Creates one BundleStatus per Session×Bundle combination
 /// ```
 ///
-/// ## `#[myko_client_id]`
-/// Server auto-populates this field with the WebSocket client ID that sent the event.
+/// ## `#[myko_node_key]`
+/// The receiving node fills this field with the key of the connected node that sent the event.
 ///
 /// ```ignore
 /// #[myko_item]
 /// pub struct Instance {
-///     #[myko_client_id]
-///     pub client_id: Option<String>,
+///     #[myko_node_key]
+///     pub sent_by: Option<String>,
 /// }
 /// ```
 ///
@@ -1000,8 +1000,8 @@ pub fn derive_message_events(input: TokenStream) -> TokenStream {
 /// pub struct CleanupSaga;
 ///
 /// impl myko::saga::SagaHandler for CleanupSaga {
-///     type EventItem = myko::entities::client::Client;
-///     type Command = HandleClientDisconnected;
+///     type EventItem = myko::entities::node::NodePresence;
+///     type Command = HandleNodeDisconnected;
 ///     const EVENT_TYPE: myko::event::MEventType = myko::event::MEventType::DEL;
 ///
 ///     fn handle(
@@ -1029,16 +1029,16 @@ pub fn myko_saga(attr: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// ```ignore
 /// #[myko_report_output]
-/// pub struct ServerStatsOutput {
-///     pub server: Option<Server>,
-///     pub client_count: usize,
+/// pub struct LocalNodeStatsOutput {
+///     pub node: Option<Node>,
+///     pub connection_count: usize,
 /// }
 ///
 /// // Expands to:
 /// #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, myko::TS)]
 /// #[serde(rename_all = "camelCase")]
-/// pub struct ServerStatsOutput { ... }
-/// myko::register_typegen_type!(ServerStatsOutput);
+/// pub struct LocalNodeStatsOutput { ... }
+/// myko::register_typegen_type!(LocalNodeStatsOutput);
 /// ```
 #[proc_macro_attribute]
 pub fn myko_report_output(_attr: TokenStream, input: TokenStream) -> TokenStream {

@@ -7,28 +7,28 @@ static FK_EXTRACTIONS: AtomicUsize = AtomicUsize::new(0);
 
 fn counted_left(item: &dyn std::any::Any) -> Option<Arc<str>> {
     FK_EXTRACTIONS.fetch_add(1, Ordering::Relaxed);
-    item.downcast_ref::<NodePair>()
+    item.downcast_ref::<VertexPair>()
         .map(|pair| pair.left_id.0.clone())
 }
 
 fn counted_right(item: &dyn std::any::Any) -> Option<Arc<str>> {
     FK_EXTRACTIONS.fetch_add(1, Ordering::Relaxed);
-    item.downcast_ref::<NodePair>()
+    item.downcast_ref::<VertexPair>()
         .map(|pair| pair.right_id.0.clone())
 }
 
 fn loaded_pairs(n: usize) -> (MykoServerContext, Arc<StoreRegistry>, RelationshipManager) {
     let (ctx, registry) = make_ctx();
-    let nodes = registry.get_or_create(Node::ENTITY_NAME_STATIC);
-    let pairs = registry.get_or_create(NodePair::ENTITY_NAME_STATIC);
+    let nodes = registry.get_or_create(Vertex::ENTITY_NAME_STATIC);
+    let pairs = registry.get_or_create(VertexPair::ENTITY_NAME_STATIC);
     for i in 0..n {
-        let node = Node {
+        let node = Vertex {
             id: format!("startup-node-{i}").into(),
             name: i.to_string(),
         };
         nodes.insert(node.id.0.clone(), Arc::new(node));
         for j in 0..n {
-            let pair = NodePair {
+            let pair = VertexPair {
                 id: format!("startup-pair-{i}-{j}").into(),
                 left_id: format!("startup-node-{i}").into(),
                 right_id: format!("startup-node-{j}").into(),
@@ -47,7 +47,7 @@ fn startup_reads_each_existing_dependency_tuple_once() {
         .ensure_for_by_dependency
         .values()
         .flatten()
-        .find(|lookup| lookup.local_type == NodePair::ENTITY_NAME_STATIC)
+        .find(|lookup| lookup.local_type == VertexPair::ENTITY_NAME_STATIC)
         .cloned();
     assert!(lookup.is_some());
     let Some(mut lookup) = lookup else { return };
@@ -63,7 +63,7 @@ fn startup_reads_each_existing_dependency_tuple_once() {
     manager.ensure_for_by_dependency.clear();
     manager
         .ensure_for_by_dependency
-        .insert(Node::ENTITY_NAME_STATIC, vec![lookup]);
+        .insert(Vertex::ENTITY_NAME_STATIC, vec![lookup]);
 
     for _ in 0..2 {
         FK_EXTRACTIONS.store(0, Ordering::Relaxed);
@@ -77,9 +77,9 @@ fn startup_reads_each_existing_dependency_tuple_once() {
 fn startup_fills_missing_pairs_and_preserves_historical_ids_and_duplicates() {
     let _serial = scheduler_test_serial();
     let (ctx, registry, manager) = loaded_pairs(3);
-    let pairs = registry.get_or_create(NodePair::ENTITY_NAME_STATIC);
+    let pairs = registry.get_or_create(VertexPair::ENTITY_NAME_STATIC);
     pairs.remove(&Arc::from("startup-pair-1-2"));
-    let duplicate = NodePair {
+    let duplicate = VertexPair {
         id: "historical-duplicate".into(),
         left_id: "startup-node-0".into(),
         right_id: "startup-node-0".into(),
@@ -129,13 +129,13 @@ fn benchmark_startup_ensure_membership() {
             .ensure_for_by_dependency
             .values()
             .flatten()
-            .find(|lookup| lookup.local_type == NodePair::ENTITY_NAME_STATIC);
+            .find(|lookup| lookup.local_type == VertexPair::ENTITY_NAME_STATIC);
         assert!(lookup.is_some());
         let Some(lookup) = lookup else { return };
         let start = Instant::now();
         let combinations =
             RelationshipManager::get_dependency_combinations(&ctx, &lookup.dependencies);
-        let store = registry.get_or_create(NodePair::ENTITY_NAME_STATIC);
+        let store = registry.get_or_create(VertexPair::ENTITY_NAME_STATIC);
         let existing = store.snapshot();
         for combo in &combinations {
             assert!(
@@ -160,7 +160,7 @@ fn benchmark_startup_ensure_membership() {
 }
 
 fn startup_node(index: usize) -> Arc<dyn AnyItem> {
-    Arc::new(Node {
+    Arc::new(Vertex {
         id: format!("startup-node-{index}").into(),
         name: index.to_string(),
     })
@@ -177,7 +177,7 @@ fn pairs_with(registry: &StoreRegistry, node: &str) -> usize {
 fn a_written_dependency_ensures_the_combinations_it_is_part_of() {
     let _serial = scheduler_test_serial();
     let (ctx, registry, manager) = loaded_pairs(3);
-    let pairs = registry.get_or_create(NodePair::ENTITY_NAME_STATIC);
+    let pairs = registry.get_or_create(VertexPair::ENTITY_NAME_STATIC);
     pairs.remove(&Arc::from("startup-pair-1-2"));
 
     // A rewrite of a node that has every pair creates nothing, and does not
@@ -187,7 +187,7 @@ fn a_written_dependency_ensures_the_combinations_it_is_part_of() {
 
     let added = startup_node(3);
     registry
-        .get_or_create(Node::ENTITY_NAME_STATIC)
+        .get_or_create(Vertex::ENTITY_NAME_STATIC)
         .insert(added.id(), added.clone());
     for _ in 0..2 {
         assert!(

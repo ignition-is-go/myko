@@ -1043,7 +1043,7 @@ pub fn generate_docs_json_from_bindings(
             // `id`/`hash` are auto-added by `#[myko_item]` on every entity;
             // they're not meaningful documentation targets, so docgen omits
             // them here. Operation-argument structs (which legitimately use
-            // `id` as their one real field, e.g. `DeleteServerArgs`) go
+            // `id` as their one real field, e.g. `DeleteNodeArgs`) go
             // through `operation_index::build_operation_index` instead,
             // which does not apply this filter.
             if prop_name == "id" || prop_name == "hash" {

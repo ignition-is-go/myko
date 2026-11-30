@@ -15,23 +15,23 @@ use crate::core::item::AnyItem;
 /// use myko::utils::downcast_item;
 ///
 /// #[derive(Clone, Debug, PartialEq, serde::Serialize)]
-/// struct Server {
+/// struct Rack {
 ///     id: Arc<str>,
 /// }
 ///
-/// impl WithId for Server {
+/// impl WithId for Rack {
 ///     fn id(&self) -> Arc<str> {
 ///         self.id.clone()
 ///     }
 /// }
 ///
-/// impl AnyItem for Server {
+/// impl AnyItem for Rack {
 ///     fn as_any(&self) -> &dyn Any {
 ///         self
 ///     }
 ///
 ///     fn entity_type(&self) -> &'static str {
-///         "Server"
+///         "Rack"
 ///     }
 ///
 ///     fn equals(&self, other: &dyn AnyItem) -> bool {
@@ -43,9 +43,9 @@ use crate::core::item::AnyItem;
 ///     }
 /// }
 ///
-/// let item: Arc<dyn AnyItem> = Arc::new(Server { id: "server-1".into() });
-/// if let Some(server) = downcast_item::<Server>(&item) {
-///     assert_eq!(server.id.as_ref(), "server-1");
+/// let item: Arc<dyn AnyItem> = Arc::new(Rack { id: "rack-1".into() });
+/// if let Some(rack) = downcast_item::<Rack>(&item) {
+///     assert_eq!(rack.id.as_ref(), "rack-1");
 /// }
 /// ```
 pub fn downcast_item<T: Clone + 'static>(item: &Arc<dyn AnyItem>) -> Option<T> {

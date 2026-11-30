@@ -21,9 +21,9 @@ pub mod probe {
     #[myko_external(SET, DEL)]
     pub struct InboundProbe {
         pub label: String,
-        #[myko_client_id]
+        #[myko_node_key]
         pub client_id: Option<String>,
-        #[server_owned]
+        #[node_owned]
         pub owner: Arc<str>,
         #[fallback_to_id]
         pub cluster_id: Option<String>,

@@ -906,32 +906,32 @@ mod tests {
         let index = build_operation_index();
         assert!(!index.is_empty(), "expected registered operations");
 
-        let delete_server = index
+        let delete_node = index
             .iter()
-            .find(|op| op.kind == "command" && op.id == "DeleteServer");
+            .find(|op| op.kind == "command" && op.id == "DeleteNode");
         assert!(
-            delete_server.is_some(),
-            "DeleteServer command must be in the index"
+            delete_node.is_some(),
+            "DeleteNode command must be in the index"
         );
-        let Some(delete_server) = delete_server else {
+        let Some(delete_node) = delete_node else {
             return;
         };
         assert!(
-            delete_server.args.iter().any(|a| a.name == "id"),
-            "DeleteServer's own `id` field should surface as an arg, got {:?}",
-            delete_server.args
+            delete_node.args.iter().any(|a| a.name == "id"),
+            "DeleteNode's own `id` field should surface as an arg, got {:?}",
+            delete_node.args
         );
 
-        let get_all_servers = index
+        let get_all_nodes = index
             .iter()
-            .find(|op| op.kind == "query" && op.id == "GetAllServers");
+            .find(|op| op.kind == "query" && op.id == "GetAllNodes");
         assert!(
-            get_all_servers.is_some(),
-            "GetAllServers query must be in the index"
+            get_all_nodes.is_some(),
+            "GetAllNodes query must be in the index"
         );
-        let Some(get_all_servers) = get_all_servers else {
+        let Some(get_all_nodes) = get_all_nodes else {
             return;
         };
-        assert_eq!(get_all_servers.output_type, "Server[]");
+        assert_eq!(get_all_nodes.output_type, "Node[]");
     }
 }

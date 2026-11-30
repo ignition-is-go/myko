@@ -5,16 +5,16 @@ native GPUI platforms and Zed's WebAssembly backend at the pinned revision used 
 `pulse-gpui`.
 
 ```rust
-use myko::entities::server::GetConnectedServer;
+use myko::entities::node::GetLocalNode;
 use myko_gpui::{live_query, observe_remote, provide_myko, render_remote_list};
 
 provide_myko("ws://127.0.0.1:5155/myko", cx);
-let servers = live_query(GetConnectedServer {}, cx);
+let nodes = live_query(GetLocalNode {}, cx);
 // Inside the rendering owner's `Context<Self>` constructor:
-let subscription = observe_remote(&servers, cx);
+let subscription = observe_remote(&nodes, cx);
 
 let element = render_remote_list(
-    &servers,
+    &nodes,
     cx,
     |_| gpui::div().child("Loading…"),
     |error, _| gpui::div().child(error.to_owned()),
@@ -98,10 +98,10 @@ cargo run -p myko-server --example dummy_server --target-dir target/agent
 Run the native demo:
 
 ```sh
-cargo run -p myko-gpui --example server_status --target-dir target/agent
+cargo run -p myko-gpui --example node_status --target-dir target/agent
 ```
 
-The browser demo compiles the same `server_status.rs` source. The pinned GPUI web
+The browser demo compiles the same `node_status.rs` source. The pinned GPUI web
 backend requires nightly, shared Wasm memory, and COOP/COEP headers; these are all
 configured in the nested package:
 

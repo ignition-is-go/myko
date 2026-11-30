@@ -1,7 +1,7 @@
 //! Server context for the cell-based server.
 //!
 //! Provides modules (like `PeerRegistry`) with the ability to:
-//! - Run reactive queries (like `GetPeerServers`)
+//! - Run reactive queries (like `GetPeerPresences`)
 //! - Publish entities (Reduce → Relationships → Persist)
 //! - Access server identity (`host_id`)
 
@@ -1363,7 +1363,7 @@ impl MykoServerContext {
         // Splitting it per authenticated identity gave every executor its own
         // copy of every view it read, which multiplied memory and build time
         // by the number of connected clients. A graph whose output depends
-        // on its caller declares `PerClient`, which also keys by the
+        // on its caller declares `PerNode`, which also keys by the
         // identity, so a client that signs in again never reuses another's.
         match scope {
             RequestCacheScope::Shared => {
@@ -1372,12 +1372,12 @@ impl MykoServerContext {
                     request.host_id
                 )
             }
-            RequestCacheScope::PerClient => {
+            RequestCacheScope::PerNode => {
                 let identity = request
                     .auth
                     .as_ref()
                     .map_or_else(String::new, |auth| format!(":auth:{}", auth.id()));
-                request.client_id.as_deref().map_or_else(
+                request.node.as_deref().map_or_else(
                     || {
                         format!(
                             "{}:{kind}:{type_name}:{id}:{payload_hash:016x}:request-server{identity}",
@@ -4112,12 +4112,12 @@ impl MykoServerContext {
     ///
     /// ```rust,no_run
     /// use std::sync::Arc;
-    /// use myko::entities::server::GetPeerServers;
+    /// use myko::entities::node::GetPeerPresences;
     /// use myko::request::RequestContext;
     /// use myko::server::MykoServerContext;
     ///
     /// fn demo(ctx: &MykoServerContext, req: Arc<RequestContext>) {
-    ///     let _peer_servers = ctx.query_map_untyped(GetPeerServers {}, req);
+    ///     let _peer_servers = ctx.query_map_untyped(GetPeerPresences {}, req);
     ///     // _peer_servers is CellMap<Arc<str>, Arc<dyn AnyItem>, CellImmutable>
     /// }
     /// ```
@@ -4706,7 +4706,7 @@ impl MykoServerContext {
         Arc::new(RequestContext {
             auth: None,
             tx: Arc::<str>::from(Uuid::new_v4().to_string()),
-            client_id: None,
+            node: None,
             lineage: vec![],
             host_id: self.host_id,
             created_at: chrono::Utc::now().to_string(),
@@ -4870,7 +4870,7 @@ mod tests {
         )
     }
 
-    #[crate::myko_query(crate::entities::client::Client)]
+    #[crate::myko_query(crate::entities::node::Node)]
     #[derive(PartialEq, Eq)]
     struct LocalClients;
 
@@ -4881,7 +4881,7 @@ mod tests {
             Ok(Some(
                 ctx.query_context
                     .registry()
-                    .get_or_create(crate::entities::client::Client::ENTITY_NAME_STATIC)
+                    .get_or_create(crate::entities::node::Node::ENTITY_NAME_STATIC)
                     .as_ref()
                     .clone()
                     .lock(),
@@ -4937,7 +4937,7 @@ mod tests {
         }
         let root = ctx
             .registry
-            .get_or_create(crate::entities::client::Client::ENTITY_NAME_STATIC);
+            .get_or_create(crate::entities::node::Node::ENTITY_NAME_STATIC);
         if ctx.query_cache.len() != 1 {
             return Err("native map opens did not share one cache entry".to_owned());
         }
@@ -4962,14 +4962,14 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn generated_native_map_requires_a_federation_source() {
-        use crate::{entities::client::GetAllClients, query::QueryIdStatic as _};
+        use crate::{entities::node::GetAllNodes, query::QueryIdStatic as _};
 
         let _serial = crate::test_util::scheduler_test_serial();
         let ctx = make_ctx();
         let handler = myko_wire::HandlerRequest {
             kind: myko_federation::HandlerKind::Query,
-            handler_id: GetAllClients::query_id_static().to_string(),
-            service_id: GetAllClients::SERVICE_ID
+            handler_id: GetAllNodes::query_id_static().to_string(),
+            service_id: GetAllNodes::SERVICE_ID
                 .map(|service| myko_federation::ServiceId::new(service.as_str())),
             source_node: None,
             scope_id: None,
@@ -5992,7 +5992,7 @@ mod tests {
         );
     }
 
-    #[crate::myko_view(crate::entities::client::Client)]
+    #[crate::myko_view(crate::entities::node::Node)]
     struct CallerScopedClientView {}
 
     #[test]
@@ -6000,13 +6000,13 @@ mod tests {
         assert_eq!(
             <CallerScopedClientView as crate::prelude::ViewItemType>::view_item_type_static()
                 .as_ref(),
-            "Client"
+            "Node"
         );
     }
 
     impl crate::view::ViewHandler for CallerScopedClientView {
         fn request_cache_scope() -> crate::request::RequestCacheScope {
-            crate::request::RequestCacheScope::PerClient
+            crate::request::RequestCacheScope::PerNode
         }
 
         fn build_cell(
@@ -6014,22 +6014,20 @@ mod tests {
         ) -> Result<impl crate::view::ViewBuildOutput<Item = Self::Item>, String> {
             use crate::{
                 core::capability::RequestScoped,
-                entities::{client::ClientId, server::ServerId},
+                entities::node::{KeepingRole, Node, WriteRole},
                 hyphae::CellMap,
             };
 
-            let client_id = Arc::<str>::from(ctx.view_context.client_id().unwrap_or("server"));
+            let client_id = Arc::<str>::from(ctx.view_context.node_key().unwrap_or("server"));
             let rows = CellMap::new();
             rows.insert(
                 client_id.clone(),
-                Arc::new(crate::entities::client::Client {
-                    id: ClientId::from(client_id),
-                    server_id: ServerId::from(Arc::<str>::from(
-                        ctx.view_context.host_id().to_string(),
-                    )),
-                    address: None,
-                    windback: None,
-                }),
+                Arc::new(Node::new(
+                    client_id.clone(),
+                    ctx.view_context.host_id().to_string(),
+                    KeepingRole::Cached,
+                    WriteRole::Propose,
+                )),
             );
             Ok(crate::view::LocalView::new(rows.lock()))
         }
@@ -6043,7 +6041,7 @@ mod tests {
         Arc::new(client_id.map_or_else(
             || crate::request::RequestContext::internal(Arc::<str>::from(tx), host_id, "test"),
             |client_id| {
-                crate::request::RequestContext::from_client(
+                crate::request::RequestContext::from_node(
                     Arc::<str>::from(tx),
                     Arc::<str>::from(client_id),
                     host_id,
@@ -6107,23 +6105,23 @@ mod tests {
 
     #[test]
     fn context_free_handlers_remain_shared_across_callers() -> Result<(), String> {
-        use crate::entities::client::{ClientId, ClientStatus, ConnectedClients};
+        use crate::entities::node::{ConnectedNodes, NodeConnectionStatus, NodeKey};
 
         let _serial = scheduler_test_serial();
         let ctx = make_ctx();
         let first = request_for(ctx.host_id, "tx-a", Some("client-a"));
         let second = request_for(ctx.host_id, "tx-b", Some("client-b"));
 
-        let first_view = ctx.view(ConnectedClients {}, first.clone())?;
-        let second_view = ctx.view(ConnectedClients {}, second.clone())?;
+        let first_view = ctx.view(ConnectedNodes {}, first.clone())?;
+        let second_view = ctx.view(ConnectedNodes {}, second.clone())?;
         assert_eq!(ctx.view_cache_len(), 1);
         assert_eq!(
             first_view.len().materialize().get(),
             second_view.len().materialize().get()
         );
 
-        let report = ClientStatus {
-            client_id: ClientId::from(Arc::<str>::from("unconnected-client")),
+        let report = NodeConnectionStatus {
+            node_id: NodeKey::from(Arc::<str>::from("unconnected-client")),
         };
         let first_report = ctx.report(report.clone(), first)?;
         let second_report = ctx.report(report, second)?;
@@ -6135,25 +6133,21 @@ mod tests {
     #[test]
     fn request_scoped_report_cache_partitions_callers_but_not_transactions() -> Result<(), String> {
         use crate::{
-            entities::{
-                client::{Client, ClientId, WindbackStatus},
-                server::ServerId,
-            },
+            entities::node::{NodeKey, Windback, WindbackId, WindbackStatus},
             request::RequestContext,
         };
 
         let _serial = scheduler_test_serial();
         let ctx = make_ctx();
-        let clients = ctx.registry.get_or_create(Client::ENTITY_NAME_STATIC);
+        let clients = ctx.registry.get_or_create(Windback::ENTITY_NAME_STATIC);
         for (id, windback) in [
             ("client-a", "2026-01-01T00:00:00Z"),
             ("client-b", "2026-02-01T00:00:00Z"),
         ] {
-            let client: Arc<dyn AnyItem> = Arc::new(Client {
-                id: ClientId::from(Arc::<str>::from(id)),
-                server_id: ServerId::from(Arc::<str>::from(ctx.host_id.to_string())),
-                address: None,
-                windback: Some(Arc::<str>::from(windback)),
+            let client: Arc<dyn AnyItem> = Arc::new(Windback {
+                id: WindbackId::from(Arc::<str>::from(id)),
+                node_id: NodeKey::from(Arc::<str>::from(id)),
+                at: Arc::<str>::from(windback),
             });
             clients.insert(Arc::<str>::from(id), client);
         }
@@ -6214,7 +6208,7 @@ mod tests {
         // the corresponding cache entry lands, the gate must not linger —
         // otherwise every distinct (kind, id, param-hash) ever computed
         // leaves a permanent entry, unbounded over the process lifetime.
-        use crate::{entities::server::GetPeerServers, request::RequestContext};
+        use crate::{entities::node::GetPeerPresences, request::RequestContext};
 
         let _serial = scheduler_test_serial();
         let ctx = make_ctx();
@@ -6226,7 +6220,7 @@ mod tests {
 
         // First call: cache miss — populates compute_gates transiently, then
         // must remove it once query_cache is populated.
-        let _ = ctx.query_map_untyped(GetPeerServers {}, request.clone());
+        let _ = ctx.query_map_untyped(GetPeerPresences {}, request.clone());
         assert!(
             ctx.compute_gates.is_empty(),
             "compute_gates must be empty once the query cache is populated, got {:?}",
@@ -6235,7 +6229,7 @@ mod tests {
 
         // Second call: cache hit on the fast path — must not touch
         // compute_gates at all.
-        let _ = ctx.query_map_untyped(GetPeerServers {}, request);
+        let _ = ctx.query_map_untyped(GetPeerPresences {}, request);
         assert!(ctx.compute_gates.is_empty());
     }
 
@@ -6256,9 +6250,9 @@ mod tests {
     #[test]
     fn client_liveness_uses_live_writer_registry_not_replayed_entity() {
         use crate::{
-            entities::{
-                client::{Client, ClientId, ClientStatus, ConnectedClients},
-                server::ServerId,
+            entities::node::{
+                ConnectedNodes, KeepingRole, Node, NodeConnection, NodeConnectionStatus, NodeKey,
+                WriteRole,
             },
             request::RequestContext,
             server::client_registry,
@@ -6267,14 +6261,14 @@ mod tests {
         let _serial = scheduler_test_serial();
         let ctx = make_ctx();
         let client_id: Arc<str> = format!("replayed-client-{}", Uuid::new_v4()).into();
-        let stale_client = Arc::new(Client {
-            id: ClientId::from(client_id.clone()),
-            server_id: ServerId::from(Arc::<str>::from(ctx.host_id.to_string())),
-            address: None,
-            windback: None,
-        });
+        let stale_client = Arc::new(Node::new(
+            client_id.clone(),
+            "replayed",
+            KeepingRole::Cached,
+            WriteRole::Propose,
+        ));
         let stale_item: Arc<dyn AnyItem> = stale_client;
-        let client_store = ctx.registry.get_or_create(Client::ENTITY_NAME_STATIC);
+        let client_store = ctx.registry.get_or_create(Node::ENTITY_NAME_STATIC);
         client_store.insert(client_id.clone(), stale_item);
 
         let request = Arc::new(RequestContext::internal(
@@ -6283,21 +6277,28 @@ mod tests {
             "test",
         ));
         let status = ctx.report(
-            ClientStatus {
-                client_id: ClientId::from(client_id.clone()),
+            NodeConnectionStatus {
+                node_id: NodeKey::from(client_id.clone()),
             },
             request.clone(),
         );
         assert!(status.is_ok());
         let Ok(status) = status else { return };
-        let connected_clients = ctx.view(ConnectedClients {}, request.clone());
+        let connected_clients = ctx.view(ConnectedNodes {}, request.clone());
         assert!(connected_clients.is_ok());
         let Ok(connected_clients) = connected_clients else {
             return;
         };
+        let connection = |online| {
+            if online {
+                NodeConnection::Connected
+            } else {
+                NodeConnection::Absent
+            }
+        };
         let await_liveness = |online| {
             let started = std::time::Instant::now();
-            while status.read_current().map(|status| status.online) != Ok(online)
+            while status.read_current().map(|status| status.connection) != Ok(connection(online))
                 || connected_clients.get_value(&client_id).is_some() != online
             {
                 assert!(
@@ -6309,8 +6310,8 @@ mod tests {
         };
 
         assert_eq!(
-            status.read_current().map(|status| status.online),
-            Ok(false),
+            status.read_current().map(|status| status.connection),
+            Ok(NodeConnection::Absent),
             "replayed entity is not a live client"
         );
         assert!(
@@ -6322,7 +6323,7 @@ mod tests {
         registry.register(client_id.clone(), Arc::new(ClientStatusTestWriter));
         await_liveness(true);
         assert!(
-            status.read_current().is_ok_and(|status| status.online),
+            status.read_current().is_ok_and(|status| status.connection == NodeConnection::Connected),
             "registered writer makes the client live"
         );
         assert!(
@@ -6333,7 +6334,7 @@ mod tests {
         registry.unregister(&client_id);
         await_liveness(false);
         assert!(
-            status.read_current().is_ok_and(|status| !status.online),
+            status.read_current().is_ok_and(|status| status.connection == NodeConnection::Absent),
             "unregistering the writer makes the client offline"
         );
         assert!(
@@ -6348,8 +6349,8 @@ mod tests {
         let bare_id: Arc<str> = format!("bare-client-{}", Uuid::new_v4()).into();
         registry.register(bare_id.clone(), Arc::new(ClientStatusTestWriter));
         let bare_status = ctx.report(
-            ClientStatus {
-                client_id: ClientId::from(bare_id.clone()),
+            NodeConnectionStatus {
+                node_id: NodeKey::from(bare_id.clone()),
             },
             request,
         );
@@ -6357,7 +6358,7 @@ mod tests {
         let Ok(bare_status) = bare_status else { return };
         let await_bare_liveness = |online| {
             let started = std::time::Instant::now();
-            while bare_status.read_current().map(|status| status.online) != Ok(online) {
+            while bare_status.read_current().map(|status| status.connection) != Ok(connection(online)) {
                 assert!(
                     started.elapsed() < std::time::Duration::from_secs(1),
                     "bare client liveness did not converge to online={online}"
@@ -6376,7 +6377,7 @@ mod tests {
         // Exercise the report cache separately from the query cache. Both
         // must release their computation gate after setup.
         use crate::{
-            entities::client::{ClientId, ClientStatus},
+            entities::node::{NodeConnectionStatus, NodeKey},
             request::RequestContext,
         };
 
@@ -6388,8 +6389,8 @@ mod tests {
             "test",
         ));
 
-        let report = ClientStatus {
-            client_id: ClientId::from(Arc::<str>::from("test-client")),
+        let report = NodeConnectionStatus {
+            node_id: NodeKey::from(Arc::<str>::from("test-client")),
         };
         let _ = ctx.report(report.clone(), request.clone());
         assert!(

@@ -61,7 +61,7 @@ pub fn use_connection_status() -> ReadSignal<bool> {
 ///
 /// For static queries just wrap in a unit closure: `live_query(|| GetAllFoo {})`.
 ///
-/// `Q` is the query type (e.g. `GetAllServers`).
+/// `Q` is the query type (e.g. `GetAllNodes`).
 pub fn live_query<Q>(query: impl Fn() -> Q + Send + Sync + 'static) -> ReadSignal<Vec<Arc<Q::Item>>>
 where
     Q: myko::query::QueryParams + Clone + Send + Sync + 'static,
@@ -262,7 +262,7 @@ mod trace_bridge_tests {
     use leptos::prelude::{Owner, provide_context};
     use myko::{
         client::MykoClient,
-        entities::client::GetAllClients,
+        entities::node::GetAllNodes,
         hyphae::{Cell, CellImmutable, CellMutable, Gettable, Mutable},
     };
 
@@ -335,7 +335,7 @@ mod trace_bridge_tests {
         let _ = any_spawner::Executor::init_futures_executor();
         let transport = Arc::new(MockTransport::new());
         let client = MykoClient::with_transport(transport.clone());
-        let retained = client.watch_query_state(GetAllClients {});
+        let retained = client.watch_query_state(GetAllNodes {});
         let callbacks = Arc::new(AtomicUsize::new(0));
         let owner = Owner::new();
 
@@ -343,7 +343,7 @@ mod trace_bridge_tests {
             provide_context(client.clone());
             let callback_count = callbacks.clone();
             let _signals = live_query_loaded_with_trace(
-                || GetAllClients {},
+                || GetAllNodes {},
                 move |_| {
                     callback_count.fetch_add(1, Ordering::Relaxed);
                 },
@@ -372,12 +372,13 @@ mod trace_bridge_tests {
                     "deletes": [],
                     "upserts": [{
                         "item": {
-                            "id": "client-after-owner-drop",
-                            "serverId": "server-1",
-                            "address": null,
-                            "windback": null
+                            "id": "node-after-owner-drop",
+                            "name": "after owner drop",
+                            "hardware": {"model": null, "hostname": null},
+                            "keeping": "Cached",
+                            "writing": "Propose"
                         },
-                        "itemType": "client"
+                        "itemType": "Node"
                     }]
                 }
             })
@@ -390,7 +391,7 @@ mod trace_bridge_tests {
         let Some(client) = items.first() else {
             panic!("cached query received one item");
         };
-        assert_eq!(client.id.to_string(), "client-after-owner-drop");
+        assert_eq!(client.id.to_string(), "node-after-owner-drop");
     }
 }
 
@@ -905,7 +906,7 @@ mod subscription_lifetime_tests {
 /// that is `None` until the entity arrives (subscribe-before-data):
 ///
 /// ```ignore
-/// let store = live_query_store(GetAllServers {});
+/// let store = live_query_store(GetAllNodes {});
 /// view! {
 ///     <For each=move || store.keys().get() key=|id| id.clone() let:id>
 ///         {move || store.value(&id).get().map(|s| view! { <Row server=s/> })}

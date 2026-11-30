@@ -5713,7 +5713,7 @@ mod tests {
         context: &crate::server::MykoServerContext,
         command_id: &str,
     ) -> CommandContext {
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             Uuid::new_v4().to_string().into(),
             "graph-command-test".into(),
             context.host_id,
@@ -6499,7 +6499,7 @@ mod tests {
         assert!(context.set(&edge).is_ok());
 
         let request = || {
-            Arc::new(crate::request::RequestContext::from_client(
+            Arc::new(crate::request::RequestContext::from_node(
                 Uuid::new_v4().to_string().into(),
                 "graph-test".into(),
                 context.host_id,
@@ -6673,7 +6673,7 @@ mod tests {
         assert!(context.set(&parallel).is_ok());
 
         let request = || {
-            Arc::new(crate::request::RequestContext::from_client(
+            Arc::new(crate::request::RequestContext::from_node(
                 Uuid::new_v4().to_string().into(),
                 "graph-related-test".into(),
                 context.host_id,
@@ -6793,7 +6793,7 @@ mod tests {
         );
 
         let request = || {
-            Arc::new(crate::request::RequestContext::from_client(
+            Arc::new(crate::request::RequestContext::from_node(
                 Uuid::new_v4().to_string().into(),
                 "graph-neighbor-test".into(),
                 context.host_id,
@@ -6937,7 +6937,7 @@ mod tests {
             article_store.as_ref()
         ));
 
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             "dense-neighbor-query".into(),
             "dense-neighbor-client".into(),
             context.host_id,
@@ -7008,7 +7008,7 @@ mod tests {
         let targets = context
             .query_map_by_str(
                 ForwardIndexedAssignmentGraphTargetsFrom::new(tag.id.clone()),
-                Arc::new(crate::request::RequestContext::from_client(
+                Arc::new(crate::request::RequestContext::from_node(
                     Uuid::new_v4().to_string().into(),
                     "graph-related-reentrant-test".into(),
                     context.host_id,
@@ -7086,7 +7086,7 @@ mod tests {
                 .is_ok()
         );
 
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             "related-window-query".into(),
             "related-window-client".into(),
             context.host_id,
@@ -7240,7 +7240,7 @@ mod tests {
             .expect("many demand-endpoint watch");
         assert_eq!(demand_watched.snapshot().len(), 2);
 
-        let window_request = Arc::new(crate::request::RequestContext::from_client(
+        let window_request = Arc::new(crate::request::RequestContext::from_node(
             "graph-many-window-query".into(),
             "graph-many-window-client".into(),
             context.host_id,
@@ -7276,7 +7276,7 @@ mod tests {
             "edge-many-a"
         );
 
-        let demand_window_request = Arc::new(crate::request::RequestContext::from_client(
+        let demand_window_request = Arc::new(crate::request::RequestContext::from_node(
             "graph-many-demand-window-query".into(),
             "graph-many-demand-window-client".into(),
             context.host_id,
@@ -7304,7 +7304,7 @@ mod tests {
                     tags[0].id.clone(),
                     tags[1].id.clone(),
                 ]),
-                Arc::new(crate::request::RequestContext::from_client(
+                Arc::new(crate::request::RequestContext::from_node(
                     Uuid::new_v4().to_string().into(),
                     "graph-many-related-test".into(),
                     context.host_id,
@@ -7322,7 +7322,7 @@ mod tests {
                     articles[0].id.clone(),
                     articles[1].id.clone(),
                 ]),
-                Arc::new(crate::request::RequestContext::from_client(
+                Arc::new(crate::request::RequestContext::from_node(
                     Uuid::new_v4().to_string().into(),
                     "graph-many-sources-test".into(),
                     context.host_id,
@@ -7530,7 +7530,7 @@ mod tests {
         assert!(context.set(&edge).is_ok());
 
         let request = || {
-            Arc::new(crate::request::RequestContext::from_client(
+            Arc::new(crate::request::RequestContext::from_node(
                 Uuid::new_v4().to_string().into(),
                 "graph-aggregate-test".into(),
                 context.host_id,
@@ -7628,7 +7628,7 @@ mod tests {
         assert!(context.set(&tag).is_ok());
         assert!(context.set(&article).is_ok());
 
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             Uuid::new_v4().to_string().into(),
             "graph-traversal-report-test".into(),
             context.host_id,
@@ -7739,7 +7739,7 @@ mod tests {
                 .is_ok()
         );
 
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             Uuid::new_v4().to_string().into(),
             "graph-scoped-traversal-report-test".into(),
             context.host_id,
@@ -7780,7 +7780,7 @@ mod tests {
         assert!(context.set(&article).is_ok());
 
         let command_context = |command_id: &str| {
-            let request = Arc::new(crate::request::RequestContext::from_client(
+            let request = Arc::new(crate::request::RequestContext::from_node(
                 Uuid::new_v4().to_string().into(),
                 "graph-mutation-test".into(),
                 context.host_id,
@@ -7834,7 +7834,7 @@ mod tests {
                 let tag_id = concurrent_tag.id.clone();
                 let target = EntityRef::from(&concurrent_article);
                 std::thread::spawn(move || {
-                    let request = Arc::new(crate::request::RequestContext::from_client(
+                    let request = Arc::new(crate::request::RequestContext::from_node(
                         Uuid::new_v4().to_string().into(),
                         format!("graph-ensure-writer-{writer}").into(),
                         context.host_id,
@@ -7929,7 +7929,7 @@ mod tests {
             target: EntityRef::from(&articles[2]),
             id: TagAssignmentId::from("edge-sync-inserted"),
         };
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             Uuid::new_v4().to_string().into(),
             "graph-sync-test".into(),
             context.host_id,
@@ -8202,7 +8202,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(context.batch_set(&edges).is_ok());
-        let request = Arc::new(crate::request::RequestContext::from_client(
+        let request = Arc::new(crate::request::RequestContext::from_node(
             Uuid::new_v4().to_string().into(),
             "graph-scoped-sync-test".into(),
             context.host_id,
@@ -8335,7 +8335,7 @@ mod tests {
 
         let ensure_context = CommandContext::new(
             "EnsureScopedTagAssignment".into(),
-            Arc::new(crate::request::RequestContext::from_client(
+            Arc::new(crate::request::RequestContext::from_node(
                 Uuid::new_v4().to_string().into(),
                 "scoped-graph-mutation-test".into(),
                 context.host_id,

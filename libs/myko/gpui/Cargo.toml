@@ -36,5 +36,5 @@ ci = []
 workspace = true
 
 [[example]]
-name = "server_status"
-path = "examples/server_status.rs"
+name = "node_status"
+path = "examples/node_status.rs"

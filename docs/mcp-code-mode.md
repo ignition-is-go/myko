@@ -13,14 +13,14 @@ operation. Ordinary search returns small name, type-hint, and omission records.
 To inspect one complete available contract, call `search` with:
 
 ```json
-{"kind": "query", "id": "GetAllServers", "details": true}
+{"kind": "query", "id": "GetAllNodes", "details": true}
 ```
 
 `details` requires both `kind` and `id`. The same contract is available inside
 `execute` without another MCP round trip:
 
 ```javascript
-return myko.describe('query', 'GetAllServers');
+return myko.describe('query', 'GetAllNodes');
 ```
 
 Both paths apply operation visibility filters. A description contains argument
@@ -86,7 +86,7 @@ For example, supply this `execute` request:
 
 ```json
 {
-  "code": "const r = await myko.query('GetAllServers', {}); const ids = new Set(r.items.map(row => row.id)); return {count: ids.size};",
+  "code": "const r = await myko.query('GetAllNodes', {}); const ids = new Set(r.items.map(row => row.id)); return {count: ids.size};",
   "outputSchema": {
     "type": "object",
     "properties": {"count": {"type": "integer", "minimum": 0}},

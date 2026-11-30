@@ -103,7 +103,7 @@ mod tests {
     use super::*;
     use crate::{
         common::with_id::WithId,
-        entities::{client::Client, server::ServerId},
+        entities::node::{KeepingRole, Node, WriteRole},
     };
 
     /// A row type with no item registration, like a view row.
@@ -148,12 +148,12 @@ mod tests {
     #[test]
     fn cached_item_json_matches_in_place_serialization() {
         let rows: [Arc<dyn AnyItem>; 2] = [
-            Arc::new(Client {
-                id: "client-\"1\"".into(),
-                server_id: ServerId::from(Arc::<str>::from("server")),
-                address: Some("10.0.0.1:9".into()),
-                windback: None,
-            }),
+            Arc::new(Node::new(
+                "node-\"1\"",
+                "10.0.0.1:9",
+                KeepingRole::Cached,
+                WriteRole::Propose,
+            )),
             Arc::new(Unregistered {
                 id: "row\u{1}".into(),
                 label: "ünïcode \\ tab\t".into(),

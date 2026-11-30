@@ -68,7 +68,7 @@ mod tests_context {
             },
             Arc::new(Policy),
         );
-        let request = crate::request::RequestContext::from_client(
+        let request = crate::request::RequestContext::from_node(
             "transaction".into(),
             "socket-id".into(),
             uuid::Uuid::nil(),

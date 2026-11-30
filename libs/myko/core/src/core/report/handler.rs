@@ -235,7 +235,7 @@ impl Replaying for ReportContext {}
 pub trait ReportHandler: Sized {
     /// Select cache partitioning for this report.
     ///
-    /// Override this with [`RequestCacheScope::PerClient`] when `compute`
+    /// Override this with [`RequestCacheScope::PerNode`] when `compute`
     /// reads request-scoped caller identity. The default preserves shared
     /// materialization for context-free reports.
     #[must_use]

@@ -126,7 +126,7 @@ impl Fixture {
         );
         ReportContext::new(
             Arc::new(
-                RequestContext::from_client("tx".into(), "client".into(), self.context.host_id)
+                RequestContext::from_node("tx".into(), "client".into(), self.context.host_id)
                     .with_auth(Some(auth)),
             ),
             self.context.clone(),
@@ -322,7 +322,7 @@ fn custom_policy_reports_unsupported_without_dumping_a_fictional_policy() -> Tes
     let auth = AuthSession::new(Fixture::identity("custom"), Arc::new(CustomAuthorizer));
     let context = ReportContext::new(
         Arc::new(
-            RequestContext::from_client(
+            RequestContext::from_node(
                 "custom-tx".into(),
                 "custom-client".into(),
                 server.ctx().host_id,
@@ -336,11 +336,11 @@ fn custom_policy_reports_unsupported_without_dumping_a_fictional_policy() -> Tes
     assert!(structure.document.is_none() && structure.entities.is_empty());
     assert_eq!(
         GetPermissionStructure::request_cache_scope(),
-        RequestCacheScope::PerClient
+        RequestCacheScope::PerNode
     );
     assert_eq!(
         InspectPermissionPrincipal::request_cache_scope(),
-        RequestCacheScope::PerClient
+        RequestCacheScope::PerNode
     );
     Ok(())
 }
@@ -497,7 +497,7 @@ fn edit_capabilities_intersect_custom_authorizer_and_current_local_grants() -> T
     )?;
     fixture.permissions.refresh()?;
     let auth = AuthSession::new(Fixture::identity("viewer"), Arc::new(CustomAuthorizer));
-    let request = RequestContext::from_client(
+    let request = RequestContext::from_node(
         "viewer-tx".into(),
         "viewer-client".into(),
         fixture.context.host_id,
@@ -535,7 +535,7 @@ async fn refresh_to(fixture: &Fixture, revision: u64) -> TestResult {
 fn live_inspection_context(fixture: &Fixture, session: AuthSession) -> ReportContext {
     ReportContext::new(
         Arc::new(
-            RequestContext::from_client(
+            RequestContext::from_node(
                 "live-inspection".into(),
                 "client".into(),
                 fixture.context.host_id,

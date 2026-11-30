@@ -4,9 +4,9 @@ use std::{
 };
 
 use myko::{
-    entities::server::{GetAllServers, ServerId},
+    entities::node::{GetAllNodePresences, NodeKey},
     item::AnyItem,
-    relationship::iter_server_owned_registrations,
+    relationship::iter_node_owned_registrations,
     server::MykoServerContext,
 };
 
@@ -29,32 +29,35 @@ fn rows_by_context(
         .collect()
 }
 
-pub struct ServerOwnershipManager;
+pub struct NodeOwnershipManager;
 
-impl ServerOwnershipManager {
-    /// Get IDs of all currently live servers.
-    fn live_server_ids(ctx: &MykoServerContext) -> Result<Vec<ServerId>, String> {
+impl NodeOwnershipManager {
+    /// Keys of the nodes that can own rows: those that wrote their own
+    /// presence. A connected node's presence is written by its host, and a
+    /// node that only proposes owns nothing.
+    fn live_node_keys(ctx: &MykoServerContext) -> Result<Vec<NodeKey>, String> {
         use hyphae::{Gettable, Materialize};
         let req = ctx.new_server_transaction();
         Ok(ctx
-            .query_map(GetAllServers {}, req)?
+            .query_map(GetAllNodePresences {}, req)?
             .items()
             .materialize()
             .get()
             .iter()
-            .map(|s| s.id.clone())
+            .filter(|presence| presence.is_own())
+            .map(|presence| presence.node_id.clone())
             .collect())
     }
 
-    /// Count how many `server_owned` items each server currently owns
-    /// across ALL registered #[`server_owned`] types.
+    /// Count how many `node_owned` items each node currently owns
+    /// across ALL registered #[`node_owned`] types.
     fn count_distribution(ctx: &MykoServerContext) -> HashMap<Arc<str>, usize> {
         let mut counts: HashMap<Arc<str>, usize> = HashMap::new();
 
-        for reg in iter_server_owned_registrations() {
+        for reg in iter_node_owned_registrations() {
             for (_, rows) in rows_by_context(ctx, reg.entity_type) {
                 for item in rows {
-                    if let Some(owner) = item.server_owner() {
+                    if let Some(owner) = item.node_owner() {
                         let count = counts.entry(Arc::from(owner)).or_default();
                         *count = count.saturating_add(1);
                     }
@@ -64,22 +67,22 @@ impl ServerOwnershipManager {
         counts
     }
 
-    /// Pick the server with the lowest item count from the given set.
-    fn least_loaded(live_ids: &[ServerId], counts: &HashMap<Arc<str>, usize>) -> Option<ServerId> {
+    /// Pick the node with the lowest item count from the given set.
+    fn least_loaded(live_ids: &[NodeKey], counts: &HashMap<Arc<str>, usize>) -> Option<NodeKey> {
         live_ids
             .iter()
             .min_by_key(|id| counts.get(id.0.as_ref()).copied().unwrap_or(0))
             .cloned()
     }
 
-    /// Scan all `server_owned` items and reassign any referencing dead/empty servers.
+    /// Scan all `node_owned` items and reassign any whose owner has no presence.
     /// # Errors
     ///
     /// Returns an error when an orphaned entity cannot be claimed.
     pub fn claim_orphaned(ctx: &MykoServerContext) -> Result<(), String> {
-        let live_ids = Self::live_server_ids(ctx)?;
+        let live_ids = Self::live_node_keys(ctx)?;
         if live_ids.is_empty() {
-            tracing::warn!("[ServerOwnership] No live servers found, skipping orphan claim");
+            tracing::warn!("[NodeOwnership] No node has presence, skipping orphan claim");
             return Ok(());
         }
 
@@ -89,10 +92,10 @@ impl ServerOwnershipManager {
 
         let mut reassigned = 0usize;
 
-        for reg in iter_server_owned_registrations() {
+        for reg in iter_node_owned_registrations() {
             for (holder, items) in rows_by_context(ctx, reg.entity_type) {
                 for item in &items {
-                    let current_owner = item.server_owner().unwrap_or("");
+                    let current_owner = item.node_owner().unwrap_or("");
 
                     if !current_owner.is_empty() && live_set.contains(current_owner) {
                         continue; // healthy
@@ -102,8 +105,8 @@ impl ServerOwnershipManager {
                         continue;
                     };
 
-                    if let Some(patched) = item.bake_server_owner(&new_owner.0) {
-                        // Server-ownership rebakes are Local (per the event-bus design):
+                    if let Some(patched) = item.bake_node_owner(&new_owner.0) {
+                        // Ownership rebakes are Local (per the event-bus design):
                         // re-emit the item normally rather than suppressing relationships.
                         holder.set_dyn(patched).map_err(|error| error.to_string())?;
                         let count = counts.entry(new_owner.0.clone()).or_default();
@@ -116,35 +119,45 @@ impl ServerOwnershipManager {
 
         if reassigned > 0 {
             tracing::info!(
-                "[ServerOwnership] Reassigned {} orphaned item(s)",
+                "[NodeOwnership] Reassigned {} orphaned item(s)",
                 reassigned
             );
         }
         Ok(())
     }
 
-    /// Watch for Server entity removals and redistribute orphaned items.
+    /// Watch for a node's presence going and redistribute the items it owned.
     /// Returns a `SubscriptionGuard` that must be kept alive.
     ///
     /// # Errors
     ///
-    /// Returns an error when the server query subscription cannot be built.
+    /// Returns an error when the presence query subscription cannot be built.
     pub fn watch_peer_deaths(ctx: &MykoServerContext) -> Result<hyphae::SubscriptionGuard, String> {
         use hyphae::{Gettable, Materialize, Signal, Watchable};
 
         let req = ctx.new_server_transaction();
-        let servers_cell = ctx.query_map(GetAllServers {}, req)?.items().materialize();
+        let presences_cell = ctx
+            .query_map(GetAllNodePresences {}, req)?
+            .items()
+            .materialize();
+        let own_keys = |presences: &[Arc<myko::entities::node::NodePresence>]| {
+            presences
+                .iter()
+                .filter(|presence| presence.is_own())
+                .map(|presence| presence.node_id.0.clone())
+                .collect::<HashSet<Arc<str>>>()
+        };
 
         let prev_ids: std::sync::Mutex<HashSet<Arc<str>>> =
-            std::sync::Mutex::new(servers_cell.get().iter().map(|s| s.id.0.clone()).collect());
+            std::sync::Mutex::new(own_keys(&presences_cell.get()));
 
         let ctx = ctx.clone();
-        Ok(servers_cell.subscribe(move |signal| {
-            let Signal::Value(servers) = signal else {
+        Ok(presences_cell.subscribe(move |signal| {
+            let Signal::Value(presences) = signal else {
                 return;
             };
 
-            let current_ids: HashSet<Arc<str>> = servers.iter().map(|s| s.id.0.clone()).collect();
+            let current_ids = own_keys(presences);
 
             let mut prev = prev_ids
                 .lock()
@@ -159,13 +172,13 @@ impl ServerOwnershipManager {
 
             for id in &removed {
                 tracing::warn!(
-                    "[ServerOwnership] Server {} left cluster, redistributing",
+                    "[NodeOwnership] Node {} has no presence, redistributing",
                     id
                 );
             }
 
             if let Err(e) = Self::claim_orphaned(&ctx) {
-                tracing::error!("[ServerOwnership] Failed to redistribute: {}", e);
+                tracing::error!("[NodeOwnership] Failed to redistribute: {}", e);
             }
         }))
     }

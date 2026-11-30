@@ -43,6 +43,7 @@ confique.workspace = true
 
 # Misc
 uuid.workspace = true
+gethostname = "1.1.0"
 chrono.workspace = true
 tracing.workspace = true
 hyphae.workspace = true

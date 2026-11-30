@@ -1898,14 +1898,9 @@ mod belongs_to_source_index_tests {
     fn live_bucket_replays_queued_write_during_reconciliation() {
         let (done, completed) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            use crate::entities::client::{Client, ClientQuery};
+            use crate::entities::node::{KeepingRole, Node, NodeQuery, WriteRole};
             let make_client = |id: &str| -> AnyItemArc {
-                Arc::new(Client {
-                    id: id.into(),
-                    server_id: "server".into(),
-                    address: None,
-                    windback: None,
-                })
+                Arc::new(Node::new(id, id, KeepingRole::Cached, WriteRole::Propose))
             };
             let bucket = AnyItemMap::new();
             bucket.insert("first".into(), make_client("first"));
@@ -1921,7 +1916,7 @@ mod belongs_to_source_index_tests {
             let synchronization = Arc::new(LiveQuerySynchronization::default());
             let filter = Arc::new(Mutex::new(LiveFilterGeneration {
                 generation: 0,
-                filter: ClientQuery::default(),
+                filter: NodeQuery::default(),
             }));
             let _reconciliation = synchronization.reconciliation_gate.lock();
             let _guard = bucket.subscribe_diffs(build_live_diff_callback(

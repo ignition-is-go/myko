@@ -29,13 +29,13 @@ import {
 } from 'rxjs'
 import { v4 as uuid } from 'uuid'
 import {
-  GetPeerServers,
+  GetPeerPresences,
   type JsonValue,
   type MEvent,
   MykoEvent,
   type MykoMessage,
+  type NodePresence,
   type PingData,
-  type Server,
   type WrappedItem,
   type WrappedQuery,
   type WrappedReport,
@@ -664,7 +664,7 @@ export class MykoClient {
   // Peer Discovery
   // ─────────────────────────────────────────────────────────────────────────────
 
-  /** Enable automatic peer discovery via GetPeerServers query */
+  /** Enable automatic peer discovery via GetPeerPresences query */
   enablePeerDiscovery(enabled: boolean, secure = false): void {
     this.peerDiscoveryEnabled = enabled
     this.useSecureWebSocket = secure
@@ -681,19 +681,25 @@ export class MykoClient {
     this.peerDiscoverySubscription?.unsubscribe()
     this.logConnection('peer_discovery_started', {
       secure: this.useSecureWebSocket,
-      via: 'query:GetPeerServers',
+      via: 'query:GetPeerPresences',
     })
 
     this.peerDiscoverySubscription = this.watchQuery(
-      new GetPeerServers({}),
-    ).subscribe((servers: Server[]) => {
-      const addresses = servers.map((s) =>
-        this.useSecureWebSocket
-          ? `wss://${s.address}/myko`
-          : `ws://${s.address}:${s.port}/myko`,
+      new GetPeerPresences({}),
+    ).subscribe((presences: NodePresence[]) => {
+      const addresses = presences.flatMap((presence) =>
+        presence.addresses.flatMap((address) =>
+          'Listener' in address
+            ? [
+                this.useSecureWebSocket
+                  ? `wss://${address.Listener.host}/myko`
+                  : `ws://${address.Listener.host}:${address.Listener.port}/myko`,
+              ]
+            : [],
+        ),
       )
       this.logConnection('peer_discovery_update', {
-        peers: servers.length,
+        peers: presences.length,
         addresses,
       })
       // Discovered peers are ephemeral: if they disconnect, wait for discovery

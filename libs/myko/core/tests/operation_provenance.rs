@@ -1,10 +1,6 @@
 use myko::*;
 use myko::{
     command::CommandContext,
-    entities::{
-        client::Client,
-        server::{Server, ServerId},
-    },
     prelude::*,
     request::RequestContext,
     server::{
@@ -16,6 +12,9 @@ use myko::{
 };
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+use venue::{Seat, Venue, VenueId};
+
+mod venue;
 
 #[derive(Default)]
 struct Recording(Mutex<Vec<EventRecord>>, Mutex<Option<CommandContext>>);
@@ -40,7 +39,7 @@ impl Persister for Recording {
             nested
                 .emit_set(&child("reentrant"))
                 .map_err(|e| PersistError {
-                    entity_type: "Client".into(),
+                    entity_type: "Seat".into(),
                     message: e.message,
                 })?;
         }
@@ -87,28 +86,25 @@ fn setup_with_recording(
     (server, recorder, rx)
 }
 fn context(server: Arc<MykoServerContext>) -> CommandContext {
-    let req = Arc::new(RequestContext::from_client(
+    let req = Arc::new(RequestContext::from_node(
         "caller-chosen-tx".into(),
         "unverified-connection".into(),
         server.host_id,
     ));
     CommandContext::new("EditTree".into(), req, server)
 }
-fn parent() -> Server {
-    Server {
+fn parent() -> Venue {
+    Venue {
         id: "parent".into(),
-        version: "test".into(),
-        address: "test".into(),
-        port: 0,
-        started_at: "test".into(),
+        name: "test".into(),
     }
 }
-fn child(id: &str) -> Client {
-    Client {
+fn child(id: &str) -> Seat {
+    Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from("parent")),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from("parent")),
+        label: None,
+        held_until: None,
     }
 }
 
@@ -307,7 +303,7 @@ fn serialized_dispatch_uses_context_identity_not_wire_transaction() -> anyhow::R
     Ok(())
 }
 
-#[myko_query(Server)]
+#[myko_query(Venue)]
 pub struct TransactionQuery {
     pub expected_tx: String,
 }
@@ -414,12 +410,12 @@ fn sink_only_commands_keep_originating_transaction() -> anyhow::Result<()> {
 pub struct TransactionSaga;
 
 impl myko::saga::SagaHandler for TransactionSaga {
-    type EventItem = Server;
+    type EventItem = Venue;
     type Command = ReadThenWrite;
     const EVENT_TYPE: MEventType = MEventType::SET;
 
     fn handle(
-        _item: Server,
+        _item: Venue,
         _event: MEvent,
         _ctx: Arc<myko::saga::SagaContext>,
     ) -> Option<Self::Command> {

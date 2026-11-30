@@ -16,7 +16,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    entities::{client::Client, server::ServerId},
+    entities::node::{KeepingRole, Node, WriteRole},
     hyphae::{CellImmutable, CellMap, MapDiff},
     prelude::*,
     server::{HandlerRegistry, MykoServerContext, RelationshipManager, persister::PersisterRouter},
@@ -31,11 +31,11 @@ mod views {
     #[allow(clippy::wildcard_imports)]
     use crate::prelude::*;
 
-    use crate::entities::client::{Client, GetAllClients};
+    use crate::entities::node::{GetAllNodes, KeepingRole, Node};
     use crate::hyphae::MapValuesExt;
 
     /// Returns an already-materialized map (the query cache's typed map).
-    #[myko_macros::myko_view(Client)]
+    #[myko_macros::myko_view(Node)]
     pub struct EraseHopMapView {}
 
     impl ViewHandler for EraseHopMapView {
@@ -46,13 +46,13 @@ mod views {
             Self: Send + Sync + 'static,
         {
             Ok(crate::view::LocalView::new(
-                ctx.view_context.query_map_by_str(GetAllClients {})?,
+                ctx.view_context.query_map_by_str(GetAllNodes {})?,
             ))
         }
     }
 
     /// Returns an unmaterialized plan, the common shape of real views.
-    #[myko_macros::myko_view(Client)]
+    #[myko_macros::myko_view(Node)]
     pub struct EraseHopPlanView {}
 
     impl ViewHandler for EraseHopPlanView {
@@ -64,16 +64,16 @@ mod views {
         {
             Ok(crate::view::LocalView::new(
                 ctx.view_context
-                    .query_map_by_str(GetAllClients {})?
+                    .query_map_by_str(GetAllNodes {})?
                     .filter_map_values(|_, client| {
-                        (client.windback.is_none()).then(|| client.clone())
+                        (client.keeping == KeepingRole::Cached).then(|| client.clone())
                     }),
             ))
         }
     }
 
     /// Materializes its own typed map, the shape of a hand-written union.
-    #[myko_macros::myko_view(Client)]
+    #[myko_macros::myko_view(Node)]
     pub struct EraseHopUnionView {}
 
     impl ViewHandler for EraseHopUnionView {
@@ -85,7 +85,7 @@ mod views {
         {
             Ok(crate::view::LocalView::new(
                 ctx.view_context
-                    .query_map_by_str(GetAllClients {})?
+                    .query_map_by_str(GetAllNodes {})?
                     .filter_map_values(|_, client| Some(client.clone()))
                     .materialize(),
             ))
@@ -93,7 +93,7 @@ mod views {
     }
 
     /// Reads `EraseHopPlanView` through `ctx.view`.
-    #[myko_macros::myko_view(Client)]
+    #[myko_macros::myko_view(Node)]
     pub struct EraseHopReaderView {}
 
     impl ViewHandler for EraseHopReaderView {
@@ -113,7 +113,7 @@ mod views {
 
     /// Serves live subscriptions by gating `EraseHopUnionView`, read once
     /// through the shared view cache.
-    #[myko_macros::myko_view(Client)]
+    #[myko_macros::myko_view(Node)]
     pub struct EraseHopGatedView {}
 
     impl ViewHandler for EraseHopGatedView {
@@ -170,28 +170,23 @@ fn make_ctx() -> Arc<MykoServerContext> {
 }
 
 fn request(ctx: &MykoServerContext, tx: &str) -> Arc<crate::request::RequestContext> {
-    Arc::new(crate::request::RequestContext::from_client(
+    Arc::new(crate::request::RequestContext::from_node(
         Arc::from(tx),
         Arc::from("client-1"),
         ctx.host_id,
     ))
 }
 
-fn client(id: &str, server_id: &str, address: Option<&str>) -> Client {
-    Client {
-        id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: address.map(Arc::from),
-        windback: None,
-    }
+fn client(id: &str, address: &str) -> Node {
+    Node::new(id, address, KeepingRole::Cached, WriteRole::Propose)
 }
 
-fn set(ctx: &MykoServerContext, item: &Client, tx: &str) {
+fn set(ctx: &MykoServerContext, item: &Node, tx: &str) {
     let event = MEvent::from_item(item, MEventType::SET, tx);
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
 }
 
-fn del(ctx: &MykoServerContext, item: &Client, tx: &str) {
+fn del(ctx: &MykoServerContext, item: &Node, tx: &str) {
     let event = MEvent::from_item(item, MEventType::DEL, tx);
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
 }
@@ -255,8 +250,8 @@ enum Seen {
 
 fn address(item: &Arc<dyn AnyItem>) -> Option<String> {
     item.as_any()
-        .downcast_ref::<Client>()
-        .and_then(|c| c.address.as_deref().map(str::to_owned))
+        .downcast_ref::<Node>()
+        .map(|c| c.name.clone())
 }
 
 fn record(diff: &MapDiff<Arc<str>, Arc<dyn AnyItem>>, out: &mut Vec<Seen>) {
@@ -293,11 +288,11 @@ fn watch(map: &ErasedViewMap) -> (Arc<Mutex<Vec<Seen>>>, crate::hyphae::Subscrip
 
 fn assert_view_contract(ctx: &Arc<MykoServerContext>, map: &ErasedViewMap) {
     let (seen, guard) = watch(map);
-    set(ctx, &client("c2", "s", Some("a2")), "t2");
-    set(ctx, &client("c1", "s", Some("a1b")), "t3");
+    set(ctx, &client("c2", "a2"), "t2");
+    set(ctx, &client("c1", "a1b"), "t3");
     // Same value again: the view must not re-emit it.
-    set(ctx, &client("c1", "s", Some("a1b")), "t4");
-    del(ctx, &client("c2", "s", Some("a2")), "t5");
+    set(ctx, &client("c1", "a1b"), "t4");
+    del(ctx, &client("c2", "a2"), "t5");
     assert_eq!(
         *seen.lock().unwrap(),
         vec![
@@ -321,11 +316,11 @@ fn assert_view_contract(ctx: &Arc<MykoServerContext>, map: &ErasedViewMap) {
 fn map_shaped_view_keeps_its_diff_contract() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     let map = subscribe_ws(&ctx, EraseHopMapView {}, "sub");
     assert_view_contract(&ctx, &map.into());
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     assert_view_contract(&ctx, &subscribe_live(&ctx, EraseHopMapView {}, "sub"));
 }
 
@@ -333,11 +328,11 @@ fn map_shaped_view_keeps_its_diff_contract() {
 fn plan_shaped_view_keeps_its_diff_contract() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     let map = subscribe_ws(&ctx, EraseHopPlanView {}, "sub");
     assert_view_contract(&ctx, &map.into());
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     assert_view_contract(&ctx, &subscribe_live(&ctx, EraseHopPlanView {}, "sub"));
 }
 
@@ -345,11 +340,11 @@ fn plan_shaped_view_keeps_its_diff_contract() {
 fn view_read_through_ctx_view_keeps_its_diff_contract() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     let map = subscribe_ws(&ctx, EraseHopReaderView {}, "sub");
     assert_view_contract(&ctx, &map.into());
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     assert_view_contract(&ctx, &subscribe_live(&ctx, EraseHopReaderView {}, "sub"));
 }
 
@@ -358,7 +353,7 @@ fn union_shaped_view_keeps_its_diff_contract() {
     let _serial = scheduler_test_serial();
     for live in [false, true] {
         let ctx = make_ctx();
-        set(&ctx, &client("c1", "s", Some("a1")), "t1");
+        set(&ctx, &client("c1", "a1"), "t1");
         let map = if live {
             subscribe_live(&ctx, EraseHopUnionView {}, "sub")
         } else {
@@ -373,23 +368,23 @@ fn both_paths_deliver_identical_diff_sequences() {
     let _serial = scheduler_test_serial();
     for union in [false, true] {
         let ctx = make_ctx();
-        set(&ctx, &client("c1", "s", Some("a1")), "t1");
+        set(&ctx, &client("c1", "a1"), "t1");
         let view_paths = if union {
             both_paths(&ctx, EraseHopUnionView {})
         } else {
             both_paths(&ctx, EraseHopMapView {})
         };
         let watched: Vec<_> = view_paths.iter().map(watch).collect();
-        set(&ctx, &client("c2", "s", Some("a2")), "t2");
-        set(&ctx, &client("c1", "s", Some("a1b")), "t3");
-        set(&ctx, &client("c1", "s", Some("a1b")), "t4");
+        set(&ctx, &client("c2", "a2"), "t2");
+        set(&ctx, &client("c1", "a1b"), "t3");
+        set(&ctx, &client("c1", "a1b"), "t4");
         let events = vec![
-            MEvent::from_item(&client("c3", "s", Some("a3")), MEventType::SET, "t5"),
-            MEvent::from_item(&client("c1", "s", Some("a1c")), MEventType::SET, "t5"),
-            MEvent::from_item(&client("c3", "s", Some("a3")), MEventType::DEL, "t5"),
+            MEvent::from_item(&client("c3", "a3"), MEventType::SET, "t5"),
+            MEvent::from_item(&client("c1", "a1c"), MEventType::SET, "t5"),
+            MEvent::from_item(&client("c3", "a3"), MEventType::DEL, "t5"),
         ];
         assert!(ctx.apply_event_batch(events).is_ok());
-        del(&ctx, &client("c2", "s", Some("a2")), "t6");
+        del(&ctx, &client("c2", "a2"), "t6");
         let cell = watched[0].0.lock().unwrap().clone();
         let live = watched[1].0.lock().unwrap().clone();
         assert_eq!(cell, live);
@@ -408,14 +403,14 @@ fn both_paths_deliver_identical_diff_sequences() {
 #[test]
 fn erased_mirror_drops_nothing_the_typed_map_emits() {
     let _serial = scheduler_test_serial();
-    let typed = CellMap::<Arc<str>, Arc<Client>>::new();
+    let typed = CellMap::<Arc<str>, Arc<Node>>::new();
     let mirror: ErasedViewMap = super::cell::materialize_erased_view(typed.clone().lock()).into();
     let direct = ErasedViewMap::from_typed(typed.clone().lock());
     let (mirror_seen, _g1) = watch(&mirror);
     let (direct_seen, _g2) = watch(&direct);
-    let a = Arc::new(client("c1", "s", Some("a")));
-    let b = Arc::new(client("c1", "s", Some("b")));
-    let equal_b = Arc::new(client("c1", "s", Some("b")));
+    let a = Arc::new(client("c1", "a"));
+    let b = Arc::new(client("c1", "b"));
+    let equal_b = Arc::new(client("c1", "b"));
     let k: Arc<str> = "c1".into();
     typed.insert(k.clone(), a.clone());
     typed.insert(k.clone(), b.clone());
@@ -457,7 +452,7 @@ fn batched_changes_reach_subscribers_inside_one_batch() {
     let _serial = scheduler_test_serial();
     for live in [false, true] {
         let ctx = make_ctx();
-        set(&ctx, &client("c1", "s", Some("a1")), "t1");
+        set(&ctx, &client("c1", "a1"), "t1");
         let map: ErasedViewMap = if live {
             subscribe_live(&ctx, EraseHopUnionView {}, "sub")
         } else {
@@ -473,8 +468,8 @@ fn batched_changes_reach_subscribers_inside_one_batch() {
             sink.lock().unwrap().push(n);
         });
         let events = vec![
-            MEvent::from_item(&client("c2", "s", Some("a2")), MEventType::SET, "t2"),
-            MEvent::from_item(&client("c3", "s", Some("a3")), MEventType::SET, "t2"),
+            MEvent::from_item(&client("c2", "a2"), MEventType::SET, "t2"),
+            MEvent::from_item(&client("c3", "a3"), MEventType::SET, "t2"),
         ];
         assert!(ctx.apply_event_batch(events).is_ok());
         let seen = emissions.lock().unwrap().clone();
@@ -492,7 +487,7 @@ fn batched_changes_reach_subscribers_inside_one_batch() {
 fn dropping_the_last_handle_tears_the_view_down() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    set(&ctx, &client("c1", "s", Some("a1")), "t1");
+    set(&ctx, &client("c1", "a1"), "t1");
     let map = subscribe_ws(&ctx, EraseHopPlanView {}, "sub");
     let weak = map.downgrade();
     let (seen, guard) = watch(&map.clone().into());
@@ -502,7 +497,7 @@ fn dropping_the_last_handle_tears_the_view_down() {
         weak.upgrade().is_none(),
         "view map outlived its last handle"
     );
-    set(&ctx, &client("c1", "s", Some("a1c")), "t2");
+    set(&ctx, &client("c1", "a1c"), "t2");
     assert_eq!(seen.lock().unwrap().len(), 1, "no diffs after teardown");
 }
 
@@ -511,7 +506,7 @@ fn dropping_the_last_live_subscription_tears_the_view_down() {
     let _serial = scheduler_test_serial();
     for union in [false, true] {
         let ctx = make_ctx();
-        set(&ctx, &client("c1", "s", Some("a1")), "t1");
+        set(&ctx, &client("c1", "a1"), "t1");
         let map = if union {
             subscribe_live(&ctx, EraseHopUnionView {}, "sub")
         } else {
@@ -521,7 +516,7 @@ fn dropping_the_last_live_subscription_tears_the_view_down() {
         let (late, late_guard) = watch(&map);
         drop(map);
         drop(guard);
-        set(&ctx, &client("c1", "s", Some("a1b")), "t2");
+        set(&ctx, &client("c1", "a1b"), "t2");
         assert_eq!(
             seen.lock().unwrap().len(),
             1,
@@ -533,7 +528,7 @@ fn dropping_the_last_live_subscription_tears_the_view_down() {
             "remaining subscriber still live"
         );
         drop(late_guard);
-        set(&ctx, &client("c1", "s", Some("a1c")), "t3");
+        set(&ctx, &client("c1", "a1c"), "t3");
         assert_eq!(
             late.lock().unwrap().len(),
             2,
@@ -546,13 +541,13 @@ fn dropping_the_last_live_subscription_tears_the_view_down() {
 mod cost {
     use super::views::EraseHopGatedView;
     use super::*;
-    use crate::entities::client::GetAllClients;
+    use crate::entities::node::GetAllNodes;
     use crate::hyphae::profiling::{pass, take_report};
 
     fn fires_for_one_changed_row(ctx: &MykoServerContext, n: usize) -> u64 {
         pass(|| {
             crate::hyphae::batch(|| {
-                set(ctx, &client("c1", "s", Some(&format!("addr-{n}"))), "t");
+                set(ctx, &client("c1", &format!("addr-{n}")), "t");
             });
         });
         take_report().expect("pass report").total_fires()
@@ -567,9 +562,9 @@ mod cost {
         V::Item: serde::de::DeserializeOwned + Clone + std::fmt::Debug + Send + Sync + 'static,
     {
         let ctx = make_ctx();
-        set(&ctx, &client("c1", "s", Some("a0")), "t0");
+        set(&ctx, &client("c1", "a0"), "t0");
         // Keep the query map alive so the baseline includes the query hop.
-        let query = ctx.query_map_by_str(GetAllClients {}, request(&ctx, "base"));
+        let query = ctx.query_map_by_str(GetAllNodes {}, request(&ctx, "base"));
         let _q_guard = query.subscribe_diffs(|_| {});
         fires_for_one_changed_row(&ctx, 1);
         let base = fires_for_one_changed_row(&ctx, 2);

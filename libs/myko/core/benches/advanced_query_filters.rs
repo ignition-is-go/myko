@@ -13,16 +13,19 @@ use std::sync::Arc;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use hyphae::{Cell, CellMutable, Mutable};
 use myko::{
-    entities::{
-        client::{Client, ClientQuery, GetClientsByQuery},
-        server::ServerId,
-    },
     query::IdFilter,
     server::{HandlerRegistry, MykoServerContext, RelationshipManager, persister::PersisterRouter},
     store::StoreRegistry,
     wire::{MEvent, MEventType},
 };
 use uuid::Uuid;
+use venue::{GetSeatsByQuery, Seat, SeatQuery, VenueId};
+
+#[path = "../tests/venue/mod.rs"]
+mod venue;
+
+#[allow(unused_imports, reason = "the item macros in `venue` resolve their paths from this crate's root")]
+use myko::*;
 
 fn make_ctx() -> MykoServerContext {
     MykoServerContext::new(
@@ -40,19 +43,19 @@ fn make_ctx() -> MykoServerContext {
     )
 }
 
-fn insert_client(ctx: &MykoServerContext, id: &str, server_id: &str) {
-    let client = Client {
+fn insert_client(ctx: &MykoServerContext, id: &str, venue_id: &str) {
+    let client = Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from(venue_id)),
+        label: None,
+        held_until: None,
     };
     let event = MEvent::from_item(&client, MEventType::SET, &format!("tx-{id}"));
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
 }
 
 fn request(ctx: &MykoServerContext, tx: &str) -> Arc<myko::request::RequestContext> {
-    Arc::new(myko::request::RequestContext::from_client(
+    Arc::new(myko::request::RequestContext::from_node(
         Arc::from(tx),
         Arc::from("client-1"),
         ctx.host_id,
@@ -70,7 +73,7 @@ fn bench_n_cells_vs_in_filter(c: &mut Criterion) {
     for i in 0..N {
         insert_client(&ctx, &format!("c{i}"), &format!("server-{i}"));
     }
-    let server_ids: Vec<String> = (0..N).map(|i| format!("server-{i}")).collect();
+    let venue_id: Vec<String> = (0..N).map(|i| format!("server-{i}")).collect();
 
     let mut g = c.benchmark_group("n_values_query_construction");
     g.throughput(criterion::Throughput::Elements(
@@ -79,17 +82,17 @@ fn bench_n_cells_vs_in_filter(c: &mut Criterion) {
 
     g.bench_function("n_separate_eq_cells", |b| {
         b.iter(|| {
-            let cells: Vec<_> = server_ids
+            let cells: Vec<_> = venue_id
                 .iter()
                 .enumerate()
                 .map(|(i, sid)| {
-                    let filter = ClientQuery {
-                        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from(
+                    let filter = SeatQuery {
+                        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from(
                             sid.as_str(),
                         )))),
                         ..Default::default()
                     };
-                    ctx.query_map(GetClientsByQuery(filter), request(&ctx, &format!("tx-{i}")))
+                    ctx.query_map(GetSeatsByQuery(filter), request(&ctx, &format!("tx-{i}")))
                 })
                 .collect();
             std::hint::black_box(cells)
@@ -98,16 +101,16 @@ fn bench_n_cells_vs_in_filter(c: &mut Criterion) {
 
     g.bench_function("one_in_filter_cell", |b| {
         b.iter(|| {
-            let filter = ClientQuery {
-                server_id: Some(IdFilter::In(
-                    server_ids
+            let filter = SeatQuery {
+                venue_id: Some(IdFilter::In(
+                    venue_id
                         .iter()
-                        .map(|s| ServerId::from(Arc::<str>::from(s.as_str())))
+                        .map(|s| VenueId::from(Arc::<str>::from(s.as_str())))
                         .collect(),
                 )),
                 ..Default::default()
             };
-            let cell = ctx.query_map(GetClientsByQuery(filter), request(&ctx, "tx-in"));
+            let cell = ctx.query_map(GetSeatsByQuery(filter), request(&ctx, "tx-in"));
             std::hint::black_box(cell)
         });
     });
@@ -150,18 +153,18 @@ fn bench_filter_change_cost(c: &mut Criterion) {
                     // wrapping query_map in switch_map forces since a
                     // changed filter value is a new cache key every time.
                     counter = counter.saturating_add(1);
-                    let mut ids: Vec<ServerId> = base_ids
+                    let mut ids: Vec<VenueId> = base_ids
                         .iter()
-                        .map(|s| ServerId::from(Arc::<str>::from(s.as_str())))
+                        .map(|s| VenueId::from(Arc::<str>::from(s.as_str())))
                         .collect();
-                    ids.push(ServerId::from(Arc::<str>::from(format!(
+                    ids.push(VenueId::from(Arc::<str>::from(format!(
                         "unique-{counter}"
                     ))));
-                    let filter = ClientQuery {
-                        server_id: Some(IdFilter::In(ids)),
+                    let filter = SeatQuery {
+                        venue_id: Some(IdFilter::In(ids)),
                         ..Default::default()
                     };
-                    let cell = ctx.query_map(GetClientsByQuery(filter), request(&ctx, "tx"));
+                    let cell = ctx.query_map(GetSeatsByQuery(filter), request(&ctx, "tx"));
                     std::hint::black_box(cell)
                 });
             },
@@ -173,11 +176,11 @@ fn bench_filter_change_cost(c: &mut Criterion) {
             |b, &existing| {
                 b.iter_batched(
                     || {
-                        let ids: Vec<ServerId> = (0..existing)
-                            .map(|i| ServerId::from(Arc::<str>::from(format!("server-{i}"))))
+                        let ids: Vec<VenueId> = (0..existing)
+                            .map(|i| VenueId::from(Arc::<str>::from(format!("server-{i}"))))
                             .collect();
-                        let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(ClientQuery {
-                            server_id: Some(IdFilter::In(ids.clone())),
+                        let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(SeatQuery {
+                            venue_id: Some(IdFilter::In(ids.clone())),
                             ..Default::default()
                         });
                         let result = ctx.query_live(filter_cell.clone());
@@ -189,9 +192,9 @@ fn bench_filter_change_cost(c: &mut Criterion) {
                         // already-subscribed buckets must be left alone —
                         // this is the whole point of the incremental-diff
                         // design (see registration.rs's query_live).
-                        ids.push(ServerId::from(Arc::<str>::from("server-new")));
-                        filter_cell.set(ClientQuery {
-                            server_id: Some(IdFilter::In(ids)),
+                        ids.push(VenueId::from(Arc::<str>::from("server-new")));
+                        filter_cell.set(SeatQuery {
+                            venue_id: Some(IdFilter::In(ids)),
                             ..Default::default()
                         });
                         std::hint::black_box(result)

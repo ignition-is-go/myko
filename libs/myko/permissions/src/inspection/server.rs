@@ -69,7 +69,7 @@ fn snapshot(
 impl ReportHandler for GetPermissionStructure {
     type Output = PermissionStructure;
     fn request_cache_scope() -> RequestCacheScope {
-        RequestCacheScope::PerClient
+        RequestCacheScope::PerNode
     }
     fn compute(
         &self,
@@ -165,7 +165,7 @@ impl ReportHandler for GetPermissionStructure {
 impl ReportHandler for InspectPermissionPrincipal {
     type Output = PermissionPrincipalInspection;
     fn request_cache_scope() -> RequestCacheScope {
-        RequestCacheScope::PerClient
+        RequestCacheScope::PerNode
     }
     fn compute(
         &self,

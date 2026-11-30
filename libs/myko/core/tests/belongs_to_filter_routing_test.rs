@@ -1,7 +1,7 @@
-//! End-to-end test: `In` on a real `#[belongs_to]` field (`Client.server_id`
-//! -> `Server`) routes through `BelongsToSourceIndex` and returns correct,
+//! End-to-end test: `In` on a real `#[belongs_to]` field (`Seat.venue_id`
+//! -> `Venue`) routes through `BelongsToSourceIndex` and returns correct,
 //! reactive results — the spec §4 hard requirement, exercised against
-//! production entities rather than the registration.rs-internal test
+//! macro-built entities rather than the registration.rs-internal test
 //! fixtures. Full routing-metrics verification (proving it's index-served,
 //! not a scan) is covered separately alongside the rest of the phase-1
 //! acceptance criteria.
@@ -14,10 +14,6 @@
 use std::sync::Arc;
 
 use myko::{
-    entities::{
-        client::{Client, ClientQuery, GetClientsByIds, GetClientsByQuery},
-        server::ServerId,
-    },
     hyphae::{Gettable, Materialize},
     prelude::AnyItem,
     query::IdFilter,
@@ -26,6 +22,12 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use uuid::Uuid;
+use venue::{GetSeatsByIds, GetSeatsByQuery, Seat, SeatQuery, VenueId};
+
+mod venue;
+
+#[allow(unused_imports, reason = "the item macros in `venue` resolve their paths from this crate's root")]
+use myko::*;
 
 fn make_ctx() -> MykoServerContext {
     MykoServerContext::new(
@@ -43,30 +45,30 @@ fn make_ctx() -> MykoServerContext {
     )
 }
 
-fn insert_client(ctx: &MykoServerContext, id: &str, server_id: &str) {
-    let client = Client {
+fn insert_client(ctx: &MykoServerContext, id: &str, venue_id: &str) {
+    let client = Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from(venue_id)),
+        label: None,
+        held_until: None,
     };
     let event = MEvent::from_item(&client, MEventType::SET, &format!("tx-{id}"));
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
 }
 
-fn delete_client(ctx: &MykoServerContext, id: &str, server_id: &str) {
-    let client = Client {
+fn delete_client(ctx: &MykoServerContext, id: &str, venue_id: &str) {
+    let client = Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from(venue_id)),
+        label: None,
+        held_until: None,
     };
     let event = MEvent::from_item(&client, MEventType::DEL, &format!("tx-delete-{id}"));
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
 }
 
 fn request(ctx: &MykoServerContext, tx: &str) -> Arc<myko::request::RequestContext> {
-    Arc::new(myko::request::RequestContext::from_client(
+    Arc::new(myko::request::RequestContext::from_node(
         Arc::from(tx),
         Arc::from("client-1"),
         ctx.host_id,
@@ -91,15 +93,15 @@ fn in_filter_on_belongs_to_field_returns_the_union() {
     insert_client(&ctx, "c2", "server-B");
     insert_client(&ctx, "c3", "server-C"); // not in the In set
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::In(vec![
-            ServerId::from(Arc::<str>::from("server-A")),
-            ServerId::from(Arc::<str>::from("server-B")),
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![
+            VenueId::from(Arc::<str>::from("server-A")),
+            VenueId::from(Arc::<str>::from("server-B")),
         ])),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     assert_eq!(
         cell.snapshot().len(),
@@ -114,15 +116,15 @@ fn in_filter_on_belongs_to_field_stays_reactive() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::In(vec![
-            ServerId::from(Arc::<str>::from("server-A")),
-            ServerId::from(Arc::<str>::from("server-B")),
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::In(vec![
+            VenueId::from(Arc::<str>::from("server-A")),
+            VenueId::from(Arc::<str>::from("server-B")),
         ])),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     assert_eq!(cell.snapshot().len(), 1);
 
@@ -142,12 +144,12 @@ fn eq_filter_on_belongs_to_field_still_works() {
     insert_client(&ctx, "c1", "server-A");
     insert_client(&ctx, "c2", "server-B");
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-A")))),
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-A")))),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     assert_eq!(cell.snapshot().len(), 1);
 }
@@ -158,16 +160,16 @@ fn retained_filtered_query_items_propagate_deletion() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-A")))),
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-A")))),
         ..Default::default()
     };
     let live_request = request(&ctx, "tx-live-delete");
     let untyped = ctx
-        .query_map_untyped(GetClientsByQuery(filter.clone()), live_request.clone())
+        .query_map_untyped(GetSeatsByQuery(filter.clone()), live_request.clone())
         .expect("untyped client query builds");
     let live = ctx
-        .query_map(GetClientsByQuery(filter.clone()), live_request)
+        .query_map(GetSeatsByQuery(filter.clone()), live_request)
         .expect("typed client query builds");
     let items = live.items().materialize();
     assert_eq!(items.get().len(), 1);
@@ -175,7 +177,7 @@ fn retained_filtered_query_items_propagate_deletion() {
     delete_client(&ctx, "c1", "server-A");
 
     let snapshot = ctx.query_snapshot(
-        GetClientsByQuery(filter),
+        GetSeatsByQuery(filter),
         request(&ctx, "tx-snapshot-delete"),
     );
     assert_eq!(
@@ -204,22 +206,22 @@ fn update_to_non_fk_field_propagates_through_routed_view() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter = ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-A")))),
+    let filter = SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-A")))),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-1"))
         .expect("client query builds");
     let snap = cell.snapshot();
     assert_eq!(snap.len(), 1);
 
-    // Update c1 in place: same server_id (FK unchanged), new address.
-    let updated = Client {
+    // Update c1 in place: same venue_id (FK unchanged), new label.
+    let updated = Seat {
         id: "c1".into(),
-        server_id: ServerId::from(Arc::<str>::from("server-A")),
-        address: Some("10.0.0.9".into()),
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from("server-A")),
+        label: Some("10.0.0.9".into()),
+        held_until: None,
     };
     let event = MEvent::from_item(&updated, MEventType::SET, "tx-upd");
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
@@ -232,13 +234,13 @@ fn update_to_non_fk_field_propagates_through_routed_view() {
         return;
     };
     let any_ref: &dyn std::any::Any = item.as_ref().as_any();
-    let client = any_ref.downcast_ref::<Client>();
-    assert!(client.is_some(), "downcast Client");
+    let client = any_ref.downcast_ref::<Seat>();
+    assert!(client.is_some(), "downcast Seat");
     let Some(client) = client else {
         return;
     };
     assert_eq!(
-        client.address.as_deref(),
+        client.label.as_deref(),
         Some("10.0.0.9"),
         "update to non-FK field must propagate through the routed filtered view"
     );
@@ -249,22 +251,22 @@ fn update_to_non_fk_field_propagates_through_routed_view() {
 /// set, and let secondary pinned fields narrow the id-selected rows.
 #[test]
 fn id_filter_routes_through_per_id_cells_and_stays_reactive() {
-    use myko::entities::client::ClientId;
+    use venue::SeatId;
 
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
     insert_client(&ctx, "c2", "server-B");
 
-    let filter = ClientQuery {
+    let filter = SeatQuery {
         id: Some(IdFilter::In(vec![
-            ClientId::from(Arc::<str>::from("c1")),
-            ClientId::from(Arc::<str>::from("c3")),
+            SeatId::from(Arc::<str>::from("c1")),
+            SeatId::from(Arc::<str>::from("c3")),
         ])),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(filter), request(&ctx, "tx-id-1"))
+        .query_map(GetSeatsByQuery(filter), request(&ctx, "tx-id-1"))
         .expect("id-routed client query builds");
     assert_eq!(cell.snapshot().len(), 1);
 
@@ -276,17 +278,17 @@ fn id_filter_routes_through_per_id_cells_and_stays_reactive() {
     insert_client(&ctx, "c4", "server-A");
     assert_eq!(cell.snapshot().len(), 2);
 
-    // id + belongs_to combined: id wins the route, server_id narrows.
-    let narrowed = ClientQuery {
+    // id + belongs_to combined: id wins the route, venue_id narrows.
+    let narrowed = SeatQuery {
         id: Some(IdFilter::In(vec![
-            ClientId::from(Arc::<str>::from("c1")),
-            ClientId::from(Arc::<str>::from("c2")),
+            SeatId::from(Arc::<str>::from("c1")),
+            SeatId::from(Arc::<str>::from("c2")),
         ])),
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-B")))),
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-B")))),
         ..Default::default()
     };
     let cell = ctx
-        .query_map(GetClientsByQuery(narrowed), request(&ctx, "tx-id-2"))
+        .query_map(GetSeatsByQuery(narrowed), request(&ctx, "tx-id-2"))
         .expect("narrowed client query builds");
     let snap = cell.snapshot();
     assert_eq!(snap.len(), 1);
@@ -308,7 +310,7 @@ fn id_query_concurrent_construction_and_same_id_update_never_strands_old_value()
         let query_thread = std::thread::spawn(move || {
             query_barrier.wait();
             query_ctx.query_map(
-                GetClientsByIds {
+                GetSeatsByIds {
                     ids: vec![query_id.into()],
                 },
                 request(&query_ctx, "tx-race"),
@@ -329,16 +331,16 @@ fn id_query_concurrent_construction_and_same_id_update_never_strands_old_value()
         assert_eq!(
             snapshot
                 .first()
-                .map(|(_, client)| client.server_id.as_ref()),
+                .map(|(_, client)| client.venue_id.as_ref()),
             Some("server-new"),
             "query stranded an old value at iteration {iteration}"
         );
     }
 }
 
-fn snapshot_ids(ctx: &MykoServerContext, filter: ClientQuery) -> Vec<String> {
+fn snapshot_ids(ctx: &MykoServerContext, filter: SeatQuery) -> Vec<String> {
     let mut ids: Vec<String> = ctx
-        .query_snapshot(GetClientsByQuery(filter), request(ctx, "tx-snapshot"))
+        .query_snapshot(GetSeatsByQuery(filter), request(ctx, "tx-snapshot"))
         .iter()
         .map(|client| client.id.to_string())
         .collect();
@@ -346,9 +348,9 @@ fn snapshot_ids(ctx: &MykoServerContext, filter: ClientQuery) -> Vec<String> {
     ids
 }
 
-fn on_server(server_id: &str) -> ClientQuery {
-    ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from(server_id)))),
+fn on_server(venue_id: &str) -> SeatQuery {
+    SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from(venue_id)))),
         ..Default::default()
     }
 }
@@ -365,7 +367,7 @@ fn snapshot_reads_the_rows_its_route_selects() {
     assert_eq!(
         snapshot_ids(
             &ctx,
-            ClientQuery {
+            SeatQuery {
                 id: Some(IdFilter::In(vec![
                     Arc::<str>::from("c2").into(),
                     Arc::<str>::from("c2").into(),
@@ -380,7 +382,7 @@ fn snapshot_reads_the_rows_its_route_selects() {
     assert_eq!(
         snapshot_ids(
             &ctx,
-            ClientQuery {
+            SeatQuery {
                 id: Some(IdFilter::In(vec![
                     Arc::<str>::from("c1").into(),
                     Arc::<str>::from("c2").into(),
@@ -391,13 +393,13 @@ fn snapshot_reads_the_rows_its_route_selects() {
         ["c1"]
     );
     let by_ids = ctx.query_snapshot(
-        GetClientsByIds {
+        GetSeatsByIds {
             ids: vec![Arc::<str>::from("c3").into(), Arc::<str>::from("c1").into()],
         },
         request(&ctx, "tx-by-ids"),
     );
     assert_eq!(by_ids.len(), 2);
-    assert_eq!(snapshot_ids(&ctx, ClientQuery::default()).len(), 3);
+    assert_eq!(snapshot_ids(&ctx, SeatQuery::default()).len(), 3);
 }
 
 #[test]
@@ -428,12 +430,12 @@ fn snapshot_sees_a_write_made_just_before_it() {
     assert_eq!(snapshot_ids(&ctx, on_server("server-A")), ["c1", "c3"]);
 }
 
-fn client_at(id: &str, server_id: &str, address: &str) -> Client {
-    Client {
+fn client_at(id: &str, venue_id: &str, label: &str) -> Seat {
+    Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: Some(address.into()),
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from(venue_id)),
+        label: Some(label.into()),
+        held_until: None,
     }
 }
 
@@ -444,38 +446,38 @@ fn client_at(id: &str, server_id: &str, address: &str) -> Client {
 fn a_residual_field_change_moves_a_row_in_and_out_of_a_routed_query() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    let filter = || ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-A")))),
-        address: Some(myko::query::StringFilter::In(vec!["a".into(), "c".into()])),
+    let filter = || SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-A")))),
+        label: Some(myko::query::StringFilter::In(vec!["a".into(), "c".into()])),
         ..Default::default()
     };
     let live = ctx
-        .query_map_untyped(GetClientsByQuery(filter()), request(&ctx, "tx-live"))
+        .query_map_untyped(GetSeatsByQuery(filter()), request(&ctx, "tx-live"))
         .expect("client query builds");
     let address_of = |rows: &[(Arc<str>, Arc<dyn AnyItem>)]| -> Vec<String> {
         rows.iter()
-            .filter_map(|(_, row)| row.as_any().downcast_ref::<Client>())
-            .filter_map(|client| client.address.as_deref().map(str::to_owned))
+            .filter_map(|(_, row)| row.as_any().downcast_ref::<Seat>())
+            .filter_map(|client| client.label.as_deref().map(str::to_owned))
             .collect()
     };
     let snapshot = || -> Vec<String> {
-        ctx.query_snapshot(GetClientsByQuery(filter()), request(&ctx, "tx-snap"))
+        ctx.query_snapshot(GetSeatsByQuery(filter()), request(&ctx, "tx-snap"))
             .iter()
-            .filter_map(|client| client.address.as_deref().map(str::to_owned))
+            .filter_map(|client| client.label.as_deref().map(str::to_owned))
             .collect()
     };
-    for (address, expected) in [
+    for (label, expected) in [
         ("a", vec!["a"]),
         ("b", vec![]),
         ("a", vec!["a"]),
         ("c", vec!["c"]),
     ] {
-        assert!(ctx.set(&client_at("c1", "server-A", address)).is_ok());
+        assert!(ctx.set(&client_at("c1", "server-A", label)).is_ok());
         assert_eq!(
             address_of(&live.snapshot()),
             expected,
-            "live, address {address}"
+            "live, label {label}"
         );
-        assert_eq!(snapshot(), expected, "snapshot, address {address}");
+        assert_eq!(snapshot(), expected, "snapshot, label {label}");
     }
 }

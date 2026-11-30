@@ -73,13 +73,13 @@ inventory::collect!(ReportRegistration);
 pub struct ReportRegistration {
     #[cfg(feature = "schema")]
     pub payload_schema: Option<fn() -> crate::schema::HandlerPayloadSchema>,
-    /// Report identifier (e.g., "`ServerStats`")
+    /// Report identifier (e.g., "`LocalNodeStats`")
     pub report_id: &'static str,
     /// Typed service owner used by application activation.
     pub service_id: Option<crate::ServiceTypeId>,
     /// Crate where this report is defined (for `type_gen` filtering)
     pub crate_name: &'static str,
-    /// Output type name (e.g., "`ServerStatsOutput`")
+    /// Output type name (e.g., "`LocalNodeStatsOutput`")
     pub output_type: &'static str,
     /// Crate where the output type is defined
     pub output_type_crate: &'static str,

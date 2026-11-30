@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
+mod venue;
+
+#[allow(unused_imports, reason = "the item macros in `venue` resolve their paths from this crate's root")]
+use myko::*;
+
 use myko::{
-    entities::{
-        client::{Client, ClientQuery},
-        server::ServerId,
-    },
     hyphae::{Cell, CellMutable, MapExt, Materialize, Mutable},
     query::IdFilter,
     server::{HandlerRegistry, MykoServerContext, RelationshipManager, persister::PersisterRouter},
@@ -16,6 +17,7 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use uuid::Uuid;
+use venue::{Seat, SeatQuery, VenueId};
 
 fn scheduler_test_serial() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -39,30 +41,30 @@ fn make_ctx() -> MykoServerContext {
     )
 }
 
-fn insert_client(ctx: &MykoServerContext, id: &str, server_id: &str) {
-    let client = Client {
+fn insert_client(ctx: &MykoServerContext, id: &str, venue_id: &str) {
+    let client = Seat {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server_id)),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from(venue_id)),
+        label: None,
+        held_until: None,
     };
     let event = MEvent::from_item(&client, MEventType::SET, &format!("tx-{id}"));
     assert!(ctx.apply_event_batch(vec![event]).is_ok());
 }
 
-fn eq_filter(server_id: &str) -> ClientQuery {
-    ClientQuery {
-        server_id: Some(IdFilter::Eq(ServerId::from(Arc::<str>::from(server_id)))),
+fn eq_filter(venue_id: &str) -> SeatQuery {
+    SeatQuery {
+        venue_id: Some(IdFilter::Eq(VenueId::from(Arc::<str>::from(venue_id)))),
         ..Default::default()
     }
 }
 
-fn in_filter(server_ids: &[&str]) -> ClientQuery {
-    ClientQuery {
-        server_id: Some(IdFilter::In(
-            server_ids
+fn in_filter(venue_id: &[&str]) -> SeatQuery {
+    SeatQuery {
+        venue_id: Some(IdFilter::In(
+            venue_id
                 .iter()
-                .map(|s| ServerId::from(Arc::<str>::from(*s)))
+                .map(|s| VenueId::from(Arc::<str>::from(*s)))
                 .collect(),
         )),
         ..Default::default()
@@ -76,7 +78,7 @@ fn query_live_initial_population_matches_the_starting_filter() {
     insert_client(&ctx, "c1", "server-A");
     insert_client(&ctx, "c2", "server-B");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(eq_filter("server-A"));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(eq_filter("server-A"));
     let result = ctx.query_live(filter_cell);
     assert_eq!(result.snapshot().len(), 1);
 }
@@ -89,7 +91,7 @@ fn query_live_updates_when_the_in_set_grows() {
     insert_client(&ctx, "c2", "server-B");
     insert_client(&ctx, "c3", "server-C");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(in_filter(&["server-A"]));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(in_filter(&["server-A"]));
     let result = ctx.query_live(filter_cell.clone());
     assert_eq!(result.snapshot().len(), 1);
 
@@ -111,7 +113,7 @@ fn query_live_updates_when_the_in_set_shrinks() {
     insert_client(&ctx, "c1", "server-A");
     insert_client(&ctx, "c2", "server-B");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> =
+    let filter_cell: Cell<SeatQuery, CellMutable> =
         Cell::new(in_filter(&["server-A", "server-B"]));
     let result = ctx.query_live(filter_cell.clone());
     assert_eq!(result.snapshot().len(), 2);
@@ -130,7 +132,7 @@ fn query_live_still_tracks_store_writes_after_a_filter_change() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> =
+    let filter_cell: Cell<SeatQuery, CellMutable> =
         Cell::new(in_filter(&["server-A", "server-B"]));
     let result = ctx.query_live(filter_cell.clone());
     assert_eq!(result.snapshot().len(), 1);
@@ -153,22 +155,22 @@ fn query_live_still_tracks_store_writes_after_a_filter_change() {
 fn query_live_range_filter_change_reevaluates_correctly() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    // No belongs_to field pinned here — Client's only belongs_to field is
-    // server_id; use a non-indexed field (windback, a plain Option<Arc<str>>)
+    // No belongs_to field pinned here — Seat's only belongs_to field is
+    // venue_id; use a non-indexed field (held_until, a plain Option<Arc<str>>)
     // to exercise the scan-mode path with a changing predicate.
-    let client_a = Client {
+    let client_a = Seat {
         id: "c1".into(),
-        server_id: ServerId::from(Arc::<str>::from("server-A")),
-        address: None,
-        windback: Some(Arc::from("2026-01-01T00:00:00Z")),
+        venue_id: VenueId::from(Arc::<str>::from("server-A")),
+        label: None,
+        held_until: Some(Arc::from("2026-01-01T00:00:00Z")),
     };
     assert!(
         ctx.apply_event_batch(vec![MEvent::from_item(&client_a, MEventType::SET, "tx-1")])
             .is_ok()
     );
 
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(ClientQuery {
-        windback: Some(myko::query::StringFilter::Eq(Arc::from(
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(SeatQuery {
+        held_until: Some(myko::query::StringFilter::Eq(Arc::from(
             "2026-01-01T00:00:00Z",
         ))),
         ..Default::default()
@@ -178,8 +180,8 @@ fn query_live_range_filter_change_reevaluates_correctly() {
 
     // Change to a non-matching value — scan mode must re-evaluate and
     // retract, even though nothing about the store changed.
-    filter_cell.set(ClientQuery {
-        windback: Some(myko::query::StringFilter::Eq(Arc::from("nope"))),
+    filter_cell.set(SeatQuery {
+        held_until: Some(myko::query::StringFilter::Eq(Arc::from("nope"))),
         ..Default::default()
     });
     assert_eq!(
@@ -189,8 +191,8 @@ fn query_live_range_filter_change_reevaluates_correctly() {
     );
 
     // Change back to a matching value.
-    filter_cell.set(ClientQuery {
-        windback: Some(myko::query::StringFilter::Eq(Arc::from(
+    filter_cell.set(SeatQuery {
+        held_until: Some(myko::query::StringFilter::Eq(Arc::from(
             "2026-01-01T00:00:00Z",
         ))),
         ..Default::default()
@@ -206,7 +208,7 @@ fn query_live_downstream_state_survives_a_filter_change() {
     let ctx = make_ctx();
     insert_client(&ctx, "c1", "server-A");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(in_filter(&["server-A"]));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(in_filter(&["server-A"]));
     let result = ctx.query_live(filter_cell.clone());
 
     // A stateful counter downstream of query_live's result — incremented
@@ -248,17 +250,17 @@ fn query_live_downstream_state_survives_a_filter_change() {
 fn query_live_transitions_between_indexed_and_scan_mode() {
     let _serial = scheduler_test_serial();
     let ctx = make_ctx();
-    let client_a = Client {
+    let client_a = Seat {
         id: "c1".into(),
-        server_id: ServerId::from(Arc::<str>::from("server-A")),
-        address: None,
-        windback: Some(Arc::from("2026-01-01T00:00:00Z")),
+        venue_id: VenueId::from(Arc::<str>::from("server-A")),
+        label: None,
+        held_until: Some(Arc::from("2026-01-01T00:00:00Z")),
     };
-    let client_b = Client {
+    let client_b = Seat {
         id: "c2".into(),
-        server_id: ServerId::from(Arc::<str>::from("server-B")),
-        address: None,
-        windback: None,
+        venue_id: VenueId::from(Arc::<str>::from("server-B")),
+        label: None,
+        held_until: None,
     };
     assert!(
         ctx.apply_event_batch(vec![
@@ -269,15 +271,15 @@ fn query_live_transitions_between_indexed_and_scan_mode() {
     );
 
     // Start indexed (belongs_to field pinned).
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(eq_filter("server-A"));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(eq_filter("server-A"));
     let result = ctx.query_live(filter_cell.clone());
     assert_eq!(result.snapshot().len(), 1);
 
     // Switch to scan mode (no belongs_to field pinned — only a non-indexed
     // field) — must tear down the indexed bucket subscription cleanly and
     // re-evaluate via the whole-store scan path.
-    filter_cell.set(ClientQuery {
-        windback: Some(myko::query::StringFilter::Eq(Arc::from(
+    filter_cell.set(SeatQuery {
+        held_until: Some(myko::query::StringFilter::Eq(Arc::from(
             "2026-01-01T00:00:00Z",
         ))),
         ..Default::default()
@@ -285,7 +287,7 @@ fn query_live_transitions_between_indexed_and_scan_mode() {
     assert_eq!(
         result.snapshot().len(),
         1,
-        "switching to scan mode must re-evaluate correctly (client_a matches via windback)"
+        "switching to scan mode must re-evaluate correctly (client_a matches via held_until)"
     );
 
     // Switch back to indexed mode with a different server.
@@ -303,12 +305,12 @@ fn query_live_transitions_between_indexed_and_scan_mode() {
 
 // ─── Primary-key (id) routing ────────────────────────────────────────────
 
-fn id_in_filter(ids: &[&str]) -> ClientQuery {
-    use myko::entities::client::ClientId;
-    ClientQuery {
+fn id_in_filter(ids: &[&str]) -> SeatQuery {
+    use venue::SeatId;
+    SeatQuery {
         id: Some(IdFilter::In(
             ids.iter()
-                .map(|s| ClientId::from(Arc::<str>::from(*s)))
+                .map(|s| SeatId::from(Arc::<str>::from(*s)))
                 .collect(),
         )),
         ..Default::default()
@@ -325,7 +327,7 @@ fn query_live_id_filter_routes_and_tracks_disjoint_swaps() {
     insert_client(&ctx, "c1", "server-A");
     insert_client(&ctx, "c2", "server-B");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(id_in_filter(&["c1", "c3"]));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(id_in_filter(&["c1", "c3"]));
     let result = ctx.query_live(filter_cell.clone());
     // c1 exists and is pinned; c3 doesn't exist yet; c2 is out of set.
     assert_eq!(result.snapshot().len(), 1);
@@ -353,7 +355,7 @@ fn query_live_switches_between_id_and_belongs_to_modes() {
     insert_client(&ctx, "c2", "server-A");
     insert_client(&ctx, "c3", "server-B");
 
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(id_in_filter(&["c3"]));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(id_in_filter(&["c3"]));
     let result = ctx.query_live(filter_cell.clone());
     assert_eq!(result.snapshot().len(), 1);
 
@@ -378,8 +380,8 @@ fn query_live_id_route_narrows_by_secondary_fields() {
     insert_client(&ctx, "c2", "server-B");
 
     let mut filter = id_in_filter(&["c1", "c2"]);
-    filter.server_id = Some(IdFilter::Eq(ServerId::from(Arc::<str>::from("server-B"))));
-    let filter_cell: Cell<ClientQuery, CellMutable> = Cell::new(filter);
+    filter.venue_id = Some(IdFilter::Eq(VenueId::from(Arc::<str>::from("server-B"))));
+    let filter_cell: Cell<SeatQuery, CellMutable> = Cell::new(filter);
     let result = ctx.query_live(filter_cell);
     let snap = result.snapshot();
     assert_eq!(snap.len(), 1);

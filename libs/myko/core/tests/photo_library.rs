@@ -46,7 +46,7 @@ fn server() -> Arc<MykoServerContext> {
 }
 
 fn context(server: &Arc<MykoServerContext>) -> CommandContext {
-    let req = Arc::new(RequestContext::from_client(
+    let req = Arc::new(RequestContext::from_node(
         "library-edit".into(),
         "library-client".into(),
         server.host_id,

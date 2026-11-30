@@ -126,7 +126,7 @@ fn disabled_services_and_unowned_handlers_cannot_supply_execution_schema_evidenc
     }
     // Legacy global handlers remain callable locally, but lack service-owned contracts.
     let global = registry
-        .view(None, "ConnectedClients")
+        .view(None, "ConnectedNodes")
         .ok_or("missing global view")?;
     if global.service_id.is_some() || global.payload_schema.is_some() {
         return Err("unowned handler supplied service schema evidence".into());

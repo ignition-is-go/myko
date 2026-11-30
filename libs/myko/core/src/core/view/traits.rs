@@ -234,7 +234,7 @@ impl<TView: ViewItemType> ViewBuildArgs<TView> {
 pub trait ViewHandler: ViewItemType + Sized {
     /// Select cache partitioning for this view.
     ///
-    /// Override this with [`RequestCacheScope::PerClient`] when `build_cell`
+    /// Override this with [`RequestCacheScope::PerNode`] when `build_cell`
     /// reads request-scoped caller identity. The default preserves shared
     /// materialization for context-free views.
     #[must_use]

@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::{
-    entities::{client::Client, server::ServerId},
+    entities::node::{KeepingRole, Node, WriteRole},
     hyphae::{Cell, CellMap, CellMutable, MapDiff, SubscriptionGuard},
     prelude::*,
     view::ErasedViewMap,
@@ -29,12 +29,12 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn row(id: &str, version: usize) -> Arc<dyn AnyItem> {
-    Arc::new(Client {
-        id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from("s")),
-        address: Some(Arc::from(format!("v{version}"))),
-        windback: None,
-    })
+    Arc::new(Node::new(
+        id,
+        format!("v{version}"),
+        KeepingRole::Cached,
+        WriteRole::Propose,
+    ))
 }
 
 fn put(source: &Source, id: &str, version: usize) {

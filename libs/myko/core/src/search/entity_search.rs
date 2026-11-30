@@ -5,14 +5,14 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use myko::entities::server::Server;
+//! use myko::entities::node::Node;
 //! use myko::search::EntitySearch;
 //!
 //! // Type-safe constructor with default limit (100)
-//! let search = EntitySearch::for_type::<Server>("audio mixer");
+//! let search = EntitySearch::for_type::<Node>("audio mixer");
 //!
 //! // With custom limit
-//! let _search = EntitySearch::for_type_with_limit::<Server>("audio mixer", 50);
+//! let _search = EntitySearch::for_type_with_limit::<Node>("audio mixer", 50);
 //! let _ = search;
 //! ```
 //!
@@ -58,10 +58,10 @@ impl EntitySearch {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use myko::entities::server::Server;
+    /// use myko::entities::node::Node;
     /// use myko::search::EntitySearch;
     ///
-    /// let search = EntitySearch::for_type::<Server>("audio mixer");
+    /// let search = EntitySearch::for_type::<Node>("audio mixer");
     /// let _ = search;
     /// ```
     #[must_use]
@@ -74,10 +74,10 @@ impl EntitySearch {
     /// # Example
     ///
     /// ```rust,no_run
-    /// use myko::entities::server::Server;
+    /// use myko::entities::node::Node;
     /// use myko::search::EntitySearch;
     ///
-    /// let search = EntitySearch::for_type_with_limit::<Server>("audio mixer", 50);
+    /// let search = EntitySearch::for_type_with_limit::<Node>("audio mixer", 50);
     /// let _ = search;
     /// ```
     #[must_use]

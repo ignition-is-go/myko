@@ -3,7 +3,7 @@ use std::sync::Arc;
 use hyphae::{Cell, CellImmutable, DedupedExt, JoinExt, MapExt, Materialize, PairwiseExt, TapExt};
 use myko::{
     client::{ConnectionStatus, MykoClient},
-    entities::server::{GetConnectedServer, Server},
+    entities::node::{GetLocalNode, NodeKey},
 };
 use tracing::info;
 
@@ -30,20 +30,20 @@ pub(super) enum PeerState {
 /// RAII handle for a peer connection.
 /// Dropping the handle closes the client.
 pub(super) struct PeerConnectionHandle {
-    server_ent: Arc<Server>,
+    node: NodeKey,
     client: Arc<MykoClient>,
     pub(super) signal_state: Cell<PeerState, CellImmutable>,
 }
 
 impl PeerConnectionHandle {
-    pub(super) fn new(server_ent: Arc<Server>) -> Self {
-        let addr = format!("{}:{}", server_ent.address, server_ent.port);
+    pub(super) fn new(node: NodeKey, host: &str, port: u16) -> Self {
+        let addr = format!("{host}:{port}");
 
         let client = MykoClient::new_with_auto_reconnect(false);
         client.set_address(Some(addr));
 
-        let status_log_address = server_ent.address.clone();
-        let status_log_port = server_ent.port;
+        let status_log_address = host.to_owned();
+        let status_log_port = port;
 
         // `pairwise()` is `Empty`-seeded: the first source emission has no
         // prior partner, so the materialized cell starts as `None` and flips
@@ -72,10 +72,10 @@ impl PeerConnectionHandle {
             })
             .materialize();
 
-        let identity_server_id = server_ent.id.clone();
+        let identity_server_id = node.clone();
 
         let identity = client
-            .watch_query(GetConnectedServer {})
+            .watch_query(GetLocalNode {})
             .map(move |servers| {
                 let Some(server) = servers.iter().next() else {
                     return IdentityCycle::Pending;
@@ -89,9 +89,9 @@ impl PeerConnectionHandle {
             })
             .materialize();
 
-        let signal_server_id = server_ent.id.clone();
-        let signal_server_address = server_ent.address.clone();
-        let signal_server_port = server_ent.port;
+        let signal_server_id = node.clone();
+        let signal_server_address = host.to_owned();
+        let signal_server_port = port;
 
         let signal_state = connection_status
             .join(identity)
@@ -114,7 +114,7 @@ impl PeerConnectionHandle {
             .materialize();
 
         Self {
-            server_ent,
+            node,
             client: Arc::new(client),
             signal_state,
         }
@@ -128,7 +128,7 @@ impl PeerConnectionHandle {
 impl std::fmt::Debug for PeerConnectionHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PeerConnectionHandle")
-            .field("server_id", &self.server_ent.id)
+            .field("node", &self.node)
             .finish_non_exhaustive()
     }
 }
@@ -138,7 +138,7 @@ impl Drop for PeerConnectionHandle {
         self.client.close();
         info!(
             "Peer handle dropped: {} (closed peer client)",
-            self.server_ent.id
+            self.node
         );
     }
 }

@@ -237,7 +237,7 @@ async fn missing_credentials_rejected_before_upgrade_for_native_and_mcp() -> Tes
     assert!(
         f.server
             .registry
-            .get_or_create("Client")
+            .get_or_create(<myko::entities::node::Node as myko::item::Eventable>::ENTITY_NAME_STATIC)
             .snapshot()
             .is_empty()
     );
@@ -355,7 +355,7 @@ async fn policy_change_closes_subscription_without_another_identity_provider_cal
         while !f
             .server
             .registry
-            .get_or_create("Client")
+            .get_or_create(<myko::entities::node::Node as myko::item::Eventable>::ENTITY_NAME_STATIC)
             .snapshot()
             .is_empty()
         {

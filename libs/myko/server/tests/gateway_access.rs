@@ -476,7 +476,7 @@ async fn policy_router_owns_connection_lifetime_and_cancellation_cleanup() -> Re
             !connection.is_finished(),
             "route future must own the live connection"
         );
-        assert_eq!(ctx.registry.get_or_create("Client").snapshot().len(), 1);
+        assert_eq!(ctx.registry.get_or_create(<myko::entities::node::Node as myko::item::Eventable>::ENTITY_NAME_STATIC).snapshot().len(), 1);
         assert!(
             LIFETIME_REQUESTS
                 .lock()
@@ -498,7 +498,7 @@ async fn policy_router_owns_connection_lifetime_and_cancellation_cleanup() -> Re
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
                 .any(|request| request.upgrade().is_some())
-                || !ctx.registry.get_or_create("Client").snapshot().is_empty()
+                || !ctx.registry.get_or_create(<myko::entities::node::Node as myko::item::Eventable>::ENTITY_NAME_STATIC).snapshot().is_empty()
             {
                 tokio::task::yield_now().await;
             }

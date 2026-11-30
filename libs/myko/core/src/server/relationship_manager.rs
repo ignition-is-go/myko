@@ -1618,9 +1618,9 @@ impl RelationshipManager {
         _entity_type: &str,
         item: Arc<dyn AnyItem>,
     ) -> Result<(), PersistError> {
-        // If the item has an empty #[server_owned] field, bake in the current server's ID
-        let item = if item.server_owner().is_none() {
-            item.bake_server_owner(&ctx.host_id.to_string())
+        // If the item has an empty #[node_owned] field, bake in the current server's ID
+        let item = if item.node_owner().is_none() {
+            item.bake_node_owner(&ctx.host_id.to_string())
                 .unwrap_or(item)
         } else {
             item
@@ -2148,7 +2148,7 @@ mod ensure_for_cascade_tests {
 
     use uuid::Uuid;
 
-    use self::fixtures::{EnsuredDetail, EnsuredStatus, Node, NodePair, Parent};
+    use self::fixtures::{EnsuredDetail, EnsuredStatus, Vertex, VertexPair, Parent};
     use crate::{
         core::item::AnyItem,
         search::SearchIndex,
@@ -2197,27 +2197,27 @@ mod ensure_for_cascade_tests {
             }
         }
 
-        pub use node::{Node, NodeId};
-        mod node {
+        pub use vertex::{Vertex, VertexId};
+        mod vertex {
             use crate::prelude::*;
 
             #[myko_item]
-            pub struct Node {
+            pub struct Vertex {
                 pub name: String,
             }
         }
 
-        pub use node_pair::NodePair;
-        mod node_pair {
-            use super::{Node, NodeId};
+        pub use vertex_pair::VertexPair;
+        mod vertex_pair {
+            use super::{Vertex, VertexId};
             use crate::prelude::*;
 
             #[myko_item]
-            pub struct NodePair {
-                #[ensure_for(Node)]
-                pub left_id: NodeId,
-                #[ensure_for(Node)]
-                pub right_id: NodeId,
+            pub struct VertexPair {
+                #[ensure_for(Vertex)]
+                pub left_id: VertexId,
+                #[ensure_for(Vertex)]
+                pub right_id: VertexId,
             }
         }
     }
@@ -2284,14 +2284,14 @@ mod ensure_for_cascade_tests {
             .collect()
     }
 
-    fn node_pairs(registry: &StoreRegistry) -> Vec<Arc<NodePair>> {
+    fn node_pairs(registry: &StoreRegistry) -> Vec<Arc<VertexPair>> {
         registry
-            .get("NodePair")
+            .get("VertexPair")
             .map(|store| {
                 store
                     .snapshot()
                     .into_iter()
-                    .filter_map(|(_, item)| item.as_any().downcast_ref::<NodePair>().cloned())
+                    .filter_map(|(_, item)| item.as_any().downcast_ref::<VertexPair>().cloned())
                     .map(Arc::new)
                     .collect()
             })
@@ -2341,7 +2341,7 @@ mod ensure_for_cascade_tests {
     fn repeated_dependency_type_enforces_every_cartesian_axis() {
         let _serial = scheduler_test_serial();
         let (ctx, registry) = make_ctx();
-        let node = |id: &str| Node {
+        let node = |id: &str| Vertex {
             id: id.into(),
             name: id.to_owned(),
         };

@@ -909,7 +909,7 @@ fn mcp_request_context(
     session: Option<&AuthSession>,
 ) -> Arc<RequestContext> {
     let mut request = match session {
-        Some(session) => RequestContext::from_client(tx, Arc::from(session.id()), host_id),
+        Some(session) => RequestContext::from_node(tx, Arc::from(session.id()), host_id),
         None => RequestContext::internal(tx, host_id, "mcp"),
     };
     request.auth = session.cloned();

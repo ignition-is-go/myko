@@ -106,13 +106,13 @@ mod server;
 impl myko::report::ReportHandler for GetPermissionStructure {
     type Output = PermissionStructure;
     fn request_cache_scope() -> myko::request::RequestCacheScope {
-        myko::request::RequestCacheScope::PerClient
+        myko::request::RequestCacheScope::PerNode
     }
 }
 #[cfg(not(all(feature = "server", not(target_arch = "wasm32"))))]
 impl myko::report::ReportHandler for InspectPermissionPrincipal {
     type Output = PermissionPrincipalInspection;
     fn request_cache_scope() -> myko::request::RequestCacheScope {
-        myko::request::RequestCacheScope::PerClient
+        myko::request::RequestCacheScope::PerNode
     }
 }

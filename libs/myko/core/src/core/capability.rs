@@ -69,9 +69,9 @@ pub trait RequestScoped: sealed::Sealed {
     fn tx(&self) -> &str {
         &self.__request().tx
     }
-    /// The client ID, if the request originated from a client.
-    fn client_id(&self) -> Option<&str> {
-        self.__request().client_id.as_deref()
+    /// The key of the connected node that sent the request, if one did.
+    fn node_key(&self) -> Option<&str> {
+        self.__request().node.as_deref()
     }
     /// The host ID of the server handling the request.
     fn host_id(&self) -> Uuid {

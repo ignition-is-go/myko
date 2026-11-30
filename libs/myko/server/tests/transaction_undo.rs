@@ -163,7 +163,7 @@ impl Fixture {
         ))
     }
     fn context(&self, user: &str, tx: &str) -> CommandContext {
-        let req = RequestContext::from_client(
+        let req = RequestContext::from_node(
             tx.into(),
             format!("socket:{user}").into(),
             self.server.host_id,

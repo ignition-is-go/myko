@@ -7,10 +7,7 @@
 use std::{sync::Arc, time::Instant};
 
 use myko::{
-    entities::{
-        client::Client,
-        server::{Server, ServerId},
-    },
+    entities::node::{KeepingRole, Node, NodeKey, NodePresence, WriteRole},
     wire::{MEvent, MEventType},
 };
 use myko_server::MykoServer;
@@ -22,26 +19,27 @@ fn load_an_unpartitioned_snapshot() {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(1_000_000);
-    let server_id = ServerId::from(Arc::<str>::from("bench-server"));
+    let node_id = NodeKey::from(Arc::<str>::from("bench-node"));
     let parent = MEvent::from_item(
-        &Server {
-            id: "bench-server".into(),
-            version: "1".into(),
-            address: "127.0.0.1".into(),
-            port: 1,
-            started_at: "2026-01-01T00:00:00Z".into(),
-        },
+        &Node::new(
+            node_id.clone(),
+            "bench",
+            KeepingRole::Archive,
+            WriteRole::Commit,
+        ),
         MEventType::SET,
         "log",
     );
     let events: Vec<MEvent> = std::iter::once(parent)
         .chain((0..rows).map(|index| {
             MEvent::from_item(
-                &Client {
-                    id: format!("client-{index}").into(),
-                    server_id: server_id.clone(),
-                    address: None,
-                    windback: None,
+                &NodePresence {
+                    id: format!("presence-{index}").into(),
+                    node_id: node_id.clone(),
+                    seen_by: node_id.clone(),
+                    addresses: Vec::new(),
+                    version: None,
+                    started_at: "2026-01-01T00:00:00Z".into(),
                 },
                 MEventType::SET,
                 "log",

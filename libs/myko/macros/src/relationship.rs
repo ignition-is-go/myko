@@ -59,11 +59,11 @@ pub struct DefaultValueInfo {
     pub value_tokens: TokenStream,
 }
 
-/// Information about a `myko_client_id` attribute on a field.
-/// When present, the server will auto-populate this field with the `client_id`
-/// of the WebSocket connection that sent the event.
+/// Information about a `myko_node_key` attribute on a field.
+/// When present, the receiving node fills this field with the key of the
+/// connected node that sent the event.
 #[derive(Debug)]
-pub struct ClientIdFieldInfo {
+pub struct NodeKeyFieldInfo {
     /// Field name in JSON (camelCase)
     pub field_name_json: String,
 }
@@ -85,11 +85,11 @@ pub struct FallbackToIdFieldInfo {
     pub field_name_json: String,
 }
 
-/// Information about a `server_owned` attribute on a field.
-/// When present, the framework auto-manages this `ServerId` field —
-/// populating on creation and redistributing on peer death.
+/// Information about a `node_owned` attribute on a field.
+/// When present, the framework manages this field, the key of the owning node:
+/// filled on creation, and given to another node when the owner's presence goes.
 #[derive(Debug)]
-pub struct ServerOwnedFieldInfo {
+pub struct NodeOwnedFieldInfo {
     /// Field name in Rust (`snake_case`)
     pub field_name: String,
     /// Field name in JSON (camelCase)
@@ -133,12 +133,12 @@ pub fn is_relationship_attr(attr: &Attribute) -> bool {
         || path.is_ident("owns_many")
         || path.is_ident("ensure_for")
         || path.is_ident("default_value")
-        || path.is_ident("myko_client_id")
+        || path.is_ident("myko_node_key")
         || path.is_ident("myko_partition_key")
         || path.is_ident("fallback_to_id")
         || path.is_ident("searchable")
         || path.is_ident("exclude_from_tree")
-        || path.is_ident("server_owned")
+        || path.is_ident("node_owned")
 }
 
 /// Check if a type is Option<T>
@@ -295,27 +295,27 @@ pub fn parse_default_value(field: &Field) -> Option<DefaultValueInfo> {
     None
 }
 
-/// Parse `myko_client_id` attribute from a field.
+/// Parse `myko_node_key` attribute from a field.
 ///
-/// When present, the server will auto-populate this field with the `client_id`
-/// of the WebSocket connection that sent the event.
+/// When present, the receiving node fills this field with the key of the
+/// connected node that sent the event.
 ///
 /// # Example
 ///
 /// ```rust,ignore
 /// #[myko_item]
 /// pub struct Instance {
-///     #[myko_client_id]
-///     pub client_id: Option<String>,
+///     #[myko_node_key]
+///     pub sent_by: Option<String>,
 /// }
 /// ```
-pub fn parse_client_id(field: &Field) -> Option<ClientIdFieldInfo> {
+pub fn parse_node_key(field: &Field) -> Option<NodeKeyFieldInfo> {
     let field_name = field.ident.as_ref()?.to_string();
     let field_name_json = to_camel_case(&field_name);
 
     for attr in &field.attrs {
-        if attr.path().is_ident("myko_client_id") {
-            return Some(ClientIdFieldInfo { field_name_json });
+        if attr.path().is_ident("myko_node_key") {
+            return Some(NodeKeyFieldInfo { field_name_json });
         }
     }
     None
@@ -368,27 +368,27 @@ pub fn parse_fallback_to_id(field: &Field) -> Option<FallbackToIdFieldInfo> {
     None
 }
 
-/// Parse `server_owned` attribute from a field.
+/// Parse `node_owned` attribute from a field.
 ///
-/// When present, the framework auto-manages this `ServerId` field —
-/// populating on creation and redistributing on peer death.
+/// When present, the framework manages this field, the key of the owning node:
+/// filled on creation, and given to another node when the owner's presence goes.
 ///
 /// # Example
 ///
 /// ```rust,ignore
 /// #[myko_item]
 /// pub struct Instance {
-///     #[server_owned]
-///     pub server_id: Option<Arc<str>>,
+///     #[node_owned]
+///     pub owner: Arc<str>,
 /// }
 /// ```
-pub fn parse_server_owned(field: &Field) -> Option<ServerOwnedFieldInfo> {
+pub fn parse_node_owned(field: &Field) -> Option<NodeOwnedFieldInfo> {
     let field_name = field.ident.as_ref()?.to_string();
     let field_name_json = to_camel_case(&field_name);
 
     for attr in &field.attrs {
-        if attr.path().is_ident("server_owned") {
-            return Some(ServerOwnedFieldInfo {
+        if attr.path().is_ident("node_owned") {
+            return Some(NodeOwnedFieldInfo {
                 field_name,
                 field_name_json,
             });
@@ -441,11 +441,11 @@ pub struct RelationshipInfo {
     pub owns_many: Vec<OwnsManyInfo>,
     pub ensure_for_fields: Vec<EnsureForFieldInfo>,
     pub default_values: Vec<DefaultValueInfo>,
-    pub client_id_field: Option<ClientIdFieldInfo>,
+    pub node_key_field: Option<NodeKeyFieldInfo>,
     pub partition_key_field: Option<PartitionKeyFieldInfo>,
     pub fallback_to_id_fields: Vec<FallbackToIdFieldInfo>,
     pub searchable_fields: Vec<SearchableFieldInfo>,
-    pub server_owned_field: Option<ServerOwnedFieldInfo>,
+    pub node_owned_field: Option<NodeOwnedFieldInfo>,
 }
 
 impl RelationshipInfo {
@@ -491,8 +491,8 @@ pub fn collect_relationships(input: &ItemStruct) -> syn::Result<RelationshipInfo
             if let Some(dv) = parse_default_value(field) {
                 info.default_values.push(dv);
             }
-            if let Some(ci) = parse_client_id(field) {
-                info.client_id_field = Some(ci);
+            if let Some(ci) = parse_node_key(field) {
+                info.node_key_field = Some(ci);
             }
             if let Some(pk) = parse_partition_key(field) {
                 if info.partition_key_field.is_some() {
@@ -509,8 +509,8 @@ pub fn collect_relationships(input: &ItemStruct) -> syn::Result<RelationshipInfo
             if let Some(sf) = parse_searchable(field) {
                 info.searchable_fields.push(sf);
             }
-            if let Some(so) = parse_server_owned(field) {
-                info.server_owned_field = Some(so);
+            if let Some(so) = parse_node_owned(field) {
+                info.node_owned_field = Some(so);
             }
         }
     }
@@ -675,11 +675,11 @@ fn generate_marker_registrations(local_type: &str, info: &RelationshipInfo) -> V
     let krate = crate::myko_path();
     let mut registrations = Vec::new();
 
-    if let Some(ci) = &info.client_id_field {
+    if let Some(ci) = &info.node_key_field {
         let field_name_json = &ci.field_name_json;
         registrations.push(quote! {
             #krate::submit! {
-                #krate::relationship::ClientIdRegistration {
+                #krate::relationship::NodeKeyRegistration {
                     entity_type: #local_type,
                     field_name_json: #field_name_json,
                 }
@@ -714,12 +714,12 @@ fn generate_marker_registrations(local_type: &str, info: &RelationshipInfo) -> V
             }
         });
     }
-    if let Some(so) = &info.server_owned_field {
+    if let Some(so) = &info.node_owned_field {
         let field_name_json = &so.field_name_json;
         registrations.push(quote! {
             #[cfg(not(target_arch = "wasm32"))]
             #krate::submit! {
-                #krate::relationship::ServerOwnedRegistration {
+                #krate::relationship::NodeOwnedRegistration {
                     entity_type: #local_type,
                     field_name_json: #field_name_json,
                 }
@@ -794,9 +794,8 @@ fn generate_searchable_impl(local_type: &str, info: &RelationshipInfo) -> TokenS
     }
 }
 
-fn generate_search_report(local_type: &str) -> TokenStream {
+fn generate_search_report(local_type: &str, id_type_ident: &syn::Ident) -> TokenStream {
     let krate = crate::myko_path();
-    let id_type_ident = syn::Ident::new(&format!("{local_type}Id"), proc_macro2::Span::call_site());
     let search_result_ident = syn::Ident::new(
         &format!("Search{local_type}Result"),
         proc_macro2::Span::call_site(),
@@ -852,20 +851,28 @@ fn generate_search_report(local_type: &str) -> TokenStream {
     }
 }
 
-fn generate_search_registrations(local_type: &str, info: &RelationshipInfo) -> Vec<TokenStream> {
+fn generate_search_registrations(
+    local_type: &str,
+    id_type_ident: &syn::Ident,
+    info: &RelationshipInfo,
+) -> Vec<TokenStream> {
     if info.searchable_fields.is_empty() {
         Vec::new()
     } else {
         vec![
             generate_search_registration(local_type, info),
             generate_searchable_impl(local_type, info),
-            generate_search_report(local_type),
+            generate_search_report(local_type, id_type_ident),
         ]
     }
 }
 
 /// Generate relationship registration code.
-pub fn generate_registrations(local_type: &str, info: &RelationshipInfo) -> TokenStream {
+pub fn generate_registrations(
+    local_type: &str,
+    id_type_ident: &syn::Ident,
+    info: &RelationshipInfo,
+) -> TokenStream {
     let mut registrations = generate_belongs_to_registrations(local_type, info);
     let krate = crate::myko_path();
     let mut id_fields = std::collections::BTreeSet::from(["id".to_string()]);
@@ -885,12 +892,12 @@ pub fn generate_registrations(local_type: &str, info: &RelationshipInfo) -> Toke
             .map(|field| field.field_name_json.clone()),
     );
     id_fields.extend(
-        info.client_id_field
+        info.node_key_field
             .iter()
             .map(|field| field.field_name_json.clone()),
     );
     id_fields.extend(
-        info.server_owned_field
+        info.node_owned_field
             .iter()
             .map(|field| field.field_name_json.clone()),
     );
@@ -908,7 +915,7 @@ pub fn generate_registrations(local_type: &str, info: &RelationshipInfo) -> Toke
     registrations.extend(generate_owns_many_registrations(local_type, info));
     registrations.extend(generate_ensure_for_registration(local_type, info));
     registrations.extend(generate_marker_registrations(local_type, info));
-    registrations.extend(generate_search_registrations(local_type, info));
+    registrations.extend(generate_search_registrations(local_type, id_type_ident, info));
 
     quote! {
         #(#registrations)*
@@ -929,7 +936,7 @@ mod tests {
             }
         };
         let info = collect_relationships(&item)?;
-        let tokens = generate_registrations("Example", &info).to_string();
+        let tokens = generate_registrations("Example", &quote::format_ident!("ExampleId"), &info).to_string();
         for name in ["id", "owner", "children", "sessionKey"] {
             if !tokens.contains(&format!("field_name_json : \"{name}\"")) {
                 return Err(syn::Error::new_spanned(

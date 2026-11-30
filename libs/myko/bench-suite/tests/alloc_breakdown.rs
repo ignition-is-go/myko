@@ -439,7 +439,7 @@ fn index_rows(summary: &mut Vec<String>) {
     const STORE_ROWS: usize = 10_000;
     const OTHER_QUERIES: usize = 10_000;
     let bench = Bench::new(Wire::None, 16, 1);
-    let request = Arc::new(RequestContext::from_client(
+    let request = Arc::new(RequestContext::from_node(
         Arc::from("tx-index"),
         Arc::from("client-index"),
         bench.ctx.host_id,
@@ -572,7 +572,7 @@ fn dispatch_command(bench: &Bench, command_id: &str, value: serde_json::Value) {
         .find(|registration| registration.command_id == command_id)
         .unwrap_or_else(|| panic!("command {command_id} is not registered"));
     let executor = (registration.factory)();
-    let request = Arc::new(RequestContext::from_client(
+    let request = Arc::new(RequestContext::from_node(
         Arc::from("tx-command"),
         Arc::from("client-command"),
         bench.ctx.host_id,

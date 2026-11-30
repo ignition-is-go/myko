@@ -28,15 +28,15 @@ pub trait AnyItem: WithId + erased_serde::Serialize + Any + Debug + Send + Sync 
     /// Typed equality across erased items.
     fn equals(&self, other: &dyn AnyItem) -> bool;
 
-    /// Returns the current `#[server_owned]` field value, if this item has one.
-    fn server_owner(&self) -> Option<&str> {
+    /// Returns the current `#[node_owned]` field value, if this item has one.
+    fn node_owner(&self) -> Option<&str> {
         None
     }
 
-    /// Returns a clone of this item with the `#[server_owned]` field set to `server_id`.
-    /// Returns `None` if this item has no `#[server_owned]` field.
-    fn bake_server_owner(&self, server_id: &str) -> Option<Arc<dyn AnyItem>> {
-        let _ = server_id;
+    /// Returns a clone of this item with the `#[node_owned]` field set to `node_key`.
+    /// Returns `None` if this item has no `#[node_owned]` field.
+    fn bake_node_owner(&self, node_key: &str) -> Option<Arc<dyn AnyItem>> {
+        let _ = node_key;
         None
     }
 }

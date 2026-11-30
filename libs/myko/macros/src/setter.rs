@@ -87,9 +87,12 @@ fn to_pascal_case(s: &str) -> String {
 }
 
 /// Generate setter commands for all annotated fields
-pub fn generate_setter_commands(entity_name: &str, setters: &[SetterField]) -> TokenStream {
+pub fn generate_setter_commands(
+    entity_name: &str,
+    id_type_ident: &syn::Ident,
+    setters: &[SetterField],
+) -> TokenStream {
     let entity_ident = format_ident!("{}", entity_name);
-    let id_type_ident = format_ident!("{}Id", entity_name);
     let get_by_id_ident = format_ident!("Get{}ById", entity_name);
     let krate = crate::myko_path();
 

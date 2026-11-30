@@ -3,44 +3,37 @@
 use std::sync::Arc;
 
 use myko::{
-    entities::{
-        client::Client,
-        server::{Server, ServerId},
-    },
+    entities::node::{KeepingRole, Node, NodeKey, NodePresence, WriteRole},
     wire::{MEvent, MEventType},
 };
 use myko_server::MykoServer;
 
-fn client(id: &str, server: &str) -> Client {
-    Client {
+fn presence(id: &str, node: &str) -> NodePresence {
+    NodePresence {
         id: id.into(),
-        server_id: ServerId::from(Arc::<str>::from(server)),
-        address: None,
-        windback: None,
+        node_id: NodeKey::from(Arc::<str>::from(node)),
+        seen_by: NodeKey::from(Arc::<str>::from(node)),
+        addresses: Vec::new(),
+        version: None,
+        started_at: "2026-01-01T00:00:00Z".into(),
     }
 }
 
 #[test]
 fn a_snapshot_lands_in_the_stores_without_the_mutation_pipeline() {
     let server = MykoServer::builder().build();
-    // Relations are established after the load, which removes a client
-    // whose server is absent, so the fixture carries its server.
-    let parent = Server {
-        id: "server-A".into(),
-        version: "1".into(),
-        address: "127.0.0.1".into(),
-        port: 1,
-        started_at: "2026-01-01T00:00:00Z".into(),
-    };
+    // Relations are established after the load, which removes a presence
+    // whose node is absent, so the fixture carries its node.
+    let parent = Node::new("node-A", "A", KeepingRole::Archive, WriteRole::Commit);
     let loaded = server.hydrate_snapshot([
         MEvent::from_item(&parent, MEventType::SET, "tx-0"),
-        MEvent::from_item(&client("c1", "server-A"), MEventType::SET, "tx-1"),
-        MEvent::from_item(&client("c2", "server-A"), MEventType::SET, "tx-2"),
-        MEvent::from_item(&client("gone", "server-A"), MEventType::DEL, "tx-3"),
+        MEvent::from_item(&presence("c1", "node-A"), MEventType::SET, "tx-1"),
+        MEvent::from_item(&presence("c2", "node-A"), MEventType::SET, "tx-2"),
+        MEvent::from_item(&presence("gone", "node-A"), MEventType::DEL, "tx-3"),
     ]);
 
     assert_eq!(loaded.map(|summary| summary.loaded), Ok(3));
-    let store = server.ctx().registry.get_or_create("Client");
+    let store = server.ctx().registry.get_or_create("NodePresence");
     let mut ids: Vec<String> = store
         .snapshot()
         .into_iter()

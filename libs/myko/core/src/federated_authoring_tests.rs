@@ -146,7 +146,7 @@ fn application_activation_filters_the_retained_inventory() {
     assert!(
         application
             .handlers()
-            .query(service, "GetAllServers")
+            .query(service, "GetAllNodes")
             .is_none()
     );
     assert!(

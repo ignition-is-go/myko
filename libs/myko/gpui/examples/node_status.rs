@@ -9,7 +9,7 @@ use gpui::{
     App, Bounds, Context, Entity, SharedString, WindowBounds, WindowOptions, div, prelude::*, px,
     rgb, size,
 };
-use myko::entities::server::{GetConnectedServer, GetPeerServers, Server};
+use myko::entities::node::{GetLocalNode, GetPeerPresences, Node, NodePresence};
 use myko_gpui::{
     CommandSlot, CommandState, CrudCommands, CrudController, CrudRowActions, FineQueryList,
     LoadState, MapEntry, QueryStore, Remote, command, connection_status,
@@ -25,10 +25,10 @@ type PhotoCrud = CrudController<PhotoWithAlbum, AddPhoto, String, Photo, Photo, 
 // NOTE(ts): albums have no rename command, so the rename slot is never configured.
 type AlbumCrud = CrudController<Album, CreateAlbum, (), Album, (), DeleteAlbumResult>;
 
-struct ServerStatus {
+struct NodeStatusWindow {
     connection: Entity<Remote<myko::client::ConnectionStatus>>,
-    connected: Entity<Remote<Vec<Arc<Server>>>>,
-    peers: Entity<Remote<Vec<Arc<Server>>>>,
+    connected: Entity<Remote<Vec<Arc<Node>>>>,
+    peers: Entity<Remote<Vec<Arc<NodePresence>>>>,
     photos: Entity<FineQueryList<PhotoWithAlbum, PhotoRow>>,
     albums: Entity<FineQueryList<Album, AlbumRow>>,
     photo_crud: Entity<PhotoCrud>,
@@ -251,19 +251,28 @@ impl Render for AlbumRow {
     }
 }
 
-fn server_row(server: &Server) -> impl IntoElement {
+fn row(text: String) -> impl IntoElement {
     div()
         .p(px(8.))
         .border_1()
         .border_color(rgb(0x40_40_4a))
         .rounded(px(6.))
-        .child(format!(
-            "{}:{} · version {}",
-            server.address, server.port, server.version
-        ))
+        .child(text)
 }
 
-impl Render for ServerStatus {
+fn node_row(node: &Node) -> impl IntoElement {
+    row(format!("{} · {:?} · {:?}", node.name, node.keeping, node.writing))
+}
+
+fn presence_row(presence: &NodePresence) -> impl IntoElement {
+    let address = presence
+        .listener()
+        .map_or_else(String::new, |(host, port)| format!("{host}:{port}"));
+    let version = presence.version.as_deref().unwrap_or("unknown");
+    row(format!("{address} · version {version}"))
+}
+
+impl Render for NodeStatusWindow {
     fn render(&mut self, _window: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connection = self.connection.read(cx);
         let connected = self.connected.read(cx);
@@ -328,7 +337,7 @@ impl Render for ServerStatus {
                     .value()
                     .into_iter()
                     .flatten()
-                    .map(|server| server_row(server)),
+                    .map(|node| node_row(node)),
             )
             .when(peers.value().is_some_and(Vec::is_empty), |view| {
                 view.child(
@@ -342,7 +351,7 @@ impl Render for ServerStatus {
                     .value()
                     .into_iter()
                     .flatten()
-                    .map(|server| server_row(server)),
+                    .map(|presence| presence_row(presence)),
             )
     }
 }
@@ -433,8 +442,8 @@ fn launch(cx: &mut App) {
         },
         |_window, cx| {
             let connection = connection_status(cx);
-            let connected = live_query(GetConnectedServer {}, cx);
-            let peers = live_query(GetPeerServers {}, cx);
+            let connected = live_query(GetLocalNode {}, cx);
+            let peers = live_query(GetPeerPresences {}, cx);
             let album_store = live_query_store(GetAllAlbums {}, cx);
 
             let photo_crud = photo_crud(album_store.clone(), cx);
@@ -481,7 +490,7 @@ fn launch(cx: &mut App) {
                     observe_crud_store(&photo_crud, &photo_store, cx),
                     observe_crud_store(&album_crud, &album_store, cx),
                 ];
-                ServerStatus {
+                NodeStatusWindow {
                     connection,
                     connected,
                     peers,

@@ -20,6 +20,7 @@ pub struct ItemArgs {
     pub filters: Option<bool>,
     pub deletes: Option<bool>,
     pub type_name: Option<syn::LitStr>,
+    pub id: Option<syn::Ident>,
 }
 
 impl Parse for ItemArgs {
@@ -83,6 +84,12 @@ impl Parse for ItemArgs {
                     return Err(syn::Error::new(ident.span(), "duplicate `type_name`"));
                 }
                 args.type_name = Some(input.parse()?);
+            } else if ident == "id" {
+                input.parse::<Token![=]>()?;
+                if args.id.is_some() {
+                    return Err(syn::Error::new(ident.span(), "duplicate `id`"));
+                }
+                args.id = Some(input.parse()?);
             } else {
                 return Err(syn::Error::new(
                     ident.span(),
@@ -724,7 +731,10 @@ struct PreparedItem {
 fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<PreparedItem> {
     let name = input_struct.ident.clone();
     let name_str = name.to_string();
-    let id_type_ident = format_ident!("{}Id", name_str);
+    let id_type_ident = args
+        .id
+        .clone()
+        .unwrap_or_else(|| format_ident!("{}Id", name_str));
     let ctx = DeriveCtx::new();
     let krate = &ctx.krate;
     let serde_path = &ctx.serde_path;
@@ -994,7 +1004,7 @@ struct ItemExpansion {
     post_deserialize: Option<TokenStream>,
     ingest_registration: Option<TokenStream>,
     item_registration: TokenStream,
-    server_owned_impls: TokenStream,
+    node_owned_impls: TokenStream,
     foreign_key_impls: Vec<TokenStream>,
     federated_item_impls: TokenStream,
     generated_items: Vec<TokenStream>,
@@ -1013,7 +1023,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         post_deserialize,
         ingest_registration,
         item_registration,
-        server_owned_impls,
+        node_owned_impls,
         foreign_key_impls,
         federated_item_impls,
         generated_items,
@@ -1051,7 +1061,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
             fn equals(&self, other: &dyn #krate::prelude::AnyItem) -> bool {
                 other.as_any().downcast_ref::<Self>().is_some_and(|typed| self == typed)
             }
-            #server_owned_impls
+            #node_owned_impls
         }
         impl #krate::prelude::WithId for #name {
             fn id(&self) -> std::sync::Arc<str> { self.id.clone().into() }
@@ -1223,20 +1233,20 @@ fn generate_item_registration(name: &syn::Ident, name_str: &str, krate: &syn::Pa
     }
 }
 
-fn generate_server_owned_impls(
+fn generate_node_owned_impls(
     relationships: &relationship::RelationshipInfo,
     krate: &syn::Path,
 ) -> TokenStream {
-    relationships.server_owned_field.as_ref().map_or_else(|| quote! {}, |field| {
+    relationships.node_owned_field.as_ref().map_or_else(|| quote! {}, |field| {
         let field_ident = format_ident!("{}", field.field_name);
         quote! {
-            fn server_owner(&self) -> Option<&str> {
+            fn node_owner(&self) -> Option<&str> {
                 let owner: &str = &self.#field_ident;
                 (!owner.is_empty()).then_some(owner)
             }
-            fn bake_server_owner(&self, server_id: &str) -> Option<std::sync::Arc<dyn #krate::prelude::AnyItem>> {
+            fn bake_node_owner(&self, node_key: &str) -> Option<std::sync::Arc<dyn #krate::prelude::AnyItem>> {
                 let mut patched = self.clone();
-                patched.#field_ident = server_id.to_string().into();
+                patched.#field_ident = node_key.to_string().into();
                 Some(std::sync::Arc::new(patched))
             }
         }
@@ -1442,14 +1452,14 @@ fn expand_prepared_item(
     let item_registration = generate_item_registration(name, &name_str, krate);
 
     // Generate relationship registrations
-    let relationship_registrations = relationship::generate_registrations(&name_str, &rel_info);
+    let relationship_registrations = relationship::generate_registrations(&name_str, &id_type_ident, &rel_info);
 
     let has_foreign_key_impls = generate_foreign_key_impls(name, &input_struct, &rel_info, krate);
 
     // Generate setter commands for fields with #[myko_rename] or #[myko_setter]
-    let setter_commands = setter::generate_setter_commands(&name_str, &setter_fields);
+    let setter_commands = setter::generate_setter_commands(&name_str, &id_type_ident, &setter_fields);
 
-    let server_owned_impls = generate_server_owned_impls(&rel_info, krate);
+    let node_owned_impls = generate_node_owned_impls(&rel_info, krate);
     let federated_item_impls = generate_federated_item_impls(
         args,
         name,
@@ -1471,7 +1481,7 @@ fn expand_prepared_item(
         post_deserialize: post_deserialize_impl,
         ingest_registration: ingest_buffer_registration,
         item_registration,
-        server_owned_impls,
+        node_owned_impls,
         foreign_key_impls: has_foreign_key_impls,
         federated_item_impls,
         generated_items: vec![

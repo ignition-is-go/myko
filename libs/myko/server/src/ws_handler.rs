@@ -19,7 +19,6 @@ use myko::{
     WS_MAX_FRAME_SIZE_BYTES, WS_MAX_MESSAGE_SIZE_BYTES,
     client::MykoProtocol,
     command::{CommandContext, CommandHandlerRegistration},
-    entities::client::{Client, ClientId},
     query::WindowedQuerySource,
     report::AnyOutput,
     request::RequestContext,
@@ -529,7 +528,6 @@ enum DeferredOutbound {
 
 struct ConnectionGuard {
     ctx: Arc<MykoServerContext>,
-    client_entity: Client,
     client_id: Arc<str>,
     addr: SocketAddr,
     tasks: [tokio::task::JoinHandle<()>; 3],
@@ -543,10 +541,8 @@ impl Drop for ConnectionGuard {
         if let Some(registry) = try_client_registry() {
             registry.unregister(&self.client_id);
         }
-        if let Err(error) = self.ctx.del(&self.client_entity) {
-            tracing::error!("Failed to delete client entity: {error}");
-        }
-        tracing::info!("Client disconnected: {} from {}", self.client_id, self.addr);
+        crate::node_presence::withdraw(&self.ctx, &self.client_id);
+        tracing::info!("Node disconnected: {} from {}", self.client_id, self.addr);
     }
 }
 
@@ -575,21 +571,6 @@ fn legacy_view_cellmap(
 }
 
 impl WsHandler {
-    fn publish_client(ctx: &MykoServerContext, client_id: Arc<str>, addr: SocketAddr) -> Client {
-        let client = Client {
-            id: ClientId(client_id.clone()),
-            server_id: ctx.host_id.to_string().into(),
-            address: Some(Arc::from(addr.to_string())),
-            windback: None,
-        };
-        if let Err(error) = ctx.set(&client) {
-            tracing::error!("Failed to persist client entity: {error}");
-        }
-        tracing::info!("Client connected: {} from {}", client_id, addr);
-        drop(client_id);
-        client
-    }
-
     fn authorize_incoming(
         auth: &AuthSession,
         message: &MykoMessage,
@@ -1796,7 +1777,7 @@ impl WsHandler {
         let command_started_by_tx: SharedTxTimes = Arc::new(Mutex::new(HashMap::new()));
         let outbound_commands_by_tx: SharedOutboundCommands = Arc::new(Mutex::new(HashMap::new()));
         let outbound_commands_by_tx_writer = outbound_commands_by_tx.clone();
-        let client_entity = Self::publish_client(&ctx, client_id.clone(), addr);
+        crate::node_presence::publish_session(&ctx, client_id.clone(), addr);
 
         let write_ctx = ctx.clone();
         let write_client_id = client_id.clone();
@@ -1841,7 +1822,6 @@ impl WsHandler {
         ));
         let _connection = ConnectionGuard {
             ctx: ctx.clone(),
-            client_entity,
             client_id: client_id.clone(),
             addr,
             tasks: [write_task, command_task, query_window_task],
@@ -1915,7 +1895,7 @@ impl WsHandler {
             map.entry(tx_id.clone()).or_insert_with(Instant::now);
         }
         let request = Arc::new(
-            RequestContext::from_client(tx_id.clone(), session.client_id.clone(), ctx.host_id)
+            RequestContext::from_node(tx_id.clone(), session.client_id.clone(), ctx.host_id)
                 .with_auth(message_context.auth.clone()),
         );
         let opening = (&tx_id, &request, &wrapped.query);
@@ -2198,7 +2178,7 @@ impl WsHandler {
             map.entry(tx_id.clone()).or_insert_with(Instant::now);
         }
         let request = Arc::new(
-            RequestContext::from_client(tx_id.clone(), session.client_id.clone(), ctx.host_id)
+            RequestContext::from_node(tx_id.clone(), session.client_id.clone(), ctx.host_id)
                 .with_auth(message_context.auth.clone()),
         );
         let Some(view_data) = ctx
@@ -2606,7 +2586,7 @@ impl WsHandler {
                 match (data.parse)(wrapped.report.clone()) {
                     Ok(report) => {
                         let request = Arc::new(
-                            RequestContext::from_client(
+                            RequestContext::from_node(
                                 tx.clone(),
                                 session.client_id.clone(),
                                 ctx.host_id,
@@ -2830,7 +2810,7 @@ impl WsHandler {
                 let executor = (registration.factory)();
 
                 let req = Arc::new(
-                    RequestContext::from_client(job.tx_id.clone(), client_id.clone(), host_id)
+                    RequestContext::from_node(job.tx_id.clone(), client_id.clone(), host_id)
                         .with_auth(job.auth.clone()),
                 );
                 let cmd_id: Arc<str> = Arc::from(command_id.clone());
@@ -3245,7 +3225,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronous_query_fallback_retires_pending_factory() {
         use myko::{
-            entities::server::{GetAllServers, Server},
+            entities::node::{GetAllNodes, KeepingRole, Node, WriteRole},
             wire::wrap_query,
         };
 
@@ -3273,7 +3253,7 @@ mod tests {
         let context = Arc::new(server.ctx());
         let writer = RecordingSubscriptionWriter::default();
         let mut session = ClientSession::new("test".into(), writer.clone());
-        let query = wrap_query(tx.clone(), &GetAllServers {});
+        let query = wrap_query(tx.clone(), &GetAllNodes {});
         assert!(query.is_ok());
         if let Ok(mut query) = query {
             query.query_id = "unregistered-fallback-query".into();
@@ -3304,19 +3284,18 @@ mod tests {
         assert!(released.upgrade().is_none());
         assert!(
             context
-                .set(&Server {
-                    id: "fallback-server".into(),
-                    version: "test".into(),
-                    address: "127.0.0.1".into(),
-                    port: 1,
-                    started_at: String::new(),
-                })
+                .set(&Node::new(
+                    "fallback-server",
+                    "test",
+                    KeepingRole::Archive,
+                    WriteRole::Commit,
+                ))
                 .is_ok()
         );
         // NOTE(ts): wait for the update itself, not for a message count. The
         // tick queue is process-wide, so when another test is mid-drain this
         // `set` settles on that test's thread after it returns here, and the
-        // server writes its own `Server` row on its own schedule.
+        // server writes its own `Node` row on its own schedule.
         let carries_update = |message: &MykoMessage| {
             serde_json::to_string(message).is_ok_and(|json| json.contains("fallback-server"))
         };

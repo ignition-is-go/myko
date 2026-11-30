@@ -12,7 +12,7 @@ Example:
     ...     client.set_address("ws://localhost:5155/myko")
     ...
     ...     # Watch a query reactively
-    ...     async for servers in client.watch_query({"queryId": "GetAllServers", "query": {}}):
+    ...     async for servers in client.watch_query({"queryId": "GetAllNodes", "query": {}}):
     ...         print(f"Got {len(servers)} servers")
 """
 

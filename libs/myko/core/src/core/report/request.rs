@@ -22,18 +22,18 @@ use crate::{TS, common::with_transaction::WithTransaction};
 ///
 /// // Report params (what user defines):
 /// #[derive(Clone, Debug, Serialize, Deserialize)]
-/// pub struct ServerStatsOutput {
+/// pub struct LocalNodeStatsOutput {
 ///     pub client_count: usize,
 /// }
 ///
 /// #[derive(Clone, Debug, Serialize, Deserialize)]
-/// pub struct ServerStats {}
+/// pub struct LocalNodeStats {}
 ///
 /// // Create a request:
-/// let request = ReportRequest::new(ServerStats {});
+/// let request = ReportRequest::new(LocalNodeStats {});
 ///
 /// // Reuse tx for correlation when needed:
-/// let _same_tx = ReportRequest::with_tx(ServerStats {}, request.tx.clone());
+/// let _same_tx = ReportRequest::with_tx(LocalNodeStats {}, request.tx.clone());
 ///
 /// // Serializes to: { "tx": "...", ...params }
 /// ```

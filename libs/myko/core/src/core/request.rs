@@ -5,7 +5,7 @@
 //!
 //! - **Transaction correlation**: All operations in a request share the same `tx`
 //! - **Call tracing**: `lineage` tracks the chain of operations (e.g., `["client", "CreateScene", "CreateBinding"]`)
-//! - **Client identification**: `client_id` identifies the WebSocket connection that initiated the request
+//! - **Node identification**: `node` is the key of the connected node that sent the request
 //! - **Server identification**: `host_id` identifies which server is processing the request
 //!
 //! # Example
@@ -17,9 +17,9 @@
 //!
 //! // Create initial context from WebSocket request
 //! let tx: Arc<str> = "tx-1".into();
-//! let client_id: Arc<str> = "client-1".into();
+//! let node: Arc<str> = "node-1".into();
 //! let host_id = Uuid::new_v4();
-//! let ctx = RequestContext::from_client(tx, client_id, host_id);
+//! let ctx = RequestContext::from_node(tx, node, host_id);
 //!
 //! // Extend lineage for nested operations
 //! let child_ctx = ctx.child("CreateBinding");
@@ -30,12 +30,12 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::entities::client::ClientId;
+use crate::entities::node::NodeKey;
 
 /// How a view or report cache is partitioned across request callers.
 ///
-/// Handlers that read [`RequestContext::client_id`] must use
-/// [`Self::PerClient`](RequestCacheScope::PerClient), because their reactive
+/// Handlers that read [`RequestContext::node`] must use
+/// [`Self::PerNode`](RequestCacheScope::PerNode), because their reactive
 /// graph captures the caller that first materializes it. A `Shared` graph is
 /// shared by every caller, authenticated or not: authorization happens before
 /// it is built, so it must not read who the caller is. Transaction IDs are
@@ -46,8 +46,8 @@ pub enum RequestCacheScope {
     /// One graph is shared by every caller with identical operation parameters.
     #[default]
     Shared,
-    /// One graph per client identity, with internal/server callers in their own scope.
-    PerClient,
+    /// One graph per connected node, with internal callers in their own scope.
+    PerNode,
 }
 
 /// Context that propagates through request processing.
@@ -62,9 +62,9 @@ pub struct RequestContext {
     /// Used to correlate logs, events, and responses.
     pub tx: Arc<str>,
 
-    /// Client ID of the WebSocket connection that initiated this request.
+    /// Key of the connected node that sent this request.
     /// `None` for internal operations (sagas, startup tasks).
-    pub client_id: Option<ClientId>,
+    pub node: Option<NodeKey>,
 
     /// Call chain tracking the path of execution.
     /// Starts with `["client"]` for WebSocket requests or `["saga", "SagaName"]` for sagas.
@@ -79,7 +79,7 @@ pub struct RequestContext {
 
     /// Windback timestamp for historical state viewing.
     /// When set, queries should return state as of this ISO timestamp.
-    /// `None` means the client is viewing live state.
+    /// `None` means the node reads live state.
     pub windback: Option<Arc<str>>,
 }
 
@@ -109,7 +109,7 @@ impl RequestContext {
     /// Create a new `RequestContext` with explicit values.
     pub fn new(
         tx: Arc<str>,
-        client_id: Option<Arc<str>>,
+        node: Option<Arc<str>>,
         lineage: Vec<Arc<str>>,
         host_id: Uuid,
         created_at: String,
@@ -117,7 +117,7 @@ impl RequestContext {
         Self {
             auth: None,
             tx,
-            client_id: client_id.map(Into::into),
+            node: node.map(Into::into),
             lineage,
             host_id,
             created_at,
@@ -125,16 +125,16 @@ impl RequestContext {
         }
     }
 
-    /// Create a context for a client-initiated request.
+    /// Create a context for a request a connected node sent.
     ///
     /// Sets lineage to `["client"]` and `created_at` to current time.
-    /// Use `from_client_with_windback` to include windback state.
+    /// Use `from_node_with_windback` to include windback state.
     #[must_use]
-    pub fn from_client(tx: Arc<str>, client_id: Arc<str>, host_id: Uuid) -> Self {
+    pub fn from_node(tx: Arc<str>, node: Arc<str>, host_id: Uuid) -> Self {
         Self {
             auth: None,
             tx,
-            client_id: Some(client_id.into()),
+            node: Some(node.into()),
             lineage: vec![Arc::from("client")],
             host_id,
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -142,20 +142,20 @@ impl RequestContext {
         }
     }
 
-    /// Create a context for a client-initiated request with windback state.
+    /// Create a context for a request a connected node sent with windback state.
     ///
     /// Sets lineage to `["client"]` and `created_at` to current time.
     #[must_use]
-    pub fn from_client_with_windback(
+    pub fn from_node_with_windback(
         tx: Arc<str>,
-        client_id: Arc<str>,
+        node: Arc<str>,
         host_id: Uuid,
         windback: Option<Arc<str>>,
     ) -> Self {
         Self {
             auth: None,
             tx,
-            client_id: Some(client_id.into()),
+            node: Some(node.into()),
             lineage: vec![Arc::from("client")],
             host_id,
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -163,7 +163,7 @@ impl RequestContext {
         }
     }
 
-    /// Create a context for an internal operation (no client).
+    /// Create a context for an internal operation (no connected node).
     ///
     /// Used for saga-initiated operations, startup tasks, etc.
     #[must_use]
@@ -171,7 +171,7 @@ impl RequestContext {
         Self {
             auth: None,
             tx,
-            client_id: None,
+            node: None,
             lineage: vec![Arc::from(origin)],
             host_id,
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -192,9 +192,9 @@ impl RequestContext {
     /// use myko::request::RequestContext;
     ///
     /// let tx: Arc<str> = "tx-1".into();
-    /// let client_id: Arc<str> = "client-1".into();
+    /// let node: Arc<str> = "node-1".into();
     /// let host_id = Uuid::new_v4();
-    /// let parent = RequestContext::from_client(tx, client_id, host_id);
+    /// let parent = RequestContext::from_node(tx, node, host_id);
     /// let child = parent.child("CreateBinding");
     /// assert_eq!(child.lineage.len(), 2);
     /// assert_eq!(child.lineage[0].as_ref(), "client");
@@ -207,7 +207,7 @@ impl RequestContext {
         Self {
             auth: self.auth.clone(),
             tx: self.tx.clone(),
-            client_id: self.client_id.clone(),
+            node: self.node.clone(),
             lineage,
             host_id: self.host_id,
             created_at: self.created_at.clone(),
@@ -233,10 +233,10 @@ impl RequestContext {
         &self.tx
     }
 
-    /// Get the client ID if present.
+    /// The key of the connected node that sent the request, if one did.
     #[must_use]
-    pub fn client_id(&self) -> Option<&str> {
-        self.client_id.as_deref()
+    pub fn node_key(&self) -> Option<&str> {
+        self.node.as_deref()
     }
 
     /// Dispatch origin — the first lineage element (`"client"` for native-WS

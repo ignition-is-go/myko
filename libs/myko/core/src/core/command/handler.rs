@@ -72,7 +72,7 @@ impl CommandContext {
                     .as_ref()
                     .and_then(|p| p.undo_of_tx.clone())
             }),
-            unverified_client_id: self.req.client_id.as_deref().map(Arc::from),
+            unverified_client_id: self.req.node.as_deref().map(Arc::from),
             command_id: self.command_id.clone(),
             lineage: self.req.lineage.clone(),
         }

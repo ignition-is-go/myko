@@ -536,7 +536,7 @@ mod tests {
         ));
         QueryBuildContext::new(
             Arc::new(QueryContext {
-                req: Arc::new(RequestContext::from_client(
+                req: Arc::new(RequestContext::from_node(
                     "history-test".into(),
                     "client-test".into(),
                     host_id,
