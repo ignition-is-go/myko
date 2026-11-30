@@ -112,7 +112,7 @@ for pat in [r'\bwe\b',r'\bour\b','this site','proposal','decided',r'\bround',r'm
 # Outside implementation details the page describes only the model. Each allowed phrase is the one place
 # the model itself names a retired term in order to retire it.
 from retired import PROSE as RETIRED
-ALLOWED=['There are no sagas.', 'There are no clients.', 'Today, the word also names a bundle of item types.', 'an owning principal is a Discord server']
+ALLOWED=['There are no sagas.', 'There are no clients.', 'Today, the word also names a bundle of item types.', 'an owning principal is like a Discord server']
 aria=' '.join(re.findall(r'(?:aria-label|data-part)="([^"]*)"', outside))
 retired_text=' '.join([text, aria, ' '.join(re.findall(r'(?:label|group): (?:Some\()?"([^"]+)"', rs))])
 for phrase in ALLOWED:
