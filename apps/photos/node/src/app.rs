@@ -715,7 +715,7 @@ impl App {
             .collect();
         let nearby = self.node.nearby()?;
         let peers = self.peer_rows(me.as_ref(), &linked, &nearby, &published)?;
-        let joining = self.joining(me.as_ref(), &nearby)?;
+        let joining = self.joining(me.as_ref(), &nearby, &published)?;
         let join_offers = match joining {
             Joining::Joined => Vec::new(),
             Joining::NotAsked | Joining::Waiting(_) => {
@@ -778,7 +778,13 @@ impl App {
         })
     }
 
-    fn joining(&self, me: Option<&Me>, nearby: &[NearbyNode]) -> Result<Joining, String> {
+    /// The join screen names a node as its offer did: by device when a `.peer` file names it.
+    fn joining(
+        &self,
+        me: Option<&Me>,
+        nearby: &[NearbyNode],
+        published: &BTreeMap<EndpointId, Device>,
+    ) -> Result<Joining, String> {
         if me.is_some() {
             return Ok(Joining::Joined);
         }
@@ -792,7 +798,10 @@ impl App {
         Ok(Joining::Waiting(match through {
             None => WaitingOn::AnyLinked,
             Some(endpoint) => WaitingOn::Node(AskedNode {
-                name: self.name_of(endpoint, nearby),
+                name: published.get(&endpoint).map_or_else(
+                    || self.name_of(endpoint, nearby),
+                    |device| device.name().to_owned(),
+                ),
                 reach: self.reach(endpoint)?,
                 principal: self.node.acts_for(endpoint)?.map(|(_, name)| name),
             }),
