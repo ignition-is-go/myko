@@ -60,6 +60,8 @@ impl IrohLiveEventSubscription {
                 "remote live subscription failed: {message}"
             ))),
             ReplicationFrame::Hello { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::Batch { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }

@@ -35,8 +35,10 @@ event log, and no new peer configuration is written there.
 
 The rest of the federation control plane uses the same application surface:
 
-- `ConfigureLanDiscovery` changes durable discovery configuration;
-  `DiscoverySettingsReport` and `NearbyNodesView` expose it reactively.
+- `ConfigureLanDiscovery` saves the node-local `LanDiscoverySetting`, which no
+  edge reaches, so it works on a node that serves nothing;
+  `Node::lan_discovery_status` says what discovery is doing and
+  `NearbyNodesView` lists what it sees.
 - `IssuePairingInvitation`, `RedeemPairingInvitation`, and `ConfirmPairing`
   drive pairing; `PairingRedemptionReport` and `PairingReceiptsView` expose its
   long-lived state.

@@ -1015,6 +1015,8 @@ impl IrohReplicator {
                 )));
             }
             ReplicationFrame::Batch { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
             | ReplicationFrame::ScopeCatalog { .. }
@@ -1096,6 +1098,8 @@ impl IrohReplicator {
                 )));
             }
             ReplicationFrame::Hello { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::Batch { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
@@ -1170,6 +1174,8 @@ impl IrohReplicator {
                 )));
             }
             ReplicationFrame::Batch { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
             | ReplicationFrame::ScopeCatalog { .. }
@@ -1197,6 +1203,8 @@ impl IrohReplicator {
         let batch = match read_frame(&mut receive).await? {
             ReplicationFrame::Batch { batch } => *batch,
             ReplicationFrame::Hello { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
             | ReplicationFrame::ScopeCatalog { .. }
@@ -1406,6 +1414,8 @@ impl IrohReplicator {
                 )));
             }
             ReplicationFrame::Batch { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
             | ReplicationFrame::ScopeCatalog { .. }
@@ -1433,6 +1443,8 @@ impl IrohReplicator {
         let batch = match read_frame(&mut receive).await? {
             ReplicationFrame::ScopedBatch { batch } => *batch,
             ReplicationFrame::Hello { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::Batch { .. }
             | ReplicationFrame::SelectedBatch { .. }
             | ReplicationFrame::ScopeCatalog { .. }
@@ -1527,6 +1539,8 @@ impl IrohReplicator {
                 )));
             }
             ReplicationFrame::Hello { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::Batch { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
@@ -1663,6 +1677,8 @@ impl IrohReplicator {
                 return Err(IrohReplicationError::AuthorityUnavailable(reason));
             }
             ReplicationFrame::Hello { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::Batch { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
@@ -2097,6 +2113,8 @@ impl IrohReplicator {
                 )));
             }
             ReplicationFrame::Batch { .. }
+            | ReplicationFrame::WalkBatch { .. }
+            | ReplicationFrame::WalkCursorUnavailable { .. }
             | ReplicationFrame::ScopedBatch { .. }
             | ReplicationFrame::SelectedBatch { .. }
             | ReplicationFrame::ScopeCatalog { .. }
@@ -2288,7 +2306,16 @@ impl ProtocolHandler for ReplicationProtocol {
         let request = read_request(&mut receive).await?;
         let principal = endpoint_principal_id(connection.remote_id());
         let mut frames = self.sessions.open(principal, request).await;
-        while let Some(frame) = frames.recv().await {
+        loop {
+            // NOTE(ts): a stream that has nothing to send would otherwise
+            // outlive its caller, and keep what the node holds on its behalf.
+            let frame = tokio::select! {
+                frame = frames.recv() => frame,
+                _ = connection.closed() => return Ok(()),
+            };
+            let Some(frame) = frame else {
+                break;
+            };
             write_frame(&mut send, &frame)
                 .await
                 .map_err(AcceptError::from_err)?;

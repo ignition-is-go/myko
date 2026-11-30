@@ -377,6 +377,7 @@ fn commit_test_command_for_service(
             scope_id: request.scope_id.clone(),
             causal_parents: vec![admission.snapshot().updated_at],
             changes: Vec::new(),
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -418,6 +419,7 @@ fn commit_remote_record(
             scope_id: request.scope_id,
             causal_parents: vec![admission.snapshot().updated_at],
             changes: vec![ItemMutation::set(&record).map_err(|error| error.to_string())?],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -470,6 +472,7 @@ fn commit_selected_project(
             scope_id: request.scope_id.clone(),
             causal_parents: vec![admission.snapshot().updated_at],
             changes: vec![mutation],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -546,6 +549,7 @@ fn commit_selected_scene(
             scope_id: request.scope_id.clone(),
             causal_parents: vec![admission.snapshot().updated_at],
             changes: vec![scene, element],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -641,6 +645,7 @@ async fn remote_item_client_executes_the_same_typed_query_contract() -> Result<(
                     ItemMutation::set(&record).map_err(|error| error.to_string())?,
                     ItemMutation::set(&second).map_err(|error| error.to_string())?,
                 ],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -716,6 +721,7 @@ async fn every_item_state_page_is_authorized_independently() -> Result<(), Strin
                     ItemMutation::set(&first).map_err(|error| error.to_string())?,
                     ItemMutation::set(&second).map_err(|error| error.to_string())?,
                 ],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -962,6 +968,7 @@ async fn two_iroh_endpoints_exchange_immutable_history() -> Result<(), String> {
                 scope_id: request.scope_id,
                 causal_parents: vec![admission.snapshot().updated_at],
                 changes: Vec::<ItemMutation>::new(),
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -2465,6 +2472,7 @@ async fn follower_delivers_changes_committed_after_it_starts() -> Result<(), Str
                 scope_id: request.scope_id,
                 causal_parents: vec![admission.snapshot().updated_at],
                 changes: Vec::new(),
+                entries: Vec::new(),
             },
             Vec::new(),
         )

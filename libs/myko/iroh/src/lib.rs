@@ -92,6 +92,9 @@ pub use peer::*;
 mod client;
 pub use client::*;
 
+mod walk;
+pub use walk::{WalkLinkState, WalkSync, WalkSyncStatus, walk_cursor_key};
+
 mod control_client;
 mod evidence_client;
 pub use evidence_client::IrohScopedEvidenceEndpoint;

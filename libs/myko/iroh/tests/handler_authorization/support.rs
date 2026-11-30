@@ -112,6 +112,7 @@ pub fn commit_record(node: &Node, id: &str) -> TestResult {
                 id: RecordId::from(id),
                 value: id.to_owned(),
             })?],
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;

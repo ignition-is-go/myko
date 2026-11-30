@@ -140,6 +140,7 @@ fn commit_record(node: &Node, scope_id: ScopeId, value: &str) -> Result<CommandI
                 scope_id: request.scope_id,
                 causal_parents: vec![admission.snapshot().updated_at],
                 changes: vec![ItemMutation::set(&record).map_err(|error| error.to_string())?],
+                entries: Vec::new(),
             },
             Vec::new(),
         )

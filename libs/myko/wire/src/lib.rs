@@ -24,7 +24,7 @@ use myko_federation::{
     CommandStateUpdate, CommandSubmission, CommandWatchRequest, ItemFollowRequest, ItemStatePage,
     ItemStateRequest, ItemStateUpdate, LiveEvent, LogPosition, NodeId, ProvenanceHop,
     ReplicationBatch, ReplicationSelection, ScopeCatalogPage, ScopeId, ScopedReplicationBatch,
-    SelectedReplicationBatch,
+    SelectedReplicationBatch, Walk, WalkBatchPart,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Transport adapters may version their framing independently, but a peer must
 /// not decode an envelope whose message schema it does not understand.
-pub const WIRE_PROTOCOL_VERSION: u32 = 16;
+pub const WIRE_PROTOCOL_VERSION: u32 = 17;
 
 /// A versioned message envelope for framed transports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +203,17 @@ pub enum NodeRequest {
         /// Exclusive log cursor for this exact selection.
         after: Option<LogPosition>,
     },
+    /// Follows what a walk reaches: every entry the caller lacks about it
+    /// now, then each later one as the serving node journals it.
+    ///
+    /// A walk the caller may not have is answered like a walk whose start
+    /// does not exist: an open stream that carries no entries.
+    FollowWalk {
+        /// The starting entity and the edges to follow from it.
+        walk: Walk,
+        /// Where the caller's last complete batch for this walk ended.
+        after: Option<LogPosition>,
+    },
     /// Follows best-effort live events for explicit topics.
     FollowLive {
         /// Topics to follow.
@@ -291,6 +302,7 @@ impl NodeRequest {
             Self::Follow { .. } => "follow",
             Self::FollowScope { .. } => "follow_scope",
             Self::FollowSelected { .. } => "follow_selected",
+            Self::FollowWalk { .. } => "follow_walk",
             Self::FollowLive { .. } => "follow_live",
             Self::Submit { .. } => "submit",
             Self::Command { .. } => "command",
@@ -324,6 +336,12 @@ pub enum NodeFrame {
     SelectedBatch {
         batch: Box<SelectedReplicationBatch>,
     },
+    /// Entries of a followed walk. A batch may span several of these frames;
+    /// only the part that ends it moves the follower's cursor.
+    WalkBatch { part: Box<WalkBatchPart> },
+    /// The serving node's journal ends before the cursor a walk was followed
+    /// from. The stream ends here, and the follower asks again from the start.
+    WalkCursorUnavailable { available: Option<LogPosition> },
     /// Scope catalog page.
     ScopeCatalog { page: Box<ScopeCatalogPage> },
     /// Command operation result.
@@ -385,6 +403,8 @@ impl NodeFrame {
             Self::Batch { .. } => "batch",
             Self::ScopedBatch { .. } => "scoped_batch",
             Self::SelectedBatch { .. } => "selected_batch",
+            Self::WalkBatch { .. } => "walk_batch",
+            Self::WalkCursorUnavailable { .. } => "walk_cursor_unavailable",
             Self::ScopeCatalog { .. } => "scope_catalog",
             Self::Command { .. } => "command",
             Self::CommandState { .. } => "command_state",
@@ -418,15 +438,15 @@ mod tests {
     }
 
     #[test]
-    fn observed_handler_contracts_use_schema_version_sixteen() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 16);
+    fn walk_frames_use_schema_version_seventeen() {
+        assert_eq!(WIRE_PROTOCOL_VERSION, 17);
         let old = WireEnvelope {
-            version: 15,
+            version: 16,
             body: NodeRequestEnvelope::connected(NodeRequest::Identify),
         };
         assert_eq!(
             old.into_current(),
-            Err(UnsupportedWireVersion { received: 15 })
+            Err(UnsupportedWireVersion { received: 16 })
         );
     }
 

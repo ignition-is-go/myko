@@ -17,8 +17,8 @@ use myko_iroh::{IrohReplicator, SecretKey, endpoint_principal_id};
 use myko_items::{ItemMutation, myko_command, myko_item, myko_service};
 use myko_local::{LocalCommandClient, LocalNodeClient, LocalNodeServer};
 use myko_node::{
-    AddPeer, AdvertisedServicesView, ConfigureLanDiscovery, ConfirmPairing,
-    DiscoverySettingsReport, FederationService, InitiatePairing, IssuePairingInvitation,
+    AddPeer, AdvertisedServicesView, ConfirmPairing,
+    FederationService, InitiatePairing, IssuePairingInvitation,
     NativeNodeDescriptor, Node, NodeStatus, NodeStatusView, PairingInitiationPhase,
     PairingInitiationReport, PairingInvitation, PairingReceipt, PairingReceiptRow,
     PairingReceiptsView, PairingRedemptionPhase, PairingRedemptionReport, Peer, PeerReport,
@@ -173,6 +173,7 @@ fn commit_test_command(node: &FederationNode, command_type: &str) -> Result<Comm
             scope_id: request.scope_id,
             causal_parents: vec![admission.snapshot().updated_at],
             changes: Vec::new(),
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -296,6 +297,7 @@ async fn typed_item_watch_drives_a_hyphae_cell_without_polling() -> Result<(), S
                 scope_id,
                 causal_parents: vec![admission.snapshot().updated_at],
                 changes: vec![ItemMutation::set(&record).map_err(|error| error.to_string())?],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -835,60 +837,6 @@ async fn peer_replication_selection_survives_restart() -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?;
     source.shutdown().await.map_err(|error| error.to_string())
-}
-
-#[tokio::test]
-async fn discovery_configuration_is_a_durable_live_framework_report() -> Result<(), String> {
-    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let retry_interval = Duration::from_millis(20);
-    let node = open_loopback_allow(directory.path(), retry_interval)
-        .await
-        .map_err(|error| error.to_string())?;
-    let report = node
-        .application()
-        .watch_report(&DiscoverySettingsReport {
-            source_node: node.node().node_id(),
-        })
-        .map_err(|error| error.to_string())?;
-    let configured = myko_federation::CommandWatchingClient::exec_typed_command(
-        node.application(),
-        ConfigureLanDiscovery {
-            display_name: "phone-sized-fern".to_owned(),
-            enabled: false,
-        },
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    if configured.display_name != "phone-sized-fern" || configured.enabled {
-        return Err(format!(
-            "LAN discovery command returned unexpected settings: {configured:?}"
-        ));
-    }
-    wait_for("LAN discovery report did not observe configuration", || {
-        report
-            .read_current()
-            .ok()
-            .as_deref()
-            .and_then(Option::as_ref)
-            .is_some_and(|settings| settings == &configured)
-    })
-    .await?;
-    let node_id = node.node().node_id();
-    node.shutdown().await.map_err(|error| error.to_string())?;
-
-    let reopened = open_loopback_allow(directory.path(), retry_interval)
-        .await
-        .map_err(|error| error.to_string())?;
-    let restored = reopened
-        .application()
-        .watch_report(&DiscoverySettingsReport {
-            source_node: node_id,
-        })
-        .map_err(|error| error.to_string())?;
-    if restored.read_current()?.as_ref().as_ref() != Some(&configured) {
-        return Err("LAN discovery settings did not survive restart".to_owned());
-    }
-    reopened.shutdown().await.map_err(|error| error.to_string())
 }
 
 async fn complete_pairing_redemption(

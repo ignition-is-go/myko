@@ -17,7 +17,7 @@ use myko_federation::{
 use myko_iroh::{EndpointAddr, EndpointId, NativeNodeDescriptor, NativePeerReference};
 use myko_items::{MykoItem, MykoService, myko_command, myko_item, myko_service};
 
-use crate::{DiscoverySettings, PairingInitiation, PairingRedemption, PendingPairingReceipt};
+use crate::{PairingInitiation, PairingRedemption, PendingPairingReceipt};
 
 /// Myko's built-in node-federation service.
 #[myko_service(
@@ -26,8 +26,7 @@ use crate::{DiscoverySettings, PairingInitiation, PairingRedemption, PendingPair
     AdvertisedService,
     PairingInitiation,
     PairingRedemption,
-    PendingPairingReceipt,
-    DiscoverySettings
+    PendingPairingReceipt
 )]
 pub struct FederationService;
 

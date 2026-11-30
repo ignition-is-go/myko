@@ -12,13 +12,15 @@ mod discovery;
 mod pairing;
 mod peer;
 mod status;
+mod walks;
+mod work;
 
 pub use authority::{AuthorityControllerAddress, AuthorityRuntimeConfig};
 pub use discovery::{
-    ConfigureLanDiscovery, DiscoveredNodeRow, DiscoverySettings, DiscoverySettingsReport,
-    NearbyNodesView,
+    ConfigureLanDiscovery, DiscoveredNodeRow, LanDiscoverySetting, LanDiscoverySettingId,
+    LanDiscoveryStatus, LanPresence, NearbyNodesView,
 };
-use discovery::{DiscoverySupervisor, DiscoveryViewState};
+use discovery::{DiscoveryNetwork, DiscoverySupervisor, DiscoveryViewState};
 use pairing::PairingSupervisor;
 pub use pairing::{
     ConfirmPairing, InitiateDiscoveredPairing, InitiatePairing, IssuePairingInvitation,
@@ -34,6 +36,15 @@ pub use peer::{
     SetPeerReplicationSelection, peer_id, peer_scope,
 };
 pub use status::{NodeStatus, NodeStatusView};
+use walks::{EntityGrants, WalkSupervisor};
+pub use walks::{
+    EntityGrant, EntityGrantId, GRANTED_ON, Grant, Link, LinkedPeer, LinkedPeerId, RemoveGrant,
+    Share, Standing, Unlink, Unwatch, Watch, WatchedWalk, WatchedWalkId,
+};
+pub use work::{
+    CLAIMED_ON, ClaimWork, OFFERED_ON, OfferWork, WorkClaim, WorkClaimId, WorkContext, WorkError,
+    WorkOffer, WorkOfferId, WorkPace, WorkTally,
+};
 use status::{NodeStatusProjectionGuard, NodeStatusViewState, project_node_statuses};
 
 use std::{
@@ -61,7 +72,7 @@ use myko_federation::{
 };
 pub use myko_iroh::{
     EndpointAddr, EndpointId, NativeNodeDescriptor, NativePeerReference, PairingInvitation,
-    PairingReceipt, SecretKey, endpoint_principal_id,
+    PairingReceipt, SecretKey, WalkLinkState, WalkSyncStatus, endpoint_principal_id,
 };
 use myko_iroh::{
     IrohCommandClient, IrohCommandSubscription, IrohReplicationError, IrohReplicator,
@@ -183,6 +194,9 @@ pub struct Node {
     command_dispatch: Option<CommandDispatchGuard>,
     certified_authority: Option<myko_authority::certified::PreparedAuthorityGuard>,
     supervisor: Arc<PeerSupervisor>,
+    walks: Option<WalkSupervisor>,
+    /// The kinds of work this node does, by work type.
+    work: Mutex<BTreeMap<myko::TypeName, work::WorkRunner>>,
     peer_reconciler: Option<PeerReconcilerGuard>,
     pairing: Option<PairingSupervisor>,
     status_projection: Option<NodeStatusProjectionGuard>,
@@ -717,16 +731,14 @@ fn ensure_discovery_settings(
     node: &FederationNode,
     application: &ApplicationHost,
 ) -> Result<(), NodeError> {
-    let discovery_id = discovery::DiscoverySettingsId::from(node.node_id().to_string());
-    let settings = node.query_items_in(
-        node.node_id(),
-        &peer_scope(node.node_id()),
-        discovery::GetDiscoverySettingsById { id: discovery_id },
-    )?;
-    if settings.is_empty() {
+    if node
+        .entities::<LanDiscoverySetting>()?
+        .snapshot()
+        .is_empty()
+    {
         let _configured = application.exec_command(ConfigureLanDiscovery {
             display_name: default_node_name(node.node_id()),
-            enabled: true,
+            presence: LanPresence::Advertised,
         })?;
     }
     Ok(())
@@ -1267,6 +1279,14 @@ impl Node {
         )
         .await?;
         replicator.set_access_policy(initial_policy)?;
+        replicator
+            .sessions()
+            .set_walk_gate(Arc::new(EntityGrants {
+                holder: endpoint_principal_id(replicator.address().id),
+            }))
+            .map_err(NodeError::State)?;
+        let checkpoints: Arc<dyn myko_federation::ReplicationCursorStore> = journal.clone();
+        let walks = WalkSupervisor::start(&node, replicator.clone(), checkpoints, retry_interval)?;
         let command_dispatch = application.drive_commands()?;
         let pairing = PairingSupervisor::start(application.clone(), replicator.clone())
             .map_err(NodeError::State)?;
@@ -1277,10 +1297,13 @@ impl Node {
             node_status,
         );
         let discovery = DiscoverySupervisor::start(
-            &application,
+            &node,
             replicator.descriptor(),
             discovery,
-            matches!(bind_mode, BindMode::Network),
+            match bind_mode {
+                BindMode::Network => DiscoveryNetwork::Reachable,
+                BindMode::Loopback => DiscoveryNetwork::LoopbackOnly,
+            },
         )
         .map_err(NodeError::State)?;
         runtime_startup.ready();
@@ -1301,6 +1324,8 @@ impl Node {
                 command_dispatch: Some(command_dispatch),
                 certified_authority: None,
                 supervisor,
+                walks: Some(walks),
+                work: Mutex::new(BTreeMap::new()),
                 peer_reconciler: Some(peer_reconciler),
                 pairing: Some(pairing),
                 status_projection: Some(status_projection),
@@ -1477,6 +1502,139 @@ impl Node {
         Ok(ReactiveItemSubscription { live, writer, task })
     }
 
+    /// Returns the progress of every walk this node follows on a linked peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the follower state is poisoned.
+    pub fn walk_statuses(&self) -> Result<Vec<WalkSyncStatus>, NodeError> {
+        self.walks
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), WalkSupervisor::statuses)
+    }
+
+    /// Returns what LAN discovery on this node is doing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the discovery runtime is not installed.
+    pub fn lan_discovery_status(&self) -> Result<LanDiscoveryStatus, NodeError> {
+        self.application
+            .resources()
+            .get::<DiscoveryViewState>()
+            .map(|state| state.status())
+            .map_err(|error| NodeError::State(error.to_string()))
+    }
+
+    fn work_runners(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<myko::TypeName, work::WorkRunner>>, NodeError>
+    {
+        self.work
+            .lock()
+            .map_err(|_| NodeError::State("work runner state is poisoned".to_owned()))
+    }
+
+    /// Offers one of this node's resources for work of type `W` on what an
+    /// anchor holds, at a cost the application chose. Lower costs go first.
+    /// Offering the same resource again replaces its cost.
+    ///
+    /// The offer is contained by the anchor, so it reaches every node that
+    /// copies the anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the offer cannot be saved.
+    pub fn offer<W: myko::Work>(
+        &self,
+        anchor: &<myko::AnchorOf<W> as myko::MykoItem>::Id,
+        resource: &str,
+        cost: u32,
+    ) -> Result<WorkOffer, NodeError> {
+        use myko::MykoItem as _;
+        Ok(self.application.exec_command(OfferWork {
+            anchor: myko_federation::entry::EntityRef::new(
+                <myko::AnchorOf<W>>::TYPE_NAME,
+                anchor.as_ref(),
+            ),
+            work: W::TYPE,
+            resource: Arc::from(resource),
+            cost,
+        })?)
+    }
+
+    /// Starts doing work of type `W` on this node at the default pace. See
+    /// [`Self::perform_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the list cannot be watched or this node already
+    /// does work of this type.
+    pub fn perform<W, C>(
+        &self,
+        work: impl Fn(Arc<W::Item>, &WorkContext<'_>) -> Result<C, WorkError> + Send + Sync + 'static,
+    ) -> Result<(), NodeError>
+    where
+        W: myko::Work,
+        C: myko::CommandHandler
+            + myko::MykoCommand
+            + myko::MykoCommandContract<Output = C::Result>
+            + Send
+            + 'static,
+    {
+        self.perform_at::<W, C>(WorkPace::default(), work)
+    }
+
+    /// Starts doing work of type `W` on this node.
+    ///
+    /// For each item on the list this node offered a resource for, the node
+    /// waits its turn in the item's line, claims the item, calls `work` with
+    /// the item, and runs the command `work` returns to save the result. If
+    /// the item has left the list by then, the command is thrown away.
+    ///
+    /// `work` runs on a blocking thread and may take as long as it needs,
+    /// within `pace.claim_expiry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the list cannot be watched or this node already
+    /// does work of this type.
+    pub fn perform_at<W, C>(
+        &self,
+        pace: WorkPace,
+        work: impl Fn(Arc<W::Item>, &WorkContext<'_>) -> Result<C, WorkError> + Send + Sync + 'static,
+    ) -> Result<(), NodeError>
+    where
+        W: myko::Work,
+        C: myko::CommandHandler
+            + myko::MykoCommand
+            + myko::MykoCommandContract<Output = C::Result>
+            + Send
+            + 'static,
+    {
+        let mut runners = self.work_runners()?;
+        if runners.contains_key(&W::TYPE) {
+            return Err(NodeError::Configuration(format!(
+                "this node already performs {}",
+                W::TYPE
+            )));
+        }
+        let runner = work::start::<W, C, _>(&self.federation, &self.application, pace, work)?;
+        runners.insert(W::TYPE, runner);
+        drop(runners);
+        Ok(())
+    }
+
+    /// Returns how this node's attempts at work of type `W` ended so far, or
+    /// `None` when it does not perform that work.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the work runner state is poisoned.
+    pub fn work_tally<W: myko::Work>(&self) -> Result<Option<WorkTally>, NodeError> {
+        Ok(self.work_runners()?.get(&W::TYPE).map(work::WorkRunner::tally))
+    }
+
     /// Returns the durable journal and replication-checkpoint store.
     #[must_use]
     pub fn journal(&self) -> Arc<RedbJournal> {
@@ -1548,6 +1706,13 @@ impl Node {
         }
         if let Some(reconciler) = self.peer_reconciler.take() {
             reconciler.shutdown().await;
+        }
+        let work = std::mem::take(&mut *self.work_runners()?);
+        for runner in work.into_values() {
+            runner.shutdown().await;
+        }
+        if let Some(walks) = self.walks.take() {
+            walks.shutdown().await?;
         }
         if let Some(dispatch) = self.command_dispatch.take() {
             dispatch.shutdown().await;

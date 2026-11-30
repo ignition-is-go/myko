@@ -6,99 +6,68 @@ use std::sync::Arc;
 
 use hyphae::{CellImmutable, CellMap, CellMutable};
 use myko::{
-    ApplicationHost, CommandContext, CommandError, CommandHandler, myko_report, myko_view,
+    CommandContext, CommandError, CommandHandler, myko_command, myko_item, myko_view,
     myko_view_item,
-    report::{ReportContext, ReportHandler},
     view::{ViewBuildArgs, ViewHandler},
 };
 use myko_discovery::{DiscoveredNode, LanAdvertisement, LanDiscovery};
-use myko_federation::NodeId;
+use myko_federation::{Node as FederationNode, NodeId};
 use myko_iroh::NativeNodeDescriptor;
-use myko_items::{myko_command, myko_item};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    FederationService, discovery_capability_id,
-    peer::{PeerRoster, PeerRosterId, peer_scope},
+    discovery_capability_id,
+    peer::{PeerRoster, peer_scope},
+    walks::settle,
 };
 
-/// Durable, node-local configuration for framework-owned LAN discovery.
-#[myko_item(service = FederationService, scoped_by = PeerRoster)]
-pub struct DiscoverySettings {
-    pub display_name: String,
-    #[serde(default)]
-    pub hostname: String,
-    pub enabled: bool,
+/// Whether this node shows itself to, and looks for, other nodes on its LAN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(myko_items::schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(crate = "myko_items::schemars"))]
+#[serde(rename_all = "snake_case")]
+pub enum LanPresence {
+    /// Advertise this node and browse for others.
+    Advertised,
+    /// Neither advertise nor browse.
+    Hidden,
 }
 
-myko::register_federated_item!(DiscoverySettings);
+/// How this node shows itself on its LAN. A setting of this node alone: no
+/// edge leads to it, so no walk from anything else reaches it.
+#[myko_item(filters = false, deletes = false)]
+#[derive(Eq)]
+pub struct LanDiscoverySetting {
+    pub display_name: String,
+    pub hostname: String,
+    pub presence: LanPresence,
+}
 
-/// Changes how this node advertises itself and discovers peers on its LAN.
-#[myko_command(DiscoverySettings, item = DiscoverySettings)]
+/// Changes how this node advertises itself and discovers others on its LAN.
+#[myko_command(LanDiscoverySetting)]
 pub struct ConfigureLanDiscovery {
     pub display_name: String,
-    pub enabled: bool,
+    pub presence: LanPresence,
 }
 
 impl CommandHandler for ConfigureLanDiscovery {
-    fn scope(&self, node_id: NodeId) -> PeerRosterId {
-        PeerRosterId::from(node_id.to_string())
-    }
-
-    fn execute(self, context: CommandContext) -> Result<Self::Result, CommandError> {
+    fn execute(self, context: CommandContext) -> Result<LanDiscoverySetting, CommandError> {
         let display_name = self.display_name.trim().to_owned();
         if display_name.is_empty() {
             return Err(CommandError::reject(
                 "LAN discovery display name must not be empty",
             ));
         }
-        let settings = DiscoverySettings {
-            id: DiscoverySettingsId::from(context.node_id().to_string()),
-            peer_roster_id: PeerRosterId::from(context.node_id().to_string()),
-            display_name,
-            hostname: myko_discovery::machine_hostname(),
-            enabled: self.enabled,
-        };
-        context.emit_set(&settings)?;
-        Ok(settings)
-    }
-}
-
-/// Live LAN-discovery configuration for one authoritative node.
-#[myko_report(Option<DiscoverySettings>, item = DiscoverySettings)]
-#[derive(Copy, PartialEq, Eq)]
-pub struct DiscoverySettingsReport {
-    pub source_node: NodeId,
-}
-
-impl ReportHandler for DiscoverySettingsReport {
-    type Output = Option<DiscoverySettings>;
-
-    fn source_node(&self, _local_node: NodeId) -> Option<NodeId> {
-        Some(self.source_node)
-    }
-
-    fn scope_id(&self, _local_node: NodeId) -> Option<myko_federation::ScopeId> {
-        Some(peer_scope(self.source_node))
-    }
-
-    fn compute(
-        &self,
-        context: ReportContext,
-    ) -> Result<impl myko::report::ReportBuildOutput<Self::Output>, String> {
-        let id = DiscoverySettingsId::from(self.source_node.to_string());
-        Ok(myko::report::RetainedReport::new(
-            context
-                .federated_items::<DiscoverySettings>()?
-                .map_value(move |settings| {
-                    Arc::new(
-                        settings
-                            .iter()
-                            .find(|(_, setting)| setting.id == id)
-                            .map(|(_, setting)| setting.as_ref().clone()),
-                    )
-                }),
-        ))
+        settle(
+            &context,
+            LanDiscoverySetting {
+                id: LanDiscoverySettingId::from(context.node_id().to_string()),
+                display_name,
+                hostname: myko_discovery::machine_hostname(),
+                presence: self.presence,
+            },
+        )
     }
 }
 
@@ -106,6 +75,22 @@ impl ReportHandler for DiscoverySettingsReport {
 pub struct DiscoveryViewState {
     writer: CellMap<Arc<str>, Arc<DiscoveredNodeRow>, CellMutable>,
     nearby: CellMap<Arc<str>, Arc<DiscoveredNodeRow>, CellImmutable>,
+    status: Arc<watch::Sender<LanDiscoveryStatus>>,
+}
+
+/// What LAN discovery on this node is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LanDiscoveryStatus {
+    /// The node has not acted on its setting yet.
+    Settling,
+    /// The setting asks for nothing to be advertised.
+    Hidden,
+    /// The node listens on loopback only, so nobody nearby could reach it.
+    LoopbackOnly,
+    /// Advertising this node and browsing for others.
+    Browsing,
+    /// The platform refused to start multicast discovery.
+    Failed(String),
 }
 
 impl std::fmt::Debug for DiscoveryViewState {
@@ -120,7 +105,16 @@ impl DiscoveryViewState {
     pub fn new() -> Self {
         let writer = CellMap::new();
         let nearby = writer.clone().lock();
-        Self { writer, nearby }
+        let (status, _) = watch::channel(LanDiscoveryStatus::Settling);
+        Self {
+            writer,
+            nearby,
+            status: Arc::new(status),
+        }
+    }
+
+    pub(crate) fn status(&self) -> LanDiscoveryStatus {
+        self.status.borrow().clone()
     }
 
     pub fn publish(&self, nodes: Vec<DiscoveredNode>) {
@@ -186,7 +180,7 @@ impl ViewHandler for NearbyNodesView {
     }
 }
 
-/// Retained runtime effect connecting durable settings to multicast discovery.
+/// Keeps multicast discovery running as this node's LAN setting asks.
 #[derive(Debug)]
 pub struct DiscoverySupervisor {
     stopping: watch::Sender<bool>,
@@ -195,23 +189,16 @@ pub struct DiscoverySupervisor {
 
 impl DiscoverySupervisor {
     pub fn start(
-        application: &ApplicationHost,
+        node: &FederationNode,
         descriptor: NativeNodeDescriptor,
         state: DiscoveryViewState,
-        network_enabled: bool,
+        network: DiscoveryNetwork,
     ) -> Result<Self, String> {
-        let settings = application.watch_items::<DiscoverySettings>(
-            Some(application.node().node_id()),
-            Some(peer_scope(application.node().node_id())),
-        )?;
+        let settings = node
+            .entities::<LanDiscoverySetting>()
+            .map_err(|error| error.to_string())?;
         let (stopping, stop) = watch::channel(false);
-        let task = tokio::spawn(run_discovery(
-            descriptor,
-            state,
-            settings,
-            network_enabled,
-            stop,
-        ));
+        let task = tokio::spawn(run_discovery(descriptor, state, settings, network, stop));
         Ok(Self {
             stopping,
             task: Some(task),
@@ -236,11 +223,20 @@ impl Drop for DiscoverySupervisor {
     }
 }
 
+/// Whether the node's endpoint can be reached from other machines at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryNetwork {
+    /// Bound to every interface: advertising can help someone reach it.
+    Reachable,
+    /// Bound to loopback: nobody on the LAN could reach what it advertised.
+    LoopbackOnly,
+}
+
 async fn run_discovery(
     descriptor: NativeNodeDescriptor,
     state: DiscoveryViewState,
-    settings: myko::view::TypedViewCellMap<DiscoverySettings>,
-    network_enabled: bool,
+    settings: CellMap<Arc<str>, Arc<LanDiscoverySetting>, CellImmutable>,
+    network: DiscoveryNetwork,
     mut stopping: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let (change_sender, mut change_receiver) = mpsc::channel(1);
@@ -251,7 +247,7 @@ async fn run_discovery(
     let changes_guard = settings.subscribe_diffs(move |_| {
         let _sent = updates.try_send(());
     });
-    let mut current = None;
+    let mut current: Option<Option<LanDiscoverySetting>> = None;
     let mut discovery: Option<LanDiscovery> = None;
     let mut discovery_updates = None;
     loop {
@@ -263,31 +259,48 @@ async fn run_discovery(
             }
             update = change_receiver.recv() => {
                 update.ok_or_else(|| "LAN discovery settings subscription closed".to_owned())?;
-                        let next = settings
-                            .snapshot()
-                            .into_iter()
-                            .next()
-                            .map(|(_, settings)| settings.as_ref().clone());
-                        if current != next {
-                            if let Some(running) = discovery.take() {
-                                running.shutdown().await;
-                            }
-                            discovery_updates = None;
-                            state.publish(Vec::new());
-                            if let Some(settings) = next
-                                .as_ref()
-                                .filter(|settings| network_enabled && settings.enabled)
-                            {
-                                let running = LanDiscovery::start(LanAdvertisement::full_node(
-                                    descriptor.clone(),
-                                    settings.display_name.clone(),
-                                ))?;
+                let next = settings
+                    .snapshot()
+                    .into_iter()
+                    .next()
+                    .map(|(_, setting)| setting.as_ref().clone());
+                if current.as_ref() == Some(&next) {
+                    continue;
+                }
+                // NOTE(ts): clear the nearby list only when stopping a running
+                // browser. Nothing else publishes before discovery starts, and an
+                // unconditional clear here would erase rows published meanwhile.
+                if let Some(running) = discovery.take() {
+                    running.shutdown().await;
+                    discovery_updates = None;
+                    state.publish(Vec::new());
+                }
+                let status = match (&next, network) {
+                    (None, _) => LanDiscoveryStatus::Hidden,
+                    (Some(setting), _) if setting.presence == LanPresence::Hidden => {
+                        LanDiscoveryStatus::Hidden
+                    }
+                    (Some(_), DiscoveryNetwork::LoopbackOnly) => LanDiscoveryStatus::LoopbackOnly,
+                    (Some(setting), DiscoveryNetwork::Reachable) => {
+                        match LanDiscovery::start(LanAdvertisement::full_node(
+                            descriptor.clone(),
+                            setting.display_name.clone(),
+                        )) {
+                            Ok(running) => {
                                 state.publish(running.snapshot());
                                 discovery_updates = Some(running.subscribe());
                                 discovery = Some(running);
+                                LanDiscoveryStatus::Browsing
                             }
-                            current = next;
+                            Err(error) => {
+                                tracing::warn!(%error, "LAN discovery could not start");
+                                LanDiscoveryStatus::Failed(error)
+                            }
                         }
+                    }
+                };
+                state.status.send_replace(status);
+                current = Some(next);
             }
             changed = wait_for_discovery(&mut discovery_updates) => {
                 changed?;
