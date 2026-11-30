@@ -128,13 +128,9 @@ struct AlbumsView: View {
                         ForEach(store.snapshot?.albums ?? [], id: \.id) { album in
                             HStack {
                                 NavigationLink(value: album.id) {
-                                    HStack {
+                                    VStack(alignment: .leading) {
                                         Text(album.title)
-                                        Spacer()
-                                        if album.watch == .notWatching {
-                                            Text("not watched").font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        Text("\(album.photos.count)").foregroundStyle(.secondary)
+                                        Text(album.detail).font(.caption).foregroundStyle(.secondary)
                                     }
                                 }
                                 .accessibilityIdentifier("album-\(album.title)")
@@ -467,6 +463,31 @@ struct PeerRow: View {
             }
         }
         .buttonStyle(.borderless)
+    }
+}
+
+extension AlbumView {
+    /// Whose the album is and where its photos are, so two albums of one title read differently.
+    var detail: String {
+        "\(whoseLabel) · \(keepingLabel)"
+    }
+
+    var whoseLabel: String {
+        switch whose {
+        case .mine: return "Yours"
+        case .other(let name): return "\(name)'s, shared with you"
+        case .madeHere: return "Made here; yours once this device acts for someone"
+        case .noOwner: return "No owner: copied from a device that made it before it had one. It will not update or reach your other devices"
+        }
+    }
+
+    var keepingLabel: String {
+        switch keeping {
+        case .kept(let photos): return photos == 1 ? "1 photo on this device" : "\(photos) photos on this device"
+        case .notKeptUpToDate(let photos):
+            return "\(photos == 1 ? "1 photo" : "\(photos) photos") on this device, no longer kept up to date"
+        case .listedOnly: return "not kept on this device yet: watch to copy its photos"
+        }
     }
 }
 

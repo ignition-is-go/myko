@@ -8,7 +8,10 @@ use std::{
 };
 
 use myko_photos::{
-    app::{ActsFor, App, Contact, Joining, MeshDir, Reach, Reply, WaitingOn, Watching, WhichNode},
+    app::{
+        ActsFor, AlbumOwner, App, Contact, Joining, Keeping, MeshDir, Reach, Reply, WaitingOn,
+        Watching, WhichNode,
+    },
     command::{Command, PeerName, PhotoSource},
 };
 use myko_photos_core::{AlbumId, Device, KeepingRole};
@@ -251,12 +254,92 @@ pub struct PhotoView {
     pub thumbnail: Option<Vec<u8>>,
 }
 
+/// Whose an album is, as the phone holds it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum AlbumWhose {
+    /// The principal the phone acts for.
+    Mine,
+    /// Another principal, which shared it, by name.
+    Other { name: String },
+    /// Made on the phone before it acted for anyone; it becomes the phone's principal's once
+    /// the phone acts for one.
+    MadeHere,
+    /// Copied from another device that made it before it acted for anyone. Nobody serves it,
+    /// so it never changes and none of the principal's other devices get it.
+    NoOwner,
+}
+
+impl From<AlbumOwner> for AlbumWhose {
+    fn from(owner: AlbumOwner) -> Self {
+        match owner {
+            AlbumOwner::Me => Self::Mine,
+            AlbumOwner::Other { name } => Self::Other { name },
+            AlbumOwner::MadeHere => Self::MadeHere,
+            AlbumOwner::Nobody => Self::NoOwner,
+        }
+    }
+}
+
+/// Where an album's photos are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum AlbumKeeping {
+    /// Watched here: `photos` is how many the phone holds.
+    Kept { photos: u32 },
+    /// No longer watched; the `photos` copied before stay, and nothing updates them.
+    NotKeptUpToDate { photos: u32 },
+    /// Listed with none of its photos on the phone. How many it has is not known until it is
+    /// watched: the album's record holds only its title.
+    ListedOnly,
+}
+
+impl From<Keeping> for AlbumKeeping {
+    fn from(keeping: Keeping) -> Self {
+        let count = |photos: usize| u32::try_from(photos).unwrap_or(u32::MAX);
+        match keeping {
+            Keeping::Kept { photos } => Self::Kept {
+                photos: count(photos),
+            },
+            Keeping::NotKeptUpToDate { photos } => Self::NotKeptUpToDate {
+                photos: count(photos),
+            },
+            Keeping::ListedOnly => Self::ListedOnly,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AlbumView {
     pub id: String,
     pub title: String,
+    pub whose: AlbumWhose,
+    pub keeping: AlbumKeeping,
     pub watch: WatchState,
     pub photos: Vec<PhotoView>,
+}
+
+impl From<myko_photos::app::AlbumRow> for AlbumView {
+    fn from(row: myko_photos::app::AlbumRow) -> Self {
+        Self {
+            keeping: row.keeping().into(),
+            id: row.id.to_string(),
+            title: row.title,
+            whose: row.owner.into(),
+            watch: row.watch.into(),
+            photos: row
+                .photos
+                .into_iter()
+                .map(|photo| PhotoView {
+                    id: photo.id.to_string(),
+                    caption: photo.caption,
+                    width: photo.width,
+                    height: photo.height,
+                    chunks_held: photo.chunks_held,
+                    chunks_total: photo.chunks_total,
+                    thumbnail: photo.thumbnail,
+                })
+                .collect(),
+        }
+    }
 }
 
 /// An album another principal shared with the principal the phone acts for.
@@ -411,28 +494,7 @@ impl PhoneNode {
                         },
                     })
                     .collect(),
-                albums: snapshot
-                    .albums
-                    .into_iter()
-                    .map(|row| AlbumView {
-                        id: row.id.to_string(),
-                        title: row.title,
-                        watch: row.watch.into(),
-                        photos: row
-                            .photos
-                            .into_iter()
-                            .map(|photo| PhotoView {
-                                id: photo.id.to_string(),
-                                caption: photo.caption,
-                                width: photo.width,
-                                height: photo.height,
-                                chunks_held: photo.chunks_held,
-                                chunks_total: photo.chunks_total,
-                                thumbnail: photo.thumbnail,
-                            })
-                            .collect(),
-                    })
-                    .collect(),
+                albums: snapshot.albums.into_iter().map(AlbumView::from).collect(),
                 offered: snapshot
                     .offered
                     .into_iter()
@@ -1021,7 +1083,12 @@ mod tests {
                 .peers
                 .iter()
                 .all(|peer| peer.hostname.is_some() && peer.model.is_some()),
-            || format!("the linked desktop says what it runs on: {:?}", linked.peers),
+            || {
+                format!(
+                    "the linked desktop says what it runs on: {:?}",
+                    linked.peers
+                )
+            },
         )?;
         ensure(
             still_near.iter().all(|node| node.name != "home-box"),
@@ -1030,6 +1097,117 @@ mod tests {
         ensure(!reply.contains("home-box"), || {
             format!("`nearby` leaves out a linked node: {reply}")
         })?;
+        Ok(())
+    }
+
+    /// What the iPad holds from a desktop that made an album before principals existed and whose
+    /// data is since gone: such an album is served to nobody now, so the copy is made as it was
+    /// then, by handing the album's walk across directly.
+    fn copied_from_a_gone_node(dir: &std::path::Path) -> Result<String, PhotosError> {
+        use myko_photos_core::{Album, PhotoId};
+        let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+        runtime.block_on(async {
+            let old = myko_photos_harness::PhotoNode::open(
+                Device::HomeBox,
+                None,
+                &dir.join("old-desktop"),
+                myko_photos_harness::Network::Loopback,
+            )
+            .await?;
+            let album = AlbumId::from("from-the-old-mac");
+            old.create_album(&album, "From the mac")?;
+            for (photo, bytes) in [
+                ("old-red", png([200, 30, 30])?),
+                ("old-blue", png([30, 30, 200])?),
+            ] {
+                old.add_photo(&album, &PhotoId::from(photo), (8, 6), &bytes)?;
+            }
+            let ipad = myko_photos_harness::PhotoNode::open(
+                Device::Phone,
+                None,
+                &dir.join("iPad").join("mesh").join(Device::Phone.name()),
+                myko_photos_harness::Network::Loopback,
+            )
+            .await?;
+            let batch = old
+                .node
+                .node()
+                .export_walk(&myko_federation::Walk::from::<Album>(&album), None)
+                .map_err(|error| error.to_string())?;
+            ipad.node
+                .node()
+                .ingest_walk_batch(batch)
+                .map_err(|error| error.to_string())?;
+            ipad.node.node().settle();
+            ipad.close().await?;
+            old.close().await?;
+            std::fs::remove_dir_all(dir.join("old-desktop")).map_err(|error| error.to_string())?;
+            Ok::<_, PhotosError>(album.to_string())
+        })
+    }
+
+    /// The iPad kept an album from a desktop that acted for nobody and whose data is since gone.
+    /// It then joins Trevor, whose new desktop has an album of the same title. The two rows say
+    /// whose each is and where its photos are, so they no longer look like one album twice.
+    #[test]
+    fn two_albums_of_one_title_say_whose_they_are_and_where_their_photos_are()
+    -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let orphan = copied_from_a_gone_node(dir.path())?;
+        let phone = open_in(dir.path(), "iPad", NetworkMode::Loopback)?;
+        phone.watch(&orphan)?;
+
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Loopback)?;
+        desktop.start_principal("Trevor")?;
+        let current = album_id(&desktop.run("album new From the mac")?)?;
+        desktop.add_photo("green.png".to_owned(), png([30, 200, 30])?)?;
+        desktop.add_photo("grey.png".to_owned(), png([90, 90, 90])?)?;
+        phone.join_through(&desktop.address()?)?;
+        desktop.vouch(&phone.address()?)?;
+        eventually("the iPad lists Trevor's album beside the old one", || {
+            let seen = phone.snapshot()?;
+            Ok(seen.me.is_some_and(|me| me.name == "Trevor")
+                && seen.albums.iter().any(|album| album.id == current))
+        })?;
+        let listed = phone.snapshot()?;
+        let reply = phone.run("ls")?;
+        phone.close()?;
+        desktop.close()?;
+
+        let row = |id: &str| {
+            listed
+                .albums
+                .iter()
+                .find(|album| album.id == id)
+                .map(|album| (album.title.clone(), album.whose.clone(), album.keeping))
+        };
+        ensure(
+            row(&orphan)
+                == Some((
+                    "From the mac".to_owned(),
+                    AlbumWhose::NoOwner,
+                    AlbumKeeping::Kept { photos: 2 },
+                )),
+            || format!("the old album has no owner and is kept: {:?}", row(&orphan)),
+        )?;
+        ensure(
+            row(&current)
+                == Some((
+                    "From the mac".to_owned(),
+                    AlbumWhose::Mine,
+                    AlbumKeeping::ListedOnly,
+                )),
+            || {
+                format!(
+                    "Trevor's album is the iPad's, listed only: {:?}",
+                    row(&current)
+                )
+            },
+        )?;
+        ensure(
+            reply.contains("no-owner kept 2") && reply.contains("yours listed-only"),
+            || format!("`ls` says the same: {reply}"),
+        )?;
         Ok(())
     }
 

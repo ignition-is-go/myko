@@ -6402,6 +6402,7 @@ name = "myko-photos-mobile"
 version = "0.1.0"
 dependencies = [
  "image",
+ "myko-federation",
  "myko-photos",
  "myko-photos-core",
  "myko-photos-harness",

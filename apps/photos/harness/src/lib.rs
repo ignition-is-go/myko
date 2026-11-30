@@ -6,7 +6,12 @@
 //! things, watches walks from albums, and serves an album only to principals
 //! it shared that album with. Every read is a view.
 
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use base64::Engine as _;
 pub use myko::entities::principal::{PrincipalId, SlipStanding};
@@ -14,7 +19,7 @@ use myko::{
     ApplicationHost, MykoApplication, MykoItem as _,
     entities::{
         node::{Node, NodeConnection, NodeKey},
-        principal::{Principal, Slip, SlipId},
+        principal::{OWNS, Principal, Slip, SlipId},
     },
     view::{TypedViewCellMap, ViewParams},
 };
@@ -374,6 +379,58 @@ impl PhotoNode {
             self.run(Adopt { things })?;
         }
         Ok(adopted)
+    }
+
+    /// The principal that owns each album this node holds an owner for, and what it is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn album_owners(&self) -> Result<BTreeMap<AlbumId, (PrincipalId, String)>, String> {
+        let owners: Vec<(AlbumId, PrincipalId)> =
+            self.node
+                .node()
+                .read_entities(|held| {
+                    held.subjects()
+                        .filter_map(|subject| match subject {
+                            myko_federation::Subject::Entity(entity)
+                                if entity.ty == Album::TYPE_NAME =>
+                            {
+                                held.reaching(entity, &OWNS).next().map(|owner| {
+                                    (
+                                        AlbumId::from(entity.id.as_ref()),
+                                        PrincipalId::from(owner.id.as_ref()),
+                                    )
+                                })
+                            }
+                            myko_federation::Subject::Entity(_)
+                            | myko_federation::Subject::Edge(_) => None,
+                        })
+                        .collect()
+                })
+                .map_err(|error| error.to_string())?;
+        owners
+            .into_iter()
+            .map(|(album, principal)| {
+                let name = self.principal_name(&principal)?;
+                Ok((album, (principal, name)))
+            })
+            .collect()
+    }
+
+    /// The albums this node made before it acted for anyone, which have no owner yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn albums_made_here_without_owner(&self) -> Result<BTreeSet<AlbumId>, String> {
+        Ok(self
+            .node
+            .ownerless::<Album>()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entity| AlbumId::from(entity.id.as_ref()))
+            .collect())
     }
 
     /// The principal a linked node says it acts for, and what it is called.

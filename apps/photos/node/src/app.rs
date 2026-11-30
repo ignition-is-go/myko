@@ -19,7 +19,7 @@ use myko_photos_core::{
     ThumbnailBytes, Thumbnails,
 };
 use myko_photos_harness::{
-    JoinRequest, LanDiscoveryStatus, Me, NearbyNode, Network, PermissionRole, PhotoNode,
+    Given, JoinRequest, LanDiscoveryStatus, Me, NearbyNode, Network, PermissionRole, PhotoNode,
     PrincipalId, SlipStanding, WorkError, WorkPace,
 };
 use sha2::{Digest as _, Sha256};
@@ -264,8 +264,69 @@ pub enum ActsFor {
 pub struct AlbumRow {
     pub id: AlbumId,
     pub title: String,
+    pub owner: AlbumOwner,
     pub watch: Watching,
     pub photos: Vec<PhotoRow>,
+}
+
+impl AlbumRow {
+    /// Where the album's photos are, as far as this node can tell without copying it.
+    #[must_use]
+    pub const fn keeping(&self) -> Keeping {
+        // NOTE(ts): an album record holds only its title; which photos are in it arrives only
+        // with a watch, so an album listed and never kept has no count to show.
+        match (self.watch, self.photos.len()) {
+            (Watching::Watched, photos) => Keeping::Kept { photos },
+            (Watching::NotWatched, 0) => Keeping::ListedOnly,
+            (Watching::NotWatched, photos) => Keeping::NotKeptUpToDate { photos },
+        }
+    }
+}
+
+/// Whose an album is, as this node holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlbumOwner {
+    /// The principal this node acts for.
+    Me,
+    /// Another principal, which shared it, by name.
+    Other { name: String },
+    /// Made here before this node acted for anyone; its principal adopts it once it has one.
+    MadeHere,
+    /// Copied from another node that made it before it acted for anyone. Nobody serves it, so
+    /// the copy never changes and no other node of this principal gets it.
+    Nobody,
+}
+
+impl std::fmt::Display for AlbumOwner {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Me => formatter.write_str("yours"),
+            Self::Other { name } => write!(formatter, "{name}'s"),
+            Self::MadeHere => formatter.write_str("made-here-no-owner-yet"),
+            Self::Nobody => formatter.write_str("no-owner"),
+        }
+    }
+}
+
+/// Where an album's photos are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keeping {
+    /// Watched here: `photos` is how many this node holds.
+    Kept { photos: usize },
+    /// No longer watched; the `photos` copied before stay, and nothing updates them.
+    NotKeptUpToDate { photos: usize },
+    /// Listed with none of its photos here.
+    ListedOnly,
+}
+
+impl std::fmt::Display for Keeping {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Kept { photos } => write!(formatter, "kept {photos}"),
+            Self::NotKeptUpToDate { photos } => write!(formatter, "copied {photos} not-kept"),
+            Self::ListedOnly => formatter.write_str("listed-only"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -657,6 +718,10 @@ impl App {
                 Watching::NotWatched
             }
         };
+        let me = self.adopt_once()?;
+        let owners = self.node.album_owners()?;
+        let made_here = self.node.albums_made_here_without_owner()?;
+        let given = self.node.given()?;
         let mut albums = Vec::new();
         for listing in rows(&self.screen.albums) {
             let id = AlbumId::from(Arc::clone(&listing.id));
@@ -682,8 +747,10 @@ impl App {
                 })
                 .collect();
             photos.sort_by(|a, b| a.caption.cmp(&b.caption).then(a.id.cmp(&b.id)));
+            let owner = album_owner(&id, me.as_ref(), &owners, &made_here, &given);
             albums.push(AlbumRow {
                 watch: watch(&listing.id),
+                owner,
                 id,
                 title: listing.title.clone(),
                 photos,
@@ -691,11 +758,8 @@ impl App {
         }
         albums.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
 
-        let me = self.adopt_once()?;
         let linked = self.linked();
-        let offered: Vec<OfferedRow> = self
-            .node
-            .given()?
+        let offered: Vec<OfferedRow> = given
             .into_iter()
             .map(|given| OfferedRow {
                 watch: watch(given.album.as_ref()),
@@ -1354,6 +1418,31 @@ fn is_image(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
 }
 
+/// Whose an album is: its owner as held here, or why it has none.
+fn album_owner(
+    album: &AlbumId,
+    me: Option<&Me>,
+    owners: &BTreeMap<AlbumId, (PrincipalId, String)>,
+    made_here: &BTreeSet<AlbumId>,
+    given: &[Given],
+) -> AlbumOwner {
+    match owners.get(album) {
+        Some((principal, _)) if me.is_some_and(|me| me.principal == *principal) => AlbumOwner::Me,
+        Some((principal, name)) => AlbumOwner::Other {
+            name: if name.is_empty() {
+                given
+                    .iter()
+                    .find(|given| given.from == *principal)
+                    .map_or_else(|| principal.to_string(), |given| given.from_name.clone())
+            } else {
+                name.clone()
+            },
+        },
+        None if made_here.contains(album) => AlbumOwner::MadeHere,
+        None => AlbumOwner::Nobody,
+    }
+}
+
 fn describe(snapshot: &Snapshot) -> String {
     if snapshot.albums.is_empty() {
         return "no albums".to_owned();
@@ -1383,10 +1472,12 @@ fn describe(snapshot: &Snapshot) -> String {
                 })
                 .collect();
             format!(
-                "album {} {:?} {} [{}]",
+                "album {} {:?} {} {} {} [{}]",
                 row.id,
                 row.title,
                 row.watch,
+                row.owner,
+                row.keeping(),
                 photos.join(", ")
             )
         })

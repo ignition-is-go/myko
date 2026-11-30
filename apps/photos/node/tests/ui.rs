@@ -5,7 +5,10 @@ mod common;
 
 use myko::entities::node::KeepingRole;
 use myko_photos::{
-    app::{ActsFor, AlbumRow, Contact, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
+    app::{
+        ActsFor, AlbumOwner, AlbumRow, Contact, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot,
+        Watching,
+    },
     command::{Command, PeerName},
     images,
     ui::{self, Focus, KeyAction, View},
@@ -39,6 +42,7 @@ fn snapshot() -> Snapshot {
         albums: vec![AlbumRow {
             id: AlbumId::from("a1"),
             title: "Holiday".to_owned(),
+            owner: AlbumOwner::Me,
             watch: Watching::Watched,
             photos: vec![
                 PhotoRow {

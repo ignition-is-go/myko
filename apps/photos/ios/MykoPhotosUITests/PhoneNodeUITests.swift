@@ -125,6 +125,10 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertTrue(holiday.waitForExistence(timeout: 60), "the laptop's album is listed with nothing shared")
         let watch = app.buttons["watch-Holiday"].firstMatch
         XCTAssertTrue(watch.waitForExistence(timeout: 20), "a listed album is kept only when the phone chooses")
+        XCTAssertTrue(
+            holiday.label.contains("Yours · not kept on this device yet"),
+            "a listed album says whose it is and that its photos are not here: \(holiday.label)"
+        )
         shoot(app, "04-joined-album-listed")
 
         app.buttons["peers"].firstMatch.tap()
@@ -139,6 +143,9 @@ final class PhoneNodeUITests: XCTestCase {
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
         watch.tap()
+        expectation(for: NSPredicate(format: "label CONTAINS 'Yours · 1 photo on this device'"), evaluatedWith: holiday)
+        waitForExpectations(timeout: 60)
+        shoot(app, "04c-joined-album-kept")
         holiday.tap()
         let laptopPhoto = app.buttons["photo-sample-3-forest"].firstMatch
         XCTAssertTrue(laptopPhoto.waitForExistence(timeout: 60), "the laptop's photo should copy to the phone")
@@ -276,6 +283,13 @@ final class PhoneNodeUITests: XCTestCase {
         waitForExpectations(timeout: 30)
         XCTAssertTrue(reply.label.hasPrefix("linked "), "link replied: \(reply.label)")
         shoot(app, "13-lan-linked-by-address")
+        XCTAssertTrue(
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'unlink-'")).firstMatch
+                .waitForExistence(timeout: 20),
+            "the pasted node is listed as linked"
+        )
+        XCTAssertFalse(app.buttons["link-nearby-home-box"].exists, "a linked node is not offered nearby too")
+        shoot(app, "13a-linked-not-nearby")
         // NOTE(ts): the script reads the phone's address from this file and shares Far with it.
         try phoneAddress.write(to: lan.appendingPathComponent("phone-address"), atomically: true, encoding: .utf8)
         app.navigationBars.buttons.element(boundBy: 0).tap()
