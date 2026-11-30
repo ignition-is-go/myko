@@ -251,6 +251,7 @@ impl ViewSamplingControl {
     fn subscribe(&self) -> Result<(), String> {
         let client = MykoClient {
             inner: self.client.upgrade().ok_or("client has been dropped")?,
+            #[cfg(not(target_arch = "wasm32"))]
             handler_connector: None,
         };
         let request = self
@@ -269,6 +270,7 @@ impl ViewSamplingControl {
         use hyphae::Gettable as _;
         let client = MykoClient {
             inner: self.client.upgrade().ok_or("client has been dropped")?,
+            #[cfg(not(target_arch = "wasm32"))]
             handler_connector: None,
         };
         let mut request = self

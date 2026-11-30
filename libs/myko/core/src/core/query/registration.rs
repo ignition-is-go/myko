@@ -52,7 +52,7 @@ pub type QueryCellFactory = fn(
     Arc<StoreRegistry>,
     Arc<RequestContext>,
     Option<Arc<MykoServerContext>>,
-    Option<crate::server::federated_source::FederatedRequest>,
+    Option<crate::server::FederatedRequest>,
 ) -> Result<QueryValue, String>;
 
 /// Type-erased factory for a query that can push a requested window into its
@@ -1698,7 +1698,7 @@ pub trait QueryFactory: QueryParams {
         request_ctx: Arc<RequestContext>,
         server_ctx: Option<Arc<MykoServerContext>>,
         #[cfg(not(target_arch = "wasm32"))] federated: Option<
-            crate::server::federated_source::FederatedRequest,
+            crate::server::FederatedRequest,
         >,
     ) -> Result<QueryValue, String>;
 
@@ -1749,7 +1749,7 @@ where
         request_ctx: Arc<RequestContext>,
         server_ctx: Option<Arc<MykoServerContext>>,
         #[cfg(not(target_arch = "wasm32"))] federated: Option<
-            crate::server::federated_source::FederatedRequest,
+            crate::server::FederatedRequest,
         >,
     ) -> Result<QueryValue, String> {
         QUERY_CELL_FACTORIES_CREATED.fetch_add(1, Ordering::Relaxed);

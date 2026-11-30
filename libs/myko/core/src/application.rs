@@ -124,6 +124,7 @@ pub struct MykoApplication {
     handlers: Arc<HandlerRegistry>,
     resources: ApplicationResources,
     capabilities: BTreeMap<myko_federation::CapabilityId, myko_federation::ApplicationCapability>,
+    #[cfg(not(target_arch = "wasm32"))]
     durable_commands:
         BTreeMap<(ServiceTypeId, &'static str), Arc<dyn crate::command::DurableCommandExecutor>>,
 }
@@ -1044,6 +1045,7 @@ impl ApplicationHost {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl myko_federation::CommandClient for ApplicationHost {
     type Error = myko_federation::NodeError;
 
@@ -1092,6 +1094,7 @@ impl myko_federation::CommandClient for ApplicationHost {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ApplicationHost {
     /// Admit one typed-erased command submission with an explicit authority presentation.
     ///
@@ -1124,6 +1127,7 @@ impl ApplicationHost {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl myko_federation::CommandWatchingClient for ApplicationHost {
     type Subscription = myko_federation::CommandWatch;
 
@@ -1227,6 +1231,7 @@ impl MykoApplicationBuilder {
             Inventory::Activated => HandlerRegistry::for_services(&self.services),
             Inventory::Linked => HandlerRegistry::new(),
         });
+        #[cfg(not(target_arch = "wasm32"))]
         let durable_commands = handlers
             .commands()
             .filter_map(|registration| {
@@ -1251,6 +1256,7 @@ impl MykoApplicationBuilder {
                     }),
             )
             .collect::<BTreeMap<_, _>>();
+        #[cfg(not(target_arch = "wasm32"))]
         if self.inventory == Inventory::Linked {
             self.services
                 .extend(durable_commands.keys().map(|(service, _)| *service));
@@ -1263,6 +1269,7 @@ impl MykoApplicationBuilder {
             handlers,
             resources: self.resources,
             capabilities: self.capabilities,
+            #[cfg(not(target_arch = "wasm32"))]
             durable_commands,
         }
     }

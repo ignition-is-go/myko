@@ -20,12 +20,7 @@ use crate::{
     query::FilteredCellMap,
 };
 
-/// Durable source selection supplied once at the retained registration edge.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FederatedRequest {
-    pub source_node: Option<NodeId>,
-    pub scope_id: Option<ScopeId>,
-}
+pub use super::federated_request::FederatedRequest;
 
 /// One atomic publication from a durable source into a retained map watch.
 #[derive(Clone, Debug, PartialEq, Eq)]

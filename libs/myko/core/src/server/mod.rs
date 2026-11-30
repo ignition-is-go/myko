@@ -44,6 +44,8 @@ mod execution_control;
 mod execution_coordinator;
 #[cfg(not(target_arch = "wasm32"))]
 mod federated_session;
+mod federated_request;
+pub use federated_request::FederatedRequest;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod federated_source;
 mod handler_registry;

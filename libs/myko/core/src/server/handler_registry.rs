@@ -206,6 +206,7 @@ impl HandlerRegistry {
                 parse: registration.parse,
                 cell_factory: registration.cell_factory,
                 window_cell_factory: Some(registration.window_cell_factory),
+                #[cfg(not(target_arch = "wasm32"))]
                 authority: registration.authority,
             };
             query_data.insert(data.service_id, data.query_id.clone(), data);
@@ -224,6 +225,7 @@ impl HandlerRegistry {
                 parse: registration.parse,
                 cell_factory: registration.cell_factory,
                 window_cell_factory: Some(registration.window_cell_factory),
+                #[cfg(not(target_arch = "wasm32"))]
                 authority: default_query_authority,
             };
             query_data.insert(data.service_id, data.query_id.clone(), data);

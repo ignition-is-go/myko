@@ -8,9 +8,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-use hyphae::{Cell, CellImmutable, CellMap, MapExt, Materialize};
-#[cfg(not(target_arch = "wasm32"))]
-use hyphae::{MapEntriesExt, MapQuery};
+use hyphae::{Cell, CellImmutable, CellMap, MapEntriesExt, MapExt, MapQuery, Materialize};
 use parking_lot::Mutex;
 use serde::Serialize;
 
@@ -108,7 +106,6 @@ impl ClientRegistry {
     ///
     /// Writer values stay private to the registry; consumers can compose this
     /// membership plan with entity maps without exposing transport handles.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn connected_ids(&self) -> impl MapQuery<Key = Arc<str>, Value = ()> + use<> {
         self.writers
             .clone()

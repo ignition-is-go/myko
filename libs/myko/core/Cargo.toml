@@ -29,6 +29,8 @@ async-stream.workspace = true
 async-trait.workspace = true
 myko-macros.workspace = true
 myko-items.workspace = true
+myko-federation.workspace = true
+myko-wire.workspace = true
 ciborium.workspace = true
 erased-serde.workspace = true
 pin-project-lite.workspace = true
@@ -67,8 +69,6 @@ opentelemetry = { version = "0.32.0", default-features = false, features = [
 # Native-only deps (store, search, codegen)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ed25519-dalek = "3.0.0"
-myko-federation.workspace = true
-myko-wire.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 # Heavy deps gated behind features — see [features] below. Entity crates and

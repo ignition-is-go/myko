@@ -59,7 +59,7 @@ pub type ReportCellFactory = fn(
     Arc<dyn AnyReport>,
     Arc<RequestContext>,
     Arc<MykoServerContext>,
-    Option<crate::server::federated_source::FederatedRequest>,
+    Option<crate::server::FederatedRequest>,
 ) -> Result<ReportValue<dyn AnyOutput>, String>;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -122,7 +122,7 @@ pub trait ReportFactory: ReportParams {
         request_ctx: Arc<RequestContext>,
         server_ctx: Arc<MykoServerContext>,
         #[cfg(not(target_arch = "wasm32"))] federated: Option<
-            crate::server::federated_source::FederatedRequest,
+            crate::server::FederatedRequest,
         >,
     ) -> Result<ReportValue<dyn AnyOutput>, String>;
 
@@ -164,7 +164,7 @@ impl<R: ReportParams> ReportFactory for R {
         request_ctx: Arc<RequestContext>,
         server_ctx: Arc<MykoServerContext>,
         #[cfg(not(target_arch = "wasm32"))] federated: Option<
-            crate::server::federated_source::FederatedRequest,
+            crate::server::FederatedRequest,
         >,
     ) -> Result<ReportValue<dyn AnyOutput>, String> {
         // Downcast to the ReportRequest wrapper

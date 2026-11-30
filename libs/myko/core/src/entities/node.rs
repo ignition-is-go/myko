@@ -8,9 +8,7 @@
 
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
-use hyphae::LeftSemiJoinExt;
-use hyphae::{JoinExt, MapExt};
+use hyphae::{JoinExt, LeftSemiJoinExt, MapExt};
 use myko_macros::{myko_command, myko_report, myko_report_output, myko_view};
 
 use crate::{
@@ -176,7 +174,6 @@ impl QueryHandler for GetPeerPresences {
 pub struct ConnectedNodes {}
 
 impl ViewHandler for ConnectedNodes {
-    #[cfg(not(target_arch = "wasm32"))]
     fn build_cell(
         ctx: ViewBuildArgs<Self>,
     ) -> Result<impl crate::view::ViewBuildOutput<Item = Self::Item>, String>

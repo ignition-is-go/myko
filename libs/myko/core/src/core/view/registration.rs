@@ -30,7 +30,7 @@ pub type ViewCellFactory = fn(
     Arc<StoreRegistry>,
     Arc<RequestContext>,
     Arc<MykoServerContext>,
-    Option<crate::server::federated_source::FederatedRequest>,
+    Option<crate::server::FederatedRequest>,
 ) -> Result<RegisteredViewOutput, String>;
 
 /// Registration entry for a view type.
@@ -97,7 +97,7 @@ pub trait ViewFactory: ViewParams {
         request_ctx: Arc<RequestContext>,
         server_ctx: Arc<MykoServerContext>,
         #[cfg(not(target_arch = "wasm32"))] federated: Option<
-            crate::server::federated_source::FederatedRequest,
+            crate::server::FederatedRequest,
         >,
     ) -> Result<RegisteredViewOutput, String>;
 
@@ -179,7 +179,7 @@ where
         request_ctx: Arc<RequestContext>,
         server_ctx: Arc<MykoServerContext>,
         #[cfg(not(target_arch = "wasm32"))] federated: Option<
-            crate::server::federated_source::FederatedRequest,
+            crate::server::FederatedRequest,
         >,
     ) -> Result<RegisteredViewOutput, String> {
         let _span =
@@ -238,7 +238,7 @@ fn view_args<V>(
     request_ctx: Arc<RequestContext>,
     server_ctx: Arc<MykoServerContext>,
     #[cfg(not(target_arch = "wasm32"))] federated: Option<
-        crate::server::federated_source::FederatedRequest,
+        crate::server::FederatedRequest,
     >,
 ) -> Result<ViewBuildArgs<V>, String>
 where
