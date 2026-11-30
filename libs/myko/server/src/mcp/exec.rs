@@ -7,7 +7,10 @@
 //! - [`Executor::InProcess`] — talks directly to a [`MykoServerContext`]; used by the
 //!   HTTP/WS MCP endpoints hosted inside the server.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 use hyphae::{Gettable, Watchable};
 use myko::{
@@ -16,8 +19,8 @@ use myko::{
     query::QueryRegistration,
     report::ReportRegistration,
     request::RequestContext,
-    server::MykoServerContext,
-    view::ViewRegistration,
+    server::{MykoServerContext, QueryPlacement},
+    view::{ErasedViewMap, ViewRegistration},
     wire::{WrappedCommand, WrappedQuery, WrappedReport, WrappedView},
 };
 use myko_auth::{AuthError, AuthSession, AuthorizationRequest, OperationKind};
@@ -197,7 +200,7 @@ impl Executor {
     ) -> Result<SnapshotResult, String> {
         match self {
             Self::Client(client) => client_execute_query(client.clone(), query_id, args).await,
-            Self::InProcess(ctx) => in_process_execute_query(ctx.clone(), query_id, args, None),
+            Self::InProcess(ctx) => in_process_execute_query(ctx, query_id, args, None),
             Self::External { ctx, session } => {
                 session
                     .authorize(AuthorizationRequest::Execute {
@@ -206,8 +209,7 @@ impl Executor {
                         arguments: &args,
                     })
                     .map_err(|error| operation_auth_error(error, "query", query_id))?;
-                let result =
-                    in_process_execute_query(ctx.clone(), query_id, args.clone(), Some(session));
+                let result = in_process_execute_query(ctx, query_id, args.clone(), Some(session));
                 session
                     .authorize(AuthorizationRequest::Execute {
                         kind: OperationKind::Query,
@@ -273,7 +275,7 @@ impl Executor {
     ) -> Result<SnapshotResult, String> {
         match self {
             Self::Client(client) => client_execute_view(client.clone(), view_id, args).await,
-            Self::InProcess(ctx) => in_process_execute_view(ctx.clone(), view_id, args, None),
+            Self::InProcess(ctx) => in_process_execute_view(ctx, view_id, args, None),
             Self::External { ctx, session } => {
                 session
                     .authorize(AuthorizationRequest::Execute {
@@ -282,8 +284,7 @@ impl Executor {
                         arguments: &args,
                     })
                     .map_err(|error| operation_auth_error(error, "view", view_id))?;
-                let result =
-                    in_process_execute_view(ctx.clone(), view_id, args.clone(), Some(session));
+                let result = in_process_execute_view(ctx, view_id, args.clone(), Some(session));
                 session
                     .authorize(AuthorizationRequest::Execute {
                         kind: OperationKind::View,
@@ -303,7 +304,7 @@ impl Executor {
     pub async fn execute_command(&self, command_id: &str, args: Value) -> Result<Value, String> {
         match self {
             Self::Client(client) => client_execute_command(client.clone(), command_id, args).await,
-            Self::InProcess(ctx) => in_process_execute_command(ctx.clone(), command_id, args, None),
+            Self::InProcess(ctx) => in_process_execute_command(ctx, command_id, args, None),
             Self::External { ctx, session } => {
                 session
                     .authorize(AuthorizationRequest::Execute {
@@ -312,8 +313,7 @@ impl Executor {
                         arguments: &args,
                     })
                     .map_err(|error| operation_auth_error(error, "command", command_id))?;
-                let result =
-                    in_process_execute_command(ctx.clone(), command_id, args, Some(session));
+                let result = in_process_execute_command(ctx, command_id, args, Some(session));
                 session
                     .check()
                     .map_err(|error| operation_auth_error(error, "command", command_id))?;
@@ -604,7 +604,7 @@ async fn client_execute_command(
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn in_process_execute_query(
-    ctx: Arc<MykoServerContext>,
+    ctx: &MykoServerContext,
     query_id: &str,
     arguments: Value,
     session: Option<&AuthSession>,
@@ -629,25 +629,39 @@ fn in_process_execute_query(
         );
     }
 
+    let request_context = mcp_request_context(tx, ctx.host_id, session);
+    let contexts = query_contexts(
+        ctx,
+        &request_context,
+        &query_json,
+        registration.query_item_type,
+    )?;
     let parsed = (query_data.parse)(query_json)
         .map_err(|e| format!("Failed to parse query {query_id}: {e}"))?;
 
-    let request_context = mcp_request_context(tx, ctx.host_id, session);
-
-    let cellmap = (query_data.cell_factory)(
-        parsed,
-        ctx.registry.clone(),
-        request_context,
-        Some(ctx.clone()),
-    )
-    .map_err(|e| format!("Failed to build query cell: {e}"))?;
-
-    let items = cellmap
-        .snapshot()
-        .into_iter()
-        .map(|(_, item)| item)
-        .collect();
-    drop(ctx);
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for ctx in contexts {
+        let ctx = Arc::new(ctx);
+        let cellmap = ctx
+            .checked(|| {
+                (query_data.cell_factory)(
+                    parsed.clone(),
+                    ctx.registry.clone(),
+                    request_context.clone(),
+                    Some(ctx.clone()),
+                )
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Failed to build query cell: {e}"))?;
+        items.extend(
+            cellmap
+                .snapshot()
+                .into_iter()
+                .filter(|(id, _)| seen.insert(id.clone()))
+                .map(|(_, item)| item),
+        );
+    }
 
     Ok(SnapshotResult::new(
         &myko::operation_index::QUERY_RESULT,
@@ -658,7 +672,7 @@ fn in_process_execute_query(
 }
 
 fn in_process_execute_view(
-    ctx: Arc<MykoServerContext>,
+    ctx: &MykoServerContext,
     view_id: &str,
     arguments: Value,
     session: Option<&AuthSession>,
@@ -683,21 +697,41 @@ fn in_process_execute_view(
         );
     }
 
+    let request_context = mcp_request_context(tx, ctx.host_id, session);
+    let placed = match ctx.span_contexts(view_id, &request_context, &view_json) {
+        Some((_, contexts)) => contexts,
+        None => vec![
+            ctx.subscription_context(
+                &request_context,
+                &view_json,
+                Some(registration.view_item_type),
+            )
+            .map_err(|e| e.to_string())?,
+        ],
+    };
     let parsed =
         (view_data.parse)(view_json).map_err(|e| format!("Failed to parse view {view_id}: {e}"))?;
 
-    let request_context = mcp_request_context(tx, ctx.host_id, session);
-
-    let cellmap =
-        (view_data.cell_factory)(parsed, ctx.registry.clone(), request_context, ctx.clone())
-            .map_err(|e| format!("Failed to build view cell: {e}"))?;
-
-    let items = cellmap
-        .snapshot()
+    let parts = placed
         .into_iter()
-        .map(|(_, item)| item)
-        .collect();
-    drop(ctx);
+        .map(|ctx| {
+            let ctx = Arc::new(ctx);
+            ctx.checked(|| {
+                (view_data.cell_factory)(
+                    parsed.clone(),
+                    ctx.registry.clone(),
+                    request_context.clone(),
+                    ctx.clone(),
+                )
+            })
+            .map_err(|e| e.to_string())?
+            .map(ErasedViewMap::from)
+            .map_err(|e| format!("Failed to build view cell: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // A view placed in one context reads through a merge of one part.
+    let rows = ErasedViewMap::merged(parts).snapshot();
+    let items = rows.into_iter().map(|(_, item)| item).collect();
 
     Ok(SnapshotResult::new(
         &myko::operation_index::VIEW_RESULT,
@@ -729,12 +763,17 @@ async fn in_process_execute_report(
         obj.insert("tx".to_string(), json!(tx.as_ref()));
     }
 
+    let request_context = mcp_request_context(tx, ctx.host_id, session);
+    let ctx = Arc::new(
+        ctx.subscription_context(&request_context, &report_json, None)
+            .map_err(|e| e.to_string())?,
+    );
     let parsed = (report_data.parse)(report_json)
         .map_err(|e| format!("Failed to parse report {report_id}: {e}"))?;
 
-    let request_context = mcp_request_context(tx, ctx.host_id, session);
-
-    let cell = (report_data.cell_factory)(parsed, request_context, ctx)
+    let cell = ctx
+        .checked(|| (report_data.cell_factory)(parsed, request_context, ctx.clone()))
+        .map_err(|e| e.to_string())?
         .map_err(|e| format!("Failed to build report cell: {e}"))?;
 
     // Subscribe to drive reactive evaluation; capture the first emission.
@@ -761,7 +800,7 @@ async fn in_process_execute_report(
 }
 
 fn in_process_execute_command(
-    ctx: Arc<MykoServerContext>,
+    ctx: &MykoServerContext,
     command_id: &str,
     arguments: Value,
     session: Option<&AuthSession>,
@@ -777,6 +816,10 @@ fn in_process_execute_command(
             let executor = (registration.factory)();
             let req = mcp_request_context(tx, ctx.host_id, session);
             let cmd_id: Arc<str> = Arc::from(command_id);
+            let ctx = Arc::new(
+                ctx.command_context(&req, &command_json)
+                    .map_err(|e| e.to_string())?,
+            );
             let cmd_ctx = CommandContext::new(cmd_id, req, ctx);
             if let Some(session) = session {
                 session
@@ -802,6 +845,25 @@ fn in_process_execute_command(
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The contexts a query snapshot reads: the one the schema's subscription
+/// hook places it in, as for a websocket subscription. A query of a
+/// partitioned type the hook places nowhere reads every open partition: each
+/// row lives in exactly one, so the union is the query's answer. The
+/// partitions are read one after another, so a row moving between two of them
+/// can be seen in both; its first copy is kept.
+fn query_contexts(
+    ctx: &MykoServerContext,
+    request: &RequestContext,
+    payload: &Value,
+    reads: &str,
+) -> Result<Vec<MykoServerContext>, String> {
+    match ctx.query_placement(request, payload, reads) {
+        Ok(QueryPlacement::In(placed)) => Ok(vec![*placed]),
+        Ok(QueryPlacement::Across(parts)) => Ok(parts),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 fn mcp_request_context(
     tx: Arc<str>,
