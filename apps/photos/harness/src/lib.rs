@@ -1,6 +1,6 @@
 //! In-process mesh of photo-library nodes for federation integration tests.
 //!
-//! Each node is a real `myko_node::Node` with its own Redb journal and an Iroh
+//! Each node is a real `myko_node::NodeRuntime` with its own Redb journal and an Iroh
 //! endpoint, opened with every entity, edge, command, view and work the binary
 //! links. A node holds only what it watches: it links to places that may hold
 //! things, watches walks from albums, and serves an album only to principals
@@ -19,7 +19,7 @@ use myko_federation::{
 };
 use myko_node::{
     ConfigureLanDiscovery, EndpointId, Grant, LanPresence, Link, NativeNodeDescriptor,
-    NearbyNodesView, Node, RemoveGrant, Unlink, Unwatch, WalkSyncStatus, Watch, WorkTally,
+    NearbyNodesView, NodeRuntime, RemoveGrant, Unlink, Unwatch, WalkSyncStatus, Watch, WorkTally,
     endpoint_principal_id, peer_id,
 };
 pub use myko_node::{LanDiscoveryStatus, Share, WorkError, WorkPace};
@@ -131,7 +131,7 @@ pub fn sketch(photo: &Photo) -> Vec<u8> {
 /// One running photo node.
 pub struct PhotoNode {
     pub device: Device,
-    pub node: Node,
+    pub node: NodeRuntime,
 }
 
 impl PhotoNode {
@@ -148,7 +148,7 @@ impl PhotoNode {
             |_: &_| -> Result<Arc<dyn AccessPolicy>, _> { Ok(Arc::new(DenyAllAccessPolicy)) };
         let node = match network {
             Network::Loopback => {
-                Node::open_loopback_application_with_policy(
+                NodeRuntime::open_loopback_application_with_policy(
                     data_dir,
                     RETRY_INTERVAL,
                     application,
@@ -157,8 +157,13 @@ impl PhotoNode {
                 .await
             }
             Network::Lan => {
-                Node::open_application_with_policy(data_dir, RETRY_INTERVAL, application, policy)
-                    .await
+                NodeRuntime::open_application_with_policy(
+                    data_dir,
+                    RETRY_INTERVAL,
+                    application,
+                    policy,
+                )
+                .await
             }
         }
         .map_err(|error| format!("open {device}: {error}"))?;

@@ -19,7 +19,7 @@ use myko_local::{LocalCommandClient, LocalNodeClient, LocalNodeServer};
 use myko_node::{
     AddPeer, AdvertisedServicesView, ConfirmPairing,
     FederationService, InitiatePairing, IssuePairingInvitation,
-    NativeNodeDescriptor, Node, NodeStatus, NodeStatusView, PairingInitiationPhase,
+    NativeNodeDescriptor, NodeRuntime, NodeStatus, NodeStatusView, PairingInitiationPhase,
     PairingInitiationReport, PairingInvitation, PairingReceipt, PairingReceiptRow,
     PairingReceiptsView, PairingRedemptionPhase, PairingRedemptionReport, Peer, PeerReport,
     PeersView, RedeemPairingInvitation, RemovePeer, ServiceCapabilityReport, SetPeerReplication,
@@ -29,14 +29,14 @@ use myko_node::{
 async fn open_loopback_allow(
     data_dir: impl AsRef<std::path::Path>,
     retry_interval: Duration,
-) -> Result<Node, myko_node::NodeError> {
-    Node::open_loopback_with_policy(data_dir, retry_interval, |_| {
+) -> Result<NodeRuntime, myko_node::NodeError> {
+    NodeRuntime::open_loopback_with_policy(data_dir, retry_interval, |_| {
         Ok(Arc::new(AllowAllAccessPolicy))
     })
     .await
 }
 
-fn watch_peers(node: &Node) -> Result<myko_federation::LiveCollection<Peer>, String> {
+fn watch_peers(node: &NodeRuntime) -> Result<myko_federation::LiveCollection<Peer>, String> {
     node.application()
         .watch_view_live(&PeersView {
             source_node: node.node().node_id(),
@@ -44,7 +44,7 @@ fn watch_peers(node: &Node) -> Result<myko_federation::LiveCollection<Peer>, Str
         .map_err(|error| error.to_string())
 }
 
-fn watch_node_statuses(node: &Node) -> Result<myko_federation::LiveCollection<NodeStatus>, String> {
+fn watch_node_statuses(node: &NodeRuntime) -> Result<myko_federation::LiveCollection<NodeStatus>, String> {
     node.application()
         .watch_view_live(&NodeStatusView {
             source_node: node.node().node_id(),
@@ -52,7 +52,7 @@ fn watch_node_statuses(node: &Node) -> Result<myko_federation::LiveCollection<No
         .map_err(|error| error.to_string())
 }
 
-async fn add_pinned_peer(node: &Node, descriptor: NativeNodeDescriptor) -> Result<Peer, String> {
+async fn add_pinned_peer(node: &NodeRuntime, descriptor: NativeNodeDescriptor) -> Result<Peer, String> {
     myko_federation::CommandWatchingClient::exec_typed_command(
         node.application(),
         AddPeer {
@@ -63,7 +63,7 @@ async fn add_pinned_peer(node: &Node, descriptor: NativeNodeDescriptor) -> Resul
     .map_err(|error| error.to_string())
 }
 
-async fn remove_peer(node: &Node, endpoint_id: myko_iroh::EndpointId) -> Result<(), String> {
+async fn remove_peer(node: &NodeRuntime, endpoint_id: myko_iroh::EndpointId) -> Result<(), String> {
     myko_federation::CommandWatchingClient::exec_typed_command(
         node.application(),
         RemovePeer {
@@ -217,7 +217,7 @@ async fn identity_backed_application_honors_the_startup_barrier() -> Result<(), 
     let identity = SecretKey::generate();
     let endpoint_id = identity.public();
     let application = MykoApplication::builder().build();
-    let (node, startup) = Node::open_application_starting_with_identity_and_policy(
+    let (node, startup) = NodeRuntime::open_application_starting_with_identity_and_policy(
         directory.path(),
         Duration::from_millis(20),
         identity,
@@ -324,7 +324,7 @@ async fn caller_owned_identity_remains_outside_node_storage() -> Result<(), Stri
     let identity = SecretKey::generate();
     let endpoint_id = identity.public();
     let open = |identity| {
-        Node::open_loopback_application_with_identity_and_policy(
+        NodeRuntime::open_loopback_application_with_identity_and_policy(
             directory.path(),
             Duration::from_millis(20),
             identity,
@@ -364,7 +364,7 @@ async fn restored_policy_is_installed_before_the_router_serves() -> Result<(), S
         .await
         .map_err(|error| error.to_string())?;
 
-    let reopened = Node::open_loopback_with_policy(directory.path(), retry_interval, |_| {
+    let reopened = NodeRuntime::open_loopback_with_policy(directory.path(), retry_interval, |_| {
         Ok(Arc::new(DenyAllPolicy))
     })
     .await
@@ -389,7 +389,7 @@ async fn durable_node_routes_generic_remote_command_lifecycles() -> Result<(), S
     let local_directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let remote_directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let retry_interval = Duration::from_millis(20);
-    let local = Node::open_loopback_with_policy(local_directory.path(), retry_interval, |_| {
+    let local = NodeRuntime::open_loopback_with_policy(local_directory.path(), retry_interval, |_| {
         Ok(Arc::new(myko_federation::AllowAllAccessPolicy))
     })
     .await
@@ -398,7 +398,7 @@ async fn durable_node_routes_generic_remote_command_lifecycles() -> Result<(), S
         .service::<ReactiveService>()
         .build();
     let remote_policy = RecordingAllowPolicy::default();
-    let remote = Node::open_loopback_application_with_policy(
+    let remote = NodeRuntime::open_loopback_application_with_policy(
         remote_directory.path(),
         retry_interval,
         remote_application,
@@ -559,7 +559,7 @@ async fn connected_client_places_a_command_on_a_capable_peer() -> Result<(), Str
     let remote_application = MykoApplication::builder()
         .service::<ReactiveService>()
         .build();
-    let remote = Node::open_loopback_application_with_policy(
+    let remote = NodeRuntime::open_loopback_application_with_policy(
         remote_directory.path(),
         retry_interval,
         remote_application,
@@ -840,7 +840,7 @@ async fn peer_replication_selection_survives_restart() -> Result<(), String> {
 }
 
 async fn complete_pairing_redemption(
-    target: &Node,
+    target: &NodeRuntime,
     invitation: PairingInvitation,
 ) -> Result<PairingReceipt, String> {
     let redemption = myko_federation::CommandWatchingClient::exec_typed_command(
@@ -900,7 +900,7 @@ async fn receive_pairing_receipt(
     Ok(received.clone())
 }
 
-async fn confirm_pairing(node: &Node, receipt: PairingReceipt) -> Result<Peer, String> {
+async fn confirm_pairing(node: &NodeRuntime, receipt: PairingReceipt) -> Result<Peer, String> {
     myko_federation::CommandWatchingClient::exec_typed_command(
         node.application(),
         ConfirmPairing {
@@ -913,7 +913,7 @@ async fn confirm_pairing(node: &Node, receipt: PairingReceipt) -> Result<Peer, S
 }
 
 async fn complete_pairing_initiation(
-    source: &Node,
+    source: &NodeRuntime,
     peer: NativeNodeDescriptor,
 ) -> Result<PairingReceipt, String> {
     let initiation = myko_federation::CommandWatchingClient::exec_typed_command(

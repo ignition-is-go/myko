@@ -4,13 +4,13 @@ use myko::MykoApplication;
 use myko_federation::{AccessPolicy, DenyAllAccessPolicy};
 use myko_node::{
     ConfigureLanDiscovery, LanDiscoverySetting, LanDiscoveryStatus, LanPresence, NearbyNodesView,
-    Node,
+    NodeRuntime,
 };
 
 /// Opens a node the way an application that serves nothing does: every
 /// linked handler, and a policy that refuses every remote caller.
-async fn open_serving_nothing(data_dir: &std::path::Path) -> Result<Node, String> {
-    Node::open_loopback_application_with_policy(
+async fn open_serving_nothing(data_dir: &std::path::Path) -> Result<NodeRuntime, String> {
+    NodeRuntime::open_loopback_application_with_policy(
         data_dir,
         Duration::from_millis(20),
         MykoApplication::linked(),
@@ -20,7 +20,7 @@ async fn open_serving_nothing(data_dir: &std::path::Path) -> Result<Node, String
     .map_err(|error| error.to_string())
 }
 
-fn held_setting(node: &Node) -> Result<Option<LanDiscoverySetting>, String> {
+fn held_setting(node: &NodeRuntime) -> Result<Option<LanDiscoverySetting>, String> {
     Ok(node
         .node()
         .entities::<LanDiscoverySetting>()

@@ -113,7 +113,10 @@ fn read_grant(admin: &Principal, reader: &Principal, id: &str) -> Result<Authori
     })
 }
 
-fn bootstrap_reader(a: &myko_node::Node, reader: &Principal) -> Result<Principal, Box<dyn Error>> {
+fn bootstrap_reader(
+    a: &myko_node::NodeRuntime,
+    reader: &Principal,
+) -> Result<Principal, Box<dyn Error>> {
     let policy = Arc::new(AuthorityPolicy::new(a.application().clone(), realm()));
     a.node().set_command_access_policy(policy.clone())?;
     let admin = Principal::node(PrincipalId::new("admin"));
@@ -126,7 +129,7 @@ fn bootstrap_reader(a: &myko_node::Node, reader: &Principal) -> Result<Principal
     Ok(admin)
 }
 
-fn install_pair(a: &mut myko_node::Node, b: &mut myko_node::Node) -> TestResult {
+fn install_pair(a: &mut myko_node::NodeRuntime, b: &mut myko_node::NodeRuntime) -> TestResult {
     let [a_key, b_key] = keys();
     let config = AuthorityRuntimeConfig {
         realm: realm(),
@@ -194,7 +197,7 @@ async fn certified_grant_revocation_recovers_all_owned_outputs() -> TestResult {
 }
 
 async fn exercise_grant_lifecycle(
-    server: &myko_node::Node,
+    server: &myko_node::NodeRuntime,
     client: &IrohReplicator,
     stranger: &IrohReplicator,
     admin: &Principal,
@@ -323,7 +326,10 @@ async fn assert_reopened_grants(path: &std::path::Path, commands: [CommandId; 2]
     Ok(())
 }
 
-async fn assert_stranger_denied(server: &myko_node::Node, stranger: &IrohReplicator) -> TestResult {
+async fn assert_stranger_denied(
+    server: &myko_node::NodeRuntime,
+    stranger: &IrohReplicator,
+) -> TestResult {
     let started = std::time::Instant::now();
     let denied = tokio::time::timeout(
         PHASE_TIMEOUT,

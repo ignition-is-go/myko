@@ -12,7 +12,7 @@ use myko_federation::{
 use myko_iroh::{EndpointAddr, IrohScopedEvidenceEndpoint, endpoint_principal_id};
 use serde::{Deserialize, Serialize};
 
-use crate::{Node, NodeError};
+use crate::{NodeError, NodeRuntime};
 
 #[cfg(test)]
 mod tests;
@@ -72,7 +72,7 @@ impl AuthorityRuntimeConfig {
     }
 }
 
-impl Node {
+impl NodeRuntime {
     /// Install certified authority using this node's existing transport and dispatcher.
     /// Configure history access separately and initialize application resources before
     /// releasing startup. Publication retries as the configured peers become ready.

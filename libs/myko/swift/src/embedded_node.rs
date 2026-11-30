@@ -4,7 +4,7 @@ use std::{
 };
 
 use myko_federation::NodeId;
-use myko_node::{EndpointId, Node, SecretKey};
+use myko_node::{EndpointId, NodeRuntime, SecretKey};
 use tokio::runtime::{Builder, Runtime};
 
 const IDENTITY_BYTES: usize = 32;
@@ -92,7 +92,7 @@ impl<Active> EmbeddedNodeHost<Active> {
         identity: SecretKey,
     ) -> Result<Self, EmbeddedNodeError> {
         let data_dir = data_dir.as_ref().to_path_buf();
-        let node_id = Node::load_or_create_node_id(&data_dir)
+        let node_id = NodeRuntime::load_or_create_node_id(&data_dir)
             .map_err(|error| EmbeddedNodeError::Storage(error.to_string()))?;
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)

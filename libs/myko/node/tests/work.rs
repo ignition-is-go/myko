@@ -18,7 +18,7 @@ use myko_federation::{
     entry::EntityRef,
 };
 use myko_node::{
-    Grant, Link, Node, Share, Watch, WorkClaim, WorkError, WorkOffer, WorkPace, WorkTally,
+    Grant, Link, NodeRuntime, Share, Watch, WorkClaim, WorkError, WorkOffer, WorkPace, WorkTally,
     endpoint_principal_id,
 };
 
@@ -172,7 +172,7 @@ use library::{
 const RETRY: Duration = Duration::from_millis(50);
 const RESOURCE: &str = "cpu";
 
-fn run<C>(node: &Node, command: C) -> Result<C::Output, myko::AppError>
+fn run<C>(node: &NodeRuntime, command: C) -> Result<C::Output, myko::AppError>
 where
     C: CommandHandler + MykoCommand + MykoCommandContract<Output = C::Result>,
 {
@@ -208,7 +208,7 @@ fn quick(step_in: Duration) -> WorkPace {
 /// Three nodes that each link to, watch from, and serve the other two, with
 /// one album made on the first.
 struct Mesh {
-    nodes: Vec<Node>,
+    nodes: Vec<NodeRuntime>,
     album: AlbumId,
     _directories: Vec<tempfile::TempDir>,
 }
@@ -220,7 +220,7 @@ impl Mesh {
         let mut nodes = Vec::new();
         for _ in 0..3 {
             let directory = tempfile::tempdir()?;
-            nodes.push(Node::open_loopback(directory.path(), RETRY).await?);
+            nodes.push(NodeRuntime::open_loopback(directory.path(), RETRY).await?);
             directories.push(directory);
         }
         run(
@@ -278,7 +278,7 @@ impl Mesh {
     async fn everywhere(
         &self,
         what: &str,
-        holds: impl Fn(&Node) -> bool + Send + Sync,
+        holds: impl Fn(&NodeRuntime) -> bool + Send + Sync,
     ) -> Result<(), String> {
         eventually(what, || self.nodes.iter().all(&holds)).await
     }
@@ -315,14 +315,14 @@ impl Mesh {
     }
 }
 
-fn offers(node: &Node) -> Vec<Arc<WorkOffer>> {
+fn offers(node: &NodeRuntime) -> Vec<Arc<WorkOffer>> {
     node.node()
         .entities::<WorkOffer>()
         .map(|offers| offers.items_snapshot())
         .unwrap_or_default()
 }
 
-fn thumbnail(node: &Node, photo: &PhotoId) -> Option<Arc<Thumbnail>> {
+fn thumbnail(node: &NodeRuntime, photo: &PhotoId) -> Option<Arc<Thumbnail>> {
     node.node()
         .entity::<Thumbnail>(&ThumbnailId::from(photo.as_ref()))
         .ok()
@@ -331,7 +331,7 @@ fn thumbnail(node: &Node, photo: &PhotoId) -> Option<Arc<Thumbnail>> {
 
 /// The nodes that wrote the Set entries a node holds for a photo's thumbnail.
 fn thumbnail_writers(
-    node: &Node,
+    node: &NodeRuntime,
     photo: &PhotoId,
 ) -> Result<Vec<NodeId>, Box<dyn std::error::Error>> {
     let subject = Subject::Entity(EntityRef::new(Thumbnail::TYPE_NAME, photo.as_ref()));
@@ -344,7 +344,7 @@ fn thumbnail_writers(
         .collect())
 }
 
-fn claimer(node: &Node, photo: &PhotoId) -> Option<NodeId> {
+fn claimer(node: &NodeRuntime, photo: &PhotoId) -> Option<NodeId> {
     node.node()
         .entities::<WorkClaim>()
         .ok()?
@@ -354,7 +354,7 @@ fn claimer(node: &Node, photo: &PhotoId) -> Option<NodeId> {
         .map(|claim| claim.node)
 }
 
-fn tally(node: &Node) -> WorkTally {
+fn tally(node: &NodeRuntime) -> WorkTally {
     node.work_tally::<MakeThumbnail>()
         .ok()
         .flatten()
@@ -370,7 +370,7 @@ fn make(photo: &Photo) -> RecordThumbnail {
 
 /// The node every holder's line puts first for a photo, from the offers
 /// `node` holds.
-fn first_in_line(node: &Node, photo: &PhotoId) -> Option<NodeId> {
+fn first_in_line(node: &NodeRuntime, photo: &PhotoId) -> Option<NodeId> {
     Line::for_item(
         photo.as_ref(),
         offers(node).iter().map(|offer| Candidate {
@@ -715,7 +715,7 @@ impl Sightings {
     /// `node`. The returned guard keeps the recording going.
     fn watch<T>(
         &self,
-        node: &Node,
+        node: &NodeRuntime,
         wanted: impl Fn(&T) -> Option<Arc<str>> + Send + Sync + 'static,
     ) -> Result<hyphae::SubscriptionGuard, Box<dyn std::error::Error>>
     where

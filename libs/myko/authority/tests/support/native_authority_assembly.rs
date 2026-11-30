@@ -18,18 +18,20 @@ impl AccessPolicy for AssemblyPolicy {
     }
 }
 
-async fn open_node(path: &std::path::Path) -> Result<myko_node::Node, Box<dyn Error>> {
-    Ok(myko_node::Node::open_loopback_application_with_policy(
-        path,
-        StdDuration::from_secs(1),
-        AuthorityPolicy::install(
-            MykoApplication::builder()
-                .service::<NativeService>()
-                .build(),
-        )?,
-        |_| Ok(Arc::new(AllowAllAccessPolicy)),
+async fn open_node(path: &std::path::Path) -> Result<myko_node::NodeRuntime, Box<dyn Error>> {
+    Ok(
+        myko_node::NodeRuntime::open_loopback_application_with_policy(
+            path,
+            StdDuration::from_secs(1),
+            AuthorityPolicy::install(
+                MykoApplication::builder()
+                    .service::<NativeService>()
+                    .build(),
+            )?,
+            |_| Ok(Arc::new(AllowAllAccessPolicy)),
+        )
+        .await?,
     )
-    .await?)
 }
 
 #[tokio::test]

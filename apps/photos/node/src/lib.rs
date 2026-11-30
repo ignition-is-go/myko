@@ -1,5 +1,5 @@
 //! A person-usable node for the photos test application: a terminal UI and a line-oriented headless mode,
-//! both driving one durable `myko_node::Node` through the same [`command::Command`] set.
+//! both driving one durable `myko_node::NodeRuntime` through the same [`command::Command`] set.
 
 pub mod app;
 pub mod command;

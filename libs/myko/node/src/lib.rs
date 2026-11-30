@@ -184,7 +184,7 @@ pub enum NodeError {
 /// The data directory is the node's operational identity boundary. Opening the
 /// same directory restores its event identity, transport identity, and every
 /// configured source-aware peer relationship.
-pub struct Node {
+pub struct NodeRuntime {
     data_dir: PathBuf,
     federation: NodeHandle,
     application: ApplicationHost,
@@ -882,7 +882,7 @@ where
     }
 }
 
-impl Node {
+impl NodeRuntime {
     /// Loads or creates the durable Myko history identity for a node directory.
     ///
     /// This does not bind a transport or start federation effects. It is

@@ -9,7 +9,7 @@ use myko_federation::{
     ScopeId, ScopeSelection, SelectedHistoryManifest, SelectedHistorySnapshot, ServiceId,
 };
 use myko_items::{ItemMutation, myko_service};
-use myko_node::Node;
+use myko_node::NodeRuntime;
 
 #[myko_service(ContinuityRecord)]
 pub struct ContinuityService;
@@ -96,8 +96,8 @@ fn continuity_application() -> MykoApplication {
         .build()
 }
 
-async fn open_continuity_node(data_dir: &Path) -> Result<Node, String> {
-    Node::open_loopback_application_with_policy(
+async fn open_continuity_node(data_dir: &Path) -> Result<NodeRuntime, String> {
+    NodeRuntime::open_loopback_application_with_policy(
         data_dir,
         Duration::from_millis(20),
         continuity_application(),
@@ -107,7 +107,7 @@ async fn open_continuity_node(data_dir: &Path) -> Result<Node, String> {
     .map_err(|error| error.to_string())
 }
 
-fn commit_record(node: &Node, scope_id: ScopeId, value: &str) -> Result<CommandId, String> {
+fn commit_record(node: &NodeRuntime, scope_id: ScopeId, value: &str) -> Result<CommandId, String> {
     let request = CommandRequest {
         id: CommandId::new(),
         service_id: ServiceId::new(ContinuityService::SERVICE_ID),
@@ -149,8 +149,8 @@ fn commit_record(node: &Node, scope_id: ScopeId, value: &str) -> Result<CommandI
 }
 
 async fn update_scope(
-    reader: &Node,
-    server: &Node,
+    reader: &NodeRuntime,
+    server: &NodeRuntime,
     previous: &ContinuityRecord,
 ) -> Result<CommandId, String> {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -191,8 +191,8 @@ async fn update_scope(
 }
 
 async fn remote_records(
-    reader: &Node,
-    server: &Node,
+    reader: &NodeRuntime,
+    server: &NodeRuntime,
     origin: Option<NodeId>,
     scope_id: ScopeId,
 ) -> Result<Option<Vec<ContinuityRecord>>, String> {
@@ -213,7 +213,7 @@ async fn remote_records(
 }
 
 fn materialized_records(
-    node: &Node,
+    node: &NodeRuntime,
     source_node: NodeId,
     scope_id: ScopeId,
 ) -> Result<Option<Vec<ContinuityRecord>>, String> {
@@ -223,7 +223,10 @@ fn materialized_records(
     Ok(watch.live().state().get().value)
 }
 
-fn retained_scope_history(node: &Node, scope: &ScopeId) -> Result<SelectedHistoryManifest, String> {
+fn retained_scope_history(
+    node: &NodeRuntime,
+    scope: &ScopeId,
+) -> Result<SelectedHistoryManifest, String> {
     let manifest = SelectedHistorySnapshot::current(node.node())
         .map_err(|error| error.to_string())?
         .retained_manifest(&ScopeSelection::Exact(scope.clone()))
@@ -238,8 +241,8 @@ fn retained_scope_history(node: &Node, scope: &ScopeId) -> Result<SelectedHistor
 }
 
 async fn replicate_record(
-    source: &Node,
-    replica: &Node,
+    source: &NodeRuntime,
+    replica: &NodeRuntime,
     origin: NodeId,
     scope: &ScopeId,
     record: &ContinuityRecord,
@@ -272,7 +275,7 @@ async fn replicate_record(
     Ok(())
 }
 
-fn require_non_replica(reader: &Node, commands: &[CommandId]) -> Result<(), String> {
+fn require_non_replica(reader: &NodeRuntime, commands: &[CommandId]) -> Result<(), String> {
     for command in commands {
         if reader
             .node()
@@ -289,7 +292,7 @@ fn require_non_replica(reader: &Node, commands: &[CommandId]) -> Result<(), Stri
 }
 
 fn require_recovered_command(
-    node: &Node,
+    node: &NodeRuntime,
     command: CommandId,
     expected: &ContinuityRecord,
 ) -> Result<(), String> {
@@ -307,8 +310,8 @@ fn require_recovered_command(
 }
 
 async fn require_remote_records(
-    reader: &Node,
-    server: &Node,
+    reader: &NodeRuntime,
+    server: &NodeRuntime,
     scope: &ScopeId,
     expectations: &[(Option<NodeId>, Vec<ContinuityRecord>)],
 ) -> Result<(), String> {

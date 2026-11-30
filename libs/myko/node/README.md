@@ -14,10 +14,10 @@ secret is created with mode `0600`.
 ```rust,no_run
 use std::time::Duration;
 
-use myko_node::Node;
+use myko_node::NodeRuntime;
 
 # async fn example() -> Result<(), myko_node::NodeError> {
-let node = Node::open("myko-data", Duration::from_secs(1)).await?;
+let node = NodeRuntime::open("myko-data", Duration::from_secs(1)).await?;
 println!("{}", serde_json::to_string_pretty(&node.descriptor())?);
 node.shutdown().await?;
 # Ok(())
@@ -37,7 +37,7 @@ The rest of the federation control plane uses the same application surface:
 
 - `ConfigureLanDiscovery` saves the node-local `LanDiscoverySetting`, which no
   edge reaches, so it works on a node that serves nothing;
-  `Node::lan_discovery_status` says what discovery is doing and
+  `NodeRuntime::lan_discovery_status` says what discovery is doing and
   `NearbyNodesView` lists what it sees.
 - `IssuePairingInvitation`, `RedeemPairingInvitation`, and `ConfirmPairing`
   drive pairing; `PairingRedemptionReport` and `PairingReceiptsView` expose its

@@ -1,7 +1,7 @@
 # photos
 
 A shared photo library used to exercise Myko federation by hand. Each device (phone, laptop, home-box,
-gpu-box) is a real `myko_node::Node` with its own Redb journal and Iroh identity, talking Iroh over
+gpu-box) is a real `myko_node::NodeRuntime` with its own Redb journal and Iroh identity, talking Iroh over
 loopback. The design it exercises is on the docs site (`apps/docs-site/content/guide.html`); most of that is not built yet, and this
 app does not pretend otherwise (see the table below).
 

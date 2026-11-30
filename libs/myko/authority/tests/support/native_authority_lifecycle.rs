@@ -58,7 +58,7 @@ pub async fn wait_prepared(node: &NodeHandle, id: CommandId) -> TestResult {
 async fn authority_worker_leaves_native_dispatch_owned_by_the_node() -> TestResult {
     let directory = tempfile::tempdir()?;
     let b = RedbJournal::open_node(directory.path().join("controller.redb"))?;
-    let native = myko_node::Node::open_loopback_application_with_policy(
+    let native = myko_node::NodeRuntime::open_loopback_application_with_policy(
         directory.path().join("native"),
         StdDuration::from_secs(1),
         AuthorityPolicy::install(

@@ -13,8 +13,8 @@ use myko_federation::{
     entry::{EdgeRef, EntityRef},
 };
 use myko_node::{
-    EntityGrant, Grant, Link, Node, RemoveGrant, Share, Standing, Unlink, Unwatch, WalkLinkState,
-    Watch, endpoint_principal_id, peer_id,
+    EntityGrant, Grant, Link, NodeRuntime, RemoveGrant, Share, Standing, Unlink, Unwatch,
+    WalkLinkState, Watch, endpoint_principal_id, peer_id,
 };
 use myko_wire::{NodeFrame, NodeRequest, NodeRequestEnvelope};
 
@@ -143,11 +143,11 @@ use library::{
 
 const RETRY: Duration = Duration::from_millis(50);
 
-async fn open(directory: &Path) -> Result<Node, myko_node::NodeError> {
-    Node::open_loopback(directory, RETRY).await
+async fn open(directory: &Path) -> Result<NodeRuntime, myko_node::NodeError> {
+    NodeRuntime::open_loopback(directory, RETRY).await
 }
 
-fn run<C>(node: &Node, command: C) -> Result<C::Output, myko::AppError>
+fn run<C>(node: &NodeRuntime, command: C) -> Result<C::Output, myko::AppError>
 where
     C: CommandHandler + MykoCommand + MykoCommandContract<Output = C::Result>,
 {
@@ -165,7 +165,7 @@ async fn eventually(what: &str, done: impl Fn() -> bool) -> Result<(), String> {
     Ok(())
 }
 
-fn principal(node: &Node) -> PrincipalId {
+fn principal(node: &NodeRuntime) -> PrincipalId {
     endpoint_principal_id(node.address().id)
 }
 
@@ -173,7 +173,7 @@ fn album_ref(album: &AlbumId) -> EntityRef {
     EntityRef::new(Album::TYPE_NAME, album.as_ref())
 }
 
-fn grant(source: &Node, album: &AlbumId, grantee: PrincipalId, share: Share) -> TestResult {
+fn grant(source: &NodeRuntime, album: &AlbumId, grantee: PrincipalId, share: Share) -> TestResult {
     run(
         source,
         Grant {
@@ -186,12 +186,12 @@ fn grant(source: &Node, album: &AlbumId, grantee: PrincipalId, share: Share) -> 
     Ok(())
 }
 
-fn share(source: &Node, album: &AlbumId, with: &Node) -> TestResult {
+fn share(source: &NodeRuntime, album: &AlbumId, with: &NodeRuntime) -> TestResult {
     grant(source, album, principal(with), Share::Watch)
 }
 
 /// What a node holds of the grant on an album to a principal.
-fn granted(node: &Node, album: &AlbumId, to: &Node) -> Option<Standing> {
+fn granted(node: &NodeRuntime, album: &AlbumId, to: &NodeRuntime) -> Option<Standing> {
     let (start, grantee) = (album_ref(album), principal(to));
     node.node()
         .entities::<EntityGrant>()
@@ -202,7 +202,7 @@ fn granted(node: &Node, album: &AlbumId, to: &Node) -> Option<Standing> {
         .map(|(_, grant)| grant.standing)
 }
 
-fn link(node: &Node, to: &Node) -> TestResult {
+fn link(node: &NodeRuntime, to: &NodeRuntime) -> TestResult {
     run(
         node,
         Link {
@@ -212,7 +212,7 @@ fn link(node: &Node, to: &Node) -> TestResult {
     Ok(())
 }
 
-fn watch(node: &Node, album: &AlbumId) -> TestResult {
+fn watch(node: &NodeRuntime, album: &AlbumId) -> TestResult {
     run(
         node,
         Watch {
@@ -222,7 +222,7 @@ fn watch(node: &Node, album: &AlbumId) -> TestResult {
     Ok(())
 }
 
-fn caption(node: &Node, photo: &PhotoId) -> Option<String> {
+fn caption(node: &NodeRuntime, photo: &PhotoId) -> Option<String> {
     node.node()
         .entity::<Photo>(photo)
         .ok()
@@ -230,12 +230,12 @@ fn caption(node: &Node, photo: &PhotoId) -> Option<String> {
         .map(|photo| photo.caption.clone())
 }
 
-fn has_album(node: &Node, album: &AlbumId) -> bool {
+fn has_album(node: &NodeRuntime, album: &AlbumId) -> bool {
     matches!(node.node().entity::<Album>(album), Ok(Some(_)))
 }
 
 /// Counts the entries a node holds that it copied from another node.
-fn copied_entries(node: &Node) -> Result<usize, myko_federation::NodeError> {
+fn copied_entries(node: &NodeRuntime) -> Result<usize, myko_federation::NodeError> {
     Ok(node
         .node()
         .events_after(None)?
@@ -247,7 +247,7 @@ fn copied_entries(node: &Node) -> Result<usize, myko_federation::NodeError> {
         .sum())
 }
 
-async fn following(node: &Node) -> Result<(), String> {
+async fn following(node: &NodeRuntime) -> Result<(), String> {
     eventually("every walk follower has a stream open", || {
         node.walk_statuses().is_ok_and(|statuses| {
             !statuses.is_empty()
@@ -579,8 +579,8 @@ async fn watcher_of_one_album_holds_a_shared_photo_but_not_the_other_album() -> 
 /// Opens a walk stream from `caller` to `source` and returns its frames as
 /// they arrive.
 fn follow_raw(
-    caller: &Node,
-    source: &Node,
+    caller: &NodeRuntime,
+    source: &NodeRuntime,
     walk: Walk,
     after: Option<LogPosition>,
 ) -> flume::Receiver<NodeFrame> {
@@ -611,8 +611,8 @@ fn entries_in(frame: NodeFrame) -> Result<usize, String> {
 
 /// Two albums of one photo each on `source`, the first granted to `caller`.
 fn granted_and_ungranted(
-    source: &Node,
-    caller: &Node,
+    source: &NodeRuntime,
+    caller: &NodeRuntime,
 ) -> Result<(AlbumId, AlbumId), Box<dyn std::error::Error>> {
     let (granted, ungranted) = (AlbumId::from("granted"), AlbumId::from("ungranted"));
     for album in [&granted, &ungranted] {
@@ -636,7 +636,7 @@ fn granted_and_ungranted(
 }
 
 /// Changes the photo of each album, the granted album's last.
-fn recaption(source: &Node, albums: [&AlbumId; 2], caption: &str) -> TestResult {
+fn recaption(source: &NodeRuntime, albums: [&AlbumId; 2], caption: &str) -> TestResult {
     for album in albums {
         run(
             source,
@@ -760,9 +760,9 @@ async fn a_grant_given_later_sends_the_whole_walk_and_one_taken_back_stops_it() 
 /// An album of one photo on `owner`, granted to each of `grantees`. Every
 /// node, `bystanders` included, links every other and watches the album.
 async fn shared_album(
-    owner: &Node,
-    grantees: &[(&Node, Share)],
-    bystanders: &[&Node],
+    owner: &NodeRuntime,
+    grantees: &[(&NodeRuntime, Share)],
+    bystanders: &[&NodeRuntime],
 ) -> Result<(AlbumId, PhotoId), Box<dyn std::error::Error>> {
     let (album, photo) = (AlbumId::from("shared"), PhotoId::from("shared-photo"));
     run(
@@ -803,7 +803,7 @@ async fn shared_album(
     Ok((album, photo))
 }
 
-fn set_caption(node: &Node, photo: &PhotoId, caption: &str) -> TestResult {
+fn set_caption(node: &NodeRuntime, photo: &PhotoId, caption: &str) -> TestResult {
     run(
         node,
         SetCaption {
@@ -822,8 +822,8 @@ async fn settled() {
 /// Returns the first frames `caller` gets from `source` for an album and for
 /// an album that does not exist.
 async fn asked_and_missing(
-    caller: &Node,
-    source: &Node,
+    caller: &NodeRuntime,
+    source: &NodeRuntime,
     album: &AlbumId,
 ) -> Result<(NodeFrame, NodeFrame), String> {
     let follow = |album: &AlbumId| follow_raw(caller, source, Walk::from::<Album>(album), None);
@@ -1194,8 +1194,8 @@ async fn unwatching_and_unlinking_stop_the_follower() -> TestResult {
 /// Saves a checkpoint for the watcher's follower of `album` on `source`, as
 /// if an earlier run had left it.
 fn leave_checkpoint(
-    watcher: &Node,
-    source: &Node,
+    watcher: &NodeRuntime,
+    source: &NodeRuntime,
     album: &AlbumId,
     checkpoint: ReplicationCheckpoint,
 ) -> TestResult {
@@ -1205,8 +1205,8 @@ fn leave_checkpoint(
 }
 
 fn saved_cursor(
-    watcher: &Node,
-    source: &Node,
+    watcher: &NodeRuntime,
+    source: &NodeRuntime,
     album: &AlbumId,
 ) -> Result<Option<LogPosition>, Box<dyn std::error::Error>> {
     let key = myko_iroh::walk_cursor_key(source.address().id, &Walk::from::<Album>(album))?;
@@ -1348,7 +1348,7 @@ async fn arrivals(
 /// reports how long each took to be held by the watcher.
 async fn measure_changes(
     label: &str,
-    source: &Node,
+    source: &NodeRuntime,
     arrived: &flume::Receiver<(Instant, usize)>,
     photo: &PhotoId,
     samples: usize,
@@ -1403,15 +1403,15 @@ fn per_second(records: u32, elapsed: Duration) -> f64 {
     f64::from(records) / elapsed.as_secs_f64()
 }
 
-fn journal_len(node: &Node) -> Result<usize, myko_federation::NodeError> {
+fn journal_len(node: &NodeRuntime) -> Result<usize, myko_federation::NodeError> {
     node.node().events_after(None).map(|events| events.len())
 }
 
 /// Two linked nodes, the second watching an album of the first, and every
 /// photo row that changes on the second.
 struct Measured {
-    source: Node,
-    watcher: Node,
+    source: NodeRuntime,
+    watcher: NodeRuntime,
     album: AlbumId,
     photo: PhotoId,
     arrived: flume::Receiver<(Instant, usize)>,

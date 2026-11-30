@@ -1005,7 +1005,7 @@ mod tests {
     #[tokio::test]
     async fn discovered_pairing_passes_outer_capability_preflight() -> Result<(), String> {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let node = crate::Node::open_loopback_with_policy(
+        let node = crate::NodeRuntime::open_loopback_with_policy(
             directory.path(),
             Duration::from_millis(20),
             |_| Ok(Arc::new(myko_federation::AllowAllAccessPolicy)),
