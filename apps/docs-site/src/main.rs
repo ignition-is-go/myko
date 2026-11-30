@@ -452,6 +452,7 @@ fn render_markers() {
             let _ = slot.append_child(&badge);
         }
         let _ = append_summary_row(&rows, &section, rollup, &tally);
+        fill_strip_count(&section.id(), rollup, &tally);
     }
     if let Some(counts) = document().get_element_by_id("overview-counts") {
         counts.set_text_content(Some(&format!(
@@ -469,6 +470,17 @@ fn render_markers() {
             rules.describe()
         )));
     }
+}
+
+/// Shows how many of a section's capabilities are built, beside its link in the section list.
+fn fill_strip_count(section_id: &str, rollup: Marker, tally: &Tally) {
+    let selector = format!(".section-strip-links a[href=\"#{section_id}\"] .strip-count");
+    let Ok(Some(slot)) = document().query_selector(&selector) else {
+        return;
+    };
+    slot.set_class_name(&format!("strip-count mk-{}", rollup.key()));
+    slot.set_text_content(Some(&format!("{}/{}", tally.count(Marker::Built), tally.total())));
+    let _ = slot.set_attribute("title", &tally.describe());
 }
 
 fn append_summary_row(
@@ -749,7 +761,9 @@ fn App() -> impl IntoView {
                                         if active_anchor.get() == section.id { "location" } else { "false" }
                                     }
                                 >
-                                    <span>{section.number}</span>{section.label}
+                                    <span>{section.number}</span>
+                                    <span class="strip-label">{section.label}</span>
+                                    <span class="strip-count"></span>
                                 </a>
                             }
                         />

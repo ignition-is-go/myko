@@ -2392,6 +2392,39 @@ footer > p {
   margin-right: 5px;
 }
 
+.section-strip-links a .strip-label {
+  color: inherit;
+  font: inherit;
+  margin-right: 0;
+}
+
+/* NOTE(ts): built out of all capabilities in the section, coloured by the section's marker. */
+.section-strip-links a .strip-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  margin: 0 0 0 7px;
+}
+
+.section-strip-links a .strip-count:empty {
+  display: none;
+}
+
+.section-strip-links a .strip-count.mk-built {
+  color: var(--lime);
+}
+
+.section-strip-links a .strip-count.mk-partly {
+  color: #dbc48c;
+}
+
+.section-strip-links a .strip-count.mk-not {
+  color: #e3936a;
+}
+
+.section-strip-links a .strip-count.mk-open {
+  color: var(--cyan);
+}
+
 .section-strip-links .strip-group {
   align-self: center;
   border-left: 1px solid var(--line-dark);
@@ -2472,10 +2505,22 @@ footer > p {
   }
 
   .docs-layout .section-strip-links a {
+    align-items: baseline;
     border-radius: 8px;
-    overflow: hidden;
+    display: flex;
     padding: 5px 9px;
+  }
+
+  .docs-layout .section-strip-links a .strip-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .docs-layout .section-strip-links a .strip-count {
+    flex: none;
+    margin-left: 10px;
   }
 
   .docs-layout .section-strip-links .strip-group,
@@ -3436,8 +3481,11 @@ footer > p {
   display: grid;
   font-size: 14px;
   gap: 12px;
+  /* NOTE(ts): without an explicit track the column grows to the widest code line and pushes text off a phone. */
+  grid-template-columns: minmax(0, 1fr);
   line-height: 1.65;
   min-width: 0;
+  overflow-wrap: anywhere;
   padding: 16px 20px 20px;
 }
 
@@ -3612,9 +3660,22 @@ footer > p {
   }
 
   .docs-layout .section-strip-links a {
+    align-items: baseline;
     border-radius: 8px;
+    display: flex;
     font-size: 14px;
     padding: 9px 10px;
+  }
+
+  .docs-layout .section-strip-links a .strip-label {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .docs-layout .section-strip-links a .strip-count {
+    flex: none;
+    font-size: 12px;
+    margin-left: 10px;
   }
 
   .docs-layout .section-strip-links .strip-group,

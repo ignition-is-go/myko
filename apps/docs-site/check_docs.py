@@ -111,11 +111,7 @@ for pat in [r'\bwe\b',r'\bour\b','this site','proposal','decided',r'\bround',r'm
     if m: fail(f"banned prose {pat!r}: ...{text[max(0,m.start()-40):m.end()+40]!r}")
 # Outside implementation details the page describes only the model. Each allowed phrase is the one place
 # the model itself names a retired term in order to retire it.
-RETIRED=[r'\bquer(y|ies|ying)\b', r'\breports?\b', r'\bsagas?\b', r'\bclients?\b', r'client librar', r'\bbindings?\b',
-    r'\bservers?\b', r'\bruntimes\b', r'second runtime', r'\bfederated\b', r'\bscop(e|es|ed)\b', r'\braw events?\b', r'\bbundles?\b',
-    r'belongs_to', r'owns_many', r'myko_external', r'myko_client_id', r'myko_service', r'myko_query', r'myko_report', r'myko_saga',
-    r'scoped_by', r'scope_root', r'advertis\w* (a |the )?services?', r'type generation', r'generated (TypeScript|client) types',
-    r'wrappers? (around|of) (the|that) runtime', r'(TypeScript|Python|C#|C\+\+|Svelte|Vue|Swift) (client|library|libraries|binding|wrapper)']
+from retired import PROSE as RETIRED
 ALLOWED=['There are no sagas.', 'There are no clients.', 'Today, the word also names a bundle of item types.']
 aria=' '.join(re.findall(r'(?:aria-label|data-part)="([^"]*)"', outside))
 retired_text=' '.join([text, aria, ' '.join(re.findall(r'(?:label|group): (?:Some\()?"([^"]+)"', rs))])
