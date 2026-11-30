@@ -8,7 +8,7 @@ use std::{
 };
 
 use myko_photos::{
-    app::{ActsFor, App, MeshDir, Reach, Reply, Watching, WhichNode},
+    app::{ActsFor, App, Contact, Joining, MeshDir, Reach, Reply, WaitingOn, Watching, WhichNode},
     command::{Command, PeerName, PhotoSource},
 };
 use myko_photos_core::{AlbumId, Device, KeepingRole};
@@ -100,6 +100,67 @@ impl From<ActsFor> for PeerWhose {
             ActsFor::Other { name, .. } => Self::Other { name },
         }
     }
+}
+
+/// Whether a linked node has ever said anything to the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PeerContact {
+    Heard,
+    /// No record of it, no word of whom it acts for, and it does not answer: likely gone, so
+    /// unlinking it loses nothing.
+    NeverReached,
+}
+
+/// How far the phone is in becoming another device of a principal.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum JoinState {
+    NotAsked,
+    Waiting { on: JoinWaitingOn },
+    Joined,
+}
+
+/// Whom a phone that asked to join is waiting on.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum JoinWaitingOn {
+    /// It asked before this run, or named no node: any linked node that vouches is heard.
+    AnyLinkedNode,
+    Node {
+        name: String,
+        reach: PeerReach,
+        /// What the principal it acts for is called, once it has said.
+        principal: Option<String>,
+    },
+}
+
+impl From<Joining> for JoinState {
+    fn from(joining: Joining) -> Self {
+        match joining {
+            Joining::NotAsked => Self::NotAsked,
+            Joining::Joined => Self::Joined,
+            Joining::Waiting(WaitingOn::AnyLinked) => Self::Waiting {
+                on: JoinWaitingOn::AnyLinkedNode,
+            },
+            Joining::Waiting(WaitingOn::Node(asked)) => Self::Waiting {
+                on: JoinWaitingOn::Node {
+                    name: asked.name,
+                    reach: asked.reach.into(),
+                    principal: asked.principal,
+                },
+            },
+        }
+    }
+}
+
+/// A node the phone could ask to vouch for it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct JoinOfferView {
+    /// What [`PhoneNode::join_through`] takes for it.
+    pub peer: String,
+    pub name: String,
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    /// What the principal it acts for is called, once it has said.
+    pub principal: Option<String>,
 }
 
 /// The principal the phone acts for.
@@ -222,6 +283,7 @@ pub struct PeerView {
     pub device: Option<String>,
     pub reach: PeerReach,
     pub whose: PeerWhose,
+    pub contact: PeerContact,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -239,6 +301,9 @@ pub struct PhoneSnapshot {
     pub offered: Vec<OfferedView>,
     /// Places the phone links to.
     pub peers: Vec<PeerView>,
+    pub joining: JoinState,
+    /// Nodes the phone could ask to vouch for it, while it acts for nobody.
+    pub join_offers: Vec<JoinOfferView>,
     /// Devices with a `.peer` file in the mesh dir, linked or not.
     pub published: Vec<String>,
     pub current_album: Option<String>,
@@ -390,6 +455,22 @@ impl PhoneNode {
                         device: peer.device.map(|device| device.to_string()),
                         reach: peer.reach.into(),
                         whose: peer.acts_for.into(),
+                        contact: match peer.contact {
+                            Contact::Heard => PeerContact::Heard,
+                            Contact::NeverReached => PeerContact::NeverReached,
+                        },
+                    })
+                    .collect(),
+                joining: snapshot.joining.into(),
+                join_offers: snapshot
+                    .join_offers
+                    .into_iter()
+                    .map(|offer| JoinOfferView {
+                        peer: offer.short,
+                        name: offer.name,
+                        hostname: offer.hostname,
+                        model: offer.model,
+                        principal: offer.principal,
                     })
                     .collect(),
                 published: app
@@ -478,8 +559,9 @@ impl PhoneNode {
         })
     }
 
-    /// Asks to be vouched for by a node that already acts for a principal: `place` is linked
-    /// first, and the phone acts for that principal once a node there vouches for it.
+    /// Asks to be vouched for by a node that already acts for a principal: `place` (a join
+    /// offer's `peer`, or anything `link` takes) is linked first, and the phone acts for that
+    /// principal once any linked node vouches for it. The snapshot's `joining` follows it.
     ///
     /// # Errors
     ///
@@ -610,6 +692,10 @@ mod tests {
     /// phone with nothing shared, the phone keeps it when it chooses to, and what it adds
     /// reaches the laptop. A friend's node shares an album with that principal, and the phone
     /// sees the offer without holding the album.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one story, told in the order it happens"
+    )]
     fn scenario() -> Result<Seen, PhotosError> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let mesh = dir.path().join("mesh");
@@ -775,6 +861,159 @@ mod tests {
             );
             assert_eq!(seen.links, 2, "the phone links the laptop and the friend");
         }
+    }
+
+    fn open_in(
+        dir: &std::path::Path,
+        label: &str,
+        network: NetworkMode,
+    ) -> Result<Arc<PhoneNode>, PhotosError> {
+        PhoneNode::open(
+            dir.join(label).join("mesh").display().to_string(),
+            dir.join("photos").display().to_string(),
+            network,
+            label.to_owned(),
+            Some("test machine".to_owned()),
+        )
+    }
+
+    /// A node the phone linked once and that will never answer again: its data is gone.
+    fn stale_address(dir: &std::path::Path) -> Result<String, PhotosError> {
+        let old = open_in(dir, "old-desktop", NetworkMode::Lan)?;
+        let address = old.address()?;
+        old.close()?;
+        std::fs::remove_dir_all(dir.join("old-desktop")).map_err(|error| error.to_string())?;
+        Ok(address)
+    }
+
+    fn ensure(holds: bool, what: impl FnOnce() -> String) -> Result<(), PhotosError> {
+        if holds { Ok(()) } else { Err(what().into()) }
+    }
+
+    fn waiting_on(state: &JoinState) -> Option<(&str, PeerReach)> {
+        match state {
+            JoinState::Waiting {
+                on: JoinWaitingOn::Node { name, reach, .. },
+            } => Some((name, *reach)),
+            JoinState::Waiting {
+                on: JoinWaitingOn::AnyLinkedNode,
+            }
+            | JoinState::NotAsked
+            | JoinState::Joined => None,
+        }
+    }
+
+    /// The iPad linked a desktop whose data is since gone, asked through it, and never heard
+    /// back; the live desktop, which already vouched for it, is only nearby. The join screen
+    /// offers the live desktop by name and not the dead one, and one tap through it joins.
+    #[test]
+    fn a_phone_joins_through_the_nearby_desktop_not_a_dead_linked_one() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let stale = stale_address(dir.path())?;
+        let phone = open_in(dir.path(), "iPad", NetworkMode::Lan)?;
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Lan)?;
+        phone.link(&stale)?;
+        let stale_short = phone
+            .snapshot()?
+            .peers
+            .first()
+            .map(|peer| peer.short_id.clone())
+            .ok_or_else(|| "the dead node is not linked".to_owned())?;
+        phone.join_through(&stale_short)?;
+        let asked_stale = phone.snapshot()?;
+        desktop.start_principal("Trevor")?;
+        desktop.vouch(&phone.address()?)?;
+
+        eventually("the phone offers the nearby desktop", || {
+            Ok(phone
+                .snapshot()?
+                .join_offers
+                .iter()
+                .any(|offer| offer.name == "home-box"))
+        })?;
+        let offered = phone.snapshot()?;
+        let desktop_offer = offered
+            .join_offers
+            .iter()
+            .find(|offer| offer.name == "home-box")
+            .ok_or_else(|| "home-box left the offers".to_owned())?;
+        let reply = phone.join_through(&desktop_offer.peer)?;
+        let asked = phone.snapshot()?.joining;
+        eventually("the phone acts for Trevor", || {
+            let seen = phone.snapshot()?;
+            Ok(seen.joining == JoinState::Joined && seen.me.is_some_and(|me| me.name == "Trevor"))
+        })?;
+        let joined = phone.snapshot()?;
+        phone.close()?;
+        desktop.close()?;
+
+        ensure(
+            waiting_on(&asked_stale.joining) == Some((stale_short.as_str(), PeerReach::Away)),
+            || {
+                format!(
+                    "asking through the dead node waits on it, away: {:?}",
+                    asked_stale.joining
+                )
+            },
+        )?;
+        ensure(
+            asked_stale.peers.first().map(|peer| peer.contact) == Some(PeerContact::NeverReached),
+            || "the dead node shows as never reached".to_owned(),
+        )?;
+        ensure(
+            offered
+                .join_offers
+                .iter()
+                .all(|offer| offer.peer != stale_short),
+            || format!("the dead node is not offered: {:?}", offered.join_offers),
+        )?;
+        ensure(reply.starts_with("asked home-box"), || reply.clone())?;
+        ensure(
+            asked == JoinState::Joined
+                || waiting_on(&asked).is_some_and(|(name, _)| name == "home-box"),
+            || format!("{asked:?}"),
+        )?;
+        ensure(joined.join_offers.is_empty(), || {
+            "a joined phone offers nothing to join".to_owned()
+        })?;
+        Ok(())
+    }
+
+    /// A peer goes by the name `peers` shows for it, and two of one name are refused.
+    #[test]
+    fn a_peer_is_named_as_peers_shows_it() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Loopback)?;
+        let tablet = open_in(dir.path(), "iPad", NetworkMode::Loopback)?;
+        let second = open_in(&dir.path().join("second"), "iPad", NetworkMode::Loopback)?;
+        desktop.start_principal("Trevor")?;
+        for node in [&tablet, &second] {
+            node.join_through(&desktop.address()?)?;
+        }
+        desktop.vouch(&tablet.address()?)?;
+        eventually("the desktop names the tablet", || {
+            Ok(desktop.run("peers")?.starts_with("iPad "))
+        })?;
+        let named = desktop.run("vouch iPad");
+        let by_name_on_tablet = tablet.run("unlink home-box");
+        desktop.vouch(&second.address()?)?;
+        eventually("the desktop names both", || {
+            Ok(desktop.run("peers")?.matches("iPad ").count() == 2)
+        })?;
+        let ambiguous = desktop.run("unvouch ipad");
+        tablet.close()?;
+        second.close()?;
+        desktop.close()?;
+        ensure(named.is_ok(), || format!("{named:?}"))?;
+        ensure(by_name_on_tablet.is_ok(), || {
+            format!("{by_name_on_tablet:?}")
+        })?;
+        ensure(
+            matches!(&ambiguous, Err(PhotosError::Failed { message })
+                if message.starts_with("2 peers are called ipad")),
+            || format!("{ambiguous:?}"),
+        )?;
+        Ok(())
     }
 
     #[test]

@@ -5,7 +5,7 @@ mod common;
 
 use myko::entities::node::KeepingRole;
 use myko_photos::{
-    app::{ActsFor, AlbumRow, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
+    app::{ActsFor, AlbumRow, Contact, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
     command::{Command, PeerName},
     images,
     ui::{self, Focus, KeyAction, View},
@@ -66,7 +66,9 @@ fn snapshot() -> Snapshot {
             device: Some(Device::HomeBox),
             reach: Reach::Away,
             acts_for: ActsFor::Unknown,
+            contact: Contact::Heard,
         }],
+        ..Snapshot::default()
     }
 }
 

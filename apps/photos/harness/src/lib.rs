@@ -26,8 +26,8 @@ use myko_federation::{
 use myko_node::{
     Adopt, ConfigureLanDiscovery, CreatePrincipal, EndpointId, EntityGrant, Grant, LanPresence,
     Link, NativeNodeDescriptor, NearbyNodesView, NodeProfile, NodeRuntime, RemoveGrant, RemoveSlip,
-    RenameNode, Standing, Unlink, Unwatch, Vouch, WalkSyncStatus, Watch, WorkTally, node_key,
-    peer_id, slip_walk,
+    RenameNode, Standing, Unlink, Unwatch, Vouch, WalkSyncStatus, Watch, WatchedWalk, WorkTally,
+    node_key, peer_id, slip_walk,
 };
 pub use myko_node::{LanDiscoveryStatus, WorkError, WorkPace};
 pub use myko_photos_core as core;
@@ -141,6 +141,14 @@ pub struct Me {
     /// What the principal is called, once its record is held.
     pub name: String,
     pub role: PermissionRole,
+}
+
+/// Whether a node has asked to be vouched for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinRequest {
+    NotAsked,
+    /// It watches its own slip on every linked node, so any of them that vouches for it is heard.
+    Asked,
 }
 
 /// One node in the list of the principal this node acts for.
@@ -295,6 +303,29 @@ impl PhotoNode {
             walk: slip_walk(&self.key()),
         })
         .map(drop)
+    }
+
+    /// Whether this node has asked to join, which it keeps asking every linked node until a
+    /// slip for it arrives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn join_request(&self) -> Result<JoinRequest, String> {
+        let walk = slip_walk(&self.key());
+        let asked = self
+            .node
+            .node()
+            .entities::<WatchedWalk>()
+            .map_err(|error| error.to_string())?
+            .snapshot()
+            .into_iter()
+            .any(|(_, watched)| watched.walk == walk);
+        Ok(if asked {
+            JoinRequest::Asked
+        } else {
+            JoinRequest::NotAsked
+        })
     }
 
     /// Says a linked node is another node of the principal this one acts for.

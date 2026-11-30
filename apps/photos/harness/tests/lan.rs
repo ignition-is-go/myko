@@ -56,8 +56,11 @@ async fn a_lan_node_links_a_nearby_one_and_watches_its_album() -> Result<(), Str
         .into_iter()
         .find(|node| node.node.name == "laptop-on-the-lan")
         .ok_or("the laptop left the nearby list")?;
-    assert_eq!(seen.node.hardware.model.as_deref(), Some("ThinkPad"));
-    assert_eq!(seen.node.keeping, Device::Laptop.keeping());
+    if seen.node.hardware.model.as_deref() != Some("ThinkPad")
+        || seen.node.keeping != Device::Laptop.keeping()
+    {
+        return Err(format!("the laptop describes itself wrongly: {:?}", seen.node));
+    }
     phone.link(seen.descriptor)?;
     phone.watch(&album)?;
 

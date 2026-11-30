@@ -19,8 +19,8 @@ use myko_photos_core::{
     ThumbnailBytes, Thumbnails,
 };
 use myko_photos_harness::{
-    LanDiscoveryStatus, Me, Network, PermissionRole, PhotoNode, PrincipalId, SlipStanding,
-    WorkError, WorkPace,
+    JoinRequest, LanDiscoveryStatus, Me, NearbyNode, Network, PermissionRole, PhotoNode,
+    PrincipalId, SlipStanding, WorkError, WorkPace,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -160,6 +160,71 @@ pub struct Snapshot {
     /// Albums other principals gave this node's principal, held or not.
     pub offered: Vec<OfferedRow>,
     pub peers: Vec<PeerRow>,
+    pub joining: Joining,
+    /// Nodes this one could ask to vouch for it, while it acts for nobody: nearby and published
+    /// nodes it has not linked, and linked ones that answer and act for someone.
+    pub join_offers: Vec<JoinOffer>,
+}
+
+/// How far this node is in becoming another node of a principal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Joining {
+    #[default]
+    NotAsked,
+    Waiting(WaitingOn),
+    Joined,
+}
+
+/// Whom a node that asked to join is waiting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitingOn {
+    /// It asked with no node named, or before this run: any linked node that vouches is heard.
+    AnyLinked,
+    Node(AskedNode),
+}
+
+/// The node a join was asked through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedNode {
+    pub name: String,
+    pub reach: Reach,
+    /// What the principal it acts for is called, once it has said.
+    pub principal: Option<String>,
+}
+
+/// A node this one could ask to vouch for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinOffer {
+    /// What `me join` takes for it: its short endpoint id.
+    pub short: String,
+    pub name: String,
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    /// What the principal it acts for is called, once it has said.
+    pub principal: Option<String>,
+}
+
+/// Whether a linked node has ever said anything to this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contact {
+    Heard,
+    /// No record of it, no word of whom it acts for, and it does not answer: likely gone for good.
+    NeverReached,
+}
+
+/// Where a named peer is.
+enum Place {
+    Linked(EndpointId),
+    Unlinked(NativeNodeDescriptor),
+}
+
+impl Place {
+    const fn endpoint(&self) -> EndpointId {
+        match self {
+            Self::Linked(endpoint) => *endpoint,
+            Self::Unlinked(descriptor) => descriptor.endpoint.id,
+        }
+    }
 }
 
 /// One node of the principal this node acts for.
@@ -246,6 +311,7 @@ pub struct PeerRow {
     pub device: Option<Device>,
     pub reach: Reach,
     pub acts_for: ActsFor,
+    pub contact: Contact,
 }
 
 impl Snapshot {
@@ -320,6 +386,8 @@ pub struct App {
     screen: Screen,
     /// The principal whose adoption of what this node made with no owner has run.
     adopted_for: Mutex<Option<PrincipalId>>,
+    /// The node the last `me join` named, this run.
+    asked_through: Mutex<Option<EndpointId>>,
 }
 
 impl App {
@@ -379,6 +447,7 @@ impl App {
             current_album: None,
             screen,
             adopted_for: Mutex::default(),
+            asked_through: Mutex::default(),
         };
         app.adopt_once()?;
         app.refresh_peer_addresses()?;
@@ -531,12 +600,22 @@ impl App {
             .collect()
     }
 
-    /// The name a linked node gave itself, which only a node of the same principal is told.
-    /// Another principal's node goes by whom it acts for, and a node that has said nothing
-    /// by its short id.
+    /// The name a linked node gave itself, which only a node of the same principal is told,
+    /// else what it advertises nearby. Another principal's node goes by whom it acts for, and a
+    /// node that has said nothing by its short id.
     fn peer_name(&self, endpoint: EndpointId) -> String {
+        self.name_of(endpoint, &self.node.nearby().unwrap_or_default())
+    }
+
+    fn name_of(&self, endpoint: EndpointId, nearby: &[NearbyNode]) -> String {
         if let Ok(Some(node)) = self.node.node_record(endpoint) {
             return node.name.clone();
+        }
+        if let Some(near) = nearby
+            .iter()
+            .find(|near| near.descriptor.endpoint.id == endpoint)
+        {
+            return near.node.name.clone();
         }
         match self.node.acts_for(endpoint) {
             Ok(Some((_, name))) if !name.is_empty() => format!("{name}'s node"),
@@ -634,11 +713,45 @@ impl App {
                 Some((descriptor.endpoint.id, device))
             })
             .collect();
+        let nearby = self.node.nearby()?;
+        let peers = self.peer_rows(me.as_ref(), &linked, &nearby, &published)?;
+        let joining = self.joining(me.as_ref(), &nearby)?;
+        let join_offers = match joining {
+            Joining::Joined => Vec::new(),
+            Joining::NotAsked | Joining::Waiting(_) => {
+                Self::join_offers(&peers, &linked, &nearby, &published)
+            }
+        };
+        Ok(Snapshot {
+            me,
+            nodes,
+            albums,
+            offered,
+            peers,
+            joining,
+            join_offers,
+        })
+    }
+
+    fn peer_rows(
+        &self,
+        me: Option<&Me>,
+        linked: &[EndpointId],
+        nearby: &[NearbyNode],
+        published: &BTreeMap<EndpointId, Device>,
+    ) -> Result<Vec<PeerRow>, String> {
         let mut peers = Vec::new();
-        for endpoint in linked {
+        for &endpoint in linked {
             let record = self.node.node_record(endpoint)?;
+            let reach = self.reach(endpoint)?;
+            let acts_for = self.acts_for(me, endpoint)?;
+            let near = nearby
+                .iter()
+                .find(|near| near.descriptor.endpoint.id == endpoint)
+                .map(|near| &near.node);
+            let described = record.as_deref().or(near);
             peers.push(PeerRow {
-                name: self.peer_name(endpoint),
+                name: self.name_of(endpoint, nearby),
                 hostname: record
                     .as_ref()
                     .and_then(|node| node.hardware.hostname.clone()),
@@ -646,21 +759,98 @@ impl App {
                 keeping: record.as_ref().map(|node| node.keeping),
                 short: endpoint.fmt_short().to_string(),
                 device: published.get(&endpoint).copied(),
-                reach: match self.node.connection(endpoint)? {
-                    NodeConnection::Connected => Reach::Connected,
-                    NodeConnection::Absent => Reach::Away,
+                contact: match (&described, &acts_for, reach) {
+                    (None, ActsFor::Unknown, Reach::Away) => Contact::NeverReached,
+                    _ => Contact::Heard,
                 },
-                acts_for: self.acts_for(me.as_ref(), endpoint)?,
+                reach,
+                acts_for,
             });
         }
         peers.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Snapshot {
-            me,
-            nodes,
-            albums,
-            offered,
-            peers,
+        Ok(peers)
+    }
+
+    fn reach(&self, endpoint: EndpointId) -> Result<Reach, String> {
+        Ok(match self.node.connection(endpoint)? {
+            NodeConnection::Connected => Reach::Connected,
+            NodeConnection::Absent => Reach::Away,
         })
+    }
+
+    fn joining(&self, me: Option<&Me>, nearby: &[NearbyNode]) -> Result<Joining, String> {
+        if me.is_some() {
+            return Ok(Joining::Joined);
+        }
+        if self.node.join_request()? == JoinRequest::NotAsked {
+            return Ok(Joining::NotAsked);
+        }
+        let through = *self
+            .asked_through
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(Joining::Waiting(match through {
+            None => WaitingOn::AnyLinked,
+            Some(endpoint) => WaitingOn::Node(AskedNode {
+                name: self.name_of(endpoint, nearby),
+                reach: self.reach(endpoint)?,
+                principal: self.node.acts_for(endpoint)?.map(|(_, name)| name),
+            }),
+        }))
+    }
+
+    /// A linked node that is away, or has not said it acts for anyone, cannot vouch now.
+    fn join_offers(
+        peers: &[PeerRow],
+        linked: &[EndpointId],
+        nearby: &[NearbyNode],
+        published: &BTreeMap<EndpointId, Device>,
+    ) -> Vec<JoinOffer> {
+        let linked_offers = peers
+            .iter()
+            .filter_map(|peer| match (&peer.acts_for, peer.reach) {
+                (ActsFor::Other { name, .. }, Reach::Connected) => Some(JoinOffer {
+                    short: peer.short.clone(),
+                    // NOTE(ts): another principal's node goes by "Ada's node" elsewhere, but the
+                    // offer already names Ada, so its device name says more.
+                    name: peer
+                        .device
+                        .map_or_else(|| peer.name.clone(), |device| device.name().to_owned()),
+                    hostname: peer.hostname.clone(),
+                    model: peer.model.clone(),
+                    principal: Some(name.clone()),
+                }),
+                (ActsFor::Other { .. } | ActsFor::Me | ActsFor::Unknown, _) => None,
+            });
+        let nearby_offers = nearby
+            .iter()
+            .filter(|near| !linked.contains(&near.descriptor.endpoint.id))
+            .map(|near| JoinOffer {
+                short: near.descriptor.endpoint.id.fmt_short().to_string(),
+                name: near.node.name.clone(),
+                hostname: near.node.hardware.hostname.clone(),
+                model: near.node.hardware.model.clone(),
+                principal: None,
+            });
+        let published_offers = published
+            .iter()
+            .filter(|(endpoint, _)| {
+                !linked.contains(endpoint)
+                    && !nearby
+                        .iter()
+                        .any(|near| near.descriptor.endpoint.id == **endpoint)
+            })
+            .map(|(endpoint, device)| JoinOffer {
+                short: endpoint.fmt_short().to_string(),
+                name: device.name().to_owned(),
+                hostname: None,
+                model: None,
+                principal: None,
+            });
+        linked_offers
+            .chain(nearby_offers)
+            .chain(published_offers)
+            .collect()
     }
 
     /// Runs one command and describes the result on one line.
@@ -767,28 +957,28 @@ impl App {
         Ok(format!("unshared {album} with {name}"))
     }
 
-    /// Asks to be vouched for, through `through` when one is named, which is linked first.
+    /// Asks to be vouched for, through `through` when one is named, which is linked first. The
+    /// ask reaches every linked node, so whichever vouches is heard.
     fn join(&self, through: Option<&PeerName>) -> Result<String, String> {
         if let Some(me) = self.node.me()? {
             return Err(format!("this node already acts for {}", me.name));
         }
-        if let Some(peer) = through
-            && !self.linked().contains(&self.endpoint(peer)?)
-        {
-            self.link(peer)?;
+        if let Some(peer) = through {
+            let endpoint = self.linked_endpoint(peer)?;
+            *self
+                .asked_through
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
         }
         self.node.ask_to_join()?;
-        Ok("asked: run `vouch` for this node on a node that already acts for you".to_owned())
+        Ok(describe_joining(&self.snapshot()?.joining))
     }
 
     /// Says a linked node is another of this principal's nodes.
     fn vouch(&self, peer: &PeerName) -> Result<String, String> {
-        let endpoint = self.endpoint(peer)?;
         // NOTE(ts): a node follows its principal's list only on places it linked, so the new
         // node's record comes back only once it is one of them.
-        if !self.linked().contains(&endpoint) {
-            self.link(peer)?;
-        }
+        let endpoint = self.linked_endpoint(peer)?;
         self.node.vouch(endpoint)?;
         Ok(format!(
             "vouched for {}: it acts for you once it runs `me join`",
@@ -820,12 +1010,9 @@ impl App {
         {
             return Ok(named);
         }
-        let endpoint = self.endpoint(peer)?;
         // NOTE(ts): this node receives only from places it linked, so what the other
         // principal changes comes back only once its node is one of them.
-        if !self.linked().contains(&endpoint) {
-            self.link(peer)?;
-        }
+        let endpoint = self.linked_endpoint(peer)?;
         let deadline = tokio::time::Instant::now().checked_add(ADDRESS_SETTLE);
         loop {
             match self.acts_for(me.as_ref(), endpoint)? {
@@ -872,22 +1059,33 @@ impl App {
     }
 
     fn link(&self, peer: &PeerName) -> Result<String, String> {
-        let descriptor = match peer {
-            PeerName::Device(device) => self.published_descriptor(*device)?,
-            PeerName::Address(descriptor) => descriptor.clone(),
-            PeerName::Nearby(n) => self.nearby_node(*n)?.descriptor,
-            PeerName::Endpoint(short) => {
-                return Err(format!(
-                    "link needs a device, a myko1: address or a nearby number, not {short}"
-                ));
+        match self.place(peer)? {
+            Place::Linked(endpoint) => Ok(format!("already linked {}", self.peer_name(endpoint))),
+            Place::Unlinked(descriptor) => {
+                let endpoint = self.link_descriptor(descriptor)?;
+                Ok(format!("linked {}", self.peer_name(endpoint)))
             }
-        };
+        }
+    }
+
+    fn link_descriptor(&self, descriptor: NativeNodeDescriptor) -> Result<EndpointId, String> {
         if descriptor.node_id == self.node.node_id() {
             return Err("a node cannot link to itself".to_owned());
         }
         let endpoint = descriptor.endpoint.id;
         self.node.link(descriptor)?;
-        Ok(format!("linked {}", self.peer_name(endpoint)))
+        Ok(endpoint)
+    }
+
+    /// The endpoint a peer name points at, linked first when it is not linked yet.
+    fn linked_endpoint(&self, peer: &PeerName) -> Result<EndpointId, String> {
+        match self.place(peer)? {
+            Place::Linked(endpoint) => Ok(endpoint),
+            Place::Unlinked(descriptor) if self.linked().contains(&descriptor.endpoint.id) => {
+                Ok(descriptor.endpoint.id)
+            }
+            Place::Unlinked(descriptor) => self.link_descriptor(descriptor),
+        }
     }
 
     async fn share(
@@ -915,19 +1113,72 @@ impl App {
 
     /// The endpoint a peer name points at.
     fn endpoint(&self, peer: &PeerName) -> Result<EndpointId, String> {
+        self.place(peer).map(|place| place.endpoint())
+    }
+
+    fn place(&self, peer: &PeerName) -> Result<Place, String> {
         match peer {
-            PeerName::Device(device) => Ok(self.published_descriptor(*device)?.endpoint.id),
-            PeerName::Address(descriptor) => Ok(descriptor.endpoint.id),
-            PeerName::Nearby(n) => Ok(self.nearby_node(*n)?.descriptor.endpoint.id),
-            PeerName::Endpoint(short) => self
-                .linked()
-                .into_iter()
-                .find(|id| id.fmt_short().to_string() == *short)
-                .ok_or_else(|| format!("no linked peer {short}; run `peers`")),
+            PeerName::Device(device) if *device == self.device => {
+                Err("a node cannot link to itself".to_owned())
+            }
+            PeerName::Device(device) => self.mesh.descriptor(*device)?.map_or_else(
+                || self.named(device.name()),
+                |descriptor| Ok(Place::Unlinked(descriptor)),
+            ),
+            PeerName::Address(descriptor) => Ok(Place::Unlinked(descriptor.clone())),
+            PeerName::Nearby(n) => Ok(Place::Unlinked(self.nearby_node(*n)?.descriptor)),
+            PeerName::Endpoint(text) => self.named(text),
         }
     }
 
-    fn nearby_node(&self, n: usize) -> Result<myko_photos_harness::NearbyNode, String> {
+    /// A peer by the name or short id `peers`, `nearby` or the join screen shows for it.
+    fn named(&self, text: &str) -> Result<Place, String> {
+        let nearby = self.node.nearby()?;
+        let called = |name: &str, endpoint: EndpointId| {
+            name.eq_ignore_ascii_case(text) || endpoint.fmt_short().to_string() == text
+        };
+        let mut found: BTreeMap<EndpointId, Place> = BTreeMap::new();
+        for endpoint in self.linked() {
+            if called(&self.name_of(endpoint, &nearby), endpoint) {
+                found.insert(endpoint, Place::Linked(endpoint));
+            }
+        }
+        for near in nearby {
+            let endpoint = near.descriptor.endpoint.id;
+            if called(&near.node.name, endpoint) {
+                found
+                    .entry(endpoint)
+                    .or_insert(Place::Unlinked(near.descriptor));
+            }
+        }
+        for device in self.mesh.published(self.device) {
+            if let Some(descriptor) = self.mesh.descriptor(device)?
+                && called(device.name(), descriptor.endpoint.id)
+            {
+                found
+                    .entry(descriptor.endpoint.id)
+                    .or_insert(Place::Unlinked(descriptor));
+            }
+        }
+        let count = found.len();
+        let mut found = found.into_iter();
+        match (found.next(), count) {
+            (None, _) => Err(format!("no peer {text}; run `peers` or `nearby`")),
+            (Some((_, place)), 1) => Ok(place),
+            (Some((first, _)), _) => {
+                let ids: Vec<String> = std::iter::once(first)
+                    .chain(found.map(|(endpoint, _)| endpoint))
+                    .map(|endpoint| endpoint.fmt_short().to_string())
+                    .collect();
+                Err(format!(
+                    "{count} peers are called {text} ({}); name one by its id",
+                    ids.join(", ")
+                ))
+            }
+        }
+    }
+
+    fn nearby_node(&self, n: usize) -> Result<NearbyNode, String> {
         self.node
             .nearby()?
             .into_iter()
@@ -991,17 +1242,8 @@ impl App {
     /// # Errors
     ///
     /// Returns an error if the discovery view cannot be read.
-    pub fn nearby(&self) -> Result<Vec<myko_photos_harness::NearbyNode>, String> {
+    pub fn nearby(&self) -> Result<Vec<NearbyNode>, String> {
         self.node.nearby()
-    }
-
-    fn published_descriptor(&self, device: Device) -> Result<NativeNodeDescriptor, String> {
-        if device == self.device {
-            return Err("a node cannot link to itself".to_owned());
-        }
-        self.mesh
-            .descriptor(device)?
-            .ok_or_else(|| format!("{device} has not started in this mesh dir (no {device}.peer)"))
     }
 
     fn add(&self, source: PhotoSource) -> Result<String, String> {
@@ -1139,9 +1381,7 @@ fn describe(snapshot: &Snapshot) -> String {
 
 fn describe_who(snapshot: &Snapshot) -> String {
     let Some(me) = &snapshot.me else {
-        return "this node acts for nobody: `me new <name>` starts a principal, `me join` asks \
-                a node that acts for you to vouch"
-            .to_owned();
+        return describe_joining(&snapshot.joining);
     };
     let nodes: Vec<String> = snapshot
         .nodes
@@ -1168,6 +1408,29 @@ fn describe_who(snapshot: &Snapshot) -> String {
         me.principal,
         nodes.join(", ")
     )
+}
+
+fn describe_joining(joining: &Joining) -> String {
+    match joining {
+        Joining::NotAsked => "this node acts for nobody: `me new <name>` starts a principal, \
+                              `me join <peer>` asks a node that acts for you to vouch"
+            .to_owned(),
+        Joining::Joined => "this node has joined".to_owned(),
+        Joining::Waiting(WaitingOn::AnyLinked) => "asked every linked node: waiting for one \
+                                                   that acts for you to vouch for this node"
+            .to_owned(),
+        Joining::Waiting(WaitingOn::Node(asked)) => {
+            let whose = asked.principal.as_ref().map_or_else(
+                || "it vouches for this node (run `vouch` there)".to_owned(),
+                |principal| format!("it confirms this is one of {principal}'s devices"),
+            );
+            let reach = match asked.reach {
+                Reach::Connected => "",
+                Reach::Away => " (not connected)",
+            };
+            format!("asked {}{reach}: waiting until {whose}", asked.name)
+        }
+    }
 }
 
 fn describe_offered(snapshot: &Snapshot) -> String {
