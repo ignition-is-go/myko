@@ -11,7 +11,8 @@ struct NodeBanner: View {
                 .font(.headline)
                 .accessibilityIdentifier("node-banner")
             if let me = store.snapshot?.me {
-                Text("\(me.name) · \(store.snapshot?.nodes.count ?? 0) devices")
+                let count = store.snapshot?.nodes.count ?? 0
+                Text("\(me.name) · \(count) \(count == 1 ? "device" : "devices")")
                     .font(.subheadline)
                     .accessibilityIdentifier("me-name")
             }
