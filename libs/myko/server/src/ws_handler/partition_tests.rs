@@ -766,13 +766,11 @@ async fn a_subscription_that_names_no_open_partition_is_refused_to_the_client() 
     let ctx = server();
     let mut client = Client::new("client");
 
-    let query = wrap_query("readings".into(), &GetAllPtReadings {})
-        .unwrap_or_else(|error| panic!("query: {error}"));
-    client.send(&ctx, MykoMessage::Query(query));
+    client.subscribe_all_readings(&ctx, "readings", Some("missing"), None);
     let refused = client.error().await;
     assert!(
-        matches!(&refused, MykoMessage::QueryError(error) if error.message.contains("partitioned")),
-        "a query over a partitioned type from root is refused: {refused:?}"
+        matches!(&refused, MykoMessage::QueryError(error) if error.message.contains("not open")),
+        "a query in a partition that is not open is refused: {refused:?}"
     );
 
     client.subscribe_levels(&ctx, "");
@@ -1421,4 +1419,296 @@ async fn a_subscription_naming_a_row_not_written_yet_opens_when_it_is() {
     client.register().await;
     let mut held = HashMap::new();
     client.wait_rows(&mut held, &[("b", 4)]);
+}
+
+// Queries the hook places in no partition -------------------------------------
+
+impl Client {
+    /// Subscribe to every reading, as `tx`. `place` is what the request
+    /// gives the subscription hook: a partition for [`server`], a seat for
+    /// [`seated_server`].
+    fn subscribe_all_readings(
+        &mut self,
+        ctx: &Arc<MykoServerContext>,
+        tx: &str,
+        place: Option<&str>,
+        window: Option<myko::wire::QueryWindow>,
+    ) {
+        let mut query = wrap_query(tx.into(), &GetAllPtReadings {})
+            .unwrap_or_else(|error| panic!("query: {error}"));
+        if let (Some(place), Some(payload)) = (place, query.query.as_object_mut()) {
+            for field in ["partition", "seat"] {
+                payload.insert(field.to_owned(), place.into());
+            }
+        }
+        query.window = window;
+        self.send(ctx, MykoMessage::Query(query));
+    }
+
+    /// Wait until the rows the client holds for its query are
+    /// `(partition, level)` of `want`, applying every query response, and
+    /// an initial response as a replacement. Returns the total the last
+    /// response reported.
+    fn wait_query_rows(
+        &self,
+        held: &mut HashMap<Arc<str>, (Arc<str>, i64)>,
+        want: &[(&str, i64)],
+    ) -> Option<usize> {
+        let mut want: Vec<(Arc<str>, i64)> =
+            want.iter().map(|(p, l)| (Arc::from(*p), *l)).collect();
+        want.sort();
+        let deadline = deadline();
+        let mut total = None;
+        loop {
+            let mut now: Vec<_> = held.values().cloned().collect();
+            now.sort();
+            if now == want {
+                return total;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.received.recv_timeout(left) {
+                Ok(MykoMessage::QueryResponse(response)) => {
+                    if response.sequence == 0 {
+                        held.clear();
+                    }
+                    total = response.total_count;
+                    for id in &response.deletes {
+                        held.remove(id);
+                    }
+                    for upsert in &response.upserts {
+                        if let Some(row) =
+                            AnyItem::as_any(upsert.item.as_ref()).downcast_ref::<PtReading>()
+                        {
+                            held.insert(row.id.0.clone(), (row.partition.clone(), row.level));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => panic!("rows {want:?} never held ({error}): held {now:?}"),
+            }
+        }
+    }
+
+    fn assert_no_error(&mut self) {
+        let error = self.priority_rx.try_recv();
+        assert!(error.is_err(), "the client was sent an error: {error:?}");
+    }
+}
+
+fn set_reading(ctx: &MykoServerContext, partition: &str, level: i64) {
+    ctx.set(&reading(partition, level))
+        .unwrap_or_else(|error| panic!("reading: {error}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplaced_query_of_a_partitioned_type_delivers_every_partitions_rows() {
+    let _serial = SERIAL.lock().await;
+    let ctx = grouped_server(&["a", "b"]);
+    let mut client = Client::new("client");
+    client.subscribe_all_readings(&ctx, "readings", None, None);
+    client.register().await;
+    let mut held = HashMap::new();
+    client.wait_query_rows(&mut held, &[("a", 1), ("b", 1)]);
+    client.assert_no_error();
+
+    set_reading(&ctx, "b", 7);
+    client.wait_query_rows(&mut held, &[("a", 1), ("b", 7)]);
+    set_reading(&ctx, "a", 3);
+    client.wait_query_rows(&mut held, &[("a", 3), ("b", 7)]);
+    ctx.del(&reading("b", 7))
+        .unwrap_or_else(|error| panic!("delete: {error}"));
+    client.wait_query_rows(&mut held, &[("a", 3)]);
+    client.assert_no_error();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplaced_query_covers_a_partition_that_opens_or_closes_after_it() {
+    let _serial = SERIAL.lock().await;
+    let ctx = grouped_server(&["a", "b"]);
+    let mut client = Client::new("client");
+    client.subscribe_all_readings(&ctx, "readings", None, None);
+    client.register().await;
+    let mut held = HashMap::new();
+    client.wait_query_rows(&mut held, &[("a", 1), ("b", 1)]);
+
+    ctx.set(&PtRuntime { id: "c".into() })
+        .unwrap_or_else(|error| panic!("open c: {error}"));
+    client.follow_move(&ctx).await;
+    set_reading(&ctx, "c", 4);
+    client.register().await;
+    client.wait_query_rows(&mut held, &[("a", 1), ("b", 1), ("c", 4)]);
+    set_reading(&ctx, "c", 5);
+    client.wait_query_rows(&mut held, &[("a", 1), ("b", 1), ("c", 5)]);
+
+    ctx.del(&PtRuntime { id: "b".into() })
+        .unwrap_or_else(|error| panic!("close b: {error}"));
+    client.follow_move(&ctx).await;
+    client.register().await;
+    client.wait_query_rows(&mut held, &[("a", 1), ("c", 5)]);
+    set_reading(&ctx, "a", 2);
+    client.wait_query_rows(&mut held, &[("a", 2), ("c", 5)]);
+    client.assert_no_error();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplaced_query_with_no_open_partition_is_empty_until_one_opens() {
+    let _serial = SERIAL.lock().await;
+    let ctx = grouped_server(&[]);
+    let mut client = Client::new("client");
+    client.subscribe_all_readings(&ctx, "readings", None, None);
+    client.register().await;
+    let (sequence, rows) = loop {
+        match client.received.recv_timeout(DEADLINE) {
+            Ok(MykoMessage::QueryResponse(response)) => {
+                break (response.sequence, response.upserts.len());
+            }
+            Ok(_) => {}
+            Err(error) => panic!("no query response ({error})"),
+        }
+    };
+    assert_eq!((sequence, rows), (0, 0), "an empty answer, not an error");
+    client.assert_no_error();
+
+    ctx.set(&PtRuntime { id: "a".into() })
+        .unwrap_or_else(|error| panic!("open a: {error}"));
+    client.follow_move(&ctx).await;
+    set_reading(&ctx, "a", 1);
+    client.register().await;
+    client.wait_query_rows(&mut HashMap::new(), &[("a", 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_unplaced_query_delivers_nothing_more_and_is_not_opened_again() {
+    let _serial = SERIAL.lock().await;
+    let ctx = grouped_server(&["a", "b"]);
+    let mut client = Client::new("client");
+    let mut witness = Client::new("witness");
+    for subscriber in [&mut client, &mut witness] {
+        subscriber.subscribe_all_readings(&ctx, "readings", None, None);
+        subscriber.register().await;
+        subscriber.wait_query_rows(&mut HashMap::new(), &[("a", 1), ("b", 1)]);
+    }
+
+    client.send(
+        &ctx,
+        MykoMessage::QueryCancel(CancelSubscription {
+            tx: "readings".into(),
+        }),
+    );
+    set_reading(&ctx, "a", 9);
+    let mut seen = HashMap::from([
+        ("a-row".into(), ("a".into(), 1)),
+        ("b-row".into(), ("b".into(), 1)),
+    ]);
+    witness.wait_query_rows(&mut seen, &[("a", 9), ("b", 1)]);
+    ctx.set(&PtRuntime { id: "c".into() })
+        .unwrap_or_else(|error| panic!("open c: {error}"));
+    witness.follow_move(&ctx).await;
+    assert!(
+        client.moved_rx.try_recv().is_err(),
+        "a cancelled subscription is not opened again"
+    );
+    let late: Vec<_> = client.received.try_iter().collect();
+    assert!(late.is_empty(), "a cancelled query delivered {late:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_placed_query_of_a_partitioned_type_opens_in_its_partition_only() {
+    let _serial = SERIAL.lock().await;
+    let ctx = grouped_server(&["a", "b"]);
+    let mut client = Client::new("client");
+    client.subscribe_all_readings(&ctx, "readings", Some("a"), None);
+    client.register().await;
+    let mut held = HashMap::new();
+    client.wait_query_rows(&mut held, &[("a", 1)]);
+
+    set_reading(&ctx, "b", 6);
+    ctx.settle();
+    set_reading(&ctx, "a", 2);
+    client.wait_query_rows(&mut held, &[("a", 2)]);
+    ctx.set(&PtRuntime { id: "c".into() })
+        .unwrap_or_else(|error| panic!("open c: {error}"));
+    assert!(
+        client.moved_rx.try_recv().is_err(),
+        "another partition opening does not move a placed query"
+    );
+    client.assert_no_error();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplaced_query_runs_in_one_partition_once_the_hook_names_it() {
+    let _serial = SERIAL.lock().await;
+    let ctx = seated_server();
+    set_reading(&ctx, "a", 1);
+    set_reading(&ctx, "b", 5);
+    let mut client = Client::new("client");
+    client.subscribe_all_readings(&ctx, "readings", Some("s1"), None);
+    client.register().await;
+    let mut held = HashMap::new();
+    client.wait_query_rows(&mut held, &[("a", 1), ("b", 5)]);
+
+    ctx.set(&seat("a"))
+        .unwrap_or_else(|error| panic!("seat: {error}"));
+    client.follow_move(&ctx).await;
+    client.register().await;
+    client.wait_query_rows(&mut held, &[("a", 1)]);
+    set_reading(&ctx, "b", 6);
+    ctx.settle();
+    set_reading(&ctx, "a", 2);
+    client.wait_query_rows(&mut held, &[("a", 2)]);
+    ctx.set(&PtRuntime { id: "c".into() })
+        .unwrap_or_else(|error| panic!("open c: {error}"));
+    assert!(
+        client.moved_rx.try_recv().is_err(),
+        "once placed it no longer follows every partition"
+    );
+
+    ctx.del(&seat("a"))
+        .unwrap_or_else(|error| panic!("seat: {error}"));
+    client.follow_move(&ctx).await;
+    client.register().await;
+    client.wait_query_rows(&mut held, &[("a", 2), ("b", 6)]);
+    client.assert_no_error();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unplaced_query_windows_the_merged_rows() {
+    let _serial = SERIAL.lock().await;
+    let ctx = grouped_server(&["a", "b", "c"]);
+    let mut client = Client::new("client");
+    let first = myko::wire::QueryWindow {
+        offset: 0,
+        limit: 1,
+    };
+    client.subscribe_all_readings(&ctx, "readings", None, Some(first));
+    client.register().await;
+    let mut held = HashMap::new();
+    let total = client.wait_query_rows(&mut held, &[("a", 1)]);
+    assert_eq!(total, Some(3), "the window counts every partition's rows");
+
+    client.send(
+        &ctx,
+        MykoMessage::QueryWindow(QueryWindowUpdate {
+            tx: "readings".into(),
+            window: Some(myko::wire::QueryWindow {
+                offset: 1,
+                limit: 2,
+            }),
+        }),
+    );
+    client.wait_query_rows(&mut held, &[("b", 1), ("c", 1)]);
+
+    client.send(
+        &ctx,
+        MykoMessage::QueryCursorWindow(QueryCursorWindowUpdate {
+            tx: "readings".into(),
+            window: myko::wire::QueryCursorWindow {
+                after: Some("b-row".into()),
+                before: None,
+                limit: 5,
+            },
+        }),
+    );
+    client.wait_query_rows(&mut held, &[("c", 1)]);
+    client.assert_no_error();
 }

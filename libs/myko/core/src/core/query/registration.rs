@@ -198,6 +198,9 @@ struct BelongsToSourceIndex {
     buckets: DashMap<CompoundKey, WeakAnyItemMap>,
     mutation_gate: Mutex<BelongsToMutationState>,
     driver: Arc<AnyItemMap>,
+    /// The domain the index was born in. Its buckets are born there too,
+    /// since the driver that writes them runs in that domain's propagation.
+    domain: hyphae::scheduler::Domain,
     idle: IdleProbe,
 }
 
@@ -209,6 +212,7 @@ impl BelongsToSourceIndex {
             buckets: DashMap::new(),
             mutation_gate: Mutex::new(BelongsToMutationState::default()),
             driver: driver.clone(),
+            domain: hyphae::scheduler::Domain::current(),
             idle: idle_probe(),
         });
 
@@ -237,9 +241,9 @@ impl BelongsToSourceIndex {
         live
     }
 
-    /// The bucket of `key`, shared by every reader of this index. The index
-    /// is its registry's own, born in that registry's domain, so its readers
-    /// and the store's propagation that writes its buckets share one domain.
+    /// The bucket of `key`, shared by every reader of this index. It is born
+    /// in the index's domain whichever thread asks, so the store's
+    /// propagation that writes it never writes across a domain boundary.
     fn bucket_for(self: &Arc<Self>, key: CompoundKey) -> AnyItemMap {
         let mutation = self
             .mutation_gate
@@ -248,7 +252,7 @@ impl BelongsToSourceIndex {
         if let Some(map) = self.buckets.get(&key).and_then(|weak| weak.upgrade()) {
             return map;
         }
-        let map = AnyItemMap::new();
+        let map = self.domain.enter(AnyItemMap::new);
         self.retain_for_bucket(&map);
         Self::backfill(&map, mutation.members.get(&key));
         self.buckets.insert(key, map.downgrade());

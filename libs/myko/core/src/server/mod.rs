@@ -94,8 +94,8 @@ pub use history_replay::{
 };
 pub use partition::{
     MergedAcrossPartitions, MergedViewRegistration, PartitionError, PartitionKey,
-    PartitionKeyField, PartitionKeyRegistration, PartitionSchema, PartitionServices, RouteInput,
-    SubscriptionWatch,
+    PartitionKeyField, PartitionKeyRegistration, PartitionSchema, PartitionServices,
+    QueryPlacement, RouteInput, SubscriptionWatch,
 };
 pub use persister::{
     BlackholePersister, NullPersister, PersistError, PersistHealth, Persister, PersisterRouter,

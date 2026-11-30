@@ -340,16 +340,18 @@ impl<W: SessionSink> ClientSession<W> {
         }
     }
 
-    /// Subscribe to a `CellMap` from a query cell factory.
+    /// Subscribe to a query's rows: the `CellMap` of a query cell factory, or
+    /// the merge of one such map per partition.
     ///
     /// This is used by `WsHandler` when the query registration provides a cell factory.
     pub fn subscribe_query(
         &mut self,
         tx: Arc<str>,
         query_id: Arc<str>,
-        cell: hyphae::CellMap<Arc<str>, Arc<dyn AnyItem>, CellImmutable>,
+        cell: impl Into<crate::view::ErasedViewMap>,
         window: Option<QueryWindow>,
     ) {
+        let cell = cell.into();
         let had_existing = self.subscriptions.contains_key(&tx);
         if had_existing {
             tracing::trace!(

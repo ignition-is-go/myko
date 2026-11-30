@@ -7,7 +7,10 @@
 //! - [`Executor::InProcess`] — talks directly to a [`MykoServerContext`]; used by the
 //!   HTTP/WS MCP endpoints hosted inside the server.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+};
 
 use hyphae::{Gettable, Watchable};
 use myko::{
@@ -16,8 +19,8 @@ use myko::{
     query::QueryRegistration,
     report::ReportRegistration,
     request::RequestContext,
-    server::MykoServerContext,
-    view::ViewRegistration,
+    server::{MykoServerContext, QueryPlacement},
+    view::{ErasedViewMap, ViewRegistration},
     wire::{WrappedCommand, WrappedQuery, WrappedReport, WrappedView},
 };
 use myko_auth::{AuthError, AuthSession, AuthorizationRequest, OperationKind};
@@ -647,32 +650,35 @@ fn in_process_execute_query(
     }
 
     let request_context = mcp_request_context(tx, ctx.host_id, session);
-    let ctx = Arc::new(
-        ctx.subscription_context(&request_context, &query_json, Some(&item_type))
-            .map_err(|e| e.to_string())?,
-    );
+    let contexts = query_contexts(ctx, &request_context, &query_json, &item_type)?;
     let parsed = (query_data.parse)(query_json)
         .map_err(|e| format!("Failed to parse query {query_id}: {e}"))?;
 
-    let output = ctx
-        .checked(|| {
-            (query_data.cell_factory)(
-                parsed,
-                ctx.registry.clone(),
-                request_context,
-                Some(ctx.clone()),
-                None,
-            )
-        })
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Failed to build query cell: {e}"))?;
-
-    let items = output
-        .read_current()
-        .map_err(|e| format!("Failed to read current query {query_id}: {e}"))?
-        .into_values()
-        .collect();
-    drop(ctx);
+    let mut seen = HashSet::new();
+    let mut items = Vec::new();
+    for ctx in contexts {
+        let ctx = Arc::new(ctx);
+        let output = ctx
+            .checked(|| {
+                (query_data.cell_factory)(
+                    parsed.clone(),
+                    ctx.registry.clone(),
+                    request_context.clone(),
+                    Some(ctx.clone()),
+                    None,
+                )
+            })
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("Failed to build query cell: {e}"))?;
+        items.extend(
+            output
+                .read_current()
+                .map_err(|e| format!("Failed to read current query {query_id}: {e}"))?
+                .into_iter()
+                .filter(|(id, _)| seen.insert(id.clone()))
+                .map(|(_, item)| item),
+        );
+    }
 
     Ok(SnapshotResult::new(
         &myko::operation_index::QUERY_RESULT,
@@ -708,28 +714,42 @@ fn in_process_execute_view(
     }
 
     let request_context = mcp_request_context(tx, ctx.host_id, session);
-    let ctx = Arc::new(
-        ctx.subscription_context(&request_context, &view_json, Some(&item_type))
-            .map_err(|e| e.to_string())?,
-    );
-    let parsed =
-        (view_data.parse)(view_json).map_err(|e| format!("Failed to parse view {view_id}: {e}"))?;
-
-    let output = ctx
-        .checked(|| {
+    let parsed = (view_data.parse)(view_json.clone())
+        .map_err(|e| format!("Failed to parse view {view_id}: {e}"))?;
+    let build = |ctx: MykoServerContext| {
+        let ctx = Arc::new(ctx);
+        ctx.checked(|| {
             (view_data.cell_factory)(
-                parsed,
+                parsed.clone(),
                 ctx.registry.clone(),
-                request_context,
+                request_context.clone(),
                 ctx.clone(),
                 None,
             )
         })
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Failed to build view cell: {e}"))?;
+        .map_err(|e| format!("Failed to build view cell: {e}"))
+    };
 
-    let (items, through, liveness) = view_output_snapshot(output);
-    drop(ctx);
+    let (items, through, liveness) = match ctx.span_contexts(view_id, &request_context, &view_json)
+    {
+        Some((_, contexts)) => {
+            let parts = contexts
+                .into_iter()
+                .map(|ctx| build(ctx).and_then(spanned_view_part))
+                .collect::<Result<Vec<_>, _>>()?;
+            let rows = ErasedViewMap::merged(parts).snapshot();
+            (
+                rows.into_iter().map(|(_, item)| item).collect(),
+                Value::Null,
+                current_liveness(),
+            )
+        }
+        None => view_output_snapshot(build(
+            ctx.subscription_context(&request_context, &view_json, Some(&item_type))
+                .map_err(|e| e.to_string())?,
+        )?),
+    };
 
     let mut result = SnapshotResult::new(
         &myko::operation_index::VIEW_RESULT,
@@ -751,12 +771,7 @@ fn view_output_snapshot(
                 .into_iter()
                 .map(|(_, item)| item)
                 .collect();
-            (
-                items,
-                Value::Null,
-                serde_json::to_value(myko_federation::SubscriptionLiveness::Current)
-                    .unwrap_or(Value::Null),
-            )
+            (items, Value::Null, current_liveness())
         }
         myko::view::RegisteredViewOutput::RetainedPublication(publication) => {
             let snapshot = publication.current();
@@ -766,6 +781,21 @@ fn view_output_snapshot(
                 serde_json::to_value(snapshot.through).unwrap_or(Value::Null),
                 serde_json::to_value(&snapshot.liveness).unwrap_or(Value::Null),
             )
+        }
+    }
+}
+
+fn current_liveness() -> Value {
+    serde_json::to_value(myko_federation::SubscriptionLiveness::Current).unwrap_or(Value::Null)
+}
+
+/// One partition's rows of a view a schema spans. A span merges local maps;
+/// a retained publication carries its own cursor and cannot join one.
+fn spanned_view_part(output: myko::view::RegisteredViewOutput) -> Result<ErasedViewMap, String> {
+    match output {
+        myko::view::RegisteredViewOutput::LocalMap(cellmap) => Ok(ErasedViewMap::from(cellmap)),
+        myko::view::RegisteredViewOutput::RetainedPublication(_) => {
+            Err("a retained view cannot be merged across partitions".to_owned())
         }
     }
 }
@@ -854,6 +884,25 @@ fn in_process_execute_command(
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// The contexts a query snapshot reads: the one the schema's subscription
+/// hook places it in, as for a websocket subscription. A query of a
+/// partitioned type the hook places nowhere reads every open partition: each
+/// row lives in exactly one, so the union is the query's answer. The
+/// partitions are read one after another, so a row moving between two of them
+/// can be seen in both; its first copy is kept.
+fn query_contexts(
+    ctx: &MykoServerContext,
+    request: &RequestContext,
+    payload: &Value,
+    reads: &str,
+) -> Result<Vec<MykoServerContext>, String> {
+    match ctx.query_placement(request, payload, reads) {
+        Ok(QueryPlacement::In(placed)) => Ok(vec![*placed]),
+        Ok(QueryPlacement::Across(parts)) => Ok(parts),
+        Err(error) => Err(error.to_string()),
+    }
+}
 
 fn mcp_request_context(
     tx: Arc<str>,

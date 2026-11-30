@@ -72,6 +72,10 @@
 //! [`MykoServerContext::subscription_context`] opens a client subscription
 //! in the partition the application's hook names.
 //!
+//! A client's query of a partitioned type is never refused for want of a
+//! partition: [`MykoServerContext::query_placement`] runs one the hook places
+//! nowhere in every open partition, and the client receives the union.
+//!
 //! # Relationships
 //!
 //! A relationship runs where the rows it writes live. A shared write
@@ -214,6 +218,17 @@ impl std::fmt::Display for PartitionError {
 }
 
 impl std::error::Error for PartitionError {}
+
+/// Where a client's query runs.
+pub enum QueryPlacement {
+    /// In one context: the partition the subscription hook names, or root
+    /// for a query of shared data the hook places nowhere.
+    In(Box<MykoServerContext>),
+    /// In every open partition, merged for the client by row id: a query of
+    /// a partitioned type the hook places nowhere. Each row lives in one
+    /// partition, so the union is the query's answer.
+    Across(Vec<MykoServerContext>),
+}
 
 /// Registered by `#[myko_partition_key]` on a field of an item: the entity
 /// type is partitioned by that field.
@@ -457,7 +472,8 @@ impl PartitionSchema {
     /// Name the partition a client's subscription opens in, whatever it
     /// reads, from the request and the subscription's payload. A
     /// subscription for which it names none opens in root, where a read of a
-    /// partitioned type is refused.
+    /// partitioned type is refused, except a query, which then runs in every
+    /// open partition (see [`MykoServerContext::query_placement`]).
     ///
     /// `place` receives the root context and reads shared data from it with
     /// one-shot reads. `inputs` names the entity types it reads: a write to a
@@ -1303,12 +1319,20 @@ pub(crate) type SubscriptionMoved = Box<dyn Fn() + Send + Sync>;
 struct Watched {
     request: Arc<RequestContext>,
     payload: serde_json::Value,
-    /// Where it is open now.
-    current: Option<PartitionKey>,
-    /// For a merged view's subscription: the view, and the partitions its
-    /// rule named when it opened.
-    span: Option<(Arc<str>, BTreeSet<PartitionKey>)>,
+    opened: Opened,
     moved: SubscriptionMoved,
+}
+
+/// Where a watched subscription is open now.
+enum Opened {
+    /// In the partition the hook named, or in root when it named none.
+    At(Option<PartitionKey>),
+    /// In every open partition: a query of a partitioned type the hook
+    /// named no partition for.
+    Everywhere,
+    /// A merged view's subscription: the view, and the partitions its rule
+    /// named when it opened.
+    Span(Arc<str>, BTreeSet<PartitionKey>),
 }
 
 /// Follows a live client subscription's placement until dropped. See
@@ -1415,15 +1439,14 @@ impl Partitions {
         let mut watch = Watched {
             request,
             payload,
-            current: None,
-            span: Some((view_id, keys)),
+            opened: Opened::Span(view_id, keys),
             moved,
         };
         let mut watches = self.watches.lock();
         // Asked again under the lock: a write, open or close since it was
         // built either shows here or reaches it after this.
         self.place_again(&mut watch);
-        if let Some((_, keys)) = &watch.span
+        if let Opened::Span(_, keys) = &watch.opened
             && keys
                 .iter()
                 .filter(|key| self.open.contains_key(*key))
@@ -1469,8 +1492,7 @@ impl Partitions {
         let mut watch = Watched {
             request,
             payload,
-            current: opened_in,
-            span: None,
+            opened: Opened::At(opened_in),
             moved,
         };
         // Asked again under the lock: a write since the subscription opened
@@ -1479,10 +1501,12 @@ impl Partitions {
         self.place_again(&mut watch);
         // A close that removed its partition before this lock was taken has
         // already moved the subscriptions it saw; one after it sees this one.
-        if let Some(key) = &watch.current
-            && !self.open.contains_key(key)
+        if let Opened::At(current @ Some(_)) = &mut watch.opened
+            && current
+                .as_ref()
+                .is_some_and(|key| !self.open.contains_key(key))
         {
-            watch.current = None;
+            *current = None;
             (watch.moved)();
         }
         watches.insert(id, watch);
@@ -1493,20 +1517,57 @@ impl Partitions {
         })
     }
 
+    /// Follow a query's subscription opened in every open partition, which
+    /// were `built` then: `moved` is called when a partition opens or
+    /// closes, and when the hook names a partition for it.
+    pub(crate) fn watch_everywhere(
+        &self,
+        request: Arc<RequestContext>,
+        payload: serde_json::Value,
+        built: &BTreeSet<PartitionKey>,
+        moved: SubscriptionMoved,
+    ) -> SubscriptionWatch {
+        let id = self.next_watch.fetch_add(1, Ordering::Relaxed);
+        let mut watch = Watched {
+            request,
+            payload,
+            opened: Opened::Everywhere,
+            moved,
+        };
+        let mut watches = self.watches.lock();
+        // Asked again under the lock: a write, open or close since it was
+        // built either shows here or reaches it after this.
+        self.place_again(&mut watch);
+        if matches!(watch.opened, Opened::Everywhere)
+            && self
+                .open
+                .iter()
+                .map(|entry| entry.key().clone())
+                .collect::<BTreeSet<_>>()
+                != *built
+        {
+            (watch.moved)();
+        }
+        watches.insert(id, watch);
+        drop(watches);
+        SubscriptionWatch {
+            partitions: self.this.clone(),
+            id,
+        }
+    }
+
     /// Move every subscription open in the closing partition `key`: it is
     /// opened again where its hook now places it, or refused there.
     fn unplace_subscriptions(&self, key: &PartitionKey) {
         for watch in self.watches.lock().values_mut() {
-            if watch.current.as_ref() == Some(key) {
-                watch.current = None;
-                (watch.moved)();
-            }
-            if watch
-                .span
-                .as_ref()
-                .is_some_and(|(_, keys)| keys.contains(key))
-            {
-                (watch.moved)();
+            match &mut watch.opened {
+                Opened::At(current) if current.as_ref() == Some(key) => {
+                    *current = None;
+                    (watch.moved)();
+                }
+                Opened::Span(_, keys) if keys.contains(key) => (watch.moved)(),
+                Opened::Everywhere => (watch.moved)(),
+                Opened::At(_) | Opened::Span(..) => {}
             }
         }
     }
@@ -1525,14 +1586,14 @@ impl Partitions {
     /// one that named a row not there yet.
     pub(crate) fn place_unplaced(&self) {
         for watch in self.watches.lock().values_mut() {
-            if watch.current.is_none() && watch.span.is_none() {
+            if matches!(watch.opened, Opened::At(None) | Opened::Everywhere) {
                 self.place_again(watch);
             }
         }
     }
 
     fn place_again(&self, watch: &mut Watched) {
-        if let Some((view_id, keys)) = &mut watch.span {
+        if let Opened::Span(view_id, keys) = &mut watch.opened {
             let answer = self.span_keys(view_id, &watch.request, &watch.payload);
             if answer.as_ref() != Some(keys) {
                 *keys = answer.unwrap_or_default();
@@ -1541,8 +1602,13 @@ impl Partitions {
             return;
         }
         let answer = self.subscription_partition(&watch.request, &watch.payload);
-        if answer != watch.current {
-            watch.current = answer;
+        let unchanged = match &watch.opened {
+            Opened::At(current) => *current == answer,
+            // It stays in every partition until the hook names one.
+            Opened::Everywhere | Opened::Span(..) => answer.is_none(),
+        };
+        if !unchanged {
+            watch.opened = Opened::At(answer);
             (watch.moved)();
         }
     }
@@ -1702,11 +1768,12 @@ impl Partitions {
             self.reroute(entity_type, None);
         }
         for watch in self.watches.lock().values() {
-            if watch
-                .span
-                .as_ref()
-                .is_some_and(|(_, keys)| keys.contains(&partition.key))
-            {
+            let covers = match &watch.opened {
+                Opened::Span(_, keys) => keys.contains(&partition.key),
+                Opened::Everywhere => true,
+                Opened::At(_) => false,
+            };
+            if covers {
                 (watch.moved)();
             }
         }

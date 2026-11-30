@@ -453,7 +453,16 @@ writes.
 
 - **Partitions.** `MykoServer::builder().with_partitions(schema)` runs each partition
   of a server in its own Hyphae scheduling domain. Declare partition keys on items;
-  reads and writes against the flow are refused.
+  reads and writes against the flow are refused. MCP `execute` reads run where a
+  WebSocket subscription with the same arguments opens. A query of a partitioned
+  type that the `subscribe_in` hook places in no partition runs in every open
+  partition, and the client receives the union of their rows. A WebSocket
+  subscription of such a query stays live: it follows writes in every partition,
+  covers a partition that opens or closes later, applies its window to the
+  merged rows, and moves into one partition when the hook starts naming one. A
+  view merged across partitions reads the partitions its span names. Other
+  unplaced reads of partitioned data (views that are not merged, and reports)
+  are refused with an error.
 - **Persisted OAuth grants.** The built-in OAuth authority can keep grants in
   Postgres through `PostgresOAuthStore`, an `OAuthStore`, and restore them after a
   restart with `restore_oauth`. The store creates its table on first use; no

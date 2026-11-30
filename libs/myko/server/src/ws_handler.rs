@@ -311,7 +311,8 @@ enum SubscriptionReady {
     Query {
         tx_id: Arc<str>,
         query_id: Arc<str>,
-        cellmap: hyphae::CellMap<Arc<str>, Arc<dyn myko::item::AnyItem>, hyphae::CellImmutable>,
+        /// One context's rows, or the merge of every open partition's.
+        cellmap: myko::view::ErasedViewMap,
         window: Option<myko::wire::QueryWindow>,
     },
     View {
@@ -358,14 +359,40 @@ impl SubscriptionPlacements {
         (tx, request, payload): (&Arc<str>, &Arc<RequestContext>, &serde_json::Value),
         resend: MykoMessage,
     ) {
-        let moved = self.moved.clone();
-        let moved_tx = Arc::clone(tx);
         let watch = root.watch_subscription(
             Arc::clone(request),
             payload.clone(),
             opened.partition_key().cloned(),
-            move || drop(moved.send((Arc::clone(&moved_tx), resend.clone()))),
+            self.resending(tx, resend),
         );
+        self.hold(tx, watch);
+    }
+
+    /// Follow the query subscription `tx`, opened from `root` in every open
+    /// partition, which were `parts` then.
+    fn follow_across(
+        &self,
+        root: &MykoServerContext,
+        parts: &[MykoServerContext],
+        (tx, request, payload): (&Arc<str>, &Arc<RequestContext>, &serde_json::Value),
+        resend: MykoMessage,
+    ) {
+        let watch = root.watch_query_across(
+            Arc::clone(request),
+            payload.clone(),
+            parts,
+            self.resending(tx, resend),
+        );
+        self.hold(tx, watch);
+    }
+
+    fn resending(&self, tx: &Arc<str>, resend: MykoMessage) -> impl Fn() + Send + Sync + use<> {
+        let moved = self.moved.clone();
+        let tx = Arc::clone(tx);
+        move || drop(moved.send((Arc::clone(&tx), resend.clone())))
+    }
+
+    fn hold(&self, tx: &Arc<str>, watch: Option<myko::server::SubscriptionWatch>) {
         if let (Some(watch), Ok(mut watches)) = (watch, self.watches.lock()) {
             watches.insert(Arc::clone(tx), watch);
         }
@@ -1891,19 +1918,42 @@ impl WsHandler {
             RequestContext::from_client(tx_id.clone(), session.client_id.clone(), ctx.host_id)
                 .with_auth(message_context.auth.clone()),
         );
-        let Some(ctx) = Self::open_subscription(
-            ctx,
-            message_context,
-            (&tx_id, &request, &wrapped.query),
-            (
-                Some(&wrapped.query_item_type),
-                MykoMessage::Query(wrapped.clone()),
-            ),
-            |error| {
-                MykoMessage::QueryError(myko::wire::QueryError::new(&*tx_id, &*query_id, error))
-            },
-        ) else {
-            return;
+        let opening = (&tx_id, &request, &wrapped.query);
+        let resend = MykoMessage::Query(wrapped.clone());
+        let ctx = match ctx.query_placement(&request, &wrapped.query, &wrapped.query_item_type) {
+            Ok(myko::server::QueryPlacement::In(opened)) => {
+                message_context
+                    .placements
+                    .follow(ctx, &opened, opening, resend);
+                Arc::<MykoServerContext>::from(opened)
+            }
+            Ok(myko::server::QueryPlacement::Across(parts)) => {
+                message_context
+                    .placements
+                    .follow_across(ctx, &parts, opening, resend);
+                Self::open_query_across(
+                    session,
+                    ctx,
+                    message_context,
+                    &wrapped,
+                    (&tx_id, &request),
+                    parts,
+                );
+                return;
+            }
+            Err(error) => {
+                let refused = MykoMessage::QueryError(myko::wire::QueryError::new(
+                    &*tx_id,
+                    &*query_id,
+                    error.to_string(),
+                ));
+                if let Err(error) = message_context.priority_tx.try_send(refused) {
+                    message_context
+                        .drop_logger
+                        .on_drop("SubscriptionError", &error);
+                }
+                return;
+            }
         };
         if let Some(query_data) = ctx
             .handler_registry
@@ -1962,7 +2012,7 @@ impl WsHandler {
                                 Ok(cellmap) => Some(Ok(SubscriptionReady::Query {
                                     tx_id,
                                     query_id,
-                                    cellmap,
+                                    cellmap: cellmap.into(),
                                     window,
                                 })),
                                 Err(error) => {
@@ -2008,6 +2058,109 @@ impl WsHandler {
         if let Err(error) = priority.try_send(error) {
             logger.on_drop("QueryError", &error);
         }
+    }
+
+    /// Open a query subscription the hook placed in no partition: build the
+    /// query in each of `parts`, the open partitions, and deliver the union.
+    /// It is opened again when a partition opens or closes, or the hook
+    /// names a partition for it.
+    ///
+    /// Its window is applied to the merged rows by the session. A window
+    /// pushed down to one context's source would page one partition's rows.
+    fn open_query_across<W: SessionSink>(
+        session: &mut ClientSession<W>,
+        root: &MykoServerContext,
+        message_context: &MessageContext<'_>,
+        wrapped: &WrappedQuery,
+        (tx_id, request): (&Arc<str>, &Arc<RequestContext>),
+        parts: Vec<MykoServerContext>,
+    ) {
+        let tx_id = Arc::clone(tx_id);
+        let query_id = wrapped.query_id.clone();
+        let window = wrapped.window.clone();
+        let Some(query_data) = root
+            .handler_registry
+            .query(wrapped.service_id.as_deref(), &query_id)
+        else {
+            let rows = parts
+                .iter()
+                .map(|part| {
+                    let store = (*part.registry.get_or_create(&wrapped.query_item_type)).clone();
+                    part.in_domain(|| hyphae::MapQuery::materialize(store.select(|_| true)))
+                        .into()
+                })
+                .collect();
+            message_context.drop_logger.subscription_ready(&tx_id);
+            message_context.subscription_builds.cancel(&tx_id);
+            session.subscribe_query(
+                tx_id,
+                query_id,
+                myko::view::ErasedViewMap::merged(rows),
+                window,
+            );
+            return;
+        };
+        let query = match (query_data.parse)(wrapped.query.clone()) {
+            Ok(query) => query,
+            Err(error) => {
+                tracing::error!(
+                    "Failed to parse query {}: {} | payload: {}",
+                    query_id,
+                    error,
+                    serde_json::to_string(&wrapped.query).unwrap_or_default()
+                );
+                return;
+            }
+        };
+        let factory = query_data.cell_factory;
+        let request = Arc::clone(request);
+        message_context.subscription_builds.spawn(
+            "merged-query-subscription",
+            tx_id.clone(),
+            message_context.subscribe_tx.clone(),
+            move || {
+                let mut rows = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let registry = part.registry.clone();
+                    let built = part
+                        .checked(|| {
+                            factory(
+                                query.clone(),
+                                registry,
+                                Arc::clone(&request),
+                                Some(Arc::new(part.clone())),
+                                None,
+                            )
+                        })
+                        .map_err(|error| error.to_string())
+                        .and_then(|built| built)
+                        .and_then(legacy_query_cellmap);
+                    match built {
+                        Ok(map) => rows.push(map.into()),
+                        Err(error) => {
+                            tracing::error!(
+                                "Failed to create query cell for {}: {}",
+                                query_id,
+                                error
+                            );
+                            return Some(Err(MykoMessage::QueryError(
+                                myko::wire::QueryError::new(
+                                    tx_id.to_string(),
+                                    query_id.to_string(),
+                                    error,
+                                ),
+                            )));
+                        }
+                    }
+                }
+                Some(Ok(SubscriptionReady::Query {
+                    tx_id,
+                    query_id,
+                    cellmap: myko::view::ErasedViewMap::merged(rows),
+                    window,
+                }))
+            },
+        );
     }
 
     fn handle_view_request<W: SessionSink>(
@@ -3111,7 +3264,7 @@ mod tests {
             Some(Ok(SubscriptionReady::Query {
                 tx_id: old_tx,
                 query_id: "old-query".into(),
-                cellmap: hyphae::CellMap::new().lock(),
+                cellmap: myko::view::ErasedViewMap::merged(Vec::new()),
                 window: None,
             }))
         });
@@ -3203,7 +3356,7 @@ mod tests {
             SubscriptionReady::Query {
                 tx_id: tx.clone(),
                 query_id: "test-query".into(),
-                cellmap: hyphae::CellMap::new().lock(),
+                cellmap: myko::view::ErasedViewMap::merged(Vec::new()),
                 window: None,
             },
             SubscriptionReady::View {
@@ -3275,7 +3428,7 @@ mod tests {
             result: Some(Ok(SubscriptionReady::Query {
                 tx_id: tx.clone(),
                 query_id: "test-query".into(),
-                cellmap: hyphae::CellMap::new().lock(),
+                cellmap: myko::view::ErasedViewMap::merged(Vec::new()),
                 window: None,
             })),
         };
@@ -3296,7 +3449,7 @@ mod tests {
             Some(Ok(SubscriptionReady::Query {
                 tx_id: completed_tx,
                 query_id: "test-query".into(),
-                cellmap: hyphae::CellMap::new().lock(),
+                cellmap: myko::view::ErasedViewMap::merged(Vec::new()),
                 window: None,
             }))
         });

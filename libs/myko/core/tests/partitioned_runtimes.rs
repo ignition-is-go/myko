@@ -27,7 +27,7 @@ use myko::{
     server::{
         ClientSession, HandlerRegistry, MutationValidatorRegistration, MykoServerContext,
         MykoServerRuntime, PartitionError, PartitionKey, PartitionSchema, PendingWrites,
-        PersistError, ProposedState, RelationshipManager, SessionSink,
+        PersistError, ProposedState, QueryPlacement, RelationshipManager, SessionSink,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -1286,6 +1286,32 @@ fn a_subscription_opens_in_the_partition_its_request_names() {
         .expect("a shared read the hook places nowhere");
     assert_eq!(unnamed.partition_key(), None, "it opens in root");
     assert!(refused_root_read(root.subscription_context(&request, &in_none, reading)).is_some());
+    let query = |payload| root.query_placement(&request, payload, PrReading::ENTITY_NAME_STATIC);
+    let keys = |parts: &[MykoServerContext]| -> Vec<Option<PartitionKey>> {
+        parts
+            .iter()
+            .map(|part| part.partition_key().cloned())
+            .collect()
+    };
+    assert!(
+        matches!(query(&in_none), Ok(QueryPlacement::Across(parts)) if keys(&parts) == [Some(PartitionKey::new("b"))]),
+        "a query the hook places nowhere runs in every open partition"
+    );
+    assert!(
+        matches!(query(&in_b), Ok(QueryPlacement::In(opened)) if opened.partition_key() == Some(&PartitionKey::new("b"))),
+        "a placed query runs in its partition"
+    );
+    assert!(
+        matches!(
+            root.query_placement(&request, &in_none, PrSetting::ENTITY_NAME_STATIC),
+            Ok(QueryPlacement::In(opened)) if opened.partition_key().is_none()
+        ),
+        "a shared query the hook places nowhere runs in root"
+    );
+    assert!(matches!(
+        query(&in_missing),
+        Err(PartitionError::NotOpen(_))
+    ));
     assert_eq!(
         root.subscription_context(&request, &in_missing, reading)
             .err(),

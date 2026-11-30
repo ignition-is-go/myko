@@ -782,7 +782,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "autosocket"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "base64 0.22.1",
  "flume 0.11.1",
@@ -4491,7 +4491,7 @@ dependencies = [
 
 [[package]]
 name = "hyphae"
-version = "3.1.12"
+version = "4.0.1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4511,9 +4511,9 @@ dependencies = [
 
 [[package]]
 name = "hyphae-gpui"
-version = "3.1.11"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "304ea432d36937586257481582b8274ef3e9e2f34e432f2f2295e5caa65ddde6"
+checksum = "0391c0cccfcfaff48568550880a01cc410ed4fb152942e53540054672c0b62e2"
 dependencies = [
  "flume 0.11.1",
  "gpui-unofficial",
@@ -4522,9 +4522,9 @@ dependencies = [
 
 [[package]]
 name = "hyphae-leptos"
-version = "3.1.11"
+version = "4.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9e4947c1bba76cbedb3f0c28e66613c8541384c067a5085629482ed30a95fce"
+checksum = "f93fbf2ab2f52932e11d80ae650d52e24663be075208d800d3627df5502c82e1"
 dependencies = [
  "hyphae",
  "leptos",
@@ -5976,7 +5976,7 @@ dependencies = [
 
 [[package]]
 name = "myko"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6034,7 +6034,7 @@ dependencies = [
 
 [[package]]
 name = "myko-auth"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "base64 0.22.1",
  "futures",
@@ -6049,7 +6049,7 @@ dependencies = [
 
 [[package]]
 name = "myko-auth0"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "futures",
  "jsonwebtoken",
@@ -6089,7 +6089,7 @@ dependencies = [
 
 [[package]]
 name = "myko-bench-suite"
-version = "6.17.1"
+version = "7.0.0"
 dependencies = [
  "ciborium",
  "dashmap",
@@ -6148,7 +6148,7 @@ dependencies = [
 
 [[package]]
 name = "myko-gpui"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "flume 0.11.1",
  "gpui-platform-gpui-unofficial",
@@ -6216,7 +6216,7 @@ dependencies = [
 
 [[package]]
 name = "myko-leptos"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "any_spawner",
  "autosocket",
@@ -6252,7 +6252,7 @@ dependencies = [
 
 [[package]]
 name = "myko-macros"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6297,7 +6297,7 @@ dependencies = [
 
 [[package]]
 name = "myko-permissions"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "ciborium",
  "futures-util",
@@ -6317,7 +6317,7 @@ dependencies = [
 
 [[package]]
 name = "myko-permissions-leptos"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "leptos",
  "myko",
@@ -6433,7 +6433,7 @@ dependencies = [
 
 [[package]]
 name = "myko-server"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6492,7 +6492,7 @@ dependencies = [
 
 [[package]]
 name = "myko-telemetry"
-version = "6.19.4"
+version = "7.0.0"
 dependencies = [
  "async-trait",
  "bytes",
