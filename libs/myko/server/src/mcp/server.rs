@@ -65,6 +65,7 @@ impl McpServer {
                 version: version.into(),
                 instructions: None,
                 operation_index: Arc::new(Vec::new()),
+                execute_diagnostics_report: None,
             },
         }
     }

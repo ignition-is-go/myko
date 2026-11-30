@@ -702,3 +702,21 @@ async fn object_return_value_round_trips() {
         serde_json::json!({ "ok": true, "values": [1, "two", null] })
     );
 }
+
+#[test]
+fn command_trace_is_bounded_and_marks_missing_evidence() {
+    let mut trace = CommandTrace::default();
+    for _ in 0..256 {
+        assert!(trace.start("command", &serde_json::json!({})).is_some());
+    }
+    assert!(trace.start("overflow", &serde_json::json!({})).is_none());
+    assert!(trace.incomplete);
+    assert_eq!(trace.commands.len(), 256);
+    let mut trace = CommandTrace::default();
+    assert!(
+        trace
+            .start("huge", &Value::String("x".repeat(512 * 1024)))
+            .is_none()
+    );
+    assert!(trace.incomplete);
+}
