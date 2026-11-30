@@ -214,6 +214,25 @@ impl From<NetworkMode> for Network {
     }
 }
 
+/// Which kind of device the app runs on. It sets what the node keeps and what thumbnail work costs it, as a
+/// cast slot does for a terminal node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NodeCast {
+    /// A phone or tablet: keeps a cache and thumbnails only when nobody cheaper offers.
+    Phone,
+    /// A desktop: keeps everything it watches and is asked for thumbnails before a phone.
+    Desktop,
+}
+
+impl From<NodeCast> for Device {
+    fn from(cast: NodeCast) -> Self {
+        match cast {
+            NodeCast::Phone => Self::Phone,
+            NodeCast::Desktop => Self::HomeBox,
+        }
+    }
+}
+
 /// How much of what it watches a node keeps, as its own record says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeKeeping {
@@ -405,14 +424,15 @@ pub struct PhoneNode {
 
 #[uniffi::export]
 impl PhoneNode {
-    /// Opens (or reopens) the phone's node under `mesh_dir`; `add next` takes photos from `photos_dir`.
-    /// The node names itself `label`, and its record says it runs on `model`.
+    /// Opens (or reopens) the node under `mesh_dir` as a `cast` device; `add next` takes photos from
+    /// `photos_dir`. The node names itself `label`, and its record says it runs on `model`.
     ///
     /// # Errors
     ///
     /// Returns an error if the runtime cannot start or the node cannot be opened.
     #[uniffi::constructor]
     pub fn open(
+        cast: NodeCast,
         mesh_dir: String,
         photos_dir: String,
         network: NetworkMode,
@@ -424,7 +444,7 @@ impl PhoneNode {
             .build()
             .map_err(|error| error.to_string())?;
         let app = runtime.block_on(App::open(
-            Device::Phone,
+            cast.into(),
             model,
             MeshDir::new(mesh_dir),
             PathBuf::from(photos_dir),
@@ -764,6 +784,7 @@ mod tests {
         let photos = dir.path().join("photos").display().to_string();
         let open = |device: &str| -> Result<Arc<PhoneNode>, PhotosError> {
             PhoneNode::open(
+                NodeCast::Phone,
                 mesh.join(device).display().to_string(),
                 photos.clone(),
                 NetworkMode::Loopback,
@@ -931,6 +952,7 @@ mod tests {
         network: NetworkMode,
     ) -> Result<Arc<PhoneNode>, PhotosError> {
         PhoneNode::open(
+            NodeCast::Phone,
             dir.join(label).join("mesh").display().to_string(),
             dir.join("photos").display().to_string(),
             network,
@@ -1265,6 +1287,7 @@ mod tests {
         assert!(dir.is_ok());
         let Ok(dir) = dir else { return };
         let phone = PhoneNode::open(
+            NodeCast::Phone,
             dir.path().join("mesh").display().to_string(),
             dir.path().join("photos").display().to_string(),
             NetworkMode::Loopback,
@@ -1278,5 +1301,50 @@ mod tests {
         assert!(phone.share("missing", "laptop", ShareMode::Watch).is_err());
         assert!(phone.close().is_ok());
         assert!(matches!(phone.watch("a"), Err(PhotosError::Closed)));
+    }
+
+    /// Grace shares her album with Ada. Once Ada's device watches it, the row says it is Grace's,
+    /// shared with Ada: the album came from a principal, so it is not a copy nobody owns.
+    #[test]
+    fn an_album_another_principal_shared_reads_as_theirs() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let ada = open_in(dir.path(), "ada", NetworkMode::Loopback)?;
+        let grace = open_in(dir.path(), "grace", NetworkMode::Loopback)?;
+        ada.start_principal("Ada")?;
+        grace.start_principal("Grace")?;
+        let garden = album_id(&grace.run("album new Garden")?)?;
+        grace.add_photo("green.png".to_owned(), png([30, 200, 30])?)?;
+        ada.link(&grace.address()?)?;
+        grace.share(&garden, &ada.address()?, ShareMode::Watch)?;
+        eventually("Ada is offered Grace's album", || {
+            Ok(ada
+                .snapshot()?
+                .offered
+                .iter()
+                .any(|offer| offer.album_id == garden))
+        })?;
+        ada.watch(&garden)?;
+        eventually("Grace's photo reaches Ada", || {
+            Ok(ada
+                .snapshot()?
+                .albums
+                .iter()
+                .any(|album| album.id == garden && album.photos.len() == 1))
+        })?;
+        let whose = ada
+            .snapshot()?
+            .albums
+            .into_iter()
+            .find(|album| album.id == garden)
+            .map(|album| album.whose);
+        ada.close()?;
+        grace.close()?;
+        ensure(
+            whose
+                == Some(AlbumWhose::Other {
+                    name: "Grace".to_owned(),
+                }),
+            || format!("Grace's shared album reads as {whose:?} on Ada's device"),
+        )
     }
 }

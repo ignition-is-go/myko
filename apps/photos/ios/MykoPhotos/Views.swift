@@ -1,13 +1,13 @@
 import PhotosUI
 import SwiftUI
-import UIKit
+import UniformTypeIdentifiers
 
 struct NodeBanner: View {
     @EnvironmentObject private var store: PhotoStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("This is the phone node")
+            Text("This is the \(Platform.nodeKind) node")
                 .font(.headline)
                 .accessibilityIdentifier("node-banner")
             if let me = store.snapshot?.me {
@@ -30,14 +30,14 @@ struct NodeBanner: View {
     }
 }
 
-/// Shown until the phone acts for someone: start as a new person, or join a device that is already yours.
+/// Shown until the device acts for someone: start as a new person, or join a device that is already yours.
 struct WhoSection: View {
     @EnvironmentObject private var store: PhotoStore
     @Binding var naming: Bool
 
     var body: some View {
-        Section("Who is this phone for?") {
-            Text("This phone acts for nobody yet. Your own devices show each other everything you own with nothing shared.")
+        Section("Who is this \(Platform.nodeKind) for?") {
+            Text("This \(Platform.nodeKind) acts for nobody yet. Your own devices show each other everything you own with nothing shared.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("me-explainer")
@@ -108,14 +108,14 @@ struct AlbumsView: View {
     @State private var myName = ""
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $store.path) {
             List {
                 Section { NodeBanner() }
                 switch store.state {
                 case .opening:
-                    Text("Opening the phone node…")
+                    Text("Opening the \(Platform.nodeKind) node…")
                 case .failed(let reason):
-                    Text("The phone node failed to open: \(reason)").foregroundStyle(.red)
+                    Text("The \(Platform.nodeKind) node failed to open: \(reason)").foregroundStyle(.red)
                 case .open:
                     if let snapshot = store.snapshot, snapshot.me == nil {
                         WhoSection(naming: $namingMe)
@@ -127,7 +127,7 @@ struct AlbumsView: View {
                         }
                         ForEach(store.snapshot?.albums ?? [], id: \.id) { album in
                             HStack {
-                                NavigationLink(value: album.id) {
+                                NavigationLink(value: Route.album(album.id)) {
                                     VStack(alignment: .leading) {
                                         Text(album.title)
                                         Text(album.detail).font(.caption).foregroundStyle(.secondary)
@@ -164,12 +164,17 @@ struct AlbumsView: View {
                 }
             }
             .navigationTitle("Myko Photos")
-            .navigationDestination(for: String.self) { AlbumScreen(albumID: $0) }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    NavigationLink("Peers") { PeersScreen() }.accessibilityIdentifier("peers")
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .album(let id): AlbumScreen(albumID: id)
+                case .peers: PeersScreen()
                 }
-                ToolbarItem(placement: .topBarTrailing) {
+            }
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    NavigationLink("Peers", value: Route.peers).accessibilityIdentifier("peers")
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Button("New album") { naming = true }.accessibilityIdentifier("new-album")
                 }
             }
@@ -203,8 +208,8 @@ struct Thumb: View {
     var body: some View {
         ZStack {
             Rectangle().fill(Color.gray.opacity(0.2))
-            if let bytes = photo.thumbnail, let image = UIImage(data: Data(bytes)) {
-                Image(uiImage: image).resizable().scaledToFill()
+            if let bytes = photo.thumbnail, let image = PlatformImage(data: Data(bytes)) {
+                Image(platformImage: image).resizable().scaledToFill()
             } else {
                 Text("no thumbnail").font(.caption2).foregroundStyle(.secondary)
             }
@@ -218,6 +223,8 @@ struct AlbumScreen: View {
     @EnvironmentObject private var store: PhotoStore
     let albumID: String
     @State private var picked: PhotosPickerItem?
+    @State private var choosingFiles = false
+    @State private var dropTargeted = false
 
     var body: some View {
         let album = store.album(albumID)
@@ -230,6 +237,8 @@ struct AlbumScreen: View {
                 .accessibilityIdentifier("add-sample")
                 PhotosPicker("Pick photo", selection: $picked, matching: .images)
                     .accessibilityIdentifier("pick-photo")
+                Button("Add files…") { choosingFiles = true }
+                    .accessibilityIdentifier("add-files")
                 // NOTE(ts): a test hook; the UI test names an image file to push through the picker's path.
                 if let path = ProcessInfo.processInfo.environment["PHOTOS_PICK_FILE"] {
                     Button("Pick file") {
@@ -276,6 +285,22 @@ struct AlbumScreen: View {
             }
             .padding()
         }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor, lineWidth: 3).padding(4)
+            }
+        }
+        // NOTE(ts): dropping image files is how photos reach a desktop; the iPad takes them from Files too.
+        .dropDestination(for: URL.self) { urls, _ in
+            store.addFiles(urls, album: albumID)
+            return !urls.isEmpty
+        } isTargeted: { dropTargeted = $0 }
+        .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) {
+            switch $0 {
+            case .success(let urls): store.addFiles(urls, album: albumID)
+            case .failure(let error): store.status = "error: \(error.localizedDescription)"
+            }
+        }
         .navigationTitle(album?.title ?? "Album")
         .onAppear { store.run(["album use \(albumID)"]) }
         .onChange(of: picked) { _, item in
@@ -307,14 +332,14 @@ struct PhotoScreen: View {
             if let photo {
                 Thumb(photo: photo).frame(maxWidth: 240)
                 LabeledContent("Size", value: "\(photo.width)×\(photo.height)")
-                LabeledContent("Chunks on this phone", value: "\(photo.chunksHeld) of \(photo.chunksTotal)")
+                LabeledContent("Chunks on this \(Platform.nodeKind)", value: "\(photo.chunksHeld) of \(photo.chunksTotal)")
                 Section("Caption") {
                     TextField("Caption", text: $caption).accessibilityIdentifier("caption-field")
                     Button("Save caption") { store.run(["caption \(photoID) \(caption)"]) }
                         .accessibilityIdentifier("save-caption")
                 }
             } else {
-                Text("This photo is not on the phone.")
+                Text("This photo is not on this \(Platform.nodeKind).")
             }
         }
         .navigationTitle(photo?.caption ?? "Photo")
@@ -339,14 +364,14 @@ struct PeersScreen: View {
                     .font(.footnote)
                     .accessibilityIdentifier("link-explainer")
             }
-            Section("This phone's address (\(store.paths.network == .lan ? "lan" : "loopback"))") {
+            Section("This \(Platform.nodeKind)'s address (\(store.paths.network == .lan ? "lan" : "loopback"))") {
                 Text(store.address.isEmpty ? "…" : store.address)
                     .font(.caption2.monospaced())
                     .textSelection(.enabled)
                     .lineLimit(4)
                     .accessibilityIdentifier("own-address")
                 HStack {
-                    Button("Copy") { UIPasteboard.general.string = store.address }
+                    Button("Copy") { Platform.clipboard = store.address }
                         .accessibilityIdentifier("copy-address")
                         .disabled(store.address.isEmpty)
                     Spacer()
@@ -357,12 +382,11 @@ struct PeersScreen: View {
             Section("Link by address") {
                 TextField("myko1:… from `whoami` on the other node", text: $pasted, axis: .vertical)
                     .font(.caption2.monospaced())
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+                    .addressEntry()
                     .lineLimit(1...4)
                     .accessibilityIdentifier("address-field")
                 HStack {
-                    Button("Paste") { pasted = UIPasteboard.general.string ?? "" }
+                    Button("Paste") { pasted = Platform.clipboard ?? "" }
                     Spacer()
                     Button("Link address") {
                         let text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -492,7 +516,7 @@ extension AlbumView {
 }
 
 extension PeerView {
-    /// Whom the peer acts for, as far as this phone was told.
+    /// Whom the peer acts for, as far as this device was told.
     var whoseLabel: String {
         switch whose {
         case .unknown: return "acts for nobody yet"

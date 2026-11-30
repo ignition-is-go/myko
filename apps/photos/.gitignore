@@ -7,3 +7,5 @@ ios/Generated/
 ios/build/
 ios/screenshots/
 ios/Local.xcconfig
+mac/build/
+.mesh-mac-rehearsal/

@@ -6,6 +6,7 @@ options:
   bundleIdPrefix: dev.myko.photos
   deploymentTarget:
     iOS: "17.0"
+    macOS: "14.0"
 targets:
   MykoPhotos:
     type: application
@@ -40,6 +41,42 @@ targets:
         CODE_SIGN_IDENTITY: "Apple Development"
         "CODE_SIGN_IDENTITY[sdk=iphonesimulator*]": "-"
         "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        OTHER_LDFLAGS: ["-lc++"]
+  MykoPhotosMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - MykoPhotos
+      - path: MykoPhotos/Samples
+        type: folder
+        buildPhase: resources
+      - Generated/myko_photos_mobile.swift
+    dependencies:
+      - framework: Generated/MykoPhotosMobileFFI.xcframework
+        embed: false
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.myko.photos.mac
+        PRODUCT_NAME: Myko Photos
+        INFOPLIST_KEY_CFBundleDisplayName: Myko Photos
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.photography
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: MykoPhotosMac.entitlements
+        ENABLE_HARDENED_RUNTIME: NO
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        ARCHS: arm64
+        # NOTE(ts): manual signing with the development identity needs no provisioning profile for these
+        # entitlements, and keeps the signature stable across rebuilds so macOS remembers its permission answers.
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Apple Development"
+        PROVISIONING_PROFILE_SPECIFIER: ""
         OTHER_LDFLAGS: ["-lc++"]
   MykoPhotosUITests:
     type: bundle.ui-testing
@@ -95,3 +132,9 @@ schemes:
       targets:
         - MykoPhotosTests
         - MykoPhotosUITests
+  MykoPhotosMac:
+    build:
+      targets:
+        MykoPhotosMac: all
+    run:
+      config: Debug

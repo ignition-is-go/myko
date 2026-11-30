@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the phone node core for device and simulator, generates its Swift bindings, and packs an XCFramework
+# Builds the photos node core for device, simulator and the Mac app, generates its Swift bindings, and packs an XCFramework
 # into Generated/. Safe to rerun: cargo is incremental and Generated/ is rebuilt in place.
 set -euo pipefail
 
@@ -15,8 +15,9 @@ export IPHONEOS_DEPLOYMENT_TARGET=17.0
 # that archive members target a newer iOS than the app.
 export CFLAGS_aarch64_apple_ios="--target=arm64-apple-ios17.0"
 export CFLAGS_aarch64_apple_ios_sim="--target=arm64-apple-ios17.0-simulator"
+export MACOSX_DEPLOYMENT_TARGET=14.0
 
-for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+for target in aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin; do
     if ! rustup target list --installed | grep -qx "$target"; then
         echo "missing Rust target $target: rustup target add $target" >&2
         exit 1
@@ -27,6 +28,7 @@ cd "$repo_dir"
 target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 cargo build --release -p "$crate" --target aarch64-apple-ios
 cargo build --release -p "$crate" --target aarch64-apple-ios-sim
+cargo build --release -p "$crate" --target aarch64-apple-darwin
 cargo build -p "$crate" --features bindgen-cli
 
 rm -rf "$staging_dir"
@@ -47,6 +49,7 @@ rm -rf "$framework"
 xcodebuild -create-xcframework \
     -library "$target_dir/aarch64-apple-ios/release/$lib.a" -headers "$staging_dir/headers" \
     -library "$target_dir/aarch64-apple-ios-sim/release/$lib.a" -headers "$staging_dir/headers" \
+    -library "$target_dir/aarch64-apple-darwin/release/$lib.a" -headers "$staging_dir/headers" \
     -output "$framework" >/dev/null
 rm -rf "$staging_dir"
 

@@ -1,0 +1,96 @@
+import Foundation
+import SwiftUI
+
+#if os(macOS)
+import AppKit
+
+typealias PlatformImage = NSImage
+
+extension Image {
+    init(platformImage: NSImage) { self.init(nsImage: platformImage) }
+}
+#else
+import UIKit
+
+typealias PlatformImage = UIImage
+
+extension Image {
+    init(platformImage: UIImage) { self.init(uiImage: platformImage) }
+}
+#endif
+
+/// What differs between the phone and the desktop build of the one app; everything else is shared.
+enum Platform {
+    #if os(macOS)
+    static let cast = NodeCast.desktop
+    static let nodeKind = "desktop"
+    #else
+    static let cast = NodeCast.phone
+    static let nodeKind = "phone"
+    #endif
+
+    /// What the node's record says it runs on: "iPhone" or "iPad", or a Mac's hardware model such as "Macmini9,1".
+    static var model: String {
+        #if os(macOS)
+        var size = 0
+        sysctlbyname("hw.model", nil, &size, nil, 0)
+        var bytes = [CChar](repeating: 0, count: max(size, 1))
+        sysctlbyname("hw.model", &bytes, &size, nil, 0)
+        let model = String(cString: bytes)
+        return model.isEmpty ? "Mac" : model
+        #else
+        return UIDevice.current.model
+        #endif
+    }
+
+    /// The name other nodes see for this device until PHOTOS_LABEL overrides it: the Mac's computer name, or the
+    /// phone's model.
+    static var defaultLabel: String {
+        #if os(macOS)
+        return Host.current().localizedName ?? model
+        #else
+        return model
+        #endif
+    }
+
+    /// Re-encodes anything the platform can decode (HEIC, TIFF, ...) as JPEG.
+    static func jpeg(_ data: Data) -> Data? {
+        #if os(macOS)
+        guard let image = NSImage(data: data), let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff)
+        else { return nil }
+        return bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        #else
+        return UIImage(data: data)?.jpegData(compressionQuality: 0.9)
+        #endif
+    }
+
+    static var clipboard: String? {
+        get {
+            #if os(macOS)
+            return NSPasteboard.general.string(forType: .string)
+            #else
+            return UIPasteboard.general.string
+            #endif
+        }
+        set {
+            #if os(macOS)
+            NSPasteboard.general.clearContents()
+            if let newValue { NSPasteboard.general.setString(newValue, forType: .string) }
+            #else
+            UIPasteboard.general.string = newValue
+            #endif
+        }
+    }
+}
+
+extension View {
+    /// Typing a pasted address: no automatic capitals where the platform has them.
+    func addressEntry() -> some View {
+        #if os(macOS)
+        return self.autocorrectionDisabled()
+        #else
+        return self.textInputAutocapitalization(.never).autocorrectionDisabled()
+        #endif
+    }
+}

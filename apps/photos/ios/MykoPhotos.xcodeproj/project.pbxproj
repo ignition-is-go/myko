@@ -7,21 +7,37 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		07BE6BFA03D72589AEE8AD91 /* Samples in Resources */ = {isa = PBXBuildFile; fileRef = 2BBE61A1CB8945C78E972291 /* Samples */; };
 		1A202CF50A92B9885098F3B0 /* PhotoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50F4378D74EFEE9C0828F050 /* PhotoStore.swift */; };
 		278D9434B5BCAD7D68ADF5EA /* myko_photos_mobile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 249264A3535A91DF488AC168 /* myko_photos_mobile.swift */; };
 		2B911A86D8B3C405E0D93501 /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EB824AEEA85B73BD0634F42 /* Views.swift */; };
 		36B3893BFF9ECA4BFF9F6E9E /* PickedImageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E0FAA50DE9454FFB91EFEB7 /* PickedImageTests.swift */; };
 		3E373C8466F3962269F1497B /* PhoneNodeUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FB8FB151654C3BB740146F4 /* PhoneNodeUITests.swift */; };
+		40478327EDBF377D8C2384D9 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 320DAC4ADD6810128356488E /* Network.framework */; };
+		4873BB201D56511807B34282 /* PhotoStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50F4378D74EFEE9C0828F050 /* PhotoStore.swift */; };
+		50119099B9264FA523ACAC56 /* myko_photos_mobile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 249264A3535A91DF488AC168 /* myko_photos_mobile.swift */; };
+		58331E0B09DD59B26C06BB4A /* Platform.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD090B024360FB754F24CDDD /* Platform.swift */; };
 		5FC2D30502E11608F967269C /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 97BC0804A7436FDE523DF7BF /* SystemConfiguration.framework */; };
+		6279EFB510FFA21478068020 /* sample-3-forest.png in Resources */ = {isa = PBXBuildFile; fileRef = 18295BB8EA7E2CAC3EAE284D /* sample-3-forest.png */; };
+		6CA64EC9A1B71D73D71BDDCB /* Platform.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD090B024360FB754F24CDDD /* Platform.swift */; };
 		75E9392C6A19EBCC444DBDD5 /* HEICFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01A16D4B25284F2C0A697E93 /* HEICFixture.swift */; };
 		7B47EF33F2027397A0817E93 /* MykoPhotosMobileFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BFF79E4544FD98CF64EE7E7B /* MykoPhotosMobileFFI.xcframework */; };
 		7CA6D6524547609775B0CE01 /* sample-1-dunes.png in Resources */ = {isa = PBXBuildFile; fileRef = 5058E4FB371DB2309B4A7BCC /* sample-1-dunes.png */; };
 		7F2921FB5A6B16206EB48500 /* Samples in Resources */ = {isa = PBXBuildFile; fileRef = 2BBE61A1CB8945C78E972291 /* Samples */; };
 		8AEAB792A4DF06658F7EA422 /* MykoPhotosApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD042755DD1997592BFDE7E5 /* MykoPhotosApp.swift */; };
 		8BA7CA46670BA7B7923B1DDE /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 320DAC4ADD6810128356488E /* Network.framework */; };
+		94B0BBB36A8F6B05415913E1 /* sample-1-dunes.png in Resources */ = {isa = PBXBuildFile; fileRef = 5058E4FB371DB2309B4A7BCC /* sample-1-dunes.png */; };
+		94D9D3296BBF1D8D693B9784 /* MykoPhotosApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD042755DD1997592BFDE7E5 /* MykoPhotosApp.swift */; };
+		987054300700011A6632F84F /* sample-2-lake.png in Resources */ = {isa = PBXBuildFile; fileRef = BF093801383C01C78FA69B29 /* sample-2-lake.png */; };
 		99BF177B711FB2CE909E6B54 /* sample-2-lake.png in Resources */ = {isa = PBXBuildFile; fileRef = BF093801383C01C78FA69B29 /* sample-2-lake.png */; };
+		99F5C49335A2CE9A83ED1D57 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AC776C264507C8D0952E3F45 /* Security.framework */; };
+		9C62B28B9D034A8CC74EA676 /* MykoPhotosMobileFFI.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BFF79E4544FD98CF64EE7E7B /* MykoPhotosMobileFFI.xcframework */; };
+		AB34658F693D9FB67ACB65CD /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 97BC0804A7436FDE523DF7BF /* SystemConfiguration.framework */; };
 		B357A17F8C371207C8005FD8 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AC776C264507C8D0952E3F45 /* Security.framework */; };
 		CC67CD8F6F9B48842757C8A5 /* sample-3-forest.png in Resources */ = {isa = PBXBuildFile; fileRef = 18295BB8EA7E2CAC3EAE284D /* sample-3-forest.png */; };
+		D7BD095C752A32981847587A /* Views.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EB824AEEA85B73BD0634F42 /* Views.swift */; };
+		DE66853CCE19C55716B832DE /* Rehearsal.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE11E06A2885513F6AE0A1E7 /* Rehearsal.swift */; };
+		E6AD85EE6F5A64CC101A33F9 /* Rehearsal.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE11E06A2885513F6AE0A1E7 /* Rehearsal.swift */; };
 		F266B43FD5A0C1D8B3A30F4A /* HEICFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01A16D4B25284F2C0A697E93 /* HEICFixture.swift */; };
 /* End PBXBuildFile section */
 
@@ -48,6 +64,7 @@
 		249264A3535A91DF488AC168 /* myko_photos_mobile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = myko_photos_mobile.swift; sourceTree = "<group>"; };
 		27AAC489F5BE0C29391C8858 /* MykoPhotos.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MykoPhotos.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2BBE61A1CB8945C78E972291 /* Samples */ = {isa = PBXFileReference; lastKnownFileType = folder; name = Samples; path = MykoPhotos/Samples; sourceTree = SOURCE_ROOT; };
+		2F254F6AFD0D15526A87CFD3 /* MykoPhotosMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MykoPhotosMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2FB8FB151654C3BB740146F4 /* PhoneNodeUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneNodeUITests.swift; sourceTree = "<group>"; };
 		320DAC4ADD6810128356488E /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
 		5058E4FB371DB2309B4A7BCC /* sample-1-dunes.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "sample-1-dunes.png"; sourceTree = "<group>"; };
@@ -57,14 +74,27 @@
 		97BC0804A7436FDE523DF7BF /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		AC776C264507C8D0952E3F45 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		AD042755DD1997592BFDE7E5 /* MykoPhotosApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MykoPhotosApp.swift; sourceTree = "<group>"; };
+		AE11E06A2885513F6AE0A1E7 /* Rehearsal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Rehearsal.swift; sourceTree = "<group>"; };
 		BF093801383C01C78FA69B29 /* sample-2-lake.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "sample-2-lake.png"; sourceTree = "<group>"; };
 		BFF79E4544FD98CF64EE7E7B /* MykoPhotosMobileFFI.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = MykoPhotosMobileFFI.xcframework; path = Generated/MykoPhotosMobileFFI.xcframework; sourceTree = "<group>"; };
 		C03B8AD975A18DFE996CF5D3 /* Local.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Local.xcconfig; sourceTree = "<group>"; };
+		CD090B024360FB754F24CDDD /* Platform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Platform.swift; sourceTree = "<group>"; };
 		E89793A868A34BEB5A24AE18 /* MykoPhotosUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MykoPhotosUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		EC2F84053BBF32237FCEF6AF /* MykoPhotosTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MykoPhotosTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		40A770A08480086214DBA4ED /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				9C62B28B9D034A8CC74EA676 /* MykoPhotosMobileFFI.xcframework in Frameworks */,
+				40478327EDBF377D8C2384D9 /* Network.framework in Frameworks */,
+				99F5C49335A2CE9A83ED1D57 /* Security.framework in Frameworks */,
+				AB34658F693D9FB67ACB65CD /* SystemConfiguration.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		496E8A529DF15FABE90C141E /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -122,6 +152,8 @@
 			children = (
 				AD042755DD1997592BFDE7E5 /* MykoPhotosApp.swift */,
 				50F4378D74EFEE9C0828F050 /* PhotoStore.swift */,
+				CD090B024360FB754F24CDDD /* Platform.swift */,
+				AE11E06A2885513F6AE0A1E7 /* Rehearsal.swift */,
 				8EB824AEEA85B73BD0634F42 /* Views.swift */,
 				6153BB4C125E71E6824D5DC9 /* Samples */,
 			);
@@ -155,6 +187,7 @@
 			isa = PBXGroup;
 			children = (
 				27AAC489F5BE0C29391C8858 /* MykoPhotos.app */,
+				2F254F6AFD0D15526A87CFD3 /* MykoPhotosMac.app */,
 				EC2F84053BBF32237FCEF6AF /* MykoPhotosTests.xctest */,
 				E89793A868A34BEB5A24AE18 /* MykoPhotosUITests.xctest */,
 			);
@@ -217,6 +250,25 @@
 			productReference = E89793A868A34BEB5A24AE18 /* MykoPhotosUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
+		89C9F12A5E43FC8F003A2B7A /* MykoPhotosMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 59FCF4D806F2B882EF40BD7D /* Build configuration list for PBXNativeTarget "MykoPhotosMac" */;
+			buildPhases = (
+				62EDC438E4B0884A2FABDDA4 /* Sources */,
+				18789158DD2190D3CA460EAF /* Resources */,
+				40A770A08480086214DBA4ED /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = MykoPhotosMac;
+			packageProductDependencies = (
+			);
+			productName = MykoPhotosMac;
+			productReference = 2F254F6AFD0D15526A87CFD3 /* MykoPhotosMac.app */;
+			productType = "com.apple.product-type.application";
+		};
 		8A5713489BD4B493B4F542FB /* MykoPhotosTests */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 8D204C4141BB86A11E5F875B /* Build configuration list for PBXNativeTarget "MykoPhotosTests" */;
@@ -253,6 +305,10 @@
 						ProvisioningStyle = Automatic;
 						TestTargetID = 04D114ABA82BF54C714E0023;
 					};
+					89C9F12A5E43FC8F003A2B7A = {
+						DevelopmentTeam = A7N2AHJ9R3;
+						ProvisioningStyle = Manual;
+					};
 					8A5713489BD4B493B4F542FB = {
 						DevelopmentTeam = A7N2AHJ9R3;
 						ProvisioningStyle = Automatic;
@@ -274,6 +330,7 @@
 			projectRoot = "";
 			targets = (
 				04D114ABA82BF54C714E0023 /* MykoPhotos */,
+				89C9F12A5E43FC8F003A2B7A /* MykoPhotosMac */,
 				56B07A43C66EAF84A1DE2A95 /* MykoPhotosUITests */,
 				8A5713489BD4B493B4F542FB /* MykoPhotosTests */,
 			);
@@ -281,6 +338,17 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		18789158DD2190D3CA460EAF /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				07BE6BFA03D72589AEE8AD91 /* Samples in Resources */,
+				94B0BBB36A8F6B05415913E1 /* sample-1-dunes.png in Resources */,
+				987054300700011A6632F84F /* sample-2-lake.png in Resources */,
+				6279EFB510FFA21478068020 /* sample-3-forest.png in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		70933A29112DFEFBD60CFAC7 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -304,6 +372,19 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		62EDC438E4B0884A2FABDDA4 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				94D9D3296BBF1D8D693B9784 /* MykoPhotosApp.swift in Sources */,
+				4873BB201D56511807B34282 /* PhotoStore.swift in Sources */,
+				6CA64EC9A1B71D73D71BDDCB /* Platform.swift in Sources */,
+				E6AD85EE6F5A64CC101A33F9 /* Rehearsal.swift in Sources */,
+				D7BD095C752A32981847587A /* Views.swift in Sources */,
+				50119099B9264FA523ACAC56 /* myko_photos_mobile.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		B86F2C4C1B5BA2BB6D22C061 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -319,6 +400,8 @@
 			files = (
 				8AEAB792A4DF06658F7EA422 /* MykoPhotosApp.swift in Sources */,
 				1A202CF50A92B9885098F3B0 /* PhotoStore.swift in Sources */,
+				58331E0B09DD59B26C06BB4A /* Platform.swift in Sources */,
+				DE66853CCE19C55716B832DE /* Rehearsal.swift in Sources */,
 				2B911A86D8B3C405E0D93501 /* Views.swift in Sources */,
 				278D9434B5BCAD7D68ADF5EA /* myko_photos_mobile.swift in Sources */,
 			);
@@ -340,6 +423,78 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		1FCAB20C6CB05D095131F42E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = MykoPhotosMac.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Generated\"",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Myko Photos";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.photography";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"-lc++",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.myko.photos.mac;
+				PRODUCT_NAME = "Myko Photos";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		36D58A618B37D53AD85EA217 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = arm64;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = MykoPhotosMac.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = NO;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\"Generated\"",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Myko Photos";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.photography";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				OTHER_LDFLAGS = (
+					"-lc++",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.myko.photos.mac;
+				PRODUCT_NAME = "Myko Photos";
+				PROVISIONING_PROFILE_SPECIFIER = "";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
 		630EF7977018193A38C80DD1 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -468,10 +623,10 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.0;
@@ -612,11 +767,11 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -631,6 +786,15 @@
 			buildConfigurations = (
 				E166BFCC63D8E4EEE605C1D8 /* Debug */,
 				77C0F4CA686905B5B4DFC918 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		59FCF4D806F2B882EF40BD7D /* Build configuration list for PBXNativeTarget "MykoPhotosMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1FCAB20C6CB05D095131F42E /* Debug */,
+				36D58A618B37D53AD85EA217 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

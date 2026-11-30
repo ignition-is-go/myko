@@ -1,17 +1,17 @@
 import Foundation
 import SwiftUI
-import UIKit
 
-/// Where the phone node keeps its data and where "Add photo" takes photos from.
+/// Where the node keeps its data and where "Add photo" takes photos from.
 struct NodePaths {
     let meshDir: URL
     let photosDir: URL
     let network: NetworkMode
-    /// The name other nodes see for this device, "iPhone" or "iPad" unless PHOTOS_LABEL overrides it.
+    /// The name other nodes see for this device: the platform's default unless PHOTOS_LABEL overrides it.
     let label: String
 
     /// NOTE(ts): the simulator shares the Mac's filesystem, so PHOTOS_MESH_DIR can name the same mesh dir a
-    /// Mac-native `photos` node uses; on a device it falls back to Application Support.
+    /// Mac-native `photos` node uses; otherwise it falls back to Application Support, which on the Mac is inside the
+    /// app's sandbox container.
     static func fromEnvironment() -> NodePaths {
         let env = ProcessInfo.processInfo.environment
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -20,17 +20,17 @@ struct NodePaths {
         let photosDir = env["PHOTOS_DIR"].map { URL(fileURLWithPath: $0) } ?? bundled
         return NodePaths(
             meshDir: meshDir, photosDir: photosDir, network: network(env["PHOTOS_NETWORK"]),
-            label: env["PHOTOS_LABEL"] ?? UIDevice.current.model)
+            label: env["PHOTOS_LABEL"] ?? Platform.defaultLabel)
     }
 
     /// NOTE(ts): the simulator sits beside Mac-native loopback nodes, so it defaults to loopback; a real phone has
-    /// no such neighbours and defaults to lan. PHOTOS_NETWORK=lan|loopback overrides either.
+    /// no such neighbours and defaults to lan, as does the Mac app. PHOTOS_NETWORK=lan|loopback overrides either.
     static func network(_ value: String?) -> NetworkMode {
         switch value?.lowercased() {
         case "lan": return .lan
         case "loopback": return .loopback
         default:
-            #if targetEnvironment(simulator)
+            #if targetEnvironment(simulator) && os(iOS)
             return .loopback
             #else
             return .lan
@@ -54,12 +54,12 @@ enum PeerLink {
 /// The image formats the Rust side decodes.
 enum PickedImage {
     /// Picked bytes as PNG or JPEG, with the file extension to name them by: PNG and JPEG pass through untouched,
-    /// anything UIKit can read (HEIC, ...) is re-encoded as JPEG, and anything else is `nil`.
+    /// anything the platform can read (HEIC, ...) is re-encoded as JPEG, and anything else is `nil`.
     static func decodable(_ data: Data) -> (Data, String)? {
         let head = [UInt8](data.prefix(4))
         if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return (data, "png") }
         if head.starts(with: [0xFF, 0xD8, 0xFF]) { return (data, "jpg") }
-        guard let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.9) else { return nil }
+        guard let jpeg = Platform.jpeg(data) else { return nil }
         return (jpeg, "jpg")
     }
 }
@@ -72,6 +72,7 @@ final class PhotoStore: ObservableObject {
     /// This node's address line for another node's `link`; empty until the node has opened.
     @Published private(set) var address = ""
     @Published private(set) var nearby: [NearbyView] = []
+    @Published var path: [Route] = []
 
     let paths = NodePaths.fromEnvironment()
     private var polling: Task<Void, Never>?
@@ -83,8 +84,8 @@ final class PhotoStore: ObservableObject {
                 do {
                     try FileManager.default.createDirectory(at: paths.meshDir, withIntermediateDirectories: true)
                     return .open(try PhoneNode.open(
-                        meshDir: paths.meshDir.path, photosDir: paths.photosDir.path, network: paths.network,
-                        label: paths.label, model: UIDevice.current.model))
+                        cast: Platform.cast, meshDir: paths.meshDir.path, photosDir: paths.photosDir.path,
+                        network: paths.network, label: paths.label, model: Platform.model))
                 } catch {
                     return .failed(String(describing: error))
                 }
@@ -95,6 +96,13 @@ final class PhotoStore: ObservableObject {
                 refreshAddress()
             }
         }
+    }
+
+    /// Stops the node so its journal is closed and its data is not left locked; the app is quitting.
+    func shutdown() {
+        polling?.cancel()
+        guard let node else { return }
+        try? node.close()
     }
 
     private var node: PhoneNode? {
@@ -133,16 +141,28 @@ final class PhotoStore: ObservableObject {
         }
     }
 
+    /// Adds image files chosen in a file dialog or dropped on an album, in order.
+    func addFiles(_ urls: [URL], album: String) {
+        for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else {
+                status = "error: cannot read \(url.lastPathComponent)"
+                continue
+            }
+            addPicked(data, album: album, name: url.deletingPathExtension().lastPathComponent)
+        }
+    }
+
     /// Adds picked image bytes to `album`. The Rust side decodes JPEG and PNG only, so anything else (HEIC, ...)
     /// is re-encoded as JPEG first.
-    func addPicked(_ data: Data, album: String) {
+    func addPicked(_ data: Data, album: String, name base: String? = nil) {
         guard let node else { return }
         guard let (bytes, ext) = PickedImage.decodable(data) else {
             status = "error: the picked image could not be read"
             return
         }
-        let stamp = Int(Date().timeIntervalSince1970)
-        let name = "picked-\(stamp).\(ext)"
+        let name = "\(base ?? "picked-\(Int(Date().timeIntervalSince1970))").\(ext)"
         Task {
             let reply = await Task.detached { () -> String in
                 do {
@@ -250,4 +270,10 @@ final class PhotoStore: ObservableObject {
     func photo(_ id: String) -> PhotoView? {
         snapshot?.albums.lazy.flatMap(\.photos).first { $0.id == id }
     }
+}
+
+/// A screen the app's navigation stack can show above the album list.
+enum Route: Hashable {
+    case album(String)
+    case peers
 }

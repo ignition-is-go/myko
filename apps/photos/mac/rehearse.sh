@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Proves the built Mac app works with a second device, from a scratch data directory so the owner's own first run is
+# untouched. The app is driven through its PHOTOS_DRIVE hook, which makes the same store calls its buttons make, and
+# draws its window to PNGs at each stage: first run, a principal started, an album with a photo from a file and its
+# thumbnail, a terminal node on this Mac that asks to join and is vouched for from the app's Peers screen, both
+# listing the album, and the terminal node's photo arriving in the app. Screenshots land in
+# apps/photos/.mesh-mac-rehearsal/shots/. Run mac/run.sh (or its xcodebuild) first.
+#   rehearse.sh [lan|loopback]   the network both nodes use; lan (the default) needs the app's Local Network permission
+set -euo pipefail
+
+network="${1:-lan}"
+case "$network" in
+    lan | loopback) ;;
+    *) echo "usage: rehearse.sh [lan|loopback]" >&2; exit 2 ;;
+esac
+
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+photos_dir="$(cd "$script_dir/.." && pwd)"
+repo_dir="$(cd "$photos_dir/../.." && pwd)"
+app="$script_dir/build/Build/Products/Debug/Myko Photos.app"
+samples="$photos_dir/ios/MykoPhotos/Samples"
+# NOTE(ts): the app is sandboxed, so everything it reads or writes here lives in its container.
+container="$HOME/Library/Containers/dev.myko.photos.mac/Data"
+scratch="$container/rehearse"
+root="$photos_dir/.mesh-mac-rehearsal"
+drive="$scratch/drive"
+
+cd "$repo_dir"
+cargo build --release -p myko-photos --bin photos
+target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+photos_bin="$target_dir/release/photos"
+
+rm -rf "$root"
+mkdir -p "$root/shots" "$root/node"
+app_pid=""
+laptop_pid=""
+cleanup() {
+    if [[ -n "$laptop_pid" ]]; then
+        echo quit >&3 || true
+        exec 3>&-
+    fi
+    [[ -n "$app_pid" ]] && kill -TERM "$app_pid" 2>/dev/null || true
+    sleep 2
+    [[ -n "$laptop_pid" ]] && kill "$laptop_pid" 2>/dev/null || true
+    [[ -n "$app_pid" ]] && kill -9 "$app_pid" 2>/dev/null || true
+    wait 2>/dev/null || true
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+# The first launch makes the container; the scratch dir is made inside it after.
+if [[ ! -d "$container" ]]; then
+    open -W -n --env PHOTOS_MESH_DIR=/nonexistent "$app" &
+    sleep 5
+    pkill -TERM -x "Myko Photos" || true
+    wait || true
+fi
+rm -rf "$scratch"
+mkdir -p "$scratch/mesh" "$scratch/shots"
+: >"$drive"
+cp "$samples/sample-3-forest.png" "$scratch/forest.png"
+
+PHOTOS_MESH_DIR="$scratch/mesh" PHOTOS_DRIVE="$drive" PHOTOS_SHOT_DIR="$scratch/shots" PHOTOS_LABEL="Rehearsal Mac" PHOTOS_NETWORK="$network" \
+    "$app/Contents/MacOS/Myko Photos" >"$root/app.log" 2>&1 &
+app_pid=$!
+
+# Sends one line to the app and waits for its reply; fails on `err`.
+app() {
+    local before
+    before="$(wc -l <"$drive.out" 2>/dev/null || echo 0)"
+    echo "app> $*"
+    echo "$*" >>"$drive"
+    for _ in $(seq 1 600); do
+        if [[ -f "$drive.out" ]] && (($(wc -l <"$drive.out") > before)); then
+            reply="$(tail -n 1 "$drive.out")"
+            echo "app< $reply"
+            [[ "$reply" == ok* ]] || { echo "app command failed: $*" >&2; exit 1; }
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "app did not answer: $*" >&2
+    exit 1
+}
+
+# Polls the app's state until it matches the pattern $1.
+app_until() {
+    for _ in $(seq 1 120); do
+        app state >/dev/null
+        grep -Eq "$1" <<<"$reply" && { echo "app state matches $1"; return 0; }
+        sleep 1
+    done
+    echo "app state never matched $1: $reply" >&2
+    exit 1
+}
+
+shot() {
+    app shot "$1"
+    cp "$scratch/shots/$1.png" "$root/shots/"
+}
+
+for _ in $(seq 1 300); do [[ -f "$drive.out" ]] && break; sleep 0.1; done
+app_until 'address=myko1'
+shot 01-first-run
+app start Trevor
+app_until 'me=Trevor'
+shot 02-principal
+app album Holiday
+app_until 'Holiday#'
+app open Holiday
+app files "$scratch/forest.png"
+app_until 'Holiday#[^]]+\] photos=1 thumbs=1'
+holiday="$(sed -E 's/.*Holiday#([^[]+)\[.*/\1/' <<<"$reply")"
+mac_address="$(sed -E 's/.*address=(myko1[^ ]+) .*/\1/' <<<"$reply")"
+shot 03-photo-and-thumbnail
+app home
+
+mkfifo "$root/node.in"
+"$photos_bin" run --device laptop --mesh-dir "$root/node" --photos-dir "$samples" --network "$network" --headless \
+    <"$root/node.in" >"$root/node.log" 2>"$root/node.err" &
+laptop_pid=$!
+exec 3>"$root/node.in"
+laptop() {
+    local before
+    before="$(wc -l <"$root/node.log")"
+    echo "laptop> $*"
+    echo "$*" >&3
+    for _ in $(seq 1 1200); do
+        if (($(wc -l <"$root/node.log") > before)); then
+            reply="$(tail -n 1 "$root/node.log")"
+            echo "laptop< $reply"
+            [[ "$reply" == ok* ]] || { echo "laptop command failed: $*" >&2; exit 1; }
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "laptop did not answer: $*" >&2
+    exit 1
+}
+
+laptop whoami
+laptop_address="${reply#ok }"
+laptop me join "$mac_address"
+app peers
+# NOTE(ts): a node that asks to join is not listed until the app links it, from Nearby or by its address.
+app link "$laptop_address"
+app_until 'acts for nobody yet'
+peer="$(sed -E 's/.*\(acts for nobody yet, ([^)]+)\).*/\1/' <<<"$reply")"
+shot 04-peers-asking
+app vouch "$peer"
+app_until 'nodes=2'
+laptop wait nodes 2
+shot 05-peers-vouched
+laptop watch "$holiday"
+laptop wait photos 1
+laptop ls
+laptop album use "$holiday"
+laptop add "$samples/sample-2-lake.png"
+app home
+app_until 'Holiday#[^]]+\] photos=2'
+app open Holiday
+sleep 3
+shot 06-second-device-photo
+app state
+echo "rehearsal=ok"
