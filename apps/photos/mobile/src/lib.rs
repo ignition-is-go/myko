@@ -979,6 +979,60 @@ mod tests {
         Ok(())
     }
 
+    /// The iPad links the desktop it found nearby. From then on the desktop is listed once, as a
+    /// linked peer that says what it runs on and whom it acts for, and Nearby leaves it out.
+    #[test]
+    fn a_linked_node_leaves_nearby() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let phone = open_in(dir.path(), "iPad", NetworkMode::Lan)?;
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Lan)?;
+        desktop.start_principal("Trevor")?;
+        let near = |phone: &PhoneNode| -> Result<Option<u32>, PhotosError> {
+            Ok(phone
+                .nearby()?
+                .into_iter()
+                .find(|node| node.name == "home-box")
+                .map(|node| node.number))
+        };
+        eventually("the phone finds the desktop nearby", || {
+            Ok(near(&phone)?.is_some())
+        })?;
+        let number = near(&phone)?.ok_or_else(|| "home-box left nearby".to_owned())?;
+        phone.link(&number.to_string())?;
+        eventually("the desktop says whom it acts for", || {
+            Ok(phone.snapshot()?.peers.iter().any(|peer| {
+                peer.whose
+                    == PeerWhose::Other {
+                        name: "Trevor".to_owned(),
+                    }
+            }))
+        })?;
+        let linked = phone.snapshot()?;
+        let still_near = phone.nearby()?;
+        let reply = phone.run("nearby")?;
+        phone.close()?;
+        desktop.close()?;
+
+        ensure(linked.peers.len() == 1, || {
+            format!("the desktop is linked once: {:?}", linked.peers)
+        })?;
+        ensure(
+            linked
+                .peers
+                .iter()
+                .all(|peer| peer.hostname.is_some() && peer.model.is_some()),
+            || format!("the linked desktop says what it runs on: {:?}", linked.peers),
+        )?;
+        ensure(
+            still_near.iter().all(|node| node.name != "home-box"),
+            || format!("a linked node is not offered nearby: {still_near:?}"),
+        )?;
+        ensure(!reply.contains("home-box"), || {
+            format!("`nearby` leaves out a linked node: {reply}")
+        })?;
+        Ok(())
+    }
+
     /// A peer goes by the name `peers` shows for it, and two of one name are refused.
     #[test]
     fn a_peer_is_named_as_peers_shows_it() -> Result<(), PhotosError> {
