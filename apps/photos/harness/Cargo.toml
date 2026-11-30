@@ -18,4 +18,5 @@ myko-photos-core = { path = "../core" }
 tempfile = "3"
 tokio.workspace = true
 base64 = "0.22"
+uuid.workspace = true
 serde_json.workspace = true

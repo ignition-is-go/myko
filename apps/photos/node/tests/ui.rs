@@ -5,7 +5,7 @@ mod common;
 
 use myko::entities::node::KeepingRole;
 use myko_photos::{
-    app::{AlbumRow, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
+    app::{ActsFor, AlbumRow, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
     command::{Command, PeerName},
     images,
     ui::{self, Focus, KeyAction, View},
@@ -34,6 +34,8 @@ fn photo(id: &str, caption: &str, held: u32, total: u32) -> PhotoRow {
 fn snapshot() -> Snapshot {
     let thumb = images::make_thumbnail(&common::gradient_png(64, 48)).expect("thumbnail");
     Snapshot {
+        me: None,
+        nodes: Vec::new(),
         albums: vec![AlbumRow {
             id: AlbumId::from("a1"),
             title: "Holiday".to_owned(),
@@ -61,7 +63,9 @@ fn snapshot() -> Snapshot {
             model: Some("NUC".to_owned()),
             keeping: Some(KeepingRole::Archive),
             short: "3f9a2c1b0e".to_owned(),
+            device: Some(Device::HomeBox),
             reach: Reach::Away,
+            acts_for: ActsFor::Unknown,
         }],
     }
 }
@@ -92,6 +96,7 @@ fn screen_shows_album_photos_thumbnail_offer_and_peer() {
 
     for expected in [
         "photos · laptop",
+        "acts for nobody (m: start, j: join)",
         "makes thumbnails at cost 4",
         "Holiday (2)",
         "Garden from home-box (w)",
@@ -140,7 +145,7 @@ fn keys_watch_an_offer_share_with_a_peer_and_unwatch() {
         KeyAction::Run(vec![Command::Share {
             album: AlbumId::from("a1"),
             peer: PeerName::Endpoint("3f9a2c1b0e".to_owned()),
-            share: myko_photos_harness::Share::Change,
+            role: myko_photos_harness::PermissionRole::Full,
         }])
     );
     assert_eq!(

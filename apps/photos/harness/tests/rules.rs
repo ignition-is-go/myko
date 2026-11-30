@@ -12,12 +12,12 @@ use std::{
 
 use myko::{
     MykoItem as _,
-    entities::node::{Node, NodePresence},
+    entities::principal::{Principal, SLIP_FOR, Slip},
 };
-use myko_federation::{ChangeKind, MykoEdge as _, NodeEvent, NodeId, Subject, entry::EntityRef};
-use myko_node::{PresenceOf, WalkLinkState, WorkClaim, WorkOffer, WorkTally};
+use myko_federation::{ChangeKind, NodeEvent, NodeId, Subject, entry::EntityRef};
+use myko_node::{EntityGrant, GIVEN, WalkLinkState, WorkClaim, WorkOffer, WorkTally};
 use myko_photos_harness::{
-    Device, Mesh, PhotoNode, Share, WorkError, WorkPace,
+    Device, Mesh, PermissionRole, PhotoNode, WorkError, WorkPace,
     core::{
         AlbumId, Albums, CHUNK_BYTES, CHUNKS_PER_COMMAND, InAlbum, PhotoId, PhotosInAlbum,
         PhotosWithAlbums, PlaceInAlbum, SetCaption, Thumbnail, ThumbnailsMissing, fake_image,
@@ -77,10 +77,17 @@ fn has_thumbnail(node: &PhotoNode, album: &AlbumId, photo: &PhotoId) -> Result<b
     Ok(listed && !missing)
 }
 
-/// The entries `node` copied from any other node, leaving out the records a linked node
-/// describes itself with.
+/// The entries `node` copied from any other node, leaving out what it is sent without
+/// watching anything: whom each linked node acts for, and the notice of each grant that
+/// names its principal.
 fn copied_entries(node: &PhotoNode) -> Result<usize, String> {
-    let description = [Node::TYPE_NAME, NodePresence::TYPE_NAME, PresenceOf::TYPE];
+    let description = [
+        Slip::TYPE_NAME,
+        Principal::TYPE_NAME,
+        SLIP_FOR,
+        EntityGrant::TYPE_NAME,
+        GIVEN,
+    ];
     Ok(node
         .node
         .node()
@@ -137,12 +144,140 @@ fn quick() -> WorkPace {
     }
 }
 
-/// A mesh of `devices` with album `trip` made on the laptop.
+/// A mesh of `devices`, each a principal of its own, with album `trip` made on the laptop.
 async fn trip(devices: &[Device]) -> Result<(Mesh, AlbumId), String> {
     let mesh = Mesh::start(devices).await?;
     let album = AlbumId::from("trip");
     mesh.get(Laptop)?.create_album(&album, "Trip")?;
     Ok((mesh, album))
+}
+
+/// A mesh of `devices`, all nodes of one principal, with album `trip` made on the laptop.
+async fn household_trip(devices: &[Device]) -> Result<(Mesh, AlbumId), String> {
+    let mesh = Mesh::household(devices).await?;
+    let album = AlbumId::from("trip");
+    mesh.get(Laptop)?.create_album(&album, "Trip")?;
+    Ok((mesh, album))
+}
+
+fn grants(node: &PhotoNode) -> Result<usize, String> {
+    Ok(node
+        .node
+        .node()
+        .entities::<EntityGrant>()
+        .map_err(|error| error.to_string())?
+        .snapshot()
+        .len())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn my_own_devices_need_no_sharing() -> TestResult {
+    let mine = [Laptop, Phone, HomeBox];
+    let (mesh, album) = household_trip(&mine).await?;
+    let (beach, original) = (PhotoId::from("beach"), fake_image(1, 100_000));
+    let (laptop, phone) = (mesh.get(Laptop)?, mesh.get(Phone)?);
+    laptop.watch(&album)?;
+    laptop.add_photo(&album, &beach, (4, 3), &original)?;
+
+    mesh.on_all(&mine, "every device lists the album", |node| {
+        Ok(album_ids(node)? == ["trip"])
+    })
+    .await?;
+    assert_eq!(
+        (photo_ids(phone, &album)?, phone.original(&beach)?),
+        (Vec::new(), None),
+        "a device lists what its principal owns and keeps only what it chooses"
+    );
+
+    phone.watch(&album)?;
+    eventually("the phone keeps the album it chose", || {
+        Ok(phone.original(&beach)?.as_ref() == Some(&original))
+    })
+    .await?;
+    set_caption(phone, &beach, "from the phone")?;
+    eventually("a change on the phone reaches the laptop", || {
+        Ok(caption(laptop, &album, &beach)?.as_deref() == Some("from the phone"))
+    })
+    .await?;
+
+    let made_on_phone = AlbumId::from("made-on-the-phone");
+    phone.create_album(&made_on_phone, "Made on the phone")?;
+    mesh.on_all(
+        &mine,
+        "an album made on the phone is listed everywhere, the home box included",
+        |node| Ok(album_ids(node)?.len() == 2),
+    )
+    .await?;
+    for device in mine {
+        let node = mesh.get(device)?;
+        assert_eq!(grants(node)?, 0, "nothing was shared with {device}");
+        assert_eq!(node.own_nodes()?.len(), 3, "{device} lists its three nodes");
+        assert!(node.given()?.is_empty());
+    }
+    mesh.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_friend_reaches_only_what_was_shared() -> TestResult {
+    let mesh = Mesh::bare(&[Laptop, Phone, HomeBox, Tv]).await?;
+    let me = mesh.get(Laptop)?.start_principal("Ada")?;
+    mesh.join(Phone, Laptop)?;
+    let friend = mesh.get(HomeBox)?.start_principal("Grace")?;
+    mesh.join(Tv, HomeBox)?;
+    let (laptop, friends_box, friends_tv) = (mesh.get(Laptop)?, mesh.get(HomeBox)?, mesh.get(Tv)?);
+    eventually("the friend's TV acts for the friend", || {
+        Ok(friends_tv.principal().ok().as_ref() == Some(&friend))
+    })
+    .await?;
+
+    let (trip, private) = (AlbumId::from("trip"), AlbumId::from("private"));
+    laptop.create_album(&trip, "Trip")?;
+    laptop.create_album(&private, "Private")?;
+    let beach = PhotoId::from("beach");
+    laptop.add_photo(&trip, &beach, (4, 3), &fake_image(1, 1_000))?;
+    mesh.link(HomeBox, Laptop)?;
+    for album in [&trip, &private] {
+        friends_box.watch(album)?;
+    }
+    eventually("the friend's node knows whom the laptop acts for", || {
+        Ok(friends_box
+            .acts_for(laptop.node.address().id)?
+            .is_some_and(|(principal, name)| principal == me && name == "Ada"))
+    })
+    .await?;
+    assert_eq!(
+        (
+            album_ids(friends_box)?,
+            friends_box.rows(&PhotosWithAlbums {})?.len()
+        ),
+        (Vec::<String>::new(), 0),
+        "a friend who links and asks is sent nothing that was not shared"
+    );
+
+    laptop.share(&trip, friend, PermissionRole::Viewer)?;
+    eventually("the shared album reaches the friend", || {
+        Ok(album_ids(friends_box)? == ["trip"] && photo_ids(friends_box, &trip)? == ["beach"])
+    })
+    .await?;
+    eventually("the notice reaches the friend's other node", || {
+        Ok(friends_tv.given()?.iter().any(|given| {
+            given.album == trip
+                && given.title == "Trip"
+                && given.from == me
+                && given.from_name == "Ada"
+                && given.role == PermissionRole::Viewer
+        }))
+    })
+    .await?;
+    assert!(
+        album_ids(friends_tv)?.is_empty(),
+        "the notice says what was given without bringing the album"
+    );
+    assert!(
+        mesh.get(Phone)?.given()?.is_empty(),
+        "a notice names the principal it was given to and reaches nobody else"
+    );
+    mesh.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -152,7 +287,7 @@ async fn rule_02_watching_an_album_keeps_a_copy() -> TestResult {
     let laptop = mesh.get(Laptop)?;
     laptop.add_photo(&album, &beach, (4, 3), &original)?;
     for watcher in [HomeBox, Phone] {
-        mesh.share(Laptop, &album, watcher, Share::Watch)?;
+        mesh.share(Laptop, &album, watcher, PermissionRole::Viewer)?;
         mesh.link(watcher, Laptop)?;
         mesh.get(watcher)?.watch(&album)?;
     }
@@ -176,19 +311,19 @@ async fn rule_02_watching_an_album_keeps_a_copy() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roles_today_the_cast_declares_labels() -> TestResult {
-    let mesh = Mesh::start(&[Phone, HomeBox, Tv]).await?;
-    for device in [HomeBox, Tv] {
-        mesh.link(Phone, device)?;
-    }
+    let mesh = Mesh::household(&[Phone, HomeBox, Tv]).await?;
     let phone = mesh.get(Phone)?;
-    eventually("the phone holds the record of each node it links", || {
-        [HomeBox, Tv].into_iter().try_fold(true, |all, device| {
-            Ok(all
-                && phone
-                    .node_record(mesh.get(device)?.node.address().id)?
-                    .is_some())
-        })
-    })
+    eventually(
+        "the phone holds the record of each node of its principal",
+        || {
+            [HomeBox, Tv].into_iter().try_fold(true, |all, device| {
+                Ok(all
+                    && phone
+                        .node_record(mesh.get(device)?.node.address().id)?
+                        .is_some())
+            })
+        },
+    )
     .await?;
     for device in [HomeBox, Tv] {
         let record = phone
@@ -205,12 +340,12 @@ async fn roles_today_the_cast_declares_labels() -> TestResult {
             "{device} is known by its key"
         );
     }
-    assert_eq!(
-        mesh.get(Tv)?
-            .node_record(mesh.get(Phone)?.node.address().id)?,
-        None,
-        "the TV links nothing, so it holds no record of the phone"
-    );
+    let home_box = mesh.get(HomeBox)?.node.address().id;
+    eventually(
+        "the TV, which links only the phone, lists the home box too",
+        || Ok(mesh.get(Tv)?.node_record(home_box)?.is_some()),
+    )
+    .await?;
     mesh.shutdown().await
 }
 
@@ -222,7 +357,7 @@ async fn a_linked_node_that_did_not_ask_receives_nothing() -> TestResult {
     laptop.add_photo(&album, &beach, (4, 3), &fake_image(1, 1000))?;
     // NOTE(ts): the TV is shared with and linked, so only its not watching keeps it empty.
     for device in [Phone, Tv] {
-        mesh.share(Laptop, &album, device, Share::Watch)?;
+        mesh.share(Laptop, &album, device, PermissionRole::Viewer)?;
         mesh.link(device, Laptop)?;
     }
     mesh.get(Phone)?.watch(&album)?;
@@ -257,7 +392,7 @@ async fn one_photo_in_two_albums_reaches_a_watcher_of_one() -> TestResult {
         photo: shared.clone(),
     })?;
     for (watcher, album) in [(Phone, &b), (HomeBox, &a)] {
-        mesh.share(Laptop, album, watcher, Share::Watch)?;
+        mesh.share(Laptop, album, watcher, PermissionRole::Viewer)?;
         mesh.link(watcher, Laptop)?;
         mesh.get(watcher)?.watch(album)?;
     }
@@ -330,7 +465,7 @@ async fn rule_11_an_entity_grant_decides_what_a_watcher_receives() -> TestResult
         laptop.add_photo(album, photo, (4, 3), &original)?;
     }
     // Nothing is shared with the phone; the home box gets the open album only.
-    mesh.share(Laptop, &open, HomeBox, Share::Change)?;
+    mesh.share(Laptop, &open, HomeBox, PermissionRole::Full)?;
     for watcher in [HomeBox, Phone] {
         mesh.link(watcher, Laptop)?;
     }
@@ -374,7 +509,7 @@ async fn rule_11_an_entity_grant_decides_what_a_watcher_receives() -> TestResult
     );
 
     set_caption(laptop, &kept, "before the grant")?;
-    mesh.share(Laptop, &private, Phone, Share::Watch)?;
+    mesh.share(Laptop, &private, Phone, PermissionRole::Viewer)?;
     mesh.on_all(
         &[Phone],
         "a grant given later delivers the whole album",
@@ -388,7 +523,7 @@ async fn rule_11_an_entity_grant_decides_what_a_watcher_receives() -> TestResult
     .await?;
 
     mesh.unshare(Laptop, &private, Phone)?;
-    mesh.share(Laptop, &open, Phone, Share::Watch)?;
+    mesh.share(Laptop, &open, Phone, PermissionRole::Viewer)?;
     phone.watch(&open)?;
     mesh.on_all(&[Phone], "the phone holds the open album", |node| {
         Ok(photo_ids(node, &open)? == ["shown"])
@@ -422,8 +557,8 @@ async fn rule_11_a_grant_and_its_removal_travel_with_the_album() -> TestResult {
     let (laptop, home_box, phone) = (mesh.get(Laptop)?, mesh.get(HomeBox)?, mesh.get(Phone)?);
     laptop.add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))?;
     // Only the laptop grants. The phone links only the home box, which granted nothing.
-    mesh.share(Laptop, &album, HomeBox, Share::Change)?;
-    mesh.share(Laptop, &album, Phone, Share::Watch)?;
+    mesh.share(Laptop, &album, HomeBox, PermissionRole::Full)?;
+    mesh.share(Laptop, &album, Phone, PermissionRole::Viewer)?;
     mesh.link(HomeBox, Laptop)?;
     home_box.watch(&album)?;
     mesh.link(Phone, HomeBox)?;
@@ -474,7 +609,7 @@ async fn a_shared_album_flows_both_ways_after_one_share_and_one_watch() -> TestR
     }
     tv.watch(&album)?;
 
-    mesh.share(Laptop, &album, Phone, Share::Change)?; // the one share
+    mesh.share(Laptop, &album, Phone, PermissionRole::Full)?; // the one share
     phone.watch(&album)?; // the one watch
     mesh.on_all(&[Phone], "the phone holds the album", |node| {
         Ok(photo_ids(node, &album)? == ["beach"])
@@ -516,7 +651,7 @@ async fn a_large_original_arrives_complete_and_reassembles() -> TestResult {
     let panorama = PhotoId::from("panorama");
     let original = fake_image(8, CHUNK_BYTES * (CHUNKS_PER_COMMAND * 2 + 3) + 17);
     for watcher in [HomeBox, Phone] {
-        mesh.share(Laptop, &album, watcher, Share::Watch)?;
+        mesh.share(Laptop, &album, watcher, PermissionRole::Viewer)?;
         mesh.link(watcher, Laptop)?;
         mesh.get(watcher)?.watch(&album)?;
     }
@@ -534,7 +669,7 @@ async fn a_large_original_arrives_complete_and_reassembles() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rule_04_any_holder_does_what_the_work_list_says_is_missing() -> TestResult {
     let circle = [Laptop, GpuBox, Phone];
-    let (mut mesh, album) = trip(&circle).await?;
+    let (mut mesh, album) = household_trip(&circle).await?;
     mesh.gather(Laptop, &album, &circle)?;
     for (device, cost) in [(GpuBox, 1), (Phone, 2)] {
         mesh.get(device)?.offer_thumbnails(&album, cost)?;
@@ -564,13 +699,20 @@ async fn rule_04_any_holder_does_what_the_work_list_says_is_missing() -> TestRes
         Ok(has_thumbnail(node, &album, &beach)? && node.rows(&ThumbnailsMissing {})?.is_empty())
     })
     .await?;
+    for device in circle {
+        assert_eq!(
+            grants(mesh.get(device)?)?,
+            0,
+            "nodes of one principal did the work with nothing granted"
+        );
+    }
     mesh.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rule_06_the_cheapest_candidate_makes_the_one_thumbnail() -> TestResult {
     let circle = [Laptop, GpuBox, Phone];
-    let (mesh, album) = trip(&circle).await?;
+    let (mesh, album) = household_trip(&circle).await?;
     mesh.gather(Laptop, &album, &circle)?;
     for (device, cost) in [(Laptop, 5), (GpuBox, 1), (Phone, 9)] {
         mesh.get(device)?.offer_thumbnails(&album, cost)?;
@@ -625,7 +767,7 @@ async fn rule_06_the_cheapest_candidate_makes_the_one_thumbnail() -> TestResult 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rule_06_another_holder_steps_in_when_the_claimer_is_gone() -> TestResult {
     let circle = [Laptop, GpuBox, Phone];
-    let (mut mesh, album) = trip(&circle).await?;
+    let (mut mesh, album) = household_trip(&circle).await?;
     mesh.gather(Laptop, &album, &circle)?;
     for (device, cost) in [(Phone, 1), (GpuBox, 2), (Laptop, 3)] {
         mesh.get(device)?.offer_thumbnails(&album, cost)?;
@@ -696,10 +838,10 @@ async fn a_watcher_away_or_restarted_catches_up_and_keeps_its_watches() -> TestR
         .add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))?;
     // The phone reaches the laptop's album only through the home box, which serves it by the
     // laptop's grant.
-    mesh.share(Laptop, &album, HomeBox, Share::Change)?;
+    mesh.share(Laptop, &album, HomeBox, PermissionRole::Full)?;
     mesh.link(HomeBox, Laptop)?;
     mesh.get(HomeBox)?.watch(&album)?;
-    mesh.share(Laptop, &album, Phone, Share::Watch)?;
+    mesh.share(Laptop, &album, Phone, PermissionRole::Viewer)?;
     mesh.link(Phone, HomeBox)?;
     mesh.get(Phone)?.watch(&album)?;
     mesh.on_all(

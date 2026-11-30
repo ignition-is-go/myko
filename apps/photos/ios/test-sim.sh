@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The phone node's proof: a Mac-native headless laptop node and the app in the simulator share one fresh mesh dir.
-# The laptop makes an album and shares it with the phone once the phone has started; the UI test links the laptop,
-# finds the shared album, watches it, sees its photo and thumbnail, and captions that photo, which must reach the
-# laptop with nothing shared back. The phone then makes its own album and photo, and shares that
-# back; then the laptop links the phone, finds that album, watches it and must receive the photo. A second
-# Mac-native node runs with `--network lan` in its own directory (no shared .peer files): the Lan UI test pastes its
-# address into the app, and the script shares with the phone by the address the app shows. Screenshots land in
-# apps/photos/.mesh-ios-test/screenshots/.
+# The laptop acts for a person, Ada, and makes an album. The UI test links the laptop and asks to join it; the
+# script vouches for the phone on the laptop, and the phone then lists the laptop's album with nothing shared,
+# watches it, sees its photo and thumbnail, and captions that photo, which must reach the laptop. The phone then
+# makes its own album and photo, which the laptop lists, watches and must receive, again with nothing shared.
+# A second Mac-native node runs with `--network lan` in its own directory (no shared .peer files) and acts for
+# another person, Grace: the Lan UI test starts a person on the phone, pastes the node's address into the app,
+# and each side shares an album with the other person. Screenshots land in apps/photos/.mesh-ios-test/screenshots/.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
@@ -89,12 +89,14 @@ offered_id() {
     sed -E "s/.*offered ([0-9a-f]+) \"$2\".*/\1/" <<<"$reply"
 }
 
+laptop me new Ada
 laptop album new Holiday
 holiday="$(awk '{print $3}' <<<"$reply")"
 laptop add "$script_dir/MykoPhotos/Samples/sample-3-forest.png"
 laptop wait thumbs 1
 laptop ls
 
+lan me new Grace
 lan album new Far
 far="$(awk '{print $3}' <<<"$reply")"
 lan add "$script_dir/MykoPhotos/Samples/sample-2-lake.png"
@@ -147,11 +149,13 @@ await_file() {
 ) &
 responder_pid=$!
 
-# NOTE(ts): the laptop can share with the phone only once the phone has started and published phone.peer.
-# Sharing links the phone too, and that one share is all the laptop does before the phone's caption reaches it.
+# NOTE(ts): the laptop can vouch for the phone only once the phone has published phone.peer and asked to join.
+# Vouching links the phone too, and that is all the laptop does before the phone's caption reaches it.
 (
-    await_file "$mesh_dir/phone.peer" || exit 1
-    laptop share "$holiday" phone change
+    await_file "$mesh_dir/phone-asked" || exit 1
+    laptop vouch phone
+    laptop wait nodes 2
+    laptop who
     await_file "$mesh_dir/phone-captioned" || exit 1
     for _ in $(seq 1 600); do
         laptop ls
@@ -167,13 +171,14 @@ sharer_pid=$!
 if ! await_file "$mesh_dir/phone-added"; then
     wait "$test_pid" || true
     tail -n 60 "$test_root/xcodebuild.log" >&2
-    echo "UI test ended before the phone shared its photo" >&2
+    echo "UI test ended before the phone added its photo" >&2
     exit 1
 fi
 wait "$sharer_pid"
 
-laptop wait offered 1
-shots="$(offered_id laptop "Phone shots")"
+laptop wait albums 2
+laptop ls
+shots="$(sed -E 's/.*album ([0-9a-f]+) "Phone shots".*/\1/' <<<"$reply")"
 laptop watch "$shots"
 laptop wait photos 2
 laptop wait complete 2

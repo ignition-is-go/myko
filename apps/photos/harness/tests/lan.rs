@@ -1,7 +1,7 @@
 //! Two LAN nodes find each other without a pasted address.
 
 use myko_photos_harness::{
-    Device, LanDiscoveryStatus, Network, PhotoNode, Share,
+    Device, LanDiscoveryStatus, Network, PermissionRole, PhotoNode,
     core::{AlbumId, Albums},
     eventually,
 };
@@ -38,9 +38,11 @@ async fn a_lan_node_links_a_nearby_one_and_watches_its_album() -> Result<(), Str
         .await?;
     }
 
+    laptop.start_principal("Ada")?;
+    phone.start_principal("Grace")?;
     let album = AlbumId::from("trip");
     laptop.create_album(&album, "Trip")?;
-    laptop.share(&album, phone.principal(), Share::Watch)?;
+    laptop.share(&album, phone.principal()?, PermissionRole::Viewer)?;
 
     eventually("the phone sees the laptop nearby", || {
         Ok(phone

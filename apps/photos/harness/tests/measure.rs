@@ -19,7 +19,7 @@ use std::{
 use Device::{GpuBox, HomeBox, Laptop, Phone};
 use myko_node::WorkClaim;
 use myko_photos_harness::{
-    Device, Mesh, Share, WorkError, WorkPace,
+    Device, Mesh, PermissionRole, WorkError, WorkPace,
     core::{
         AlbumId, OriginalsComplete, PhotoId, PhotosInAlbum, SetCaption, ThumbnailsMissing,
         fake_image,
@@ -73,7 +73,7 @@ async fn pair() -> Outcome<(Mesh, AlbumId)> {
     let mesh = Mesh::start(&[Laptop, HomeBox]).await?;
     let album = AlbumId::from("bench");
     mesh.get(Laptop)?.create_album(&album, "bench")?;
-    mesh.share(Laptop, &album, HomeBox, Share::Watch)?;
+    mesh.share(Laptop, &album, HomeBox, PermissionRole::Viewer)?;
     mesh.link(HomeBox, Laptop)?;
     mesh.get(HomeBox)?.watch(&album)?;
     let albums = mesh.get(HomeBox)?.view(&PhotosInAlbum {
@@ -185,7 +185,7 @@ fn pace() -> WorkPace {
 /// every original and every thumbnail, made by work on the GPU box.
 async fn ten_photos() -> Outcome<f64> {
     let circle = [Laptop, GpuBox, HomeBox];
-    let mesh = Mesh::start(&circle).await?;
+    let mesh = Mesh::household(&circle).await?;
     let album = AlbumId::from("bench");
     mesh.get(Laptop)?.create_album(&album, "bench")?;
     mesh.gather(Laptop, &album, &circle)?;
@@ -237,7 +237,7 @@ async fn ten_photos() -> Outcome<f64> {
 /// line made, and how long the kill itself took.
 async fn takeover() -> Outcome<(f64, f64)> {
     let circle = [Phone, GpuBox, Laptop];
-    let mut mesh = Mesh::start(&circle).await?;
+    let mut mesh = Mesh::household(&circle).await?;
     let album = AlbumId::from("bench");
     mesh.get(Laptop)?.create_album(&album, "bench")?;
     mesh.gather(Laptop, &album, &circle)?;

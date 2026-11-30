@@ -11,8 +11,7 @@ use myko::{
 };
 
 use crate::{
-    Album, AlbumId, Favorite, InAlbum, OriginalChunk, OriginalPiece, Photo, PhotoId, Shelf,
-    Thumbnail,
+    Album, AlbumId, Favorite, InAlbum, OriginalChunk, OriginalPiece, Photo, PhotoId, Thumbnail,
 };
 
 type EdgeKey = (Arc<str>, Arc<str>);
@@ -325,41 +324,6 @@ impl ViewHandler for Thumbnails {
                     Arc::new(ThumbnailBytes {
                         id: Arc::clone(id),
                         bytes: thumbnail.bytes.clone(),
-                    }),
-                )
-            },
-        )))
-    }
-}
-
-/// A shelf of albums one node shared with one principal. `id` is the shelf's id.
-#[myko_view_item]
-#[derive(Eq)]
-pub struct ShelfListing {
-    pub id: Arc<str>,
-    pub owner: String,
-    pub grantee: String,
-    pub albums: Vec<AlbumTitle>,
-}
-
-/// Every shelf this node holds: its own, and those shared with it.
-#[myko_view(ShelfListing)]
-#[derive(PartialEq, Eq)]
-pub struct Shelves {}
-
-impl ViewHandler for Shelves {
-    fn build_cell(
-        ctx: ViewBuildArgs<Self>,
-    ) -> Result<impl ViewBuildOutput<Item = Self::Item>, String> {
-        Ok(LocalView::new(ctx.entities::<Shelf>()?.map_entries(
-            |id, shelf| {
-                (
-                    Arc::clone(id),
-                    Arc::new(ShelfListing {
-                        id: Arc::clone(id),
-                        owner: shelf.owner.clone(),
-                        grantee: shelf.grantee.clone(),
-                        albums: shelf.albums.clone(),
                     }),
                 )
             },

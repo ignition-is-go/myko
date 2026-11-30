@@ -185,23 +185,47 @@ final class PhotoStore: ObservableObject {
 
     func unwatch(_ albumID: String) { perform { try $0.unwatch(albumId: albumID) } }
 
+    /// Shares an album with the principal `peer` acts for; every node of that principal is told.
     func share(_ albumID: String, with peer: PeerView, _ mode: ShareMode) {
         let id = peer.shortId
         perform { try $0.share(albumId: albumID, peer: id, mode: mode) }
     }
 
+    /// Starts a principal on this phone, which then acts for it.
+    func startPrincipal(_ name: String) { perform { try $0.startPrincipal(name: name) } }
+
+    /// Asks a linked peer that already acts for someone to vouch for this phone.
+    func join(through peer: PeerView) {
+        let id = peer.shortId
+        perform { try $0.joinThrough(place: id) }
+    }
+
+    /// Says a linked peer is another device of the principal this phone acts for.
+    func vouch(for peer: PeerView) {
+        let id = peer.shortId
+        perform { try $0.vouch(peer: id) }
+    }
+
     func link(for device: String) -> PeerLink {
-        guard let peer = snapshot?.peers.first(where: { $0.name == device }) else { return .notLinked }
+        guard let peer = snapshot?.peers.first(where: { $0.device == device }) else { return .notLinked }
         return .linked(peer)
     }
 
-    /// Whether a linked peer shared this album with the phone. What the phone changes in it already reaches
-    /// that peer, so the phone offers to share only the albums it made.
+    /// Whether another principal shared this album with this phone's principal. What the phone changes in it
+    /// already reaches that principal, so the phone offers to share only the albums its principal owns.
     func isSharedWithPhone(_ albumID: String) -> Bool {
         (snapshot?.offered ?? []).contains { $0.albumId == albumID }
     }
 
-    /// Albums linked peers shared with this phone that it does not hold yet.
+    /// Linked peers that act for another principal: the only ones an album can be shared with.
+    var otherPrincipals: [PeerView] {
+        (snapshot?.peers ?? []).filter {
+            if case .other = $0.whose { return true }
+            return false
+        }
+    }
+
+    /// Albums other principals shared with this phone's principal that it does not hold yet.
     var offeredNotHeld: [OfferedView] {
         let held = Set(snapshot?.albums.map(\.id) ?? [])
         return (snapshot?.offered ?? []).filter { !held.contains($0.albumId) }

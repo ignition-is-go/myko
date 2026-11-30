@@ -87,6 +87,8 @@ else
   tmux select-pane -t "$top"
   echo "started '$session': move between nodes with Ctrl-b then an arrow key; Ctrl-b z zooms one"
 fi
+echo "every node starts acting for nobody: press m on one to say who you are, j on another of yours to ask to"
+echo "join, then link it (l) and press y on the first with it selected. Share (s) is for someone else's node."
 
 # PHOTOS_NO_ATTACH leaves the session detached, for scripts and tests.
 if [[ -n "${PHOTOS_NO_ATTACH:-}" ]]; then

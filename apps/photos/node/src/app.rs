@@ -9,18 +9,19 @@ use std::{
 };
 
 use myko::{
-    MykoItem as _,
     entities::node::{KeepingRole, NodeConnection},
     view::TypedViewCellMap,
 };
-use myko_federation::{PrincipalId, Walk, entry::EntityRef};
-use myko_node::{EndpointId, Grant, NativeNodeDescriptor, Unwatch, Watch, endpoint_principal_id};
+use myko_node::{EndpointId, NativeNodeDescriptor, node_key};
 use myko_photos_core::{
     AddPhoto, AlbumId, AlbumListing, AlbumPhoto, Albums, Device, Favorite, OriginalStatus,
-    OriginalsComplete, PhotoId, PhotosInAlbum, PlaceInAlbum, SetCaption, SetFavorite, Shelf,
-    ShelfListing, ShelveAlbum, Shelves, ThumbnailBytes, Thumbnails, UnshelveAlbum, shelf_id,
+    OriginalsComplete, PhotoId, PhotosInAlbum, PlaceInAlbum, SetCaption, SetFavorite,
+    ThumbnailBytes, Thumbnails,
 };
-use myko_photos_harness::{LanDiscoveryStatus, Network, PhotoNode, Share, WorkError, WorkPace};
+use myko_photos_harness::{
+    LanDiscoveryStatus, Me, Network, PermissionRole, PhotoNode, PrincipalId, SlipStanding,
+    WorkError, WorkPace,
+};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -149,11 +150,47 @@ impl std::fmt::Display for Reach {
 /// Everything the screen shows, read from the node's views.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Albums this node holds.
+    /// The principal this node acts for, once it acts for one.
+    pub me: Option<Me>,
+    /// Every node of that principal, this one included.
+    pub nodes: Vec<OwnNodeRow>,
+    /// Albums this node lists: those its principal owns, kept here or not, and those it
+    /// keeps from other principals.
     pub albums: Vec<AlbumRow>,
-    /// Albums linked peers shared with this node, held or not.
+    /// Albums other principals gave this node's principal, held or not.
     pub offered: Vec<OfferedRow>,
     pub peers: Vec<PeerRow>,
+}
+
+/// One node of the principal this node acts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnNodeRow {
+    /// The name the node gave itself, or its short id until its record arrives.
+    pub name: String,
+    pub short: String,
+    pub which: WhichNode,
+    pub standing: SlipStanding,
+}
+
+/// Whether a listed node is the one showing the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhichNode {
+    This,
+    Another,
+}
+
+/// Whom a linked node acts for, as far as this node was told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActsFor {
+    /// The node has not said, or acts for nobody.
+    Unknown,
+    /// The same principal as this node: nothing needs sharing with it.
+    Me,
+    /// Another principal, by name.
+    Other {
+        principal: PrincipalId,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,27 +220,32 @@ impl PhotoRow {
     }
 }
 
-/// An album a linked peer put on the shelf it keeps for this node.
+/// An album another principal gave the principal this node acts for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfferedRow {
     pub album: AlbumId,
+    /// What the giver called the album when it shared it.
     pub title: String,
-    /// The peer that shared it, named as [`PeerRow::name`] names it.
+    /// What the principal that shared it is called.
     pub from: String,
     pub watch: Watching,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRow {
-    /// The name the node gave itself, or its short id until its record arrives.
+    /// The name the node gave itself when it is one of this principal's, else whom it acts
+    /// for, else its short id.
     pub name: String,
-    /// The machine it runs on and how much it keeps, once its record arrives.
+    /// The machine it runs on and how much it keeps, for a node of this principal.
     pub hostname: Option<String>,
     pub model: Option<String>,
     pub keeping: Option<KeepingRole>,
-    /// The short endpoint id, which `unlink` and `share` also take.
+    /// The short endpoint id, which `unlink`, `vouch` and `share` also take.
     pub short: String,
+    /// The device whose `.peer` file in the mesh dir names this node, if one does.
+    pub device: Option<Device>,
     pub reach: Reach,
+    pub acts_for: ActsFor,
 }
 
 impl Snapshot {
@@ -225,6 +267,11 @@ impl Snapshot {
             Count::Complete => photos.filter(|row| row.complete()).count(),
             Count::Thumbs => photos.filter(|row| row.thumbnail.is_some()).count(),
             Count::Offered => self.offered.len(),
+            Count::Nodes => self
+                .nodes
+                .iter()
+                .filter(|node| node.standing == SlipStanding::Held)
+                .count(),
         }
     }
 
@@ -252,7 +299,6 @@ struct Screen {
     photos: Mutex<BTreeMap<AlbumId, TypedViewCellMap<AlbumPhoto>>>,
     originals: TypedViewCellMap<OriginalStatus>,
     thumbnails: TypedViewCellMap<ThumbnailBytes>,
-    shelves: TypedViewCellMap<ShelfListing>,
     links: TypedViewCellMap<LinkRow>,
     watched: TypedViewCellMap<WatchedAlbum>,
 }
@@ -272,6 +318,8 @@ pub struct App {
     node: PhotoNode,
     current_album: Option<AlbumId>,
     screen: Screen,
+    /// The principal whose adoption of what this node made with no owner has run.
+    adopted_for: Mutex<Option<PrincipalId>>,
 }
 
 impl App {
@@ -319,7 +367,6 @@ impl App {
             photos: Mutex::default(),
             originals: node.view(&OriginalsComplete {})?,
             thumbnails: node.view(&Thumbnails {})?,
-            shelves: node.view(&Shelves {})?,
             links: node.view(&Links {})?,
             watched: node.view(&WatchedAlbums {})?,
         };
@@ -331,7 +378,9 @@ impl App {
             node,
             current_album: None,
             screen,
+            adopted_for: Mutex::default(),
         };
+        app.adopt_once()?;
         app.refresh_peer_addresses()?;
         Ok(app)
     }
@@ -400,8 +449,55 @@ impl App {
         self.current_album.as_ref()
     }
 
-    fn me(&self) -> PrincipalId {
-        self.node.principal()
+    /// Gives the principal this node acts for what the node made before it acted for anyone,
+    /// once per principal: after `me new`, and after another node vouched for this one.
+    fn adopt_once(&self) -> Result<Option<Me>, String> {
+        let me = self.node.me()?;
+        let principal = me.as_ref().map(|me| me.principal.clone());
+        let mut adopted = self
+            .adopted_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *adopted != principal {
+            self.node.adopt()?;
+            *adopted = principal;
+        }
+        drop(adopted);
+        Ok(me)
+    }
+
+    /// Every node of the principal this node acts for, as the screen lists them.
+    fn own_nodes(&self) -> Result<Vec<OwnNodeRow>, String> {
+        let own = self.node.key();
+        Ok(self
+            .node
+            .own_nodes()?
+            .into_iter()
+            .map(|node| {
+                let short = node.key.as_ref().parse::<EndpointId>().map_or_else(
+                    |_| node.key.to_string(),
+                    |endpoint| endpoint.fmt_short().to_string(),
+                );
+                OwnNodeRow {
+                    name: node.name.unwrap_or_else(|| short.clone()),
+                    short,
+                    which: if node.key == own {
+                        WhichNode::This
+                    } else {
+                        WhichNode::Another
+                    },
+                    standing: node.standing,
+                }
+            })
+            .collect())
+    }
+
+    fn acts_for(&self, me: Option<&Me>, endpoint: EndpointId) -> Result<ActsFor, String> {
+        Ok(match (self.node.acts_for(endpoint)?, me) {
+            (None, _) => ActsFor::Unknown,
+            (Some((principal, _)), Some(me)) if principal == me.principal => ActsFor::Me,
+            (Some((principal, name)), _) => ActsFor::Other { principal, name },
+        })
     }
 
     /// A loopback endpoint binds a fresh port each start, so a linked peer's stored address goes
@@ -435,12 +531,17 @@ impl App {
             .collect()
     }
 
-    /// The name a linked node gave itself, or its short id until its record arrives.
+    /// The name a linked node gave itself, which only a node of the same principal is told.
+    /// Another principal's node goes by whom it acts for, and a node that has said nothing
+    /// by its short id.
     fn peer_name(&self, endpoint: EndpointId) -> String {
-        self.node.node_record(endpoint).ok().flatten().map_or_else(
-            || endpoint.fmt_short().to_string(),
-            |node| node.name.clone(),
-        )
+        if let Ok(Some(node)) = self.node.node_record(endpoint) {
+            return node.name.clone();
+        }
+        match self.node.acts_for(endpoint) {
+            Ok(Some((_, name))) if !name.is_empty() => format!("{name}'s node"),
+            Ok(_) | Err(_) => endpoint.fmt_short().to_string(),
+        }
     }
 
     fn album_photos(&self, album: &AlbumId) -> Result<Vec<Arc<AlbumPhoto>>, String> {
@@ -509,30 +610,30 @@ impl App {
         }
         albums.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
 
-        let me = self.me().to_string();
+        let me = self.adopt_once()?;
         let linked = self.linked();
-        let mut offered: Vec<OfferedRow> = rows(&self.screen.shelves)
-            .iter()
-            .filter(|shelf| shelf.grantee == me)
-            .flat_map(|shelf| {
-                let from = linked
-                    .iter()
-                    .find(|&&endpoint| endpoint_principal_id(endpoint).to_string() == shelf.owner)
-                    .map_or_else(|| shelf.owner.clone(), |&endpoint| self.peer_name(endpoint));
-                shelf
-                    .albums
-                    .iter()
-                    .map(|listed| OfferedRow {
-                        album: listed.album.clone(),
-                        title: listed.title.clone(),
-                        from: from.clone(),
-                        watch: watch(&listed.album),
-                    })
-                    .collect::<Vec<_>>()
+        let offered: Vec<OfferedRow> = self
+            .node
+            .given()?
+            .into_iter()
+            .map(|given| OfferedRow {
+                watch: watch(given.album.as_ref()),
+                album: given.album,
+                title: given.title,
+                from: given.from_name,
             })
             .collect();
-        offered.sort_by(|a, b| (&a.title, &a.album).cmp(&(&b.title, &b.album)));
+        let nodes = self.own_nodes()?;
 
+        let published: BTreeMap<EndpointId, Device> = self
+            .mesh
+            .published(self.device)
+            .into_iter()
+            .filter_map(|device| {
+                let descriptor = self.mesh.descriptor(device).ok().flatten()?;
+                Some((descriptor.endpoint.id, device))
+            })
+            .collect();
         let mut peers = Vec::new();
         for endpoint in linked {
             let record = self.node.node_record(endpoint)?;
@@ -544,14 +645,18 @@ impl App {
                 model: record.as_ref().and_then(|node| node.hardware.model.clone()),
                 keeping: record.as_ref().map(|node| node.keeping),
                 short: endpoint.fmt_short().to_string(),
+                device: published.get(&endpoint).copied(),
                 reach: match self.node.connection(endpoint)? {
                     NodeConnection::Connected => Reach::Connected,
                     NodeConnection::Absent => Reach::Away,
                 },
+                acts_for: self.acts_for(me.as_ref(), endpoint)?,
             });
         }
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Snapshot {
+            me,
+            nodes,
             albums,
             offered,
             peers,
@@ -612,8 +717,21 @@ impl App {
                 self.node.unwatch(&album)?;
                 format!("unwatched {album}")
             }
-            Command::Share { album, peer, share } => self.share(&album, &peer, share)?,
-            Command::Unshare { album, peer } => self.unshare(&album, &peer)?,
+            Command::Share { album, peer, role } => self.share(&album, &peer, role).await?,
+            Command::Unshare { album, peer } => self.unshare(&album, &peer).await?,
+            Command::MeNew { name } => {
+                self.node.start_principal(&name)?;
+                self.adopt_once()?;
+                format!("this node acts for {name}")
+            }
+            Command::MeJoin(through) => self.join(through.as_ref())?,
+            Command::Vouch(peer) => self.vouch(&peer)?,
+            Command::Unvouch(peer) => {
+                let endpoint = self.endpoint(&peer)?;
+                self.node.remove_node(&node_key(endpoint))?;
+                format!("{} no longer acts for you", self.peer_name(endpoint))
+            }
+            Command::Who => describe_who(&self.snapshot()?),
             Command::Whoami => self.address().await?,
             Command::Nearby => self.describe_nearby()?,
             Command::Ls => describe(&self.snapshot()?),
@@ -640,25 +758,94 @@ impl App {
         let endpoint = self.endpoint(peer)?;
         let name = self.peer_name(endpoint);
         self.node.unlink(endpoint)?;
-        self.node.run(Unwatch {
-            walk: Walk::from::<Shelf>(&self.shelf_from(endpoint)),
-        })?;
         Ok(format!("unlinked {name}"))
     }
 
-    fn unshare(&self, album: &AlbumId, peer: &PeerName) -> Result<String, String> {
+    async fn unshare(&self, album: &AlbumId, peer: &PeerName) -> Result<String, String> {
+        let (principal, name) = self.other_principal(peer).await?;
+        self.node.unshare(album, principal)?;
+        Ok(format!("unshared {album} with {name}"))
+    }
+
+    /// Asks to be vouched for, through `through` when one is named, which is linked first.
+    fn join(&self, through: Option<&PeerName>) -> Result<String, String> {
+        if let Some(me) = self.node.me()? {
+            return Err(format!("this node already acts for {}", me.name));
+        }
+        if let Some(peer) = through
+            && !self.linked().contains(&self.endpoint(peer)?)
+        {
+            self.link(peer)?;
+        }
+        self.node.ask_to_join()?;
+        Ok("asked: run `vouch` for this node on a node that already acts for you".to_owned())
+    }
+
+    /// Says a linked node is another of this principal's nodes.
+    fn vouch(&self, peer: &PeerName) -> Result<String, String> {
         let endpoint = self.endpoint(peer)?;
-        let grantee = endpoint_principal_id(endpoint);
-        self.node.unshare(album, grantee.clone())?;
-        self.node.run(UnshelveAlbum {
-            owner: self.me().to_string(),
-            grantee: grantee.to_string(),
-            album: album.clone(),
-        })?;
+        // NOTE(ts): a node follows its principal's list only on places it linked, so the new
+        // node's record comes back only once it is one of them.
+        if !self.linked().contains(&endpoint) {
+            self.link(peer)?;
+        }
+        self.node.vouch(endpoint)?;
         Ok(format!(
-            "unshared {album} with {}",
+            "vouched for {}: it acts for you once it runs `me join`",
             self.peer_name(endpoint)
         ))
+    }
+
+    /// The principal a share names: the one a linked node says it acts for, or one this node
+    /// knows by name or id. A node says whom it acts for a moment after it is linked, so this
+    /// waits briefly for it.
+    async fn other_principal(&self, peer: &PeerName) -> Result<(PrincipalId, String), String> {
+        let me = self.node.me()?;
+        let known = |text: &str| -> Result<Option<(PrincipalId, String)>, String> {
+            Ok(self
+                .snapshot()?
+                .peers
+                .into_iter()
+                .find_map(|row| match row.acts_for {
+                    ActsFor::Other { principal, name }
+                        if name == text || principal.as_ref() == text =>
+                    {
+                        Some((principal, name))
+                    }
+                    ActsFor::Other { .. } | ActsFor::Me | ActsFor::Unknown => None,
+                }))
+        };
+        if let PeerName::Endpoint(text) = peer
+            && let Some(named) = known(text)?
+        {
+            return Ok(named);
+        }
+        let endpoint = self.endpoint(peer)?;
+        // NOTE(ts): this node receives only from places it linked, so what the other
+        // principal changes comes back only once its node is one of them.
+        if !self.linked().contains(&endpoint) {
+            self.link(peer)?;
+        }
+        let deadline = tokio::time::Instant::now().checked_add(ADDRESS_SETTLE);
+        loop {
+            match self.acts_for(me.as_ref(), endpoint)? {
+                ActsFor::Other { principal, name } => return Ok((principal, name)),
+                ActsFor::Me => {
+                    return Err(format!(
+                        "{} is one of your own nodes, which need no sharing",
+                        self.peer_name(endpoint)
+                    ));
+                }
+                ActsFor::Unknown => {}
+            }
+            if deadline.is_none_or(|deadline| tokio::time::Instant::now() >= deadline) {
+                return Err(format!(
+                    "{} has not said whom it acts for; its owner runs `me new <name>` there",
+                    self.peer_name(endpoint)
+                ));
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 
     async fn wait(&self, what: Count, at_least: usize) -> Result<String, String> {
@@ -684,14 +871,6 @@ impl App {
         Ok(())
     }
 
-    /// The shelf a linked peer keeps for this node.
-    fn shelf_from(&self, peer: EndpointId) -> myko_photos_core::ShelfId {
-        shelf_id(
-            &endpoint_principal_id(peer).to_string(),
-            &self.me().to_string(),
-        )
-    }
-
     fn link(&self, peer: &PeerName) -> Result<String, String> {
         let descriptor = match peer {
             PeerName::Device(device) => self.published_descriptor(*device)?,
@@ -708,15 +887,15 @@ impl App {
         }
         let endpoint = descriptor.endpoint.id;
         self.node.link(descriptor)?;
-        // NOTE(ts): the peer's shelf for this node lists what it shared, so its albums can be
-        // watched without their ids travelling by hand.
-        self.node.run(Watch {
-            walk: Walk::from::<Shelf>(&self.shelf_from(endpoint)),
-        })?;
         Ok(format!("linked {}", self.peer_name(endpoint)))
     }
 
-    fn share(&self, album: &AlbumId, peer: &PeerName, share: Share) -> Result<String, String> {
+    async fn share(
+        &self,
+        album: &AlbumId,
+        peer: &PeerName,
+        role: PermissionRole,
+    ) -> Result<String, String> {
         if self
             .screen
             .albums
@@ -725,35 +904,13 @@ impl App {
         {
             return Err(format!("no album {album} on this node"));
         }
-        let endpoint = self.endpoint(peer)?;
-        // NOTE(ts): this node receives only from places it linked, so what the peer changes
-        // comes back only once the peer is one of them.
-        if !self.linked().contains(&endpoint) {
-            self.link(peer)?;
-        }
-        let grantee = endpoint_principal_id(endpoint);
-        self.node.share(album, grantee.clone(), share)?;
-        let owner = self.me().to_string();
-        let listed_on = shelf_id(&owner, &grantee.to_string());
-        self.node.run(ShelveAlbum {
-            owner,
-            grantee: grantee.to_string(),
-            album: album.clone(),
-        })?;
-        self.node.run(Grant {
-            start: EntityRef::new(Shelf::TYPE_NAME, listed_on.as_ref()),
-            granter: self.me(),
-            grantee,
-            share: Share::Watch,
-        })?;
-        let share = match share {
-            Share::Watch => "watch",
-            Share::Change => "change",
+        let (principal, name) = self.other_principal(peer).await?;
+        self.node.share(album, principal, role)?;
+        let role = match role {
+            PermissionRole::Viewer => "watch",
+            PermissionRole::Full => "change",
         };
-        Ok(format!(
-            "shared {album} with {} {share}",
-            self.peer_name(endpoint)
-        ))
+        Ok(format!("shared {album} with {name} {role}"))
     }
 
     /// The endpoint a peer name points at.
@@ -980,9 +1137,42 @@ fn describe(snapshot: &Snapshot) -> String {
         .join(" | ")
 }
 
+fn describe_who(snapshot: &Snapshot) -> String {
+    let Some(me) = &snapshot.me else {
+        return "this node acts for nobody: `me new <name>` starts a principal, `me join` asks \
+                a node that acts for you to vouch"
+            .to_owned();
+    };
+    let nodes: Vec<String> = snapshot
+        .nodes
+        .iter()
+        .map(|node| {
+            format!(
+                "{} {}{}{}",
+                node.name,
+                node.short,
+                match node.which {
+                    WhichNode::This => " (this node)",
+                    WhichNode::Another => "",
+                },
+                match node.standing {
+                    SlipStanding::Held => "",
+                    SlipStanding::Removed => " (removed)",
+                }
+            )
+        })
+        .collect();
+    format!(
+        "me {:?} principal {} nodes [{}]",
+        me.name,
+        me.principal,
+        nodes.join(", ")
+    )
+}
+
 fn describe_offered(snapshot: &Snapshot) -> String {
     if snapshot.offered.is_empty() {
-        return "nothing offered: a linked peer has to `share` an album with this node".to_owned();
+        return "nothing offered: another principal has to `share` an album with you".to_owned();
     }
     snapshot
         .offered

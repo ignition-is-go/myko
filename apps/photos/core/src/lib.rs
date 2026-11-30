@@ -14,7 +14,7 @@ mod views;
 pub use views::{
     AlbumListing, AlbumPhoto, AlbumTitle, Albums, MakeThumbnail, MissingThumbnail, OriginalPart,
     OriginalParts, OriginalStatus, OriginalsComplete, PhotoWithAlbums, PhotosInAlbum,
-    PhotosWithAlbums, ShelfListing, Shelves, ThumbnailBytes, Thumbnails, ThumbnailsMissing,
+    PhotosWithAlbums, ThumbnailBytes, Thumbnails, ThumbnailsMissing,
 };
 
 /// Largest original chunk. Originals larger than this split into several chunk entities.
@@ -164,6 +164,7 @@ pub struct CreateAlbum {
 
 impl CommandHandler for CreateAlbum {
     fn execute(self, ctx: CommandContext) -> Result<AlbumId, CommandError> {
+        ctx.own::<Album>(&self.album)?;
         ctx.emit_set(&Album {
             id: self.album.clone(),
             title: self.title,
@@ -232,6 +233,9 @@ impl CommandHandler for AddPhoto {
         if ctx.get::<Album>(&self.album)?.is_none() {
             return Err(CommandError::reject("no such album"));
         }
+        // NOTE(ts): a photo is placed in an album, not contained by it, so it
+        // is a top-level thing with an owner of its own.
+        ctx.own::<Photo>(&self.photo)?;
         ctx.emit_set(&Photo {
             id: self.photo.clone(),
             caption: self.caption,
@@ -344,81 +348,6 @@ impl CommandHandler for RecordThumbnail {
         })?;
         ctx.connect(&self.photo, &thumbnail, ThumbnailOf)?;
         Ok(thumbnail)
-    }
-}
-
-/// The albums one node has shared with one principal.
-///
-/// It lets that principal find them after linking without being told their
-/// ids. Its id is [`shelf_id`]; the owner grants the principal on it, and
-/// nothing contains it, so watching it copies only the list.
-#[myko_item(filters = false, deletes = false)]
-pub struct Shelf {
-    pub owner: String,
-    pub grantee: String,
-    pub albums: Vec<AlbumTitle>,
-}
-
-/// Id of the shelf `owner` keeps for `grantee`, both principal ids as text.
-#[must_use]
-pub fn shelf_id(owner: &str, grantee: &str) -> ShelfId {
-    let mut hasher = Sha256::new();
-    hasher.update(owner.as_bytes());
-    hasher.update([0]);
-    hasher.update(grantee.as_bytes());
-    ShelfId::from(hex::encode(hasher.finalize()))
-}
-
-fn shelf_of(ctx: &CommandContext, owner: String, grantee: String) -> Result<Shelf, CommandError> {
-    let id = shelf_id(&owner, &grantee);
-    Ok(ctx.get::<Shelf>(&id)?.map_or_else(
-        || Shelf {
-            id,
-            owner,
-            grantee,
-            albums: Vec::new(),
-        },
-        |shelf| Shelf::clone(&shelf),
-    ))
-}
-
-/// Puts an album on the shelf `owner` keeps for `grantee`.
-#[myko_command]
-pub struct ShelveAlbum {
-    pub owner: String,
-    pub grantee: String,
-    pub album: AlbumId,
-}
-
-impl CommandHandler for ShelveAlbum {
-    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
-        let album = ctx
-            .get::<Album>(&self.album)?
-            .ok_or_else(|| CommandError::reject("no such album"))?;
-        let mut kept = shelf_of(&ctx, self.owner, self.grantee)?;
-        kept.albums.retain(|listed| listed.album != self.album);
-        kept.albums.push(AlbumTitle {
-            album: self.album,
-            title: album.title.clone(),
-        });
-        kept.albums.sort();
-        ctx.emit_set(&kept)
-    }
-}
-
-/// Takes an album off the shelf `owner` keeps for `grantee`.
-#[myko_command]
-pub struct UnshelveAlbum {
-    pub owner: String,
-    pub grantee: String,
-    pub album: AlbumId,
-}
-
-impl CommandHandler for UnshelveAlbum {
-    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
-        let mut kept = shelf_of(&ctx, self.owner, self.grantee)?;
-        kept.albums.retain(|listed| listed.album != self.album);
-        ctx.emit_set(&kept)
     }
 }
 

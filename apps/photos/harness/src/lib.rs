@@ -9,21 +9,27 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use base64::Engine as _;
+pub use myko::entities::principal::{PrincipalId, SlipStanding};
 use myko::{
     ApplicationHost, MykoApplication, MykoItem as _,
-    entities::node::{Node, NodeConnection, NodeKey},
+    entities::{
+        node::{Node, NodeConnection, NodeKey},
+        principal::{Principal, Slip, SlipId},
+    },
     view::{TypedViewCellMap, ViewParams},
 };
+pub use myko_federation::PermissionRole;
 use myko_federation::{
-    AccessPolicy, DenyAllAccessPolicy, MykoCommand, MykoCommandContract, NodeId, PrincipalId, Walk,
+    AccessPolicy, DenyAllAccessPolicy, MykoCommand, MykoCommandContract, NodeId, Walk,
     entry::EntityRef,
 };
 use myko_node::{
-    ConfigureLanDiscovery, EndpointId, Grant, LanPresence, Link, NativeNodeDescriptor,
-    NearbyNodesView, NodeProfile, NodeRuntime, RemoveGrant, RenameNode, Unlink, Unwatch,
-    WalkSyncStatus, Watch, WorkTally, endpoint_principal_id, node_key, peer_id,
+    Adopt, ConfigureLanDiscovery, CreatePrincipal, EndpointId, EntityGrant, Grant, LanPresence,
+    Link, NativeNodeDescriptor, NearbyNodesView, NodeProfile, NodeRuntime, RemoveGrant, RemoveSlip,
+    RenameNode, Standing, Unlink, Unwatch, Vouch, WalkSyncStatus, Watch, WorkTally, node_key,
+    peer_id, slip_walk,
 };
-pub use myko_node::{LanDiscoveryStatus, Share, WorkError, WorkPace};
+pub use myko_node::{LanDiscoveryStatus, WorkError, WorkPace};
 pub use myko_photos_core as core;
 use myko_photos_core::{
     AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, OriginalParts, OriginalsComplete, Photo,
@@ -128,6 +134,36 @@ pub fn sketch(photo: &Photo) -> Vec<u8> {
     .into_bytes()
 }
 
+/// The principal a node acts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Me {
+    pub principal: PrincipalId,
+    /// What the principal is called, once its record is held.
+    pub name: String,
+    pub role: PermissionRole,
+}
+
+/// One node in the list of the principal this node acts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnNode {
+    pub key: NodeKey,
+    /// The name the node gave itself, once its record arrives.
+    pub name: Option<String>,
+    pub role: PermissionRole,
+    pub standing: SlipStanding,
+}
+
+/// An album another principal gave the principal this node acts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Given {
+    pub album: AlbumId,
+    /// What the giver called the album when it gave it.
+    pub title: String,
+    pub from: PrincipalId,
+    pub from_name: String,
+    pub role: PermissionRole,
+}
+
 /// One running photo node.
 pub struct PhotoNode {
     pub device: Device,
@@ -196,10 +232,204 @@ impl PhotoNode {
         self.node.node().node_id()
     }
 
-    /// The principal other nodes see this node as; shares name it.
-    #[must_use]
-    pub fn principal(&self) -> PrincipalId {
-        endpoint_principal_id(self.node.address().id)
+    /// The principal this node acts for, if it carries a slip.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn me(&self) -> Result<Option<Me>, String> {
+        let Some(slip) = self.node.slip().map_err(|error| error.to_string())? else {
+            return Ok(None);
+        };
+        Ok(Some(Me {
+            name: self.principal_name(&slip.principal)?,
+            principal: slip.principal.clone(),
+            role: slip.role,
+        }))
+    }
+
+    /// The principal this node acts for; shares name a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node acts for nobody.
+    pub fn principal(&self) -> Result<PrincipalId, String> {
+        self.me()?
+            .map(|me| me.principal)
+            .ok_or_else(|| format!("{} acts for nobody yet", self.device))
+    }
+
+    fn principal_name(&self, principal: &PrincipalId) -> Result<String, String> {
+        Ok(self
+            .node
+            .node()
+            .entity::<Principal>(principal)
+            .map_err(|error| error.to_string())?
+            .map_or_else(String::new, |principal| principal.name.clone()))
+    }
+
+    /// Starts a principal on this node, which then acts for it, and gives it what the node
+    /// made before it acted for anyone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node already acts for a principal.
+    pub fn start_principal(&self, name: &str) -> Result<PrincipalId, String> {
+        let principal = PrincipalId::from(uuid::Uuid::new_v4().simple().to_string());
+        self.run(CreatePrincipal {
+            principal: principal.clone(),
+            name: name.to_owned(),
+            label: None,
+        })?;
+        self.adopt()?;
+        Ok(principal)
+    }
+
+    /// Asks to be told when a linked node vouches for this one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn ask_to_join(&self) -> Result<(), String> {
+        self.run(Watch {
+            walk: slip_walk(&self.key()),
+        })
+        .map(drop)
+    }
+
+    /// Says a linked node is another node of the principal this one acts for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node acts for nobody or does not link that node.
+    pub fn vouch(&self, node: EndpointId) -> Result<(), String> {
+        self.run(Vouch {
+            node: node_key(node),
+            role: PermissionRole::Full,
+        })
+        .map(drop)
+    }
+
+    /// Removes a node from the principal this one acts for.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn remove_node(&self, node: &NodeKey) -> Result<(), String> {
+        self.run(RemoveSlip { node: node.clone() })
+    }
+
+    /// Gives the principal this node acts for the albums and photos this node made with no
+    /// owner. Does nothing on a node that acts for nobody, and nothing the second time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read or the command fails.
+    pub fn adopt(&self) -> Result<usize, String> {
+        if !matches!(self.me()?, Some(me) if me.role == PermissionRole::Full) {
+            return Ok(0);
+        }
+        let mut things = self
+            .node
+            .ownerless::<Album>()
+            .map_err(|error| error.to_string())?;
+        things.extend(
+            self.node
+                .ownerless::<Photo>()
+                .map_err(|error| error.to_string())?,
+        );
+        let adopted = things.len();
+        if adopted > 0 {
+            self.run(Adopt { things })?;
+        }
+        Ok(adopted)
+    }
+
+    /// The principal a linked node says it acts for, and what it is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn acts_for(&self, node: EndpointId) -> Result<Option<(PrincipalId, String)>, String> {
+        let slip = self
+            .node
+            .node()
+            .entity::<Slip>(&SlipId::from(node_key(node).as_ref()))
+            .map_err(|error| error.to_string())?;
+        slip.as_deref()
+            .and_then(Slip::acting_for)
+            .map(|principal| Ok((principal.clone(), self.principal_name(principal)?)))
+            .transpose()
+    }
+
+    /// Every node of the principal this node acts for, this one included, by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn own_nodes(&self) -> Result<Vec<OwnNode>, String> {
+        let Some(me) = self.me()? else {
+            return Ok(Vec::new());
+        };
+        let nodes = self
+            .node
+            .node()
+            .entities::<Node>()
+            .map_err(|error| error.to_string())?;
+        let mut own: Vec<OwnNode> = self
+            .node
+            .node()
+            .entities::<Slip>()
+            .map_err(|error| error.to_string())?
+            .snapshot()
+            .into_iter()
+            .filter(|(_, slip)| slip.principal == me.principal)
+            .map(|(_, slip)| OwnNode {
+                name: nodes
+                    .get_value(&Arc::<str>::from(slip.node().as_ref()))
+                    .map(|node| node.name.clone()),
+                key: slip.node(),
+                role: slip.role,
+                standing: slip.standing,
+            })
+            .collect();
+        own.sort_by(|a, b| (&a.name, &a.key).cmp(&(&b.name, &b.key)));
+        Ok(own)
+    }
+
+    /// The albums other principals gave the principal this node acts for, held or not.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn given(&self) -> Result<Vec<Given>, String> {
+        let Some(me) = self.me()? else {
+            return Ok(Vec::new());
+        };
+        let mut given: Vec<Given> = self
+            .node
+            .node()
+            .entities::<EntityGrant>()
+            .map_err(|error| error.to_string())?
+            .snapshot()
+            .into_iter()
+            .filter_map(|(_, grant)| {
+                let (Standing::Given(role), Some(notice)) = (grant.standing, &grant.notice) else {
+                    return None;
+                };
+                (grant.grantee == me.principal && grant.start.ty == Album::TYPE_NAME).then(|| {
+                    Given {
+                        album: AlbumId::from(grant.start.id.as_ref()),
+                        title: notice.what.clone(),
+                        from: notice.from.clone(),
+                        from_name: notice.from_name.clone(),
+                        role,
+                    }
+                })
+            })
+            .collect();
+        given.sort_by(|a, b| (&a.title, &a.album).cmp(&(&b.title, &b.album)));
+        Ok(given)
     }
 
     /// Runs a command on this node and returns its result once it is saved here.
@@ -295,18 +525,29 @@ impl PhotoNode {
         })
     }
 
-    /// Lets `with` follow `album` from every node that holds it, this one included. The grant
-    /// is saved in the album and names this node too, so whoever copies the album serves both.
+    /// Lets another principal follow `album` from every node that holds it, and tells that
+    /// principal's nodes so. The grant is saved in the album, so whoever copies it serves by it.
     ///
     /// # Errors
     ///
     /// Returns the command error.
-    pub fn share(&self, album: &AlbumId, with: PrincipalId, share: Share) -> Result<(), String> {
+    pub fn share(
+        &self,
+        album: &AlbumId,
+        with: PrincipalId,
+        role: PermissionRole,
+    ) -> Result<(), String> {
+        let title = self
+            .node
+            .node()
+            .entity::<Album>(album)
+            .map_err(|error| error.to_string())?
+            .map_or_else(String::new, |album| album.title.clone());
         self.run(Grant {
             start: album_ref(album),
-            granter: self.principal(),
             grantee: with,
-            share,
+            role,
+            what: title,
         })
         .map(drop)
     }
@@ -563,6 +804,9 @@ impl Originals {
 }
 
 /// The running cast on loopback, each node with its own journal under one temp directory.
+///
+/// [`Self::start`] makes every device a principal of its own, so each is a friend of the
+/// others. [`Self::household`] makes them nodes of one principal.
 pub struct Mesh {
     nodes: BTreeMap<Device, PhotoNode>,
     // NOTE(ts): declared after the nodes so journals outlive them.
@@ -570,12 +814,61 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    /// Starts the given devices. None of them links, watches or shares anything yet.
+    /// Starts the given devices, each acting for a principal of its own. None of them links,
+    /// watches or shares anything yet.
     ///
     /// # Errors
     ///
     /// Returns an error if a temp directory or node cannot be opened.
     pub async fn start(devices: &[Device]) -> Result<Self, String> {
+        let mesh = Self::bare(devices).await?;
+        for &device in devices {
+            mesh.get(device)?.start_principal(device.name())?;
+        }
+        Ok(mesh)
+    }
+
+    /// Starts the given devices as nodes of one principal: the first starts it, and vouches
+    /// for each of the others, which links it and asks. Nothing else is linked or watched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a node cannot be opened or does not take its slip.
+    pub async fn household(devices: &[Device]) -> Result<Self, String> {
+        let mesh = Self::bare(devices).await?;
+        let Some((&first, rest)) = devices.split_first() else {
+            return Ok(mesh);
+        };
+        let principal = mesh.get(first)?.start_principal("household")?;
+        for &device in rest {
+            mesh.join(device, first)?;
+        }
+        mesh.on_all(devices, "every device acts for the household", |node| {
+            Ok(node.me()?.is_some_and(|me| me.principal == principal))
+        })
+        .await?;
+        Ok(mesh)
+    }
+
+    /// Makes `new` a node of the principal `existing` acts for: they link each other, the new
+    /// one asks, and the existing one vouches.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either device is not running or a command is refused.
+    pub fn join(&self, new: Device, existing: Device) -> Result<(), String> {
+        self.link(new, existing)?;
+        self.link(existing, new)?;
+        self.get(new)?.ask_to_join()?;
+        self.get(existing)?.vouch(self.get(new)?.node.address().id)
+    }
+
+    /// Starts the given devices acting for nobody.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a temp directory or node cannot be opened.
+    pub async fn bare(devices: &[Device]) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let mut mesh = Self {
             nodes: BTreeMap::new(),
@@ -637,7 +930,7 @@ impl Mesh {
         self.get(from)?.link(self.get(to)?.node.descriptor())
     }
 
-    /// `owner` lets `with` follow `album` from every node that holds it.
+    /// `owner` lets the principal `with` acts for follow `album` from every node that holds it.
     ///
     /// # Errors
     ///
@@ -647,10 +940,10 @@ impl Mesh {
         owner: Device,
         album: &AlbumId,
         with: Device,
-        share: Share,
+        role: PermissionRole,
     ) -> Result<(), String> {
         self.get(owner)?
-            .share(album, self.get(with)?.principal(), share)
+            .share(album, self.get(with)?.principal()?, role)
     }
 
     /// `owner` takes back what it shared of `album` with `with`.
@@ -659,19 +952,30 @@ impl Mesh {
     ///
     /// Returns an error if either device is not running or the command fails.
     pub fn unshare(&self, owner: Device, album: &AlbumId, with: Device) -> Result<(), String> {
-        self.get(owner)?.unshare(album, self.get(with)?.principal())
+        self.get(owner)?
+            .unshare(album, self.get(with)?.principal()?)
     }
 
-    /// `owner` shares `album` to change with each other device in `circle`, once. Every device
-    /// links every other and watches the album, so whatever any of them writes into it reaches
-    /// all of them: a node receives only from places it linked, and only what it watches.
+    /// Every device in `circle` links every other and watches `album`, so whatever any of them
+    /// writes into it reaches all of them: a node receives only from places it linked, and only
+    /// what it watches. Devices of the owner's principal need nothing more. `owner` shares the
+    /// album, for everything, with each other principal in the circle, once.
     ///
     /// # Errors
     ///
     /// Returns the first device or command error.
     pub fn gather(&self, owner: Device, album: &AlbumId, circle: &[Device]) -> Result<(), String> {
-        for &other in circle.iter().filter(|&&other| other != owner) {
-            self.share(owner, album, other, Share::Change)?;
+        let own = self.get(owner)?.principal()?;
+        let mut others = Vec::new();
+        for &device in circle {
+            let principal = self.get(device)?.principal()?;
+            if principal != own && !others.contains(&principal) {
+                others.push(principal);
+            }
+        }
+        for principal in others {
+            self.get(owner)?
+                .share(album, principal, PermissionRole::Full)?;
         }
         for &device in circle {
             for &other in circle.iter().filter(|&&other| other != device) {

@@ -46,6 +46,16 @@ impl Headless {
         reply
     }
 
+    /// Sends one command and returns its reply, which must be a refusal.
+    fn err(&mut self, line: &str) -> String {
+        writeln!(self.stdin, "{line}").expect("write command");
+        let mut reply = String::new();
+        self.stdout.read_line(&mut reply).expect("read reply");
+        let reply = reply.trim().to_owned();
+        assert!(reply.starts_with("err "), "{line:?} answered {reply:?}");
+        reply
+    }
+
     fn quit(mut self) {
         assert_eq!(self.ok("quit"), "ok bye");
         assert!(self.child.wait().expect("wait").success());
@@ -98,7 +108,12 @@ fn shared_album_travels_gets_a_thumbnail_changes_come_back_and_survive_restart()
     let mut laptop = Headless::start("laptop", &mesh, &photos);
     let mut home = Headless::start("home-box", &mesh, &photos);
     // NOTE(ts): a node has published its `.peer` file once it answers its first command.
-    home.ok("peers");
+    home.ok("me new Grace");
+    assert!(
+        laptop.ok("who").contains("acts for nobody"),
+        "a new node acts for nobody"
+    );
+    laptop.ok("me new Ada");
 
     let album = third(&laptop.ok("album new Holiday"));
     let added = laptop.ok(&format!("add {}", photos.join("gradient.png").display()));
@@ -116,7 +131,7 @@ fn shared_album_travels_gets_a_thumbnail_changes_come_back_and_survive_restart()
     home.ok("wait offered 1");
     let offered = home.ok("offered");
     assert!(
-        offered.contains(&album) && offered.contains("\"Holiday\" from laptop not-watching"),
+        offered.contains(&album) && offered.contains("\"Holiday\" from Ada not-watching"),
         "{offered}"
     );
     home.ok(&format!("watch {album}"));
@@ -132,8 +147,8 @@ fn shared_album_travels_gets_a_thumbnail_changes_come_back_and_survive_restart()
     home.ok(&format!("caption {photo} sunset"));
     until_listed(&mut laptop, "\"sunset\"");
     assert!(
-        laptop.ok("peers").starts_with("ok home-box "),
-        "the laptop lists the home box"
+        laptop.ok("peers").starts_with("ok Grace's node "),
+        "the laptop lists the home box by whom it acts for"
     );
 
     laptop.quit();
@@ -173,7 +188,8 @@ fn one_photo_in_two_albums_is_one_photo_and_saves_are_prompt() {
 
     let mut laptop = Headless::start("laptop", &mesh, &photos);
     let mut home = Headless::start("home-box", &mesh, &photos);
-    home.ok("peers");
+    home.ok("me new Grace");
+    laptop.ok("me new Ada");
     let first = third(&laptop.ok("album new First"));
     laptop.ok("add next");
     let started = Instant::now();
@@ -217,4 +233,54 @@ fn one_photo_in_two_albums_is_one_photo_and_saves_are_prompt() {
 
     laptop.quit();
     home.quit();
+}
+
+/// A second node of the same person lists her albums with nothing shared, and keeps one when
+/// it chooses to.
+#[test]
+fn my_own_node_lists_my_albums_with_nothing_shared() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = dir.path().join("mesh");
+    let photos: PathBuf = dir.path().join("photos");
+    std::fs::create_dir_all(&photos).expect("photos dir");
+    std::fs::write(photos.join("gradient.png"), common::gradient_png(320, 200)).expect("write png");
+
+    let mut laptop = Headless::start("laptop", &mesh, &photos);
+    let mut phone = Headless::start("phone", &mesh, &photos);
+    phone.ok("peers");
+    // An album made before the laptop acted for anyone is adopted when it starts.
+    let album = third(&laptop.ok("album new Holiday"));
+    laptop.ok("add next");
+    laptop.ok("me new Ada");
+
+    phone.ok("me join laptop");
+    laptop.ok("vouch phone");
+    phone.ok("wait nodes 2");
+    let who = phone.ok("who");
+    assert!(
+        who.contains("me \"Ada\"") && who.contains("(this node)"),
+        "{who}"
+    );
+    assert!(
+        laptop
+            .err(&format!("share {album} phone watch"))
+            .contains("need no sharing"),
+        "sharing with a node of your own is refused"
+    );
+
+    phone.ok("wait albums 1");
+    let listed = phone.ok("ls");
+    assert!(
+        listed.contains(&album) && listed.contains("not-watching") && listed.ends_with("[]"),
+        "the phone lists the album and keeps nothing of it yet: {listed}"
+    );
+    assert!(phone.ok("offered").contains("nothing offered"));
+    phone.ok(&format!("watch {album}"));
+    phone.ok("wait complete 1");
+
+    let made_on_phone = third(&phone.ok("album new From the phone"));
+    until_listed(&mut laptop, &made_on_phone);
+
+    laptop.quit();
+    phone.quit();
 }

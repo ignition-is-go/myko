@@ -10,6 +10,11 @@ struct NodeBanner: View {
             Text("This is the phone node")
                 .font(.headline)
                 .accessibilityIdentifier("node-banner")
+            if let me = store.snapshot?.me {
+                Text("\(me.name) · \(store.snapshot?.nodes.count ?? 0) devices")
+                    .font(.subheadline)
+                    .accessibilityIdentifier("me-name")
+            }
             Text("mesh dir: \(store.paths.meshDir.path)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -24,10 +29,38 @@ struct NodeBanner: View {
     }
 }
 
+/// Shown until the phone acts for someone: start as a new person, or join a device that is already yours.
+struct WhoSection: View {
+    @EnvironmentObject private var store: PhotoStore
+    @Binding var naming: Bool
+
+    var body: some View {
+        Section("Who is this phone for?") {
+            Text("This phone acts for nobody yet. Your own devices show each other everything you own with nothing shared.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("me-explainer")
+            Button("I'm new here") { naming = true }
+                .accessibilityIdentifier("me-new")
+            ForEach(store.snapshot?.peers ?? [], id: \.shortId) { peer in
+                Button("This is my phone: join \(peer.device ?? peer.name)") { store.join(through: peer) }
+                    .accessibilityIdentifier("me-join-\(peer.device ?? peer.name)")
+            }
+            if store.snapshot?.peers.isEmpty ?? true {
+                Text("To join a device that is already yours, link it under Peers first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
 struct AlbumsView: View {
     @EnvironmentObject private var store: PhotoStore
     @State private var naming = false
     @State private var title = ""
+    @State private var namingMe = false
+    @State private var myName = ""
 
     var body: some View {
         NavigationStack {
@@ -39,27 +72,40 @@ struct AlbumsView: View {
                 case .failed(let reason):
                     Text("The phone node failed to open: \(reason)").foregroundStyle(.red)
                 case .open:
+                    if let snapshot = store.snapshot, snapshot.me == nil {
+                        WhoSection(naming: $namingMe)
+                    }
                     Section("Albums") {
                         if store.snapshot?.albums.isEmpty ?? true {
                             Text("No albums yet. Make one, or link a peer that shares one.")
                                 .foregroundStyle(.secondary)
                         }
                         ForEach(store.snapshot?.albums ?? [], id: \.id) { album in
-                            NavigationLink(value: album.id) {
-                                HStack {
-                                    Text(album.title)
-                                    Spacer()
-                                    if album.watch == .notWatching {
-                                        Text("not watched").font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                NavigationLink(value: album.id) {
+                                    HStack {
+                                        Text(album.title)
+                                        Spacer()
+                                        if album.watch == .notWatching {
+                                            Text("not watched").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Text("\(album.photos.count)").foregroundStyle(.secondary)
                                     }
-                                    Text("\(album.photos.count)").foregroundStyle(.secondary)
+                                }
+                                .accessibilityIdentifier("album-\(album.title)")
+                                // NOTE(ts): an album this phone's principal owns is listed before the phone
+                                // keeps any of it; watching is how the phone chooses to keep it. The button
+                                // sits beside the link because an identifier on the link would replace its own.
+                                if album.watch == .notWatching {
+                                    Button("Watch") { store.watch(album.id) }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityIdentifier("watch-\(album.title)")
                                 }
                             }
-                            .accessibilityIdentifier("album-\(album.title)")
                         }
                     }
                     if !store.offeredNotHeld.isEmpty {
-                        Section("Shared with this phone") {
+                        Section("Shared with you") {
                             ForEach(store.offeredNotHeld, id: \.albumId) { offer in
                                 HStack {
                                     VStack(alignment: .leading) {
@@ -95,6 +141,16 @@ struct AlbumsView: View {
                 }
                 .accessibilityIdentifier("create-album")
                 Button("Cancel", role: .cancel) { title = "" }
+            }
+            .alert("Your name", isPresented: $namingMe) {
+                TextField("Name", text: $myName).accessibilityIdentifier("me-name-field")
+                Button("Start") {
+                    let name = myName.trimmingCharacters(in: .whitespaces)
+                    myName = ""
+                    if !name.isEmpty { store.startPrincipal(name) }
+                }
+                .accessibilityIdentifier("me-start")
+                Button("Cancel", role: .cancel) { myName = "" }
             }
         }
     }
@@ -148,11 +204,12 @@ struct AlbumScreen: View {
             .buttonStyle(.bordered)
             .font(.footnote)
             .padding(.horizontal)
-            // NOTE(ts): sharing puts the album on the peer's shelf, so the peer finds it after linking this phone.
-            if let peers = store.snapshot?.peers, !peers.isEmpty, album != nil, !store.isSharedWithPhone(albumID) {
+            // NOTE(ts): a share names the principal a linked peer acts for, so only peers of another principal
+            // are offered: this principal's own devices already list the album.
+            if !store.otherPrincipals.isEmpty, album != nil, !store.isSharedWithPhone(albumID) {
                 HStack {
                     Text("Share with").font(.footnote).foregroundStyle(.secondary)
-                    ForEach(peers, id: \.shortId) { peer in
+                    ForEach(store.otherPrincipals, id: \.shortId) { peer in
                         Button(peer.name) { store.share(albumID, with: peer, .change) }
                             .accessibilityIdentifier("share-\(peer.name)")
                     }
@@ -230,15 +287,14 @@ struct PeersScreen: View {
 
     /// Linked peers that no `.peer` file names: the ones linked by address or from the nearby list.
     private var linkedElsewhere: [PeerView] {
-        let published = Set(store.snapshot?.published ?? [])
-        return (store.snapshot?.peers ?? []).filter { !published.contains($0.name) }
+        (store.snapshot?.peers ?? []).filter { $0.device == nil }
     }
 
     var body: some View {
         List {
             Section {
                 NodeBanner()
-                Text("Linking a peer copies nothing. It shows the albums that peer shares with this phone; watch one to keep a copy.")
+                Text("Linking a peer copies nothing. A device of yours lists what you own once it is vouched for; anyone else's shows what was shared with you. Watch an album to keep a copy.")
                     .font(.footnote)
                     .accessibilityIdentifier("link-explainer")
             }
@@ -331,6 +387,10 @@ struct PeerRow: View {
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("machine-\(device)")
                 }
+                Text(peer.whoseLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("whose-\(device)")
             }
             Spacer()
             switch link {
@@ -338,6 +398,12 @@ struct PeerRow: View {
                 Button("Link") { store.link(device) }
                     .accessibilityIdentifier("link-\(device)")
             case .linked(let peer):
+                // NOTE(ts): a peer that has not said whom it acts for may be a new device of this person,
+                // which takes the slip once it asks to join.
+                if store.snapshot?.me != nil, case .unknown = peer.whose {
+                    Button("Mine") { store.vouch(for: peer) }
+                        .accessibilityIdentifier("vouch-\(device)")
+                }
                 Button("Unlink", role: .destructive) { store.unlink(peer.shortId) }
                     .accessibilityIdentifier("unlink-\(device)")
             }
@@ -347,6 +413,15 @@ struct PeerRow: View {
 }
 
 extension PeerView {
+    /// Whom the peer acts for, as far as this phone was told.
+    var whoseLabel: String {
+        switch whose {
+        case .unknown: return "acts for nobody yet"
+        case .mine: return "yours"
+        case .other(let name): return "acts for \(name)"
+        }
+    }
+
     /// What the peer's own record says it runs on and keeps, such as "iPad · cached".
     var machine: String? {
         let keeps: String? = keeping.map {

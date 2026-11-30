@@ -8,11 +8,11 @@ use std::{
 };
 
 use myko_photos::{
-    app::{App, MeshDir, Reach, Reply, Watching},
+    app::{ActsFor, App, MeshDir, Reach, Reply, Watching, WhichNode},
     command::{Command, PeerName, PhotoSource},
 };
 use myko_photos_core::{AlbumId, Device, KeepingRole};
-use myko_photos_harness::{Network, Share};
+use myko_photos_harness::{Network, PermissionRole, SlipStanding};
 
 uniffi::setup_scaffolding!();
 
@@ -65,20 +65,71 @@ impl From<Reach> for PeerReach {
     }
 }
 
-/// What a peer an album is shared with may do with it.
+/// What a principal an album is shared with may do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ShareMode {
     Watch,
     Change,
 }
 
-impl From<ShareMode> for Share {
+impl From<ShareMode> for PermissionRole {
     fn from(mode: ShareMode) -> Self {
         match mode {
-            ShareMode::Watch => Self::Watch,
-            ShareMode::Change => Self::Change,
+            ShareMode::Watch => Self::Viewer,
+            ShareMode::Change => Self::Full,
         }
     }
+}
+
+/// Whom a linked node acts for, as far as the phone was told.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum PeerWhose {
+    /// The node has not said, or acts for nobody.
+    Unknown,
+    /// The same principal as the phone: nothing needs sharing with it.
+    Mine,
+    /// Another principal, by name.
+    Other { name: String },
+}
+
+impl From<ActsFor> for PeerWhose {
+    fn from(acts_for: ActsFor) -> Self {
+        match acts_for {
+            ActsFor::Unknown => Self::Unknown,
+            ActsFor::Me => Self::Mine,
+            ActsFor::Other { name, .. } => Self::Other { name },
+        }
+    }
+}
+
+/// The principal the phone acts for.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MeView {
+    pub name: String,
+    pub principal_id: String,
+}
+
+/// Whether a listed node is the phone itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OwnNodeWhich {
+    ThisNode,
+    Another,
+}
+
+/// Whether a listed node still acts for the principal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OwnNodeStanding {
+    Acting,
+    Removed,
+}
+
+/// One node of the principal the phone acts for.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct OwnNodeView {
+    pub name: String,
+    pub short_id: String,
+    pub which: OwnNodeWhich,
+    pub standing: OwnNodeStanding,
 }
 
 /// How the phone node listens; mirrors the desktop `--network` flag.
@@ -147,35 +198,44 @@ pub struct AlbumView {
     pub photos: Vec<PhotoView>,
 }
 
-/// An album a linked peer shared with this phone.
+/// An album another principal shared with the principal the phone acts for.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct OfferedView {
     pub album_id: String,
     pub title: String,
-    /// The peer that shared it, as [`PeerView::name`] names it.
+    /// What the principal that shared it is called.
     pub from: String,
     pub watch: WatchState,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PeerView {
-    /// The name the node gave itself, or its short id until its record arrives.
+    /// The name the node gave itself when it is one of this principal's, else whom it acts
+    /// for, else its short id.
     pub name: String,
     pub hostname: Option<String>,
     pub model: Option<String>,
     pub keeping: Option<NodeKeeping>,
-    /// The short endpoint id; `unlink` and `share` take it.
+    /// The short endpoint id; `unlink`, `vouch` and `share` take it.
     pub short_id: String,
+    /// The device whose `.peer` file in the mesh dir names this node, if one does.
+    pub device: Option<String>,
     pub reach: PeerReach,
+    pub whose: PeerWhose,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PhoneSnapshot {
     /// This node's device name, so the UI can say plainly which node it is.
     pub device: String,
-    /// Albums the phone holds.
+    /// The principal the phone acts for, once it acts for one.
+    pub me: Option<MeView>,
+    /// Every node of that principal, the phone included.
+    pub nodes: Vec<OwnNodeView>,
+    /// Albums the phone lists: those its principal owns, kept here or not, and those it keeps
+    /// from other principals.
     pub albums: Vec<AlbumView>,
-    /// Albums linked peers shared with the phone, held or not.
+    /// Albums other principals shared with the phone's principal, held or not.
     pub offered: Vec<OfferedView>,
     /// Places the phone links to.
     pub peers: Vec<PeerView>,
@@ -266,6 +326,26 @@ impl PhoneNode {
             let snapshot = app.snapshot()?;
             Ok(PhoneSnapshot {
                 device: app.device.to_string(),
+                me: snapshot.me.map(|me| MeView {
+                    name: me.name,
+                    principal_id: me.principal.to_string(),
+                }),
+                nodes: snapshot
+                    .nodes
+                    .into_iter()
+                    .map(|node| OwnNodeView {
+                        name: node.name,
+                        short_id: node.short,
+                        which: match node.which {
+                            WhichNode::This => OwnNodeWhich::ThisNode,
+                            WhichNode::Another => OwnNodeWhich::Another,
+                        },
+                        standing: match node.standing {
+                            SlipStanding::Held => OwnNodeStanding::Acting,
+                            SlipStanding::Removed => OwnNodeStanding::Removed,
+                        },
+                    })
+                    .collect(),
                 albums: snapshot
                     .albums
                     .into_iter()
@@ -307,7 +387,9 @@ impl PhoneNode {
                         model: peer.model,
                         keeping: peer.keeping.map(NodeKeeping::from),
                         short_id: peer.short,
+                        device: peer.device.map(|device| device.to_string()),
                         reach: peer.reach.into(),
+                        whose: peer.acts_for.into(),
                     })
                     .collect(),
                 published: app
@@ -366,11 +448,12 @@ impl PhoneNode {
         self.run_command(Command::Unwatch(AlbumId::from(album_id)))
     }
 
-    /// Shares one of the phone's albums with a linked peer, which then finds it after linking the phone.
+    /// Shares an album with the principal a linked peer acts for, whose nodes are then told.
     ///
     /// # Errors
     ///
-    /// Returns an error if the phone does not hold the album or the peer is unknown.
+    /// Returns an error if the phone does not hold the album, the peer is unknown, or the peer
+    /// is one of the phone's own principal's nodes.
     pub fn share(
         &self,
         album_id: &str,
@@ -380,8 +463,38 @@ impl PhoneNode {
         self.run_command(Command::Share {
             album: AlbumId::from(album_id),
             peer: peer.parse::<PeerName>()?,
-            share: mode.into(),
+            role: mode.into(),
         })
+    }
+
+    /// Starts a principal on the phone, which then acts for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone already acts for a principal or the name is empty.
+    pub fn start_principal(&self, name: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::MeNew {
+            name: name.to_owned(),
+        })
+    }
+
+    /// Asks to be vouched for by a node that already acts for a principal: `place` is linked
+    /// first, and the phone acts for that principal once a node there vouches for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone already acts for a principal or the place is unknown.
+    pub fn join_through(&self, place: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::MeJoin(Some(place.parse::<PeerName>()?)))
+    }
+
+    /// Says a linked peer is another node of the principal the phone acts for.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone acts for nobody or the peer is unknown.
+    pub fn vouch(&self, peer: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::Vouch(peer.parse::<PeerName>()?))
     }
 
     /// Nodes currently advertising on the LAN (empty in loopback mode).
@@ -476,14 +589,27 @@ mod tests {
         device: String,
         captions: Vec<String>,
         thumbs: usize,
-        offered: Vec<(String, WatchState)>,
+        me: Option<String>,
+        nodes: usize,
+        listed: Vec<(String, WatchState, usize)>,
+        offered: Vec<(String, String, WatchState)>,
         watched: Vec<(String, WatchState, usize)>,
-        peer_names: Vec<String>,
+        links: usize,
     }
 
-    /// The phone adds bytes and makes its own thumbnail by work; a laptop shares an album, the
-    /// phone links it, sees the offer, watches it and receives the photo, and what the phone
-    /// then adds to that album reaches the laptop with nothing shared back.
+    fn album_id(reply: &str) -> Result<String, PhotosError> {
+        Ok(reply
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| format!("no album id in {reply:?}"))?
+            .to_owned())
+    }
+
+    /// The phone adds bytes and makes its own thumbnail by work before it acts for anyone. It
+    /// then becomes another node of the laptop's principal: the laptop's album is listed on the
+    /// phone with nothing shared, the phone keeps it when it chooses to, and what it adds
+    /// reaches the laptop. A friend's node shares an album with that principal, and the phone
+    /// sees the offer without holding the album.
     fn scenario() -> Result<Seen, PhotosError> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let mesh = dir.path().join("mesh");
@@ -499,6 +625,7 @@ mod tests {
         };
         let phone = open("phone")?;
         let laptop = open("laptop")?;
+        let friend = open("home-box")?;
 
         phone.run("album new Phone")?;
         phone.add_photo("red.png".to_owned(), png([200, 30, 30])?)?;
@@ -512,29 +639,35 @@ mod tests {
         })?;
         let own = phone.snapshot()?;
 
-        let holiday = laptop.run("album new Holiday")?;
-        let holiday = holiday
-            .split_whitespace()
-            .nth(1)
-            .ok_or_else(|| format!("no album id in {holiday:?}"))?
-            .to_owned();
+        laptop.start_principal("Ada")?;
+        let holiday = album_id(&laptop.run("album new Holiday")?)?;
         laptop.add_photo("blue.png".to_owned(), png([30, 30, 200])?)?;
         let laptop_address = laptop.address()?;
         let phone_address = phone.address()?;
-        laptop.share(&holiday, &phone_address, ShareMode::Change)?;
-        phone.link(&laptop_address)?;
-        eventually("the phone sees the laptop's offer", || {
-            Ok(!phone.snapshot()?.offered.is_empty())
+        phone.join_through(&laptop_address)?;
+        laptop.vouch(&phone_address)?;
+        eventually("the phone acts for the laptop's principal", || {
+            let seen = phone.snapshot()?;
+            Ok(seen.me.is_some_and(|me| me.name == "Ada") && seen.nodes.len() == 2)
         })?;
-        let offered = phone.snapshot()?.offered;
-        eventually("the phone shows the laptop as it describes itself", || {
-            Ok(phone.snapshot()?.peers.iter().any(|peer| {
-                peer.name == "laptop"
-                    && peer.model.as_deref() == Some("test machine")
-                    && peer.keeping == Some(NodeKeeping::Cached)
-                    && peer.hostname.is_some()
-            }))
+        eventually(
+            "the phone lists the laptop's album and shows the laptop as it describes itself",
+            || {
+                let seen = phone.snapshot()?;
+                Ok(seen.albums.iter().any(|album| album.id == holiday)
+                    && seen.peers.iter().any(|peer| {
+                        peer.name == "laptop"
+                            && peer.whose == PeerWhose::Mine
+                            && peer.model.as_deref() == Some("test machine")
+                            && peer.keeping == Some(NodeKeeping::Cached)
+                            && peer.hostname.is_some()
+                    }))
+            },
+        )?;
+        eventually("the laptop lists the album the phone made before", || {
+            Ok(laptop.snapshot()?.albums.len() == 2)
         })?;
+        let joined = phone.snapshot()?;
         phone.watch(&holiday)?;
         eventually("the laptop's photo reaches the phone", || {
             Ok(phone
@@ -556,27 +689,51 @@ mod tests {
                     .any(|album| album.id == holiday && album.photos.len() == 2))
             },
         )?;
+
+        friend.start_principal("Grace")?;
+        let garden = album_id(&friend.run("album new Garden")?)?;
+        phone.link(&friend.address()?)?;
+        friend.share(&garden, &phone_address, ShareMode::Watch)?;
+        eventually(
+            "the phone and the laptop both see the friend's offer",
+            || Ok(!phone.snapshot()?.offered.is_empty() && !laptop.snapshot()?.offered.is_empty()),
+        )?;
+        let offered = phone.snapshot()?;
+        let refused = laptop.share(&holiday, &phone_address, ShareMode::Watch);
         phone.close()?;
         laptop.close()?;
+        friend.close()?;
+        if refused.is_ok() {
+            return Err("sharing with a node of the same principal was accepted"
+                .to_owned()
+                .into());
+        }
 
         let photos: Vec<&PhotoView> = own.albums.iter().flat_map(|album| &album.photos).collect();
+        let albums = |snapshot: PhoneSnapshot| {
+            snapshot
+                .albums
+                .into_iter()
+                .map(|album| (album.title, album.watch, album.photos.len()))
+                .collect()
+        };
         Ok(Seen {
-            device: own.device,
+            device: own.device.clone(),
             captions: photos.iter().map(|photo| photo.caption.clone()).collect(),
             thumbs: photos
                 .iter()
                 .filter(|photo| photo.thumbnail.is_some())
                 .count(),
+            me: own.me.clone().map(|me| me.name),
+            nodes: joined.nodes.len(),
+            listed: albums(joined),
+            links: offered.peers.len(),
             offered: offered
+                .offered
                 .into_iter()
-                .map(|offer| (offer.title, offer.watch))
+                .map(|offer| (offer.title, offer.from, offer.watch))
                 .collect(),
-            watched: after
-                .albums
-                .into_iter()
-                .map(|album| (album.title, album.watch, album.photos.len()))
-                .collect(),
-            peer_names: after.peers.into_iter().map(|peer| peer.short_id).collect(),
+            watched: albums(after),
         })
     }
 
@@ -591,9 +748,15 @@ mod tests {
                 seen.thumbs, 1,
                 "the phone makes thumbnails nobody cheaper offered for"
             );
+            assert_eq!(seen.me, None, "a new phone acts for nobody");
+            assert_eq!(seen.nodes, 2, "the phone lists itself and the laptop");
             assert_eq!(
-                seen.offered,
-                vec![("Holiday".to_owned(), WatchState::NotWatching)]
+                seen.listed,
+                vec![
+                    ("Holiday".to_owned(), WatchState::NotWatching, 0),
+                    ("Phone".to_owned(), WatchState::Watching, 1),
+                ],
+                "the laptop's album is listed with nothing shared, and nothing of it is kept yet"
             );
             assert_eq!(
                 seen.watched,
@@ -602,7 +765,15 @@ mod tests {
                     ("Phone".to_owned(), WatchState::Watching, 1),
                 ]
             );
-            assert_eq!(seen.peer_names.len(), 1, "the phone links one place");
+            assert_eq!(
+                seen.offered,
+                vec![(
+                    "Garden".to_owned(),
+                    "Grace".to_owned(),
+                    WatchState::NotWatching
+                )]
+            );
+            assert_eq!(seen.links, 2, "the phone links the laptop and the friend");
         }
     }
 

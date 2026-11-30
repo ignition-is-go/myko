@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use myko_node::NativeNodeDescriptor;
 use myko_photos_core::{AlbumId, Device, Favorite, PhotoId};
-use myko_photos_harness::Share;
+use myko_photos_harness::PermissionRole;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -22,28 +22,42 @@ pub enum Command {
         photo: PhotoId,
         favorite: Favorite,
     },
-    /// Remembers a place that may hold albums, and watches the albums it shares with this node.
+    /// Remembers a place that may hold albums.
     Link(PeerName),
     Unlink(PeerName),
     /// Keeps a copy of an album from every linked place.
     Watch(AlbumId),
     Unwatch(AlbumId),
-    /// Lets a peer watch (or change) one of this node's albums, and puts it on that peer's shelf.
+    /// Lets another principal watch (or change) an album, and tells its nodes so. The peer is
+    /// a linked node of that principal, or the principal's name.
     Share {
         album: AlbumId,
         peer: PeerName,
-        share: Share,
+        role: PermissionRole,
     },
     Unshare {
         album: AlbumId,
         peer: PeerName,
     },
+    /// Starts a principal on this node, which then acts for it.
+    MeNew {
+        name: String,
+    },
+    /// Asks to be vouched for by a node that already acts for a principal, linking it first
+    /// when one is named.
+    MeJoin(Option<PeerName>),
+    /// Says a linked node is another node of the principal this node acts for.
+    Vouch(PeerName),
+    /// Removes a node from the principal this node acts for.
+    Unvouch(PeerName),
+    /// Prints the principal this node acts for and that principal's nodes.
+    Who,
     /// Prints this node's address as one line for another node's `link`.
     Whoami,
     /// Lists nodes seen through LAN discovery, numbered for `link <n>`.
     Nearby,
     Ls,
-    /// Lists the albums linked peers have shared with this node.
+    /// Lists the albums other principals have shared with this node's principal.
     Offered,
     Peers,
     Wait {
@@ -128,20 +142,24 @@ pub enum Count {
     /// Photos whose original chunks are all on this node.
     Complete,
     Thumbs,
-    /// Albums linked peers shared with this node.
+    /// Albums other principals shared with this node's principal.
     Offered,
+    /// Nodes of the principal this node acts for, this one included.
+    Nodes,
 }
 
-pub const HELP: &str = "commands: album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | \
+pub const HELP: &str = "commands: me new <name> | me join [<peer>] | vouch <peer> | unvouch <peer> | who | \
+                        album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | \
                         favorite <photo-id> on|off | link <device|address|n> | unlink <peer> | watch <album-id> | \
-                        unwatch <album-id> | share <album-id> <peer> watch|change | unshare <album-id> <peer> | \
-                        whoami | nearby | ls | offered | peers | wait albums|photos|complete|thumbs|offered <n> | quit";
+                        unwatch <album-id> | share <album-id> <peer|principal> watch|change | \
+                        unshare <album-id> <peer|principal> | whoami | nearby | ls | offered | peers | \
+                        wait albums|photos|complete|thumbs|offered|nodes <n> | quit";
 
-fn parse_share(word: Option<&str>) -> Result<Share, String> {
+fn parse_role(word: Option<&str>) -> Result<PermissionRole, String> {
     match word {
-        Some("watch") => Ok(Share::Watch),
-        Some("change") => Ok(Share::Change),
-        _ => Err("usage: share <album-id> <peer> watch|change".to_owned()),
+        Some("watch") => Ok(PermissionRole::Viewer),
+        Some("change") => Ok(PermissionRole::Full),
+        _ => Err("usage: share <album-id> <peer|principal> watch|change".to_owned()),
     }
 }
 
@@ -194,13 +212,13 @@ impl Command {
                 args.next().ok_or("usage: unwatch <album-id>")?,
             )),
             "share" => {
-                let usage = "usage: share <album-id> <peer> watch|change";
+                let usage = "usage: share <album-id> <peer|principal> watch|change";
                 let album = AlbumId::from(args.next().ok_or(usage)?);
                 let peer = args.next().ok_or(usage)?.parse()?;
                 Self::Share {
                     album,
                     peer,
-                    share: parse_share(args.next())?,
+                    role: parse_role(args.next())?,
                 }
             }
             "unshare" => {
@@ -210,6 +228,17 @@ impl Command {
                     peer: args.next().ok_or(usage)?.parse()?,
                 }
             }
+            "me" => match rest.split_once(' ').unwrap_or((rest, "")) {
+                ("new", name) if !name.trim().is_empty() => Self::MeNew {
+                    name: name.trim().to_owned(),
+                },
+                ("join", "") => Self::MeJoin(None),
+                ("join", peer) => Self::MeJoin(Some(peer.parse()?)),
+                _ => return Err("usage: me new <name> | me join [<peer>]".to_owned()),
+            },
+            "vouch" => Self::Vouch(rest.parse()?),
+            "unvouch" => Self::Unvouch(rest.parse()?),
+            "who" => Self::Who,
             "whoami" => Self::Whoami,
             "nearby" => Self::Nearby,
             "ls" => Self::Ls,
@@ -222,9 +251,11 @@ impl Command {
                     Some("complete") => Count::Complete,
                     Some("thumbs") => Count::Thumbs,
                     Some("offered") => Count::Offered,
+                    Some("nodes") => Count::Nodes,
                     _ => {
                         return Err(
-                            "usage: wait albums|photos|complete|thumbs|offered <n>".to_owned()
+                            "usage: wait albums|photos|complete|thumbs|offered|nodes <n>"
+                                .to_owned(),
                         );
                     }
                 };
@@ -272,9 +303,26 @@ mod tests {
             Ok(Command::Share {
                 album: AlbumId::from("a1"),
                 peer: PeerName::Device(Device::HomeBox),
-                share: Share::Change,
+                role: PermissionRole::Full,
             })
         );
+        assert_eq!(
+            Command::parse("me new Ada Lovelace"),
+            Ok(Command::MeNew {
+                name: "Ada Lovelace".to_owned()
+            })
+        );
+        assert_eq!(Command::parse("me join"), Ok(Command::MeJoin(None)));
+        assert_eq!(
+            Command::parse("me join laptop"),
+            Ok(Command::MeJoin(Some(PeerName::Device(Device::Laptop))))
+        );
+        assert_eq!(
+            Command::parse("vouch phone"),
+            Ok(Command::Vouch(PeerName::Device(Device::Phone)))
+        );
+        assert_eq!(Command::parse("who"), Ok(Command::Who));
+        assert!(Command::parse("me").is_err());
         assert!(Command::parse("share a1 home-box edit").is_err());
         assert_eq!(
             Command::parse("watch a1"),

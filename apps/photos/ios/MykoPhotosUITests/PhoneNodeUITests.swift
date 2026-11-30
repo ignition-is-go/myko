@@ -51,13 +51,19 @@ final class PhoneNodeUITests: XCTestCase {
         return album
     }
 
-    func testPhoneLinksLaptopAndLaptopReceivesPhonePhoto() throws {
+    /// The phone becomes another device of the person the laptop acts for. Nothing is shared in this test.
+    func testPhoneJoinsLaptopAndTheyReachEachOthersAlbumsWithNothingShared() throws {
         let meshDir = try XCTUnwrap(env["PHOTOS_MESH_DIR"], "run through test-sim.sh, which sets PHOTOS_MESH_DIR")
+        let mesh = URL(fileURLWithPath: meshDir)
         let app = XCUIApplication()
         app.launchEnvironment["PHOTOS_MESH_DIR"] = meshDir
         app.launch()
 
         XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
+        XCTAssertTrue(
+            app.staticTexts["me-explainer"].firstMatch.waitForExistence(timeout: 20),
+            "a new phone acts for nobody and says so"
+        )
         shoot(app, "01-launched")
 
         app.buttons["peers"].firstMatch.tap()
@@ -66,42 +72,64 @@ final class PhoneNodeUITests: XCTestCase {
         shoot(app, "02-peers-before-link")
         link.tap()
         XCTAssertTrue(app.buttons["unlink-laptop"].firstMatch.waitForExistence(timeout: 20))
-        let machine = app.staticTexts["machine-laptop"].firstMatch
-        XCTAssertTrue(machine.waitForExistence(timeout: 20), "the laptop's own record should reach the phone")
-        XCTAssertTrue(machine.label.hasSuffix("cached"), "the laptop says how much it keeps: \(machine.label)")
+        let whose = app.staticTexts["whose-laptop"].firstMatch
+        expectation(for: NSPredicate(format: "label CONTAINS 'Ada'"), evaluatedWith: whose)
+        waitForExpectations(timeout: 30)
+        XCTAssertFalse(
+            app.staticTexts["machine-laptop"].exists,
+            "a node of another principal is not told what the laptop runs on"
+        )
         shoot(app, "03-linked-laptop")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        // NOTE(ts): the script shares Holiday with the phone once phone.peer exists; a link alone copies nothing.
-        let watch = app.buttons["watch-Holiday"].firstMatch
-        XCTAssertTrue(watch.waitForExistence(timeout: 60), "the laptop's shared album should be offered")
-        XCTAssertFalse(app.buttons["album-Holiday"].exists, "an offered album is not copied before it is watched")
-        shoot(app, "04-laptop-album-offered")
-        watch.tap()
+        XCTAssertFalse(app.buttons["album-Holiday"].exists, "a link alone lists nothing")
+        let join = app.buttons["me-join-laptop"].firstMatch
+        XCTAssertTrue(join.waitForExistence(timeout: 20), "the phone offers to join the linked laptop")
+        join.tap()
+        waitForStatus(app, containing: "asked", timeout: 20)
+        // NOTE(ts): the script vouches for the phone on the laptop once this file exists.
+        try Data().write(to: mesh.appendingPathComponent("phone-asked"))
+        let me = app.staticTexts["me-name"].firstMatch
+        XCTAssertTrue(me.waitForExistence(timeout: 60), "the phone should take the slip the laptop wrote")
+        XCTAssertTrue(me.label.hasPrefix("Ada"), "the phone acts for the laptop's person: \(me.label)")
+        XCTAssertFalse(app.staticTexts["me-explainer"].exists)
+
         let holiday = app.buttons["album-Holiday"].firstMatch
-        XCTAssertTrue(holiday.waitForExistence(timeout: 60), "the watched album should copy to the phone")
+        XCTAssertTrue(holiday.waitForExistence(timeout: 60), "the laptop's album is listed with nothing shared")
+        let watch = app.buttons["watch-Holiday"].firstMatch
+        XCTAssertTrue(watch.waitForExistence(timeout: 20), "a listed album is kept only when the phone chooses")
+        shoot(app, "04-joined-album-listed")
+
+        app.buttons["peers"].firstMatch.tap()
+        let machine = app.staticTexts["machine-laptop"].firstMatch
+        XCTAssertTrue(machine.waitForExistence(timeout: 30), "a device of the same person describes itself")
+        XCTAssertTrue(machine.label.hasSuffix("cached"), "the laptop says how much it keeps: \(machine.label)")
+        XCTAssertEqual(app.staticTexts["whose-laptop"].firstMatch.label, "yours")
+        shoot(app, "04b-laptop-is-mine")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        watch.tap()
         holiday.tap()
         let laptopPhoto = app.buttons["photo-sample-3-forest"].firstMatch
         XCTAssertTrue(laptopPhoto.waitForExistence(timeout: 60), "the laptop's photo should copy to the phone")
         waitForThumbnail(laptopPhoto, timeout: 60)
-        XCTAssertFalse(
-            app.buttons["share-laptop"].exists,
-            "an album the laptop shared is not offered for sharing back"
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'share-'")).count, 0,
+            "a person's own devices are never offered for sharing"
         )
         shoot(app, "05-laptop-album-on-phone")
         laptopPhoto.tap()
         let caption = app.textFields["caption-field"].firstMatch
         XCTAssertTrue(caption.waitForExistence(timeout: 10))
         shoot(app, "06-laptop-photo-on-phone")
-        // NOTE(ts): the laptop shared once and the phone watched once, so this change must reach the laptop.
+        // NOTE(ts): both act for one person and both watch the album, so this change must reach the laptop.
         caption.tap()
         caption.typeText(" edited on phone")
         app.buttons["save-caption"].firstMatch.tap()
-        let mesh = URL(fileURLWithPath: meshDir)
         try Data().write(to: mesh.appendingPathComponent("phone-captioned"))
         XCTAssertTrue(
             waitForFile(mesh.appendingPathComponent("laptop-has-phone-caption"), timeout: 120),
-            "the laptop should receive the phone's caption with nothing shared back"
+            "the laptop should receive the phone's caption with nothing shared"
         )
         shoot(app, "06b-laptop-received-phone-caption")
         app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -116,13 +144,13 @@ final class PhoneNodeUITests: XCTestCase {
         waitForThumbnail(phonePhoto, timeout: 60)
         shoot(app, "07-phone-made-thumbnail")
 
-        let share = app.buttons["share-laptop"].firstMatch
-        XCTAssertTrue(share.waitForExistence(timeout: 10), "the album offers to share with the linked laptop")
-        share.tap()
-        waitForStatus(app, containing: "shared", timeout: 20)
-        shoot(app, "08-phone-album-shared")
+        XCTAssertEqual(
+            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'share-'")).count, 0,
+            "the phone's own album needs no sharing to reach the laptop"
+        )
+        shoot(app, "08-phone-album-not-shared")
 
-        // NOTE(ts): the app must stay up while the laptop watches the phone's album and pulls it.
+        // NOTE(ts): the app must stay up while the laptop, which already lists the album, watches and pulls it.
         try Data().write(to: mesh.appendingPathComponent("phone-added"))
         XCTAssertTrue(
             waitForFile(mesh.appendingPathComponent("laptop-has-phone-photo"), timeout: 180),
@@ -177,8 +205,8 @@ final class PhoneNodeUITests: XCTestCase {
         shoot(app, "12-heic-photo-with-thumbnail")
     }
 
-    /// Lan mode with no shared folder: the phone links a Mac-native `--network lan` node by its pasted address,
-    /// and that node shares with the phone by the address the Peers screen shows.
+    /// Lan mode with no shared folder: the phone links a friend's Mac-native `--network lan` node by its pasted
+    /// address. Each acts for a different person, so each album crosses by a share that names the other person.
     func testPhoneLinksLanNodeByPastedAddress() throws {
         guard let address = env["PHOTOS_LAN_ADDRESS"], let lanDir = env["PHOTOS_LAN_DIR"] else {
             throw XCTSkip("test-sim.sh sets PHOTOS_LAN_ADDRESS and PHOTOS_LAN_DIR for the lan node")
@@ -189,6 +217,18 @@ final class PhoneNodeUITests: XCTestCase {
         app.launchEnvironment["PHOTOS_NETWORK"] = "lan"
         app.launch()
         XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
+
+        // NOTE(ts): a share names a person, so the phone says who it is for before anyone shares with it.
+        app.buttons["me-new"].firstMatch.tap()
+        let name = app.alerts.textFields.firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 10))
+        name.tap()
+        name.typeText("Ada")
+        app.alerts.buttons["Start"].firstMatch.tap()
+        let me = app.staticTexts["me-name"].firstMatch
+        XCTAssertTrue(me.waitForExistence(timeout: 20), "the phone acts for the person it started")
+        XCTAssertTrue(me.label.hasPrefix("Ada"), "\(me.label)")
+        shoot(app, "12b-phone-started-a-person")
 
         app.buttons["peers"].firstMatch.tap()
         let own = app.staticTexts["own-address"].firstMatch
@@ -212,6 +252,11 @@ final class PhoneNodeUITests: XCTestCase {
 
         let watch = app.buttons["watch-Far"].firstMatch
         XCTAssertTrue(watch.waitForExistence(timeout: 90), "the lan node's shared album should be offered")
+        XCTAssertTrue(
+            app.staticTexts["from Grace"].firstMatch.exists,
+            "the offer names the person who shared, not a node"
+        )
+        shoot(app, "13b-offered-by-a-friend")
         watch.tap()
         let far = app.buttons["album-Far"].firstMatch
         XCTAssertTrue(far.waitForExistence(timeout: 90), "the watched album should copy to the phone")

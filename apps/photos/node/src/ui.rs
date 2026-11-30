@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{AlbumRow, OfferedRow, PhotoRow, Snapshot, Thumbnailing, Watching},
+    app::{ActsFor, AlbumRow, OfferedRow, PhotoRow, Snapshot, Thumbnailing, Watching},
     command::{Command, PeerName, PhotoSource},
     images,
 };
@@ -29,6 +29,8 @@ pub enum TextPurpose {
     Caption(PhotoId),
     /// A peer's `myko1:` address line, pasted from another machine or a phone.
     LinkAddress,
+    /// What to call the principal this node starts.
+    MyName,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,10 +143,10 @@ pub enum KeyAction {
     PickPeer,
 }
 
-pub const LEGEND: &str = "n new album · a add next photo · c caption · v favourite · w watch/unwatch · s share with peer · l link · p paste address · i my address · u unlink · tab focus · q quit";
+pub const LEGEND: &str = "m me · j join · y vouch peer · n new album · a add next photo · c caption · v favourite · w watch/unwatch · s share with peer · l link · p paste address · i my address · u unlink · tab focus · q quit";
 /// The same keys, short enough for a pane a third of a terminal wide.
 pub const SHORT_LEGEND: &str =
-    "n album · a add · c caption · v fav · w watch · s share · l/p link · i address · q quit";
+    "m me · j join · y vouch · n album · a add · c caption · w watch · s share · l/p link · q quit";
 
 /// Translates one key into view changes and commands.
 // NOTE(ts): some terminals and multiplexers deliver Enter as Ctrl+J or Ctrl+M,
@@ -179,6 +181,7 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
                         TextPurpose::Caption(photo) => Ok(Command::Caption { photo, text }),
                         TextPurpose::LinkAddress => myko_photos_harness::parse_address(&text)
                             .map(|descriptor| Command::Link(PeerName::Address(descriptor))),
+                        TextPurpose::MyName => Ok(Command::MeNew { name: text }),
                     };
                     view.input = Input::Keys;
                     return match command {
@@ -300,7 +303,7 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
                 KeyAction::Run(vec![Command::Share {
                     album: row.id.clone(),
                     peer,
-                    share: myko_photos_harness::Share::Change,
+                    role: myko_photos_harness::PermissionRole::Full,
                 }])
             } else {
                 "select an album this node holds and a linked peer (tab) to share with"
@@ -319,6 +322,17 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
         }
         KeyCode::Char('u') => selected_peer.map_or(KeyAction::None, |peer| {
             KeyAction::Run(vec![Command::Unlink(peer)])
+        }),
+        KeyCode::Char('m') => {
+            view.input = Input::Text {
+                purpose: TextPurpose::MyName,
+                buffer: String::new(),
+            };
+            KeyAction::None
+        }
+        KeyCode::Char('j') => KeyAction::Run(vec![Command::MeJoin(None)]),
+        KeyCode::Char('y') => selected_peer.map_or(KeyAction::None, |peer| {
+            KeyAction::Run(vec![Command::Vouch(peer)])
         }),
         _ => KeyAction::None,
     }
@@ -353,6 +367,10 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
                 format!("photos · {}", view.device),
                 Style::new().add_modifier(Modifier::BOLD),
             ),
+            Span::raw(snapshot.me.as_ref().map_or_else(
+                || " · acts for nobody (m: start, j: join)".to_owned(),
+                |me| format!(" · {} ({} nodes)", me.name, snapshot.nodes.len()),
+            )),
             Span::raw(if view.device == Device::Tv {
                 " · screen stand-in: shows what it watches, temporary copy deleted on quit"
                     .to_owned()
@@ -423,7 +441,12 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
                 .as_ref()
                 .map(|hostname| format!("@{hostname}"))
                 .unwrap_or_default();
-            ListItem::new(format!("{}{on} {}", peer.name, peer.reach))
+            let whose = match &peer.acts_for {
+                ActsFor::Unknown => String::new(),
+                ActsFor::Me => " · mine".to_owned(),
+                ActsFor::Other { name, .. } => format!(" · {name}"),
+            };
+            ListItem::new(format!("{}{on} {}{whose}", peer.name, peer.reach))
         })
         .collect();
     let mut peer_state =
@@ -492,6 +515,10 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
             purpose: TextPurpose::Caption(_),
             buffer,
         } => format!("caption: {buffer}_  (enter to save, esc to cancel)"),
+        Input::Text {
+            purpose: TextPurpose::MyName,
+            buffer,
+        } => format!("your name: {buffer}_  (enter to start, esc to cancel)"),
         Input::Text {
             purpose: TextPurpose::LinkAddress,
             buffer,
