@@ -101,6 +101,7 @@ async fn open_continuity_node(data_dir: &Path) -> Result<NodeRuntime, String> {
         data_dir,
         Duration::from_millis(20),
         continuity_application(),
+        myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
         |_| Ok(Arc::new(AllowAllAccessPolicy)),
     )
     .await

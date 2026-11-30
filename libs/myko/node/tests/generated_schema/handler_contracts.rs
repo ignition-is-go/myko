@@ -5,7 +5,7 @@ use myko_items::{
     MykoService,
     schema::{HandlerResultSchema, TypeSchema},
 };
-use myko_node::{FederationService, NodeStatus, Peer, PeerReport, PeersView};
+use myko_node::{FederationService, Peer, PeerConnection, PeerReport, PeersView};
 use serde_json::{Value, json};
 
 use super::{FacadeRecord, FacadeRecordCount, FacadeService, GetFacadeRecordById, TestResult};
@@ -80,11 +80,11 @@ fn activated_handlers_expose_typed_inputs_and_scalar_or_row_results() -> TestRes
     let status = registry
         .view(
             Some(FederationService::SERVICE_ID.as_str()),
-            "NodeStatusView",
+            "PeerConnectionsView",
         )
         .ok_or("missing status view")?;
     if status.payload_schema.ok_or("missing status schema")?().result
-        != HandlerResultSchema::Rows(TypeSchema::of::<NodeStatus>())
+        != HandlerResultSchema::Rows(TypeSchema::of::<PeerConnection>())
     {
         return Err("generated view output lost its row schema".into());
     }
@@ -118,7 +118,7 @@ fn disabled_services_and_unowned_handlers_cannot_supply_execution_schema_evidenc
         || registry
             .view(
                 Some(FederationService::SERVICE_ID.as_str()),
-                "NodeStatusView",
+                "PeerConnectionsView",
             )
             .is_some()
     {

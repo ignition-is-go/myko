@@ -107,15 +107,9 @@ pub fn service_port(advertisement: &LanAdvertisement) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use myko_federation::NodeId;
-    use myko_iroh::{EndpointAddr, NativeNodeDescriptor, SecretKey};
 
     fn advertisement() -> LanAdvertisement {
-        let endpoint = SecretKey::generate().public();
-        LanAdvertisement::full_node(
-            NativeNodeDescriptor::new(NodeId::new(), EndpointAddr::new(endpoint)),
-            "Bonjour test node",
-        )
+        crate::test_advertisement("Bonjour test node")
     }
 
     #[test]

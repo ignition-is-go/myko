@@ -5,6 +5,7 @@
 //! sits in any number of albums with one history. A photo contains its chunks
 //! and its thumbnail, so whatever reaches a photo reaches its bytes.
 
+pub use myko::entities::node::KeepingRole;
 use myko::{CommandContext, CommandError, CommandHandler, myko_command, myko_edge, myko_item};
 use sha2::{Digest as _, Sha256};
 
@@ -431,14 +432,6 @@ pub enum Device {
     Tv,
 }
 
-/// How much of what a node watches it keeps (docs site, "Roles"). A label only: nothing enforces it yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Screen,
-    Cached,
-    Archive,
-}
-
 /// Relative storage a cached node is expected to have; drives future history policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capacity {
@@ -457,12 +450,14 @@ impl Device {
         Self::Tv,
     ];
 
+    /// How much of what it watches this device's node keeps. Its node says so in its own
+    /// `Node`; nothing enforces it yet.
     #[must_use]
-    pub const fn role(self) -> Role {
+    pub const fn keeping(self) -> KeepingRole {
         match self {
-            Self::Phone | Self::Laptop | Self::GpuBox => Role::Cached,
-            Self::HomeBox => Role::Archive,
-            Self::Tv => Role::Screen,
+            Self::Phone | Self::Laptop | Self::GpuBox => KeepingRole::Cached,
+            Self::HomeBox => KeepingRole::Archive,
+            Self::Tv => KeepingRole::Screen,
         }
     }
 

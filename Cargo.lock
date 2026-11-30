@@ -6110,6 +6110,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "mdns-sd",
+ "myko",
  "myko-federation",
  "myko-iroh",
  "schemars",

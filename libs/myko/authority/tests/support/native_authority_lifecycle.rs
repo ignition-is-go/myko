@@ -66,6 +66,7 @@ async fn authority_worker_leaves_native_dispatch_owned_by_the_node() -> TestResu
                 .service::<NativeService>()
                 .build(),
         )?,
+        myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
         |_| Ok(Arc::new(AllowAllAccessPolicy)),
     )
     .await?;

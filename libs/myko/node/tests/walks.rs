@@ -235,13 +235,23 @@ fn has_album(node: &NodeRuntime, album: &AlbumId) -> bool {
 }
 
 /// Counts the entries a node holds that it copied from another node.
+/// Entries copied from other nodes, leaving out the records every linked
+/// node describes itself with.
 fn copied_entries(node: &NodeRuntime) -> Result<usize, myko_federation::NodeError> {
+    let description = [
+        myko::entities::node::Node::TYPE_NAME,
+        myko::entities::node::NodePresence::TYPE_NAME,
+        <myko_node::PresenceOf as myko_federation::MykoEdge>::TYPE,
+    ];
     Ok(node
         .node()
         .events_after(None)?
         .into_iter()
         .map(|envelope| match envelope.event {
-            NodeEvent::EntriesCopied { entries, .. } => entries.len(),
+            NodeEvent::EntriesCopied { entries, .. } => entries
+                .iter()
+                .filter(|entry| !description.contains(entry.subject.ty()))
+                .count(),
             _ => 0,
         })
         .sum())

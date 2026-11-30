@@ -1,4 +1,5 @@
-//! Framework-owned live projection of native peer status.
+//! Whether each configured peer answers right now. What a peer is lives in
+//! its `Node`; whether this node copies it lives in its [`Peer`] setting.
 
 #![allow(clippy::expect_used)] // Infallible handler builders rely on validated host wiring.
 
@@ -8,52 +9,42 @@ use std::{
 };
 
 use hyphae::{CellImmutable, CellMap, CellMutable};
+use myko::entities::node::NodeConnection;
 use myko::{
     myko_view, myko_view_item,
     view::{ViewBuildArgs, ViewHandler},
 };
-use myko_federation::{NodeId, ReplicationSelection};
-use myko_iroh::{EndpointId, NativeNodeDescriptor, PeerSupervisor, PeerSyncStatus};
+use myko_federation::NodeId;
+use myko_iroh::{EndpointId, PeerSupervisor, PeerSyncStatus};
 use tokio::sync::watch;
 
-use crate::{ConfiguredPeer, Peer, node_status_capability_id, peer::peer_scope};
+use crate::{ConfiguredPeer, Peer, peer::peer_scope, peer_connections_capability_id};
 
-/// One node identity and its directional replication status.
+/// Whether one configured peer answers. Its id is the peer's key.
 #[myko_view_item]
 #[derive(Eq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct NodeStatus {
+pub struct PeerConnection {
     pub id: Arc<str>,
-    pub source_node: Option<NodeId>,
-    #[cfg_attr(
-        feature = "schema",
-        schemars(schema_with = "myko_iroh::schema::endpoint_id_schema")
-    )]
-    pub endpoint_id: EndpointId,
-    pub local: bool,
-    pub pinned: bool,
-    pub replication_enabled: bool,
-    pub replication_selection: ReplicationSelection,
-    pub connected: bool,
+    pub connection: NodeConnection,
     pub last_error: Option<String>,
 }
 
 #[derive(Clone)]
-pub struct NodeStatusViewState {
-    writer: CellMap<Arc<str>, Arc<NodeStatus>, CellMutable>,
-    nodes: CellMap<Arc<str>, Arc<NodeStatus>, CellImmutable>,
+pub struct PeerConnectionsState {
+    writer: CellMap<Arc<str>, Arc<PeerConnection>, CellMutable>,
+    nodes: CellMap<Arc<str>, Arc<PeerConnection>, CellImmutable>,
 }
 
-impl std::fmt::Debug for NodeStatusViewState {
+impl std::fmt::Debug for PeerConnectionsState {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_struct("NodeStatusViewState")
+            .debug_struct("PeerConnectionsState")
             .finish_non_exhaustive()
     }
 }
 
-impl NodeStatusViewState {
-    pub fn new(nodes: Vec<NodeStatus>) -> Self {
+impl PeerConnectionsState {
+    pub fn new(nodes: Vec<PeerConnection>) -> Self {
         let writer = CellMap::new();
         writer.replace_all(
             nodes
@@ -65,7 +56,7 @@ impl NodeStatusViewState {
         Self { writer, nodes }
     }
 
-    pub fn publish(&self, nodes: Vec<NodeStatus>) {
+    pub fn publish(&self, nodes: Vec<PeerConnection>) {
         self.writer.replace_all(
             nodes
                 .into_iter()
@@ -75,19 +66,19 @@ impl NodeStatusViewState {
     }
 
     pub fn invalidate(&self, reason: impl Into<String>) {
-        tracing::warn!(reason = %reason.into(), "node status projection invalidated");
+        tracing::warn!(reason = %reason.into(), "peer connections invalidated");
         self.writer.replace_all(Vec::new());
     }
 }
 
-/// Live identity and replication state for the local node and configured peers.
-#[myko_view(NodeStatus, item = Peer)]
+/// Whether each configured peer answers right now.
+#[myko_view(PeerConnection, item = Peer)]
 #[derive(Copy, PartialEq, Eq)]
-pub struct NodeStatusView {
+pub struct PeerConnectionsView {
     pub source_node: NodeId,
 }
 
-impl ViewHandler for NodeStatusView {
+impl ViewHandler for PeerConnectionsView {
     fn source_node(&self, _local_node: NodeId) -> Option<NodeId> {
         Some(self.source_node)
     }
@@ -97,7 +88,7 @@ impl ViewHandler for NodeStatusView {
     }
 
     fn required_capabilities(&self) -> Vec<myko_federation::CapabilityId> {
-        vec![node_status_capability_id()]
+        vec![peer_connections_capability_id()]
     }
 
     fn build_cell(
@@ -105,7 +96,7 @@ impl ViewHandler for NodeStatusView {
     ) -> Result<impl myko::view::ViewBuildOutput<Item = Self::Item>, String> {
         Ok(myko::view::LocalView::new(
             context
-                .resource::<NodeStatusViewState>()
+                .resource::<PeerConnectionsState>()
                 .map_err(|error| error.to_string())?
                 .nodes
                 .clone(),
@@ -113,55 +104,42 @@ impl ViewHandler for NodeStatusView {
     }
 }
 
-pub fn project_node_statuses(
-    descriptor: &NativeNodeDescriptor,
+pub fn project_connections(
     peers: &BTreeMap<EndpointId, ConfiguredPeer>,
     statuses: &[PeerSyncStatus],
-) -> Vec<NodeStatus> {
+) -> Vec<PeerConnection> {
     let statuses = statuses
         .iter()
         .map(|status| (status.peer.id, status))
         .collect::<BTreeMap<_, _>>();
-    let mut nodes = vec![NodeStatus {
-        id: Arc::from(descriptor.endpoint.id.to_string()),
-        source_node: Some(descriptor.node_id),
-        endpoint_id: descriptor.endpoint.id,
-        local: true,
-        pinned: true,
-        replication_enabled: false,
-        replication_selection: ReplicationSelection::All,
-        connected: true,
-        last_error: None,
-    }];
-    nodes.extend(peers.values().map(|peer| {
-        let status = statuses.get(&peer.endpoint.id);
-        NodeStatus {
-            id: Arc::from(peer.endpoint.id.to_string()),
-            source_node: peer.source_node,
-            endpoint_id: peer.endpoint.id,
-            local: false,
-            pinned: peer.source_node.is_some(),
-            replication_enabled: peer.replication_enabled,
-            replication_selection: peer.replication_selection.clone(),
-            connected: status.is_some_and(|current| current.connected),
-            last_error: status.and_then(|current| current.last_error.clone()),
-        }
-    }));
-    nodes
+    peers
+        .keys()
+        .map(|endpoint| {
+            let status = statuses.get(endpoint);
+            PeerConnection {
+                id: Arc::from(endpoint.to_string()),
+                connection: if status.is_some_and(|current| current.connected) {
+                    NodeConnection::Connected
+                } else {
+                    NodeConnection::Absent
+                },
+                last_error: status.and_then(|current| current.last_error.clone()),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug)]
-pub struct NodeStatusProjectionGuard {
+pub struct PeerConnectionsGuard {
     stopping: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl NodeStatusProjectionGuard {
+impl PeerConnectionsGuard {
     pub fn start(
-        descriptor: NativeNodeDescriptor,
         peers: Arc<Mutex<BTreeMap<EndpointId, ConfiguredPeer>>>,
         supervisor: Arc<PeerSupervisor>,
-        state: NodeStatusViewState,
+        state: PeerConnectionsState,
     ) -> Self {
         let (stopping, mut stop) = watch::channel(false);
         let mut updates = supervisor.subscribe_statuses();
@@ -183,7 +161,7 @@ impl NodeStatusProjectionGuard {
                         let Ok(statuses) = supervisor.statuses() else {
                             break;
                         };
-                        state.publish(project_node_statuses(&descriptor, &peers, &statuses));
+                        state.publish(project_connections(&peers, &statuses));
                     }
                 }
             }
@@ -202,7 +180,7 @@ impl NodeStatusProjectionGuard {
     }
 }
 
-impl Drop for NodeStatusProjectionGuard {
+impl Drop for PeerConnectionsGuard {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();

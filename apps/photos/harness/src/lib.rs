@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use base64::Engine as _;
 use myko::{
     ApplicationHost, MykoApplication, MykoItem as _,
+    entities::node::{Node, NodeConnection, NodeKey},
     view::{TypedViewCellMap, ViewParams},
 };
 use myko_federation::{
@@ -19,8 +20,8 @@ use myko_federation::{
 };
 use myko_node::{
     ConfigureLanDiscovery, EndpointId, Grant, LanPresence, Link, NativeNodeDescriptor,
-    NearbyNodesView, NodeRuntime, RemoveGrant, Unlink, Unwatch, WalkSyncStatus, Watch, WorkTally,
-    endpoint_principal_id, peer_id,
+    NearbyNodesView, NodeProfile, NodeRuntime, RemoveGrant, RenameNode, Unlink, Unwatch,
+    WalkSyncStatus, Watch, WorkTally, endpoint_principal_id, node_key, peer_id,
 };
 pub use myko_node::{LanDiscoveryStatus, Share, WorkError, WorkPace};
 pub use myko_photos_core as core;
@@ -28,7 +29,7 @@ use myko_photos_core::{
     AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, OriginalParts, OriginalsComplete, Photo,
     PhotoId, RecordThumbnail,
 };
-pub use myko_photos_core::{Capacity, Device, Role};
+pub use myko_photos_core::{Capacity, Device};
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for anything a test waits on across the mesh.
@@ -106,11 +107,10 @@ pub fn parse_address(text: &str) -> Result<NativeNodeDescriptor, String> {
     serde_json::from_slice(&json).map_err(|error| format!("address does not hold a node: {error}"))
 }
 
-/// A node seen through LAN discovery; its descriptor is unverified until linked.
+/// A node seen through LAN discovery, as it describes itself; nothing in it is checked until linked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NearbyNode {
-    pub display_name: String,
-    pub hostname: String,
+    pub node: Node,
     pub descriptor: NativeNodeDescriptor,
 }
 
@@ -136,14 +136,24 @@ pub struct PhotoNode {
 
 impl PhotoNode {
     /// Opens (or reopens) a durable node whose identity, journal, links and watches live in `data_dir`.
+    /// Its own `Node` says how much the device keeps, and `model` when the platform names the machine.
     ///
     /// It serves nothing until it shares something.
     ///
     /// # Errors
     ///
     /// Returns an error if the directory, journal, or endpoint cannot be opened.
-    pub async fn open(device: Device, data_dir: &Path, network: Network) -> Result<Self, String> {
+    pub async fn open(
+        device: Device,
+        model: Option<String>,
+        data_dir: &Path,
+        network: Network,
+    ) -> Result<Self, String> {
         let application = MykoApplication::linked();
+        let profile = NodeProfile {
+            keeping: device.keeping(),
+            model,
+        };
         let policy =
             |_: &_| -> Result<Arc<dyn AccessPolicy>, _> { Ok(Arc::new(DenyAllAccessPolicy)) };
         let node = match network {
@@ -152,6 +162,7 @@ impl PhotoNode {
                     data_dir,
                     RETRY_INTERVAL,
                     application,
+                    profile,
                     policy,
                 )
                 .await
@@ -161,6 +172,7 @@ impl PhotoNode {
                     data_dir,
                     RETRY_INTERVAL,
                     application,
+                    profile,
                     policy,
                 )
                 .await
@@ -408,17 +420,56 @@ impl PhotoNode {
         self.node.walk_statuses().map_err(|error| error.to_string())
     }
 
-    /// Advertises this node on the LAN under `display_name` and starts browsing for others.
+    /// Names this node. Every node that links it shows the new name.
     ///
     /// # Errors
     ///
     /// Returns the command error.
-    pub fn enable_discovery(&self, display_name: String) -> Result<(), String> {
+    pub fn rename(&self, name: String) -> Result<(), String> {
+        self.run(RenameNode { name }).map(drop)
+    }
+
+    /// Advertises this node's own `Node` on the LAN and starts browsing for others.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn enable_discovery(&self) -> Result<(), String> {
         self.run(ConfigureLanDiscovery {
-            display_name,
             presence: LanPresence::Advertised,
         })
         .map(drop)
+    }
+
+    /// The key other nodes know this node by.
+    #[must_use]
+    pub fn key(&self) -> NodeKey {
+        self.node.node_key()
+    }
+
+    /// The `Node` this node holds for `endpoint`: its own, or a copy from a node it links.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn node_record(&self, endpoint: EndpointId) -> Result<Option<Arc<Node>>, String> {
+        Ok(self
+            .node
+            .node()
+            .entities::<Node>()
+            .map_err(|error| error.to_string())?
+            .get_value(&Arc::<str>::from(node_key(endpoint).as_ref())))
+    }
+
+    /// Whether a linked node answers right now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the follower state is poisoned.
+    pub fn connection(&self, endpoint: EndpointId) -> Result<NodeConnection, String> {
+        self.node
+            .node_connection(&node_key(endpoint))
+            .map_err(|error| error.to_string())
     }
 
     /// What LAN discovery on this node is doing, including why it is not running.
@@ -444,13 +495,15 @@ impl PhotoNode {
             .rows(&NearbyNodesView { source_node })?
             .into_iter()
             .map(|row| NearbyNode {
-                display_name: row.node.display_name.clone(),
-                hostname: row.node.hostname.clone(),
+                node: row.node.node.clone(),
                 descriptor: row.node.descriptor.clone(),
             })
             .filter(|node| node.descriptor.endpoint.id != own)
             .collect();
-        nearby.sort_by(|a, b| (&a.display_name, &a.hostname).cmp(&(&b.display_name, &b.hostname)));
+        nearby.sort_by(|a, b| {
+            (&a.node.name, &a.node.hardware.hostname)
+                .cmp(&(&b.node.name, &b.node.hardware.hostname))
+        });
         Ok(nearby)
     }
 
@@ -545,6 +598,7 @@ impl Mesh {
         }
         let node = PhotoNode::open(
             device,
+            None,
             &self.dir.path().join(device.name()),
             Network::Loopback,
         )
@@ -700,7 +754,7 @@ mod tests {
 
     async fn real_address() -> Result<Seen, String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let node = PhotoNode::open(Device::Laptop, dir.path(), Network::Loopback).await?;
+        let node = PhotoNode::open(Device::Laptop, None, dir.path(), Network::Loopback).await?;
         let seen = Seen {
             text: node.address()?,
             descriptor: node.node.descriptor(),

@@ -10,9 +10,12 @@ use std::{
     time::Duration,
 };
 
-use myko::MykoItem as _;
-use myko_federation::{ChangeKind, NodeEvent, NodeId, Subject, entry::EntityRef};
-use myko_node::{WalkLinkState, WorkClaim, WorkOffer, WorkTally};
+use myko::{
+    MykoItem as _,
+    entities::node::{Node, NodePresence},
+};
+use myko_federation::{ChangeKind, MykoEdge as _, NodeEvent, NodeId, Subject, entry::EntityRef};
+use myko_node::{PresenceOf, WalkLinkState, WorkClaim, WorkOffer, WorkTally};
 use myko_photos_harness::{
     Device, Mesh, PhotoNode, Share, WorkError, WorkPace,
     core::{
@@ -74,8 +77,10 @@ fn has_thumbnail(node: &PhotoNode, album: &AlbumId, photo: &PhotoId) -> Result<b
     Ok(listed && !missing)
 }
 
-/// The entries `node` copied from any other node.
+/// The entries `node` copied from any other node, leaving out the records a linked node
+/// describes itself with.
 fn copied_entries(node: &PhotoNode) -> Result<usize, String> {
+    let description = [Node::TYPE_NAME, NodePresence::TYPE_NAME, PresenceOf::TYPE];
     Ok(node
         .node
         .node()
@@ -83,7 +88,10 @@ fn copied_entries(node: &PhotoNode) -> Result<usize, String> {
         .map_err(|error| error.to_string())?
         .into_iter()
         .map(|envelope| match envelope.event {
-            NodeEvent::EntriesCopied { entries, .. } => entries.len(),
+            NodeEvent::EntriesCopied { entries, .. } => entries
+                .iter()
+                .filter(|entry| !description.contains(entry.subject.ty()))
+                .count(),
             _ => 0,
         })
         .sum())
@@ -163,6 +171,46 @@ async fn rule_02_watching_an_album_keeps_a_copy() -> TestResult {
         Ok(caption(node, &album, &beach)?.as_deref() == Some("at the beach"))
     })
     .await?;
+    mesh.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roles_today_the_cast_declares_labels() -> TestResult {
+    let mesh = Mesh::start(&[Phone, HomeBox, Tv]).await?;
+    for device in [HomeBox, Tv] {
+        mesh.link(Phone, device)?;
+    }
+    let phone = mesh.get(Phone)?;
+    eventually("the phone holds the record of each node it links", || {
+        [HomeBox, Tv].into_iter().try_fold(true, |all, device| {
+            Ok(all
+                && phone
+                    .node_record(mesh.get(device)?.node.address().id)?
+                    .is_some())
+        })
+    })
+    .await?;
+    for device in [HomeBox, Tv] {
+        let record = phone
+            .node_record(mesh.get(device)?.node.address().id)?
+            .ok_or("a record went away")?;
+        assert_eq!(
+            record.keeping,
+            device.keeping(),
+            "{device} says how much it keeps"
+        );
+        assert_eq!(
+            record.id,
+            mesh.get(device)?.key(),
+            "{device} is known by its key"
+        );
+    }
+    assert_eq!(
+        mesh.get(Tv)?
+            .node_record(mesh.get(Phone)?.node.address().id)?,
+        None,
+        "the TV links nothing, so it holds no record of the phone"
+    );
     mesh.shutdown().await
 }
 

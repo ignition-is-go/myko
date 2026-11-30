@@ -290,7 +290,7 @@ struct PeersScreen: View {
                     }
                     ForEach(store.nearby, id: \.number) { node in
                         HStack {
-                            Text(node.hostname == "localhost" ? node.name : "\(node.name)@\(node.hostname)")
+                            Text(node.hostname.map { $0 == "localhost" ? node.name : "\(node.name)@\($0)" } ?? node.name)
                             Spacer()
                             Button("Link") { store.link(String(node.number)) }
                                 .buttonStyle(.borderless)
@@ -325,6 +325,12 @@ struct PeerRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("reach-\(device)")
+                if let machine = peer.machine {
+                    Text(machine)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("machine-\(device)")
+                }
             }
             Spacer()
             switch link {
@@ -337,5 +343,20 @@ struct PeerRow: View {
             }
         }
         .buttonStyle(.borderless)
+    }
+}
+
+extension PeerView {
+    /// What the peer's own record says it runs on and keeps, such as "iPad · cached".
+    var machine: String? {
+        let keeps: String? = keeping.map {
+            switch $0 {
+            case .screen: return "screen"
+            case .cached: return "cached"
+            case .archive: return "archive"
+            }
+        }
+        let parts = [model, hostname, keeps].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }

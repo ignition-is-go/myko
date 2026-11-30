@@ -19,7 +19,7 @@ use myko_local::{LocalCommandClient, LocalNodeClient, LocalNodeServer};
 use myko_node::{
     AddPeer, AdvertisedServicesView, ConfirmPairing,
     FederationService, InitiatePairing, IssuePairingInvitation,
-    NativeNodeDescriptor, NodeRuntime, NodeStatus, NodeStatusView, PairingInitiationPhase,
+    NativeNodeDescriptor, NodeRuntime, PeerConnection, PeerConnectionsView, PairingInitiationPhase,
     PairingInitiationReport, PairingInvitation, PairingReceipt, PairingReceiptRow,
     PairingReceiptsView, PairingRedemptionPhase, PairingRedemptionReport, Peer, PeerReport,
     PeersView, RedeemPairingInvitation, RemovePeer, ServiceCapabilityReport, SetPeerReplication,
@@ -44,9 +44,11 @@ fn watch_peers(node: &NodeRuntime) -> Result<myko_federation::LiveCollection<Pee
         .map_err(|error| error.to_string())
 }
 
-fn watch_node_statuses(node: &NodeRuntime) -> Result<myko_federation::LiveCollection<NodeStatus>, String> {
+fn watch_connections(
+    node: &NodeRuntime,
+) -> Result<myko_federation::LiveCollection<PeerConnection>, String> {
     node.application()
-        .watch_view_live(&NodeStatusView {
+        .watch_view_live(&PeerConnectionsView {
             source_node: node.node().node_id(),
         })
         .map_err(|error| error.to_string())
@@ -222,6 +224,7 @@ async fn identity_backed_application_honors_the_startup_barrier() -> Result<(), 
         Duration::from_millis(20),
         identity,
         application,
+        myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
         |_| Ok(Arc::new(AllowAllAccessPolicy)),
     )
     .await
@@ -329,6 +332,7 @@ async fn caller_owned_identity_remains_outside_node_storage() -> Result<(), Stri
             Duration::from_millis(20),
             identity,
             MykoApplication::new(),
+            myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
             |_| Ok(Arc::new(AllowAllAccessPolicy)),
         )
     };
@@ -402,6 +406,7 @@ async fn durable_node_routes_generic_remote_command_lifecycles() -> Result<(), S
         remote_directory.path(),
         retry_interval,
         remote_application,
+        myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
         |_| Ok(Arc::new(remote_policy.clone())),
     )
     .await
@@ -563,6 +568,7 @@ async fn connected_client_places_a_command_on_a_capable_peer() -> Result<(), Str
         remote_directory.path(),
         retry_interval,
         remote_application,
+        myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
         |_| Ok(Arc::new(AllowAllAccessPolicy)),
     )
     .await
@@ -1166,7 +1172,7 @@ async fn restart_restores_identities_peers_and_durable_cursor() -> Result<(), St
         return Err("durable node identity changed across restart".to_owned());
     }
     let reopened_peers = watch_peers(&reopened)?;
-    let reopened_statuses = watch_node_statuses(&reopened)?;
+    let reopened_statuses = watch_connections(&reopened)?;
     let peer_rows = reopened_peers.rows().snapshot();
     let status_rows = reopened_statuses.rows().snapshot();
     if !matches!(
@@ -1178,11 +1184,7 @@ async fn restart_restores_identities_peers_and_durable_cursor() -> Result<(), St
         [peer]
             if peer.endpoint == source_address
                 && peer.source_node == Some(source_descriptor.node_id)
-    ) || status_rows
-        .iter()
-        .filter(|(_, status)| !status.local)
-        .count()
-        != 1
+    ) || status_rows.len() != 1
     {
         return Err("configured peer replication was not restored".to_owned());
     }
@@ -1197,13 +1199,9 @@ async fn restart_restores_identities_peers_and_durable_cursor() -> Result<(), St
         .await
         .map_err(|error| error.to_string())?;
     let remaining_peers = watch_peers(&after_removal)?;
-    let remaining_statuses = watch_node_statuses(&after_removal)?;
+    let remaining_statuses = watch_connections(&after_removal)?;
     if !remaining_peers.rows().snapshot().is_empty()
-        || remaining_statuses
-            .rows()
-            .snapshot()
-            .iter()
-            .any(|(_, status)| !status.local)
+        || !remaining_statuses.rows().snapshot().is_empty()
     {
         return Err("removed peer returned after restart".to_owned());
     }
@@ -1244,7 +1242,7 @@ async fn pinned_peer_rejects_an_endpoint_serving_another_myko_history() -> Resul
     let target = open_loopback_allow(target_directory.path(), retry_interval)
         .await
         .map_err(|error| error.to_string())?;
-    let status_view = watch_node_statuses(&target)?;
+    let status_view = watch_connections(&target)?;
     let _peer = add_pinned_peer(
         &target,
         NativeNodeDescriptor::new(expected_source, source_address.clone()),
@@ -1255,7 +1253,7 @@ async fn pinned_peer_rejects_an_endpoint_serving_another_myko_history() -> Resul
         loop {
             let statuses = status_view.rows().snapshot();
             if statuses.iter().any(|(_, status)| {
-                status.source_node == Some(expected_source)
+                status.id.as_ref() == source_address.id.to_string()
                     && status.last_error.as_deref().is_some_and(|error| {
                         error.contains("advertised Myko source") && error.contains("expected")
                     })

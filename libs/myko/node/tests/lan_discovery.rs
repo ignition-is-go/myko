@@ -1,10 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
-use myko::MykoApplication;
+use myko::{MykoApplication, entities::node::KeepingRole};
 use myko_federation::{AccessPolicy, DenyAllAccessPolicy};
 use myko_node::{
     ConfigureLanDiscovery, LanDiscoverySetting, LanDiscoveryStatus, LanPresence, NearbyNodesView,
-    NodeRuntime,
+    NodeProfile, NodeRuntime,
 };
 
 /// Opens a node the way an application that serves nothing does: every
@@ -14,6 +14,7 @@ async fn open_serving_nothing(data_dir: &std::path::Path) -> Result<NodeRuntime,
         data_dir,
         Duration::from_millis(20),
         MykoApplication::linked(),
+        NodeProfile::new(KeepingRole::Cached),
         |_: &_| -> Result<Arc<dyn AccessPolicy>, _> { Ok(Arc::new(DenyAllAccessPolicy)) },
     )
     .await
@@ -38,11 +39,10 @@ async fn a_node_that_serves_nothing_can_still_configure_lan_discovery() -> Resul
     let configured = node
         .application()
         .exec_command(ConfigureLanDiscovery {
-            display_name: "desk".to_owned(),
             presence: LanPresence::Hidden,
         })
         .map_err(|error| error.to_string())?;
-    if configured.display_name != "desk" || configured.presence != LanPresence::Hidden {
+    if configured.presence != LanPresence::Hidden {
         return Err(format!("unexpected setting: {configured:?}"));
     }
     if held_setting(&node)?.as_ref() != Some(&configured) {
@@ -77,6 +77,32 @@ async fn a_loopback_node_says_why_it_does_not_advertise() -> Result<(), String> 
     node.shutdown().await.map_err(|error| error.to_string())?;
     if status != LanDiscoveryStatus::LoopbackOnly {
         return Err(format!("loopback node reported {status:?}"));
+    }
+    Ok(())
+}
+
+/// The setting as the build before nodes described themselves saved it.
+#[derive(serde::Serialize)]
+struct PreviousLanDiscoverySetting {
+    id: String,
+    display_name: String,
+    hostname: String,
+    presence: LanPresence,
+}
+
+#[test]
+fn a_setting_saved_by_the_previous_build_keeps_whether_it_advertises() -> Result<(), String> {
+    let saved = serde_json::to_vec(&PreviousLanDiscoverySetting {
+        id: "previous".to_owned(),
+        display_name: "home-box".to_owned(),
+        hostname: "desk.local".to_owned(),
+        presence: LanPresence::Hidden,
+    })
+    .map_err(|error| error.to_string())?;
+    let read: LanDiscoverySetting =
+        serde_json::from_slice(&saved).map_err(|error| error.to_string())?;
+    if read.presence != LanPresence::Hidden {
+        return Err(format!("the previous setting read as {read:?}"));
     }
     Ok(())
 }

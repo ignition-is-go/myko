@@ -28,6 +28,7 @@ async fn open_node(path: &std::path::Path) -> Result<myko_node::NodeRuntime, Box
                     .service::<NativeService>()
                     .build(),
             )?,
+            myko_node::NodeProfile::new(myko::entities::node::KeepingRole::Cached),
             |_| Ok(Arc::new(AllowAllAccessPolicy)),
         )
         .await?,

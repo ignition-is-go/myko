@@ -11,7 +11,7 @@ use myko_photos::{
     app::{App, MeshDir, Reach, Reply, Watching},
     command::{Command, PeerName, PhotoSource},
 };
-use myko_photos_core::{AlbumId, Device};
+use myko_photos_core::{AlbumId, Device, KeepingRole};
 use myko_photos_harness::{Network, Share};
 
 uniffi::setup_scaffolding!();
@@ -99,12 +99,33 @@ impl From<NetworkMode> for Network {
     }
 }
 
+/// How much of what it watches a node keeps, as its own record says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NodeKeeping {
+    Screen,
+    Cached,
+    Archive,
+}
+
+impl From<KeepingRole> for NodeKeeping {
+    fn from(keeping: KeepingRole) -> Self {
+        match keeping {
+            KeepingRole::Screen => Self::Screen,
+            KeepingRole::Cached => Self::Cached,
+            KeepingRole::Archive => Self::Archive,
+        }
+    }
+}
+
+/// A node advertising on the LAN, as it describes itself.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NearbyView {
     /// What `link` takes for it: the position in this list, from 1.
     pub number: u32,
     pub name: String,
-    pub hostname: String,
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    pub keeping: NodeKeeping,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -138,7 +159,11 @@ pub struct OfferedView {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PeerView {
+    /// The name the node gave itself, or its short id until its record arrives.
     pub name: String,
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    pub keeping: Option<NodeKeeping>,
     /// The short endpoint id; `unlink` and `share` take it.
     pub short_id: String,
     pub reach: PeerReach,
@@ -173,7 +198,7 @@ pub struct PhoneNode {
 #[uniffi::export]
 impl PhoneNode {
     /// Opens (or reopens) the phone's node under `mesh_dir`; `add next` takes photos from `photos_dir`.
-    /// Other nodes on the LAN see this device as `label`.
+    /// The node names itself `label`, and its record says it runs on `model`.
     ///
     /// # Errors
     ///
@@ -184,6 +209,7 @@ impl PhoneNode {
         photos_dir: String,
         network: NetworkMode,
         label: String,
+        model: Option<String>,
     ) -> Result<Arc<Self>, PhotosError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -191,6 +217,7 @@ impl PhoneNode {
             .map_err(|error| error.to_string())?;
         let app = runtime.block_on(App::open(
             Device::Phone,
+            model,
             MeshDir::new(mesh_dir),
             PathBuf::from(photos_dir),
             network.into(),
@@ -276,6 +303,9 @@ impl PhoneNode {
                     .into_iter()
                     .map(|peer| PeerView {
                         name: peer.name,
+                        hostname: peer.hostname,
+                        model: peer.model,
+                        keeping: peer.keeping.map(NodeKeeping::from),
                         short_id: peer.short,
                         reach: peer.reach.into(),
                     })
@@ -366,10 +396,12 @@ impl PhoneNode {
                 .nearby()?
                 .into_iter()
                 .zip(1_u32..)
-                .map(|(node, number)| NearbyView {
+                .map(|(nearby, number)| NearbyView {
                     number,
-                    name: node.display_name,
-                    hostname: node.hostname,
+                    name: nearby.node.name,
+                    hostname: nearby.node.hardware.hostname,
+                    model: nearby.node.hardware.model,
+                    keeping: nearby.node.keeping.into(),
                 })
                 .collect())
         })
@@ -462,6 +494,7 @@ mod tests {
                 photos.clone(),
                 NetworkMode::Loopback,
                 device.to_owned(),
+                Some("test machine".to_owned()),
             )
         };
         let phone = open("phone")?;
@@ -494,6 +527,14 @@ mod tests {
             Ok(!phone.snapshot()?.offered.is_empty())
         })?;
         let offered = phone.snapshot()?.offered;
+        eventually("the phone shows the laptop as it describes itself", || {
+            Ok(phone.snapshot()?.peers.iter().any(|peer| {
+                peer.name == "laptop"
+                    && peer.model.as_deref() == Some("test machine")
+                    && peer.keeping == Some(NodeKeeping::Cached)
+                    && peer.hostname.is_some()
+            }))
+        })?;
         phone.watch(&holiday)?;
         eventually("the laptop's photo reaches the phone", || {
             Ok(phone
@@ -575,6 +616,7 @@ mod tests {
             dir.path().join("photos").display().to_string(),
             NetworkMode::Loopback,
             "phone".to_owned(),
+            None,
         );
         assert!(phone.is_ok(), "{:?}", phone.as_ref().err());
         let Ok(phone) = phone else { return };

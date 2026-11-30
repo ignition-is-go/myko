@@ -357,7 +357,11 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
                 " · screen stand-in: shows what it watches, temporary copy deleted on quit"
                     .to_owned()
             } else {
-                format!(" · role {:?} (label only) · {thumbs}", view.device.role()).to_lowercase()
+                format!(
+                    " · keeps {:?} (label only) · {thumbs}",
+                    view.device.keeping()
+                )
+                .to_lowercase()
             }),
         ])),
         header,
@@ -413,7 +417,14 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
     let peers: Vec<ListItem<'_>> = snapshot
         .peers
         .iter()
-        .map(|peer| ListItem::new(format!("{} {}", peer.name, peer.reach)))
+        .map(|peer| {
+            let on = peer
+                .hostname
+                .as_ref()
+                .map(|hostname| format!("@{hostname}"))
+                .unwrap_or_default();
+            ListItem::new(format!("{}{on} {}", peer.name, peer.reach))
+        })
         .collect();
     let mut peer_state =
         ListState::default().with_selected((!peers.is_empty()).then_some(view.peer));

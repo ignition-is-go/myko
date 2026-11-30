@@ -66,6 +66,9 @@ final class PhoneNodeUITests: XCTestCase {
         shoot(app, "02-peers-before-link")
         link.tap()
         XCTAssertTrue(app.buttons["unlink-laptop"].firstMatch.waitForExistence(timeout: 20))
+        let machine = app.staticTexts["machine-laptop"].firstMatch
+        XCTAssertTrue(machine.waitForExistence(timeout: 20), "the laptop's own record should reach the phone")
+        XCTAssertTrue(machine.label.hasSuffix("cached"), "the laptop says how much it keeps: \(machine.label)")
         shoot(app, "03-linked-laptop")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 

@@ -153,7 +153,7 @@ fn observe_event(
                 tracing::debug!(
                     node_id = %advertisement.descriptor.node_id,
                     endpoint_id = %advertisement.descriptor.endpoint.id,
-                    display_name = %advertisement.display_name,
+                    name = %advertisement.node.name,
                     "discovered LAN node"
                 );
                 publish_roster(roster, updates);

@@ -63,7 +63,7 @@ fn misses(node: &PhotoNode) -> Result<Misses, String> {
 
 async fn open() -> Result<(PhotoNode, tempfile::TempDir), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let node = PhotoNode::open(Device::Laptop, dir.path(), Network::Loopback).await?;
+    let node = PhotoNode::open(Device::Laptop, None, dir.path(), Network::Loopback).await?;
     Ok((node, dir))
 }
 

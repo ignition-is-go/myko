@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use hyphae::{CellImmutable, CellMap, CellMutable};
 use myko::{
-    CommandContext, CommandError, CommandHandler, myko_command, myko_item, myko_view,
-    myko_view_item,
+    CommandContext, CommandError, CommandHandler,
+    entities::node::Node,
+    myko_command, myko_item, myko_view, myko_view_item,
     view::{ViewBuildArgs, ViewHandler},
 };
 use myko_discovery::{DiscoveredNode, LanAdvertisement, LanDiscovery};
@@ -34,37 +35,28 @@ pub enum LanPresence {
     Hidden,
 }
 
-/// How this node shows itself on its LAN. A setting of this node alone: no
-/// edge leads to it, so no walk from anything else reaches it.
+/// Whether this node shows itself on its LAN. A setting of this node alone:
+/// no edge leads to it, so no walk from anything else reaches it. What it
+/// shows is its own [`Node`].
 #[myko_item(filters = false, deletes = false)]
 #[derive(Eq)]
 pub struct LanDiscoverySetting {
-    pub display_name: String,
-    pub hostname: String,
     pub presence: LanPresence,
 }
 
-/// Changes how this node advertises itself and discovers others on its LAN.
+/// Changes whether this node advertises itself and discovers others on its
+/// LAN.
 #[myko_command(LanDiscoverySetting)]
 pub struct ConfigureLanDiscovery {
-    pub display_name: String,
     pub presence: LanPresence,
 }
 
 impl CommandHandler for ConfigureLanDiscovery {
     fn execute(self, context: CommandContext) -> Result<LanDiscoverySetting, CommandError> {
-        let display_name = self.display_name.trim().to_owned();
-        if display_name.is_empty() {
-            return Err(CommandError::reject(
-                "LAN discovery display name must not be empty",
-            ));
-        }
         settle(
             &context,
             LanDiscoverySetting {
                 id: LanDiscoverySettingId::from(context.node_id().to_string()),
-                display_name,
-                hostname: myko_discovery::machine_hostname(),
                 presence: self.presence,
             },
         )
@@ -197,8 +189,15 @@ impl DiscoverySupervisor {
         let settings = node
             .entities::<LanDiscoverySetting>()
             .map_err(|error| error.to_string())?;
+        let nodes = node.entities::<Node>().map_err(|error| error.to_string())?;
         let (stopping, stop) = watch::channel(false);
-        let task = tokio::spawn(run_discovery(descriptor, state, settings, network, stop));
+        let task = tokio::spawn(run_discovery(
+            descriptor,
+            state,
+            Settings { settings, nodes },
+            network,
+            stop,
+        ));
         Ok(Self {
             stopping,
             task: Some(task),
@@ -232,13 +231,24 @@ pub enum DiscoveryNetwork {
     LoopbackOnly,
 }
 
+/// What decides what this node advertises: its setting and its own `Node`.
+struct Settings {
+    settings: CellMap<Arc<str>, Arc<LanDiscoverySetting>, CellImmutable>,
+    nodes: CellMap<Arc<str>, Arc<Node>, CellImmutable>,
+}
+
+/// What discovery acts on: the setting, and the node it advertises once the
+/// node has described itself.
+type Wanted = (Option<LanDiscoverySetting>, Option<Node>);
+
 async fn run_discovery(
     descriptor: NativeNodeDescriptor,
     state: DiscoveryViewState,
-    settings: CellMap<Arc<str>, Arc<LanDiscoverySetting>, CellImmutable>,
+    Settings { settings, nodes }: Settings,
     network: DiscoveryNetwork,
     mut stopping: watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let own: Arc<str> = Arc::from(crate::describe::node_key(descriptor.endpoint.id).as_ref());
     let (change_sender, mut change_receiver) = mpsc::channel(1);
     change_sender
         .try_send(())
@@ -247,7 +257,11 @@ async fn run_discovery(
     let changes_guard = settings.subscribe_diffs(move |_| {
         let _sent = updates.try_send(());
     });
-    let mut current: Option<Option<LanDiscoverySetting>> = None;
+    let updates = change_sender.clone();
+    let node_guard = nodes.subscribe_diffs(move |_| {
+        let _sent = updates.try_send(());
+    });
+    let mut current: Option<Wanted> = None;
     let mut discovery: Option<LanDiscovery> = None;
     let mut discovery_updates = None;
     loop {
@@ -259,11 +273,14 @@ async fn run_discovery(
             }
             update = change_receiver.recv() => {
                 update.ok_or_else(|| "LAN discovery settings subscription closed".to_owned())?;
-                let next = settings
-                    .snapshot()
-                    .into_iter()
-                    .next()
-                    .map(|(_, setting)| setting.as_ref().clone());
+                let next: Wanted = (
+                    settings
+                        .snapshot()
+                        .into_iter()
+                        .next()
+                        .map(|(_, setting)| setting.as_ref().clone()),
+                    nodes.get_value(&own).map(|node| node.as_ref().clone()),
+                );
                 if current.as_ref() == Some(&next) {
                     continue;
                 }
@@ -276,15 +293,18 @@ async fn run_discovery(
                     state.publish(Vec::new());
                 }
                 let status = match (&next, network) {
-                    (None, _) => LanDiscoveryStatus::Hidden,
-                    (Some(setting), _) if setting.presence == LanPresence::Hidden => {
+                    ((None, _), _) => LanDiscoveryStatus::Hidden,
+                    ((Some(setting), _), _) if setting.presence == LanPresence::Hidden => {
                         LanDiscoveryStatus::Hidden
                     }
-                    (Some(_), DiscoveryNetwork::LoopbackOnly) => LanDiscoveryStatus::LoopbackOnly,
-                    (Some(setting), DiscoveryNetwork::Reachable) => {
+                    ((Some(_), _), DiscoveryNetwork::LoopbackOnly) => {
+                        LanDiscoveryStatus::LoopbackOnly
+                    }
+                    ((Some(_), None), DiscoveryNetwork::Reachable) => LanDiscoveryStatus::Settling,
+                    ((Some(_), Some(node)), DiscoveryNetwork::Reachable) => {
                         match LanDiscovery::start(LanAdvertisement::full_node(
                             descriptor.clone(),
-                            setting.display_name.clone(),
+                            node.clone(),
                         )) {
                             Ok(running) => {
                                 state.publish(running.snapshot());
@@ -313,8 +333,8 @@ async fn run_discovery(
     if let Some(running) = discovery {
         running.shutdown().await;
     }
-    drop(changes_guard);
-    drop(settings);
+    drop((changes_guard, node_guard));
+    drop((settings, nodes));
     Ok(())
 }
 
@@ -333,14 +353,16 @@ mod tests {
     use myko_discovery::{ParticipantCapabilities, ParticipantKind};
     use myko_iroh::{EndpointAddr, SecretKey};
 
-    fn discovered_node(node_id: NodeId, display_name: &str) -> DiscoveredNode {
+    fn discovered_node(node_id: NodeId, name: &str) -> DiscoveredNode {
+        let key = SecretKey::generate().public();
         DiscoveredNode {
-            descriptor: NativeNodeDescriptor::new(
-                node_id,
-                EndpointAddr::new(SecretKey::generate().public()),
+            descriptor: NativeNodeDescriptor::new(node_id, EndpointAddr::new(key)),
+            node: Node::new(
+                key.to_string(),
+                name,
+                myko::entities::node::KeepingRole::Cached,
+                myko::entities::node::WriteRole::Commit,
             ),
-            display_name: display_name.to_owned(),
-            hostname: "test-host".to_owned(),
             kind: ParticipantKind::FullNode,
             capabilities: ParticipantCapabilities::full_node(),
             reachable: true,

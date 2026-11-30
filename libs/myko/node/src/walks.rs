@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use myko::entities::node::{NodeConnection, NodeKey};
 use myko::{CommandContext, CommandError, CommandHandler, TypeName, myko_command, myko_item};
 use myko_federation::{
     EdgeDeclaration, EdgePreset, EndType, EntityStore, LogPosition, NodeHandle, NodeId,
@@ -22,13 +23,18 @@ use myko_federation::{
     entry::{Change, EdgeRef, EntityRef},
 };
 use myko_iroh::{
-    EndpointAddr, EndpointId, IrohReplicator, NativePeerReference, WalkSync, WalkSyncStatus,
+    EndpointAddr, EndpointId, IrohReplicator, NativePeerReference, WalkLinkState, WalkSync,
+    WalkSyncStatus,
 };
 use myko_items::{MykoItem, walk::Follow};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Notify, task::JoinHandle};
 
-use crate::{NodeError, PeerId, peer_id};
+use crate::{
+    NodeError, PeerId,
+    describe::{description, node_key},
+    peer_id,
+};
 
 /// A walk this node keeps a copy of.
 #[myko_item(filters = false, deletes = false)]
@@ -378,6 +384,28 @@ impl WalkGate for EntityGrants {
     }
 }
 
+/// Serves this node's own description to whoever asks, and every other walk
+/// as the grants this node holds decide.
+pub struct NodeGate {
+    pub description: Walk,
+    pub grants: EntityGrants,
+}
+
+impl WalkGate for NodeGate {
+    fn access(&self, caller: &PrincipalId, walk: &Walk, held: &EntityStore) -> WalkAccess {
+        if *walk == self.description {
+            // NOTE(ts): any caller that can dial this node learns what it
+            // would also learn from its LAN advertisement, plus the presence.
+            // Until a slip names a principal, there is nobody narrower to
+            // serve it to.
+            return WalkAccess::Granted {
+                since: LogPosition::FIRST,
+            };
+        }
+        self.grants.access(caller, walk, held)
+    }
+}
+
 type Followers = BTreeMap<(EndpointId, Walk), (EndpointAddr, WalkSync)>;
 
 /// Keeps one follower running for every watched walk on every linked peer.
@@ -421,6 +449,10 @@ impl WalkSupervisor {
                 changed.notified().await;
                 let mut wanted = BTreeMap::new();
                 for (_, link) in links.snapshot() {
+                    wanted.insert(
+                        (link.endpoint.id, description(&node_key(link.endpoint.id))),
+                        link.endpoint.clone(),
+                    );
                     for (_, watch) in watches.snapshot() {
                         wanted.insert(
                             (link.endpoint.id, watch.walk.clone()),
@@ -441,10 +473,28 @@ impl WalkSupervisor {
         })
     }
 
+    /// Whether the walk this node follows for a linked node's own record is
+    /// open right now.
+    pub fn connection(&self, key: &NodeKey) -> Result<NodeConnection, NodeError> {
+        let Ok(endpoint) = key.as_ref().parse::<EndpointId>() else {
+            return Ok(NodeConnection::Absent);
+        };
+        let link = locked(&self.followers)?
+            .get(&(endpoint, description(key)))
+            .map(|(_, follower)| follower.status().link);
+        Ok(match link {
+            Some(WalkLinkState::Following) => NodeConnection::Connected,
+            Some(WalkLinkState::Away) | None => NodeConnection::Absent,
+        })
+    }
+
+    /// Every watched walk followed on every linked peer. The walks that copy
+    /// linked nodes' own records are left out: see [`Self::connection`].
     pub fn statuses(&self) -> Result<Vec<WalkSyncStatus>, NodeError> {
         Ok(locked(&self.followers)?
-            .values()
-            .map(|(_, follower)| follower.status())
+            .iter()
+            .filter(|((peer, walk), _)| *walk != description(&node_key(*peer)))
+            .map(|(_, (_, follower))| follower.status())
             .collect())
     }
 

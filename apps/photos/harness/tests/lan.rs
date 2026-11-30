@@ -11,14 +11,22 @@ async fn a_lan_node_links_a_nearby_one_and_watches_its_album() -> Result<(), Str
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let laptop = PhotoNode::open(
         Device::Laptop,
+        Some("ThinkPad".to_owned()),
         &directory.path().join("laptop"),
         Network::Lan,
     )
     .await?;
-    let phone =
-        PhotoNode::open(Device::Phone, &directory.path().join("phone"), Network::Lan).await?;
-    laptop.enable_discovery("laptop-on-the-lan".to_owned())?;
-    phone.enable_discovery("phone-on-the-lan".to_owned())?;
+    let phone = PhotoNode::open(
+        Device::Phone,
+        Some("iPhone".to_owned()),
+        &directory.path().join("phone"),
+        Network::Lan,
+    )
+    .await?;
+    laptop.rename("laptop-on-the-lan".to_owned())?;
+    phone.rename("phone-on-the-lan".to_owned())?;
+    laptop.enable_discovery()?;
+    phone.enable_discovery()?;
     for node in [&laptop, &phone] {
         eventually("discovery has started", || {
             match node.discovery_status()? {
@@ -38,14 +46,16 @@ async fn a_lan_node_links_a_nearby_one_and_watches_its_album() -> Result<(), Str
         Ok(phone
             .nearby()?
             .iter()
-            .any(|node| node.display_name == "laptop-on-the-lan"))
+            .any(|node| node.node.name == "laptop-on-the-lan"))
     })
     .await?;
     let seen = phone
         .nearby()?
         .into_iter()
-        .find(|node| node.display_name == "laptop-on-the-lan")
+        .find(|node| node.node.name == "laptop-on-the-lan")
         .ok_or("the laptop left the nearby list")?;
+    assert_eq!(seen.node.hardware.model.as_deref(), Some("ThinkPad"));
+    assert_eq!(seen.node.keeping, Device::Laptop.keeping());
     phone.link(seen.descriptor)?;
     phone.watch(&album)?;
 

@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use myko::entities::node::Node;
 use myko_federation::NodeId;
 use myko_iroh::{EndpointId, NativeNodeDescriptor};
 use serde::{Deserialize, Serialize};
@@ -25,7 +26,7 @@ mod portable;
 
 /// DNS-SD service type used for nearby Myko node advertisements on every platform.
 pub const MYKO_BONJOUR_SERVICE_TYPE: &str = "_myko-node._udp";
-const LAN_DISCOVERY_PROTOCOL_VERSION: u16 = 1;
+const LAN_DISCOVERY_PROTOCOL_VERSION: u16 = 2;
 const DEFAULT_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
 const DEFAULT_EXPIRY: Duration = Duration::from_secs(12);
 
@@ -88,9 +89,8 @@ impl ParticipantCapabilities {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredNode {
     pub descriptor: NativeNodeDescriptor,
-    pub display_name: String,
-    #[serde(default)]
-    pub hostname: String,
+    /// The node as it describes itself. Nothing checks it.
+    pub node: Node,
     pub kind: ParticipantKind,
     pub capabilities: ParticipantCapabilities,
     pub reachable: bool,
@@ -115,9 +115,7 @@ impl DiscoveredNode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanAdvertisement {
     pub descriptor: NativeNodeDescriptor,
-    pub display_name: String,
-    #[serde(default)]
-    pub hostname: String,
+    pub node: Node,
     pub kind: ParticipantKind,
     pub capabilities: ParticipantCapabilities,
 }
@@ -125,11 +123,10 @@ pub struct LanAdvertisement {
 impl LanAdvertisement {
     /// Creates the safe advertisement shape for a normal daemon.
     #[must_use]
-    pub fn full_node(descriptor: NativeNodeDescriptor, display_name: impl Into<String>) -> Self {
+    pub fn full_node(descriptor: NativeNodeDescriptor, node: Node) -> Self {
         Self {
             descriptor,
-            display_name: display_name.into(),
-            hostname: machine_hostname(),
+            node,
             kind: ParticipantKind::FullNode,
             capabilities: ParticipantCapabilities::full_node(),
         }
@@ -138,8 +135,7 @@ impl LanAdvertisement {
     fn discovered(&self) -> DiscoveredNode {
         DiscoveredNode {
             descriptor: self.descriptor.clone(),
-            display_name: self.display_name.clone(),
-            hostname: self.hostname.clone(),
+            node: self.node.clone(),
             kind: self.kind,
             capabilities: self.capabilities.clone(),
             reachable: true,
@@ -237,7 +233,7 @@ impl LanDiscovery {
         tracing::info!(
             node_id = %advertisement.descriptor.node_id,
             endpoint_id = %advertisement.descriptor.endpoint.id,
-            display_name = %advertisement.display_name,
+            name = %advertisement.node.name,
             participant_kind = ?advertisement.kind,
             "starting Myko LAN discovery"
         );
@@ -294,6 +290,21 @@ impl LanDiscovery {
     }
 }
 
+/// An advertisement for a fresh key, under `name`.
+#[cfg(test)]
+pub(crate) fn test_advertisement(name: &str) -> LanAdvertisement {
+    let key = myko_iroh::SecretKey::generate().public();
+    LanAdvertisement::full_node(
+        NativeNodeDescriptor::new(NodeId::new(), myko_iroh::EndpointAddr::new(key)),
+        Node::new(
+            key.to_string(),
+            name,
+            myko::entities::node::KeepingRole::Cached,
+            myko::entities::node::WriteRole::Commit,
+        ),
+    )
+}
+
 fn publish_roster(roster: &Mutex<LanRoster>, updates: &watch::Sender<Vec<DiscoveredNode>>) {
     let snapshot = roster
         .lock()
@@ -311,17 +322,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovery_preserves_hostname_separately_from_display_name() {
-        let descriptor = NativeNodeDescriptor::new(
-            NodeId::new(),
-            myko_iroh::EndpointAddr::new(myko_iroh::SecretKey::generate().public()),
+    fn discovery_shows_the_node_as_it_describes_itself() {
+        let key = myko_iroh::SecretKey::generate().public();
+        let descriptor =
+            NativeNodeDescriptor::new(NodeId::new(), myko_iroh::EndpointAddr::new(key));
+        let mut node = Node::new(
+            key.to_string(),
+            "Workshop",
+            myko::entities::node::KeepingRole::Archive,
+            myko::entities::node::WriteRole::Commit,
         );
-        let mut advertisement = LanAdvertisement::full_node(descriptor, "Workshop");
-        assert_eq!(advertisement.hostname, machine_hostname());
-        advertisement.hostname = "workstation.local".to_owned();
-        let discovered = advertisement.discovered();
-        assert_eq!(discovered.display_name, "Workshop");
-        assert_eq!(discovered.hostname, "workstation.local");
+        node.hardware.hostname = Some("workstation.local".to_owned());
+        let discovered = LanAdvertisement::full_node(descriptor, node.clone()).discovered();
+        assert_eq!(discovered.node, node);
     }
 
     #[test]
@@ -336,22 +349,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a live multicast-capable local network"]
     async fn native_apple_and_portable_dns_sd_interoperate() -> Result<(), String> {
-        use myko_iroh::{EndpointAddr, NativeNodeDescriptor, SecretKey};
-
-        let native_advertisement = LanAdvertisement::full_node(
-            NativeNodeDescriptor::new(
-                NodeId::new(),
-                EndpointAddr::new(SecretKey::generate().public()),
-            ),
-            "Native Bonjour test node",
-        );
-        let portable_advertisement = LanAdvertisement::full_node(
-            NativeNodeDescriptor::new(
-                NodeId::new(),
-                EndpointAddr::new(SecretKey::generate().public()),
-            ),
-            "Portable DNS-SD test node",
-        );
+        let native_advertisement = test_advertisement("Native Bonjour test node");
+        let portable_advertisement = test_advertisement("Portable DNS-SD test node");
         let native = apple::start(
             &native_advertisement,
             Duration::from_secs(1),

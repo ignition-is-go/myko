@@ -8,12 +8,16 @@ use std::{
     time::Duration,
 };
 
-use myko::{MykoItem as _, view::TypedViewCellMap};
+use myko::{
+    MykoItem as _,
+    entities::node::{KeepingRole, NodeConnection},
+    view::TypedViewCellMap,
+};
 use myko_federation::{PrincipalId, Walk, entry::EntityRef};
 use myko_node::{EndpointId, Grant, NativeNodeDescriptor, Unwatch, Watch, endpoint_principal_id};
 use myko_photos_core::{
     AddPhoto, AlbumId, AlbumListing, AlbumPhoto, Albums, Device, Favorite, OriginalStatus,
-    OriginalsComplete, PhotoId, PhotosInAlbum, PlaceInAlbum, Role, SetCaption, SetFavorite, Shelf,
+    OriginalsComplete, PhotoId, PhotosInAlbum, PlaceInAlbum, SetCaption, SetFavorite, Shelf,
     ShelfListing, ShelveAlbum, Shelves, ThumbnailBytes, Thumbnails, UnshelveAlbum, shelf_id,
 };
 use myko_photos_harness::{LanDiscoveryStatus, Network, PhotoNode, Share, WorkError, WorkPace};
@@ -191,8 +195,12 @@ pub struct OfferedRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRow {
-    /// The device whose `.peer` file names this endpoint, its LAN name, or its short id.
+    /// The name the node gave itself, or its short id until its record arrives.
     pub name: String,
+    /// The machine it runs on and how much it keeps, once its record arrives.
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    pub keeping: Option<KeepingRole>,
     /// The short endpoint id, which `unlink` and `share` also take.
     pub short: String,
     pub reach: Reach,
@@ -267,14 +275,16 @@ pub struct App {
 }
 
 impl App {
-    /// Opens the device's node under the mesh dir, publishes its descriptor, starts its thumbnail
-    /// work, and re-points remembered links.
+    /// Opens the device's node under the mesh dir, names it `label`, publishes its descriptor,
+    /// starts its thumbnail work, and re-points remembered links. `model` is what the platform
+    /// calls the machine, when it says.
     ///
     /// # Errors
     ///
     /// Returns an error if the node cannot be opened or its descriptor cannot be written.
     pub async fn open(
         device: Device,
+        model: Option<String>,
         mesh: MeshDir,
         photos_dir: PathBuf,
         network: Network,
@@ -286,10 +296,11 @@ impl App {
         if device == Device::Tv {
             Self::forget_copy(&mesh)?;
         }
-        let node = PhotoNode::open(device, &mesh.node_dir(device), network).await?;
+        let node = PhotoNode::open(device, model, &mesh.node_dir(device), network).await?;
         mesh.publish(device, &node.node.descriptor())?;
+        node.rename(label)?;
         if network == Network::Lan {
-            node.enable_discovery(label)?;
+            node.enable_discovery()?;
         }
         if let Thumbnailing::Offers { .. } = Thumbnailing::of(device) {
             // NOTE(ts): the work runner hands over only the photo, so the original's bytes come
@@ -349,7 +360,7 @@ impl App {
                 | Command::Share { .. }
                 | Command::Unshare { .. }
         );
-        if self.device.role() == Role::Screen && saves {
+        if self.device.keeping() == KeepingRole::Screen && saves {
             return Err(
                 "the tv only shows albums it watches; it saves and shares nothing".to_owned(),
             );
@@ -424,33 +435,12 @@ impl App {
             .collect()
     }
 
+    /// The name a linked node gave itself, or its short id until its record arrives.
     fn peer_name(&self, endpoint: EndpointId) -> String {
-        let published = self
-            .mesh
-            .published(self.device)
-            .into_iter()
-            .find(|&device| {
-                self.mesh
-                    .descriptor(device)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|descriptor| descriptor.endpoint.id == endpoint)
-            });
-        if let Some(device) = published {
-            return device.to_string();
-        }
-        self.node
-            .nearby()
-            .ok()
-            .and_then(|nearby| {
-                nearby
-                    .into_iter()
-                    .find(|node| node.descriptor.endpoint.id == endpoint)
-            })
-            .map_or_else(
-                || endpoint.fmt_short().to_string(),
-                |node| node.display_name,
-            )
+        self.node.node_record(endpoint).ok().flatten().map_or_else(
+            || endpoint.fmt_short().to_string(),
+            |node| node.name.clone(),
+        )
     }
 
     fn album_photos(&self, album: &AlbumId) -> Result<Vec<Arc<AlbumPhoto>>, String> {
@@ -543,25 +533,23 @@ impl App {
             .collect();
         offered.sort_by(|a, b| (&a.title, &a.album).cmp(&(&b.title, &b.album)));
 
-        let following: BTreeSet<EndpointId> = self
-            .node
-            .follows()?
-            .into_iter()
-            .filter(|status| status.link == myko_node::WalkLinkState::Following)
-            .map(|status| status.peer.id)
-            .collect();
-        let mut peers: Vec<PeerRow> = linked
-            .into_iter()
-            .map(|endpoint| PeerRow {
+        let mut peers = Vec::new();
+        for endpoint in linked {
+            let record = self.node.node_record(endpoint)?;
+            peers.push(PeerRow {
                 name: self.peer_name(endpoint),
+                hostname: record
+                    .as_ref()
+                    .and_then(|node| node.hardware.hostname.clone()),
+                model: record.as_ref().and_then(|node| node.hardware.model.clone()),
+                keeping: record.as_ref().map(|node| node.keeping),
                 short: endpoint.fmt_short().to_string(),
-                reach: if following.contains(&endpoint) {
-                    Reach::Connected
-                } else {
-                    Reach::Away
+                reach: match self.node.connection(endpoint)? {
+                    NodeConnection::Connected => Reach::Connected,
+                    NodeConnection::Absent => Reach::Away,
                 },
-            })
-            .collect();
+            });
+        }
         peers.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Snapshot {
             albums,
@@ -812,8 +800,8 @@ impl App {
             .map(|(node, n)| {
                 format!(
                     "{n} {}@{} {}",
-                    node.display_name,
-                    node.hostname,
+                    node.node.name,
+                    node.node.hardware.hostname.as_deref().unwrap_or("?"),
                     node.descriptor.endpoint.id.fmt_short()
                 )
             })

@@ -1022,8 +1022,12 @@ mod tests {
             .map_err(|error| error.to_string())?
             .publish(vec![myko_discovery::DiscoveredNode {
                 descriptor: peer.clone(),
-                display_name: "capability-test-peer".to_owned(),
-                hostname: "test-host".to_owned(),
+                node: myko::entities::node::Node::new(
+                    crate::node_key(peer.endpoint.id),
+                    "capability-test-peer",
+                    myko::entities::node::KeepingRole::Cached,
+                    myko::entities::node::WriteRole::Commit,
+                ),
                 kind: myko_discovery::ParticipantKind::FullNode,
                 capabilities: myko_discovery::ParticipantCapabilities::full_node(),
                 reachable: true,

@@ -3,6 +3,7 @@
 
 mod common;
 
+use myko::entities::node::KeepingRole;
 use myko_photos::{
     app::{AlbumRow, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
     command::{Command, PeerName},
@@ -56,6 +57,9 @@ fn snapshot() -> Snapshot {
         }],
         peers: vec![PeerRow {
             name: "home-box".to_owned(),
+            hostname: Some("box.local".to_owned()),
+            model: Some("NUC".to_owned()),
+            keeping: Some(KeepingRole::Archive),
             short: "3f9a2c1b0e".to_owned(),
             reach: Reach::Away,
         }],
@@ -97,7 +101,7 @@ fn screen_shows_album_photos_thumbnail_offer_and_peer() {
         "3/3",
         "* mountain",
         "1/4",
-        "home-box away",
+        "home-box@box.local away",
         "w watch",
         "q quit",
     ] {

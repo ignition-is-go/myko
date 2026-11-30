@@ -100,6 +100,7 @@ async fn main() -> Result<(), String> {
     });
     let app = App::open(
         device,
+        None,
         MeshDir::new(args.mesh_dir),
         photos_dir,
         args.network.into(),

@@ -84,7 +84,7 @@ final class PhotoStore: ObservableObject {
                     try FileManager.default.createDirectory(at: paths.meshDir, withIntermediateDirectories: true)
                     return .open(try PhoneNode.open(
                         meshDir: paths.meshDir.path, photosDir: paths.photosDir.path, network: paths.network,
-                        label: paths.label))
+                        label: paths.label, model: UIDevice.current.model))
                 } catch {
                     return .failed(String(describing: error))
                 }

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod authority;
+mod describe;
 mod discovery;
 mod pairing;
 mod peer;
@@ -16,6 +17,9 @@ mod walks;
 mod work;
 
 pub use authority::{AuthorityControllerAddress, AuthorityRuntimeConfig};
+pub use describe::{
+    DescribeNode, NodeProfile, PresenceOf, RefreshPresence, RenameNode, description, dial, node_key,
+};
 pub use discovery::{
     ConfigureLanDiscovery, DiscoveredNodeRow, LanDiscoverySetting, LanDiscoverySettingId,
     LanDiscoveryStatus, LanPresence, NearbyNodesView,
@@ -35,8 +39,8 @@ pub use peer::{
     RememberPeer, RemovePeer, ServiceCapabilityReport, SetPeerReplication,
     SetPeerReplicationSelection, peer_id, peer_scope,
 };
-pub use status::{NodeStatus, NodeStatusView};
-use walks::{EntityGrants, WalkSupervisor};
+pub use status::{PeerConnection, PeerConnectionsView};
+use walks::{EntityGrants, NodeGate, WalkSupervisor};
 pub use walks::{
     EntityGrant, EntityGrantId, GRANTED_ON, Grant, Link, LinkedPeer, LinkedPeerId, RemoveGrant,
     Share, Standing, Unlink, Unwatch, Watch, WatchedWalk, WatchedWalkId,
@@ -45,7 +49,7 @@ pub use work::{
     CLAIMED_ON, ClaimWork, OFFERED_ON, OfferWork, WorkClaim, WorkClaimId, WorkContext, WorkError,
     WorkOffer, WorkOfferId, WorkPace, WorkTally,
 };
-use status::{NodeStatusProjectionGuard, NodeStatusViewState, project_node_statuses};
+use status::{PeerConnectionsGuard, PeerConnectionsState, project_connections};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,6 +62,7 @@ use std::{
 use myko::{
     ApplicationHost, CommandDispatchGuard, MykoApplication,
     client::{HandlerClientError, HandlerConnection, HandlerConnector, HandlerFrame, MykoClient},
+    entities::node::{KeepingRole, NodeConnection, NodeKey},
     server::{FederatedSession, NodeFrameStream, NodeRequestRouter, NodeRouteFuture},
 };
 use myko_federation::{
@@ -76,7 +81,7 @@ pub use myko_iroh::{
 };
 use myko_iroh::{
     IrohCommandClient, IrohCommandSubscription, IrohReplicationError, IrohReplicator,
-    PeerSupervisor, load_or_create_secret_key,
+    PeerSupervisor, Watcher as _, load_or_create_secret_key,
 };
 use myko_redb::RedbJournal;
 use myko_wire::{HandlerRequest, NodeFrame, NodeRequest, NodeRequestEnvelope};
@@ -87,7 +92,7 @@ use tokio::task::JoinHandle;
 const JOURNAL_FILE: &str = "node.redb";
 const SECRET_FILE: &str = "iroh-secret.json";
 const IROH_REPLICATOR_CAPABILITY_ID: &str = "myko.node.iroh-replicator";
-const NODE_STATUS_CAPABILITY_ID: &str = "myko.node.status-runtime";
+const PEER_CONNECTIONS_CAPABILITY_ID: &str = "myko.node.peer-connections";
 const DISCOVERY_CAPABILITY_ID: &str = "myko.node.discovery-runtime";
 
 fn runtime_resource_capability(
@@ -105,8 +110,8 @@ pub(crate) fn iroh_replicator_capability_id() -> CapabilityId {
     CapabilityId::new(IROH_REPLICATOR_CAPABILITY_ID)
 }
 
-pub(crate) fn node_status_capability_id() -> CapabilityId {
-    CapabilityId::new(NODE_STATUS_CAPABILITY_ID)
+pub(crate) fn peer_connections_capability_id() -> CapabilityId {
+    CapabilityId::new(PEER_CONNECTIONS_CAPABILITY_ID)
 }
 
 pub(crate) fn discovery_capability_id() -> CapabilityId {
@@ -199,8 +204,10 @@ pub struct NodeRuntime {
     work: Mutex<BTreeMap<myko::TypeName, work::WorkRunner>>,
     peer_reconciler: Option<PeerReconcilerGuard>,
     pairing: Option<PairingSupervisor>,
-    status_projection: Option<NodeStatusProjectionGuard>,
+    peer_connections: Option<PeerConnectionsGuard>,
     discovery: Option<DiscoverySupervisor>,
+    /// Rewrites this node's presence when its endpoint's address changes.
+    presence: Option<JoinHandle<()>>,
 }
 
 /// Command facade that keeps node identity routing out of application code.
@@ -468,8 +475,7 @@ struct PeerReconcilerContext {
     supervisor: Arc<PeerSupervisor>,
     journal: Arc<RedbJournal>,
     retry_interval: Duration,
-    descriptor: NativeNodeDescriptor,
-    status: NodeStatusViewState,
+    status: PeerConnectionsState,
 }
 
 impl PeerReconcilerGuard {
@@ -517,11 +523,9 @@ impl PeerReconcilerGuard {
                 }
                 current = desired;
                 if let Ok(statuses) = context.supervisor.statuses() {
-                    context.status.publish(project_node_statuses(
-                        &context.descriptor,
-                        &current,
-                        &statuses,
-                    ));
+                    context
+                        .status
+                        .publish(project_connections(&current, &statuses));
                 }
             }
         });
@@ -723,7 +727,7 @@ struct FederationRuntimeParts {
     supervisor: Arc<PeerSupervisor>,
     peer_reconciler: PeerReconcilerGuard,
     peers: Arc<Mutex<BTreeMap<EndpointId, ConfiguredPeer>>>,
-    node_status: NodeStatusViewState,
+    peer_connections: PeerConnectionsState,
     discovery: DiscoveryViewState,
 }
 
@@ -737,7 +741,6 @@ fn ensure_discovery_settings(
         .is_empty()
     {
         let _configured = application.exec_command(ConfigureLanDiscovery {
-            display_name: default_node_name(node.node_id()),
             presence: LanPresence::Advertised,
         })?;
     }
@@ -770,6 +773,7 @@ fn ensure_advertised_services(
 
 async fn initialize_federation_runtime(
     retry_interval: Duration,
+    profile: NodeProfile,
     node: &NodeHandle,
     journal: &Arc<RedbJournal>,
     application: &ApplicationHost,
@@ -814,15 +818,16 @@ async fn initialize_federation_runtime(
         .await?;
     }
 
-    let node_status = NodeStatusViewState::new(project_node_statuses(
-        &replicator.descriptor(),
-        &configured,
-        &supervisor.statuses()?,
-    ));
+    let peer_connections =
+        PeerConnectionsState::new(project_connections(&configured, &supervisor.statuses()?));
     let discovery = DiscoveryViewState::new();
     let _previous_replicator = application.resources().insert(replicator.clone())?;
-    let _previous_status = application.resources().insert(node_status.clone())?;
+    let _previous_status = application.resources().insert(peer_connections.clone())?;
     let _previous_discovery = application.resources().insert(discovery.clone())?;
+    let _described = application.exec_command(DescribeNode {
+        keeping: profile.keeping,
+        model: profile.model,
+    })?;
     let peer_reconciler = PeerReconcilerGuard::start(
         peer_watch,
         configured,
@@ -831,8 +836,7 @@ async fn initialize_federation_runtime(
             supervisor: Arc::clone(&supervisor),
             journal: Arc::clone(journal),
             retry_interval,
-            descriptor: replicator.descriptor(),
-            status: node_status.clone(),
+            status: peer_connections.clone(),
         },
     );
 
@@ -843,7 +847,7 @@ async fn initialize_federation_runtime(
         supervisor,
         peer_reconciler,
         peers,
-        node_status,
+        peer_connections,
         discovery,
     })
 }
@@ -997,6 +1001,7 @@ impl NodeRuntime {
         data_dir: impl AsRef<Path>,
         retry_interval: Duration,
         application: MykoApplication,
+        profile: NodeProfile,
         resolve_policy: F,
     ) -> Result<Self, NodeError>
     where
@@ -1007,7 +1012,7 @@ impl NodeRuntime {
             retry_interval,
             BindMode::Network,
             None,
-            Some(application),
+            Some((application, profile)),
             false,
             resolve_policy,
         )
@@ -1026,6 +1031,7 @@ impl NodeRuntime {
         data_dir: impl AsRef<Path>,
         retry_interval: Duration,
         application: MykoApplication,
+        profile: NodeProfile,
         resolve_policy: F,
     ) -> Result<(Self, NodeStartupGuard), NodeError>
     where
@@ -1036,7 +1042,7 @@ impl NodeRuntime {
             retry_interval,
             BindMode::Network,
             None,
-            Some(application),
+            Some((application, profile)),
             true,
             resolve_policy,
         )
@@ -1063,6 +1069,7 @@ impl NodeRuntime {
         retry_interval: Duration,
         identity: SecretKey,
         application: MykoApplication,
+        profile: NodeProfile,
         resolve_policy: F,
     ) -> Result<(Self, NodeStartupGuard), NodeError>
     where
@@ -1073,7 +1080,7 @@ impl NodeRuntime {
             retry_interval,
             BindMode::Network,
             Some(identity),
-            Some(application),
+            Some((application, profile)),
             true,
             resolve_policy,
         )
@@ -1094,6 +1101,7 @@ impl NodeRuntime {
         data_dir: impl AsRef<Path>,
         retry_interval: Duration,
         application: MykoApplication,
+        profile: NodeProfile,
         resolve_policy: F,
     ) -> Result<Self, NodeError>
     where
@@ -1104,7 +1112,7 @@ impl NodeRuntime {
             retry_interval,
             BindMode::Loopback,
             None,
-            Some(application),
+            Some((application, profile)),
             false,
             resolve_policy,
         )
@@ -1126,6 +1134,7 @@ impl NodeRuntime {
         retry_interval: Duration,
         identity: SecretKey,
         application: MykoApplication,
+        profile: NodeProfile,
         resolve_policy: F,
     ) -> Result<Self, NodeError>
     where
@@ -1136,7 +1145,7 @@ impl NodeRuntime {
             retry_interval,
             BindMode::Network,
             Some(identity),
-            Some(application),
+            Some((application, profile)),
             false,
             resolve_policy,
         )
@@ -1155,6 +1164,7 @@ impl NodeRuntime {
         retry_interval: Duration,
         identity: SecretKey,
         application: MykoApplication,
+        profile: NodeProfile,
         resolve_policy: F,
     ) -> Result<Self, NodeError>
     where
@@ -1165,7 +1175,7 @@ impl NodeRuntime {
             retry_interval,
             BindMode::Loopback,
             Some(identity),
-            Some(application),
+            Some((application, profile)),
             false,
             resolve_policy,
         )
@@ -1179,7 +1189,7 @@ impl NodeRuntime {
         retry_interval: Duration,
         bind_mode: BindMode,
         identity: Option<SecretKey>,
-        application: Option<MykoApplication>,
+        hosted: Option<(MykoApplication, NodeProfile)>,
         hold_startup: bool,
         resolve_policy: F,
     ) -> Result<(Self, Option<NodeStartupGuard>), NodeError>
@@ -1201,17 +1211,24 @@ impl NodeRuntime {
         tracing::debug!(node_id = %node.node_id(), "durable journal opened");
         let runtime_startup = node.hold_startup();
         let startup = hold_startup.then(|| node.hold_startup());
+        // NOTE(ts): a node that hosts no application keeps everything it is
+        // sent, so its own record says so.
+        let (application, profile) = hosted.unwrap_or_else(|| {
+            (
+                MykoApplication::default(),
+                NodeProfile::new(KeepingRole::Archive),
+            )
+        });
         let application = application
-            .unwrap_or_default()
             .with_framework_service::<FederationService>()
             .with_framework_resource_capability::<IrohReplicator>(runtime_resource_capability(
                 IROH_REPLICATOR_CAPABILITY_ID,
                 "access the authenticated native peer transport",
             ))?
-            .with_framework_resource_capability::<NodeStatusViewState>(
+            .with_framework_resource_capability::<PeerConnectionsState>(
                 runtime_resource_capability(
-                    NODE_STATUS_CAPABILITY_ID,
-                    "read the native node status runtime",
+                    PEER_CONNECTIONS_CAPABILITY_ID,
+                    "read whether configured peers answer",
                 ),
             )?
             .with_framework_resource_capability::<DiscoveryViewState>(
@@ -1268,10 +1285,11 @@ impl NodeRuntime {
             supervisor,
             peer_reconciler,
             peers,
-            node_status,
+            peer_connections,
             discovery,
         } = initialize_federation_runtime(
             retry_interval,
+            profile,
             &node,
             &journal,
             &application,
@@ -1281,8 +1299,11 @@ impl NodeRuntime {
         replicator.set_access_policy(initial_policy)?;
         replicator
             .sessions()
-            .set_walk_gate(Arc::new(EntityGrants {
-                holder: endpoint_principal_id(replicator.address().id),
+            .set_walk_gate(Arc::new(NodeGate {
+                description: description(&node_key(replicator.address().id)),
+                grants: EntityGrants {
+                    holder: endpoint_principal_id(replicator.address().id),
+                },
             }))
             .map_err(NodeError::State)?;
         let checkpoints: Arc<dyn myko_federation::ReplicationCursorStore> = journal.clone();
@@ -1290,12 +1311,12 @@ impl NodeRuntime {
         let command_dispatch = application.drive_commands()?;
         let pairing = PairingSupervisor::start(application.clone(), replicator.clone())
             .map_err(NodeError::State)?;
-        let status_projection = NodeStatusProjectionGuard::start(
-            replicator.descriptor(),
+        let peer_connections = PeerConnectionsGuard::start(
             Arc::clone(&peers),
             Arc::clone(&supervisor),
-            node_status,
+            peer_connections,
         );
+        let presence = keep_presence_current(&replicator, application.clone());
         let discovery = DiscoverySupervisor::start(
             &node,
             replicator.descriptor(),
@@ -1328,8 +1349,9 @@ impl NodeRuntime {
                 work: Mutex::new(BTreeMap::new()),
                 peer_reconciler: Some(peer_reconciler),
                 pairing: Some(pairing),
-                status_projection: Some(status_projection),
+                peer_connections: Some(peer_connections),
                 discovery: Some(discovery),
+                presence: Some(presence),
             },
             startup,
         ))
@@ -1663,6 +1685,25 @@ impl NodeRuntime {
         self.replicator.address()
     }
 
+    /// Returns the key other nodes know this node by, which is its own
+    /// `Node`'s id.
+    #[must_use]
+    pub fn node_key(&self) -> NodeKey {
+        node_key(self.replicator.address().id)
+    }
+
+    /// Whether a linked node answers right now. A node this one does not link
+    /// is [`NodeConnection::Absent`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the follower state is poisoned.
+    pub fn node_connection(&self, key: &NodeKey) -> Result<NodeConnection, NodeError> {
+        self.walks
+            .as_ref()
+            .map_or(Ok(NodeConnection::Absent), |walks| walks.connection(key))
+    }
+
     /// Returns this endpoint paired with its stable Myko history identity.
     #[must_use]
     pub fn descriptor(&self) -> NativeNodeDescriptor {
@@ -1701,8 +1742,12 @@ impl NodeRuntime {
         if let Some(pairing) = self.pairing.take() {
             pairing.shutdown().await.map_err(NodeError::State)?;
         }
-        if let Some(status_projection) = self.status_projection.take() {
-            status_projection.shutdown().await;
+        if let Some(presence) = self.presence.take() {
+            presence.abort();
+            let _stopped = presence.await;
+        }
+        if let Some(peer_connections) = self.peer_connections.take() {
+            peer_connections.shutdown().await;
         }
         if let Some(reconciler) = self.peer_reconciler.take() {
             reconciler.shutdown().await;
@@ -1735,7 +1780,16 @@ impl NodeRuntime {
     }
 }
 
-fn default_node_name(node_id: NodeId) -> String {
-    let short_id = node_id.to_string().chars().take(8).collect::<String>();
-    format!("myko-{short_id}")
+fn keep_presence_current(
+    replicator: &IrohReplicator,
+    application: ApplicationHost,
+) -> JoinHandle<()> {
+    let mut address = replicator.watch_address();
+    tokio::spawn(async move {
+        while address.updated().await.is_ok() {
+            if let Err(error) = application.exec_command(RefreshPresence {}) {
+                tracing::warn!(%error, "this node's presence could not be rewritten");
+            }
+        }
+    })
 }
