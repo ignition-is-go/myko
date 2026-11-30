@@ -8,11 +8,11 @@ use std::{
 };
 
 use myko_photos::{
-    app::{App, MeshDir, Reply, ThumbMode},
-    command::{Command, PhotoSource},
+    app::{App, MeshDir, Reach, Reply, Watching},
+    command::{Command, PeerName, PhotoSource},
 };
-use myko_photos_core::{Copying, Device};
-use myko_photos_harness::Network;
+use myko_photos_core::{AlbumId, Device};
+use myko_photos_harness::{Network, Share};
 
 uniffi::setup_scaffolding!();
 
@@ -33,26 +33,50 @@ impl From<String> for PhotosError {
     }
 }
 
+/// Whether the phone keeps a copy of an album from its linked places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
-pub enum CopyingState {
-    On,
-    Off,
+pub enum WatchState {
+    Watching,
+    NotWatching,
 }
 
-impl From<Copying> for CopyingState {
-    fn from(copying: Copying) -> Self {
-        match copying {
-            Copying::On => Self::On,
-            Copying::Off => Self::Off,
+impl From<Watching> for WatchState {
+    fn from(watch: Watching) -> Self {
+        match watch {
+            Watching::Watched => Self::Watching,
+            Watching::NotWatched => Self::NotWatching,
         }
     }
 }
 
-impl From<CopyingState> for Copying {
-    fn from(state: CopyingState) -> Self {
-        match state {
-            CopyingState::On => Self::On,
-            CopyingState::Off => Self::Off,
+/// Whether a linked place answers right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PeerReach {
+    Connected,
+    Away,
+}
+
+impl From<Reach> for PeerReach {
+    fn from(reach: Reach) -> Self {
+        match reach {
+            Reach::Connected => Self::Connected,
+            Reach::Away => Self::Away,
+        }
+    }
+}
+
+/// What a peer an album is shared with may do with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum ShareMode {
+    Watch,
+    Change,
+}
+
+impl From<ShareMode> for Share {
+    fn from(mode: ShareMode) -> Self {
+        match mode {
+            ShareMode::Watch => Self::Watch,
+            ShareMode::Change => Self::Change,
         }
     }
 }
@@ -62,7 +86,7 @@ impl From<CopyingState> for Copying {
 pub enum NetworkMode {
     /// 127.0.0.1 only: the simulator beside Mac-native nodes sharing a mesh dir.
     Loopback,
-    /// Reachable from other machines; peers are followed by pasted address or discovery.
+    /// Reachable from other machines; peers are linked by pasted address or discovery.
     Lan,
 }
 
@@ -77,7 +101,7 @@ impl From<NetworkMode> for Network {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NearbyView {
-    /// What `follow_nearby` takes: the position in this list, from 1.
+    /// What `link` takes for it: the position in this list, from 1.
     pub number: u32,
     pub name: String,
     pub hostname: String,
@@ -98,23 +122,39 @@ pub struct PhotoView {
 pub struct AlbumView {
     pub id: String,
     pub title: String,
+    pub watch: WatchState,
     pub photos: Vec<PhotoView>,
+}
+
+/// An album a linked peer shared with this phone.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OfferedView {
+    pub album_id: String,
+    pub title: String,
+    /// The peer that shared it, as [`PeerView::name`] names it.
+    pub from: String,
+    pub watch: WatchState,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PeerView {
     pub name: String,
-    pub copying: CopyingState,
+    /// The short endpoint id; `unlink` and `share` take it.
+    pub short_id: String,
+    pub reach: PeerReach,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct PhoneSnapshot {
     /// This node's device name, so the UI can say plainly which node it is.
     pub device: String,
+    /// Albums the phone holds.
     pub albums: Vec<AlbumView>,
-    /// Peers this node follows, with their copying switch.
+    /// Albums linked peers shared with the phone, held or not.
+    pub offered: Vec<OfferedView>,
+    /// Places the phone links to.
     pub peers: Vec<PeerView>,
-    /// Devices with a `.peer` file in the mesh dir, followed or not.
+    /// Devices with a `.peer` file in the mesh dir, linked or not.
     pub published: Vec<String>,
     pub current_album: Option<String>,
 }
@@ -128,10 +168,6 @@ struct Open {
 pub struct PhoneNode {
     runtime: tokio::runtime::Runtime,
     state: Mutex<Option<Open>>,
-}
-
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
 }
 
 #[uniffi::export]
@@ -157,7 +193,6 @@ impl PhoneNode {
             Device::Phone,
             MeshDir::new(mesh_dir),
             PathBuf::from(photos_dir),
-            ThumbMode::Manual,
             network.into(),
             label,
         ))?;
@@ -189,16 +224,16 @@ impl PhoneNode {
         self.run_command(Command::Add(PhotoSource::Bytes { name, bytes }))
     }
 
-    /// Reads the phone's local copy, re-pointing remembered peers every couple of seconds.
+    /// Reads the phone's views, re-pointing remembered links every couple of seconds.
     ///
     /// # Errors
     ///
-    /// Returns an error if local state cannot be read.
+    /// Returns an error if a view cannot be read.
     pub fn snapshot(&self) -> Result<PhoneSnapshot, PhotosError> {
         self.with_open(|open| {
             if open.last_refresh.elapsed() >= PEER_REFRESH {
                 open.last_refresh = Instant::now();
-                self.runtime.block_on(open.app.refresh_peer_addresses())?;
+                open.app.refresh_peer_addresses()?;
             }
             let app = &open.app;
             let snapshot = app.snapshot()?;
@@ -208,21 +243,32 @@ impl PhoneNode {
                     .albums
                     .into_iter()
                     .map(|row| AlbumView {
-                        id: row.album.id.to_string(),
-                        title: row.album.title,
+                        id: row.id.to_string(),
+                        title: row.title,
+                        watch: row.watch.into(),
                         photos: row
                             .photos
                             .into_iter()
                             .map(|photo| PhotoView {
-                                id: photo.photo.id.to_string(),
-                                chunks_held: count(photo.chunks_held),
-                                chunks_total: count(photo.photo.original.len()),
-                                caption: photo.photo.caption,
-                                width: photo.photo.width,
-                                height: photo.photo.height,
+                                id: photo.id.to_string(),
+                                caption: photo.caption,
+                                width: photo.width,
+                                height: photo.height,
+                                chunks_held: photo.chunks_held,
+                                chunks_total: photo.chunks_total,
                                 thumbnail: photo.thumbnail,
                             })
                             .collect(),
+                    })
+                    .collect(),
+                offered: snapshot
+                    .offered
+                    .into_iter()
+                    .map(|offer| OfferedView {
+                        album_id: offer.album.to_string(),
+                        title: offer.title,
+                        from: offer.from,
+                        watch: offer.watch.into(),
                     })
                     .collect(),
                 peers: snapshot
@@ -230,7 +276,8 @@ impl PhoneNode {
                     .into_iter()
                     .map(|peer| PeerView {
                         name: peer.name,
-                        copying: peer.copying.into(),
+                        short_id: peer.short,
+                        reach: peer.reach.into(),
                     })
                     .collect(),
                 published: app
@@ -243,7 +290,7 @@ impl PhoneNode {
         })
     }
 
-    /// This node's address as one line, for another node's `follow-address` or paste field.
+    /// This node's address as one line, for another node's `link` or paste field.
     ///
     /// # Errors
     ///
@@ -252,13 +299,59 @@ impl PhoneNode {
         self.run_command(Command::Whoami)
     }
 
-    /// Follows the node a pasted address line names.
+    /// Links a place: a device name with a `.peer` file, a pasted `myko1:` address, or a
+    /// [`Self::nearby`] number. The phone then sees what that place shares with it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the text is not an address or the peer cannot be added.
-    pub fn follow_address(&self, text: &str) -> Result<String, PhotosError> {
-        self.run(&format!("follow-address {text}"))
+    /// Returns an error if the text names no place or the link cannot be saved.
+    pub fn link(&self, place: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::Link(place.parse()?))
+    }
+
+    /// Forgets a linked place, named as the snapshot's peers name it or by short id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no linked place has that name.
+    pub fn unlink(&self, peer: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::Unlink(peer.parse()?))
+    }
+
+    /// Keeps a copy of an album from every linked place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn watch(&self, album_id: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::Watch(AlbumId::from(album_id)))
+    }
+
+    /// Stops keeping a copy of an album up to date. What was copied stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn unwatch(&self, album_id: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::Unwatch(AlbumId::from(album_id)))
+    }
+
+    /// Shares one of the phone's albums with a linked peer, which then finds it after linking the phone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone does not hold the album or the peer is unknown.
+    pub fn share(
+        &self,
+        album_id: &str,
+        peer: &str,
+        mode: ShareMode,
+    ) -> Result<String, PhotosError> {
+        self.run_command(Command::Share {
+            album: AlbumId::from(album_id),
+            peer: peer.parse::<PeerName>()?,
+            share: mode.into(),
+        })
     }
 
     /// Nodes currently advertising on the LAN (empty in loopback mode).
@@ -280,24 +373,6 @@ impl PhoneNode {
                 })
                 .collect())
         })
-    }
-
-    /// Follows entry `number` of [`Self::nearby`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if that entry is gone or the peer cannot be added.
-    pub fn follow_nearby(&self, number: u32) -> Result<String, PhotosError> {
-        self.run(&format!("follow-nearby {number}"))
-    }
-
-    /// Switches copying for a followed peer, by the name the snapshot shows.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for an unknown device or a peer that is not followed.
-    pub fn set_copying(&self, device: &str, copying: CopyingState) -> Result<String, PhotosError> {
-        self.run_command(Command::Copying(device.parse()?, copying.into()))
     }
 
     /// Stops the node so its journal is closed; later calls return [`PhotosError::Closed`].
@@ -337,43 +412,130 @@ impl PhoneNode {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    fn png(colour: [u8; 3]) -> Result<Vec<u8>, PhotosError> {
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(8, 6, image::Rgb(colour))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|error| error.to_string())?;
+        Ok(png)
+    }
+
+    fn eventually(
+        what: &str,
+        mut check: impl FnMut() -> Result<bool, PhotosError>,
+    ) -> Result<(), PhotosError> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(30))
+            .ok_or_else(|| "no deadline".to_owned())?;
+        while !check()? {
+            if Instant::now() >= deadline {
+                return Err(format!("timed out waiting until {what}").into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
 
     struct Seen {
         device: String,
         captions: Vec<String>,
         thumbs: usize,
+        offered: Vec<(String, WatchState)>,
+        watched: Vec<(String, WatchState, usize)>,
+        peer_names: Vec<String>,
     }
 
+    /// The phone adds bytes and makes its own thumbnail by work; a laptop shares an album, the
+    /// phone links it, sees the offer, watches it and receives the photo, and what the phone
+    /// then adds to that album reaches the laptop with nothing shared back.
     fn scenario() -> Result<Seen, PhotosError> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let node = PhoneNode::open(
-            dir.path().join("mesh").display().to_string(),
-            dir.path().join("photos").display().to_string(),
-            NetworkMode::Loopback,
-            "phone".to_owned(),
+        let mesh = dir.path().join("mesh");
+        let photos = dir.path().join("photos").display().to_string();
+        let open = |device: &str| -> Result<Arc<PhoneNode>, PhotosError> {
+            PhoneNode::open(
+                mesh.join(device).display().to_string(),
+                photos.clone(),
+                NetworkMode::Loopback,
+                device.to_owned(),
+            )
+        };
+        let phone = open("phone")?;
+        let laptop = open("laptop")?;
+
+        phone.run("album new Phone")?;
+        phone.add_photo("red.png".to_owned(), png([200, 30, 30])?)?;
+        eventually("the phone made its thumbnail", || {
+            Ok(phone
+                .snapshot()?
+                .albums
+                .iter()
+                .flat_map(|album| &album.photos)
+                .any(|photo| photo.thumbnail.is_some()))
+        })?;
+        let own = phone.snapshot()?;
+
+        let holiday = laptop.run("album new Holiday")?;
+        let holiday = holiday
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| format!("no album id in {holiday:?}"))?
+            .to_owned();
+        laptop.add_photo("blue.png".to_owned(), png([30, 30, 200])?)?;
+        let laptop_address = laptop.address()?;
+        let phone_address = phone.address()?;
+        laptop.share(&holiday, &phone_address, ShareMode::Change)?;
+        phone.link(&laptop_address)?;
+        eventually("the phone sees the laptop's offer", || {
+            Ok(!phone.snapshot()?.offered.is_empty())
+        })?;
+        let offered = phone.snapshot()?.offered;
+        phone.watch(&holiday)?;
+        eventually("the laptop's photo reaches the phone", || {
+            Ok(phone
+                .snapshot()?
+                .albums
+                .iter()
+                .any(|album| album.id == holiday && album.photos.len() == 1))
+        })?;
+        let after = phone.snapshot()?;
+        phone.run(&format!("album use {holiday}"))?;
+        phone.add_photo("green.png".to_owned(), png([30, 200, 30])?)?;
+        eventually(
+            "what the phone adds to the laptop's album reaches the laptop",
+            || {
+                Ok(laptop
+                    .snapshot()?
+                    .albums
+                    .iter()
+                    .any(|album| album.id == holiday && album.photos.len() == 2))
+            },
         )?;
-        node.run("album new Phone")?;
-        let mut png = Vec::new();
-        image::RgbImage::from_pixel(8, 6, image::Rgb([200, 30, 30]))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|error| error.to_string())?;
-        node.add_photo("red.png".to_owned(), png)?;
-        node.run("thumbs")?;
-        let snapshot = node.snapshot()?;
-        node.close()?;
-        let photos: Vec<&PhotoView> = snapshot
-            .albums
-            .iter()
-            .flat_map(|album| &album.photos)
-            .collect();
+        phone.close()?;
+        laptop.close()?;
+
+        let photos: Vec<&PhotoView> = own.albums.iter().flat_map(|album| &album.photos).collect();
         Ok(Seen {
-            device: snapshot.device,
+            device: own.device,
             captions: photos.iter().map(|photo| photo.caption.clone()).collect(),
             thumbs: photos
                 .iter()
                 .filter(|photo| photo.thumbnail.is_some())
                 .count(),
+            offered: offered
+                .into_iter()
+                .map(|offer| (offer.title, offer.watch))
+                .collect(),
+            watched: after
+                .albums
+                .into_iter()
+                .map(|album| (album.title, album.watch, album.photos.len()))
+                .collect(),
+            peer_names: after.peers.into_iter().map(|peer| peer.short_id).collect(),
         })
     }
 
@@ -384,7 +546,42 @@ mod tests {
         if let Ok(seen) = seen {
             assert_eq!(seen.device, "phone");
             assert_eq!(seen.captions, vec!["red".to_owned()]);
-            assert_eq!(seen.thumbs, 1);
+            assert_eq!(
+                seen.thumbs, 1,
+                "the phone makes thumbnails nobody cheaper offered for"
+            );
+            assert_eq!(
+                seen.offered,
+                vec![("Holiday".to_owned(), WatchState::NotWatching)]
+            );
+            assert_eq!(
+                seen.watched,
+                vec![
+                    ("Holiday".to_owned(), WatchState::Watching, 1),
+                    ("Phone".to_owned(), WatchState::Watching, 1),
+                ]
+            );
+            assert_eq!(seen.peer_names.len(), 1, "the phone links one place");
         }
+    }
+
+    #[test]
+    fn bad_names_are_refused() {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string());
+        assert!(dir.is_ok());
+        let Ok(dir) = dir else { return };
+        let phone = PhoneNode::open(
+            dir.path().join("mesh").display().to_string(),
+            dir.path().join("photos").display().to_string(),
+            NetworkMode::Loopback,
+            "phone".to_owned(),
+        );
+        assert!(phone.is_ok(), "{:?}", phone.as_ref().err());
+        let Ok(phone) = phone else { return };
+        assert!(phone.link("phone").is_err(), "a node cannot link itself");
+        assert!(phone.link("myko1:nope").is_err());
+        assert!(phone.share("missing", "laptop", ShareMode::Watch).is_err());
+        assert!(phone.close().is_ok());
+        assert!(matches!(phone.watch("a"), Err(PhotosError::Closed)));
     }
 }

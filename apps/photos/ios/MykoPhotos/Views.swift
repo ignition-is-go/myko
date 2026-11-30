@@ -41,17 +41,37 @@ struct AlbumsView: View {
                 case .open:
                     Section("Albums") {
                         if store.snapshot?.albums.isEmpty ?? true {
-                            Text("No albums yet. Make one, or follow a peer.").foregroundStyle(.secondary)
+                            Text("No albums yet. Make one, or link a peer that shares one.")
+                                .foregroundStyle(.secondary)
                         }
                         ForEach(store.snapshot?.albums ?? [], id: \.id) { album in
                             NavigationLink(value: album.id) {
                                 HStack {
                                     Text(album.title)
                                     Spacer()
+                                    if album.watch == .notWatching {
+                                        Text("not watched").font(.caption).foregroundStyle(.secondary)
+                                    }
                                     Text("\(album.photos.count)").foregroundStyle(.secondary)
                                 }
                             }
                             .accessibilityIdentifier("album-\(album.title)")
+                        }
+                    }
+                    if !store.offeredNotHeld.isEmpty {
+                        Section("Shared with this phone") {
+                            ForEach(store.offeredNotHeld, id: \.albumId) { offer in
+                                HStack {
+                                    VStack(alignment: .leading) {
+                                        Text(offer.title)
+                                        Text("from \(offer.from)").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button("Watch") { store.watch(offer.albumId) }
+                                        .buttonStyle(.borderless)
+                                        .accessibilityIdentifier("watch-\(offer.title)")
+                                }
+                            }
                         }
                     }
                 }
@@ -113,8 +133,6 @@ struct AlbumScreen: View {
                 .accessibilityIdentifier("add-sample")
                 PhotosPicker("Pick photo", selection: $picked, matching: .images)
                     .accessibilityIdentifier("pick-photo")
-                Button("Make thumbnails") { store.run(["thumbs"]) }
-                    .accessibilityIdentifier("make-thumbnails")
                 // NOTE(ts): a test hook; the UI test names an image file to push through the picker's path.
                 if let path = ProcessInfo.processInfo.environment["PHOTOS_PICK_FILE"] {
                     Button("Pick file") {
@@ -130,6 +148,19 @@ struct AlbumScreen: View {
             .buttonStyle(.bordered)
             .font(.footnote)
             .padding(.horizontal)
+            // NOTE(ts): sharing puts the album on the peer's shelf, so the peer finds it after linking this phone.
+            if let peers = store.snapshot?.peers, !peers.isEmpty, album != nil, !store.isSharedWithPhone(albumID) {
+                HStack {
+                    Text("Share with").font(.footnote).foregroundStyle(.secondary)
+                    ForEach(peers, id: \.shortId) { peer in
+                        Button(peer.name) { store.share(albumID, with: peer, .change) }
+                            .accessibilityIdentifier("share-\(peer.name)")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .font(.footnote)
+                .padding(.horizontal)
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
                 ForEach(album?.photos ?? [], id: \.id) { photo in
                     NavigationLink {
@@ -197,19 +228,19 @@ struct PeersScreen: View {
     @EnvironmentObject private var store: PhotoStore
     @State private var pasted = ""
 
-    /// Followed peers that no `.peer` file names: the ones followed by address or from the nearby list.
-    private var followedElsewhere: [String] {
+    /// Linked peers that no `.peer` file names: the ones linked by address or from the nearby list.
+    private var linkedElsewhere: [PeerView] {
         let published = Set(store.snapshot?.published ?? [])
-        return (store.snapshot?.peers ?? []).map(\.name).filter { !published.contains($0) }
+        return (store.snapshot?.peers ?? []).filter { !published.contains($0.name) }
     }
 
     var body: some View {
         List {
             Section {
                 NodeBanner()
-                Text("Copying is a per-peer switch: while it is on, this phone copies that peer's history.")
+                Text("Linking a peer copies nothing. It shows the albums that peer shares with this phone; watch one to keep a copy.")
                     .font(.footnote)
-                    .accessibilityIdentifier("copying-explainer")
+                    .accessibilityIdentifier("link-explainer")
             }
             Section("This phone's address (\(store.paths.network == .lan ? "lan" : "loopback"))") {
                 Text(store.address.isEmpty ? "…" : store.address)
@@ -226,7 +257,7 @@ struct PeersScreen: View {
                 }
                 .buttonStyle(.borderless)
             }
-            Section("Follow by address") {
+            Section("Link by address") {
                 TextField("myko1:… from `whoami` on the other node", text: $pasted, axis: .vertical)
                     .font(.caption2.monospaced())
                     .textInputAutocapitalization(.never)
@@ -236,20 +267,20 @@ struct PeersScreen: View {
                 HStack {
                     Button("Paste") { pasted = UIPasteboard.general.string ?? "" }
                     Spacer()
-                    Button("Follow address") {
+                    Button("Link address") {
                         let text = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
                         pasted = ""
-                        if !text.isEmpty { store.followAddress(text) }
+                        if !text.isEmpty { store.link(text) }
                     }
-                    .accessibilityIdentifier("follow-address")
+                    .accessibilityIdentifier("link-address")
                 }
                 .buttonStyle(.borderless)
                 // NOTE(ts): the banner's status scrolls away above the paste field, so the reply shows here too.
                 if !store.status.isEmpty {
                     Text(store.status).font(.caption).accessibilityIdentifier("peer-status")
                 }
-                ForEach(followedElsewhere, id: \.self) { name in
-                    PeerRow(device: name, link: store.link(for: name))
+                ForEach(linkedElsewhere, id: \.shortId) { peer in
+                    PeerRow(device: peer.name, link: .linked(peer))
                 }
             }
             if store.paths.network == .lan {
@@ -261,9 +292,9 @@ struct PeersScreen: View {
                         HStack {
                             Text(node.hostname == "localhost" ? node.name : "\(node.name)@\(node.hostname)")
                             Spacer()
-                            Button("Follow") { store.followNearby(node.number) }
+                            Button("Link") { store.link(String(node.number)) }
                                 .buttonStyle(.borderless)
-                                .accessibilityIdentifier("follow-nearby-\(node.name)")
+                                .accessibilityIdentifier("link-nearby-\(node.name)")
                         }
                     }
                 }
@@ -287,27 +318,24 @@ struct PeerRow: View {
     let link: PeerLink
 
     var body: some View {
-        VStack(alignment: .leading) {
-            HStack {
-                Text(device).font(.body.bold())
-                Spacer()
-                switch link {
-                case .notFollowed:
-                    Button("Follow") { store.run(["follow \(device)"]) }
-                        .accessibilityIdentifier("follow-\(device)")
-                case .followed:
-                    Button("Unfollow", role: .destructive) { store.run(["unfollow \(device)"]) }
-                        .accessibilityIdentifier("unfollow-\(device)")
-                }
+        HStack {
+            Text(device).font(.body.bold())
+            if case .linked(let peer) = link {
+                Text(peer.reach == .connected ? "connected" : "away")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("reach-\(device)")
             }
-            .buttonStyle(.borderless)
-            if case .followed(let copying) = link {
-                Toggle("Copying", isOn: Binding(
-                    get: { copying == .on },
-                    set: { store.setCopying(device, $0 ? .on : .off) }
-                ))
-                .accessibilityIdentifier("copying-\(device)")
+            Spacer()
+            switch link {
+            case .notLinked:
+                Button("Link") { store.link(device) }
+                    .accessibilityIdentifier("link-\(device)")
+            case .linked(let peer):
+                Button("Unlink", role: .destructive) { store.unlink(peer.shortId) }
+                    .accessibilityIdentifier("unlink-\(device)")
             }
         }
+        .buttonStyle(.borderless)
     }
 }

@@ -1,9 +1,9 @@
-//! `photos run --device <name> --mesh-dir <dir> [--network loopback|lan] [--headless] [--auto-thumbs]`.
+//! `photos run --device <name> --mesh-dir <dir> [--network loopback|lan] [--headless]`.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use myko_photos::app::{App, MeshDir, ThumbMode};
+use myko_photos::app::{App, MeshDir};
 use myko_photos_core::Device;
 use myko_photos_harness::Network;
 
@@ -75,9 +75,6 @@ struct RunArgs {
     /// Read commands from stdin, one per line, instead of drawing the terminal UI.
     #[arg(long)]
     headless: bool,
-    /// Make thumbnails for the work list as photos arrive (stand-in for claims, which are not built).
-    #[arg(long)]
-    auto_thumbs: bool,
 }
 
 /// NOTE(ts): clap flags are bools at the edge; they become enums here and nothing past this point sees a bool.
@@ -96,11 +93,6 @@ async fn main() -> Result<(), String> {
     } else {
         UiMode::Terminal
     };
-    let thumbs = if args.auto_thumbs {
-        ThumbMode::Auto
-    } else {
-        ThumbMode::Manual
-    };
     let photos_dir = args.photos_dir.unwrap_or_else(|| {
         args.mesh_dir
             .parent()
@@ -110,7 +102,6 @@ async fn main() -> Result<(), String> {
         device,
         MeshDir::new(args.mesh_dir),
         photos_dir,
-        thumbs,
         args.network.into(),
         device.name().to_owned(),
     )

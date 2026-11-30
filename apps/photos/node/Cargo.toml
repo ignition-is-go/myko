@@ -29,6 +29,8 @@ myko-photos-core = { path = "../core" }
 myko-photos-harness = { path = "../harness" }
 ratatui = { version = "0.30", optional = true }
 serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 

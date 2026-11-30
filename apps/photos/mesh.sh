@@ -57,23 +57,22 @@ esac
 bin="$(cd "$repo" && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/photos"
 mkdir -p "$mesh"
 
-cmd() { echo "$bin run --device $1 --mesh-dir $mesh --photos-dir $here/photos --network ${network:-loopback} ${2:-}"; }
+cmd() { echo "$bin run --device $1 --mesh-dir $mesh --photos-dir $here/photos --network ${network:-loopback}"; }
 devices=(laptop phone home-box gpu-box tv)
-extra=("" "" "" "--auto-thumbs" "")
 
 if ! command -v tmux >/dev/null 2>&1; then
   echo "tmux not found; run each of these in its own terminal:"
-  for i in "${!devices[@]}"; do echo "  $(cmd "${devices[$i]}" "${extra[$i]}")"; done
+  for device in "${devices[@]}"; do echo "  $(cmd "$device")"; done
   exit 0
 fi
 
 if running; then
   echo "tmux session '$session' is already running; attaching"
 elif [[ "$layout" == windows ]]; then
-  tmux new-session -d -s "$session" -n "${devices[0]}" "$(cmd "${devices[0]}" "${extra[0]}")"
+  tmux new-session -d -s "$session" -n "${devices[0]}" "$(cmd "${devices[0]}")"
   for i in "${!devices[@]}"; do
     [[ "$i" == 0 ]] && continue
-    tmux new-window -d -t "=$session" -n "${devices[$i]}" "$(cmd "${devices[$i]}" "${extra[$i]}")"
+    tmux new-window -d -t "=$session" -n "${devices[$i]}" "$(cmd "${devices[$i]}")"
   done
   echo "started '$session': switch nodes with Ctrl-b then 0-4 (or Ctrl-b n / p)"
 else
@@ -81,7 +80,7 @@ else
   # Tiling five panes evenly would leave each only a few rows tall.
   tmux new-session -d -s "$session" -x 240 -y 60 -n mesh "$(cmd laptop)"
   top="$(tmux display-message -p -t "=$session:mesh" '#{pane_id}')"
-  bottom="$(tmux split-window -v -l 50% -t "$top" -P -F '#{pane_id}' "$(cmd gpu-box --auto-thumbs)")"
+  bottom="$(tmux split-window -v -l 50% -t "$top" -P -F '#{pane_id}' "$(cmd gpu-box)")"
   middle="$(tmux split-window -h -l 66% -t "$top" -P -F '#{pane_id}' "$(cmd phone)")"
   tmux split-window -h -l 50% -t "$middle" "$(cmd home-box)"
   tmux split-window -h -l 50% -t "$bottom" "$(cmd tv)"

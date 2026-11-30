@@ -59,8 +59,35 @@ impl Drop for Headless {
     }
 }
 
+/// The third word of a reply such as `ok album <id> "title"` or `ok added <id> ...`.
+fn third(reply: &str) -> String {
+    reply
+        .split_whitespace()
+        .nth(2)
+        .expect("an id in the reply")
+        .to_owned()
+}
+
+/// Polls `ls` on `node` until it contains `text`.
+fn until_listed(node: &mut Headless, text: &str) -> String {
+    let deadline = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(30))
+        .expect("deadline");
+    loop {
+        let listed = node.ok("ls");
+        if listed.contains(text) {
+            return listed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never listed {text:?}: {listed}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
 #[test]
-fn photo_travels_gets_a_thumbnail_comes_back_and_survives_restart() {
+fn shared_album_travels_gets_a_thumbnail_changes_come_back_and_survive_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mesh = dir.path().join("mesh");
     let photos: PathBuf = dir.path().join("photos");
@@ -70,59 +97,72 @@ fn photo_travels_gets_a_thumbnail_comes_back_and_survives_restart() {
 
     let mut laptop = Headless::start("laptop", &mesh, &photos);
     let mut home = Headless::start("home-box", &mesh, &photos);
+    // NOTE(ts): a node has published its `.peer` file once it answers its first command.
+    home.ok("peers");
 
-    let album = laptop.ok("album new Holiday");
-    let album_id = album
-        .split_whitespace()
-        .nth(2)
-        .expect("album id")
-        .to_owned();
+    let album = third(&laptop.ok("album new Holiday"));
     let added = laptop.ok(&format!("add {}", photos.join("gradient.png").display()));
     assert!(added.contains("320x200"), "{added}");
-    let photo_id = added
-        .split_whitespace()
-        .nth(2)
-        .expect("photo id")
-        .to_owned();
+    let photo = third(&added);
 
-    home.ok("follow laptop");
+    home.ok("link laptop");
+    assert!(
+        home.ok("offered").contains("nothing offered"),
+        "a link alone shows nothing"
+    );
+    assert_eq!(home.ok("ls"), "ok no albums", "a link alone copies nothing");
+
+    laptop.ok(&format!("share {album} home-box change"));
+    home.ok("wait offered 1");
+    let offered = home.ok("offered");
+    assert!(
+        offered.contains(&album) && offered.contains("\"Holiday\" from laptop not-watching"),
+        "{offered}"
+    );
+    home.ok(&format!("watch {album}"));
     home.ok("wait complete 1");
+    home.ok("wait thumbs 1");
     let listed = home.ok("ls");
     assert!(
-        listed.contains(&photo_id) && listed.contains("thumb no"),
+        listed.contains(&photo) && listed.contains("thumb yes") && listed.contains("watching"),
         "{listed}"
     );
-    assert_eq!(home.ok("thumbs"), "ok thumbs made 1 waiting 0");
 
-    laptop.ok("follow home-box");
-    laptop.ok("wait thumbs 1");
-    assert_eq!(laptop.ok("peers"), "ok home-box copying on");
+    // The laptop shared once and the home box watched once; nothing is shared back.
+    home.ok(&format!("caption {photo} sunset"));
+    until_listed(&mut laptop, "\"sunset\"");
+    assert!(
+        laptop.ok("peers").starts_with("ok home-box "),
+        "the laptop lists the home box"
+    );
 
     laptop.quit();
     let mut laptop = Headless::start("laptop", &mesh, &photos);
     let listed = laptop.ok("ls");
     assert!(
-        listed.contains(&album_id) && listed.contains("\"Holiday\"") && listed.contains(&photo_id),
+        listed.contains(&album)
+            && listed.contains("\"Holiday\"")
+            && listed.contains(&photo)
+            && listed.contains("thumb yes")
+            && listed.contains("\"sunset\""),
         "laptop lost its data across restart: {listed}"
     );
-    assert!(listed.contains("thumb yes"), "{listed}");
 
     // NOTE(ts): the restarted laptop binds a new port; the home box must re-point at it from laptop.peer.
-    laptop.ok(&format!("album use {album_id}"));
+    laptop.ok(&format!("album use {album}"));
     laptop.ok("add next");
     home.ok("wait complete 2");
+    home.ok("wait thumbs 2");
 
     laptop.quit();
     home.quit();
 }
 
-/// The same file added to two albums stays in both, and saves answer and travel quickly.
+/// The same file added to two albums is one photo in both, and saves answer and travel quickly.
 ///
-/// NOTE(ts): item ids are unique across a node, so a photo id that ignored its album moved the
-/// photo out of the first album; and the screen's refresh used to replay the whole history, which
-/// made a save take seconds to show. The time limits are loose so a busy machine still passes.
+/// NOTE(ts): the time limits are loose so a busy machine still passes.
 #[test]
-fn one_photo_in_two_albums_stays_in_both_and_saves_are_prompt() {
+fn one_photo_in_two_albums_is_one_photo_and_saves_are_prompt() {
     use std::time::{Duration, Instant};
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -133,19 +173,19 @@ fn one_photo_in_two_albums_stays_in_both_and_saves_are_prompt() {
 
     let mut laptop = Headless::start("laptop", &mesh, &photos);
     let mut home = Headless::start("home-box", &mesh, &photos);
-    // The laptop has published its `.peer` file once it answers its first command.
-    laptop.ok("album new First");
-    home.ok("follow laptop");
+    home.ok("peers");
+    let first = third(&laptop.ok("album new First"));
     laptop.ok("add next");
     let started = Instant::now();
-    laptop.ok("album new Second");
+    let second = third(&laptop.ok("album new Second"));
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "a new album took {:?} to save",
         started.elapsed()
     );
     // The second album is now the current one, so the next add goes into it.
-    laptop.ok("add next");
+    let placed = laptop.ok("add next");
+    assert!(placed.starts_with("ok placed "), "{placed}");
 
     let listing = laptop.ok("ls");
     let albums: Vec<&str> = listing.split(" | ").collect();
@@ -158,15 +198,22 @@ fn one_photo_in_two_albums_stays_in_both_and_saves_are_prompt() {
     }
 
     let started = Instant::now();
+    laptop.ok(&format!("share {first} home-box watch"));
+    laptop.ok(&format!("share {second} home-box watch"));
+    home.ok("link laptop");
+    home.ok("wait offered 2");
+    home.ok(&format!("watch {first}"));
+    home.ok(&format!("watch {second}"));
     home.ok("wait albums 2");
-    home.ok("wait complete 2");
+    home.ok("wait complete 1");
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(10),
         "two albums took {:?} to reach the home box",
         started.elapsed()
     );
-    let copied = home.ok("ls");
+    let copied = until_listed(&mut home, "Second");
     assert_eq!(copied.matches("\"gradient\"").count(), 2, "{copied}");
+    assert!(home.ok("wait photos 1").contains("have 1 photos"));
 
     laptop.quit();
     home.quit();

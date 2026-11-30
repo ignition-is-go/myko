@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # The phone node's proof: a Mac-native headless laptop node and the app in the simulator share one fresh mesh dir.
-# The laptop makes an album with a thumbnailed photo; the UI test follows the laptop, sees it, makes its own album
-# and photo; then the laptop follows the phone and must receive that photo. A second Mac-native node runs with
-# `--network lan` in its own directory (no shared .peer files): the Lan UI test pastes its address into the app,
-# and the script follows the phone back by the address the app shows. Screenshots land in
+# The laptop makes an album and shares it with the phone once the phone has started; the UI test links the laptop,
+# finds the shared album, watches it, sees its photo and thumbnail, and captions that photo, which must reach the
+# laptop with nothing shared back. The phone then makes its own album and photo, and shares that
+# back; then the laptop links the phone, finds that album, watches it and must receive the photo. A second
+# Mac-native node runs with `--network lan` in its own directory (no shared .peer files): the Lan UI test pastes its
+# address into the app, and the script shares with the phone by the address the app shows. Screenshots land in
 # apps/photos/.mesh-ios-test/screenshots/.
 set -euo pipefail
 
@@ -42,9 +44,11 @@ lan_pid=$!
 exec 4>"$lan_dir/node.in"
 udid=""
 responder_pid=""
+sharer_pid=""
 
 cleanup() {
     [[ -n "$responder_pid" ]] && kill "$responder_pid" 2>/dev/null || true
+    [[ -n "$sharer_pid" ]] && kill "$sharer_pid" 2>/dev/null || true
     echo quit >&3 2>/dev/null || true
     echo quit >&4 2>/dev/null || true
     exec 3>&- 4>&- 2>/dev/null || true
@@ -79,14 +83,22 @@ send() {
 laptop() { send laptop 3 "$log" "$@"; }
 lan() { send lan 4 "$lan_log" "$@"; }
 
+# The id of the offered album titled $2 in node $1's `offered` reply.
+offered_id() {
+    "$1" offered >&2
+    sed -E "s/.*offered ([0-9a-f]+) \"$2\".*/\1/" <<<"$reply"
+}
+
 laptop album new Holiday
+holiday="$(awk '{print $3}' <<<"$reply")"
 laptop add "$script_dir/MykoPhotos/Samples/sample-3-forest.png"
-laptop thumbs
+laptop wait thumbs 1
 laptop ls
 
 lan album new Far
+far="$(awk '{print $3}' <<<"$reply")"
 lan add "$script_dir/MykoPhotos/Samples/sample-2-lake.png"
-lan thumbs
+lan wait thumbs 1
 lan whoami
 lan_address="${reply#ok }"
 
@@ -108,14 +120,26 @@ TEST_RUNNER_PHOTOS_MESH_DIR="$mesh_dir" TEST_RUNNER_PHOTOS_SCREENSHOT_DIR="$shot
     -resultBundlePath "$result" >"$test_root/xcodebuild.log" 2>&1 &
 test_pid=$!
 
-# NOTE(ts): the Lan test runs first (alphabetical) and writes the phone's address once its own photo is in.
-(
+# Waits up to five minutes for a file the UI test writes.
+await_file() {
     for _ in $(seq 1 3000); do
-        [[ -s "$lan_dir/phone-address" ]] && break
+        [[ -e "$1" ]] && return 0
+        kill -0 "$test_pid" 2>/dev/null || return 1
         sleep 0.1
     done
-    [[ -s "$lan_dir/phone-address" ]] || exit 1
-    lan follow-address "$(cat "$lan_dir/phone-address")"
+    return 1
+}
+
+# NOTE(ts): the Lan test runs first (alphabetical). It writes the phone's address once it has linked the lan node,
+# and `phone-shared` once it has shared an album of its own.
+(
+    await_file "$lan_dir/phone-address" || exit 1
+    phone_address="$(cat "$lan_dir/phone-address")"
+    lan share "$far" "$phone_address" change
+    await_file "$lan_dir/phone-shared" || exit 1
+    lan wait offered 1
+    near="$(offered_id lan Near)"
+    lan watch "$near"
     lan wait photos 2
     lan wait complete 2
     lan ls
@@ -123,20 +147,34 @@ test_pid=$!
 ) &
 responder_pid=$!
 
+# NOTE(ts): the laptop can share with the phone only once the phone has started and published phone.peer.
+# Sharing links the phone too, and that one share is all the laptop does before the phone's caption reaches it.
+(
+    await_file "$mesh_dir/phone.peer" || exit 1
+    laptop share "$holiday" phone change
+    await_file "$mesh_dir/phone-captioned" || exit 1
+    for _ in $(seq 1 600); do
+        laptop ls
+        [[ "$reply" == *"edited on phone"* ]] && break
+        sleep 0.1
+    done
+    [[ "$reply" == *"edited on phone"* ]] || { echo "the phone's caption did not reach the laptop" >&2; exit 1; }
+    touch "$mesh_dir/laptop-has-phone-caption"
+) &
+sharer_pid=$!
+
 # NOTE(ts): the test signals through files in the mesh dir so the app stays running while the laptop pulls from it.
-for _ in $(seq 1 3000); do
-    [[ -e "$mesh_dir/phone-added" ]] && break
-    kill -0 "$test_pid" 2>/dev/null || break
-    sleep 0.1
-done
-if [[ ! -e "$mesh_dir/phone-added" ]]; then
+if ! await_file "$mesh_dir/phone-added"; then
     wait "$test_pid" || true
     tail -n 60 "$test_root/xcodebuild.log" >&2
-    echo "UI test ended before the phone added its photo" >&2
+    echo "UI test ended before the phone shared its photo" >&2
     exit 1
 fi
+wait "$sharer_pid"
 
-laptop follow phone
+laptop wait offered 1
+shots="$(offered_id laptop "Phone shots")"
+laptop watch "$shots"
 laptop wait photos 2
 laptop wait complete 2
 laptop ls

@@ -103,8 +103,10 @@ fi
 cat <<MSG
 
 Myko Photos is running on "$device_name" in lan mode. To connect it to a desktop node:
-  desktop:  photos run --device laptop --mesh-dir <dir> --network lan     then type: whoami
-  phone:    Peers > paste that line into "Follow by address" > Follow address
-  desktop:  follow-address <the line under "This phone's address" on the phone>
+  desktop:  photos run --device laptop --mesh-dir <dir> --network lan --headless     then type: whoami
+  phone:    Peers > paste that line into "Link by address" > Link address
+  desktop:  share <album-id from ls> <the line under "This phone's address" on the phone> change
+            (the phone then lists it: tap Watch; changes on either side then reach the other)
+  phone:    open an album it made > Share with <desktop>; desktop: offered, then watch <album-id>
 Allow "Local Network" when the phone asks; without it only the relay path works.
 MSG

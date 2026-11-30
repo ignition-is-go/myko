@@ -4,61 +4,72 @@
 mod common;
 
 use myko_photos::{
-    app::{AlbumRow, PeerRow, PhotoRow, Snapshot, ThumbMode},
+    app::{AlbumRow, OfferedRow, PeerRow, PhotoRow, Reach, Snapshot, Watching},
+    command::{Command, PeerName},
     images,
-    ui::{self, Focus, View},
+    ui::{self, Focus, KeyAction, View},
 };
-use myko_photos_core::{
-    Album, AlbumId, Copying, Device, Favorite, OriginalChunkId, Photo, PhotoId,
+use myko_photos_core::{AlbumId, Device, Favorite, PhotoId};
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    style::Color,
 };
-use ratatui::{Terminal, backend::TestBackend, style::Color};
 
-fn photo(album: &AlbumId, id: &str, caption: &str, chunks: usize) -> Photo {
-    Photo {
+fn photo(id: &str, caption: &str, held: u32, total: u32) -> PhotoRow {
+    PhotoRow {
         id: PhotoId::from(id),
-        album_id: album.clone(),
         caption: caption.to_owned(),
         favorite: Favorite::NotMarked,
         width: 1600,
         height: 1067,
-        original: (0..chunks)
-            .map(|n| OriginalChunkId::from(format!("c{n}")))
-            .collect(),
+        thumbnail: None,
+        chunks_held: held,
+        chunks_total: total,
     }
 }
 
-#[test]
-fn screen_shows_album_photos_thumbnail_and_peer() {
-    let album_id = AlbumId::from("a1");
+fn snapshot() -> Snapshot {
     let thumb = images::make_thumbnail(&common::gradient_png(64, 48)).expect("thumbnail");
-    let snapshot = Snapshot {
+    Snapshot {
         albums: vec![AlbumRow {
-            album: Album {
-                id: album_id.clone(),
-                title: "Holiday".to_owned(),
-            },
+            id: AlbumId::from("a1"),
+            title: "Holiday".to_owned(),
+            watch: Watching::Watched,
             photos: vec![
                 PhotoRow {
-                    photo: photo(&album_id, "p1", "beach", 3),
                     thumbnail: Some(thumb),
-                    chunks_held: 3,
+                    ..photo("p1", "beach", 3, 3)
                 },
                 PhotoRow {
-                    photo: Photo {
-                        favorite: Favorite::Marked,
-                        ..photo(&album_id, "p2", "mountain", 4)
-                    },
-                    thumbnail: None,
-                    chunks_held: 1,
+                    favorite: Favorite::Marked,
+                    ..photo("p2", "mountain", 1, 4)
                 },
             ],
         }],
+        offered: vec![OfferedRow {
+            album: AlbumId::from("a2"),
+            title: "Garden".to_owned(),
+            from: "home-box".to_owned(),
+            watch: Watching::NotWatched,
+        }],
         peers: vec![PeerRow {
             name: "home-box".to_owned(),
-            copying: Copying::Off,
+            short: "3f9a2c1b0e".to_owned(),
+            reach: Reach::Away,
         }],
-    };
-    let mut view = View::new(Device::Laptop, ThumbMode::Manual);
+    }
+}
+
+const fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+#[test]
+fn screen_shows_album_photos_thumbnail_offer_and_peer() {
+    let snapshot = snapshot();
+    let mut view = View::new(Device::Laptop);
     view.focus = Focus::Photos;
 
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).expect("terminal");
@@ -77,15 +88,17 @@ fn screen_shows_album_photos_thumbnail_and_peer() {
 
     for expected in [
         "photos · laptop",
+        "makes thumbnails at cost 4",
         "Holiday (2)",
+        "Garden from home-box (w)",
         "beach",
         "1600x1067",
         "thumb",
         "3/3",
         "* mountain",
         "1/4",
-        "home-box copying off",
-        "n album",
+        "home-box away",
+        "w watch",
         "q quit",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
@@ -98,5 +111,40 @@ fn screen_shows_album_photos_thumbnail_and_peer() {
     assert!(
         preview_cells > 50,
         "thumbnail preview drew only {preview_cells} half-blocks\n{text}"
+    );
+}
+
+#[test]
+fn keys_watch_an_offer_share_with_a_peer_and_unwatch() {
+    let snapshot = snapshot();
+    let mut view = View::new(Device::Laptop);
+
+    view.album = 1;
+    assert_eq!(
+        ui::on_key(&mut view, &snapshot, key(KeyCode::Char('w'))),
+        KeyAction::Run(vec![Command::Watch(AlbumId::from("a2"))])
+    );
+    assert_eq!(
+        ui::on_key(&mut view, &snapshot, key(KeyCode::Char('s'))),
+        KeyAction::None,
+        "an album this node does not hold cannot be shared"
+    );
+
+    view.album = 0;
+    assert_eq!(
+        ui::on_key(&mut view, &snapshot, key(KeyCode::Char('s'))),
+        KeyAction::Run(vec![Command::Share {
+            album: AlbumId::from("a1"),
+            peer: PeerName::Endpoint("3f9a2c1b0e".to_owned()),
+            share: myko_photos_harness::Share::Change,
+        }])
+    );
+    assert_eq!(
+        ui::on_key(&mut view, &snapshot, key(KeyCode::Char('w'))),
+        KeyAction::Run(vec![Command::Unwatch(AlbumId::from("a1"))])
+    );
+    assert_eq!(
+        ui::on_key(&mut view, &snapshot, key(KeyCode::Char('l'))),
+        KeyAction::PickPeer
     );
 }

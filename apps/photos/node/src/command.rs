@@ -4,7 +4,8 @@
 use std::path::PathBuf;
 
 use myko_node::NativeNodeDescriptor;
-use myko_photos_core::{AlbumId, Copying, Device, Favorite, PhotoId};
+use myko_photos_core::{AlbumId, Device, Favorite, PhotoId};
+use myko_photos_harness::Share;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -21,19 +22,29 @@ pub enum Command {
         photo: PhotoId,
         favorite: Favorite,
     },
-    Thumbs,
-    Follow(Device),
-    /// Follows the node a pasted `whoami` line names; needs no shared folder.
-    FollowAddress(NativeNodeDescriptor),
-    /// Prints this node's address as one line for another node's `follow-address`.
+    /// Remembers a place that may hold albums, and watches the albums it shares with this node.
+    Link(PeerName),
+    Unlink(PeerName),
+    /// Keeps a copy of an album from every linked place.
+    Watch(AlbumId),
+    Unwatch(AlbumId),
+    /// Lets a peer watch (or change) one of this node's albums, and puts it on that peer's shelf.
+    Share {
+        album: AlbumId,
+        peer: PeerName,
+        share: Share,
+    },
+    Unshare {
+        album: AlbumId,
+        peer: PeerName,
+    },
+    /// Prints this node's address as one line for another node's `link`.
     Whoami,
-    /// Lists nodes seen through LAN discovery, numbered for `follow-nearby`.
+    /// Lists nodes seen through LAN discovery, numbered for `link <n>`.
     Nearby,
-    /// Follows entry `n` (from 1) of the last `nearby` listing order.
-    FollowNearby(usize),
-    Copying(PeerName, Copying),
-    Unfollow(PeerName),
     Ls,
+    /// Lists the albums linked peers have shared with this node.
+    Offered,
     Peers,
     Wait {
         what: Count,
@@ -54,17 +65,28 @@ pub enum PhotoSource {
     },
 }
 
-/// A followed peer as the user names it: a device with a `.peer` file, or the short endpoint id `peers` shows.
+/// A peer as a person names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerName {
+    /// A device with a `.peer` file in the mesh dir.
     Device(Device),
+    /// A pasted `whoami` line.
+    Address(NativeNodeDescriptor),
+    /// Entry `n` (from 1) of `nearby`.
+    Nearby(usize),
+    /// The short endpoint id `peers` shows.
     Endpoint(String),
 }
+
+/// Most digits a `nearby` number has; anything longer is a short endpoint id.
+const NEARBY_DIGITS: usize = 3;
 
 impl std::fmt::Display for PeerName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Device(device) => device.fmt(formatter),
+            Self::Address(descriptor) => descriptor.endpoint.id.fmt_short().fmt(formatter),
+            Self::Nearby(n) => write!(formatter, "nearby {n}"),
             Self::Endpoint(short) => formatter.write_str(short),
         }
     }
@@ -76,15 +98,29 @@ impl std::str::FromStr for PeerName {
     fn from_str(text: &str) -> Result<Self, String> {
         let text = text.trim();
         if text.is_empty() {
-            return Err("missing peer name".to_owned());
+            return Err(
+                "missing peer: a device, a myko1: address, a nearby number or an id from `peers`"
+                    .to_owned(),
+            );
         }
-        Ok(text
-            .parse()
-            .map_or_else(|_| Self::Endpoint(text.to_owned()), Self::Device))
+        if text.starts_with("myko1:") {
+            return myko_photos_harness::parse_address(text).map(Self::Address);
+        }
+        if let Ok(device) = text.parse() {
+            return Ok(Self::Device(device));
+        }
+        if text.len() <= NEARBY_DIGITS
+            && let Ok(n) = text.parse::<usize>()
+        {
+            return (n > 0)
+                .then_some(Self::Nearby(n))
+                .ok_or_else(|| "nearby numbers start at 1".to_owned());
+        }
+        Ok(Self::Endpoint(text.to_owned()))
     }
 }
 
-/// What `wait` counts across every album this node holds.
+/// What `wait` counts on this node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Count {
     Albums,
@@ -92,11 +128,22 @@ pub enum Count {
     /// Photos whose original chunks are all on this node.
     Complete,
     Thumbs,
+    /// Albums linked peers shared with this node.
+    Offered,
 }
 
-pub const HELP: &str = "commands: album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | favorite <photo-id> on|off | \
-                        thumbs | follow <device> | whoami | follow-address <text> | nearby | follow-nearby <n> | \
-                        copying <peer> on|off | unfollow <peer> | ls | peers | wait albums|photos|complete|thumbs <n> | quit";
+pub const HELP: &str = "commands: album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | \
+                        favorite <photo-id> on|off | link <device|address|n> | unlink <peer> | watch <album-id> | \
+                        unwatch <album-id> | share <album-id> <peer> watch|change | unshare <album-id> <peer> | \
+                        whoami | nearby | ls | offered | peers | wait albums|photos|complete|thumbs|offered <n> | quit";
+
+fn parse_share(word: Option<&str>) -> Result<Share, String> {
+    match word {
+        Some("watch") => Ok(Share::Watch),
+        Some("change") => Ok(Share::Change),
+        _ => Err("usage: share <album-id> <peer> watch|change".to_owned()),
+    }
+}
 
 impl Command {
     /// Parses one headless line.
@@ -139,23 +186,34 @@ impl Command {
                 };
                 Self::Favorite { photo, favorite }
             }
-            "thumbs" => Self::Thumbs,
-            "follow" => Self::Follow(device_arg(args.next())?),
-            "follow-address" => Self::FollowAddress(myko_photos_harness::parse_address(rest)?),
+            // NOTE(ts): an address is one token, but a paste may wrap it, so `link` takes the whole rest.
+            "link" => Self::Link(rest.parse()?),
+            "unlink" => Self::Unlink(rest.parse()?),
+            "watch" => Self::Watch(AlbumId::from(args.next().ok_or("usage: watch <album-id>")?)),
+            "unwatch" => Self::Unwatch(AlbumId::from(
+                args.next().ok_or("usage: unwatch <album-id>")?,
+            )),
+            "share" => {
+                let usage = "usage: share <album-id> <peer> watch|change";
+                let album = AlbumId::from(args.next().ok_or(usage)?);
+                let peer = args.next().ok_or(usage)?.parse()?;
+                Self::Share {
+                    album,
+                    peer,
+                    share: parse_share(args.next())?,
+                }
+            }
+            "unshare" => {
+                let usage = "usage: unshare <album-id> <peer>";
+                Self::Unshare {
+                    album: AlbumId::from(args.next().ok_or(usage)?),
+                    peer: args.next().ok_or(usage)?.parse()?,
+                }
+            }
             "whoami" => Self::Whoami,
             "nearby" => Self::Nearby,
-            "follow-nearby" => Self::FollowNearby(
-                args.next()
-                    .and_then(|n| n.parse().ok())
-                    .filter(|&n| n > 0)
-                    .ok_or("usage: follow-nearby <n> (from 1, as `nearby` lists them)")?,
-            ),
-            "unfollow" => Self::Unfollow(args.next().ok_or("usage: unfollow <peer>")?.parse()?),
-            "copying" => Self::Copying(
-                args.next().ok_or("usage: copying <peer> on|off")?.parse()?,
-                args.next().ok_or("usage: copying <peer> on|off")?.parse()?,
-            ),
             "ls" => Self::Ls,
+            "offered" => Self::Offered,
             "peers" => Self::Peers,
             "wait" => {
                 let what = match args.next() {
@@ -163,7 +221,12 @@ impl Command {
                     Some("photos") => Count::Photos,
                     Some("complete") => Count::Complete,
                     Some("thumbs") => Count::Thumbs,
-                    _ => return Err("usage: wait albums|photos|complete|thumbs <n>".to_owned()),
+                    Some("offered") => Count::Offered,
+                    _ => {
+                        return Err(
+                            "usage: wait albums|photos|complete|thumbs|offered <n>".to_owned()
+                        );
+                    }
                 };
                 let at_least = args
                     .next()
@@ -176,10 +239,6 @@ impl Command {
         };
         Ok(command)
     }
-}
-
-fn device_arg(arg: Option<&str>) -> Result<Device, String> {
-    arg.ok_or_else(|| "missing device name".to_owned())?.parse()
 }
 
 #[cfg(test)]
@@ -195,11 +254,31 @@ mod tests {
             })
         );
         assert_eq!(
-            Command::parse("copying laptop off"),
-            Ok(Command::Copying(
-                PeerName::Device(Device::Laptop),
-                Copying::Off
-            ))
+            Command::parse("link laptop"),
+            Ok(Command::Link(PeerName::Device(Device::Laptop)))
+        );
+        assert_eq!(
+            Command::parse("link 2"),
+            Ok(Command::Link(PeerName::Nearby(2)))
+        );
+        assert!(Command::parse("link 0").is_err());
+        assert!(Command::parse("link myko1:not-an-address").is_err());
+        assert_eq!(
+            Command::parse("unlink 3f9a2c1b0e"),
+            Ok(Command::Unlink(PeerName::Endpoint("3f9a2c1b0e".to_owned())))
+        );
+        assert_eq!(
+            Command::parse("share a1 home-box change"),
+            Ok(Command::Share {
+                album: AlbumId::from("a1"),
+                peer: PeerName::Device(Device::HomeBox),
+                share: Share::Change,
+            })
+        );
+        assert!(Command::parse("share a1 home-box edit").is_err());
+        assert_eq!(
+            Command::parse("watch a1"),
+            Ok(Command::Watch(AlbumId::from("a1")))
         );
         assert_eq!(
             Command::parse("caption abc a red door"),
@@ -208,33 +287,21 @@ mod tests {
                 text: "a red door".to_owned()
             })
         );
-        assert_eq!(
-            Command::parse("favorite abc on"),
-            Ok(Command::Favorite {
-                photo: PhotoId::from("abc"),
-                favorite: Favorite::Marked
-            })
-        );
         assert!(Command::parse("favorite abc maybe").is_err());
         assert_eq!(
-            Command::parse("wait photos 2"),
+            Command::parse("wait offered 1"),
             Ok(Command::Wait {
-                what: Count::Photos,
-                at_least: 2
+                what: Count::Offered,
+                at_least: 1
             })
         );
-        assert!(Command::parse("follow fridge").is_err());
-        assert_eq!(
-            Command::parse("unfollow 3f9a2c1b0e"),
-            Ok(Command::Unfollow(PeerName::Endpoint(
-                "3f9a2c1b0e".to_owned()
-            )))
-        );
-        assert_eq!(
-            Command::parse("follow-nearby 2"),
-            Ok(Command::FollowNearby(2))
-        );
-        assert!(Command::parse("follow-nearby 0").is_err());
-        assert!(Command::parse("follow-address not-an-address").is_err());
+        for retired in [
+            "follow laptop",
+            "copying laptop off",
+            "thumbs",
+            "follow-nearby 1",
+        ] {
+            assert!(Command::parse(retired).is_err(), "{retired} still parses");
+        }
     }
 }

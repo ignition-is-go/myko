@@ -47,6 +47,8 @@ Start a Mac-native node beside it (from $repo_dir):
 
     cargo run -p myko-photos --bin photos -- run --device laptop --mesh-dir "$mesh_dir"
 
-Then follow "phone" from the laptop (f) and "laptop" from the app's Peers screen.
+Then link "phone" from the laptop (l) and "laptop" from the app's Peers screen. Share an album with the
+other side (s on the laptop, "Share with" in an album the phone made), and watch it there (w, or "Watch").
+Changes then reach both sides; nothing is shared back.
 Stop the simulator with: xcrun simctl shutdown $udid
 MSG

@@ -1,6 +1,6 @@
 //! Terminal screen: a pure render of a [`Snapshot`] plus key handling that yields [`Command`]s.
 
-use myko_photos_core::{Copying, Device, Favorite, PhotoId};
+use myko_photos_core::{AlbumId, Device, Favorite, PhotoId};
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::{PhotoRow, Snapshot, ThumbMode},
+    app::{AlbumRow, OfferedRow, PhotoRow, Snapshot, Thumbnailing, Watching},
     command::{Command, PeerName, PhotoSource},
     images,
 };
@@ -28,7 +28,7 @@ pub enum TextPurpose {
     NewAlbum,
     Caption(PhotoId),
     /// A peer's `myko1:` address line, pasted from another machine or a phone.
-    FollowAddress,
+    LinkAddress,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,7 +48,6 @@ pub enum Input {
 #[derive(Debug, Clone)]
 pub struct View {
     pub device: Device,
-    pub thumbs: ThumbMode,
     pub focus: Focus,
     pub album: usize,
     pub photo: usize,
@@ -59,10 +58,9 @@ pub struct View {
 
 impl View {
     #[must_use]
-    pub fn new(device: Device, thumbs: ThumbMode) -> Self {
+    pub fn new(device: Device) -> Self {
         Self {
             device,
-            thumbs,
             focus: Focus::Albums,
             album: 0,
             photo: 0,
@@ -72,21 +70,66 @@ impl View {
         }
     }
 
+    fn selected_album<'a>(&self, snapshot: &'a Snapshot) -> Option<AlbumPick<'a>> {
+        album_list(snapshot).into_iter().nth(self.album)
+    }
+
     fn selected_photo<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a PhotoRow> {
-        snapshot.albums.get(self.album)?.photos.get(self.photo)
+        match self.selected_album(snapshot)? {
+            AlbumPick::Held(row) => row.photos.get(self.photo),
+            AlbumPick::Offered(_) => None,
+        }
     }
 
     /// Keeps selections inside the lists after data changes underneath them.
     pub fn clamp(&mut self, snapshot: &Snapshot) {
         let last = |len: usize| len.saturating_sub(1);
-        self.album = self.album.min(last(snapshot.albums.len()));
-        let photos = snapshot
-            .albums
-            .get(self.album)
-            .map_or(0, |row| row.photos.len());
+        self.album = self.album.min(last(album_list(snapshot).len()));
+        let photos = match self.selected_album(snapshot) {
+            Some(AlbumPick::Held(row)) => row.photos.len(),
+            _ => 0,
+        };
         self.photo = self.photo.min(last(photos));
         self.peer = self.peer.min(last(snapshot.peers.len()));
     }
+}
+
+/// One line of the albums panel: an album this node holds, or one a peer offers that it does not hold yet.
+#[derive(Debug, Clone, Copy)]
+pub enum AlbumPick<'a> {
+    Held(&'a AlbumRow),
+    Offered(&'a OfferedRow),
+}
+
+impl AlbumPick<'_> {
+    fn id(self) -> AlbumId {
+        match self {
+            Self::Held(row) => row.id.clone(),
+            Self::Offered(offer) => offer.album.clone(),
+        }
+    }
+
+    const fn watch(self) -> Watching {
+        match self {
+            Self::Held(row) => row.watch,
+            Self::Offered(offer) => offer.watch,
+        }
+    }
+}
+
+#[must_use]
+pub fn album_list(snapshot: &Snapshot) -> Vec<AlbumPick<'_>> {
+    snapshot
+        .albums
+        .iter()
+        .map(AlbumPick::Held)
+        .chain(
+            snapshot
+                .not_held_offers()
+                .into_iter()
+                .map(AlbumPick::Offered),
+        )
+        .collect()
 }
 
 /// What a key asks the event loop to do.
@@ -94,14 +137,14 @@ impl View {
 pub enum KeyAction {
     None,
     Run(Vec<Command>),
-    /// Open the peer picker; the loop fills it from the `.peer` files present.
+    /// Open the link picker; the loop fills it from the `.peer` files present.
     PickPeer,
 }
 
-pub const LEGEND: &str = "n new album · a add next photo · c caption · v favourite · t thumbs · f follow · w my address · p paste address · space copying · u unfollow · tab focus · q quit";
+pub const LEGEND: &str = "n new album · a add next photo · c caption · v favourite · w watch/unwatch · s share with peer · l link · p paste address · i my address · u unlink · tab focus · q quit";
 /// The same keys, short enough for a pane a third of a terminal wide.
 pub const SHORT_LEGEND: &str =
-    "n album · a add · c caption · v fav · t thumbs · f follow · w/p address · space copy · q quit";
+    "n album · a add · c caption · v fav · w watch · s share · l/p link · i address · q quit";
 
 /// Translates one key into view changes and commands.
 // NOTE(ts): some terminals and multiplexers deliver Enter as Ctrl+J or Ctrl+M,
@@ -134,9 +177,8 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
                     let command = match purpose.clone() {
                         TextPurpose::NewAlbum => Ok(Command::NewAlbum { title: text }),
                         TextPurpose::Caption(photo) => Ok(Command::Caption { photo, text }),
-                        TextPurpose::FollowAddress => {
-                            myko_photos_harness::parse_address(&text).map(Command::FollowAddress)
-                        }
+                        TextPurpose::LinkAddress => myko_photos_harness::parse_address(&text)
+                            .map(|descriptor| Command::Link(PeerName::Address(descriptor))),
                     };
                     view.input = Input::Keys;
                     return match command {
@@ -162,7 +204,7 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
                     let choice = choices.get(*index).copied();
                     view.input = Input::Keys;
                     return choice.map_or(KeyAction::None, |device| {
-                        KeyAction::Run(vec![Command::Follow(device)])
+                        KeyAction::Run(vec![Command::Link(PeerName::Device(device))])
                     });
                 }
                 _ => {}
@@ -171,8 +213,10 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
         }
         Input::Keys => {}
     }
-    let selected_peer = snapshot.peers.get(view.peer);
-    let peer_device = selected_peer.and_then(|peer| peer.name.parse::<PeerName>().ok());
+    let selected_peer = snapshot
+        .peers
+        .get(view.peer)
+        .map(|peer| PeerName::Endpoint(peer.short.clone()));
     match key.code {
         KeyCode::Char('q') => KeyAction::Run(vec![Command::Quit]),
         KeyCode::Tab => {
@@ -210,21 +254,21 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
             KeyAction::None
         }
         KeyCode::Char('a') => {
-            if let Some(row) = snapshot.albums.get(view.album) {
+            if let Some(AlbumPick::Held(row)) = view.selected_album(snapshot) {
                 KeyAction::Run(vec![
-                    Command::UseAlbum(row.album.id.clone()),
+                    Command::UseAlbum(row.id.clone()),
                     Command::Add(PhotoSource::NextFromFolder),
                 ])
             } else {
-                "make an album first (n)".clone_into(&mut view.status);
+                "pick an album this node holds, or make one (n)".clone_into(&mut view.status);
                 KeyAction::None
             }
         }
         KeyCode::Char('c') => {
             if let Some(row) = view.selected_photo(snapshot) {
                 view.input = Input::Text {
-                    purpose: TextPurpose::Caption(row.photo.id.clone()),
-                    buffer: row.photo.caption.clone(),
+                    purpose: TextPurpose::Caption(row.id.clone()),
+                    buffer: row.caption.clone(),
                 };
             }
             KeyAction::None
@@ -232,34 +276,49 @@ pub fn on_key(view: &mut View, snapshot: &Snapshot, key: KeyEvent) -> KeyAction 
         KeyCode::Char('v') => view
             .selected_photo(snapshot)
             .map_or(KeyAction::None, |row| {
-                let favorite = match row.photo.favorite {
+                let favorite = match row.favorite {
                     Favorite::Marked => Favorite::NotMarked,
                     Favorite::NotMarked => Favorite::Marked,
                 };
                 KeyAction::Run(vec![Command::Favorite {
-                    photo: row.photo.id.clone(),
+                    photo: row.id.clone(),
                     favorite,
                 }])
             }),
-        KeyCode::Char('t') => KeyAction::Run(vec![Command::Thumbs]),
-        KeyCode::Char('f') => KeyAction::PickPeer,
-        KeyCode::Char('w') => KeyAction::Run(vec![Command::Whoami]),
+        KeyCode::Char('w') => view
+            .selected_album(snapshot)
+            .map_or(KeyAction::None, |album| {
+                KeyAction::Run(vec![match album.watch() {
+                    Watching::Watched => Command::Unwatch(album.id()),
+                    Watching::NotWatched => Command::Watch(album.id()),
+                }])
+            }),
+        KeyCode::Char('s') => {
+            if let (Some(AlbumPick::Held(row)), Some(peer)) =
+                (view.selected_album(snapshot), selected_peer)
+            {
+                KeyAction::Run(vec![Command::Share {
+                    album: row.id.clone(),
+                    peer,
+                    share: myko_photos_harness::Share::Change,
+                }])
+            } else {
+                "select an album this node holds and a linked peer (tab) to share with"
+                    .clone_into(&mut view.status);
+                KeyAction::None
+            }
+        }
+        KeyCode::Char('l') => KeyAction::PickPeer,
+        KeyCode::Char('i') => KeyAction::Run(vec![Command::Whoami]),
         KeyCode::Char('p') => {
             view.input = Input::Text {
-                purpose: TextPurpose::FollowAddress,
+                purpose: TextPurpose::LinkAddress,
                 buffer: String::new(),
             };
             KeyAction::None
         }
-        KeyCode::Char(' ') => peer_device.map_or(KeyAction::None, |device| {
-            let next = match selected_peer.map(|peer| peer.copying) {
-                Some(Copying::On) => Copying::Off,
-                _ => Copying::On,
-            };
-            KeyAction::Run(vec![Command::Copying(device, next)])
-        }),
-        KeyCode::Char('u') => peer_device.map_or(KeyAction::None, |device| {
-            KeyAction::Run(vec![Command::Unfollow(device)])
+        KeyCode::Char('u') => selected_peer.map_or(KeyAction::None, |peer| {
+            KeyAction::Run(vec![Command::Unlink(peer)])
         }),
         _ => KeyAction::None,
     }
@@ -284,9 +343,9 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let thumbs = match view.thumbs {
-        ThumbMode::Manual => "thumbs: manual",
-        ThumbMode::Auto => "thumbs: auto (stand-in for claims, not built)",
+    let thumbs = match Thumbnailing::of(view.device) {
+        Thumbnailing::Offers { cost } => format!("makes thumbnails at cost {cost}"),
+        Thumbnailing::Declines => "makes no thumbnails".to_owned(),
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -295,7 +354,7 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
                 Style::new().add_modifier(Modifier::BOLD),
             ),
             Span::raw(if view.device == Device::Tv {
-                " · screen stand-in: shows what it follows, temporary copy deleted on quit"
+                " · screen stand-in: shows what it watches, temporary copy deleted on quit"
                     .to_owned()
             } else {
                 format!(" · role {:?} (label only) · {thumbs}", view.device.role()).to_lowercase()
@@ -328,10 +387,18 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
     let [albums_area, peers_area] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(peers_height)]).areas(left);
 
-    let albums: Vec<ListItem<'_>> = snapshot
-        .albums
-        .iter()
-        .map(|row| ListItem::new(format!("{} ({})", row.album.title, row.photos.len())))
+    let albums: Vec<ListItem<'_>> = album_list(snapshot)
+        .into_iter()
+        .map(|album| match album {
+            AlbumPick::Held(row) => ListItem::new(match row.watch {
+                Watching::Watched => format!("{} ({})", row.title, row.photos.len()),
+                Watching::NotWatched => format!("{} ({}) not watched", row.title, row.photos.len()),
+            }),
+            AlbumPick::Offered(offer) => {
+                ListItem::new(format!("{} from {} (w)", offer.title, offer.from))
+                    .style(Style::new().fg(Color::DarkGray))
+            }
+        })
         .collect();
     let mut album_state =
         ListState::default().with_selected((!albums.is_empty()).then_some(view.album));
@@ -346,38 +413,37 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
     let peers: Vec<ListItem<'_>> = snapshot
         .peers
         .iter()
-        .map(|peer| ListItem::new(format!("{} copying {}", peer.name, peer.copying)))
+        .map(|peer| ListItem::new(format!("{} {}", peer.name, peer.reach)))
         .collect();
     let mut peer_state =
         ListState::default().with_selected((!peers.is_empty()).then_some(view.peer));
     frame.render_stateful_widget(
         List::new(peers)
-            .block(panel("Peers (following)", view.focus == Focus::Peers))
+            .block(panel("Linked", view.focus == Focus::Peers))
             .highlight_symbol("> "),
         peers_area,
         &mut peer_state,
     );
 
-    let photos = snapshot
-        .albums
-        .get(view.album)
-        .map(|row| row.photos.as_slice())
-        .unwrap_or_default();
+    let photos = match view.selected_album(snapshot) {
+        Some(AlbumPick::Held(row)) => row.photos.as_slice(),
+        _ => &[],
+    };
     let rows: Vec<Row<'_>> = photos
         .iter()
         .map(|row| {
             Row::new(vec![
-                Cell::from(match row.photo.favorite {
-                    Favorite::Marked => format!("* {}", row.photo.caption),
-                    Favorite::NotMarked => row.photo.caption.clone(),
+                Cell::from(match row.favorite {
+                    Favorite::Marked => format!("* {}", row.caption),
+                    Favorite::NotMarked => row.caption.clone(),
                 }),
-                Cell::from(format!("{}x{}", row.photo.width, row.photo.height)),
+                Cell::from(format!("{}x{}", row.width, row.height)),
                 Cell::from(if row.thumbnail.is_some() {
                     "thumb"
                 } else {
                     "-"
                 }),
-                Cell::from(format!("{}/{}", row.chunks_held, row.photo.original.len())),
+                Cell::from(format!("{}/{}", row.chunks_held, row.chunks_total)),
             ])
         })
         .collect();
@@ -416,10 +482,10 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
             buffer,
         } => format!("caption: {buffer}_  (enter to save, esc to cancel)"),
         Input::Text {
-            purpose: TextPurpose::FollowAddress,
+            purpose: TextPurpose::LinkAddress,
             buffer,
         } => format!(
-            "paste a myko1: address ({} characters so far)  (enter to follow, esc to cancel)",
+            "paste a myko1: address ({} characters so far)  (enter to link, esc to cancel)",
             buffer.len()
         ),
         Input::PickPeer { choices, index } if choices.is_empty() => {
@@ -438,7 +504,7 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
                     }
                 })
                 .collect();
-            format!("follow: {}  (up/down, enter, esc)", names.join(" "))
+            format!("link: {}  (up/down, enter, esc)", names.join(" "))
         }
     };
     frame.render_widget(
@@ -463,7 +529,7 @@ fn render_preview(frame: &mut Frame<'_>, area: Rect, photo: Option<&PhotoRow>) {
     let message = match photo {
         None => "no photo selected",
         Some(row) => match &row.thumbnail {
-            None if row.complete() => "no thumbnail yet (t)",
+            None if row.complete() => "no thumbnail yet",
             None => "waiting for chunks",
             Some(bytes) => match images::half_blocks(bytes, inner.width, inner.height) {
                 Ok(cells) => {

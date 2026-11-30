@@ -1,39 +1,45 @@
 //! In-process mesh of photo-library nodes for federation integration tests.
 //!
-//! Each node is a real `myko_node::Node` with its own Redb journal in a temp
-//! directory and an Iroh endpoint bound to loopback, opened the same way the
-//! `myko-node` integration tests open theirs. There is no in-memory transport:
-//! nodes talk Iroh over 127.0.0.1.
+//! Each node is a real `myko_node::Node` with its own Redb journal and an Iroh
+//! endpoint, opened with every entity, edge, command, view and work the binary
+//! links. A node holds only what it watches: it links to places that may hold
+//! things, watches walks from albums, and serves an album only to principals
+//! it shared that album with. Every read is a view.
 
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use base64::Engine as _;
-use hyphae::Gettable as _;
+use myko::{
+    ApplicationHost, MykoApplication, MykoItem as _,
+    view::{TypedViewCellMap, ViewParams},
+};
 use myko_federation::{
-    AccessPolicy, AllowAllAccessPolicy, CommandWatchingClient as _, FederationPermission,
-    ItemQuery, ItemQueryResult, MykoCommand, NodeId, PrincipalId, ScopeGrant, ScopeGrantCoverage,
-    ScopeGrantPolicy,
+    AccessPolicy, DenyAllAccessPolicy, MykoCommand, MykoCommandContract, NodeId, PrincipalId, Walk,
+    entry::EntityRef,
 };
 use myko_node::{
-    AddPeer, ConfigureLanDiscovery, EndpointId, NativeNodeDescriptor, NearbyNodesView, Node,
-    RemovePeer, SetPeerReplication, endpoint_principal_id, peer_id,
+    ConfigureLanDiscovery, EndpointId, Grant, LanPresence, Link, NativeNodeDescriptor,
+    NearbyNodesView, Node, RemoveGrant, Unlink, Unwatch, WalkSyncStatus, Watch, WorkTally,
+    endpoint_principal_id, peer_id,
 };
-use myko_photos_core::{
-    AlbumId, AlbumPhotos, GetAllAlbums, GetAllPhotos, GetAllThumbnails, GetPhotosWithAlbum,
-    PhotoId, PhotoWithAlbum, SearchPhoto, album_scope,
-};
-
+pub use myko_node::{LanDiscoveryStatus, Share, WorkError, WorkPace};
 pub use myko_photos_core as core;
-pub use myko_photos_core::{Capacity, Copying, Device, Role};
+use myko_photos_core::{
+    AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, OriginalParts, OriginalsComplete, Photo,
+    PhotoId, RecordThumbnail,
+};
+pub use myko_photos_core::{Capacity, Device, Role};
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for anything a test waits on across the mesh.
-pub const SETTLE: Duration = Duration::from_secs(10);
+pub const SETTLE: Duration = Duration::from_secs(20);
+/// The one resource a photo node offers for thumbnail work.
+pub const THUMBNAIL_RESOURCE: &str = "cpu";
 
 /// Where a node listens and how far away its peers may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Network {
-    /// 127.0.0.1 only; peers on this machine find each other through `.peer` files.
+    /// 127.0.0.1 only.
     #[default]
     Loopback,
     /// Every interface, with Iroh relays and hole punching, so other machines can reach the node.
@@ -100,12 +106,26 @@ pub fn parse_address(text: &str) -> Result<NativeNodeDescriptor, String> {
     serde_json::from_slice(&json).map_err(|error| format!("address does not hold a node: {error}"))
 }
 
-/// A node seen through LAN discovery; its descriptor is unverified until followed.
+/// A node seen through LAN discovery; its descriptor is unverified until linked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NearbyNode {
     pub display_name: String,
     pub hostname: String,
     pub descriptor: NativeNodeDescriptor,
+}
+
+fn album_ref(album: &AlbumId) -> EntityRef {
+    EntityRef::new(Album::TYPE_NAME, album.as_ref())
+}
+
+/// Stand-in thumbnail bytes for a photo; tests never touch real images.
+#[must_use]
+pub fn sketch(photo: &Photo) -> Vec<u8> {
+    format!(
+        "thumbnail of {} at {}x{}",
+        photo.id, photo.width, photo.height
+    )
+    .into_bytes()
 }
 
 /// One running photo node.
@@ -115,15 +135,17 @@ pub struct PhotoNode {
 }
 
 impl PhotoNode {
-    /// Opens (or reopens) a durable node whose identity and journal live in `data_dir`.
+    /// Opens (or reopens) a durable node whose identity, journal, links and watches live in `data_dir`.
+    ///
+    /// It serves nothing until it shares something.
     ///
     /// # Errors
     ///
     /// Returns an error if the directory, journal, or endpoint cannot be opened.
     pub async fn open(device: Device, data_dir: &Path, network: Network) -> Result<Self, String> {
-        let application = myko_photos_core::photos_application();
+        let application = MykoApplication::linked();
         let policy =
-            |_: &_| -> Result<Arc<dyn AccessPolicy>, _> { Ok(Arc::new(AllowAllAccessPolicy)) };
+            |_: &_| -> Result<Arc<dyn AccessPolicy>, _> { Ok(Arc::new(DenyAllAccessPolicy)) };
         let node = match network {
             Network::Loopback => {
                 Node::open_loopback_application_with_policy(
@@ -152,18 +174,257 @@ impl PhotoNode {
         address_text(&self.node.descriptor())
     }
 
+    #[must_use]
+    pub fn node_id(&self) -> NodeId {
+        self.node.node().node_id()
+    }
+
+    /// The principal other nodes see this node as; shares name it.
+    #[must_use]
+    pub fn principal(&self) -> PrincipalId {
+        endpoint_principal_id(self.node.address().id)
+    }
+
+    /// Runs a command on this node and returns its result once it is saved here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error as text.
+    pub fn run<C>(&self, command: C) -> Result<C::Output, String>
+    where
+        C: myko::CommandHandler + MykoCommand + MykoCommandContract<Output = C::Result>,
+    {
+        self.node
+            .application()
+            .exec_command(command)
+            .map_err(|error| format!("{}: {error}", self.device))
+    }
+
+    /// Creates an album.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn create_album(&self, album: &AlbumId, title: &str) -> Result<(), String> {
+        self.run(CreateAlbum {
+            album: album.clone(),
+            title: title.to_owned(),
+        })
+        .map(drop)
+    }
+
+    /// Adds a photo with its whole original to an album, in as many commands as the original needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first command error.
+    pub fn add_photo(
+        &self,
+        album: &AlbumId,
+        photo: &PhotoId,
+        size: (u32, u32),
+        original: &[u8],
+    ) -> Result<(), String> {
+        let (add, rest) =
+            AddPhoto::split(album.clone(), photo.clone(), String::new(), size, original);
+        self.run(add)?;
+        rest.into_iter()
+            .try_for_each(|more| self.run(more).map(drop))
+    }
+
+    /// Remembers `place` as somewhere that may hold what this node watches. Copies nothing by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn link(&self, place: NativeNodeDescriptor) -> Result<(), String> {
+        self.run(Link {
+            reference: place.into(),
+        })
+        .map(drop)
+    }
+
+    /// Forgets a linked place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn unlink(&self, place: EndpointId) -> Result<(), String> {
+        self.run(Unlink {
+            peer_id: peer_id(place),
+        })
+    }
+
+    /// Keeps a copy of an album and everything it contains, from every linked place.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn watch(&self, album: &AlbumId) -> Result<(), String> {
+        self.run(Watch {
+            walk: Walk::from::<Album>(album),
+        })
+        .map(drop)
+    }
+
+    /// Stops following an album. What was copied stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn unwatch(&self, album: &AlbumId) -> Result<(), String> {
+        self.run(Unwatch {
+            walk: Walk::from::<Album>(album),
+        })
+    }
+
+    /// Lets `with` follow `album` from every node that holds it, this one included. The grant
+    /// is saved in the album and names this node too, so whoever copies the album serves both.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn share(&self, album: &AlbumId, with: PrincipalId, share: Share) -> Result<(), String> {
+        self.run(Grant {
+            start: album_ref(album),
+            granter: self.principal(),
+            grantee: with,
+            share,
+        })
+        .map(drop)
+    }
+
+    /// Takes back a share, here at once and on each other holder when it hears. What `with`
+    /// already copied stays with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn unshare(&self, album: &AlbumId, with: PrincipalId) -> Result<(), String> {
+        self.run(RemoveGrant {
+            start: album_ref(album),
+            grantee: with,
+        })
+    }
+
+    /// Opens a view on what this node holds. Rows change as copies arrive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the view cannot be built.
+    pub fn view<V: ViewParams>(&self, view: &V) -> Result<TypedViewCellMap<V::Item>, String> {
+        self.node.application().watch_view(view)
+    }
+
+    /// The rows a view has right now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the view cannot be built.
+    pub fn rows<V: ViewParams>(&self, view: &V) -> Result<Vec<Arc<V::Item>>, String> {
+        Ok(self
+            .view(view)?
+            .snapshot()
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect())
+    }
+
+    /// A photo's original as this node holds it, or `None` while the photo or any chunk is missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a view cannot be built.
+    pub fn original(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
+        self.originals().get(photo)
+    }
+
+    /// A reader of originals that outlives this borrow, for work that needs a photo's bytes.
+    #[must_use]
+    pub fn originals(&self) -> Originals {
+        Originals(self.node.application().clone())
+    }
+
+    /// Offers this node for the thumbnails of what `album` holds, at `cost`. Lower costs go first.
+    ///
+    /// The offer is saved with the album, so it reaches every node that watches it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn offer_thumbnails(&self, album: &AlbumId, cost: u32) -> Result<(), String> {
+        self.node
+            .offer::<MakeThumbnail>(album, THUMBNAIL_RESOURCE, cost)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Starts making thumbnails this node offered for, when its turn in each photo's line comes.
+    ///
+    /// This lasts until the node shuts down; call it again after every open.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the work list cannot be watched or this node already makes thumbnails.
+    pub fn make_thumbnails(
+        &self,
+        pace: WorkPace,
+        make: impl Fn(&Photo) -> Result<Vec<u8>, WorkError> + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        self.node
+            .perform_at::<MakeThumbnail, _>(pace, move |photo, _| {
+                Ok(RecordThumbnail {
+                    bytes: make(&photo)?,
+                    photo: photo.id.clone(),
+                })
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// How this node's thumbnail attempts ended so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the work runner state is poisoned.
+    pub fn thumbnail_tally(&self) -> Result<WorkTally, String> {
+        Ok(self
+            .node
+            .work_tally::<MakeThumbnail>()
+            .map_err(|error| error.to_string())?
+            .unwrap_or_default())
+    }
+
+    /// Progress of every album this node follows on every linked place.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the follower state is poisoned.
+    pub fn follows(&self) -> Result<Vec<WalkSyncStatus>, String> {
+        self.node.walk_statuses().map_err(|error| error.to_string())
+    }
+
     /// Advertises this node on the LAN under `display_name` and starts browsing for others.
     ///
     /// # Errors
     ///
     /// Returns the command error.
-    pub async fn enable_discovery(&self, display_name: String) -> Result<(), String> {
-        self.exec(ConfigureLanDiscovery {
+    pub fn enable_discovery(&self, display_name: String) -> Result<(), String> {
+        self.run(ConfigureLanDiscovery {
             display_name,
-            enabled: true,
+            presence: LanPresence::Advertised,
         })
-        .await
         .map(drop)
+    }
+
+    /// What LAN discovery on this node is doing, including why it is not running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the discovery runtime is not installed.
+    pub fn discovery_status(&self) -> Result<LanDiscoveryStatus, String> {
+        self.node
+            .lan_discovery_status()
+            .map_err(|error| error.to_string())
     }
 
     /// Nodes currently advertising on the LAN, this one excluded, sorted by name.
@@ -172,15 +433,12 @@ impl PhotoNode {
     ///
     /// Returns an error if the discovery view cannot be opened.
     pub fn nearby(&self) -> Result<Vec<NearbyNode>, String> {
-        let application = self.node.application();
-        let rows = application.watch_view(&NearbyNodesView {
-            source_node: application.node_id(),
-        })?;
+        let source_node = self.node_id();
         let own = self.node.address().id;
-        let mut nearby: Vec<NearbyNode> = rows
-            .snapshot()
+        let mut nearby: Vec<NearbyNode> = self
+            .rows(&NearbyNodesView { source_node })?
             .into_iter()
-            .map(|(_, row)| NearbyNode {
+            .map(|row| NearbyNode {
                 display_name: row.node.display_name.clone(),
                 hostname: row.node.hostname.clone(),
                 descriptor: row.node.descriptor.clone(),
@@ -191,323 +449,197 @@ impl PhotoNode {
         Ok(nearby)
     }
 
-    /// Adds `source` as a peer and starts copying its history (per-peer replication).
+    /// Stops this node. Its directory keeps everything for the next open.
     ///
     /// # Errors
     ///
-    /// Returns an error if the peer cannot be added.
-    pub async fn follow(&self, source: NativeNodeDescriptor) -> Result<(), String> {
-        self.exec(AddPeer {
-            reference: source.into(),
-        })
-        .await
-        .map(drop)
-    }
-
-    /// Switches per-peer copying on or off without forgetting the peer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the peer is unknown or the command fails.
-    pub async fn set_copying(&self, source: EndpointId, copying: Copying) -> Result<(), String> {
-        self.exec(SetPeerReplication {
-            peer_id: peer_id(source),
-            enabled: copying == Copying::On,
-        })
-        .await
-        .map(drop)
-    }
-
-    /// Forgets `source`, ending replication from it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the peer cannot be removed.
-    pub async fn unfollow(&self, source: EndpointId) -> Result<(), String> {
-        self.exec(RemovePeer {
-            peer_id: peer_id(source),
-        })
-        .await
-    }
-
-    #[must_use]
-    pub fn node_id(&self) -> NodeId {
-        self.node.node().node_id()
-    }
-
-    /// The transport principal other nodes see this node as; grants name it.
-    #[must_use]
-    pub fn principal(&self) -> PrincipalId {
-        endpoint_principal_id(self.node.address().id)
-    }
-
-    /// Runs a command on this node and waits for its durable typed result.
-    ///
-    /// # Errors
-    ///
-    /// Returns the command or transport error as text.
-    pub async fn exec<C: MykoCommand>(&self, command: C) -> Result<C::Output, String> {
+    /// Returns the shutdown error.
+    pub async fn close(self) -> Result<(), String> {
+        let device = self.device;
         self.node
-            .application()
-            .exec_typed_command(command)
+            .shutdown()
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| format!("shutdown {device}: {error}"))
     }
+}
 
-    /// Items of one type that originated on `origin`, as materialized locally right now.
+/// Reads originals from one node's views. Cheap to clone, and `'static`, so a
+/// thumbnail maker can carry it: the work runner hands over only the photo.
+#[derive(Clone)]
+pub struct Originals(ApplicationHost);
+
+impl Originals {
+    /// A photo's original, or `None` while the photo or any chunk is missing.
     ///
     /// # Errors
     ///
-    /// Returns an error if the local watch cannot be opened.
-    pub fn local_items<Q>(
-        &self,
-        origin: NodeId,
-        album: &AlbumId,
-        query: Q,
-    ) -> Result<ItemQueryResult<Q>, String>
-    where
-        Q: ItemQuery + Send + 'static,
-        ItemQueryResult<Q>: hyphae::CellValue + Default,
-    {
-        let watch = self
-            .node
-            .watch_items_reactive_in(origin, album_scope(album), query)
-            .map_err(|error| error.to_string())?;
-        Ok(watch.live().state().get().value.unwrap_or_default())
-    }
-
-    /// Albums from `origin` that this node holds a copy of.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the local watch cannot be opened.
-    pub fn albums(
-        &self,
-        origin: NodeId,
-        album: &AlbumId,
-    ) -> Result<Vec<myko_photos_core::Album>, String> {
-        self.local_items(origin, album, GetAllAlbums {})
-    }
-
-    /// The thumbnail work list this node computes from its own copy.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the local watches cannot be opened.
-    pub fn missing_thumbnails(
-        &self,
-        origin: NodeId,
-        album: &AlbumId,
-    ) -> Result<Vec<myko_photos_core::PhotoId>, String> {
-        let photos = self.local_items(origin, album, GetAllPhotos {})?;
-        let thumbnails = self.local_items(origin, album, GetAllThumbnails {})?;
-        Ok(myko_photos_core::photos_missing_thumbnails(
-            &photos,
-            &thumbnails,
+    /// Returns an error if a view cannot be built.
+    pub fn get(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
+        let Some(status) = self
+            .0
+            .watch_view(&OriginalsComplete {})?
+            .get_value(&Arc::from(photo.as_ref()))
+        else {
+            return Ok(None);
+        };
+        let mut parts: Vec<_> = self
+            .0
+            .watch_view(&OriginalParts {
+                photo: photo.clone(),
+            })?
+            .snapshot()
+            .into_iter()
+            .map(|(_, part)| part)
+            .collect();
+        if usize::try_from(status.total).ok() != Some(parts.len()) {
+            return Ok(None);
+        }
+        parts.sort_by_key(|part| part.index);
+        Ok(Some(
+            parts
+                .iter()
+                .flat_map(|part| part.bytes.iter().copied())
+                .collect(),
         ))
     }
-
-    /// Reads an album's photos from `server` over Iroh, as this node's principal.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the server refuses or the read times out.
-    pub async fn read_remote_photos(
-        &self,
-        server: &Self,
-        album: &AlbumId,
-    ) -> Result<Vec<myko_photos_core::Photo>, String> {
-        let client = self
-            .node
-            .replicator()
-            .application_client(server.node.address());
-        let scope_id = album_scope(album);
-        tokio::time::timeout(SETTLE, async {
-            let subscription = client
-                .follow_query(
-                    None,
-                    scope_id.clone(),
-                    &AlbumPhotos {
-                        origin: None,
-                        scope_id,
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(subscription.current().value.clone().unwrap_or_default())
-        })
-        .await
-        .map_err(|_| "remote photo read timed out".to_owned())?
-    }
-
-    /// Photos on this node whose caption matches `text`, best match first.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the search cannot be opened or times out.
-    pub async fn search_captions(&self, text: &str) -> Result<Vec<PhotoId>, String> {
-        let client = self
-            .node
-            .application_client(self.node_id())
-            .map_err(|error| error.to_string())?;
-        let report = SearchPhoto {
-            query: text.to_owned(),
-            limit: myko::search::default_search_limit(),
-        };
-        tokio::time::timeout(SETTLE, async {
-            let subscription = client
-                .follow_report(&report)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(subscription
-                .current()
-                .value
-                .clone()
-                .map(|result| result.ids)
-                .unwrap_or_default())
-        })
-        .await
-        .map_err(|_| "caption search timed out".to_owned())?
-    }
-
-    /// Every photo on this node with the title of its album.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the view cannot be opened or times out.
-    pub async fn photos_with_album(&self) -> Result<Vec<PhotoWithAlbum>, String> {
-        let client = self
-            .node
-            .application_client(self.node_id())
-            .map_err(|error| error.to_string())?;
-        tokio::time::timeout(SETTLE, async {
-            let subscription = client
-                .follow_view(&GetPhotosWithAlbum {})
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(subscription.current().value.clone().unwrap_or_default())
-        })
-        .await
-        .map_err(|_| "photo list timed out".to_owned())?
-    }
-
-    /// Replaces this node's serving policy with direct grants on albums.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the node's policy state is poisoned.
-    pub fn serve_grants(&self, grants: Vec<ScopeGrant>) -> Result<(), String> {
-        self.set_policy(Arc::new(ScopeGrantPolicy::new(grants)))
-    }
-
-    fn set_policy(&self, policy: Arc<dyn AccessPolicy>) -> Result<(), String> {
-        self.node
-            .set_access_policy(policy)
-            .map_err(|error| error.to_string())
-    }
 }
 
-/// What a grant lets the grantee do with one album.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Share {
-    Watch,
-    Change,
-}
-
-/// A direct grant for one album's subtree.
-#[must_use]
-pub fn album_grant(album: &AlbumId, grantee: PrincipalId, share: Share) -> ScopeGrant {
-    let mut permissions = vec![
-        FederationPermission::ReadState,
-        FederationPermission::Subscribe,
-        FederationPermission::ReadHistory,
-    ];
-    if share == Share::Change {
-        permissions.push(FederationPermission::Write);
-    }
-    ScopeGrant {
-        scope_id: album_scope(album),
-        coverage: ScopeGrantCoverage::Subtree,
-        grantee,
-        permissions,
-    }
-}
-
-/// The running cast, each with its own temp journal.
+/// The running cast on loopback, each node with its own journal under one temp directory.
 pub struct Mesh {
-    // NOTE(ts): held so journals live as long as the nodes; dropped after shutdown.
-    _dir: tempfile::TempDir,
     nodes: BTreeMap<Device, PhotoNode>,
+    // NOTE(ts): declared after the nodes so journals outlive them.
+    dir: tempfile::TempDir,
 }
 
 impl Mesh {
-    /// Starts the given devices, each serving the photos application with allow-all access.
+    /// Starts the given devices. None of them links, watches or shares anything yet.
     ///
     /// # Errors
     ///
     /// Returns an error if a temp directory or node cannot be opened.
     pub async fn start(devices: &[Device]) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let mut nodes = BTreeMap::new();
+        let mut mesh = Self {
+            nodes: BTreeMap::new(),
+            dir,
+        };
         for &device in devices {
-            let node =
-                PhotoNode::open(device, &dir.path().join(device.name()), Network::Loopback).await?;
-            nodes.insert(device, node);
+            mesh.open(device).await?;
         }
-        Ok(Self { _dir: dir, nodes })
+        Ok(mesh)
     }
 
-    /// The whole cast.
+    /// Opens `device` from its directory: fresh the first time, as it was left after [`Self::stop`].
     ///
     /// # Errors
     ///
-    /// Returns an error if any node cannot be opened.
-    pub async fn cast() -> Result<Self, String> {
-        Self::start(&Device::ALL).await
+    /// Returns an error if the device is already running or cannot be opened.
+    pub async fn open(&mut self, device: Device) -> Result<&PhotoNode, String> {
+        if self.nodes.contains_key(&device) {
+            return Err(format!("{device} is already running"));
+        }
+        let node = PhotoNode::open(
+            device,
+            &self.dir.path().join(device.name()),
+            Network::Loopback,
+        )
+        .await?;
+        Ok(self.nodes.entry(device).or_insert(node))
+    }
+
+    /// Shuts `device` down, keeping its directory for [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the device is not running or does not shut down cleanly.
+    pub async fn stop(&mut self, device: Device) -> Result<(), String> {
+        self.nodes
+            .remove(&device)
+            .ok_or_else(|| format!("{device} is not running"))?
+            .close()
+            .await
     }
 
     /// # Errors
     ///
-    /// Returns an error if the device was not started.
+    /// Returns an error if the device is not running.
     pub fn get(&self, device: Device) -> Result<&PhotoNode, String> {
         self.nodes
             .get(&device)
-            .ok_or_else(|| format!("{device:?} is not in this mesh"))
+            .ok_or_else(|| format!("{device} is not running"))
     }
 
-    /// `follower` adds `source` as a peer and starts copying its history (per-peer replication).
+    /// `from` links to `to`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the peer cannot be added.
-    pub async fn follow(&self, follower: Device, source: Device) -> Result<(), String> {
-        let source = self.get(source)?.node.descriptor();
-        self.get(follower)?.follow(source).await
+    /// Returns an error if either device is not running or the link is refused.
+    pub fn link(&self, from: Device, to: Device) -> Result<(), String> {
+        self.get(from)?.link(self.get(to)?.node.descriptor())
     }
 
-    /// Switches per-peer copying on or off without forgetting the peer.
+    /// `owner` lets `with` follow `album` from every node that holds it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the peer is unknown or the command fails.
-    pub async fn set_copying(
+    /// Returns an error if either device is not running or the share fails.
+    pub fn share(
         &self,
-        follower: Device,
-        source: Device,
-        copying: Copying,
+        owner: Device,
+        album: &AlbumId,
+        with: Device,
+        share: Share,
     ) -> Result<(), String> {
-        let source = self.get(source)?.node.address().id;
-        self.get(follower)?.set_copying(source, copying).await
+        self.get(owner)?
+            .share(album, self.get(with)?.principal(), share)
     }
 
-    /// `follower` forgets `source`, ending replication from it.
+    /// `owner` takes back what it shared of `album` with `with`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the peer cannot be removed.
-    pub async fn unfollow(&self, follower: Device, source: Device) -> Result<(), String> {
-        let source = self.get(source)?.node.address().id;
-        self.get(follower)?.unfollow(source).await
+    /// Returns an error if either device is not running or the command fails.
+    pub fn unshare(&self, owner: Device, album: &AlbumId, with: Device) -> Result<(), String> {
+        self.get(owner)?.unshare(album, self.get(with)?.principal())
+    }
+
+    /// `owner` shares `album` to change with each other device in `circle`, once. Every device
+    /// links every other and watches the album, so whatever any of them writes into it reaches
+    /// all of them: a node receives only from places it linked, and only what it watches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first device or command error.
+    pub fn gather(&self, owner: Device, album: &AlbumId, circle: &[Device]) -> Result<(), String> {
+        for &other in circle.iter().filter(|&&other| other != owner) {
+            self.share(owner, album, other, Share::Change)?;
+        }
+        for &device in circle {
+            for &other in circle.iter().filter(|&&other| other != device) {
+                self.link(device, other)?;
+            }
+            self.get(device)?.watch(album)?;
+        }
+        Ok(())
+    }
+
+    /// Waits until `holds` is true on every device in `devices`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `description` on timeout, or the first error `holds` reports.
+    pub async fn on_all(
+        &self,
+        devices: &[Device],
+        description: &str,
+        holds: impl Fn(&PhotoNode) -> Result<bool, String> + Send + Sync,
+    ) -> Result<(), String> {
+        eventually(description, || {
+            devices
+                .iter()
+                .try_fold(true, |all, &device| Ok(all && holds(self.get(device)?)?))
+        })
+        .await
     }
 
     /// Stops every node cleanly.
@@ -516,12 +648,8 @@ impl Mesh {
     ///
     /// Returns the first shutdown error.
     pub async fn shutdown(self) -> Result<(), String> {
-        for (device, photo) in self.nodes {
-            photo
-                .node
-                .shutdown()
-                .await
-                .map_err(|error| format!("shutdown {device:?}: {error}"))?;
+        for (_, node) in self.nodes {
+            node.close().await?;
         }
         Ok(())
     }
@@ -541,11 +669,11 @@ pub async fn eventually(
             if check()? {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .map_err(|_| description.to_owned())?
+    .map_err(|_| format!("timed out waiting until {description}"))?
 }
 
 #[cfg(test)]
@@ -572,10 +700,7 @@ mod tests {
             text: node.address()?,
             descriptor: node.node.descriptor(),
         };
-        node.node
-            .shutdown()
-            .await
-            .map_err(|error| error.to_string())?;
+        node.close().await?;
         Ok(seen)
     }
 

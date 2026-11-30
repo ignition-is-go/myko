@@ -1,23 +1,28 @@
 //! One durable photo node on disk, and every operation a person or script can ask of it.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use myko_node::{NativeNodeDescriptor, Peer};
+use myko::{MykoItem as _, view::TypedViewCellMap};
+use myko_federation::{PrincipalId, Walk, entry::EntityRef};
+use myko_node::{EndpointId, Grant, NativeNodeDescriptor, Unwatch, Watch, endpoint_principal_id};
 use myko_photos_core::{
-    AddPhoto, Album, AlbumId, Copying, CreateAlbum, Device, OriginalChunk, OriginalChunkId, Photo,
-    PhotoId, RecordThumbnail, SetCaption, SetFavorite, Thumbnail, chunk_id,
-    photos_missing_thumbnails, reassemble,
+    AddPhoto, AlbumId, AlbumListing, AlbumPhoto, Albums, Device, Favorite, OriginalStatus,
+    OriginalsComplete, PhotoId, PhotosInAlbum, PlaceInAlbum, Role, SetCaption, SetFavorite, Shelf,
+    ShelfListing, ShelveAlbum, Shelves, ThumbnailBytes, Thumbnails, UnshelveAlbum, shelf_id,
 };
-use myko_photos_harness::{Network, PhotoNode};
+use myko_photos_harness::{LanDiscoveryStatus, Network, PhotoNode, Share, WorkError, WorkPace};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     command::{Command, Count, PeerName, PhotoSource},
     images,
+    views::{LinkRow, Links, WatchedAlbum, WatchedAlbums},
 };
 
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
@@ -26,13 +31,28 @@ const PHOTO_ID_LEN: usize = 12;
 /// How long `whoami` waits in Lan mode for the endpoint to learn its relay before printing anyway.
 const ADDRESS_SETTLE: Duration = Duration::from_secs(5);
 
-/// Whether this node makes thumbnails on its own as photos arrive.
-///
-/// NOTE(ts): `Auto` stands in for the claims mechanism on the docs site, which is not built.
+/// Whether a device takes part in thumbnail work, and at what cost. Lower costs go first,
+/// so a desktop with a GPU or a fan is asked before a phone on a battery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThumbMode {
-    Manual,
-    Auto,
+pub enum Thumbnailing {
+    Offers {
+        cost: u32,
+    },
+    /// The screen stand-in saves nothing, thumbnails included.
+    Declines,
+}
+
+impl Thumbnailing {
+    #[must_use]
+    pub const fn of(device: Device) -> Self {
+        match device {
+            Device::GpuBox => Self::Offers { cost: 1 },
+            Device::HomeBox => Self::Offers { cost: 2 },
+            Device::Laptop => Self::Offers { cost: 4 },
+            Device::Phone => Self::Offers { cost: 16 },
+            Device::Tv => Self::Declines,
+        }
+    }
 }
 
 /// The shared directory every node on one machine uses to find the others by device name.
@@ -90,57 +110,124 @@ impl MeshDir {
     }
 }
 
-/// Everything the screen shows, read from the node's local copy.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Whether this node keeps a copy of an album from its linked places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watching {
+    Watched,
+    NotWatched,
+}
+
+impl std::fmt::Display for Watching {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Watched => "watching",
+            Self::NotWatched => "not-watching",
+        })
+    }
+}
+
+/// Whether a linked place answers right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Connected,
+    Away,
+}
+
+impl std::fmt::Display for Reach {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Connected => "connected",
+            Self::Away => "away",
+        })
+    }
+}
+
+/// Everything the screen shows, read from the node's views.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Albums this node holds.
     pub albums: Vec<AlbumRow>,
+    /// Albums linked peers shared with this node, held or not.
+    pub offered: Vec<OfferedRow>,
     pub peers: Vec<PeerRow>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlbumRow {
-    pub album: Album,
+    pub id: AlbumId,
+    pub title: String,
+    pub watch: Watching,
     pub photos: Vec<PhotoRow>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotoRow {
-    pub photo: Photo,
+    pub id: PhotoId,
+    pub caption: String,
+    pub favorite: Favorite,
+    pub width: u32,
+    pub height: u32,
     pub thumbnail: Option<Vec<u8>>,
-    pub chunks_held: usize,
+    pub chunks_held: u32,
+    pub chunks_total: u32,
 }
 
 impl PhotoRow {
     #[must_use]
     pub const fn complete(&self) -> bool {
-        self.chunks_held == self.photo.original.len()
+        self.chunks_held == self.chunks_total
     }
+}
+
+/// An album a linked peer put on the shelf it keeps for this node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfferedRow {
+    pub album: AlbumId,
+    pub title: String,
+    /// The peer that shared it, named as [`PeerRow::name`] names it.
+    pub from: String,
+    pub watch: Watching,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerRow {
-    /// The device whose `.peer` file names this endpoint, or the endpoint id when none does.
+    /// The device whose `.peer` file names this endpoint, its LAN name, or its short id.
     pub name: String,
-    pub copying: Copying,
+    /// The short endpoint id, which `unlink` and `share` also take.
+    pub short: String,
+    pub reach: Reach,
 }
 
 impl Snapshot {
+    fn photos(&self) -> BTreeMap<&PhotoId, &PhotoRow> {
+        self.albums
+            .iter()
+            .flat_map(|album| &album.photos)
+            .map(|photo| (&photo.id, photo))
+            .collect()
+    }
+
+    /// Photos count once however many albums they are in.
     #[must_use]
     pub fn count(&self, what: Count) -> usize {
-        let photos = self.albums.iter().flat_map(|album| &album.photos);
+        let photos = self.photos().into_values();
         match what {
             Count::Albums => self.albums.len(),
             Count::Photos => photos.count(),
             Count::Complete => photos.filter(|row| row.complete()).count(),
             Count::Thumbs => photos.filter(|row| row.thumbnail.is_some()).count(),
+            Count::Offered => self.offered.len(),
         }
     }
 
-    fn photo(&self, id: &PhotoId) -> Option<&PhotoRow> {
-        self.albums
+    /// The albums a person can pick from: those held, then those offered and not held yet.
+    #[must_use]
+    pub fn not_held_offers(&self) -> Vec<&OfferedRow> {
+        let held: BTreeSet<&AlbumId> = self.albums.iter().map(|row| &row.id).collect();
+        self.offered
             .iter()
-            .flat_map(|album| &album.photos)
-            .find(|row| &row.photo.id == id)
+            .filter(|offer| !held.contains(&offer.album))
+            .collect()
     }
 }
 
@@ -151,29 +238,37 @@ pub enum Reply {
     Quit,
 }
 
+/// The views the screen reads, opened once.
+struct Screen {
+    albums: TypedViewCellMap<AlbumListing>,
+    photos: Mutex<BTreeMap<AlbumId, TypedViewCellMap<AlbumPhoto>>>,
+    originals: TypedViewCellMap<OriginalStatus>,
+    thumbnails: TypedViewCellMap<ThumbnailBytes>,
+    shelves: TypedViewCellMap<ShelfListing>,
+    links: TypedViewCellMap<LinkRow>,
+    watched: TypedViewCellMap<WatchedAlbum>,
+}
+
+fn rows<T>(view: &TypedViewCellMap<T>) -> Vec<Arc<T>>
+where
+    T: Clone + std::fmt::Debug + PartialEq + Send + Sync + 'static,
+{
+    view.snapshot().into_iter().map(|(_, row)| row).collect()
+}
+
 pub struct App {
     pub device: Device,
-    pub thumbs: ThumbMode,
     pub network: Network,
     mesh: MeshDir,
     photos_dir: PathBuf,
     node: PhotoNode,
     current_album: Option<AlbumId>,
-    screen: std::sync::Mutex<ScreenCache>,
-}
-
-/// The albums last read from the node, and how far into its log that read reached.
-///
-/// NOTE(ts): reading albums replays the node's whole history, photo chunks included. The screen
-/// refreshes several times a second, so it only rereads when the log has grown.
-#[derive(Default)]
-struct ScreenCache {
-    read_through: Option<myko_federation::LogPosition>,
-    albums: Option<Vec<AlbumRow>>,
+    screen: Screen,
 }
 
 impl App {
-    /// Opens the device's node under the mesh dir, publishes its descriptor, and re-points remembered peers.
+    /// Opens the device's node under the mesh dir, publishes its descriptor, starts its thumbnail
+    /// work, and re-points remembered links.
     ///
     /// # Errors
     ///
@@ -182,7 +277,6 @@ impl App {
         device: Device,
         mesh: MeshDir,
         photos_dir: PathBuf,
-        thumbs: ThumbMode,
         network: Network,
         label: String,
     ) -> Result<Self, String> {
@@ -195,19 +289,39 @@ impl App {
         let node = PhotoNode::open(device, &mesh.node_dir(device), network).await?;
         mesh.publish(device, &node.node.descriptor())?;
         if network == Network::Lan {
-            node.enable_discovery(label).await?;
+            node.enable_discovery(label)?;
         }
+        if let Thumbnailing::Offers { .. } = Thumbnailing::of(device) {
+            // NOTE(ts): the work runner hands over only the photo, so the original's bytes come
+            // from this node's own views; a node missing a chunk leaves the photo to the next in line.
+            let originals = node.originals();
+            node.make_thumbnails(WorkPace::default(), move |photo| {
+                let original = originals
+                    .get(&photo.id)
+                    .map_err(WorkError::new)?
+                    .ok_or_else(|| WorkError::new("the original is not all here yet"))?;
+                images::make_thumbnail(&original).map_err(WorkError::new)
+            })?;
+        }
+        let screen = Screen {
+            albums: node.view(&Albums {})?,
+            photos: Mutex::default(),
+            originals: node.view(&OriginalsComplete {})?,
+            thumbnails: node.view(&Thumbnails {})?,
+            shelves: node.view(&Shelves {})?,
+            links: node.view(&Links {})?,
+            watched: node.view(&WatchedAlbums {})?,
+        };
         let app = Self {
             device,
-            thumbs,
             network,
             mesh,
             photos_dir,
             node,
             current_album: None,
-            screen: std::sync::Mutex::default(),
+            screen,
         };
-        app.refresh_peer_addresses().await?;
+        app.refresh_peer_addresses()?;
         Ok(app)
     }
 
@@ -218,11 +332,7 @@ impl App {
     /// Returns the node's shutdown error.
     pub async fn shutdown(self) -> Result<(), String> {
         let (device, mesh) = (self.device, self.mesh);
-        self.node
-            .node
-            .shutdown()
-            .await
-            .map_err(|error| error.to_string())?;
+        self.node.close().await?;
         if device == Device::Tv {
             Self::forget_copy(&mesh)?;
         }
@@ -236,11 +346,12 @@ impl App {
                 | Command::Add(_)
                 | Command::Caption { .. }
                 | Command::Favorite { .. }
-                | Command::Thumbs
+                | Command::Share { .. }
+                | Command::Unshare { .. }
         );
-        if self.device == Device::Tv && saves {
+        if self.device.role() == Role::Screen && saves {
             return Err(
-                "the tv only shows albums from the nodes it follows; it saves nothing".to_owned(),
+                "the tv only shows albums it watches; it saves and shares nothing".to_owned(),
             );
         }
         Ok(())
@@ -278,175 +389,185 @@ impl App {
         self.current_album.as_ref()
     }
 
-    /// The framework restores remembered peers on reopen, but a loopback endpoint binds a fresh port each start.
-    ///
-    /// NOTE(ts): so a remembered peer's stored address goes stale when that peer restarts. Re-adding it from its
-    /// current `.peer` file keeps the relationship; the copying switch is put back the way it was.
+    fn me(&self) -> PrincipalId {
+        self.node.principal()
+    }
+
+    /// A loopback endpoint binds a fresh port each start, so a linked peer's stored address goes
+    /// stale when that peer restarts. Linking it again from its current `.peer` file fixes that.
     ///
     /// # Errors
     ///
-    /// Returns an error if the peer roster cannot be read or a peer cannot be re-added.
-    pub async fn refresh_peer_addresses(&self) -> Result<(), String> {
-        for peer in self.peer_items()? {
-            let Some((_, descriptor)) = self.descriptor_for(&peer)? else {
+    /// Returns an error if a `.peer` file cannot be read or a link cannot be saved.
+    pub fn refresh_peer_addresses(&self) -> Result<(), String> {
+        let links = rows(&self.screen.links);
+        for device in self.mesh.published(self.device) {
+            let Some(descriptor) = self.mesh.descriptor(device)? else {
                 continue;
             };
-            if descriptor.endpoint == peer.endpoint {
-                continue;
-            }
-            let id = descriptor.endpoint.id;
-            self.node.follow(descriptor).await?;
-            if !peer.replication_enabled {
-                self.node.set_copying(id, Copying::Off).await?;
+            let id = descriptor.endpoint.id.to_string();
+            let current = serde_json::to_string(&descriptor.endpoint).unwrap_or_default();
+            if links
+                .iter()
+                .any(|link| link.endpoint_id == id && link.endpoint != current)
+            {
+                self.node.link(descriptor)?;
             }
         }
         Ok(())
     }
 
-    fn peer_items(&self) -> Result<Vec<Peer>, String> {
-        let local = self.node.node_id();
-        Ok(self
-            .node
-            .node
-            .node()
-            .project_items_from::<Peer>(Some(local))
-            .map_err(|error| error.to_string())?
-            .values()
-            .cloned()
-            .collect())
+    fn linked(&self) -> Vec<EndpointId> {
+        rows(&self.screen.links)
+            .iter()
+            .filter_map(|link| link.endpoint_id.parse().ok())
+            .collect()
     }
 
-    fn descriptor_for(
-        &self,
-        peer: &Peer,
-    ) -> Result<Option<(Device, NativeNodeDescriptor)>, String> {
-        for device in self.mesh.published(self.device) {
-            if let Some(descriptor) = self.mesh.descriptor(device)?
-                && descriptor.endpoint.id == peer.endpoint.id
-            {
-                return Ok(Some((device, descriptor)));
-            }
+    fn peer_name(&self, endpoint: EndpointId) -> String {
+        let published = self
+            .mesh
+            .published(self.device)
+            .into_iter()
+            .find(|&device| {
+                self.mesh
+                    .descriptor(device)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|descriptor| descriptor.endpoint.id == endpoint)
+            });
+        if let Some(device) = published {
+            return device.to_string();
         }
-        Ok(None)
+        self.node
+            .nearby()
+            .ok()
+            .and_then(|nearby| {
+                nearby
+                    .into_iter()
+                    .find(|node| node.descriptor.endpoint.id == endpoint)
+            })
+            .map_or_else(
+                || endpoint.fmt_short().to_string(),
+                |node| node.display_name,
+            )
     }
 
-    fn items<T: myko::MykoItem + Clone>(&self) -> Result<Vec<T>, String> {
-        Ok(self
-            .node
-            .node
-            .node()
-            .project_items::<T>()
-            .map_err(|error| error.to_string())?
-            .values()
-            .cloned()
-            .collect())
+    fn album_photos(&self, album: &AlbumId) -> Result<Vec<Arc<AlbumPhoto>>, String> {
+        let mut open = self
+            .screen
+            .photos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !open.contains_key(album) {
+            let view = self.node.view(&PhotosInAlbum {
+                album: album.clone(),
+            })?;
+            open.insert(album.clone(), view);
+        }
+        Ok(open.get(album).map(rows).unwrap_or_default())
     }
 
-    /// Reads albums, photos, thumbnails, held chunks, and peers from this node's local copy.
+    /// Reads albums, photos, thumbnails, held chunks, offers and peers from this node's views.
     ///
     /// # Errors
     ///
-    /// Returns an error if local state cannot be read.
+    /// Returns an error if a view cannot be opened.
     pub fn snapshot(&self) -> Result<Snapshot, String> {
-        let albums = self.albums_if_changed()?;
-        let mut peers = Vec::new();
-        for peer in self.peer_items()? {
-            let name = self.descriptor_for(&peer)?.map_or_else(
-                || peer.endpoint.id.fmt_short().to_string(),
-                |(device, _)| device.to_string(),
-            );
-            peers.push(PeerRow {
-                name,
-                copying: if peer.replication_enabled {
-                    Copying::On
-                } else {
-                    Copying::Off
-                },
+        let watched: BTreeSet<Arc<str>> = rows(&self.screen.watched)
+            .iter()
+            .map(|row| Arc::clone(&row.id))
+            .collect();
+        let watch = |album: &str| {
+            if watched.contains(album) {
+                Watching::Watched
+            } else {
+                Watching::NotWatched
+            }
+        };
+        let mut albums = Vec::new();
+        for listing in rows(&self.screen.albums) {
+            let id = AlbumId::from(Arc::clone(&listing.id));
+            let mut photos: Vec<PhotoRow> = self
+                .album_photos(&id)?
+                .iter()
+                .map(|photo| {
+                    let status = self.screen.originals.get_value(&photo.id);
+                    PhotoRow {
+                        id: PhotoId::from(Arc::clone(&photo.id)),
+                        caption: photo.caption.clone(),
+                        favorite: photo.favorite,
+                        width: photo.width,
+                        height: photo.height,
+                        thumbnail: self
+                            .screen
+                            .thumbnails
+                            .get_value(&photo.id)
+                            .map(|thumbnail| thumbnail.bytes.clone()),
+                        chunks_held: status.as_ref().map_or(0, |status| status.held),
+                        chunks_total: status.as_ref().map_or(0, |status| status.total),
+                    }
+                })
+                .collect();
+            photos.sort_by(|a, b| a.caption.cmp(&b.caption).then(a.id.cmp(&b.id)));
+            albums.push(AlbumRow {
+                watch: watch(&listing.id),
+                id,
+                title: listing.title.clone(),
+                photos,
             });
         }
-        peers.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Snapshot { albums, peers })
-    }
+        albums.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
 
-    fn albums_if_changed(&self) -> Result<Vec<AlbumRow>, String> {
-        let (read_through, cached) = {
-            let screen = self
-                .screen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (screen.read_through, screen.albums.clone())
-        };
-        let newer = self
-            .node
-            .node
-            .node()
-            .events_after(read_through)
-            .map_err(|error| error.to_string())?;
-        if let (Some(albums), true) = (cached, newer.is_empty()) {
-            return Ok(albums);
-        }
-        let read_through = newer
-            .last()
-            .map_or(read_through, |last| Some(last.position));
-        drop(newer);
-        let albums = self.read_albums()?;
-        let mut screen = self
-            .screen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        screen.read_through = read_through;
-        screen.albums = Some(albums.clone());
-        drop(screen);
-        Ok(albums)
-    }
-
-    fn read_albums(&self) -> Result<Vec<AlbumRow>, String> {
-        let photos = self.items::<Photo>()?;
-        let thumbnails = self.items::<Thumbnail>()?;
-        let held: BTreeSet<OriginalChunkId> = self
-            .items::<OriginalChunk>()?
-            .into_iter()
-            .map(|chunk| chunk.id)
-            .collect();
-        let mut albums: Vec<AlbumRow> = self
-            .items::<Album>()?
-            .into_iter()
-            .map(|album| {
-                let mut rows: Vec<PhotoRow> = photos
+        let me = self.me().to_string();
+        let linked = self.linked();
+        let mut offered: Vec<OfferedRow> = rows(&self.screen.shelves)
+            .iter()
+            .filter(|shelf| shelf.grantee == me)
+            .flat_map(|shelf| {
+                let from = linked
                     .iter()
-                    .filter(|photo| photo.album_id == album.id)
-                    .map(|photo| PhotoRow {
-                        thumbnail: thumbnails
-                            .iter()
-                            .find(|thumb| thumb.photo_id == photo.id)
-                            .map(|thumb| thumb.bytes.clone()),
-                        chunks_held: photo
-                            .original
-                            .iter()
-                            .filter(|id| held.contains(*id))
-                            .count(),
-                        photo: photo.clone(),
+                    .find(|&&endpoint| endpoint_principal_id(endpoint).to_string() == shelf.owner)
+                    .map_or_else(|| shelf.owner.clone(), |&endpoint| self.peer_name(endpoint));
+                shelf
+                    .albums
+                    .iter()
+                    .map(|listed| OfferedRow {
+                        album: listed.album.clone(),
+                        title: listed.title.clone(),
+                        from: from.clone(),
+                        watch: watch(&listed.album),
                     })
-                    .collect();
-                rows.sort_by(|a, b| {
-                    a.photo
-                        .caption
-                        .cmp(&b.photo.caption)
-                        .then(a.photo.id.cmp(&b.photo.id))
-                });
-                AlbumRow {
-                    album,
-                    photos: rows,
-                }
+                    .collect::<Vec<_>>()
             })
             .collect();
-        albums.sort_by(|a, b| {
-            a.album
-                .title
-                .cmp(&b.album.title)
-                .then(a.album.id.cmp(&b.album.id))
-        });
-        Ok(albums)
+        offered.sort_by(|a, b| (&a.title, &a.album).cmp(&(&b.title, &b.album)));
+
+        let following: BTreeSet<EndpointId> = self
+            .node
+            .follows()?
+            .into_iter()
+            .filter(|status| status.link == myko_node::WalkLinkState::Following)
+            .map(|status| status.peer.id)
+            .collect();
+        let mut peers: Vec<PeerRow> = linked
+            .into_iter()
+            .map(|endpoint| PeerRow {
+                name: self.peer_name(endpoint),
+                short: endpoint.fmt_short().to_string(),
+                reach: if following.contains(&endpoint) {
+                    Reach::Connected
+                } else {
+                    Reach::Away
+                },
+            })
+            .collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Snapshot {
+            albums,
+            offered,
+            peers,
+        })
     }
 
     /// Runs one command and describes the result on one line.
@@ -458,73 +579,57 @@ impl App {
         self.refuse_saves_on_screen(&command)?;
         let line = match command {
             Command::NewAlbum { title } => {
-                let album_id = AlbumId::from(uuid::Uuid::new_v4().simple().to_string());
-                self.node
-                    .exec(CreateAlbum {
-                        album_id: album_id.clone(),
-                        title: title.clone(),
-                    })
-                    .await?;
-                self.current_album = Some(album_id.clone());
-                format!("album {album_id} {title:?}")
+                let album = AlbumId::from(uuid::Uuid::new_v4().simple().to_string());
+                self.node.create_album(&album, &title)?;
+                // NOTE(ts): the owner watches its own album too, so what a peer it shares with
+                // changes comes back from that peer.
+                self.watch(&album)?;
+                self.current_album = Some(album.clone());
+                format!("album {album} {title:?}")
             }
-            Command::UseAlbum(album_id) => {
-                if !self
-                    .snapshot()?
+            Command::UseAlbum(album) => {
+                if self
+                    .screen
                     .albums
-                    .iter()
-                    .any(|row| row.album.id == album_id)
+                    .get_value(&Arc::from(album.as_ref()))
+                    .is_none()
                 {
-                    return Err(format!("no album {album_id} on this node"));
+                    return Err(format!("no album {album} on this node"));
                 }
-                self.current_album = Some(album_id.clone());
-                format!("using album {album_id}")
+                self.current_album = Some(album.clone());
+                format!("using album {album}")
             }
-            Command::Add(source) => self.add(source).await?,
+            Command::Add(source) => self.add(source)?,
             Command::Caption { photo, text } => {
-                let snapshot = self.snapshot()?;
-                let row = snapshot
-                    .photo(&photo)
-                    .ok_or_else(|| format!("no photo {photo} on this node"))?;
-                self.node
-                    .exec(SetCaption {
-                        album_id: row.photo.album_id.clone(),
-                        photo_id: photo.clone(),
-                        caption: text.clone(),
-                    })
-                    .await?;
+                self.node.run(SetCaption {
+                    photo: photo.clone(),
+                    caption: text.clone(),
+                })?;
                 format!("caption {photo} {text:?}")
             }
             Command::Favorite { photo, favorite } => {
-                let snapshot = self.snapshot()?;
-                let row = snapshot
-                    .photo(&photo)
-                    .ok_or_else(|| format!("no photo {photo} on this node"))?;
-                self.node
-                    .exec(SetFavorite {
-                        album_id: row.photo.album_id.clone(),
-                        photo_id: photo.clone(),
-                        favorite,
-                    })
-                    .await?;
+                self.node.run(SetFavorite {
+                    photo: photo.clone(),
+                    favorite,
+                })?;
                 format!("favorite {photo} {favorite:?}")
             }
-            Command::Thumbs => {
-                let (made, waiting) = self.make_thumbnails().await?;
-                format!("thumbs made {made} waiting {waiting}")
+            Command::Link(peer) => self.link(&peer)?,
+            Command::Unlink(peer) => self.unlink(&peer)?,
+            Command::Watch(album) => {
+                self.watch(&album)?;
+                format!("watching {album}")
             }
-            Command::Follow(device) => {
-                let descriptor = self.published_descriptor(device)?;
-                self.node.follow(descriptor).await?;
-                format!("following {device}")
+            Command::Unwatch(album) => {
+                self.node.unwatch(&album)?;
+                format!("unwatched {album}")
             }
-            Command::FollowAddress(_)
-            | Command::Whoami
-            | Command::Nearby
-            | Command::FollowNearby(_)
-            | Command::Copying(..)
-            | Command::Unfollow(_) => self.run_peer_command(command).await?,
+            Command::Share { album, peer, share } => self.share(&album, &peer, share)?,
+            Command::Unshare { album, peer } => self.unshare(&album, &peer)?,
+            Command::Whoami => self.address().await?,
+            Command::Nearby => self.describe_nearby()?,
             Command::Ls => describe(&self.snapshot()?),
+            Command::Offered => describe_offered(&self.snapshot()?),
             Command::Peers => {
                 let peers = self.snapshot()?.peers;
                 if peers.is_empty() {
@@ -532,90 +637,188 @@ impl App {
                 } else {
                     peers
                         .iter()
-                        .map(|peer| format!("{} copying {}", peer.name, peer.copying))
+                        .map(|peer| format!("{} {} {}", peer.name, peer.short, peer.reach))
                         .collect::<Vec<_>>()
                         .join("; ")
                 }
             }
-            Command::Wait { what, at_least } => {
-                let deadline = tokio::time::Instant::now().checked_add(WAIT_LIMIT);
-                loop {
-                    let have = self.snapshot()?.count(what);
-                    if have >= at_least {
-                        break format!("have {have} {what:?}").to_lowercase();
-                    }
-                    if deadline.is_none_or(|deadline| tokio::time::Instant::now() >= deadline) {
-                        return Err(
-                            format!("timed out with {have} of {at_least} {what:?}").to_lowercase()
-                        );
-                    }
-                    tokio::time::sleep(POLL).await;
-                }
-            }
+            Command::Wait { what, at_least } => self.wait(what, at_least).await?,
             Command::Quit => return Ok(Reply::Quit),
         };
         Ok(Reply::Line(line))
     }
 
-    /// The commands that name peers by address, discovery, or short id rather than by `.peer` file.
-    async fn run_peer_command(&self, command: Command) -> Result<String, String> {
-        Ok(match command {
-            Command::FollowAddress(descriptor) => {
-                if descriptor.node_id == self.node.node_id() {
-                    return Err("a node cannot follow itself".to_owned());
+    fn unlink(&self, peer: &PeerName) -> Result<String, String> {
+        let endpoint = self.endpoint(peer)?;
+        let name = self.peer_name(endpoint);
+        self.node.unlink(endpoint)?;
+        self.node.run(Unwatch {
+            walk: Walk::from::<Shelf>(&self.shelf_from(endpoint)),
+        })?;
+        Ok(format!("unlinked {name}"))
+    }
+
+    fn unshare(&self, album: &AlbumId, peer: &PeerName) -> Result<String, String> {
+        let endpoint = self.endpoint(peer)?;
+        let grantee = endpoint_principal_id(endpoint);
+        self.node.unshare(album, grantee.clone())?;
+        self.node.run(UnshelveAlbum {
+            owner: self.me().to_string(),
+            grantee: grantee.to_string(),
+            album: album.clone(),
+        })?;
+        Ok(format!(
+            "unshared {album} with {}",
+            self.peer_name(endpoint)
+        ))
+    }
+
+    async fn wait(&self, what: Count, at_least: usize) -> Result<String, String> {
+        let deadline = tokio::time::Instant::now().checked_add(WAIT_LIMIT);
+        loop {
+            let have = self.snapshot()?.count(what);
+            if have >= at_least {
+                return Ok(format!("have {have} {what:?}").to_lowercase());
+            }
+            if deadline.is_none_or(|deadline| tokio::time::Instant::now() >= deadline) {
+                return Err(format!("timed out with {have} of {at_least} {what:?}").to_lowercase());
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Watches an album and offers this node for its thumbnails.
+    fn watch(&self, album: &AlbumId) -> Result<(), String> {
+        self.node.watch(album)?;
+        if let Thumbnailing::Offers { cost } = Thumbnailing::of(self.device) {
+            self.node.offer_thumbnails(album, cost)?;
+        }
+        Ok(())
+    }
+
+    /// The shelf a linked peer keeps for this node.
+    fn shelf_from(&self, peer: EndpointId) -> myko_photos_core::ShelfId {
+        shelf_id(
+            &endpoint_principal_id(peer).to_string(),
+            &self.me().to_string(),
+        )
+    }
+
+    fn link(&self, peer: &PeerName) -> Result<String, String> {
+        let descriptor = match peer {
+            PeerName::Device(device) => self.published_descriptor(*device)?,
+            PeerName::Address(descriptor) => descriptor.clone(),
+            PeerName::Nearby(n) => self.nearby_node(*n)?.descriptor,
+            PeerName::Endpoint(short) => {
+                return Err(format!(
+                    "link needs a device, a myko1: address or a nearby number, not {short}"
+                ));
+            }
+        };
+        if descriptor.node_id == self.node.node_id() {
+            return Err("a node cannot link to itself".to_owned());
+        }
+        let endpoint = descriptor.endpoint.id;
+        self.node.link(descriptor)?;
+        // NOTE(ts): the peer's shelf for this node lists what it shared, so its albums can be
+        // watched without their ids travelling by hand.
+        self.node.run(Watch {
+            walk: Walk::from::<Shelf>(&self.shelf_from(endpoint)),
+        })?;
+        Ok(format!("linked {}", self.peer_name(endpoint)))
+    }
+
+    fn share(&self, album: &AlbumId, peer: &PeerName, share: Share) -> Result<String, String> {
+        if self
+            .screen
+            .albums
+            .get_value(&Arc::from(album.as_ref()))
+            .is_none()
+        {
+            return Err(format!("no album {album} on this node"));
+        }
+        let endpoint = self.endpoint(peer)?;
+        // NOTE(ts): this node receives only from places it linked, so what the peer changes
+        // comes back only once the peer is one of them.
+        if !self.linked().contains(&endpoint) {
+            self.link(peer)?;
+        }
+        let grantee = endpoint_principal_id(endpoint);
+        self.node.share(album, grantee.clone(), share)?;
+        let owner = self.me().to_string();
+        let listed_on = shelf_id(&owner, &grantee.to_string());
+        self.node.run(ShelveAlbum {
+            owner,
+            grantee: grantee.to_string(),
+            album: album.clone(),
+        })?;
+        self.node.run(Grant {
+            start: EntityRef::new(Shelf::TYPE_NAME, listed_on.as_ref()),
+            granter: self.me(),
+            grantee,
+            share: Share::Watch,
+        })?;
+        let share = match share {
+            Share::Watch => "watch",
+            Share::Change => "change",
+        };
+        Ok(format!(
+            "shared {album} with {} {share}",
+            self.peer_name(endpoint)
+        ))
+    }
+
+    /// The endpoint a peer name points at.
+    fn endpoint(&self, peer: &PeerName) -> Result<EndpointId, String> {
+        match peer {
+            PeerName::Device(device) => Ok(self.published_descriptor(*device)?.endpoint.id),
+            PeerName::Address(descriptor) => Ok(descriptor.endpoint.id),
+            PeerName::Nearby(n) => Ok(self.nearby_node(*n)?.descriptor.endpoint.id),
+            PeerName::Endpoint(short) => self
+                .linked()
+                .into_iter()
+                .find(|id| id.fmt_short().to_string() == *short)
+                .ok_or_else(|| format!("no linked peer {short}; run `peers`")),
+        }
+    }
+
+    fn nearby_node(&self, n: usize) -> Result<myko_photos_harness::NearbyNode, String> {
+        self.node
+            .nearby()?
+            .into_iter()
+            .nth(n.saturating_sub(1))
+            .ok_or_else(|| format!("no nearby node {n}; run `nearby`"))
+    }
+
+    fn describe_nearby(&self) -> Result<String, String> {
+        let nearby = self.node.nearby()?;
+        if nearby.is_empty() {
+            return Ok(match self.node.discovery_status()? {
+                LanDiscoveryStatus::Browsing | LanDiscoveryStatus::Settling => {
+                    "nobody nearby yet".to_owned()
                 }
-                let short = descriptor.endpoint.id.fmt_short().to_string();
-                self.node.follow(descriptor).await?;
-                format!("following {short}")
-            }
-            Command::Whoami => self.address().await?,
-            Command::Nearby => {
-                let nearby = self.node.nearby()?;
-                if nearby.is_empty() {
-                    match self.network {
-                        Network::Lan => "nobody nearby yet".to_owned(),
-                        Network::Loopback => {
-                            "discovery is off in loopback mode (run with --network lan)".to_owned()
-                        }
-                    }
-                } else {
-                    nearby
-                        .iter()
-                        .zip(1_usize..)
-                        .map(|(node, n)| {
-                            format!(
-                                "{n} {}@{} {}",
-                                node.display_name,
-                                node.hostname,
-                                node.descriptor.endpoint.id.fmt_short()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
+                LanDiscoveryStatus::Hidden => "discovery is turned off".to_owned(),
+                LanDiscoveryStatus::LoopbackOnly => {
+                    "discovery is off in loopback mode (run with --network lan)".to_owned()
                 }
-            }
-            Command::FollowNearby(n) => {
-                let node = self
-                    .node
-                    .nearby()?
-                    .into_iter()
-                    .nth(n.saturating_sub(1))
-                    .ok_or_else(|| format!("no nearby node {n}; run `nearby`"))?;
-                self.node.follow(node.descriptor).await?;
-                format!("following {}@{}", node.display_name, node.hostname)
-            }
-            Command::Copying(peer, copying) => {
-                let id = self.peer_endpoint(&peer)?;
-                self.node.set_copying(id, copying).await?;
-                format!("copying {peer} {copying}")
-            }
-            Command::Unfollow(peer) => {
-                let id = self.peer_endpoint(&peer)?;
-                self.node.unfollow(id).await?;
-                format!("unfollowed {peer}")
-            }
-            other => return Err(format!("not a peer command: {other:?}")),
-        })
+                LanDiscoveryStatus::Failed(reason) => {
+                    format!("discovery could not start ({reason}); link by pasted address")
+                }
+            });
+        }
+        Ok(nearby
+            .iter()
+            .zip(1_usize..)
+            .map(|(node, n)| {
+                format!(
+                    "{n} {}@{} {}",
+                    node.display_name,
+                    node.hostname,
+                    node.descriptor.endpoint.id.fmt_short()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; "))
     }
 
     /// This node's address as one pasteable line.
@@ -647,38 +850,24 @@ impl App {
         self.node.nearby()
     }
 
-    fn peer_endpoint(&self, peer: &PeerName) -> Result<myko_node::EndpointId, String> {
-        match peer {
-            PeerName::Device(device) => Ok(self.published_descriptor(*device)?.endpoint.id),
-            PeerName::Endpoint(short) => self
-                .peer_items()?
-                .into_iter()
-                .map(|peer| peer.endpoint.id)
-                .find(|id| id.fmt_short().to_string() == *short)
-                .ok_or_else(|| format!("no followed peer {short}")),
-        }
-    }
-
     fn published_descriptor(&self, device: Device) -> Result<NativeNodeDescriptor, String> {
         if device == self.device {
-            return Err("a node cannot follow itself".to_owned());
+            return Err("a node cannot link to itself".to_owned());
         }
         self.mesh
             .descriptor(device)?
             .ok_or_else(|| format!("{device} has not started in this mesh dir (no {device}.peer)"))
     }
 
-    async fn add(&self, source: PhotoSource) -> Result<String, String> {
-        let album_id = self
+    fn add(&self, source: PhotoSource) -> Result<String, String> {
+        let album = self
             .current_album
             .clone()
             .ok_or("no album selected: run `album new <title>` or `album use <id>` first")?;
-        let snapshot = self.snapshot()?;
-        let present: BTreeSet<&PhotoId> = snapshot
-            .albums
+        let present: BTreeSet<PhotoId> = self
+            .album_photos(&album)?
             .iter()
-            .filter(|row| row.album.id == album_id)
-            .flat_map(|row| row.photos.iter().map(|photo| &photo.photo.id))
+            .map(|photo| PhotoId::from(Arc::clone(&photo.id)))
             .collect();
         let (path, bytes) = match source {
             PhotoSource::Path(path) => {
@@ -687,45 +876,47 @@ impl App {
                 (path, bytes)
             }
             PhotoSource::Bytes { name, bytes } => (PathBuf::from(name), bytes),
-            PhotoSource::NextFromFolder => {
-                self.next_from_folder(&album_id, &present)?.ok_or_else(|| {
-                    format!(
-                        "every photo in {} is already in this album",
-                        self.photos_dir.display()
-                    )
-                })?
-            }
+            PhotoSource::NextFromFolder => self.next_from_folder(&present)?.ok_or_else(|| {
+                format!(
+                    "every photo in {} is already in this album",
+                    self.photos_dir.display()
+                )
+            })?,
         };
-        let photo_id = photo_id(&album_id, &bytes);
-        if present.contains(&photo_id) {
-            return Ok(format!("already have {photo_id}"));
+        let photo = photo_id(&bytes);
+        if present.contains(&photo) {
+            return Ok(format!("already have {photo}"));
+        }
+        // NOTE(ts): one file is one photo; adding it to a second album places the same photo there.
+        if self
+            .screen
+            .originals
+            .get_value(&Arc::from(photo.as_ref()))
+            .is_some()
+        {
+            self.node.run(PlaceInAlbum {
+                album: album.clone(),
+                photo: photo.clone(),
+            })?;
+            return Ok(format!("placed {photo} in {album}"));
         }
         let (width, height) = images::dimensions(&bytes)?;
-        let photo = self
-            .node
-            .exec(AddPhoto {
-                album_id,
-                photo_id,
-                caption: path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                width,
-                height,
-                original: bytes,
-            })
-            .await?;
-        Ok(format!(
-            "added {} {width}x{height} chunks {}",
-            photo.id,
-            photo.original.len()
-        ))
+        let caption = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let (add, rest) = AddPhoto::split(album, photo.clone(), caption, (width, height), &bytes);
+        let chunks = add.chunks;
+        self.node.run(add)?;
+        for more in rest {
+            self.node.run(more)?;
+        }
+        Ok(format!("added {photo} {width}x{height} chunks {chunks}"))
     }
 
     fn next_from_folder(
         &self,
-        album_id: &AlbumId,
-        present: &BTreeSet<&PhotoId>,
+        present: &BTreeSet<PhotoId>,
     ) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
         let mut files: Vec<PathBuf> = fs::read_dir(&self.photos_dir)
             .map_err(|error| {
@@ -740,54 +931,19 @@ impl App {
         files.sort();
         for path in files {
             let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-            if !present.contains(&photo_id(album_id, &bytes)) {
+            if !present.contains(&photo_id(&bytes)) {
                 return Ok(Some((path, bytes)));
             }
         }
         Ok(None)
     }
-
-    /// Makes a thumbnail for every photo on this node's work list whose chunks are all here.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if local state cannot be read or a thumbnail cannot be made or saved.
-    pub async fn make_thumbnails(&self) -> Result<(usize, usize), String> {
-        let photos = self.items::<Photo>()?;
-        let missing = photos_missing_thumbnails(&photos, &self.items::<Thumbnail>()?);
-        if missing.is_empty() {
-            return Ok((0, 0));
-        }
-        let chunks = self.items::<OriginalChunk>()?;
-        let (mut made, mut waiting) = (0_usize, 0_usize);
-        for photo in photos.iter().filter(|photo| missing.contains(&photo.id)) {
-            let Some(original) = reassemble(photo, &chunks) else {
-                waiting = waiting.saturating_add(1);
-                continue;
-            };
-            self.node
-                .exec(RecordThumbnail {
-                    album_id: photo.album_id.clone(),
-                    photo_id: photo.id.clone(),
-                    bytes: images::make_thumbnail(&original)?,
-                })
-                .await?;
-            made = made.saturating_add(1);
-        }
-        Ok((made, waiting))
-    }
 }
 
-/// The id of a photo is a prefix of its content hash within its album, so adding the same file
-/// to one album twice is a no-op and adding it to a second album makes a second photo.
-fn photo_id(album_id: &AlbumId, bytes: &[u8]) -> PhotoId {
-    PhotoId::from(
-        chunk_id(album_id, bytes)
-            .to_string()
-            .chars()
-            .take(PHOTO_ID_LEN)
-            .collect::<String>(),
-    )
+/// A photo's id is a prefix of its content hash, so one file is one photo in every album it is in.
+fn photo_id(bytes: &[u8]) -> PhotoId {
+    let mut id = hex::encode(Sha256::digest(bytes));
+    id.truncate(PHOTO_ID_LEN);
+    PhotoId::from(id)
 }
 
 fn is_image(path: &Path) -> bool {
@@ -810,27 +966,45 @@ fn describe(snapshot: &Snapshot) -> String {
                 .map(|photo| {
                     format!(
                         "{} {}x{} chunks {}/{} thumb {} {:?}",
-                        photo.photo.id,
-                        photo.photo.width,
-                        photo.photo.height,
+                        photo.id,
+                        photo.width,
+                        photo.height,
                         photo.chunks_held,
-                        photo.photo.original.len(),
+                        photo.chunks_total,
                         if photo.thumbnail.is_some() {
                             "yes"
                         } else {
                             "no"
                         },
-                        photo.photo.caption,
+                        photo.caption,
                     )
                 })
                 .collect();
             format!(
-                "album {} {:?} [{}]",
-                row.album.id,
-                row.album.title,
+                "album {} {:?} {} [{}]",
+                row.id,
+                row.title,
+                row.watch,
                 photos.join(", ")
             )
         })
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+fn describe_offered(snapshot: &Snapshot) -> String {
+    if snapshot.offered.is_empty() {
+        return "nothing offered: a linked peer has to `share` an album with this node".to_owned();
+    }
+    snapshot
+        .offered
+        .iter()
+        .map(|offer| {
+            format!(
+                "offered {} {:?} from {} {}",
+                offer.album, offer.title, offer.from, offer.watch
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }

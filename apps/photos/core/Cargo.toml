@@ -11,9 +11,9 @@ workspace = true
 
 [dependencies]
 hex.workspace = true
-hyphae.workspace = true
-myko = { workspace = true, features = ["search"] }
-myko-federation.workspace = true
-myko-items.workspace = true
+myko.workspace = true
 serde.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+myko-federation.workspace = true

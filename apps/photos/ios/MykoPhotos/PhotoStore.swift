@@ -46,9 +46,9 @@ enum NodeState {
 }
 
 /// How a device with a `.peer` file relates to this phone.
-enum PeerLink: Equatable {
-    case notFollowed
-    case followed(CopyingState)
+enum PeerLink {
+    case notLinked
+    case linked(PeerView)
 }
 
 /// The image formats the Rust side decodes.
@@ -69,7 +69,7 @@ final class PhotoStore: ObservableObject {
     @Published private(set) var state: NodeState = .opening
     @Published private(set) var snapshot: PhoneSnapshot?
     @Published var status = ""
-    /// This node's address line for another node's `follow-address`; empty until the node has opened.
+    /// This node's address line for another node's `link`; empty until the node has opened.
     @Published private(set) var address = ""
     @Published private(set) var nearby: [NearbyView] = []
 
@@ -165,39 +165,46 @@ final class PhotoStore: ObservableObject {
         }
     }
 
-    func followAddress(_ text: String) {
+    /// Runs one call on the node off the main actor; its reply, or the error, becomes the status.
+    private func perform(_ call: @escaping @Sendable (PhoneNode) throws -> String) {
         guard let node else { return }
         Task {
             let reply = await Task.detached { () -> String in
-                do { return try node.followAddress(text: text) } catch { return "error: \(error)" }
+                do { return try call(node) } catch { return "error: \(error)" }
             }.value
             status = reply
         }
     }
 
-    func followNearby(_ number: UInt32) {
-        guard let node else { return }
-        Task {
-            let reply = await Task.detached { () -> String in
-                do { return try node.followNearby(number: number) } catch { return "error: \(error)" }
-            }.value
-            status = reply
-        }
-    }
+    /// Links a device with a `.peer` file, a pasted `myko1:` address, or a nearby number.
+    func link(_ place: String) { perform { try $0.link(place: place) } }
 
-    func setCopying(_ device: String, _ copying: CopyingState) {
-        guard let node else { return }
-        Task {
-            let reply = await Task.detached { () -> String in
-                do { return try node.setCopying(device: device, copying: copying) } catch { return "error: \(error)" }
-            }.value
-            status = reply
-        }
+    func unlink(_ peer: String) { perform { try $0.unlink(peer: peer) } }
+
+    func watch(_ albumID: String) { perform { try $0.watch(albumId: albumID) } }
+
+    func unwatch(_ albumID: String) { perform { try $0.unwatch(albumId: albumID) } }
+
+    func share(_ albumID: String, with peer: PeerView, _ mode: ShareMode) {
+        let id = peer.shortId
+        perform { try $0.share(albumId: albumID, peer: id, mode: mode) }
     }
 
     func link(for device: String) -> PeerLink {
-        guard let peer = snapshot?.peers.first(where: { $0.name == device }) else { return .notFollowed }
-        return .followed(peer.copying)
+        guard let peer = snapshot?.peers.first(where: { $0.name == device }) else { return .notLinked }
+        return .linked(peer)
+    }
+
+    /// Whether a linked peer shared this album with the phone. What the phone changes in it already reaches
+    /// that peer, so the phone offers to share only the albums it made.
+    func isSharedWithPhone(_ albumID: String) -> Bool {
+        (snapshot?.offered ?? []).contains { $0.albumId == albumID }
+    }
+
+    /// Albums linked peers shared with this phone that it does not hold yet.
+    var offeredNotHeld: [OfferedView] {
+        let held = Set(snapshot?.albums.map(\.id) ?? [])
+        return (snapshot?.offered ?? []).filter { !held.contains($0.albumId) }
     }
 
     func album(_ id: String) -> AlbumView? {

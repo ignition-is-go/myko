@@ -1,254 +1,74 @@
 //! Shared photo library: the domain the photos harness uses to exercise federation.
 //!
-//! An album is the scope root. Photos, thumbnails, and the content-addressed
-//! chunks that hold original bytes are all scoped by their album, so one
-//! album is the unit that is granted, replicated, and watched.
+//! Albums, photos, the chunks that hold original bytes, and thumbnails are
+//! entities. A photo's place in an album is an `InAlbum` edge, so one photo
+//! sits in any number of albums with one history. A photo contains its chunks
+//! and its thumbnail, so whatever reaches a photo reaches its bytes.
 
-use std::collections::BTreeSet;
-
-use myko::{CommandContext, CommandError, CommandHandler, myko_command, myko_item, myko_query};
-use myko_federation::{
-    AccessOperation, FederationPermission, NodeId, ResourceClaim, ResourceClaimKind, ScopeId,
-};
-use myko_items::myko_service;
+use myko::{CommandContext, CommandError, CommandHandler, myko_command, myko_edge, myko_item};
 use sha2::{Digest as _, Sha256};
 
-mod with_album;
+mod views;
 
-pub use with_album::{GetPhotosWithAlbum, PhotoWithAlbum};
+pub use views::{
+    AlbumListing, AlbumPhoto, AlbumTitle, Albums, MakeThumbnail, MissingThumbnail, OriginalPart,
+    OriginalParts, OriginalStatus, OriginalsComplete, PhotoWithAlbums, PhotosInAlbum,
+    PhotosWithAlbums, ShelfListing, Shelves, ThumbnailBytes, Thumbnails, ThumbnailsMissing,
+};
 
-/// Largest original chunk. Originals larger than this split into several chunk items.
+/// Largest original chunk. Originals larger than this split into several chunk entities.
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
-#[myko_service(Album, Photo, Thumbnail, OriginalChunk)]
-pub struct PhotosService;
+/// Most chunks one command writes.
+///
+/// NOTE(ts): one command's group travels in one wire frame of about 48 MB, and the
+/// request carries the same bytes again, so a whole large original cannot go in one
+/// `AddPhoto`.
+pub const CHUNKS_PER_COMMAND: usize = 64;
 
-#[myko_item(service = PhotosService, scope_root)]
+#[myko_item(filters = false, deletes = false)]
 pub struct Album {
-    #[searchable]
     pub title: String,
 }
 
-/// A photo in one album. Caption edits can be undone.
-#[myko_item(service = PhotosService, scoped_by = Album, undoable)]
+#[myko_item(filters = false, deletes = false)]
 pub struct Photo {
-    #[searchable]
     pub caption: String,
-    /// Marked by the person browsing. Photos saved before favourites existed read as not marked.
-    #[serde(default)]
+    /// Marked by the person browsing.
     pub favorite: Favorite,
     pub width: u32,
     pub height: u32,
-    /// Ordered chunk ids that reassemble the original bytes.
-    pub original: Vec<OriginalChunkId>,
+    /// How many chunks the original has, so a holder can tell when it has them all.
+    pub chunks: u32,
 }
 
-#[myko_item(service = PhotosService, scoped_by = Album)]
-pub struct Thumbnail {
-    pub photo_id: PhotoId,
-    #[serde(with = "hex_bytes")]
-    pub bytes: Vec<u8>,
-}
-
-/// One piece of an original, keyed by the hash of its bytes so equal chunks dedupe.
-#[myko_item(service = PhotosService, scoped_by = Album)]
+/// One piece of an original. Its id is [`chunk_id`].
+#[myko_item(filters = false, deletes = false)]
 pub struct OriginalChunk {
-    #[serde(with = "hex_bytes")]
+    #[serde(with = "myko::bytes")]
     pub bytes: Vec<u8>,
 }
 
-/// Stores bytes as one hex string.
-///
-/// NOTE(ts): serde's default for `Vec<u8>` in JSON is an array with one number per byte. Events
-/// are held and copied as JSON values, so a 64 KiB chunk cost well over a megabyte per copy.
-mod hex_bytes {
-    use serde::{Deserialize as _, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&hex::encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        hex::decode(text).map_err(serde::de::Error::custom)
-    }
+/// A photo's thumbnail. Its id is the photo's id, so two nodes that make one
+/// for the same photo write the same entity.
+#[myko_item(filters = false, deletes = false)]
+pub struct Thumbnail {
+    #[serde(with = "myko::bytes")]
+    pub bytes: Vec<u8>,
 }
 
-/// Content address of one chunk within one album: lowercase hex SHA-256 of the album id and the bytes.
-///
-/// NOTE(ts): item ids are unique across the whole node, not per album, so the same bytes in two
-/// albums must get two ids. Without the album in the hash, adding a photo to a second album moved
-/// it out of the first.
-#[must_use]
-pub fn chunk_id(album_id: &AlbumId, bytes: &[u8]) -> OriginalChunkId {
-    let mut hasher = Sha256::new();
-    hasher.update(album_id.to_string().as_bytes());
-    hasher.update([0]);
-    hasher.update(bytes);
-    OriginalChunkId::from(hex::encode(hasher.finalize()))
+/// A photo sits in any number of albums.
+#[myko_edge(Album => Photo, member)]
+pub struct InAlbum;
+
+/// A chunk of a photo's original, at its place in the original.
+#[myko_edge(Photo => OriginalChunk, contains)]
+pub struct OriginalPiece {
+    pub index: u32,
 }
 
-/// Splits original bytes into content-addressed chunk items for one album.
-#[must_use]
-pub fn chunk_original(album_id: &AlbumId, original: &[u8]) -> Vec<OriginalChunk> {
-    original
-        .chunks(CHUNK_BYTES)
-        .map(|bytes| OriginalChunk {
-            id: chunk_id(album_id, bytes),
-            album_id: album_id.clone(),
-            bytes: bytes.to_vec(),
-        })
-        .collect()
-}
-
-/// Reassembles an original from its photo's chunk list, or `None` if a chunk is missing.
-#[must_use]
-pub fn reassemble(photo: &Photo, chunks: &[OriginalChunk]) -> Option<Vec<u8>> {
-    let mut bytes = Vec::new();
-    for id in &photo.original {
-        bytes.extend_from_slice(&chunks.iter().find(|chunk| &chunk.id == id)?.bytes);
-    }
-    Some(bytes)
-}
-
-/// The thumbnail work list (rule 5): photos that no saved thumbnail covers yet.
-///
-/// Pure so every node holding a copy computes the same list from the same items.
-#[must_use]
-pub fn photos_missing_thumbnails(photos: &[Photo], thumbnails: &[Thumbnail]) -> Vec<PhotoId> {
-    let done: BTreeSet<&PhotoId> = thumbnails.iter().map(|thumb| &thumb.photo_id).collect();
-    let mut missing: Vec<PhotoId> = photos
-        .iter()
-        .filter(|photo| !done.contains(&photo.id))
-        .map(|photo| photo.id.clone())
-        .collect();
-    missing.sort();
-    missing
-}
-
-/// Scope of one album and everything in it.
-#[must_use]
-pub fn album_scope(album_id: &AlbumId) -> ScopeId {
-    ScopeId::for_item::<Album>(album_id)
-}
-
-/// Every photos command reads and writes inside one album.
-///
-/// NOTE(ts): the framework stamps a primary claim with the command's own `item` type only, so a command
-/// that writes photos, chunks, and thumbnails must name each item type or its writes are refused.
-fn album_claims(album_id: &AlbumId) -> Vec<ResourceClaim> {
-    use myko::MykoItem as _;
-    [
-        Album::ITEM_TYPE,
-        Photo::ITEM_TYPE,
-        Thumbnail::ITEM_TYPE,
-        OriginalChunk::ITEM_TYPE,
-    ]
-    .into_iter()
-    .map(|item_type| {
-        let mut claim = ResourceClaim::scope(album_scope(album_id), ResourceClaimKind::Primary);
-        claim.item_type = Some(item_type.to_owned());
-        claim.required_permissions =
-            vec![FederationPermission::ReadState, FederationPermission::Write];
-        claim.required_operations.push(AccessOperation::ReadItems);
-        claim
-    })
-    .collect()
-}
-
-#[myko_command(Album, item = Album)]
-pub struct CreateAlbum {
-    pub album_id: AlbumId,
-    pub title: String,
-}
-
-impl CommandHandler for CreateAlbum {
-    fn scope(&self, _local_node: NodeId) -> AlbumId {
-        self.album_id.clone()
-    }
-
-    fn authority_claims(&self, _local_node: NodeId) -> Vec<ResourceClaim> {
-        album_claims(&self.album_id)
-    }
-
-    fn execute(self, context: CommandContext) -> Result<Album, CommandError> {
-        let album = Album {
-            id: self.album_id,
-            title: self.title,
-        };
-        context.emit_set(&album)?;
-        Ok(album)
-    }
-}
-
-#[myko_command(Photo, item = Album)]
-pub struct AddPhoto {
-    pub album_id: AlbumId,
-    pub photo_id: PhotoId,
-    pub caption: String,
-    pub width: u32,
-    pub height: u32,
-    #[serde(with = "hex_bytes")]
-    pub original: Vec<u8>,
-}
-
-impl CommandHandler for AddPhoto {
-    fn scope(&self, _local_node: NodeId) -> AlbumId {
-        self.album_id.clone()
-    }
-
-    fn authority_claims(&self, _local_node: NodeId) -> Vec<ResourceClaim> {
-        album_claims(&self.album_id)
-    }
-
-    fn execute(self, context: CommandContext) -> Result<Photo, CommandError> {
-        let chunks = chunk_original(&self.album_id, &self.original);
-        for chunk in &chunks {
-            context.emit_set(chunk)?;
-        }
-        let photo = Photo {
-            id: self.photo_id,
-            album_id: self.album_id,
-            caption: self.caption,
-            favorite: Favorite::NotMarked,
-            width: self.width,
-            height: self.height,
-            original: chunks.into_iter().map(|chunk| chunk.id).collect(),
-        };
-        context.emit_set(&photo)?;
-        Ok(photo)
-    }
-}
-
-#[myko_command(Photo, item = Album)]
-pub struct SetCaption {
-    pub album_id: AlbumId,
-    pub photo_id: PhotoId,
-    pub caption: String,
-}
-
-impl CommandHandler for SetCaption {
-    fn scope(&self, _local_node: NodeId) -> AlbumId {
-        self.album_id.clone()
-    }
-
-    fn authority_claims(&self, _local_node: NodeId) -> Vec<ResourceClaim> {
-        album_claims(&self.album_id)
-    }
-
-    fn execute(self, context: CommandContext) -> Result<Photo, CommandError> {
-        let mut photo = context
-            .exec_item_query(GetPhotosByIds {
-                ids: vec![self.photo_id],
-            })?
-            .into_iter()
-            .next()
-            .ok_or_else(|| CommandError::reject("photo is not in this album"))?;
-        photo.caption = self.caption;
-        context.emit_set(&photo)?;
-        Ok(photo)
-    }
-}
+#[myko_edge(Photo => Thumbnail, contains)]
+pub struct ThumbnailOf;
 
 /// Whether a photo is one of the person's favourites.
 #[derive(
@@ -275,100 +95,330 @@ pub enum Favorite {
     NotMarked,
 }
 
-myko::impl_filterable_eq!(Favorite);
+/// Id of one chunk of one photo: lowercase hex SHA-256 of the photo id, the chunk's index and its bytes.
+///
+/// NOTE(ts): a `contains` child has one parent, so equal bytes in two photos need two ids. The
+/// index is in the hash too, because an edge is one per pair: two equal chunks of one photo
+/// sharing an id would leave one index unrecorded.
+#[must_use]
+pub fn chunk_id(photo: &PhotoId, index: u32, bytes: &[u8]) -> OriginalChunkId {
+    let mut hasher = Sha256::new();
+    hasher.update(photo.as_bytes());
+    hasher.update([0]);
+    hasher.update(index.to_le_bytes());
+    hasher.update(bytes);
+    OriginalChunkId::from(hex::encode(hasher.finalize()))
+}
 
-#[myko_command(Photo, item = Album)]
+/// Number of chunks an original of `len` bytes splits into.
+#[must_use]
+pub fn chunk_count(len: usize) -> u32 {
+    u32::try_from(len.div_ceil(CHUNK_BYTES)).unwrap_or(u32::MAX)
+}
+
+/// Reassembles an original from its pieces, or `None` while any of the photo's chunks is missing.
+#[must_use]
+pub fn reassemble<'a>(
+    photo: &Photo,
+    pieces: impl IntoIterator<Item = (u32, &'a [u8])>,
+) -> Option<Vec<u8>> {
+    let mut ordered = pieces.into_iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|(index, _)| *index);
+    ordered.dedup_by_key(|(index, _)| *index);
+    let in_order = ordered
+        .iter()
+        .zip(0..photo.chunks)
+        .all(|((index, _), expected)| *index == expected);
+    (in_order && ordered.len() == usize::try_from(photo.chunks).ok()?).then(|| {
+        ordered
+            .into_iter()
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect()
+    })
+}
+
+/// Writes chunks of a photo's original, starting at chunk `first`.
+fn write_chunks(
+    ctx: &CommandContext,
+    photo: &PhotoId,
+    first: u32,
+    bytes: &[u8],
+) -> Result<(), CommandError> {
+    for (index, piece) in (first..).zip(bytes.chunks(CHUNK_BYTES)) {
+        let id = chunk_id(photo, index, piece);
+        ctx.emit_set(&OriginalChunk {
+            id: id.clone(),
+            bytes: piece.to_vec(),
+        })?;
+        ctx.connect(photo, &id, OriginalPiece { index })?;
+    }
+    Ok(())
+}
+
+#[myko_command(AlbumId)]
+pub struct CreateAlbum {
+    pub album: AlbumId,
+    pub title: String,
+}
+
+impl CommandHandler for CreateAlbum {
+    fn execute(self, ctx: CommandContext) -> Result<AlbumId, CommandError> {
+        ctx.emit_set(&Album {
+            id: self.album.clone(),
+            title: self.title,
+        })?;
+        Ok(self.album)
+    }
+}
+
+/// Adds a photo to an album with the start of its original: the photo, those
+/// chunks, their pieces and the photo's place in the album, as one group.
+///
+/// Build it with [`AddPhoto::split`], which puts the rest of a large original
+/// in [`AddOriginalChunks`] commands.
+#[myko_command(PhotoId)]
+pub struct AddPhoto {
+    pub album: AlbumId,
+    pub photo: PhotoId,
+    pub caption: String,
+    pub width: u32,
+    pub height: u32,
+    /// How many chunks the whole original has.
+    pub chunks: u32,
+    /// The first chunks of the original, at most [`CHUNKS_PER_COMMAND`] of them.
+    #[serde(with = "myko::bytes")]
+    pub original: Vec<u8>,
+}
+
+impl AddPhoto {
+    /// The commands that add a photo and its whole original: this one first,
+    /// then one per further [`CHUNKS_PER_COMMAND`] chunks.
+    #[must_use]
+    pub fn split(
+        album: AlbumId,
+        photo: PhotoId,
+        caption: String,
+        (width, height): (u32, u32),
+        original: &[u8],
+    ) -> (Self, Vec<AddOriginalChunks>) {
+        let mut parts = original.chunks(CHUNK_BYTES * CHUNKS_PER_COMMAND);
+        let first = parts.next().unwrap_or_default().to_vec();
+        let rest = (0..)
+            .step_by(CHUNKS_PER_COMMAND)
+            .skip(1)
+            .zip(parts)
+            .map(|(first, bytes)| AddOriginalChunks {
+                photo: photo.clone(),
+                first,
+                bytes: bytes.to_vec(),
+            })
+            .collect();
+        let add = Self {
+            album,
+            photo,
+            caption,
+            width,
+            height,
+            chunks: chunk_count(original.len()),
+            original: first,
+        };
+        (add, rest)
+    }
+}
+
+impl CommandHandler for AddPhoto {
+    fn execute(self, ctx: CommandContext) -> Result<PhotoId, CommandError> {
+        if ctx.get::<Album>(&self.album)?.is_none() {
+            return Err(CommandError::reject("no such album"));
+        }
+        ctx.emit_set(&Photo {
+            id: self.photo.clone(),
+            caption: self.caption,
+            favorite: Favorite::NotMarked,
+            width: self.width,
+            height: self.height,
+            chunks: self.chunks,
+        })?;
+        write_chunks(&ctx, &self.photo, 0, &self.original)?;
+        ctx.connect(&self.album, &self.photo, InAlbum)?;
+        Ok(self.photo)
+    }
+}
+
+/// Adds further chunks of a photo's original, starting at chunk `first`.
+#[myko_command]
+pub struct AddOriginalChunks {
+    pub photo: PhotoId,
+    pub first: u32,
+    #[serde(with = "myko::bytes")]
+    pub bytes: Vec<u8>,
+}
+
+impl CommandHandler for AddOriginalChunks {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let photo = ctx
+            .get::<Photo>(&self.photo)?
+            .ok_or_else(|| CommandError::reject("no such photo"))?;
+        if self.first.saturating_add(chunk_count(self.bytes.len())) > photo.chunks {
+            return Err(CommandError::reject("more chunks than the photo has"));
+        }
+        write_chunks(&ctx, &self.photo, self.first, &self.bytes)
+    }
+}
+
+/// Puts a photo that already exists into another album.
+#[myko_command]
+pub struct PlaceInAlbum {
+    pub album: AlbumId,
+    pub photo: PhotoId,
+}
+
+impl CommandHandler for PlaceInAlbum {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        if ctx.get::<Album>(&self.album)?.is_none() {
+            return Err(CommandError::reject("no such album"));
+        }
+        if ctx.get::<Photo>(&self.photo)?.is_none() {
+            return Err(CommandError::reject("no such photo"));
+        }
+        ctx.connect(&self.album, &self.photo, InAlbum)
+    }
+}
+
+fn photo(ctx: &CommandContext, id: &PhotoId) -> Result<Photo, CommandError> {
+    ctx.get::<Photo>(id)?
+        .map(|photo| Photo::clone(&photo))
+        .ok_or_else(|| CommandError::reject("no such photo"))
+}
+
+#[myko_command]
+pub struct SetCaption {
+    pub photo: PhotoId,
+    pub caption: String,
+}
+
+impl CommandHandler for SetCaption {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let photo = photo(&ctx, &self.photo)?;
+        ctx.emit_set(&Photo {
+            caption: self.caption,
+            ..photo
+        })
+    }
+}
+
+#[myko_command]
 pub struct SetFavorite {
-    pub album_id: AlbumId,
-    pub photo_id: PhotoId,
+    pub photo: PhotoId,
     pub favorite: Favorite,
 }
 
 impl CommandHandler for SetFavorite {
-    fn scope(&self, _local_node: NodeId) -> AlbumId {
-        self.album_id.clone()
-    }
-
-    fn authority_claims(&self, _local_node: NodeId) -> Vec<ResourceClaim> {
-        album_claims(&self.album_id)
-    }
-
-    fn execute(self, context: CommandContext) -> Result<Photo, CommandError> {
-        let mut photo = context
-            .exec_item_query(GetPhotosByIds {
-                ids: vec![self.photo_id],
-            })?
-            .into_iter()
-            .next()
-            .ok_or_else(|| CommandError::reject("photo is not in this album"))?;
-        photo.favorite = self.favorite;
-        context.emit_set(&photo)?;
-        Ok(photo)
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let photo = photo(&ctx, &self.photo)?;
+        ctx.emit_set(&Photo {
+            favorite: self.favorite,
+            ..photo
+        })
     }
 }
 
-#[myko_command(Thumbnail, item = Album)]
+/// Saves a photo's thumbnail under the photo.
+#[myko_command(ThumbnailId)]
 pub struct RecordThumbnail {
-    pub album_id: AlbumId,
-    pub photo_id: PhotoId,
-    #[serde(with = "hex_bytes")]
+    pub photo: PhotoId,
+    #[serde(with = "myko::bytes")]
     pub bytes: Vec<u8>,
 }
 
 impl CommandHandler for RecordThumbnail {
-    fn scope(&self, _local_node: NodeId) -> AlbumId {
-        self.album_id.clone()
-    }
-
-    fn authority_claims(&self, _local_node: NodeId) -> Vec<ResourceClaim> {
-        album_claims(&self.album_id)
-    }
-
-    fn execute(self, context: CommandContext) -> Result<Thumbnail, CommandError> {
-        // NOTE(ts): one thumbnail per photo, keyed by the photo, so a second result overwrites rather than piles up.
-        let thumbnail = Thumbnail {
-            id: ThumbnailId::from(self.photo_id.to_string()),
-            album_id: self.album_id,
-            photo_id: self.photo_id,
+    fn execute(self, ctx: CommandContext) -> Result<ThumbnailId, CommandError> {
+        if ctx.get::<Photo>(&self.photo)?.is_none() {
+            return Err(CommandError::reject("no such photo"));
+        }
+        let thumbnail = ThumbnailId::from(self.photo.as_ref());
+        ctx.emit_set(&Thumbnail {
+            id: thumbnail.clone(),
             bytes: self.bytes,
-        };
-        context.emit_set(&thumbnail)?;
+        })?;
+        ctx.connect(&self.photo, &thumbnail, ThumbnailOf)?;
         Ok(thumbnail)
     }
 }
 
-/// Photos in one album, served to remote readers. `origin` narrows to one node's saves.
-#[myko_query(Photo, item = Photo)]
-#[derive(PartialEq, Eq)]
-pub struct AlbumPhotos {
-    pub origin: Option<NodeId>,
-    pub scope_id: ScopeId,
+/// The albums one node has shared with one principal.
+///
+/// It lets that principal find them after linking without being told their
+/// ids. Its id is [`shelf_id`]; the owner grants the principal on it, and
+/// nothing contains it, so watching it copies only the list.
+#[myko_item(filters = false, deletes = false)]
+pub struct Shelf {
+    pub owner: String,
+    pub grantee: String,
+    pub albums: Vec<AlbumTitle>,
 }
 
-impl myko::query::QueryHandler for AlbumPhotos {
-    fn source_node(&self, _local_node: NodeId) -> Option<NodeId> {
-        self.origin
-    }
-
-    fn scope_id(&self, _local_node: NodeId) -> Option<ScopeId> {
-        Some(self.scope_id.clone())
-    }
-
-    fn build_view(
-        context: myko::query::QueryBuildArgs<Self>,
-    ) -> Result<Option<impl myko::query::QueryBuildOutput>, String> {
-        Ok(Some(myko::query::RetainedQuery::new(
-            context.federated_items::<Photo>()?,
-        )))
-    }
-}
-
-/// The application every photos node serves.
+/// Id of the shelf `owner` keeps for `grantee`, both principal ids as text.
 #[must_use]
-pub fn photos_application() -> myko::MykoApplication {
-    myko::MykoApplication::builder()
-        .service::<PhotosService>()
-        .build()
+pub fn shelf_id(owner: &str, grantee: &str) -> ShelfId {
+    let mut hasher = Sha256::new();
+    hasher.update(owner.as_bytes());
+    hasher.update([0]);
+    hasher.update(grantee.as_bytes());
+    ShelfId::from(hex::encode(hasher.finalize()))
+}
+
+fn shelf_of(ctx: &CommandContext, owner: String, grantee: String) -> Result<Shelf, CommandError> {
+    let id = shelf_id(&owner, &grantee);
+    Ok(ctx.get::<Shelf>(&id)?.map_or_else(
+        || Shelf {
+            id,
+            owner,
+            grantee,
+            albums: Vec::new(),
+        },
+        |shelf| Shelf::clone(&shelf),
+    ))
+}
+
+/// Puts an album on the shelf `owner` keeps for `grantee`.
+#[myko_command]
+pub struct ShelveAlbum {
+    pub owner: String,
+    pub grantee: String,
+    pub album: AlbumId,
+}
+
+impl CommandHandler for ShelveAlbum {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let album = ctx
+            .get::<Album>(&self.album)?
+            .ok_or_else(|| CommandError::reject("no such album"))?;
+        let mut kept = shelf_of(&ctx, self.owner, self.grantee)?;
+        kept.albums.retain(|listed| listed.album != self.album);
+        kept.albums.push(AlbumTitle {
+            album: self.album,
+            title: album.title.clone(),
+        });
+        kept.albums.sort();
+        ctx.emit_set(&kept)
+    }
+}
+
+/// Takes an album off the shelf `owner` keeps for `grantee`.
+#[myko_command]
+pub struct UnshelveAlbum {
+    pub owner: String,
+    pub grantee: String,
+    pub album: AlbumId,
+}
+
+impl CommandHandler for UnshelveAlbum {
+    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+        let mut kept = shelf_of(&ctx, self.owner, self.grantee)?;
+        kept.albums.retain(|listed| listed.album != self.album);
+        ctx.emit_set(&kept)
+    }
 }
 
 /// The cast. Nodes are named by who they are, not by index.
@@ -458,34 +508,6 @@ impl std::str::FromStr for Device {
     }
 }
 
-/// Per-peer replication switch, as `SetPeerReplication` models it today.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Copying {
-    On,
-    Off,
-}
-
-impl std::fmt::Display for Copying {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::On => "on",
-            Self::Off => "off",
-        })
-    }
-}
-
-impl std::str::FromStr for Copying {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        match text {
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            other => Err(format!("copying is on or off, not {other:?}")),
-        }
-    }
-}
-
 /// Deterministic fake image bytes; tests never touch real images.
 #[must_use]
 pub fn fake_image(seed: u64, len: usize) -> Vec<u8> {
@@ -506,45 +528,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunks_round_trip_and_dedupe() {
-        let album = AlbumId::from("a");
-        let bytes = fake_image(7, CHUNK_BYTES * 2 + 3);
-        let chunks = chunk_original(&album, &bytes);
-        assert_eq!(chunks.len(), 3);
-        let photo = Photo {
-            id: PhotoId::from("p"),
-            album_id: album,
-            caption: String::new(),
-            favorite: Favorite::NotMarked,
-            width: 1,
-            height: 1,
-            original: chunks.iter().map(|chunk| chunk.id.clone()).collect(),
-        };
-        assert_eq!(reassemble(&photo, &chunks), Some(bytes));
-        assert_ne!(fake_image(1, 32), fake_image(2, 32));
-    }
-
-    #[test]
-    fn work_list_drops_photos_with_thumbnails() {
-        let album = AlbumId::from("a");
-        let photo = |id: &str| Photo {
-            id: PhotoId::from(id),
-            album_id: album.clone(),
-            caption: String::new(),
-            favorite: Favorite::NotMarked,
-            width: 1,
-            height: 1,
-            original: Vec::new(),
-        };
-        let thumb = Thumbnail {
-            id: ThumbnailId::from("p1"),
-            album_id: album.clone(),
-            photo_id: PhotoId::from("p1"),
-            bytes: vec![1],
-        };
-        assert_eq!(
-            photos_missing_thumbnails(&[photo("p1"), photo("p2")], &[thumb]),
-            vec![PhotoId::from("p2")]
+    fn a_large_original_splits_and_reassembles() {
+        let bytes = fake_image(7, CHUNK_BYTES * (CHUNKS_PER_COMMAND * 2 + 1) + 3);
+        let (add, rest) = AddPhoto::split(
+            AlbumId::from("a"),
+            PhotoId::from("p"),
+            String::new(),
+            (1, 1),
+            &bytes,
         );
+        assert_eq!(add.chunks, chunk_count(bytes.len()));
+        assert_eq!(
+            rest.iter().map(|part| part.first).collect::<Vec<_>>(),
+            [64, 128]
+        );
+        let photo = Photo {
+            id: add.photo.clone(),
+            caption: String::new(),
+            favorite: Favorite::NotMarked,
+            width: 1,
+            height: 1,
+            chunks: add.chunks,
+        };
+        let mut pieces = Vec::new();
+        for (first, part) in std::iter::once((0, &add.original))
+            .chain(rest.iter().map(|part| (part.first, &part.bytes)))
+        {
+            pieces.extend((first..).zip(part.chunks(CHUNK_BYTES)));
+        }
+        assert_eq!(reassemble(&photo, pieces.iter().copied()), Some(bytes));
+        assert_eq!(reassemble(&photo, pieces.iter().copied().skip(1)), None);
+        assert_ne!(
+            chunk_id(&photo.id, 0, b"same"),
+            chunk_id(&photo.id, 1, b"same")
+        );
+        assert_ne!(fake_image(1, 32), fake_image(2, 32));
     }
 }

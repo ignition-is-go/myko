@@ -28,7 +28,30 @@ final class PhoneNodeUITests: XCTestCase {
         return false
     }
 
-    func testPhoneFollowsLaptopAndLaptopReceivesPhonePhoto() throws {
+    private func waitForThumbnail(_ photo: XCUIElement, timeout: TimeInterval) {
+        expectation(for: NSPredicate(format: "NOT (label CONTAINS 'no thumbnail')"), evaluatedWith: photo)
+        waitForExpectations(timeout: timeout)
+    }
+
+    private func waitForStatus(_ app: XCUIApplication, containing text: String, timeout: TimeInterval) {
+        let status = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: timeout), "the status should say \(text)")
+    }
+
+    private func newAlbum(_ app: XCUIApplication, _ name: String) -> XCUIElement {
+        app.buttons["new-album"].firstMatch.tap()
+        // NOTE(ts): SwiftUI does not carry identifiers into alert fields, so the alert is queried by its parts.
+        let title = app.alerts.textFields.firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        title.tap()
+        title.typeText(name)
+        app.alerts.buttons["Create"].firstMatch.tap()
+        let album = app.buttons["album-\(name)"].firstMatch
+        XCTAssertTrue(album.waitForExistence(timeout: 20))
+        return album
+    }
+
+    func testPhoneLinksLaptopAndLaptopReceivesPhonePhoto() throws {
         let meshDir = try XCTUnwrap(env["PHOTOS_MESH_DIR"], "run through test-sim.sh, which sets PHOTOS_MESH_DIR")
         let app = XCUIApplication()
         app.launchEnvironment["PHOTOS_MESH_DIR"] = meshDir
@@ -38,62 +61,71 @@ final class PhoneNodeUITests: XCTestCase {
         shoot(app, "01-launched")
 
         app.buttons["peers"].firstMatch.tap()
-        let follow = app.buttons["follow-laptop"].firstMatch
-        XCTAssertTrue(follow.waitForExistence(timeout: 20), "laptop.peer should be listed")
-        shoot(app, "02-peers-before-follow")
-        follow.tap()
-        XCTAssertTrue(app.buttons["unfollow-laptop"].firstMatch.waitForExistence(timeout: 20))
-        XCTAssertTrue(app.switches["copying-laptop"].firstMatch.waitForExistence(timeout: 5))
-        shoot(app, "03-following-laptop")
+        let link = app.buttons["link-laptop"].firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 20), "laptop.peer should be listed")
+        shoot(app, "02-peers-before-link")
+        link.tap()
+        XCTAssertTrue(app.buttons["unlink-laptop"].firstMatch.waitForExistence(timeout: 20))
+        shoot(app, "03-linked-laptop")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
+        // NOTE(ts): the script shares Holiday with the phone once phone.peer exists; a link alone copies nothing.
+        let watch = app.buttons["watch-Holiday"].firstMatch
+        XCTAssertTrue(watch.waitForExistence(timeout: 60), "the laptop's shared album should be offered")
+        XCTAssertFalse(app.buttons["album-Holiday"].exists, "an offered album is not copied before it is watched")
+        shoot(app, "04-laptop-album-offered")
+        watch.tap()
         let holiday = app.buttons["album-Holiday"].firstMatch
-        XCTAssertTrue(holiday.waitForExistence(timeout: 60), "the laptop's album should replicate to the phone")
+        XCTAssertTrue(holiday.waitForExistence(timeout: 60), "the watched album should copy to the phone")
         holiday.tap()
         let laptopPhoto = app.buttons["photo-sample-3-forest"].firstMatch
-        XCTAssertTrue(laptopPhoto.waitForExistence(timeout: 60), "the laptop's photo should replicate to the phone")
-        let thumbArrived = NSPredicate(format: "NOT (label CONTAINS 'no thumbnail')")
-        expectation(for: thumbArrived, evaluatedWith: laptopPhoto)
-        waitForExpectations(timeout: 60)
-        shoot(app, "04-laptop-album-on-phone")
+        XCTAssertTrue(laptopPhoto.waitForExistence(timeout: 60), "the laptop's photo should copy to the phone")
+        waitForThumbnail(laptopPhoto, timeout: 60)
+        XCTAssertFalse(
+            app.buttons["share-laptop"].exists,
+            "an album the laptop shared is not offered for sharing back"
+        )
+        shoot(app, "05-laptop-album-on-phone")
         laptopPhoto.tap()
-        XCTAssertTrue(app.textFields["caption-field"].firstMatch.waitForExistence(timeout: 10))
-        shoot(app, "05-laptop-photo-on-phone")
+        let caption = app.textFields["caption-field"].firstMatch
+        XCTAssertTrue(caption.waitForExistence(timeout: 10))
+        shoot(app, "06-laptop-photo-on-phone")
+        // NOTE(ts): the laptop shared once and the phone watched once, so this change must reach the laptop.
+        caption.tap()
+        caption.typeText(" edited on phone")
+        app.buttons["save-caption"].firstMatch.tap()
+        let mesh = URL(fileURLWithPath: meshDir)
+        try Data().write(to: mesh.appendingPathComponent("phone-captioned"))
+        XCTAssertTrue(
+            waitForFile(mesh.appendingPathComponent("laptop-has-phone-caption"), timeout: 120),
+            "the laptop should receive the phone's caption with nothing shared back"
+        )
+        shoot(app, "06b-laptop-received-phone-caption")
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        app.buttons["new-album"].firstMatch.tap()
-        // NOTE(ts): SwiftUI does not carry identifiers into alert fields, so the alert is queried by its parts.
-        let title = app.alerts.textFields.firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 10))
-        title.tap()
-        title.typeText("Phone shots")
-        app.alerts.buttons["Create"].firstMatch.tap()
-        let phoneAlbum = app.buttons["album-Phone shots"].firstMatch
-        XCTAssertTrue(phoneAlbum.waitForExistence(timeout: 20))
-        phoneAlbum.tap()
+        newAlbum(app, "Phone shots").tap()
         XCTAssertTrue(app.buttons["pick-photo"].firstMatch.waitForExistence(timeout: 10), "the photo picker button")
         app.buttons["add-sample"].firstMatch.tap()
         let phonePhoto = app.buttons["photo-sample-1-dunes"].firstMatch
         XCTAssertTrue(phonePhoto.waitForExistence(timeout: 20))
-        XCTAssertTrue(phonePhoto.label.contains("no thumbnail"), "the phone's own photo starts without a thumbnail")
-        shoot(app, "06-phone-album-with-photo")
-
-        app.buttons["make-thumbnails"].firstMatch.tap()
-        let made = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'thumbs made'")).firstMatch
-        XCTAssertTrue(made.waitForExistence(timeout: 30), "the thumbs reply should show")
-        expectation(for: NSPredicate(format: "NOT (label CONTAINS 'no thumbnail')"), evaluatedWith: phonePhoto)
-        waitForExpectations(timeout: 30)
+        // NOTE(ts): the phone is the only node offering work on its own album, so it makes the thumbnail itself.
+        waitForThumbnail(phonePhoto, timeout: 60)
         shoot(app, "07-phone-made-thumbnail")
 
-        // NOTE(ts): the script follows the phone from the laptop now; the app must stay up while the laptop pulls.
-        let mesh = URL(fileURLWithPath: meshDir)
+        let share = app.buttons["share-laptop"].firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 10), "the album offers to share with the linked laptop")
+        share.tap()
+        waitForStatus(app, containing: "shared", timeout: 20)
+        shoot(app, "08-phone-album-shared")
+
+        // NOTE(ts): the app must stay up while the laptop watches the phone's album and pulls it.
         try Data().write(to: mesh.appendingPathComponent("phone-added"))
         XCTAssertTrue(
             waitForFile(mesh.appendingPathComponent("laptop-has-phone-photo"), timeout: 180),
             "the laptop should receive the phone's photo"
         )
-        shoot(app, "08-after-laptop-received")
+        shoot(app, "09-after-laptop-received")
     }
 
     /// Separate from the federation test so a flake in the system picker cannot fail it.
@@ -104,26 +136,18 @@ final class PhoneNodeUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
 
-        app.buttons["new-album"].firstMatch.tap()
-        let title = app.alerts.textFields.firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 10))
-        title.tap()
-        title.typeText("Picked")
-        app.alerts.buttons["Create"].firstMatch.tap()
-        let album = app.buttons["album-Picked"].firstMatch
-        XCTAssertTrue(album.waitForExistence(timeout: 20))
-        album.tap()
+        newAlbum(app, "Picked").tap()
 
         app.buttons["pick-photo"].firstMatch.tap()
         // NOTE(ts): the picker is out of process; its grid cells surface as images in the app's tree.
         let first = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 20), "the picker should list the simulator's sample photos")
-        shoot(app, "09-photo-picker")
+        shoot(app, "10-photo-picker")
         // NOTE(ts): the remote picker's cells report not hittable, so the tap goes to the cell's centre.
         first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let picked = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'photo-picked-'")).firstMatch
         XCTAssertTrue(picked.waitForExistence(timeout: 30), "the picked photo should join the album")
-        shoot(app, "10-picked-photo-in-album")
+        shoot(app, "11-picked-photo-in-album")
     }
 
     /// A real HEIC file goes through `addPicked` into an album; the Rust side must take it and make its thumbnail.
@@ -141,28 +165,18 @@ final class PhoneNodeUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
 
-        app.buttons["new-album"].firstMatch.tap()
-        let title = app.alerts.textFields.firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 10))
-        title.tap()
-        title.typeText("HEIC")
-        app.alerts.buttons["Create"].firstMatch.tap()
-        let album = app.buttons["album-HEIC"].firstMatch
-        XCTAssertTrue(album.waitForExistence(timeout: 20))
-        album.tap()
+        newAlbum(app, "HEIC").tap()
 
         app.buttons["pick-file"].firstMatch.tap()
         let picked = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'photo-picked-'")).firstMatch
         XCTAssertTrue(picked.waitForExistence(timeout: 30), "the converted HEIC should join the album")
-        app.buttons["make-thumbnails"].firstMatch.tap()
-        expectation(for: NSPredicate(format: "NOT (label CONTAINS 'no thumbnail')"), evaluatedWith: picked)
-        waitForExpectations(timeout: 30)
-        shoot(app, "11-heic-photo-with-thumbnail")
+        waitForThumbnail(picked, timeout: 60)
+        shoot(app, "12-heic-photo-with-thumbnail")
     }
 
-    /// Lan mode with no shared folder: the phone follows a Mac-native `--network lan` node by its pasted address,
-    /// and that node follows the phone back by the address the Peers screen shows.
-    func testPhoneFollowsLanNodeByPastedAddress() throws {
+    /// Lan mode with no shared folder: the phone links a Mac-native `--network lan` node by its pasted address,
+    /// and that node shares with the phone by the address the Peers screen shows.
+    func testPhoneLinksLanNodeByPastedAddress() throws {
         guard let address = env["PHOTOS_LAN_ADDRESS"], let lanDir = env["PHOTOS_LAN_DIR"] else {
             throw XCTSkip("test-sim.sh sets PHOTOS_LAN_ADDRESS and PHOTOS_LAN_DIR for the lan node")
         }
@@ -182,43 +196,41 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 10))
         field.tap()
         field.typeText(address)
-        app.buttons["follow-address"].firstMatch.tap()
+        app.buttons["link-address"].firstMatch.tap()
         let reply = app.staticTexts["peer-status"].firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 30), "follow-address should reply")
-        expectation(for: NSPredicate(format: "label BEGINSWITH 'following '"), evaluatedWith: reply)
+        XCTAssertTrue(reply.waitForExistence(timeout: 30), "link should reply")
+        expectation(for: NSPredicate(format: "label BEGINSWITH 'linked '"), evaluatedWith: reply)
         waitForExpectations(timeout: 30)
-        XCTAssertTrue(reply.label.hasPrefix("following "), "follow-address replied: \(reply.label)")
-        shoot(app, "12-lan-followed-by-address")
+        XCTAssertTrue(reply.label.hasPrefix("linked "), "link replied: \(reply.label)")
+        shoot(app, "13-lan-linked-by-address")
+        // NOTE(ts): the script reads the phone's address from this file and shares Far with it.
+        try phoneAddress.write(to: lan.appendingPathComponent("phone-address"), atomically: true, encoding: .utf8)
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
+        let watch = app.buttons["watch-Far"].firstMatch
+        XCTAssertTrue(watch.waitForExistence(timeout: 90), "the lan node's shared album should be offered")
+        watch.tap()
         let far = app.buttons["album-Far"].firstMatch
-        XCTAssertTrue(far.waitForExistence(timeout: 90), "the lan node's album should replicate to the phone")
+        XCTAssertTrue(far.waitForExistence(timeout: 90), "the watched album should copy to the phone")
         far.tap()
         let farPhoto = app.buttons["photo-sample-2-lake"].firstMatch
         XCTAssertTrue(farPhoto.waitForExistence(timeout: 60))
-        expectation(for: NSPredicate(format: "NOT (label CONTAINS 'no thumbnail')"), evaluatedWith: farPhoto)
-        waitForExpectations(timeout: 60)
-        shoot(app, "13-lan-album-on-phone")
+        waitForThumbnail(farPhoto, timeout: 60)
+        shoot(app, "14-lan-album-on-phone")
         app.navigationBars.buttons.element(boundBy: 0).tap()
 
-        app.buttons["new-album"].firstMatch.tap()
-        let title = app.alerts.textFields.firstMatch
-        XCTAssertTrue(title.waitForExistence(timeout: 10))
-        title.tap()
-        title.typeText("Near")
-        app.alerts.buttons["Create"].firstMatch.tap()
-        let near = app.buttons["album-Near"].firstMatch
-        XCTAssertTrue(near.waitForExistence(timeout: 20))
-        near.tap()
+        newAlbum(app, "Near").tap()
         app.buttons["add-sample"].firstMatch.tap()
         XCTAssertTrue(app.buttons["photo-sample-1-dunes"].firstMatch.waitForExistence(timeout: 20))
-
-        // NOTE(ts): the script reads the phone's address from this file and follows it from the lan node.
-        try phoneAddress.write(to: lan.appendingPathComponent("phone-address"), atomically: true, encoding: .utf8)
+        let share = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'share-'")).firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 10), "the album offers to share with the linked lan node")
+        share.tap()
+        waitForStatus(app, containing: "shared", timeout: 20)
+        try Data().write(to: lan.appendingPathComponent("phone-shared"))
         XCTAssertTrue(
             waitForFile(lan.appendingPathComponent("lan-has-phone-photo"), timeout: 180),
             "the lan node should receive the phone's photo"
         )
-        shoot(app, "14-after-lan-node-received")
+        shoot(app, "15-after-lan-node-received")
     }
 }

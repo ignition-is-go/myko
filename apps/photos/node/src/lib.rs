@@ -6,22 +6,21 @@ pub mod command;
 pub mod images;
 #[cfg(feature = "terminal")]
 pub mod ui;
+pub mod views;
 
 use std::time::Duration;
 
+use app::{App, Reply};
+use command::Command;
 #[cfg(feature = "terminal")]
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-
-use app::{App, Reply, ThumbMode};
-use command::Command;
 #[cfg(feature = "terminal")]
 use ui::{Input, KeyAction, View};
 
 const TICK: Duration = Duration::from_millis(300);
 const PEER_REFRESH_TICKS: u32 = 7;
 
-/// Auto-thumbs pass, shared by both loops. Returns a status line when it did something.
 #[cfg(feature = "terminal")]
 fn select_current_album(app: &App, view: &mut View) {
     let Ok(snapshot) = app.snapshot() else {
@@ -30,21 +29,10 @@ fn select_current_album(app: &App, view: &mut View) {
     let current = snapshot
         .albums
         .iter()
-        .position(|row| Some(&row.album.id) == app.current_album());
+        .position(|row| Some(&row.id) == app.current_album());
     if let Some(index) = current {
         view.album = index;
         view.photo = 0;
-    }
-}
-
-async fn auto_thumbs(app: &App) -> Option<String> {
-    if app.thumbs != ThumbMode::Auto {
-        return None;
-    }
-    match app.make_thumbnails().await {
-        Ok((0, _)) => None,
-        Ok((made, waiting)) => Some(format!("auto-thumbs made {made} waiting {waiting}")),
-        Err(error) => Some(format!("auto-thumbs failed: {error}")),
     }
 }
 
@@ -78,11 +66,8 @@ pub async fn run_headless(mut app: App) -> Result<(), String> {
             }
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
-                // NOTE(ts): auto-thumbs and peer refresh report on stderr so stdout stays one reply per command.
-                if let Some(text) = auto_thumbs(&app).await {
-                    eprintln!("{text}");
-                }
-                if ticks.is_multiple_of(PEER_REFRESH_TICKS) && let Err(error) = app.refresh_peer_addresses().await {
+                // NOTE(ts): peer refresh reports on stderr so stdout stays one reply per command.
+                if ticks.is_multiple_of(PEER_REFRESH_TICKS) && let Err(error) = app.refresh_peer_addresses() {
                     eprintln!("peer refresh failed: {error}");
                 }
             }
@@ -120,12 +105,12 @@ async fn terminal_loop(
     terminal: &mut ratatui::DefaultTerminal,
     keys: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
 ) -> Result<(), String> {
-    let mut view = View::new(app.device, app.thumbs);
+    let mut view = View::new(app.device);
     let mut tick = tokio::time::interval(TICK);
     let mut ticks = 0_u32;
     loop {
-        // NOTE(ts): live updates come from re-reading the node's local copy every tick; incoming replicated
-        // items land in that copy, so the next frame shows them without any UI-side store.
+        // NOTE(ts): live updates come from re-reading the node's views every tick; copies that arrive
+        // land in them, so the next frame shows them without any UI-side store.
         let snapshot = app.snapshot()?;
         view.clamp(&snapshot);
         terminal
@@ -173,10 +158,7 @@ async fn terminal_loop(
             }
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
-                if let Some(text) = auto_thumbs(app).await {
-                    view.status = text;
-                }
-                if ticks.is_multiple_of(PEER_REFRESH_TICKS) && let Err(error) = app.refresh_peer_addresses().await {
+                if ticks.is_multiple_of(PEER_REFRESH_TICKS) && let Err(error) = app.refresh_peer_addresses() {
                     view.status = format!("peer refresh failed: {error}");
                 }
             }
