@@ -235,6 +235,23 @@ impl ReplicationCursorStore for RedbJournal {
         }
         write.commit().map_err(backend_error)
     }
+
+    fn clear_checkpoint(&self, key: &ReplicationCursorKey) -> Result<(), NodeError> {
+        let encoded_key = serde_json::to_vec(key).map_err(backend_error)?;
+        let mut write = self.database.begin_write().map_err(backend_error)?;
+        write
+            .set_durability(Durability::Immediate)
+            .map_err(backend_error)?;
+        {
+            let mut checkpoints = write
+                .open_table(REPLICATION_CHECKPOINTS)
+                .map_err(backend_error)?;
+            checkpoints
+                .remove(encoded_key.as_slice())
+                .map_err(backend_error)?;
+        }
+        write.commit().map_err(backend_error)
+    }
 }
 
 fn initialize(database: &Database) -> Result<(NodeId, StorageIncarnationId), NodeError> {
@@ -375,6 +392,7 @@ mod tests {
                     scope_id: request.scope_id.clone(),
                     causal_parents,
                     changes: Vec::new(),
+                    entries: Vec::new(),
                 },
             },
         }
@@ -589,12 +607,12 @@ mod tests {
             return Err("conflicting duplicate requirement was not rejected".to_owned());
         }
         let mut changed_body = first.clone();
-        match &mut changed_body.event {
-            NodeEvent::FrameworkControl(_) => return Err("expected command fixture".to_owned()),
-            NodeEvent::CommandLifecycle(command) | NodeEvent::CommandCommitted { command, .. } => {
-                command.request.payload = b"changed retained body".to_vec();
-            }
-        }
+        let (NodeEvent::CommandLifecycle(command) | NodeEvent::CommandCommitted { command, .. }) =
+            &mut changed_body.event
+        else {
+            return Err("expected command fixture".to_owned());
+        };
+        command.request.payload = b"changed retained body".to_vec();
         if !matches!(
             reopened.verify_retained_history(std::slice::from_ref(&changed_body)),
             Err(NodeError::EventConflict(origin)) if origin == first.origin
@@ -649,6 +667,7 @@ mod tests {
                     scope_id: command.scope_id.clone(),
                     causal_parents: vec![claimed.snapshot().updated_at],
                     changes: Vec::new(),
+                    entries: Vec::new(),
                 },
                 b"finished".to_vec(),
             )
@@ -707,6 +726,7 @@ mod tests {
                     scope_id: foreign_command.scope_id.clone(),
                     causal_parents: vec![admission.snapshot().updated_at],
                     changes: Vec::new(),
+                    entries: Vec::new(),
                 },
                 b"original result".to_vec(),
             )
@@ -739,9 +759,7 @@ mod tests {
             .find(|event| event.origin == foreign_commit.origin)
             .ok_or_else(|| "foreign event disappeared after journal reopen".to_owned())?;
         if imported.position == foreign_commit.position {
-            return Err(
-                "fixture did not give the foreign event a distinct observer position".to_owned(),
-            );
+            return Err("fixture kept the foreign event at its source position".to_owned());
         }
 
         let mut duplicate = foreign_commit.clone();
@@ -818,6 +836,7 @@ mod tests {
                     scope_id: command.scope_id.clone(),
                     causal_parents: vec![admission.snapshot().updated_at],
                     changes: Vec::new(),
+                    entries: Vec::new(),
                 },
                 b"recorded result".to_vec(),
             )

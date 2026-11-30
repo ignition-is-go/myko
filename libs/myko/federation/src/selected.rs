@@ -359,7 +359,11 @@ fn selections_overlap(
 }
 
 fn retained_scope_ids(event: &NodeEvent) -> Vec<ScopeId> {
-    let mut scopes = HashSet::from([event.scope_id().clone()]);
+    let mut scopes = event
+        .scope_id()
+        .cloned()
+        .into_iter()
+        .collect::<HashSet<_>>();
     if let NodeEvent::CommandCommitted { batch, .. } = event {
         for mutation in &batch.changes {
             scopes.insert(ScopeId::new(

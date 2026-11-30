@@ -700,7 +700,9 @@ impl AuthorityHistory {
                 let command = match &event.event {
                     NodeEvent::CommandLifecycle(command)
                     | NodeEvent::CommandCommitted { command, .. } => command,
-                    NodeEvent::FrameworkControl(_) => return false,
+                    NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => {
+                        return false;
+                    }
                 };
                 event.origin.node_id == local_node
                     && command.request.service_id == service
@@ -1117,7 +1119,7 @@ fn command_request(record: &SelectedAuthorityRecord) -> Result<(CommandId, Vec<u
             serde_json::to_vec(&command.request).map_err(|error| error.to_string())?,
             true,
         )),
-        NodeEvent::FrameworkControl(_) => {
+        NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => {
             Err("authority selection can only contain command events".to_owned())
         }
     }
@@ -1145,7 +1147,7 @@ fn validate_event(event: &NodeEvent) -> Result<AuthorityRealmKey, String> {
     let (command, batch) = match event {
         NodeEvent::CommandLifecycle(command) => (command, None),
         NodeEvent::CommandCommitted { command, batch } => (command, Some(batch)),
-        NodeEvent::FrameworkControl(_) => {
+        NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => {
             return Err("authority selection can only contain command events".to_owned());
         }
     };

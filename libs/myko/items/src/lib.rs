@@ -15,7 +15,9 @@ use std::{
     sync::Arc,
 };
 
-pub use myko_items_macros::{myko_command, myko_item, myko_service, myko_subtype};
+#[doc(hidden)]
+pub use inventory;
+pub use myko_items_macros::{myko_command, myko_edge, myko_item, myko_service, myko_subtype};
 #[cfg(feature = "schema")]
 pub use schemars;
 pub use serde;
@@ -25,8 +27,12 @@ pub use serde_json;
 use thiserror::Error;
 
 pub mod bytes;
+pub mod edge;
+pub mod entry;
+pub mod node_commands;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod walk;
 
 #[cfg(test)]
 mod subtype_tests {
@@ -212,6 +218,9 @@ pub trait MykoItem:
     const SERVICE_ID: ServiceTypeId = <Self::Service as MykoService>::SERVICE_ID;
     /// Stable wire name for this item schema.
     const ITEM_TYPE: &'static str;
+    /// Identity of this type as an entity: the declaring crate and the type
+    /// name, unless the declaration pins another.
+    const TYPE_NAME: entry::TypeName;
     /// Schema version encoded into every mutation.
     const SCHEMA_VERSION: u32 = 1;
     /// Static federation placement declared by the entity.

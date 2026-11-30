@@ -1,5 +1,7 @@
 use super::*;
 
+mod entities;
+
 /// Pluggable atomic command log and subscription backend.
 pub trait NodeBackend: Send + Sync + 'static {
     /// Returns this node's stable identity.
@@ -203,7 +205,7 @@ pub trait NodeBackend: Send + Sync + 'static {
             let command = match envelope.event {
                 NodeEvent::CommandLifecycle(command)
                 | NodeEvent::CommandCommitted { command, .. } => command,
-                NodeEvent::FrameworkControl(_) => return None,
+                NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => return None,
             };
             (command.request.id == command_id).then_some(envelope.origin.node_id)
         }))
@@ -304,6 +306,82 @@ pub trait NodeBackend: Send + Sync + 'static {
     /// Returns an error when replicated history conflicts with an existing
     /// stable command ID or contains an invalid change batch.
     fn ingest(&self, event: EventEnvelope) -> Result<IngestStatus, NodeError>;
+
+    /// Records entries copied from `source` and holds them, leaving out the
+    /// ones already held. Returns the journaled record, if any entry was new.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record cannot be journaled.
+    fn copy_entries(
+        &self,
+        source: NodeId,
+        entries: Vec<crate::entry::Entry>,
+    ) -> Result<Option<EventEnvelope>, NodeError>;
+
+    /// Returns every entry held about a subject, read whole from the journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the journal cannot be read.
+    fn held_entries(&self, subject: &Subject) -> Result<Vec<HeldEntry>, NodeError>;
+
+    /// Reads the entities and edges this node holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend state cannot be read.
+    fn with_entities(&self, read: &mut dyn FnMut(&EntityStore)) -> Result<(), NodeError>;
+
+    /// Opens typed rows over the entities this node holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend state cannot be read.
+    fn with_entities_mut(&self, open: &mut dyn FnMut(&mut EntityStore)) -> Result<(), NodeError>;
+
+    /// Blocks until every row change this backend made before the call has
+    /// been handed to the applications watching those rows, whichever thread
+    /// hands it over.
+    fn await_published_rows(&self);
+
+    /// Returns what a node following `walk` lacks, given that its last batch
+    /// from this node ended at `after`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cursor is past the end of this journal or
+    /// the journal cannot be read.
+    fn export_walk(
+        &self,
+        walk: &crate::Walk,
+        after: Option<LogPosition>,
+    ) -> Result<crate::WalkBatch, NodeError>;
+
+    /// Returns what [`Self::export_walk`] would, shaped by a decision read
+    /// from the same state: nothing when access is denied, and the whole walk
+    /// when the cursor is older than the access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cursor is past the end of this journal or
+    /// the journal cannot be read, whatever the decision.
+    fn export_walk_for(
+        &self,
+        walk: &crate::Walk,
+        after: Option<LogPosition>,
+        access: &dyn Fn(&EntityStore) -> crate::WalkAccess,
+    ) -> Result<crate::WalkBatch, NodeError>;
+
+    /// Returns a signal that fires after this journal grows.
+    ///
+    /// Signals coalesce: one wake may stand for many records, and a slow
+    /// listener never holds a writer back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend state cannot be reached.
+    fn journal_wakes(&self) -> Result<flume::Receiver<()>, NodeError>;
 }
 
 /// Cloneable application handle to a transport- and storage-neutral node.
@@ -1129,6 +1207,7 @@ pub struct CommandContext {
     command: CommandSnapshot,
     authorization: CommandAuthorization,
     changes: Arc<Mutex<Vec<ItemMutation>>>,
+    entries: Arc<Mutex<Vec<EntryDraft>>>,
     actual_claims: Arc<Mutex<Vec<ResourceClaim>>>,
     actual_capabilities: Arc<Mutex<Vec<CapabilityId>>>,
     causal_reads: Arc<Mutex<HashSet<EventId>>>,
@@ -1138,9 +1217,39 @@ pub struct CommandContext {
 enum CommandAuthorization {
     Enforce,
     TrustedFramework,
+    /// The node ran its own command in its own command log. No other party
+    /// has a say in it, and nothing else is written to that log.
+    NodeOwner,
 }
 
 impl CommandContext {
+    fn executing(
+        node: Node,
+        command: CommandSnapshot,
+        authorization: CommandAuthorization,
+    ) -> Self {
+        Self {
+            node,
+            authorization,
+            actual_claims: Arc::new(Mutex::new(
+                command
+                    .request
+                    .resource_claims
+                    .iter()
+                    .filter(|claim| claim.kind == ResourceClaimKind::Primary)
+                    .cloned()
+                    .collect(),
+            )),
+            actual_capabilities: Arc::new(Mutex::new(
+                command.request.application_capabilities.clone(),
+            )),
+            command,
+            changes: Arc::new(Mutex::new(Vec::new())),
+            entries: Arc::new(Mutex::new(Vec::new())),
+            causal_reads: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+
     /// Returns the immutable request being executed.
     #[must_use]
     pub const fn request(&self) -> &CommandRequest {
@@ -1461,6 +1570,11 @@ impl CommandContext {
             scope_id: self.command.request.scope_id.clone(),
             causal_parents,
             changes,
+            entries: self
+                .entries
+                .lock()
+                .map_err(|_| NodeError::Poisoned)?
+                .clone(),
         };
         // Bind known local write predecessors into the exact effect being authorized.
         // Approval resumption must not change this batch when newer writes arrive.
@@ -1484,6 +1598,9 @@ impl CommandContext {
     ///
     /// Returns an error if the durable commit fails.
     pub fn commit_bytes(self, result: Vec<u8>) -> Result<CommandSnapshot, NodeError> {
+        if self.authorization == CommandAuthorization::NodeOwner {
+            return self.commit_to_node_log(result);
+        }
         let batch = self.prepare_batch()?;
         let actual_claims = self
             .actual_claims
@@ -2145,25 +2262,9 @@ impl Node {
             }
         }
         Ok(match self.claim(command_id)? {
-            CommandAdmission::Execute(command) => TypedCommandAdmission::Execute(CommandContext {
-                node: self.clone(),
-                authorization,
-                actual_claims: Arc::new(Mutex::new(
-                    command
-                        .request
-                        .resource_claims
-                        .iter()
-                        .filter(|claim| claim.kind == ResourceClaimKind::Primary)
-                        .cloned()
-                        .collect(),
-                )),
-                actual_capabilities: Arc::new(Mutex::new(
-                    command.request.application_capabilities.clone(),
-                )),
-                command,
-                changes: Arc::new(Mutex::new(Vec::new())),
-                causal_reads: Arc::new(Mutex::new(HashSet::new())),
-            }),
+            CommandAdmission::Execute(command) => TypedCommandAdmission::Execute(
+                CommandContext::executing(self.clone(), command, authorization),
+            ),
             CommandAdmission::Resume(command) => {
                 let command = if authorization == CommandAuthorization::Enforce {
                     self.resolve_prepared_authorization(command)?
@@ -3933,6 +4034,7 @@ impl Node {
                     .affected_scope_ids()
                     .iter()
                     .all(|affected| affected.equivalent_to(&scope_id)),
+                NodeEvent::EntriesCopied { .. } => false,
             })
             .collect();
         Ok(ScopedReplicationBatch {
@@ -4155,6 +4257,7 @@ fn validate_scoped_replication_batch(batch: &ScopedReplicationBatch) -> Result<(
                 .affected_scope_ids()
                 .iter()
                 .all(|scope_id| scope_id.equivalent_to(&batch.scope_id)),
+            NodeEvent::EntriesCopied { .. } => false,
         };
         if !belongs_to_scope {
             return Err(NodeError::InvalidReplicationBatch(format!(
@@ -4327,7 +4430,10 @@ fn item_history_scope_matches<T: MykoItem>(
     command_from_event(&envelope.event)
         .is_some_and(|command| command.request.service_id == T::SERVICE_ID)
         && service_scope.is_none_or(|(_, scope)| {
-            envelope.event.scope_id().equivalent_to(scope)
+            envelope
+                .event
+                .scope_id()
+                .is_some_and(|event_scope| event_scope.equivalent_to(scope))
                 || matches!(&envelope.event, NodeEvent::CommandCommitted { batch, .. }
                 if batch.changes.iter().any(|mutation| {
                     mutation.scope_id.as_ref().is_some_and(|placed| {

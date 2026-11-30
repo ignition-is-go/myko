@@ -112,9 +112,8 @@ fn authority_events(node: &Node) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
             NodeEvent::FrameworkControl(FrameworkControlEvent::ControlVote(vote)) => {
                 vote.message.slot.realm == realm_scope
             }
-            NodeEvent::FrameworkControl(FrameworkControlEvent::RetainedHistoryStatement(_)) => {
-                false
-            }
+            NodeEvent::FrameworkControl(FrameworkControlEvent::RetainedHistoryStatement(_))
+            | NodeEvent::EntriesCopied { .. } => false,
         })
         .collect())
 }
@@ -215,6 +214,7 @@ fn prepare_command_evidence_at(
         scope_id: snapshot.request.scope_id.clone(),
         causal_parents: vec![snapshot.updated_at],
         changes: Vec::new(),
+        entries: Vec::new(),
     };
     let resource_claims = snapshot.request.resource_claims.clone();
     let application_capabilities = snapshot.request.application_capabilities;

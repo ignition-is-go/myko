@@ -43,6 +43,7 @@ fn dependent_history(scope: &ScopeId) -> Result<(EventEnvelope, EventEnvelope), 
             scope_id: scope.clone(),
             causal_parents: vec![admission.snapshot().updated_at],
             changes: Vec::new(),
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;

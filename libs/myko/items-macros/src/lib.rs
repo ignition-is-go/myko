@@ -10,6 +10,8 @@ use syn::{
     punctuated::Punctuated,
 };
 
+mod edge;
+
 struct SubtypeArguments {
     extra_derives: Vec<Path>,
 }
@@ -193,6 +195,20 @@ pub fn myko_item(arguments: TokenStream, input: TokenStream) -> TokenStream {
     let arguments = parse_macro_input!(arguments as ItemArguments);
     let item = parse_macro_input!(input as ItemStruct);
     expand_item(arguments, item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Declares an edge type between two entity types.
+///
+/// `#[myko_edge(Album => Photo, member)]` goes on the struct the relationship
+/// carries: a unit struct when it carries nothing. The preset is `contains`,
+/// `member`, or `refers`. `type_name = "..."` pins the edge type's identity.
+#[proc_macro_attribute]
+pub fn myko_edge(arguments: TokenStream, input: TokenStream) -> TokenStream {
+    let arguments = parse_macro_input!(arguments as edge::EdgeArguments);
+    let item = parse_macro_input!(input as ItemStruct);
+    edge::expand(arguments, &item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
@@ -434,6 +450,9 @@ fn expand_item(arguments: ItemArguments, mut item: ItemStruct) -> syn::Result<To
             type GetByIdQuery = #get_one;
             type GetByIdsQuery = #get_many;
             const ITEM_TYPE: &'static str = stringify!(#name);
+            const TYPE_NAME: ::myko_items::entry::TypeName = ::myko_items::entry::TypeName::new(
+                concat!(env!("CARGO_CRATE_NAME"), "::", stringify!(#name)),
+            );
             const SCOPE: ::myko_items::ItemScope = #scope;
 
             fn item_id(&self) -> &Self::Id {

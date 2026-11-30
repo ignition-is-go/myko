@@ -789,7 +789,8 @@ fn is_certified_authority_event(
             command.request.service_id == *authority_service
                 && command.request.scope_id == *realm_scope
         }
-        NodeEvent::FrameworkControl(FrameworkControlEvent::RetainedHistoryStatement(_)) => false,
+        NodeEvent::FrameworkControl(FrameworkControlEvent::RetainedHistoryStatement(_))
+        | NodeEvent::EntriesCopied { .. } => false,
     }
 }
 

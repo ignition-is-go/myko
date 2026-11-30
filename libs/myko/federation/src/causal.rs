@@ -60,6 +60,8 @@ fn write_scopes(batch: &ChangeBatch) -> impl Iterator<Item = &str> {
 #[allow(clippy::redundant_pub_crate)]
 pub(super) struct CausalIndex {
     entries: BTreeMap<OriginKey, CausalEntry>,
+    /// Parents some entry names that are not entries yet.
+    awaited: std::collections::BTreeSet<OriginKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -103,7 +105,9 @@ impl CausalIndex {
                     write_scopes(batch).map(str::to_owned).collect()
                 }),
         };
-        self.reject_combined_cycle(key, &entry)?;
+        if entry.parents.contains(&key) || self.may_be_depended_on(key) {
+            self.reject_combined_cycle(key, &entry)?;
+        }
         Ok(CausalAppend(CausalAppendKind::Insert { entry }))
     }
 
@@ -113,7 +117,36 @@ impl CausalIndex {
             return;
         };
         let key = origin_key(entry.origin);
+        self.awaited.remove(&key);
+        self.awaited.extend(
+            entry
+                .parents
+                .iter()
+                .filter(|parent| !self.entries.contains_key(parent)),
+        );
         self.entries.insert(key, entry);
+    }
+
+    /// Returns whether an entry already indexed may depend on `key`: one that
+    /// names it as a parent, or a later event of the same author, which
+    /// follows it in every scope both wrote.
+    ///
+    /// An event nothing depends on cannot close a cycle, so an author
+    /// appending its next event never pays for a walk of the whole graph.
+    fn may_be_depended_on(&self, key: OriginKey) -> bool {
+        self.awaited.contains(&key)
+            || key.1.checked_add(1).is_some_and(|later| {
+                self.entries
+                    .range((key.0, later)..=(key.0, u64::MAX))
+                    .next()
+                    .is_some()
+            })
+    }
+
+    /// Returns whether every indexed event has all of its ancestors, so that
+    /// replay order contains all of them.
+    pub(super) fn is_complete(&self) -> bool {
+        self.awaited.is_empty()
     }
 
     pub(super) fn ordered_origins(&self, through: Option<LogPosition>) -> Vec<EventId> {
@@ -208,7 +241,9 @@ impl CausalIndex {
 const fn committed_batch(event: &EventEnvelope) -> Option<&ChangeBatch> {
     match &event.event {
         NodeEvent::CommandCommitted { batch, .. } => Some(batch),
-        NodeEvent::CommandLifecycle(_) | NodeEvent::FrameworkControl(_) => None,
+        NodeEvent::CommandLifecycle(_)
+        | NodeEvent::FrameworkControl(_)
+        | NodeEvent::EntriesCopied { .. } => None,
     }
 }
 
@@ -323,6 +358,7 @@ pub fn causal_parents(envelope: &EventEnvelope) -> Vec<EventId> {
     match &envelope.event {
         NodeEvent::FrameworkControl(control) => control.causal_dependencies(),
         NodeEvent::CommandCommitted { batch, .. } => batch.causal_parents.clone(),
+        NodeEvent::EntriesCopied { .. } => Vec::new(),
         NodeEvent::CommandLifecycle(command) => match &command.state {
             CommandState::CommittedLocally { position, .. }
             | CommandState::Replicating { position, .. }
@@ -424,6 +460,7 @@ mod tests {
                     scope_id: request.scope_id,
                     causal_parents: parents,
                     changes: Vec::new(),
+                    entries: Vec::new(),
                 },
             },
         }
@@ -539,7 +576,9 @@ mod tests {
         let target = committed(origin(1, 60), Vec::new());
         let batch = match &target.event {
             NodeEvent::CommandCommitted { batch, .. } => Some(batch),
-            NodeEvent::CommandLifecycle(_) | NodeEvent::FrameworkControl(_) => None,
+            NodeEvent::CommandLifecycle(_)
+            | NodeEvent::FrameworkControl(_)
+            | NodeEvent::EntriesCopied { .. } => None,
         }
         .unwrap();
         let history = [latest, other_scope, other_service, remote, older];

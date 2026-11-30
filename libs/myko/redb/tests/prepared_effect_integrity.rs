@@ -52,6 +52,7 @@ fn effect(snapshot: &CommandSnapshot, result: &[u8]) -> Result<PreparedCommandEf
         scope_id: snapshot.request.scope_id.clone(),
         causal_parents: vec![snapshot.updated_at],
         changes: Vec::new(),
+        entries: Vec::new(),
     };
     PreparedCommandEffect::new(
         snapshot.updated_at,

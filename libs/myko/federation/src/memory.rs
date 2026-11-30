@@ -1,9 +1,13 @@
 use super::*;
 
+mod walk_export;
+
 /// Reference backend used by embedded nodes and tests.
 pub struct InMemoryBackend {
     node_id: NodeId,
     state: Arc<Mutex<MemoryState>>,
+    /// Signalled, with `state` held, each time a row update has been published.
+    rows_published: Arc<std::sync::Condvar>,
     journal: Option<Arc<dyn EventJournal>>,
 }
 
@@ -19,10 +23,128 @@ pub(super) struct MemoryState {
     service_scope_positions: HashMap<(ServiceId, ScopeId), LogPosition>,
     origin_indexes: HashMap<EventId, usize>,
     causal_index: crate::causal::CausalIndex,
+    pub(super) entities: EntityStore,
+    row_updates: RowPublication,
     pub(super) subscribers: Vec<flume::Sender<EventEnvelope>>,
+    wakes: Vec<flume::Sender<()>>,
+}
+
+/// Row changes waiting to reach the applications watching them.
+///
+/// Updates are queued in journal order while the state is held and published
+/// after it is released, by one caller at a time, so rows change in the order
+/// the journal did and a subscriber may read this backend.
+#[derive(Default)]
+struct RowPublication {
+    pending: VecDeque<RowUpdates>,
+    publisher: RowPublisher,
+    /// How many updates were ever queued, and how many of those are no
+    /// longer being published.
+    queued: u64,
+    published: u64,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum RowPublisher {
+    #[default]
+    Idle,
+    Publishing {
+        by: std::thread::ThreadId,
+    },
+}
+
+/// Counts one update as published when its subscribers have returned, or
+/// have panicked, and wakes whoever waits for it.
+struct PublishedUpdate<'a>(&'a InMemoryBackend);
+
+impl Drop for PublishedUpdate<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.row_updates.published = state.row_updates.published.saturating_add(1);
+        drop(state);
+        self.0.rows_published.notify_all();
+    }
+}
+
+/// Returns the publisher's turn if a subscriber panics while it publishes.
+struct PublishingTurn<'a>(&'a Mutex<MemoryState>);
+
+impl Drop for PublishingTurn<'_> {
+    fn drop(&mut self) {
+        // NOTE(ts): a turn that ends normally was already handed back under the
+        // lock that found the queue empty; another caller may hold it by now.
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.row_updates.publisher = RowPublisher::Idle;
+    }
 }
 
 impl InMemoryBackend {
+    /// Publishes queued row updates in order, unless another caller already is.
+    ///
+    /// A caller that finds a publisher at work leaves its updates to it, which
+    /// also covers a subscriber that writes from inside its own notification.
+    fn publish_rows(&self) {
+        {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if state.row_updates.pending.is_empty()
+                || state.row_updates.publisher != RowPublisher::Idle
+            {
+                return;
+            }
+            state.row_updates.publisher = RowPublisher::Publishing {
+                by: std::thread::current().id(),
+            };
+        }
+        let _turn = PublishingTurn(&self.state);
+        loop {
+            let updates = {
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                let Some(updates) = state.row_updates.pending.pop_front() else {
+                    state.row_updates.publisher = RowPublisher::Idle;
+                    return;
+                };
+                updates
+            };
+            let _published = PublishedUpdate(self);
+            updates.publish();
+        }
+    }
+
+    /// Blocks until every row update queued before the call has been
+    /// published, whichever thread publishes it.
+    ///
+    /// Returns at once on the thread that is publishing: it is inside one of
+    /// its own notifications, and the rest of the queue is behind that.
+    fn await_published_rows(&self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let through = state.row_updates.queued;
+        let here = std::thread::current().id();
+        while state.row_updates.published < through
+            && state.row_updates.publisher != (RowPublisher::Publishing { by: here })
+        {
+            let Ok(woken) = self.rows_published.wait(state) else {
+                return;
+            };
+            state = woken;
+        }
+    }
+
     /// Creates an empty backend with a stable node identity.
     #[must_use]
     pub fn new(node_id: NodeId) -> Self {
@@ -32,6 +154,7 @@ impl InMemoryBackend {
                 next_position: LogPosition::FIRST,
                 ..MemoryState::default()
             })),
+            rows_published: Arc::new(std::sync::Condvar::new()),
             journal: None,
         }
     }
@@ -80,7 +203,7 @@ impl InMemoryBackend {
                 .retained_scope_topology
                 .observe_event(&envelope.event)?;
             Self::observe_scope_ids(&mut state, &envelope.event);
-            Self::apply_event(&mut state, &envelope.event);
+            Self::apply_event(&mut state, node_id, &envelope);
             Self::observe_service_scope_position(&mut state, node_id, &envelope);
             state.next_position = state.next_position.next()?;
             state.causal_index.apply(causal_append);
@@ -89,6 +212,7 @@ impl InMemoryBackend {
         let backend = Self {
             node_id,
             state: Arc::new(Mutex::new(state)),
+            rows_published: Arc::new(std::sync::Condvar::new()),
             journal: Some(journal),
         };
         backend.requeue_abandoned_local_claims()?;
@@ -148,7 +272,7 @@ impl InMemoryBackend {
             .retained_scope_topology
             .observe_event(&envelope.event)?;
         Self::observe_scope_ids(state, &envelope.event);
-        Self::apply_event(state, &envelope.event);
+        Self::apply_event(state, self.node_id, &envelope);
         Self::observe_service_scope_position(state, self.node_id, &envelope);
         state.next_position = next_position;
         state
@@ -345,13 +469,15 @@ impl InMemoryBackend {
             NodeEvent::FrameworkControl(FrameworkControlEvent::ControlProposal(signed)) => {
                 signed.verify_signature()?;
             }
-            NodeEvent::FrameworkControl(FrameworkControlEvent::RetainedHistoryStatement(_)) => {}
+            NodeEvent::FrameworkControl(FrameworkControlEvent::RetainedHistoryStatement(_))
+            | NodeEvent::EntriesCopied { .. } => {}
         }
         Ok(())
     }
 
-    fn apply_event(state: &mut MemoryState, event: &NodeEvent) {
-        let Some(snapshot) = command_from_event(event) else {
+    fn apply_event(state: &mut MemoryState, local_node: NodeId, envelope: &EventEnvelope) {
+        Self::apply_entries(state, local_node, envelope);
+        let Some(snapshot) = command_from_event(&envelope.event) else {
             return;
         };
         if state
@@ -363,10 +489,42 @@ impl InMemoryBackend {
         }
     }
 
+    fn apply_entries(state: &mut MemoryState, local_node: NodeId, envelope: &EventEnvelope) {
+        // NOTE(ts): a draft's height is the writer's, so only the writer turns
+        // drafts into entries. Every other node receives the finished entries.
+        if envelope.origin.node_id != local_node {
+            return;
+        }
+        let updates = match &envelope.event {
+            NodeEvent::CommandCommitted { batch, .. } if !batch.entries.is_empty() => {
+                state.entities.write(envelope.origin, &batch.entries)
+            }
+            NodeEvent::EntriesCopied { entries, .. } => {
+                state.entities.apply(envelope.position, entries)
+            }
+            NodeEvent::CommandCommitted { .. }
+            | NodeEvent::CommandLifecycle(_)
+            | NodeEvent::FrameworkControl(_) => return,
+        };
+        if !updates.is_empty() {
+            state.row_updates.pending.push_back(updates);
+            state.row_updates.queued = state.row_updates.queued.saturating_add(1);
+        }
+    }
+
     fn broadcast_locked(state: &mut MemoryState, envelope: &EventEnvelope) {
+        // NOTE(ts): never wait here. A subscriber may need this state to handle
+        // the event it already has, so a full queue is closed instead, and its
+        // subscriber reads on from the journal.
         state
             .subscribers
-            .retain(|subscriber| subscriber.send(envelope.clone()).is_ok());
+            .retain(|subscriber| subscriber.try_send(envelope.clone()).is_ok());
+        state.wakes.retain(|wake| {
+            !matches!(
+                wake.try_send(()),
+                Err(flume::TrySendError::Disconnected(()))
+            )
+        });
     }
 
     fn visible_command(
@@ -412,6 +570,9 @@ impl InMemoryBackend {
         state: &MemoryState,
         request: &CommandRequest,
     ) -> Result<(), NodeError> {
+        if state.causal_index.is_complete() {
+            return Ok(());
+        }
         let origins = state.causal_index.ordered_origins(None);
         if origins.len() == state.events.len() {
             return Ok(());
@@ -437,6 +598,138 @@ impl InMemoryBackend {
             &state.events,
         )?
         .require_command_history(request)
+    }
+
+    /// Records entries copied from `source` and holds them.
+    ///
+    /// Entries this node already holds are left out, so repeating a delivery
+    /// records nothing. Returns the journaled record, or `None` when every
+    /// entry was already held.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record cannot be journaled.
+    pub fn copy_entries(
+        &self,
+        source: NodeId,
+        entries: Vec<crate::entry::Entry>,
+    ) -> Result<Option<EventEnvelope>, NodeError> {
+        let mut state = self.state.lock().map_err(|_| NodeError::Poisoned)?;
+        let mut offered = HashSet::new();
+        let entries = entries
+            .into_iter()
+            .filter(|entry| !state.entities.holds(&entry.id) && offered.insert(entry.id))
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let envelope =
+            self.append_locked(&mut state, NodeEvent::EntriesCopied { source, entries })?;
+        Self::broadcast_locked(&mut state, &envelope);
+        drop(state);
+        self.publish_rows();
+        Ok(Some(envelope))
+    }
+
+    /// Reads the entities and edges this node holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend state is poisoned.
+    pub fn read_entities<R>(&self, read: impl FnOnce(&EntityStore) -> R) -> Result<R, NodeError> {
+        let state = self.state.lock().map_err(|_| NodeError::Poisoned)?;
+        Ok(read(&state.entities))
+    }
+
+    /// Returns every entry this node holds about a subject, each read whole
+    /// from the journal at the position its header names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend state is poisoned or the journal no
+    /// longer holds an entry the store has a header for.
+    pub fn held_entries(&self, subject: &Subject) -> Result<Vec<HeldEntry>, NodeError> {
+        let state = self.state.lock().map_err(|_| NodeError::Poisoned)?;
+        state
+            .entities
+            .history(subject)
+            .iter()
+            .map(|header| {
+                Self::journaled_entry(&state, subject, header)
+                    .map(|entry| HeldEntry {
+                        position: header.position,
+                        entry,
+                    })
+                    .ok_or_else(|| {
+                        NodeError::CorruptHistory(format!(
+                            "journal position {} does not hold entry {:?}",
+                            header.position.get(),
+                            header.id
+                        ))
+                    })
+            })
+            .collect()
+    }
+
+    fn journaled_entry(
+        state: &MemoryState,
+        subject: &Subject,
+        header: &EntryHeader,
+    ) -> Option<crate::entry::Entry> {
+        let index = state
+            .events
+            .binary_search_by_key(&header.position, |event| event.position)
+            .ok()?;
+        let envelope = state.events.get(index)?;
+        let slot = usize::try_from(header.slot).ok()?;
+        match &envelope.event {
+            NodeEvent::CommandCommitted { batch, .. } => {
+                let draft = batch.entries.get(slot)?;
+                (&draft.subject == subject).then(|| crate::entry::Entry {
+                    id: header.id,
+                    group: envelope.origin,
+                    height: header.height,
+                    subject: draft.subject.clone(),
+                    change: draft.change.clone(),
+                })
+            }
+            NodeEvent::EntriesCopied { entries, .. } => entries
+                .get(slot)
+                .filter(|entry| entry.id == header.id)
+                .cloned(),
+            NodeEvent::CommandLifecycle(_) | NodeEvent::FrameworkControl(_) => None,
+        }
+    }
+
+    /// Returns the live rows of one entity type, decoded as `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend state is poisoned.
+    pub fn entity_rows<T>(
+        &self,
+        ty: &TypeName,
+    ) -> Result<hyphae::CellMap<Arc<str>, Arc<T>, hyphae::CellImmutable>, NodeError>
+    where
+        T: serde::de::DeserializeOwned + fmt::Debug + PartialEq + Send + Sync + 'static,
+    {
+        let mut state = self.state.lock().map_err(|_| NodeError::Poisoned)?;
+        Ok(state.entities.rows(ty))
+    }
+
+    /// Returns the live rows of one edge type, keyed by the ids of both ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend state is poisoned.
+    pub fn edge_rows<E: crate::MykoEdge>(
+        &self,
+    ) -> Result<
+        hyphae::CellMap<crate::EdgeRowKey, Arc<crate::EdgeRow<E>>, hyphae::CellImmutable>,
+        NodeError,
+    > {
+        let mut state = self.state.lock().map_err(|_| NodeError::Poisoned)?;
+        Ok(state.entities.edge_rows::<E>())
     }
 
     pub(super) fn matches_cursor(event: &EventEnvelope, after: Option<LogPosition>) -> bool {
@@ -689,6 +982,7 @@ impl NodeBackend for InMemoryBackend {
         debug_assert_eq!(envelope.position, position);
         Self::broadcast_locked(&mut state, &envelope);
         drop(state);
+        self.publish_rows();
         Ok(snapshot)
     }
 
@@ -780,6 +1074,7 @@ impl NodeBackend for InMemoryBackend {
         let snapshot =
             self.append_committed_effect_locked(&mut state, existing.request, *effect)?;
         drop(state);
+        self.publish_rows();
         Ok(snapshot)
     }
 
@@ -946,6 +1241,7 @@ impl NodeBackend for InMemoryBackend {
         )?;
         Self::broadcast_locked(&mut state, &envelope);
         drop(state);
+        self.publish_rows();
         Ok(snapshot)
     }
 
@@ -1131,6 +1427,11 @@ impl NodeBackend for InMemoryBackend {
             }
             return Ok(IngestStatus::Duplicate);
         }
+        if matches!(event.event, NodeEvent::EntriesCopied { .. }) {
+            return Err(NodeError::InvalidReplicationBatch(
+                "a record of copied entries stays on the node that made it".to_owned(),
+            ));
+        }
 
         let local_position = state.next_position;
         let next_position = local_position.next()?;
@@ -1149,7 +1450,7 @@ impl NodeBackend for InMemoryBackend {
             .retained_scope_topology
             .observe_event(&imported.event)?;
         Self::observe_scope_ids(&mut state, &imported.event);
-        Self::apply_event(&mut state, &imported.event);
+        Self::apply_event(&mut state, self.node_id, &imported);
         Self::observe_service_scope_position(&mut state, self.node_id, &imported);
         state.next_position = next_position;
         let index = state.events.len();
@@ -1158,8 +1459,63 @@ impl NodeBackend for InMemoryBackend {
         state.events.push(imported.clone());
         Self::broadcast_locked(&mut state, &imported);
         drop(state);
+        self.publish_rows();
         Ok(IngestStatus::Applied {
             position: local_position,
         })
+    }
+
+    fn copy_entries(
+        &self,
+        source: NodeId,
+        entries: Vec<crate::entry::Entry>,
+    ) -> Result<Option<EventEnvelope>, NodeError> {
+        Self::copy_entries(self, source, entries)
+    }
+
+    fn held_entries(&self, subject: &Subject) -> Result<Vec<HeldEntry>, NodeError> {
+        Self::held_entries(self, subject)
+    }
+
+    fn with_entities(&self, read: &mut dyn FnMut(&EntityStore)) -> Result<(), NodeError> {
+        self.read_entities(|store| read(store))
+    }
+
+    fn with_entities_mut(&self, open: &mut dyn FnMut(&mut EntityStore)) -> Result<(), NodeError> {
+        let mut state = self.state.lock().map_err(|_| NodeError::Poisoned)?;
+        open(&mut state.entities);
+        drop(state);
+        Ok(())
+    }
+
+    fn await_published_rows(&self) {
+        Self::await_published_rows(self);
+    }
+
+    fn export_walk(
+        &self,
+        walk: &crate::Walk,
+        after: Option<LogPosition>,
+    ) -> Result<crate::WalkBatch, NodeError> {
+        Self::export_walk(self, walk, after)
+    }
+
+    fn export_walk_for(
+        &self,
+        walk: &crate::Walk,
+        after: Option<LogPosition>,
+        access: &dyn Fn(&EntityStore) -> crate::WalkAccess,
+    ) -> Result<crate::WalkBatch, NodeError> {
+        Self::export_walk_for(self, walk, after, access)
+    }
+
+    fn journal_wakes(&self) -> Result<flume::Receiver<()>, NodeError> {
+        let (wake, wakes) = flume::bounded(1);
+        self.state
+            .lock()
+            .map_err(|_| NodeError::Poisoned)?
+            .wakes
+            .push(wake);
+        Ok(wakes)
     }
 }

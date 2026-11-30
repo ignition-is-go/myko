@@ -119,7 +119,7 @@ fn fixture_with_selection_ids(
             NodeEvent::CommandCommitted { command, .. } | NodeEvent::CommandLifecycle(command) => {
                 command.request.scope_id == authority_realm_scope(&realm())
             }
-            NodeEvent::FrameworkControl(_) => false,
+            NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => false,
         })
         .collect::<Vec<_>>();
     let head = choose(

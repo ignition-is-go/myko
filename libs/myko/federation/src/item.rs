@@ -918,6 +918,14 @@ impl<T: MykoItem> ItemProjectionWatch<T> {
         &mut self,
         envelope: &EventEnvelope,
     ) -> Result<ItemProjectionUpdate<T>, NodeError> {
+        if envelope.concerns_only_entities() {
+            return Ok(ItemProjectionUpdate {
+                position: envelope.position,
+                projection: self.projection.clone(),
+                diff: None,
+                liveness: self.liveness.clone(),
+            });
+        }
         // An event outside the selection can release a pending selected event.
         // Read ready and pending history at the consumed cut for either source mode.
         let history = SelectedHistorySnapshot::at(&self.node, Some(envelope.position))?;
@@ -1028,6 +1036,9 @@ impl<Q: ItemQuery> ItemQueryWatch<Q> {
         &mut self,
         envelope: &EventEnvelope,
     ) -> Result<Option<ItemQueryUpdate<ItemQueryResult<Q>>>, NodeError> {
+        if envelope.concerns_only_entities() {
+            return Ok(None);
+        }
         let advances_cursor = advances_item_cursor::<Q::Item>(
             envelope,
             self.source_node,

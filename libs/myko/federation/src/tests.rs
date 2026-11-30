@@ -268,6 +268,7 @@ fn new_nested_scope_must_be_created_from_its_parent_scope() {
             scope_id: command.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![mutation_in(&scene_scope, &scene)],
+            entries: Vec::new(),
         },
         Vec::new(),
     );
@@ -309,6 +310,7 @@ fn nested_scope_parent_is_immutable() {
             scope_id: command.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![mutation_in(&scene_scope, &moved)],
+            entries: Vec::new(),
         },
         Vec::new(),
     );
@@ -353,6 +355,7 @@ fn pending_nested_scope() -> (Node, EventEnvelope, ScopeId, ScopeId) {
                 scope_id: command.scope_id,
                 causal_parents: vec![executing.updated_at, dependency],
                 changes: vec![mutation_in(&scene_scope, &scene)],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -786,6 +789,7 @@ fn pending_item_without_its_scope_ancestor() -> (Node, EventEnvelope, ScopeId) {
                 scope_id: scope.clone(),
                 causal_parents: vec![executing, dependency.origin],
                 changes: vec![mutation_in(&scope, &item)],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -883,6 +887,7 @@ fn causal_replay_keeps_a_later_root_update_after_its_same_origin_creation() {
             scope_id: scene_scope.clone(),
             causal_parents: vec![executing],
             changes: vec![mutation_in(&scene_scope, &updated)],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -939,7 +944,9 @@ fn blind_context_writes_record_their_scoped_author_predecessor() {
         let committed = node.events_after(None).unwrap().pop().unwrap();
         let batch = match committed.event {
             NodeEvent::CommandCommitted { batch, .. } => Some(batch),
-            NodeEvent::CommandLifecycle(_) | NodeEvent::FrameworkControl(_) => None,
+            NodeEvent::CommandLifecycle(_)
+            | NodeEvent::FrameworkControl(_)
+            | NodeEvent::EntriesCopied { .. } => None,
         }
         .unwrap();
         assert!(batch.causal_parents.contains(&creator));
@@ -1049,9 +1056,7 @@ fn challenged_effect_keeps_its_author_parent_and_exact_parked_payload() {
             NodeEvent::CommandCommitted { command, batch } if command.request.id == original.id => {
                 Some(batch)
             }
-            NodeEvent::CommandLifecycle(_)
-            | NodeEvent::CommandCommitted { .. }
-            | NodeEvent::FrameworkControl(_) => None,
+            _ => None,
         })
         .unwrap();
     assert_eq!(committed_batch, *batch);
@@ -1250,6 +1255,7 @@ fn batch(command: &CommandRequest) -> ChangeBatch {
             operation: MutationOperation::Set,
             payload: Some(b"hello".to_vec()),
         }],
+        entries: Vec::new(),
     }
 }
 
@@ -1274,6 +1280,7 @@ fn commit_test_record_in(node: &Node, scope_id: ScopeId, id: &str, value: &str) 
             scope_id: request.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![ItemMutation::set(&record).unwrap()],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -1297,6 +1304,7 @@ fn commit_test_marker(node: &Node, id: &str, value: &str) {
             scope_id: request.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![ItemMutation::set(&marker).unwrap()],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -1366,6 +1374,7 @@ fn commit_nested_scene(
                 mutation_in(&scene_scope, &scene),
                 mutation_in(&scene_scope, &element),
             ],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -1913,6 +1922,7 @@ fn raw_batch_rejects_a_forged_item_service() {
             scope_id: request.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![mutation],
+            entries: Vec::new(),
         },
         Vec::new(),
     );
@@ -2527,6 +2537,7 @@ fn typed_query_materializes_replicated_service_scope_state() {
                 scope_id: request.scope_id.clone(),
                 causal_parents: vec![executing.updated_at],
                 changes: vec![ItemMutation::set(&record).unwrap()],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -2597,6 +2608,7 @@ fn raw_item_snapshot_rejects_unqualified_scope_payloads() {
                         .unwrap(),
                     ),
                 }],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -2857,6 +2869,7 @@ fn malformed_item_mutation_is_rejected_before_commit() {
             scope_id: request.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![invalid],
+            entries: Vec::new(),
         },
         Vec::new(),
     );
@@ -3007,6 +3020,7 @@ fn selected_replication_composes_exact_scopes_and_nested_subtrees() {
                 scope_id: project_request.scope_id,
                 causal_parents: vec![executing.updated_at],
                 changes: vec![mutation_in(&project_scope, &project)],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -3108,6 +3122,7 @@ fn selected_queries_use_authorized_view_and_node_owned_completeness() {
                 scope_id: project_request.scope_id,
                 causal_parents: vec![executing.updated_at],
                 changes: vec![mutation_in(&project_scope, &project)],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -3150,6 +3165,7 @@ fn selected_queries_use_authorized_view_and_node_owned_completeness() {
                 scope_id: delete_request.scope_id,
                 causal_parents: vec![executing.updated_at],
                 changes: vec![deletion],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -3365,6 +3381,7 @@ fn selected_query_keeps_in_scope_mutations_from_commands_with_out_of_scope_claim
             scope_id: command.scope_id,
             causal_parents: vec![executing.updated_at],
             changes: vec![mutation_in(&selected_scope, &record)],
+            entries: Vec::new(),
         },
         Vec::new(),
     )
@@ -3555,48 +3572,32 @@ fn scope_catalog_reads_stable_pages_from_the_backend_index() {
 }
 
 #[test]
-fn durable_subscription_applies_lossless_backpressure_at_its_bound() {
+fn durable_subscription_outrun_by_the_journal_loses_nothing_and_never_holds_the_writer() {
     let backend = Arc::new(InMemoryBackend::new(NodeId::new()));
     let mut events = backend.subscribe(None).unwrap();
     assert!(events.try_recv().is_none());
-    assert_eq!(
-        events.live.as_ref().and_then(flume::Receiver::capacity),
-        Some(DURABLE_EVENT_SUBSCRIPTION_CAPACITY)
-    );
 
-    for _ in 0..DURABLE_EVENT_SUBSCRIPTION_CAPACITY {
+    // The subscriber reads nothing while the journal grows past twice its
+    // queue. Every write returns, on this thread, with the queue long full.
+    let written = DURABLE_EVENT_SUBSCRIPTION_CAPACITY * 2 + 1;
+    for _ in 0..written {
         backend.submit(request(CommandId::new())).unwrap();
     }
-    assert_eq!(
-        events.live.as_ref().map(flume::Receiver::len),
-        Some(DURABLE_EVENT_SUBSCRIPTION_CAPACITY)
-    );
 
-    let (completed_send, completed_recv) = std::sync::mpsc::channel();
-    let blocked_backend = Arc::clone(&backend);
-    let publisher = std::thread::spawn(move || {
-        let result = blocked_backend.submit(request(CommandId::new()));
-        completed_send.send(result).unwrap();
-    });
-    assert!(
-        completed_recv
-            .recv_timeout(Duration::from_millis(20))
-            .is_err()
-    );
-
-    assert_eq!(events.recv().unwrap().position, LogPosition::new(1));
-    completed_recv
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap()
-        .unwrap();
-    publisher.join().unwrap();
-
-    for expected in 2..=DURABLE_EVENT_SUBSCRIPTION_CAPACITY + 1 {
+    for expected in 1..=written {
         assert_eq!(
             events.recv().unwrap().position,
             LogPosition::new(u64::try_from(expected).unwrap())
         );
     }
+    assert!(events.try_recv().is_none());
+
+    backend.submit(request(CommandId::new())).unwrap();
+    assert_eq!(
+        events.recv().unwrap().position,
+        LogPosition::new(u64::try_from(written + 1).unwrap()),
+        "the subscription is live again once it has caught up"
+    );
 }
 
 #[test]
@@ -4349,6 +4350,7 @@ fn foreign_reads_do_not_require_transitive_history_replication() {
                 scope_id: foreign.scope_id.clone(),
                 causal_parents: vec![executing],
                 changes: vec![ItemMutation::set(&input).unwrap()],
+                entries: Vec::new(),
             },
             Vec::new(),
         )

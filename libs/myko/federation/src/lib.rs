@@ -19,6 +19,8 @@ mod command_history;
 mod control;
 mod control_chain;
 pub mod control_quorum;
+mod entity_store;
+pub mod entry;
 mod execution_assignment;
 mod policy_decision;
 mod prepared_effect;
@@ -26,6 +28,8 @@ mod publication;
 mod reactive;
 mod selected;
 mod signed_statement;
+mod walk;
+mod work;
 
 pub use access_failure::{AuthorityUnavailable, AuthorizationFailure};
 pub use attestation::RetainedHistoryStatement;
@@ -33,10 +37,16 @@ pub use authority::*;
 pub use causal::causal_replay;
 pub use command_history::{CommandHistoryTarget, CommandHistoryTargetError};
 pub use control::FrameworkControlEvent;
+pub use entity_store::{
+    ChangeKind, EdgeRowKey, EntityStore, EntryHeader, HeldEntry, RowUpdates,
+};
 pub use control_chain::{
     CertifiedControlChain, CertifiedControlContext, CertifiedControlEvidence, ControlAnchor,
     ControlTransition,
 };
+// NOTE(ts): `entry::Entry` and `entry::EntityRef` stay behind the module path until the
+// scope-era `EntityRef` re-exported below is removed.
+pub use entry::{Change, EdgeRef, EntryDraft, EntryId, Payload, Subject, TypeName};
 pub use execution_assignment::{
     ExecutionAssignment, ExecutionAssignmentController, ExecutionAssignmentObservation,
     ExecutionAssignmentsAtHead,
@@ -45,6 +55,10 @@ pub use policy_decision::PolicyDecision;
 pub use prepared_effect::PreparedCommandEffect;
 pub use publication::{LivePublication, LivePublicationStream};
 pub use signed_statement::SignedRetainedHistoryStatement;
+pub use walk::{
+    Follow, Walk, WalkAccess, WalkBatch, WalkBatchPart, WalkBatchRest, WalkGate,
+};
+pub use work::{Candidate, Line, Place};
 
 pub use reactive::{
     AuthorizationBlock, CollectionPlan, CompositeFrontier, LiveCollection, LiveCollectionError,
@@ -83,6 +97,7 @@ pub use myko_items::{
     ItemQueryResult, ItemScope, ItemState, MutationOperation, MykoCommand, MykoCommandContract,
     MykoItem, MykoOperation, MykoService, ServiceTypeId, TypedEdgeEnds, Undirected,
 };
+pub use myko_items::edge::{Copies, EdgeDeclaration, EdgePreset, EdgeRow, EndType, MykoEdge};
 
 #[allow(clippy::redundant_pub_crate)]
 mod access;

@@ -115,6 +115,7 @@ fn append_item(
                 operation: MutationOperation::Set,
                 payload: Some(value.to_string().into_bytes()),
             }],
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;

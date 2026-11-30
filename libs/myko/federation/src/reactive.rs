@@ -1,6 +1,7 @@
 //! Hyphae-backed lifecycle state shared by every Myko transport adapter.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     sync::{
         Arc,
@@ -341,9 +342,13 @@ where
         let blocked_for_callback = Arc::clone(&blocked);
         let source_rows = rows.clone();
         let source_rows_for_callback = rows;
-        let bootstrap = Arc::new(Mutex::new(Some(Vec::<
+        // NOTE(ts): reentrant because hyphae's shared tick can run a pending
+        // `settled` delivery on this thread inside the bootstrap's own
+        // `publish_revision`; a plain mutex self-deadlocks there. The RefCell
+        // is borrowed only briefly, never across a publish.
+        let bootstrap = Arc::new(ReentrantMutex::new(RefCell::new(Some(Vec::<
             LivePublication<LiveCollectionRevision<T, C, K>>,
-        >::new())));
+        >::new()))));
         let bootstrap_for_callback = Arc::clone(&bootstrap);
         let writer_for_callback = writer.clone();
         // `publication` sees every diff, including several from one hyphae
@@ -374,19 +379,24 @@ where
             let Signal::Value(log) = signal else {
                 return;
             };
-            let mut bootstrap = bootstrap_for_callback.lock();
-            if let Some(queued) = bootstrap.as_mut() {
-                for publication in log.iter() {
-                    if !queued
-                        .iter()
-                        .any(|existing| existing.sequence == publication.sequence)
-                    {
-                        queued.push(publication.clone());
+            let bootstrapping = bootstrap_for_callback
+                .lock()
+                .borrow_mut()
+                .as_mut()
+                .map(|queued| {
+                    for publication in log.iter() {
+                        if !queued
+                            .iter()
+                            .any(|existing| existing.sequence == publication.sequence)
+                        {
+                            queued.push(publication.clone());
+                        }
                     }
-                }
+                })
+                .is_some();
+            if bootstrapping {
                 return;
             }
-            drop(bootstrap);
             let floor = applied_for_callback.load(Ordering::Acquire);
             let Some(publication) = merge_publications(
                 log.iter()
@@ -405,7 +415,7 @@ where
                 publication,
             );
         });
-        let mut bootstrap = bootstrap.lock();
+        let bootstrap = bootstrap.lock();
         let initial = publication.get();
         applied.store(initial.sequence, Ordering::Release);
         blocked.store(
@@ -421,11 +431,21 @@ where
             }),
             initial.state.state,
         );
-        let mut queued = bootstrap.take().unwrap_or_default();
-        queued.sort_by_key(|publication| publication.sequence);
-        for publication in queued {
-            apply_plan_publication(&writer, &source_rows, &applied, &blocked, &publication);
+        loop {
+            let mut queued = bootstrap
+                .borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default();
+            if queued.is_empty() {
+                break;
+            }
+            queued.sort_by_key(|publication| publication.sequence);
+            for publication in queued {
+                apply_plan_publication(&writer, &source_rows, &applied, &blocked, &publication);
+            }
         }
+        bootstrap.borrow_mut().take();
         drop(bootstrap);
         output.revision.own(guard);
         output
@@ -1532,7 +1552,7 @@ where
         let sequence = AtomicU64::new(0);
         let publication = state
             .map(move |state| {
-                let next = sequence.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                let next = sequence.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                     value.checked_add(1)
                 });
                 let mut state = normalize_subscription_state(state.clone());

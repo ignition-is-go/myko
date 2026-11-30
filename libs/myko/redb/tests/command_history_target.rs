@@ -34,6 +34,7 @@ fn commit(node: &Node, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error
             scope_id: scope.clone(),
             causal_parents: vec![admission.snapshot().updated_at],
             changes: Vec::new(),
+            entries: Vec::new(),
         },
         br#"{"value":7}"#.to_vec(),
     )?)

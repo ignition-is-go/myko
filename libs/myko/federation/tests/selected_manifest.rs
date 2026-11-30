@@ -61,6 +61,7 @@ fn commit(
                 scope_id: scope.clone(),
                 causal_parents: parents,
                 changes,
+                entries: Vec::new(),
             },
             b"result".to_vec(),
         )?
@@ -269,7 +270,9 @@ fn manifest_retains_the_implicit_same_author_predecessor() -> TestResult {
         .iter()
         .filter_map(|event| match &event.event {
             NodeEvent::CommandCommitted { batch, .. } => Some((event.origin, batch)),
-            NodeEvent::CommandLifecycle(_) | NodeEvent::FrameworkControl(_) => None,
+            NodeEvent::CommandLifecycle(_)
+            | NodeEvent::FrameworkControl(_)
+            | NodeEvent::EntriesCopied { .. } => None,
         })
         .collect::<Vec<_>>();
     let predecessor_index = commits
@@ -323,6 +326,7 @@ fn exact_child_rejects_parent_spanning_establishment_but_parent_subtree_accepts_
                 operation: MutationOperation::Set,
                 payload: Some(b"{}".to_vec()),
             }],
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;

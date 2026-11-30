@@ -13,6 +13,30 @@ pub struct EventEnvelope {
     pub event: NodeEvent,
 }
 
+impl EventEnvelope {
+    /// Returns whether this is a record a node keeps about entities and
+    /// nothing else: entries it copied, or a step of a command in its own
+    /// command log that changed no scoped item.
+    ///
+    /// Such a record is the causal parent of nothing outside that log, so
+    /// every projection of scoped items is the same before and after it, and
+    /// a reader of scoped items passes over it without rereading history.
+    #[must_use]
+    pub fn concerns_only_entities(&self) -> bool {
+        let in_own_log = |command: &CommandSnapshot| {
+            command.request.scope_id == ScopeId::node_command_log(self.origin.node_id)
+        };
+        match &self.event {
+            NodeEvent::EntriesCopied { .. } => true,
+            NodeEvent::CommandLifecycle(command) => in_own_log(command),
+            NodeEvent::CommandCommitted { command, batch } => {
+                batch.changes.is_empty() && in_own_log(command)
+            }
+            NodeEvent::FrameworkControl(_) => false,
+        }
+    }
+}
+
 /// Outcome of ingesting a replicated immutable event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -296,6 +320,9 @@ impl ReplicationSelection {
         if let NodeEvent::FrameworkControl(control) = event {
             return self.includes_control(control, &ScopeTopology::default());
         }
+        if matches!(event, NodeEvent::EntriesCopied { .. }) {
+            return false;
+        }
         match self {
             Self::All => true,
             Self::Service(service_id) => event.service_id() == Some(service_id),
@@ -332,6 +359,9 @@ impl ReplicationSelection {
     pub fn includes_in(&self, event: &NodeEvent, topology: &ScopeTopology) -> bool {
         if let NodeEvent::FrameworkControl(control) = event {
             return self.includes_control(control, topology);
+        }
+        if matches!(event, NodeEvent::EntriesCopied { .. }) {
+            return false;
         }
         match self {
             Self::Scopes(selections) => event.affected_scope_ids().iter().all(|scope_id| {
@@ -626,6 +656,13 @@ pub enum NodeEvent {
         command: CommandSnapshot,
         batch: ChangeBatch,
     },
+    /// Entries this node copied from `source`, recorded under this node's own
+    /// origin. The record stays on the node that made it; entries travel on
+    /// their own.
+    EntriesCopied {
+        source: NodeId,
+        entries: Vec<crate::entry::Entry>,
+    },
 }
 
 impl NodeEvent {
@@ -636,19 +673,21 @@ impl NodeEvent {
             Self::CommandLifecycle(command) | Self::CommandCommitted { command, .. } => {
                 Some(&command.request.service_id)
             }
-            Self::FrameworkControl(_) => None,
+            Self::FrameworkControl(_) | Self::EntriesCopied { .. } => None,
         }
     }
 
     /// Returns the primary command scope or the control selection's root.
     /// A control root does not describe its full authorization footprint.
+    /// Copied entries belong to no scope.
     #[must_use]
-    pub const fn scope_id(&self) -> &ScopeId {
+    pub const fn scope_id(&self) -> Option<&ScopeId> {
         match self {
-            Self::FrameworkControl(control) => control.scope_id(),
+            Self::FrameworkControl(control) => Some(control.scope_id()),
             Self::CommandLifecycle(command) | Self::CommandCommitted { command, .. } => {
-                &command.request.scope_id
+                Some(&command.request.scope_id)
             }
+            Self::EntriesCopied { .. } => None,
         }
     }
 
@@ -660,7 +699,7 @@ impl NodeEvent {
         let Some(command) = command_from_event(self) else {
             return Vec::new();
         };
-        let mut scopes = HashSet::from([self.scope_id().clone()]);
+        let mut scopes = HashSet::from([command.request.scope_id.clone()]);
         scopes.extend(
             command
                 .request
@@ -687,7 +726,7 @@ pub(super) const fn command_from_event(event: &NodeEvent) -> Option<&CommandSnap
         NodeEvent::CommandLifecycle(command) | NodeEvent::CommandCommitted { command, .. } => {
             Some(command)
         }
-        NodeEvent::FrameworkControl(_) => None,
+        NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => None,
     }
 }
 
@@ -944,6 +983,15 @@ pub trait ReplicationCursorStore: Send + Sync + 'static {
         key: &ReplicationCursorKey,
         checkpoint: ReplicationCheckpoint,
     ) -> Result<(), NodeError>;
+
+    /// Forgets a peer's progress, so the next checkpoint for the key may
+    /// start anywhere. Used when the source no longer holds the saved
+    /// position and its history has to be read again from the start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the removal is durable before returning.
+    fn clear_checkpoint(&self, key: &ReplicationCursorKey) -> Result<(), NodeError>;
 }
 
 pub(super) const DURABLE_EVENT_SUBSCRIPTION_CAPACITY: usize = 1_024;
@@ -961,9 +1009,19 @@ pub(super) struct DurableReplay {
 }
 
 /// Replay followed by bounded, lossless live delivery from the same logical cursor.
+///
+/// A writer never waits for a subscriber. When the journal outruns a
+/// subscriber's live queue, the queue is closed, and the subscriber reads on
+/// from the journal at the last event it was given.
 pub struct EventSubscription {
     pub(super) replay: Option<DurableReplay>,
-    pub(super) live: Option<flume::Receiver<EventEnvelope>>,
+    pub(super) live: Option<LiveEvents>,
+}
+
+pub(super) struct LiveEvents {
+    events: flume::Receiver<EventEnvelope>,
+    state: std::sync::Weak<Mutex<MemoryState>>,
+    delivered: Option<LogPosition>,
 }
 
 impl EventSubscription {
@@ -977,11 +1035,16 @@ impl EventSubscription {
         }
 
         let mut state = replay.state.lock().map_err(|_| NodeError::Poisoned)?;
+        let held = replay.after.map_or(0, |after| {
+            state
+                .events
+                .partition_point(|event| event.position <= after)
+        });
         replay.buffered.extend(
             state
                 .events
                 .iter()
-                .filter(|event| InMemoryBackend::matches_cursor(event, replay.after))
+                .skip(held)
                 .take(DURABLE_EVENT_PAGE_SIZE)
                 .cloned(),
         );
@@ -991,18 +1054,53 @@ impl EventSubscription {
             return Ok(Some(event));
         }
 
-        let (sender, live) = flume::bounded(DURABLE_EVENT_SUBSCRIPTION_CAPACITY);
+        let (sender, events) = flume::bounded(DURABLE_EVENT_SUBSCRIPTION_CAPACITY);
         state.subscribers.push(sender);
         drop(state);
+        self.live = Some(LiveEvents {
+            events,
+            state: Arc::downgrade(&replay.state),
+            delivered: replay.after,
+        });
         self.replay = None;
-        self.live = Some(live);
         Ok(None)
     }
 
     fn live(&self) -> Result<&flume::Receiver<EventEnvelope>, NodeError> {
         self.live
             .as_ref()
+            .map(|live| &live.events)
             .ok_or(NodeError::SubscriptionDisconnected)
+    }
+
+    const fn delivered(&mut self, event: EventEnvelope) -> EventEnvelope {
+        if let Some(live) = self.live.as_mut() {
+            live.delivered = Some(event.position);
+        }
+        event
+    }
+
+    /// Returns to reading the journal after the live queue was closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NodeError::SubscriptionDisconnected`] if the queue closed
+    /// because the backend did.
+    fn read_on_from_journal(&mut self) -> Result<(), NodeError> {
+        let live = self
+            .live
+            .take()
+            .ok_or(NodeError::SubscriptionDisconnected)?;
+        let state = live
+            .state
+            .upgrade()
+            .ok_or(NodeError::SubscriptionDisconnected)?;
+        self.replay = Some(DurableReplay {
+            state,
+            after: live.delivered,
+            buffered: VecDeque::new(),
+        });
+        Ok(())
     }
 
     /// Receives the next replayed or live event.
@@ -1011,21 +1109,30 @@ impl EventSubscription {
     ///
     /// Returns [`NodeError::SubscriptionDisconnected`] if the backend closes.
     pub fn recv(&mut self) -> Result<EventEnvelope, NodeError> {
-        if let Some(event) = self.next_replayed()? {
-            return Ok(event);
+        loop {
+            if let Some(event) = self.next_replayed()? {
+                return Ok(event);
+            }
+            match self.live()?.recv() {
+                Ok(event) => return Ok(self.delivered(event)),
+                Err(flume::RecvError::Disconnected) => self.read_on_from_journal()?,
+            }
         }
-        self.live()?
-            .recv()
-            .map_err(|_| NodeError::SubscriptionDisconnected)
     }
 
     /// Attempts to receive without blocking.
     #[must_use]
     pub fn try_recv(&mut self) -> Option<EventEnvelope> {
-        self.next_replayed()
-            .ok()
-            .flatten()
-            .or_else(|| self.live.as_ref().and_then(|live| live.try_recv().ok()))
+        loop {
+            if let Some(event) = self.next_replayed().ok()? {
+                return Some(event);
+            }
+            match self.live().ok()?.try_recv() {
+                Ok(event) => return Some(self.delivered(event)),
+                Err(flume::TryRecvError::Empty) => return None,
+                Err(flume::TryRecvError::Disconnected) => self.read_on_from_journal().ok()?,
+            }
+        }
     }
 
     /// Receives the next event until `timeout` elapses.
@@ -1036,13 +1143,15 @@ impl EventSubscription {
     ///
     /// Returns [`NodeError::SubscriptionDisconnected`] if the backend closes.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<EventEnvelope>, NodeError> {
-        if let Some(event) = self.next_replayed()? {
-            return Ok(Some(event));
-        }
-        match self.live()?.recv_timeout(timeout) {
-            Ok(event) => Ok(Some(event)),
-            Err(flume::RecvTimeoutError::Timeout) => Ok(None),
-            Err(flume::RecvTimeoutError::Disconnected) => Err(NodeError::SubscriptionDisconnected),
+        loop {
+            if let Some(event) = self.next_replayed()? {
+                return Ok(Some(event));
+            }
+            match self.live()?.recv_timeout(timeout) {
+                Ok(event) => return Ok(Some(self.delivered(event))),
+                Err(flume::RecvTimeoutError::Timeout) => return Ok(None),
+                Err(flume::RecvTimeoutError::Disconnected) => self.read_on_from_journal()?,
+            }
         }
     }
 
@@ -1052,13 +1161,15 @@ impl EventSubscription {
     ///
     /// Returns [`NodeError::SubscriptionDisconnected`] if the backend closes.
     pub async fn recv_async(&mut self) -> Result<EventEnvelope, NodeError> {
-        if let Some(event) = self.next_replayed()? {
-            return Ok(event);
+        loop {
+            if let Some(event) = self.next_replayed()? {
+                return Ok(event);
+            }
+            match self.live()?.recv_async().await {
+                Ok(event) => return Ok(self.delivered(event)),
+                Err(flume::RecvError::Disconnected) => self.read_on_from_journal()?,
+            }
         }
-        self.live()?
-            .recv_async()
-            .await
-            .map_err(|_| NodeError::SubscriptionDisconnected)
     }
 }
 

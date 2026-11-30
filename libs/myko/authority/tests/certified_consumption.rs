@@ -100,7 +100,7 @@ fn authority_events(node: &Node) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
             NodeEvent::CommandCommitted { command, .. } | NodeEvent::CommandLifecycle(command) => {
                 command.request.scope_id == authority_realm_scope(&realm())
             }
-            NodeEvent::FrameworkControl(_) => false,
+            NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => false,
         })
         .collect())
 }

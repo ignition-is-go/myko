@@ -14,6 +14,11 @@ pub struct ChangeBatch {
     pub scope_id: ScopeId,
     pub causal_parents: Vec<EventId>,
     pub changes: Vec<ItemMutation>,
+    /// Entity and edge changes, one entry each once this batch commits.
+    ///
+    /// These are not bound to the batch's service or scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryDraft>,
 }
 
 /// Reconciliation outcome after concurrent changes have been considered.

@@ -207,6 +207,7 @@ fn commit_record(node: &Node, scope_id: ScopeId, id: &str) -> Result<LocalRecord
                 ItemMutation::set(&record)
                     .map_err(|error| LocalPeerError::Protocol(error.to_string()))?,
             ],
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;
@@ -858,6 +859,7 @@ async fn live_handler_survives_local_server_restart() -> Result<(), LocalPeerErr
             scope_id: command.request.scope_id,
             causal_parents: vec![admission.snapshot().updated_at],
             changes: Vec::new(),
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;
@@ -1142,6 +1144,7 @@ async fn local_peer_watches_command_lifecycle_without_polling() -> Result<(), Lo
             scope_id: snapshot.request.scope_id,
             causal_parents: vec![admission.snapshot().updated_at],
             changes: Vec::new(),
+            entries: Vec::new(),
         },
         Vec::new(),
     )?;
