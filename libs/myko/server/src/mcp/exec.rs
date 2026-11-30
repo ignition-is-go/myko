@@ -19,7 +19,7 @@ use myko::{
     query::QueryRegistration,
     report::ReportRegistration,
     request::RequestContext,
-    server::{MykoServerContext, PartitionError},
+    server::{MykoServerContext, QueryPlacement},
     view::{ErasedViewMap, ViewRegistration},
     wire::{WrappedCommand, WrappedQuery, WrappedReport, WrappedView},
 };
@@ -858,13 +858,9 @@ fn query_contexts(
     payload: &Value,
     reads: &str,
 ) -> Result<Vec<MykoServerContext>, String> {
-    match ctx.subscription_context(request, payload, Some(reads)) {
-        Ok(placed) => Ok(vec![placed]),
-        Err(PartitionError::RootRead { .. }) => Ok(ctx
-            .partition_keys()
-            .iter()
-            .filter_map(|key| ctx.partition(key))
-            .collect()),
+    match ctx.query_placement(request, payload, reads) {
+        Ok(QueryPlacement::In(placed)) => Ok(vec![*placed]),
+        Ok(QueryPlacement::Across(parts)) => Ok(parts),
         Err(error) => Err(error.to_string()),
     }
 }

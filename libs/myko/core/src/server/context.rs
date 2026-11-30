@@ -28,7 +28,10 @@ use uuid::Uuid;
 
 use super::{
     HandlerRegistry, RelationshipManager,
-    partition::{PartitionError, PartitionKey, PartitionSchema, Partitions, SubscriptionWatch},
+    partition::{
+        PartitionError, PartitionKey, PartitionSchema, Partitions, QueryPlacement,
+        SubscriptionWatch,
+    },
     persister::{PersistError, PersistHealth, PersisterRouter},
 };
 use crate::{
@@ -888,6 +891,64 @@ impl MykoServerContext {
             .get(&key)
             .map(|partition| partition.ctx().clone())
             .ok_or(PartitionError::NotOpen(key))
+    }
+
+    /// Where a client's query of the entity type `reads` runs: where
+    /// [`subscription_context`](Self::subscription_context) opens it, or in
+    /// every open partition when `reads` is partitioned and the hook names
+    /// none. A query is therefore never refused for naming no partition.
+    ///
+    /// # Errors
+    /// [`PartitionError::NotOpen`] when the partition the hook names is not
+    /// open.
+    pub fn query_placement(
+        &self,
+        request: &RequestContext,
+        payload: &serde_json::Value,
+        reads: &str,
+    ) -> Result<QueryPlacement, PartitionError> {
+        match self.subscription_context(request, payload, Some(reads)) {
+            Ok(opened) => Ok(QueryPlacement::In(Box::new(opened))),
+            Err(PartitionError::RootRead { .. }) => {
+                let mut parts: Vec<Self> = self.partitions().map_or_else(Vec::new, |partitions| {
+                    partitions
+                        .all()
+                        .iter()
+                        .map(|partition| partition.ctx().clone())
+                        .collect()
+                });
+                // By key, so parts that disagree on a row while it moves
+                // between them resolve the same way every time.
+                parts.sort_by(|a, b| a.partition_key().cmp(&b.partition_key()));
+                Ok(QueryPlacement::Across(parts))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Follow a client's query subscription built over `parts`, the
+    /// contexts of [`QueryPlacement::Across`], until the returned watch is
+    /// dropped. `moved` is called, as for
+    /// [`watch_subscription`](Self::watch_subscription), when a partition
+    /// opens or closes and when the hook names a partition for it: it must
+    /// be opened again where [`query_placement`](Self::query_placement) now
+    /// puts it.
+    #[must_use]
+    pub fn watch_query_across(
+        &self,
+        request: Arc<RequestContext>,
+        payload: serde_json::Value,
+        parts: &[Self],
+        moved: impl Fn() + Send + Sync + 'static,
+    ) -> Option<SubscriptionWatch> {
+        let built = parts
+            .iter()
+            .filter_map(|ctx| ctx.partition_key().cloned())
+            .collect();
+        Some(
+            self.partitions()?
+                .watch_everywhere(request, payload, &built, Box::new(moved)),
+        )
     }
 
     /// The context a client's command runs in: the partition the schema's
