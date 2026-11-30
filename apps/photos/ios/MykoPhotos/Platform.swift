@@ -29,6 +29,24 @@ enum Platform {
     static let nodeKind = "phone"
     #endif
 
+    /// The Nearby list's empty state.
+    static var nothingNearby: String {
+        #if os(macOS)
+        return "Nothing nearby. If this is the first launch, allow Local Network access for Myko Photos in System Settings > Privacy & Security."
+        #else
+        return "Nothing nearby. If this is the first launch, allow Local Network access for Myko Photos in Settings > Privacy & Security > Local Network."
+        #endif
+    }
+
+    /// What a person calls this device: "Mac", "iPad" or "phone".
+    static var deviceWord: String {
+        #if os(macOS)
+        return "Mac"
+        #else
+        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "phone"
+        #endif
+    }
+
     /// What the node's record says it runs on: "iPhone" or "iPad", or a Mac's hardware model such as "Macmini9,1".
     static var model: String {
         #if os(macOS)

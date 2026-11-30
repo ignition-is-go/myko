@@ -96,23 +96,29 @@ final class PhoneNodeUITests: XCTestCase {
 
         XCTAssertFalse(app.buttons["album-Holiday"].exists, "a link alone lists nothing")
         let join = app.buttons["me-join-laptop"].firstMatch
-        XCTAssertTrue(join.waitForExistence(timeout: 20), "the phone offers to join the linked laptop")
-        expectation(for: NSPredicate(format: "label CONTAINS 'Join Ada, through laptop'"), evaluatedWith: join)
+        XCTAssertTrue(join.waitForExistence(timeout: 20), "the phone offers the linked laptop")
+        expectation(for: NSPredicate(format: "label == 'The same person as laptop'"), evaluatedWith: join)
         waitForExpectations(timeout: 20)
         XCTAssertFalse(app.buttons["me-join-tv"].exists, "a linked node that is away is not offered")
-        shoot(app, "03a-join-offers")
+        shoot(app, "03a-whose-offers")
         join.tap()
-        let waiting = app.staticTexts["join-state"].firstMatch
-        XCTAssertTrue(waiting.waitForExistence(timeout: 20), "asking says what the phone waits for")
-        XCTAssertTrue(
-            waiting.label.hasPrefix("Asked laptop. Waiting for it to confirm this is one of Ada's devices"),
-            "\(waiting.label)"
-        )
-        shoot(app, "03b-join-waiting")
-        // NOTE(ts): the script vouches for the phone on the laptop once this file exists.
+        let question = app.staticTexts["picked-question"].firstMatch
+        XCTAssertTrue(question.waitForExistence(timeout: 20), "picking a device asks before anything is sent")
+        expectation(for: NSPredicate(format: "label BEGINSWITH 'laptop belongs to Ada. Is this '"), evaluatedWith: question)
+        waitForExpectations(timeout: 20)
+        shoot(app, "03b-picked-confirm")
+        app.buttons["picked-no"].firstMatch.tap()
+        XCTAssertTrue(join.waitForExistence(timeout: 20), "no goes back to the choice")
+        // NOTE(ts): the script has the laptop say the phone is Ada's once this file exists; the phone has asked nothing.
         try Data().write(to: mesh.appendingPathComponent("phone-asked"))
+        let word = app.staticTexts["vouched-laptop"].firstMatch
+        XCTAssertTrue(word.waitForExistence(timeout: 60), "the laptop's word shows on the phone")
+        XCTAssertTrue(word.label.hasPrefix("laptop says this ") && word.label.hasSuffix(" belongs to Ada. Is that right?"),
+                      word.label)
+        shoot(app, "03c-incoming-prompt")
+        app.buttons["vouched-yes-laptop"].firstMatch.tap()
         let me = app.staticTexts["me-name"].firstMatch
-        XCTAssertTrue(me.waitForExistence(timeout: 60), "the phone should take the slip the laptop wrote")
+        XCTAssertTrue(me.waitForExistence(timeout: 60), "saying yes makes the phone Ada's")
         XCTAssertTrue(me.label.hasPrefix("Ada"), "the phone acts for the laptop's person: \(me.label)")
         XCTAssertFalse(app.staticTexts["me-explainer"].exists)
         XCTAssertFalse(app.staticTexts["join-state"].exists, "nothing still says the phone is waiting")

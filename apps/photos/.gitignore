@@ -8,4 +8,5 @@ ios/build/
 ios/screenshots/
 ios/Local.xcconfig
 mac/build/
+mac/build-rehearsal/
 .mesh-mac-rehearsal/

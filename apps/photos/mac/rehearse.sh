@@ -2,9 +2,12 @@
 # Proves the built Mac app works with a second device, from a scratch data directory so the owner's own first run is
 # untouched. The app is driven through its PHOTOS_DRIVE hook, which makes the same store calls its buttons make, and
 # draws its window to PNGs at each stage: first run, a principal started, an album with a photo from a file and its
-# thumbnail, a terminal node on this Mac that asks to join and is vouched for from the app's Peers screen, both
-# listing the album, and the terminal node's photo arriving in the app. Screenshots land in
-# apps/photos/.mesh-mac-rehearsal/shots/. Run mac/run.sh (or its xcodebuild) first.
+# thumbnail, a terminal node on this Mac that the app says is Trevor's first, shown as waiting until that node
+# accepts the app's word, both listing the album, and the terminal node's photo arriving in the app. Screenshots land in
+# apps/photos/.mesh-mac-rehearsal/shots/.
+# It builds its own copy of the app into mac/build-rehearsal and runs that, so a copy opened by run.sh keeps running
+# on its own data, untouched: the same bundle id, so the same Local Network answer, but its own data directory and
+# its own build output.
 #   rehearse.sh [lan|loopback]   the network both nodes use; lan (the default) needs the app's Local Network permission
 set -euo pipefail
 
@@ -17,7 +20,7 @@ esac
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 photos_dir="$(cd "$script_dir/.." && pwd)"
 repo_dir="$(cd "$photos_dir/../.." && pwd)"
-app="$script_dir/build/Build/Products/Debug/Myko Photos.app"
+app="$script_dir/build-rehearsal/Build/Products/Debug/Myko Photos.app"
 samples="$photos_dir/ios/MykoPhotos/Samples"
 # NOTE(ts): the app is sandboxed, so everything it reads or writes here lives in its container.
 container="$HOME/Library/Containers/dev.myko.photos.mac/Data"
@@ -26,6 +29,9 @@ root="$photos_dir/.mesh-mac-rehearsal"
 drive="$scratch/drive"
 
 cd "$repo_dir"
+"$photos_dir/ios/build-rust.sh"
+xcodebuild -project "$photos_dir/ios/MykoPhotos.xcodeproj" -scheme MykoPhotosMac -configuration Debug \
+    -destination 'platform=macOS,arch=arm64' -derivedDataPath "$script_dir/build-rehearsal" -quiet build
 cargo build --release -p myko-photos --bin photos
 target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 photos_bin="$target_dir/release/photos"
@@ -50,10 +56,11 @@ trap cleanup EXIT
 
 # The first launch makes the container; the scratch dir is made inside it after.
 if [[ ! -d "$container" ]]; then
-    open -W -n --env PHOTOS_MESH_DIR=/nonexistent "$app" &
+    PHOTOS_MESH_DIR=/nonexistent "$app/Contents/MacOS/Myko Photos" >/dev/null 2>&1 &
+    first=$!
     sleep 5
-    pkill -TERM -x "Myko Photos" || true
-    wait || true
+    kill -TERM "$first" 2>/dev/null || true
+    wait "$first" || true
 fi
 rm -rf "$scratch"
 mkdir -p "$scratch/mesh" "$scratch/shots"
@@ -140,17 +147,27 @@ laptop() {
 
 laptop whoami
 laptop_address="${reply#ok }"
-laptop me join "$mac_address"
 app peers
-# NOTE(ts): a node that asks to join is not listed until the app links it, from Nearby or by its address.
+# NOTE(ts): the Mac goes first: it links the new device and says it is Trevor's before that device has linked
+# anything, so it lists it as waiting to accept and does not count it.
 app link "$laptop_address"
-app_until 'acts for nobody yet'
-peer="$(sed -E 's/.*\(acts for nobody yet, ([^)]+)\).*/\1/' <<<"$reply")"
-shot 04-peers-asking
+app_until 'not set up for anyone yet'
+peer="$(sed -E 's/.*\(not set up for anyone yet, ([^)]+)\).*/\1/' <<<"$reply")"
 app vouch "$peer"
-app_until 'nodes=2'
+app_until 'nodes=1 waiting=\[".+"\]'
+app_until 'yours once accepted on that device'
+shot 04-mac-vouched-waiting
+for _ in $(seq 1 120); do
+    laptop who
+    grep -q "says this device belongs to Trevor" <<<"$reply" && break
+    sleep 1
+done
+grep -q "says this device belongs to Trevor" <<<"$reply" || { echo "the laptop never heard the Mac" >&2; exit 1; }
+mac_short="$(sed -E 's/.*`me join ([^`]+)` says yes.*/\1/' <<<"$reply")"
+laptop me join "$mac_short"
+app_until 'nodes=2 waiting=\[\]'
 laptop wait nodes 2
-shot 05-peers-vouched
+shot 05-peers-accepted
 laptop watch "$holiday"
 laptop wait photos 1
 laptop ls

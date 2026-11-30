@@ -96,7 +96,9 @@ enum Rehearsal {
             return "\(album.title)#\(album.id)[\(album.detail)] photos=\(album.photos.count) thumbs=\(thumbs)"
         }
         let peers = (snapshot?.peers ?? []).map { "\($0.name)(\($0.whoseLabel), \($0.shortId))" }
-        return "me=\(me) nodes=\(snapshot?.nodes.count ?? 0) address=\(store.address) albums=\(albums) "
+        let joined = (snapshot?.nodes ?? []).filter { $0.membership == .joined }.count
+        let waiting = (snapshot?.nodes ?? []).filter { $0.membership == .waitingToAccept }.map(\.name)
+        return "me=\(me) nodes=\(joined) waiting=\(waiting) address=\(store.address) albums=\(albums) "
             + "peers=\(peers) nearby=\(store.nearby.map(\.name))"
     }
 

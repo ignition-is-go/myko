@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The phone node's proof: a Mac-native headless laptop node and the app in the simulator share one fresh mesh dir.
-# The laptop acts for a person, Ada, and makes an album. The UI test links the laptop and asks to join it; the
-# script vouches for the phone on the laptop, and the phone then lists the laptop's album with nothing shared,
+# The laptop acts for a person, Ada, and makes an album. The UI test links the laptop and picks it, sees whose it is,
+# and backs out; the script then has the laptop say the phone is Ada's, the phone accepts that from its prompt, and
+# then lists the laptop's album with nothing shared,
 # watches it, sees its photo and thumbnail, and captions that photo, which must reach the laptop. The phone then
 # makes its own album and photo, which the laptop lists, watches and must receive, again with nothing shared.
 # A second Mac-native node runs with `--network lan` in its own directory (no shared .peer files) and acts for
@@ -154,8 +155,9 @@ await_file() {
 ) &
 responder_pid=$!
 
-# NOTE(ts): the laptop can vouch for the phone only once the phone has published phone.peer and asked to join.
-# Vouching links the phone too, and that is all the laptop does before the phone's caption reaches it.
+# NOTE(ts): the laptop says the phone is Ada's once the phone has published phone.peer and backed out of asking, so
+# the phone shows the laptop's word and accepts it. Vouching links the phone too, and that is all the laptop does
+# before the phone's caption reaches it.
 (
     await_file "$mesh_dir/phone-asked" || exit 1
     laptop vouch phone

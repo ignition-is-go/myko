@@ -214,27 +214,53 @@ final class PhotoStore: ObservableObject {
     /// Starts a principal on this phone, which then acts for it.
     func startPrincipal(_ name: String) { perform { try $0.startPrincipal(name: name) } }
 
-    /// Asks a node that acts for someone to vouch for this phone, linking it first. The snapshot's `joining` says
-    /// what the phone waits for, so only a refusal becomes the status.
-    func join(through offer: JoinOfferView) {
+    /// Runs a call whose outcome the snapshot shows, so only a refusal becomes the status.
+    private func quietly(_ call: @escaping @Sendable (PhoneNode) throws -> String) {
         guard let node else { return }
-        let peer = offer.peer
         Task {
             let refused = await Task.detached { () -> String? in
                 do {
-                    _ = try node.joinThrough(place: peer)
+                    _ = try call(node)
                     return nil
                 } catch {
                     return "error: \(error)"
                 }
             }.value
-            if let refused { status = refused }
+            status = refused ?? ""
         }
     }
 
-    /// Says a linked peer is another device of the principal this phone acts for.
+    /// Links a device found nearby and learns whose it is; the screen then asks the person to confirm.
+    func pick(_ offer: JoinOfferView) {
+        let peer = offer.peer
+        quietly { try $0.pick(place: peer) }
+    }
+
+    func unpick() { quietly { try $0.unpick() } }
+
+    /// Asks the picked device to confirm this one is its person's.
+    func confirmPicked() { quietly { try $0.askPicked() } }
+
+    /// Says yes to a device that says this one is its person's: the device's word arrives as soon as it is asked.
+    func accept(_ notice: NoticeView) {
+        let peer = notice.peer
+        quietly { try $0.acceptVouch(peer: peer) }
+    }
+
+    func decline(_ notice: NoticeView) {
+        let peer = notice.peer
+        quietly { try $0.declineVouch(peer: peer) }
+    }
+
+    /// Says a device is another of this person's; it shows as waiting until someone accepts on that device.
     func vouch(for peer: PeerView) {
         let id = peer.shortId
+        perform { try $0.vouch(peer: id) }
+    }
+
+    /// Says yes to a device that asked to be this person's.
+    func vouch(asker: NoticeView) {
+        let id = asker.peer
         perform { try $0.vouch(peer: id) }
     }
 

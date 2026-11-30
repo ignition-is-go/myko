@@ -11,8 +11,11 @@ struct NodeBanner: View {
                 .font(.headline)
                 .accessibilityIdentifier("node-banner")
             if let me = store.snapshot?.me {
-                let count = store.snapshot?.nodes.count ?? 0
-                Text("\(me.name) · \(count) \(count == 1 ? "device" : "devices")")
+                let nodes = store.snapshot?.nodes ?? []
+                let count = nodes.filter { $0.membership == .joined && $0.standing == .acting }.count
+                let waiting = nodes.filter { $0.membership == .waitingToAccept && $0.standing == .acting }.count
+                Text("\(me.name) · \(count) \(count == 1 ? "device" : "devices")"
+                     + (waiting > 0 ? " · \(waiting) waiting to accept" : ""))
                     .font(.subheadline)
                     .accessibilityIdentifier("me-name")
             }
@@ -30,73 +33,117 @@ struct NodeBanner: View {
     }
 }
 
-/// Shown until the device acts for someone: start as a new person, or join a device that is already yours.
+/// Shown until the device is someone's: say whose, by picking one of their devices, or start fresh.
 struct WhoSection: View {
     @EnvironmentObject private var store: PhotoStore
     @Binding var naming: Bool
 
+    private var device: String { Platform.deviceWord }
+
     var body: some View {
-        Section("Who is this \(Platform.nodeKind) for?") {
-            Text("This \(Platform.nodeKind) acts for nobody yet. Your own devices show each other everything you own with nothing shared.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("me-explainer")
-            Button("I'm new here") { naming = true }
-                .accessibilityIdentifier("me-new")
-            if let waiting = store.snapshot?.joining.waitingText {
-                Text(waiting)
+        Section("Whose \(device) is this?") {
+            ForEach(store.snapshot?.vouchedForMe ?? [], id: \.peer) { word in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("\(word.name) says this \(device) belongs to \(word.principal ?? "its owner"). Is that right?")
+                        .accessibilityIdentifier("vouched-\(word.name)")
+                    HStack {
+                        Button("Yes, it's mine") { store.accept(word) }
+                            .accessibilityIdentifier("vouched-yes-\(word.name)")
+                        Spacer()
+                        Button("No") { store.decline(word) }
+                            .accessibilityIdentifier("vouched-no-\(word.name)")
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            switch store.snapshot?.joining {
+            case .considering(let node)?:
+                PickedPrompt(node: node)
+            case .waiting(let on)?:
+                Text(on.waitingText)
                     .font(.callout)
                     .accessibilityIdentifier("join-state")
-            }
-            ForEach(store.snapshot?.joinOffers ?? [], id: \.peer) { offer in
-                Button {
-                    store.join(through: offer)
-                } label: {
-                    VStack(alignment: .leading) {
+            case .notAsked?, .joined?, nil:
+                ForEach(store.snapshot?.joinOffers ?? [], id: \.peer) { offer in
+                    Button { store.pick(offer) } label: {
                         Text(offer.title)
-                        if let machine = offer.machine {
-                            Text(machine).font(.caption).foregroundStyle(.secondary)
-                        }
                     }
+                    .accessibilityIdentifier("me-join-\(offer.name)")
                 }
-                .accessibilityIdentifier("me-join-\(offer.name)")
+                if store.snapshot?.joinOffers.isEmpty ?? true {
+                    Text("No device of yours is in reach. Open Myko Photos on one on this network, or link it under Peers.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("join-none")
+                }
             }
-            if store.snapshot?.joinOffers.isEmpty ?? true {
-                Text("No device of yours is in reach. Open Myko Photos on one on this network, or link it under Peers.")
-                    .font(.caption)
+            VStack(alignment: .leading, spacing: 2) {
+                Button("I'm new here") { naming = true }
+                    .accessibilityIdentifier("me-new")
+                Text("Start fresh on this device. You can add your other devices afterwards.")
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("join-none")
+                    .accessibilityIdentifier("me-explainer")
             }
         }
     }
 }
 
-extension JoinState {
-    /// What the phone is waiting for after asking to join, in plain words; nil before it asks and once it joins.
-    var waitingText: String? {
+/// The confirmation after picking a device: it names the device's person before anything is asked.
+struct PickedPrompt: View {
+    @EnvironmentObject private var store: PhotoStore
+    let node: PickedNode
+
+    var body: some View {
+        let device = Platform.deviceWord
+        VStack(alignment: .leading, spacing: 6) {
+            switch (node.principal, node.reach) {
+            case (let person?, _):
+                Text("\(node.name) belongs to \(person). Is this \(device) \(person)'s too?")
+                    .accessibilityIdentifier("picked-question")
+                HStack {
+                    Button("Yes, it's mine") { store.confirmPicked() }
+                        .accessibilityIdentifier("picked-yes")
+                    Spacer()
+                    Button("No") { store.unpick() }
+                        .accessibilityIdentifier("picked-no")
+                }
+            case (nil, .connected):
+                Text("\(node.name) isn't set up for anyone yet. Set it up first, or choose 'I'm new here' on this \(device).")
+                    .accessibilityIdentifier("picked-question")
+                Button("Back") { store.unpick() }
+                    .accessibilityIdentifier("picked-no")
+            case (nil, .away):
+                Text("Looking for \(node.name)…")
+                    .accessibilityIdentifier("picked-question")
+                Button("Back") { store.unpick() }
+                    .accessibilityIdentifier("picked-no")
+            }
+        }
+        .buttonStyle(.borderless)
+    }
+}
+
+extension JoinWaitingOn {
+    /// What the device waits for after the person said yes, in plain words.
+    var waitingText: String {
+        let device = Platform.deviceWord
         switch self {
-        case .notAsked, .joined:
-            return nil
-        case .waiting(on: .anyLinkedNode):
-            return "Asked your linked devices. Waiting for one of them to confirm this device; tap one below to ask it."
-        case .waiting(on: .node(let name, .away, _)):
-            return "Asked \(name), but it is not connected. It confirms once it is back, or ask another device below."
-        case .waiting(on: .node(let name, .connected, let principal?)):
-            return "Asked \(name). Waiting for it to confirm this is one of \(principal)'s devices."
-        case .waiting(on: .node(let name, .connected, nil)):
-            return "Asked \(name). Waiting for it to vouch for this device."
+        case .anyLinkedNode:
+            return "Waiting for one of your devices to confirm. On it, open Peers and choose This is mine too next to this \(device)."
+        case .node(let name, .connected, _):
+            return "Waiting for \(name) to confirm. On \(name), open Peers and choose This is mine too next to this \(device)."
+        case .node(let name, .away, _):
+            return "Waiting for \(name) to confirm. \(name) is not connected right now; it can confirm once it is back."
         }
     }
 }
 
 extension JoinOfferView {
+    /// "The same person as mason (Mac mini)".
     var title: String {
-        principal.map { "Join \($0), through \(name)" } ?? "Join through \(name)"
-    }
-
-    var machine: String? {
-        let parts = [model, hostname].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        let what = model ?? hostname
+        return "The same person as \(name)" + (what.map { " (\($0))" } ?? "")
     }
 }
 
@@ -360,7 +407,7 @@ struct PeersScreen: View {
         List {
             Section {
                 NodeBanner()
-                Text("Linking a peer copies nothing. A device of yours lists what you own once it is vouched for; anyone else's shows what was shared with you. Watch an album to keep a copy.")
+                Text("Linking a peer copies nothing. A device of yours lists what you own once you say it is yours and it accepts; anyone else's shows what was shared with you. Watch an album to keep a copy.")
                     .font(.footnote)
                     .accessibilityIdentifier("link-explainer")
             }
@@ -401,6 +448,20 @@ struct PeersScreen: View {
                     Text(store.status).font(.caption).accessibilityIdentifier("peer-status")
                 }
             }
+            if let me = store.snapshot?.me, !(store.snapshot?.asking.isEmpty ?? true) {
+                Section("Asking") {
+                    ForEach(store.snapshot?.asking ?? [], id: \.peer) { asker in
+                        HStack {
+                            Text("\(asker.name) wants to be one of \(me.name)'s devices")
+                                .accessibilityIdentifier("asking-\(asker.name)")
+                            Spacer()
+                            Button("This is mine too") { store.vouch(asker: asker) }
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("vouch-asker-\(asker.name)")
+                        }
+                    }
+                }
+            }
             if !linkedElsewhere.isEmpty {
                 Section("Linked") {
                     ForEach(linkedElsewhere, id: \.shortId) { peer in
@@ -412,7 +473,9 @@ struct PeersScreen: View {
                 // NOTE(ts): a node already linked is listed once, under Linked, so Nearby offers only new ones.
                 Section("Nearby (LAN discovery)") {
                     if store.nearby.isEmpty {
-                        Text("Nothing nearby that is not linked already.")
+                        // NOTE(ts): macOS and iOS do not tell an app that Local Network access was refused, so an empty
+                        // list says where to allow it.
+                        Text(Platform.nothingNearby)
                             .foregroundStyle(.secondary)
                             .accessibilityIdentifier("nearby-none")
                     }
@@ -479,7 +542,7 @@ struct PeerRow: View {
                 // NOTE(ts): a peer that has not said whom it acts for may be a new device of this person,
                 // which takes the slip once it asks to join.
                 if store.snapshot?.me != nil, case .unknown = peer.whose {
-                    Button("Mine") { store.vouch(for: peer) }
+                    Button("This is mine too") { store.vouch(for: peer) }
                         .accessibilityIdentifier("vouch-\(device)")
                 }
                 Button("Unlink", role: .destructive) { store.unlink(peer.shortId) }
@@ -519,9 +582,10 @@ extension PeerView {
     /// Whom the peer acts for, as far as this device was told.
     var whoseLabel: String {
         switch whose {
-        case .unknown: return "acts for nobody yet"
+        case .unknown: return "not set up for anyone yet"
         case .mine: return "yours"
-        case .other(let name): return "acts for \(name)"
+        case .waitingToAccept: return "yours once accepted on that device"
+        case .other(let name): return "\(name)'s"
         }
     }
 
