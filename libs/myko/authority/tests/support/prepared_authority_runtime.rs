@@ -24,7 +24,9 @@ pub fn assert_exact_commit(
         .events_after(None)?
         .into_iter()
         .filter_map(|event| match event.event {
-            NodeEvent::CommandCommitted { command, batch } if command.request.id == command_id => {
+            NodeEvent::CommandCommitted { command, batch, .. }
+                if command.request.id == command_id =>
+            {
                 Some((batch, command.result))
             }
             _ => None,

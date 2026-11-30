@@ -588,6 +588,17 @@ impl NodeHandle {
             .with_entities_mut(&mut |store| store.forget_walk(walk))
     }
 
+    /// Sets what says whom this node acts for. Each command that commits from
+    /// then on records, for its whole group, what it says at the commit.
+    /// Without it every command is made for nobody.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the node's state cannot be written.
+    pub fn act_for(&self, acting: Arc<dyn crate::ActingFor>) -> Result<(), NodeError> {
+        self.backend.act_for(acting)
+    }
+
     /// Returns every entry this node holds about a subject, values included.
     ///
     /// # Errors

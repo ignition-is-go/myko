@@ -29,7 +29,7 @@ impl EventEnvelope {
         match &self.event {
             NodeEvent::EntriesCopied { .. } => true,
             NodeEvent::CommandLifecycle(command) => in_own_log(command),
-            NodeEvent::CommandCommitted { command, batch } => {
+            NodeEvent::CommandCommitted { command, batch, .. } => {
                 batch.changes.is_empty() && in_own_log(command)
             }
             NodeEvent::FrameworkControl(_) => false,
@@ -655,6 +655,10 @@ pub enum NodeEvent {
     CommandCommitted {
         command: CommandSnapshot,
         batch: ChangeBatch,
+        /// Whom the batch's entries were made for, recorded once for the
+        /// group and stamped into each entry with its id.
+        #[serde(default, skip_serializing_if = "crate::entry::MadeFor::is_unrecorded")]
+        made_for: crate::entry::MadeFor,
     },
     /// Entries this node copied from `source`, recorded under this node's own
     /// origin. The record stays on the node that made it; entries travel on

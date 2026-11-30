@@ -326,6 +326,13 @@ pub trait NodeBackend: Send + Sync + 'static {
     /// Returns an error when the journal cannot be read.
     fn held_entries(&self, subject: &Subject) -> Result<Vec<HeldEntry>, NodeError>;
 
+    /// Sets what says whom this node acts for when a command commits.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when backend state cannot be written.
+    fn act_for(&self, acting: Arc<dyn crate::ActingFor>) -> Result<(), NodeError>;
+
     /// Reads the entities and edges this node holds.
     ///
     /// # Errors
@@ -1420,7 +1427,7 @@ impl CommandContext {
         let mut projection = ItemProjection::default();
         let mut observed = Vec::new();
         for (index, envelope) in history.iter().enumerate() {
-            let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+            let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
                 continue;
             };
             if command.request.service_id != Q::Item::SERVICE_ID {
@@ -1616,6 +1623,7 @@ impl CommandContext {
         prospective_topology.observe_event(&NodeEvent::CommandCommitted {
             command: self.command.clone(),
             batch: batch.clone(),
+            made_for: crate::entry::MadeFor::Unrecorded,
         })?;
         if self.authorization == CommandAuthorization::TrustedFramework {
             return self.node.commit(self.command.request.id, batch, result);
@@ -3644,7 +3652,7 @@ impl NodeHandle {
     ) -> Result<Vec<NodeId>, NodeError> {
         let mut sources = BTreeMap::new();
         for envelope in self.events_after(None)? {
-            let NodeEvent::CommandCommitted { command, batch } = envelope.event else {
+            let NodeEvent::CommandCommitted { command, batch, .. } = envelope.event else {
                 continue;
             };
             if command.request.service_id == T::SERVICE_ID
@@ -4453,7 +4461,7 @@ fn apply_item_envelope_at_revision<T: MykoItem>(
     if source_node.is_some_and(|source| source != envelope.origin.node_id) {
         return Ok(false);
     }
-    let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+    let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
         return Ok(false);
     };
     if service_scope.is_some_and(|(service, _)| &command.request.service_id != service) {
@@ -4502,7 +4510,7 @@ fn apply_selected_item_envelope<T: MykoItem>(
     if source_node.is_some_and(|source| envelope.origin.node_id != source) {
         return Ok(false);
     }
-    let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+    let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
         return Ok(false);
     };
     if command.request.service_id != T::SERVICE_ID {

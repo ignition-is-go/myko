@@ -396,6 +396,7 @@ mod tests {
                     changes: Vec::new(),
                     entries: Vec::new(),
                 },
+                made_for: myko_federation::MadeFor::Unrecorded,
             },
         }
     }

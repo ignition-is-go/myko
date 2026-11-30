@@ -287,7 +287,9 @@ fn ambiguous_prepared_append_does_not_authorize_until_reopen() -> TestResult {
         .events_after(None)?
         .into_iter()
         .find_map(|event| match event.event {
-            NodeEvent::CommandCommitted { command, batch } if command.request.id == command_id => {
+            NodeEvent::CommandCommitted { command, batch, .. }
+                if command.request.id == command_id =>
+            {
                 Some((command, batch))
             }
             _ => None,

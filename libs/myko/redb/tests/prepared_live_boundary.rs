@@ -108,7 +108,9 @@ fn live_commit_saves_exact_effect_before_policy_and_recovers_after_crash()
         .events_after(None)?
         .into_iter()
         .filter_map(|event| match event.event {
-            NodeEvent::CommandCommitted { command, batch } if command.request.id == command_id => {
+            NodeEvent::CommandCommitted { command, batch, .. }
+                if command.request.id == command_id =>
+            {
                 Some(batch)
             }
             _ => None,

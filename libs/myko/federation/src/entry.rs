@@ -1,9 +1,11 @@
 //! One change to one entity or edge, as it is journaled and copied.
 
 pub use myko_items::entry::{Change, EdgeRef, EntityRef, Payload, Subject, TypeName};
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{EventId, LogPosition, NodeId};
+use crate::{EventId, LogPosition, NodeId, PermissionRole, PrincipalId};
 
 /// Identity of an entry: the writer's event and the entry's place in it.
 ///
@@ -29,8 +31,49 @@ pub struct Entry {
     pub group: EventId,
     /// One more than the subject's height on the writer when written.
     pub height: u64,
+    /// Whom the writer acted for. Nothing signs it yet, so it is what the
+    /// writer said, and no holder checks it.
+    #[serde(default, skip_serializing_if = "MadeFor::is_unrecorded")]
+    pub made_for: MadeFor,
     pub subject: Subject,
     pub change: Change,
+}
+
+/// Whom a change was made for: the principal the writing node acted for when
+/// the command committed, read once for the command's whole group.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MadeFor {
+    /// The node carried a standing slip. Shared, so every entry of a group
+    /// points at one record and an entry stays small.
+    Principal(Arc<ActingSlip>),
+    /// The node carried no slip.
+    Nobody,
+    /// Written by a build that did not record whom a change was made for.
+    #[default]
+    Unrecorded,
+}
+
+/// The principal a node's standing slip named, within its role.
+///
+/// The role is kept because the same principal's node may hold a slip that
+/// only views, and a holder judging the change needs to know which it was.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ActingSlip {
+    pub principal: PrincipalId,
+    pub role: PermissionRole,
+}
+
+impl MadeFor {
+    #[must_use]
+    pub fn principal(principal: PrincipalId, role: PermissionRole) -> Self {
+        Self::Principal(Arc::new(ActingSlip { principal, role }))
+    }
+
+    #[must_use]
+    pub const fn is_unrecorded(&self) -> bool {
+        matches!(self, Self::Unrecorded)
+    }
 }
 
 impl Entry {

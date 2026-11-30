@@ -1146,7 +1146,7 @@ fn validate_envelope(envelope: &EventEnvelope) -> Result<AuthorityRealmKey, Stri
 fn validate_event(event: &NodeEvent) -> Result<AuthorityRealmKey, String> {
     let (command, batch) = match event {
         NodeEvent::CommandLifecycle(command) => (command, None),
-        NodeEvent::CommandCommitted { command, batch } => (command, Some(batch)),
+        NodeEvent::CommandCommitted { command, batch, .. } => (command, Some(batch)),
         NodeEvent::FrameworkControl(_) | NodeEvent::EntriesCopied { .. } => {
             return Err("authority selection can only contain command events".to_owned());
         }

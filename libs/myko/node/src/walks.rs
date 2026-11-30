@@ -23,9 +23,9 @@ use myko::entities::{
 };
 use myko::{CommandContext, CommandError, CommandHandler, TypeName, myko_command, myko_item};
 use myko_federation::{
-    EdgeDeclaration, EdgePreset, EndType, EntityStore, LogPosition, NodeHandle, NodeId,
-    PermissionRole, PresentedSlip, ReplicationCursorStore, Subject, Walk, WalkAccess, WalkCaller,
-    WalkGate,
+    ActingFor, EdgeDeclaration, EdgePreset, EndType, EntityStore, LogPosition, MadeFor, NodeHandle,
+    NodeId, PermissionRole, PresentedSlip, ReplicationCursorStore, Subject, Walk, WalkAccess,
+    WalkCaller, WalkGate,
     entry::{Change, EdgeRef, EntityRef},
 };
 use myko_iroh::{
@@ -425,6 +425,24 @@ impl HeldSlip {
                 Err(_) => Self::Never,
             },
             Change::Removed => Self::Removed,
+        }
+    }
+}
+
+/// Says whom this node acts for: the principal its own standing slip names,
+/// within the slip's role, or nobody.
+pub struct NodeActing {
+    /// This node's key.
+    pub node: NodeKey,
+}
+
+impl ActingFor for NodeActing {
+    fn made_for(&self, held: &EntityStore) -> MadeFor {
+        match HeldSlip::of(held, &slip_subject(&self.node)) {
+            HeldSlip::Stands {
+                principal, role, ..
+            } => MadeFor::principal(myko_federation::PrincipalId::new(principal.as_ref()), role),
+            HeldSlip::Never | HeldSlip::Removed => MadeFor::Nobody,
         }
     }
 }

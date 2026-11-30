@@ -790,7 +790,7 @@ fn apply_sourced_item_event<T>(
 where
     T: MykoItem,
 {
-    let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+    let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
         return Ok(None);
     };
     if command.request.service_id != ServiceId::new(T::SERVICE_ID) {

@@ -77,7 +77,7 @@ impl CommandHistoryTarget {
             .iter()
             .find(|event| event.origin == committed_at)
             .ok_or(CommandHistoryTargetError::MissingCommit(committed_at))?;
-        let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+        let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
             return Err(CommandHistoryTargetError::CommitMismatch(
                 snapshot.request.id,
             ));

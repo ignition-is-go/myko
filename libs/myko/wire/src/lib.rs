@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Transport adapters may version their framing independently, but a peer must
 /// not decode an envelope whose message schema it does not understand.
-pub const WIRE_PROTOCOL_VERSION: u32 = 18;
+pub const WIRE_PROTOCOL_VERSION: u32 = 19;
 
 /// A versioned message envelope for framed transports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,7 +442,7 @@ mod tests {
 
     #[test]
     fn walk_frames_use_schema_version_seventeen() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 18);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 19);
         let old = WireEnvelope {
             version: 16,
             body: NodeRequestEnvelope::connected(NodeRequest::Identify),

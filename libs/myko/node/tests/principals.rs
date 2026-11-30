@@ -17,7 +17,7 @@ use myko::{
     },
 };
 use myko_federation::{
-    MykoCommand, MykoCommandContract, MykoItem, PermissionRole, PresentedSlip, Walk,
+    MadeFor, MykoCommand, MykoCommandContract, MykoItem, PermissionRole, PresentedSlip, Walk,
     entry::EntityRef,
 };
 use myko_node::{
@@ -679,6 +679,72 @@ async fn only_a_node_acting_for_the_owner_vouches_or_shares() -> TestResult {
     );
 
     other.shutdown().await?;
+    desk.shutdown().await?;
+    Ok(())
+}
+
+/// Whom each entry held about a photo was made for, and on which node.
+fn made_for(
+    node: &NodeRuntime,
+    photo: &PhotoId,
+) -> Result<Vec<(myko_federation::NodeId, MadeFor)>, myko_federation::NodeError> {
+    Ok(node
+        .node()
+        .held_entries(&myko_federation::Subject::Entity(EntityRef::new(
+            Photo::TYPE_NAME,
+            photo.as_ref(),
+        )))?
+        .into_iter()
+        .map(|held| (held.entry.id.node, held.entry.made_for))
+        .collect())
+}
+
+fn full(principal: &PrincipalId) -> MadeFor {
+    MadeFor::principal(
+        myko_federation::PrincipalId::new(principal.as_ref()),
+        PermissionRole::Full,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_change_names_the_slip_its_node_carried_when_it_committed() -> TestResult {
+    let desk_dir = tempfile::tempdir()?;
+    let desk = open(desk_dir.path()).await?;
+    let on_desk = desk.node().node_id();
+    let trip = AlbumId::from("trip");
+    let shot = photo(&desk, &trip, "shot")?;
+    let ada = start(&desk, "Ada")?;
+    caption(&desk, &shot, "for Ada")?;
+    run(
+        &desk,
+        RemoveSlip {
+            node: desk.node_key(),
+        },
+    )?;
+    caption(&desk, &shot, "for nobody again")?;
+    assert!(
+        start(&desk, "Bea").is_err(),
+        "a node whose slip was removed does not take another principal yet"
+    );
+
+    let expected = vec![
+        (on_desk, MadeFor::Nobody),
+        (on_desk, full(&ada)),
+        (on_desk, MadeFor::Nobody),
+    ];
+    assert_eq!(
+        made_for(&desk, &shot)?,
+        expected,
+        "each change names the slip its node carried, and removing it leaves older changes as they were"
+    );
+
+    desk.shutdown().await?;
+    let desk = open(desk_dir.path()).await?;
+    assert_eq!(
+        made_for(&desk, &shot)?,
+        expected,
+        "a restart reads whom from the journal"
+    );
     desk.shutdown().await?;
     Ok(())
 }

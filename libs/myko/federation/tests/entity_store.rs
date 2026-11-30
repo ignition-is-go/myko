@@ -339,6 +339,7 @@ fn store_written_before_entries_still_opens() -> TestResult {
         },
         group: group(node(2), 5),
         height: 1,
+        made_for: MadeFor::Nobody,
         subject: Subject::Entity(photo("p")),
         change: Change::Set {
             payload: Payload::new(serde_json::to_vec(&captioned("beach"))?),
@@ -376,6 +377,7 @@ fn copied_entry_keeps_its_payload_bytes_without_being_decoded() -> TestResult {
         },
         group: group(node(7), 3),
         height: 4,
+        made_for: MadeFor::principal(PrincipalId::new("trevor"), PermissionRole::Full),
         subject: subject.clone(),
         change: Change::Set {
             payload: Payload::new(value.clone()),
@@ -586,6 +588,7 @@ fn a_superseded_value_is_kept_by_the_journal_and_not_by_the_store() -> TestResul
         },
         group: group(node(7), sequence),
         height,
+        made_for: MadeFor::Nobody,
         subject: subject.clone(),
         change: Change::Set { payload },
     };
@@ -869,11 +872,7 @@ fn two_nodes_connecting_the_same_pair_produce_one_edge() -> TestResult {
     assert_eq!(reaching, std::slice::from_ref(&edge.from));
     assert_eq!(
         rows,
-        [(
-            (Arc::from("a"), Arc::from("p")),
-            album_id,
-            photo_id
-        )]
+        [((Arc::from("a"), Arc::from("p")), album_id, photo_id)]
     );
     assert_eq!(
         on_laptop
@@ -918,6 +917,186 @@ fn two_nodes_connecting_the_same_pair_produce_one_edge() -> TestResult {
     assert!(
         rows_on_laptop.is_empty(),
         "rows opened before the edge existed followed it"
+    );
+    Ok(())
+}
+
+/// Acts for whatever principal it was last told, as a node's slip would.
+#[derive(Default, Clone)]
+struct Acting(Arc<Mutex<Option<MadeFor>>>);
+
+impl Acting {
+    fn now(&self, made_for: MadeFor) {
+        if let Ok(mut acting) = self.0.lock() {
+            *acting = Some(made_for);
+        }
+    }
+}
+
+impl ActingFor for Acting {
+    fn made_for(&self, _held: &EntityStore) -> MadeFor {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|acting| acting.clone())
+            .unwrap_or(MadeFor::Nobody)
+    }
+}
+
+fn principal(name: &str, role: PermissionRole) -> MadeFor {
+    MadeFor::principal(PrincipalId::new(name), role)
+}
+
+fn whom(backend: &InMemoryBackend, subject: &Subject) -> Result<Vec<(NodeId, MadeFor)>, NodeError> {
+    Ok(backend
+        .held_entries(subject)?
+        .into_iter()
+        .map(|held| (held.entry.id.node, held.entry.made_for))
+        .collect())
+}
+
+#[test]
+fn a_commit_names_the_principal_its_node_acted_for_and_the_node() -> TestResult {
+    let journal = MemoryJournal::new(node(1), Vec::new());
+    let writer = InMemoryBackend::from_journal(journal.clone())?;
+    let subject = Subject::Entity(photo("p"));
+
+    commit(&writer, 1, vec![set(subject.clone(), &captioned("beach"))?])?;
+    let acting = Acting::default();
+    writer.act_for(Arc::new(acting.clone()))?;
+    acting.now(principal("trevor", PermissionRole::Full));
+    commit(
+        &writer,
+        2,
+        vec![
+            set(Subject::Entity(album("a")), &"Holiday")?,
+            set(subject.clone(), &captioned("sunset"))?,
+        ],
+    )?;
+    acting.now(MadeFor::Nobody);
+    commit(&writer, 3, vec![set(subject.clone(), &captioned("dusk"))?])?;
+    acting.now(principal("family", PermissionRole::Viewer));
+    commit(&writer, 4, vec![set(subject.clone(), &captioned("night"))?])?;
+
+    let expected = vec![
+        (node(1), MadeFor::Nobody),
+        (node(1), principal("trevor", PermissionRole::Full)),
+        (node(1), MadeFor::Nobody),
+        (node(1), principal("family", PermissionRole::Viewer)),
+    ];
+    assert_eq!(
+        whom(&writer, &subject)?,
+        expected,
+        "each command names whom its node acted for when it committed, and a later change leaves earlier entries as they were"
+    );
+    assert_eq!(
+        whom(&writer, &Subject::Entity(album("a")))?,
+        [(node(1), principal("trevor", PermissionRole::Full))],
+        "every entry of a group names the same principal"
+    );
+
+    acting.now(principal("someone else", PermissionRole::Full));
+    let reopened = InMemoryBackend::from_journal(journal.reopened()?)?;
+    assert_eq!(
+        whom(&reopened, &subject)?,
+        expected,
+        "replay reads whom from the journal, not from whom the node acts for now"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_relayed_entry_keeps_its_writer_and_principal_and_its_value_unparsed() -> TestResult {
+    let subject = Subject::Entity(photo("opaque"));
+    let writer = InMemoryBackend::new(node(1));
+    let writer_acts = Acting::default();
+    writer.act_for(Arc::new(writer_acts.clone()))?;
+    writer_acts.now(principal("trevor", PermissionRole::Full));
+    commit(
+        &writer,
+        1,
+        vec![EntryDraft {
+            subject: subject.clone(),
+            // Not JSON: nothing on the way may decode it.
+            change: Change::Set {
+                payload: Payload::new(vec![0xff, 0x00, 0x80]),
+            },
+        }],
+    )?;
+    let written = written_by(&writer, node(1))?;
+
+    let relay = InMemoryBackend::new(node(2));
+    let relay_acts = Acting::default();
+    relay.act_for(Arc::new(relay_acts.clone()))?;
+    relay_acts.now(principal("neighbour", PermissionRole::Full));
+    relay.copy_entries(node(1), written.clone())?;
+    let relayed = relay
+        .held_entries(&subject)?
+        .into_iter()
+        .map(|held| held.entry)
+        .collect::<Vec<_>>();
+    assert_eq!(relayed, written, "the relay holds the entry as written");
+    let value = |entry: &Entry| match &entry.change {
+        Change::Set { payload } => Ok(payload.clone()),
+        Change::Removed => Err("the entry lost its value"),
+    };
+    assert!(
+        value(&relayed[0])?.shares_buffer_with(&value(&written[0])?),
+        "the relay passes the value on without copying or parsing it"
+    );
+
+    let receiver = InMemoryBackend::new(node(3));
+    receiver.copy_entries(node(2), serde_json::from_str(&stored(&relayed)?)?)?;
+    assert_eq!(
+        whom(&receiver, &subject)?,
+        [(node(1), principal("trevor", PermissionRole::Full))],
+        "the entry arrives naming its writer's node and principal, not the relay's"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_journal_written_before_principals_were_recorded_still_opens() -> TestResult {
+    let lines = include_str!("fixtures/journal_before_made_for.jsonl")
+        .lines()
+        .collect::<Vec<_>>();
+    let events = lines
+        .iter()
+        .map(|line| serde_json::from_str::<EventEnvelope>(line))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (event, line) in events.iter().zip(&lines) {
+        assert_eq!(stored(event)?, *line, "an old event is stored as it was");
+    }
+
+    let journal = MemoryJournal::new(node(1), events);
+    let backend = InMemoryBackend::from_journal(journal.clone())?;
+    let acting = Acting::default();
+    backend.act_for(Arc::new(acting.clone()))?;
+    acting.now(principal("trevor", PermissionRole::Full));
+    for (subject, writer) in [
+        (Subject::Entity(album("a")), node(1)),
+        (Subject::Entity(photo("p")), node(1)),
+        (Subject::Entity(photo("q")), node(2)),
+    ] {
+        assert_eq!(
+            whom(&backend, &subject)?,
+            [(writer, MadeFor::Unrecorded)],
+            "an old entry reads as written by a build that did not record whom, not as made for nobody"
+        );
+    }
+
+    commit(
+        &backend,
+        9,
+        vec![set(Subject::Entity(photo("p")), &captioned("new"))?],
+    )?;
+    let reopened = InMemoryBackend::from_journal(journal.reopened()?)?;
+    assert_eq!(
+        whom(&reopened, &Subject::Entity(photo("p")))?,
+        [
+            (node(1), MadeFor::Unrecorded),
+            (node(1), principal("trevor", PermissionRole::Full)),
+        ]
     );
     Ok(())
 }

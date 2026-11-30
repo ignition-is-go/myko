@@ -247,7 +247,7 @@ impl ItemFollowRequest {
         {
             return Ok(None);
         }
-        let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+        let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
             return Ok(None);
         };
         if command.request.service_id != self.service_id {
@@ -598,7 +598,7 @@ pub(super) fn materialize_item_state_entries(
         {
             continue;
         }
-        let NodeEvent::CommandCommitted { command, batch } = envelope.event else {
+        let NodeEvent::CommandCommitted { command, batch, .. } = envelope.event else {
             continue;
         };
         if command.request.service_id != request.service_id {
@@ -1078,7 +1078,7 @@ fn advances_item_cursor<T: MykoItem>(
     service_id: &ServiceId,
     scope_id: Option<&ScopeId>,
 ) -> bool {
-    let NodeEvent::CommandCommitted { command, batch } = &envelope.event else {
+    let NodeEvent::CommandCommitted { command, batch, .. } = &envelope.event else {
         return false;
     };
     source_node.is_none_or(|source| envelope.origin.node_id == source)

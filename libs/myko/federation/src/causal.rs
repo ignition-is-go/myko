@@ -462,6 +462,7 @@ mod tests {
                     changes: Vec::new(),
                     entries: Vec::new(),
                 },
+                made_for: crate::entry::MadeFor::Unrecorded,
             },
         }
     }
@@ -472,7 +473,7 @@ mod tests {
     }
 
     fn in_scope(mut event: EventEnvelope, scope: &str) -> EventEnvelope {
-        if let NodeEvent::CommandCommitted { batch, command } = &mut event.event {
+        if let NodeEvent::CommandCommitted { batch, command, .. } = &mut event.event {
             batch.scope_id = ScopeId::new(scope);
             command.request.scope_id = batch.scope_id.clone();
         }
@@ -553,12 +554,12 @@ mod tests {
         let latest = committed(origin(1, 30), Vec::new());
         let remote = committed(origin(2, 90), Vec::new());
         let mut other_service = committed(origin(1, 40), Vec::new());
-        if let NodeEvent::CommandCommitted { batch, command } = &mut other_service.event {
+        if let NodeEvent::CommandCommitted { batch, command, .. } = &mut other_service.event {
             batch.service_id = ServiceId::new("other-service");
             command.request.service_id = batch.service_id.clone();
         }
         let mut other_scope = committed(origin(1, 50), Vec::new());
-        if let NodeEvent::CommandCommitted { batch, command } = &mut other_scope.event {
+        if let NodeEvent::CommandCommitted { batch, command, .. } = &mut other_scope.event {
             batch.scope_id = ScopeId::new("scope:unrelated");
             command.request.scope_id = batch.scope_id.clone();
             command.request.resource_claims.push(ResourceClaim {
@@ -643,7 +644,7 @@ mod tests {
     fn committed_lifecycle_states_wait_for_their_batch_and_its_ancestors() -> Result<(), String> {
         let parent = committed(origin(3, 10), Vec::new());
         let commit = committed(origin(2, 20), vec![parent.origin]);
-        let NodeEvent::CommandCommitted { command, batch } = &commit.event else {
+        let NodeEvent::CommandCommitted { command, batch, .. } = &commit.event else {
             return Err("fixture did not produce a committed batch".to_owned());
         };
         let states = [

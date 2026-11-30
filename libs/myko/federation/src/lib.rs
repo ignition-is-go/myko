@@ -37,16 +37,18 @@ pub use authority::*;
 pub use causal::causal_replay;
 pub use command_history::{CommandHistoryTarget, CommandHistoryTargetError};
 pub use control::FrameworkControlEvent;
-pub use entity_store::{
-    ChangeKind, EdgeRowKey, EntityStore, EntryHeader, HeldEntry, RowUpdates,
-};
 pub use control_chain::{
     CertifiedControlChain, CertifiedControlContext, CertifiedControlEvidence, ControlAnchor,
     ControlTransition,
 };
+pub use entity_store::{
+    ActingFor, ChangeKind, EdgeRowKey, EntityStore, EntryHeader, HeldEntry, RowUpdates,
+};
 // NOTE(ts): `entry::Entry` and `entry::EntityRef` stay behind the module path until the
 // scope-era `EntityRef` re-exported below is removed.
-pub use entry::{Change, EdgeRef, EntryDraft, EntryId, Payload, Subject, TypeName};
+pub use entry::{
+    ActingSlip, Change, EdgeRef, EntryDraft, EntryId, MadeFor, Payload, Subject, TypeName,
+};
 pub use execution_assignment::{
     ExecutionAssignment, ExecutionAssignmentController, ExecutionAssignmentObservation,
     ExecutionAssignmentsAtHead,
@@ -92,13 +94,13 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub use myko_items::edge::{Copies, EdgeDeclaration, EdgePreset, EdgeRow, EndType, MykoEdge};
 pub use myko_items::{
-    __snapshot_item_query, BelongsTo, bytes, ConcreteEndpoint, Directed, EdgeEnds, EndpointSpec,
+    __snapshot_item_query, BelongsTo, ConcreteEndpoint, Directed, EdgeEnds, EndpointSpec,
     EntityRef, GeneratedItemQuery, GraphEdge, ItemMutation, ItemProjection, ItemQuery,
     ItemQueryResult, ItemScope, ItemState, MutationOperation, MykoCommand, MykoCommandContract,
-    MykoItem, MykoOperation, MykoService, ServiceTypeId, TypedEdgeEnds, Undirected,
+    MykoItem, MykoOperation, MykoService, ServiceTypeId, TypedEdgeEnds, Undirected, bytes,
 };
-pub use myko_items::edge::{Copies, EdgeDeclaration, EdgePreset, EdgeRow, EndType, MykoEdge};
 
 #[allow(clippy::redundant_pub_crate)]
 mod access;

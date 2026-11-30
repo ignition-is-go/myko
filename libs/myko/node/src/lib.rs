@@ -40,21 +40,21 @@ pub use peer::{
     RememberPeer, RemovePeer, ServiceCapabilityReport, SetPeerReplication,
     SetPeerReplicationSelection, peer_id, peer_scope,
 };
-pub use status::{PeerConnection, PeerConnectionsView};
 pub use principal::{
     Adopt, CreatePrincipal, Establish, RemoveSlip, SlipTerms, Vouch, establish, presented,
     principal_walk, slip_walk,
 };
-use walks::{NodeGate, WalkSupervisor};
+pub use status::{PeerConnection, PeerConnectionsView};
+use status::{PeerConnectionsGuard, PeerConnectionsState, project_connections};
 pub use walks::{
     EntityGrant, EntityGrantId, GIVEN, GRANTED_ON, Grant, GrantNotice, Link, LinkedPeer,
     LinkedPeerId, RemoveGrant, Standing, Unlink, Unwatch, Watch, WatchedWalk, WatchedWalkId,
 };
+use walks::{NodeActing, NodeGate, WalkSupervisor};
 pub use work::{
     CLAIMED_ON, ClaimWork, OFFERED_ON, OfferWork, WorkClaim, WorkClaimId, WorkContext, WorkError,
     WorkOffer, WorkOfferId, WorkPace, WorkTally,
 };
-use status::{PeerConnectionsGuard, PeerConnectionsState, project_connections};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -78,10 +78,10 @@ use myko_federation::{
     AuthorityPresentation, CapabilityId, CommandClient, CommandClientFuture, CommandId,
     CommandSnapshot, CommandSubmission, CommandSubscription, CommandSubscriptionFuture,
     CommandWatchFuture, CommandWatchingClient, DenyAllAccessPolicy, ItemQuery, ItemQueryResult,
-    ItemQueryWatch, LiveSubscription, LiveSubscriptionState, NodeHandle,
-    NodeError as FederationNodeError, NodeId, NodeStartupGuard, Principal, PrincipalId,
-    ProvenanceOperation, ReconnectPolicy, ReplicationSelection, ScopeId, ServiceId,
-    SubscriptionLiveness, live_subscription,
+    ItemQueryWatch, LiveSubscription, LiveSubscriptionState, NodeError as FederationNodeError,
+    NodeHandle, NodeId, NodeStartupGuard, Principal, PrincipalId, ProvenanceOperation,
+    ReconnectPolicy, ReplicationSelection, ScopeId, ServiceId, SubscriptionLiveness,
+    live_subscription,
 };
 pub use myko_iroh::{
     EndpointAddr, EndpointId, NativeNodeDescriptor, NativePeerReference, PairingInvitation,
@@ -1291,6 +1291,9 @@ impl NodeRuntime {
             "native peer transport bound"
         );
         node.set_command_access_policy(startup_policy.clone())?;
+        node.act_for(Arc::new(NodeActing {
+            node: node_key(replicator.address().id),
+        }))?;
         let FederationRuntimeParts {
             request_router,
             supervisor,
@@ -1662,7 +1665,10 @@ impl NodeRuntime {
     ///
     /// Returns an error if the work runner state is poisoned.
     pub fn work_tally<W: myko::Work>(&self) -> Result<Option<WorkTally>, NodeError> {
-        Ok(self.work_runners()?.get(&W::TYPE).map(work::WorkRunner::tally))
+        Ok(self
+            .work_runners()?
+            .get(&W::TYPE)
+            .map(work::WorkRunner::tally))
     }
 
     /// Returns the durable journal and replication-checkpoint store.

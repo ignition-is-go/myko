@@ -276,7 +276,9 @@ fn assert_saved_effect_released_once(
         .events_after(None)?
         .into_iter()
         .filter_map(|event| match event.event {
-            NodeEvent::CommandCommitted { command, batch } if command.request.id == command_id => {
+            NodeEvent::CommandCommitted { command, batch, .. }
+                if command.request.id == command_id =>
+            {
                 Some((batch, command.result))
             }
             _ => None,

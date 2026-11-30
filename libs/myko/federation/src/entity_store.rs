@@ -17,7 +17,9 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     EventId, LogPosition,
-    entry::{Change, EdgeRef, EntityRef, Entry, EntryDraft, EntryId, Payload, Subject, TypeName},
+    entry::{
+        Change, EdgeRef, EntityRef, Entry, EntryDraft, EntryId, MadeFor, Payload, Subject, TypeName,
+    },
 };
 
 mod walk;
@@ -30,6 +32,14 @@ use walk::TrackedWalks;
 pub struct HeldEntry {
     pub position: LogPosition,
     pub entry: Entry,
+}
+
+/// Says whom this node acts for, from what it holds.
+///
+/// It is asked while the node's state is held, once per commit, so a
+/// command's entries name the slip the node carried when it committed.
+pub trait ActingFor: Send + Sync + 'static {
+    fn made_for(&self, held: &EntityStore) -> MadeFor;
 }
 
 /// What the store keeps of an entry it holds: enough to order it, to name it,
@@ -197,11 +207,17 @@ impl EntityStore {
         self.updates(&changed)
     }
 
-    /// Holds the entries of this node's own commit `group`.
+    /// Holds the entries of this node's own commit `group`, made for
+    /// `made_for`.
     ///
     /// Each draft becomes an entry one higher than its subject's state here,
     /// which is what makes a later write outrank everything its writer held.
-    pub fn write(&mut self, group: EventId, drafts: &[EntryDraft]) -> RowUpdates {
+    pub fn write(
+        &mut self,
+        group: EventId,
+        made_for: &MadeFor,
+        drafts: &[EntryDraft],
+    ) -> RowUpdates {
         let mut changed = BTreeSet::new();
         for (index, draft) in (0_u32..).zip(drafts) {
             let height = self
@@ -217,6 +233,7 @@ impl EntityStore {
                 },
                 group,
                 height,
+                made_for: made_for.clone(),
                 subject: draft.subject.clone(),
                 change: draft.change.clone(),
             };

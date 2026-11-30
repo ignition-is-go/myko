@@ -1053,7 +1053,9 @@ fn challenged_effect_keeps_its_author_parent_and_exact_parked_payload() {
         .unwrap()
         .into_iter()
         .find_map(|event| match event.event {
-            NodeEvent::CommandCommitted { command, batch } if command.request.id == original.id => {
+            NodeEvent::CommandCommitted { command, batch, .. }
+                if command.request.id == original.id =>
+            {
                 Some(batch)
             }
             _ => None,

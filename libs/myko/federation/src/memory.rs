@@ -24,9 +24,20 @@ pub(super) struct MemoryState {
     origin_indexes: HashMap<EventId, usize>,
     causal_index: crate::causal::CausalIndex,
     pub(super) entities: EntityStore,
+    acting: Option<Arc<dyn crate::ActingFor>>,
     row_updates: RowPublication,
     pub(super) subscribers: Vec<flume::Sender<EventEnvelope>>,
     wakes: Vec<flume::Sender<()>>,
+}
+
+impl MemoryState {
+    fn made_for(&self) -> crate::entry::MadeFor {
+        self.acting
+            .as_ref()
+            .map_or(crate::entry::MadeFor::Nobody, |acting| {
+                acting.made_for(&self.entities)
+            })
+    }
 }
 
 /// Row changes waiting to reach the applications watching them.
@@ -419,6 +430,7 @@ impl InMemoryBackend {
             NodeEvent::CommandCommitted {
                 command: snapshot.clone(),
                 batch,
+                made_for: state.made_for(),
             },
         )?;
         Self::broadcast_locked(state, &envelope);
@@ -449,7 +461,7 @@ impl InMemoryBackend {
                     )?;
                 }
             }
-            NodeEvent::CommandCommitted { command, batch } => {
+            NodeEvent::CommandCommitted { command, batch, .. } => {
                 if batch.command_id != command.request.id
                     || batch.service_id != command.request.service_id
                     || batch.scope_id != command.request.scope_id
@@ -496,8 +508,12 @@ impl InMemoryBackend {
             return;
         }
         let updates = match &envelope.event {
-            NodeEvent::CommandCommitted { batch, .. } if !batch.entries.is_empty() => {
-                state.entities.write(envelope.origin, &batch.entries)
+            NodeEvent::CommandCommitted {
+                batch, made_for, ..
+            } if !batch.entries.is_empty() => {
+                state
+                    .entities
+                    .write(envelope.origin, made_for, &batch.entries)
             }
             NodeEvent::EntriesCopied { entries, .. } => {
                 state.entities.apply(envelope.position, entries)
@@ -683,12 +699,15 @@ impl InMemoryBackend {
         let envelope = state.events.get(index)?;
         let slot = usize::try_from(header.slot).ok()?;
         match &envelope.event {
-            NodeEvent::CommandCommitted { batch, .. } => {
+            NodeEvent::CommandCommitted {
+                batch, made_for, ..
+            } => {
                 let draft = batch.entries.get(slot)?;
                 (&draft.subject == subject).then(|| crate::entry::Entry {
                     id: header.id,
                     group: envelope.origin,
                     height: header.height,
+                    made_for: made_for.clone(),
                     subject: draft.subject.clone(),
                     change: draft.change.clone(),
                 })
@@ -972,11 +991,13 @@ impl NodeBackend for InMemoryBackend {
             result: Some(result),
             updated_at: origin,
         };
+        let made_for = state.made_for();
         let envelope = self.append_locked(
             &mut state,
             NodeEvent::CommandCommitted {
                 command: snapshot.clone(),
                 batch,
+                made_for,
             },
         )?;
         debug_assert_eq!(envelope.position, position);
@@ -1232,11 +1253,13 @@ impl NodeBackend for InMemoryBackend {
             result: Some(result),
             updated_at: origin,
         };
+        let made_for = state.made_for();
         let envelope = self.append_locked(
             &mut state,
             NodeEvent::CommandCommitted {
                 command: snapshot.clone(),
                 batch: *batch,
+                made_for,
             },
         )?;
         Self::broadcast_locked(&mut state, &envelope);
@@ -1479,6 +1502,11 @@ impl NodeBackend for InMemoryBackend {
 
     fn with_entities(&self, read: &mut dyn FnMut(&EntityStore)) -> Result<(), NodeError> {
         self.read_entities(|store| read(store))
+    }
+
+    fn act_for(&self, acting: Arc<dyn crate::ActingFor>) -> Result<(), NodeError> {
+        self.state.lock().map_err(|_| NodeError::Poisoned)?.acting = Some(acting);
+        Ok(())
     }
 
     fn with_entities_mut(&self, open: &mut dyn FnMut(&mut EntityStore)) -> Result<(), NodeError> {
