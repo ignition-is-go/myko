@@ -44,6 +44,7 @@ members = [
   "libs/myko/permissions-leptos",
   "libs/myko/macros",
   "libs/myko/macros/hygiene",
+  "libs/myko/photo-fixtures",
   "libs/myko/server",
   "libs/myko/telemetry",
   "libs/myko/bench-suite",
@@ -192,6 +193,9 @@ myko-server = { version = "6.19.4", path = "libs/myko/server" }
 # Test the Git-distributed GPUI bridge against this workspace's Myko core.
 # Downstream consumers ignore dependency-owned patches and use crates.io.
 myko = { path = "libs/myko/core" }
-# NOTE(ts): scheduling domains are not in a published hyphae yet. Remove this
-# line and raise the hyphae requirement once hyphae releases them.
-hyphae = { git = "https://github.com/ignition-is-go/hyphae.git", rev = "d739a5d9b1b478e2afc72d45960fafb3aea24dd1" }
+# NOTE(ts): scheduling domains and `scheduler::settle` are not in a published
+# hyphae yet. Remove this line and raise the hyphae requirement once hyphae
+# releases them.
+# TODO(ts): local checkout, to verify `scheduler::settle` before it is pushed.
+# Replace with the pushed git rev before committing.
+hyphae = { path = "../hyphae/hyphae" }

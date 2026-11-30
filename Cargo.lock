@@ -4492,7 +4492,6 @@ dependencies = [
 [[package]]
 name = "hyphae"
 version = "3.1.12"
-source = "git+https://github.com/ignition-is-go/hyphae.git?rev=d739a5d9b1b478e2afc72d45960fafb3aea24dd1#d739a5d9b1b478e2afc72d45960fafb3aea24dd1"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6003,7 +6002,7 @@ dependencies = [
  "myko-federation",
  "myko-items",
  "myko-macros",
- "myko-photos-core",
+ "myko-photo-fixtures",
  "myko-redb",
  "myko-wire",
  "nucleo-matcher",
@@ -6156,7 +6155,7 @@ dependencies = [
  "gpui-unofficial",
  "hyphae-gpui",
  "myko",
- "myko-photos-core",
+ "myko-photo-fixtures",
  "serde",
  "serde_json",
  "uuid",
@@ -6198,6 +6197,7 @@ name = "myko-items"
 version = "7.0.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
+ "inventory",
  "myko-items-macros",
  "schemars",
  "serde",
@@ -6328,25 +6328,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "myko-photos"
-version = "0.1.0"
-dependencies = [
- "clap",
- "image",
- "myko",
- "myko-federation",
- "myko-node",
- "myko-photos-core",
- "myko-photos-harness",
- "ratatui",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "myko-photos-core"
+name = "myko-photo-fixtures"
 version = "0.1.0"
 dependencies = [
  "hex",
@@ -6359,12 +6341,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "myko-photos"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hex",
+ "image",
+ "myko",
+ "myko-federation",
+ "myko-node",
+ "myko-photos-core",
+ "myko-photos-harness",
+ "ratatui",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "myko-photos-core"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "myko",
+ "myko-federation",
+ "serde",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "myko-photos-examples"
 version = "0.1.0"
 dependencies = [
  "leptos",
  "myko-leptos",
- "myko-photos-core",
+ "myko-photo-fixtures",
 ]
 
 [[package]]
@@ -6437,7 +6450,7 @@ dependencies = [
  "myko",
  "myko-auth",
  "myko-federation",
- "myko-photos-core",
+ "myko-photo-fixtures",
  "myko-telemetry",
  "num-traits",
  "opentelemetry",
