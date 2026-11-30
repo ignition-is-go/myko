@@ -675,7 +675,12 @@ fn follow_raw(
     let peer = source.address();
     let slip = shown(caller);
     tokio::spawn(async move {
-        let request = NodeRequestEnvelope::connected(NodeRequest::FollowWalk { walk, after, slip });
+        let request = NodeRequestEnvelope::connected(NodeRequest::FollowWalk {
+            walk,
+            after,
+            slip,
+            introduction: None,
+        });
         let _closed = replicator.forward_request(peer, request, &frames).await;
     });
     received

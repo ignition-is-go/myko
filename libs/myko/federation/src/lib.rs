@@ -58,7 +58,7 @@ pub use prepared_effect::PreparedCommandEffect;
 pub use publication::{LivePublication, LivePublicationStream};
 pub use signed_statement::SignedRetainedHistoryStatement;
 pub use walk::{
-    Follow, PermissionRole, PresentedSlip, Walk, WalkAccess, WalkBatch, WalkBatchPart,
+    Follow, Introduction, PermissionRole, PresentedSlip, Says, Walk, WalkAccess, WalkBatch, WalkBatchPart,
     WalkBatchRest, WalkCaller, WalkGate,
 };
 pub use work::{Candidate, Line, Place};

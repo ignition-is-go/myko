@@ -21,8 +21,9 @@ use myko_federation::{
     entry::EntityRef,
 };
 use myko_node::{
-    Adopt, CreatePrincipal, EntityGrant, Grant, Link, NodeRuntime, RemoveSlip, Standing, Vouch,
-    Watch, description, presented, principal_walk, slip_walk,
+    Adopt, AnswerJoinNotice, CreatePrincipal, EntityGrant, Grant, Heard, JoinAnswer, JoinNotice,
+    JoinNoticeId, Link, NodeRuntime, NoticeAnswer, RemoveSlip, Standing, Vouch, Watch, description,
+    presented, principal_walk, slip_walk,
 };
 use myko_wire::{NodeFrame, NodeRequest, NodeRequestEnvelope};
 
@@ -279,6 +280,7 @@ async fn first_frame(
             walk,
             after: None,
             slip,
+            introduction: None,
         });
         let _closed = replicator.forward_request(peer, request, &frames).await;
     });
@@ -745,6 +747,202 @@ async fn each_change_names_the_slip_its_node_carried_when_it_committed() -> Test
         expected,
         "a restart reads whom from the journal"
     );
+    desk.shutdown().await?;
+    Ok(())
+}
+
+fn notice(node: &NodeRuntime, from: &NodeRuntime) -> Option<JoinNotice> {
+    node.node()
+        .entity::<JoinNotice>(&JoinNoticeId::from(from.node_key().as_ref()))
+        .ok()
+        .flatten()
+        .map(|notice| JoinNotice::clone(&notice))
+}
+
+fn vouched_by(notice: Option<&JoinNotice>, principal: &PrincipalId) -> bool {
+    matches!(notice.map(|notice| &notice.heard), Some(Heard::Vouched { principal: named, .. }) if named == principal)
+}
+
+fn answer(node: &NodeRuntime, from: &NodeRuntime, answer: JoinAnswer) -> TestResult {
+    run(
+        node,
+        AnswerJoinNotice {
+            node: from.node_key(),
+            answer,
+        },
+    )?;
+    Ok(())
+}
+
+fn vouch(voucher: &NodeRuntime, node: &NodeRuntime) -> TestResult {
+    run(
+        voucher,
+        Vouch {
+            node: node.node_key(),
+            role: PermissionRole::Full,
+        },
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vouch_reaches_a_node_that_linked_nobody_and_waits_for_its_answer() -> TestResult {
+    let (desk_dir, pad_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let desk = open(desk_dir.path()).await?;
+    let mut pad = open(pad_dir.path()).await?;
+    let me = start(&desk, "Ada")?;
+    let trip = album(&desk, "trip", "Trip")?;
+    let sketches = album(&pad, "sketches", "Made on the pad before it joined")?;
+    run(
+        &desk,
+        Link {
+            reference: pad.descriptor().into(),
+        },
+    )?;
+    vouch(&desk, &pad)?;
+
+    eventually("the pad hears the vouch without linking the desk", || {
+        vouched_by(notice(&pad, &desk).as_ref(), &me)
+    })
+    .await?;
+    let heard = notice(&pad, &desk).ok_or("no notice")?;
+    assert_eq!(heard.principal_name.as_deref(), Some("Ada"));
+    assert_eq!(heard.reference.endpoint().id, desk.address().id);
+    assert_eq!(
+        Some(heard.name.as_str()),
+        desk.node()
+            .entity::<Node>(&desk.node_key())?
+            .map(|node| node.name.clone())
+            .as_deref()
+    );
+    assert_eq!(heard.answer, NoticeAnswer::Open);
+    assert_eq!(pad.slip()?, None, "a notice is not a slip");
+
+    for (asked, missing) in [
+        (
+            Walk::from::<Album>(&sketches),
+            Walk::from::<Album>(&"no-such".into()),
+        ),
+        (description(&pad.node_key()), description(&"no-such".into())),
+    ] {
+        let seen = first_frame(&desk, &pad, asked, shown(&desk)).await?;
+        let absent = first_frame(&desk, &pad, missing, shown(&desk)).await?;
+        assert_eq!(
+            entries_in(&seen),
+            0,
+            "the voucher reads nothing of the pad's"
+        );
+        assert_eq!(entries_in(&absent), 0);
+    }
+    settled().await;
+    assert!(title(&desk, &sketches).is_none() && !names(&desk, &pad));
+
+    pad.shutdown().await?;
+    pad = open(pad_dir.path()).await?;
+    assert_eq!(
+        notice(&pad, &desk).map(|notice| notice.answer),
+        Some(NoticeAnswer::Open),
+        "a restart keeps the notice, unanswered"
+    );
+
+    answer(&pad, &desk, JoinAnswer::Accept)?;
+    eventually("the pad takes the slip once it answers", || {
+        acting_for(&pad).as_ref() == Some(&me)
+    })
+    .await?;
+    let made_after = album(&pad, "pad-trip", "Made on the pad")?;
+    eventually("each lists the other's albums and names the other", || {
+        title(&pad, &trip).is_some()
+            && title(&desk, &made_after).is_some()
+            && names(&desk, &pad)
+            && names(&pad, &desk)
+    })
+    .await?;
+
+    pad.shutdown().await?;
+    desk.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_declined_vouch_stays_declined_until_the_node_is_vouched_for_again() -> TestResult {
+    let (desk_dir, pad_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let desk = open(desk_dir.path()).await?;
+    let pad = open(pad_dir.path()).await?;
+    let me = start(&desk, "Ada")?;
+    run(
+        &desk,
+        Link {
+            reference: pad.descriptor().into(),
+        },
+    )?;
+    vouch(&desk, &pad)?;
+    eventually("the pad hears the vouch", || {
+        vouched_by(notice(&pad, &desk).as_ref(), &me)
+    })
+    .await?;
+
+    answer(&pad, &desk, JoinAnswer::Decline)?;
+    settled().await;
+    assert_eq!(pad.slip()?, None);
+    assert_eq!(
+        notice(&pad, &desk).map(|notice| notice.answer),
+        Some(NoticeAnswer::Declined),
+        "hearing the same vouch again leaves it declined"
+    );
+    assert!(
+        !names(&desk, &pad),
+        "the desk holds nothing the pad sends only once it joins"
+    );
+
+    run(
+        &desk,
+        RemoveSlip {
+            node: pad.node_key(),
+        },
+    )?;
+    vouch(&desk, &pad)?;
+    eventually("a vouch written again asks again", || {
+        notice(&pad, &desk).map(|notice| notice.answer) == Some(NoticeAnswer::Open)
+    })
+    .await?;
+
+    pad.shutdown().await?;
+    desk.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_asks_to_join_is_heard_by_the_node_it_asks() -> TestResult {
+    let (desk_dir, pad_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let desk = open(desk_dir.path()).await?;
+    let pad = open(pad_dir.path()).await?;
+    let me = start(&desk, "Ada")?;
+    run(
+        &pad,
+        Link {
+            reference: desk.descriptor().into(),
+        },
+    )?;
+    run(
+        &pad,
+        Watch {
+            walk: slip_walk(&pad.node_key()),
+        },
+    )?;
+    eventually("the desk hears the ask without linking the pad", || {
+        notice(&desk, &pad).is_some_and(|notice| notice.heard == Heard::AsksToJoin)
+    })
+    .await?;
+
+    answer(&desk, &pad, JoinAnswer::Accept)?;
+    vouch(&desk, &pad)?;
+    eventually("the pad takes the slip", || {
+        acting_for(&pad).as_ref() == Some(&me)
+    })
+    .await?;
+
+    pad.shutdown().await?;
     desk.shutdown().await?;
     Ok(())
 }

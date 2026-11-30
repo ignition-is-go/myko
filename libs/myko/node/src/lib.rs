@@ -10,6 +10,7 @@
 mod authority;
 mod describe;
 mod discovery;
+mod join;
 mod pairing;
 mod peer;
 mod principal;
@@ -26,6 +27,10 @@ pub use discovery::{
     LanDiscoveryStatus, LanPresence, NearbyNodesView,
 };
 use discovery::{DiscoveryNetwork, DiscoverySupervisor, DiscoveryViewState};
+pub use join::{
+    AnswerJoinNotice, HearJoinNotice, Heard, JoinAnswer, JoinNotice, JoinNoticeId, NoticeAnswer,
+};
+use join::{Hearing, keep_notices};
 use pairing::PairingSupervisor;
 pub use pairing::{
     ConfirmPairing, InitiateDiscoveredPairing, InitiatePairing, IssuePairingInvitation,
@@ -216,6 +221,7 @@ pub struct NodeRuntime {
     discovery: Option<DiscoverySupervisor>,
     /// Rewrites this node's presence when its endpoint's address changes.
     presence: Option<JoinHandle<()>>,
+    notices: Option<JoinHandle<()>>,
 }
 
 /// Command facade that keeps node identity routing out of application code.
@@ -1311,10 +1317,13 @@ impl NodeRuntime {
         )
         .await?;
         replicator.set_access_policy(initial_policy)?;
+        let hearing = Arc::new(Hearing::default());
+        let notices = keep_notices(Arc::clone(&hearing), application.clone());
         replicator
             .sessions()
             .set_walk_gate(Arc::new(NodeGate {
                 node: node_key(replicator.address().id),
+                hearing: Arc::clone(&hearing),
             }))
             .map_err(NodeError::State)?;
         let checkpoints: Arc<dyn myko_federation::ReplicationCursorStore> = journal.clone();
@@ -1363,6 +1372,7 @@ impl NodeRuntime {
                 peer_connections: Some(peer_connections),
                 discovery: Some(discovery),
                 presence: Some(presence),
+                notices: Some(notices),
             },
             startup,
         ))
@@ -1808,6 +1818,10 @@ impl NodeRuntime {
         if let Some(presence) = self.presence.take() {
             presence.abort();
             let _stopped = presence.await;
+        }
+        if let Some(notices) = self.notices.take() {
+            notices.abort();
+            let _stopped = notices.await;
         }
         if let Some(peer_connections) = self.peer_connections.take() {
             peer_connections.shutdown().await;

@@ -18,14 +18,15 @@ use std::{
 };
 
 use myko::entities::{
-    node::{NodeConnection, NodeKey},
-    principal::{Principal, PrincipalId, Slip, SlipId, SlipStanding, owner_edge},
+    node::{Node, NodeConnection, NodeKey},
+    principal::{Established, Principal, PrincipalId, Slip, SlipId, SlipStanding, owner_edge},
 };
+use myko::view::TypedViewCellMap;
 use myko::{CommandContext, CommandError, CommandHandler, TypeName, myko_command, myko_item};
 use myko_federation::{
-    ActingFor, EdgeDeclaration, EdgePreset, EndType, EntityStore, LogPosition, MadeFor, NodeHandle,
-    NodeId, PermissionRole, PresentedSlip, ReplicationCursorStore, Subject, Walk, WalkAccess,
-    WalkCaller, WalkGate,
+    ActingFor, EdgeDeclaration, EdgePreset, EndType, EntityStore, Introduction, LogPosition,
+    MadeFor, NodeHandle, NodeId, PermissionRole, PresentedSlip, ReplicationCursorStore, Says,
+    Subject, Walk, WalkAccess, WalkCaller, WalkGate,
     entry::{Change, EdgeRef, EntityRef},
 };
 use myko_iroh::{
@@ -39,6 +40,7 @@ use tokio::{sync::Notify, task::JoinHandle};
 use crate::{
     NodeError, PeerId,
     describe::{description, node_key},
+    join::{Hearing, OwnSlipAsked},
     peer_id,
     principal::{is_own_list, is_slip_walk, presented, principal_walk, slip_walk},
 };
@@ -540,6 +542,8 @@ fn within_a_path(follow: &Follow) -> bool {
 pub struct NodeGate {
     /// This node's key.
     pub node: NodeKey,
+    /// Where what callers say about joining goes. It changes no answer.
+    pub hearing: Arc<Hearing>,
 }
 
 impl WalkGate for NodeGate {
@@ -548,7 +552,18 @@ impl WalkGate for NodeGate {
             return WalkAccess::Denied;
         };
         let theirs = slip_subject(&calling);
-        if is_slip_walk(walk, &calling) || is_slip_walk(walk, &self.node) {
+        let asked = if is_slip_walk(walk, &calling) {
+            Some(OwnSlipAsked::Theirs)
+        } else if is_slip_walk(walk, &self.node) {
+            Some(OwnSlipAsked::Mine)
+        } else {
+            None
+        };
+        if let Some(asked) = asked {
+            if let Some(introduction) = caller.introduction {
+                self.hearing
+                    .heard(&calling, asked, caller.slip, introduction);
+            }
             return WalkAccess::Granted {
                 since: LogPosition::FIRST,
             };
@@ -600,8 +615,9 @@ impl WalkGate for NodeGate {
     }
 }
 
-/// A walk followed on a linked peer, and the slip shown to it.
-type Asked = (EndpointAddr, Option<PresentedSlip>);
+/// A walk followed on a linked peer, the slip shown to it, and what this
+/// node says about itself with it.
+type Asked = (EndpointAddr, Option<PresentedSlip>, Option<Introduction>);
 
 type Followers = BTreeMap<(EndpointId, Walk), (Asked, WalkSync)>;
 
@@ -629,6 +645,9 @@ impl WalkSupervisor {
         let watches = node.entities::<WatchedWalk>()?;
         let links = node.entities::<LinkedPeer>()?;
         let slips = node.entities::<Slip>()?;
+        let nodes = node.entities::<Node>()?;
+        let principals = node.entities::<Principal>()?;
+        let held = node.clone();
         let own = node_key(replicator.address().id);
         let changed = Arc::new(Notify::new());
         changed.notify_one();
@@ -644,10 +663,14 @@ impl WalkSupervisor {
             let changed = Arc::clone(&changed);
             slips.subscribe_diffs(move |_| changed.notify_one())
         };
+        let node_changes = {
+            let changed = Arc::clone(&changed);
+            nodes.subscribe_diffs(move |_| changed.notify_one())
+        };
         let followers = Arc::new(Mutex::new(Followers::new()));
         let running = Arc::clone(&followers);
         let reconciler = tokio::spawn(async move {
-            let _subscriptions = (watch_changes, link_changes, slip_changes);
+            let _subscriptions = (watch_changes, link_changes, slip_changes, node_changes);
             let (own_slip, awaited) = (SlipId::from(own.as_ref()), slip_walk(&own));
             loop {
                 changed.notified().await;
@@ -657,22 +680,56 @@ impl WalkSupervisor {
                     .find(|(id, _)| **id == *own_slip.as_ref())
                     .and_then(|(_, slip)| Some((presented(&slip)?, slip.principal.clone())));
                 let shown = carried.as_ref().map(|(slip, _)| slip.clone());
+                let introduce = |says: Says| {
+                    let record = nodes.get_value(&Arc::<str>::from(own.as_ref()));
+                    Some(Introduction {
+                        reference: serde_json::to_string(&NativePeerReference::from(
+                            replicator.descriptor(),
+                        ))
+                        .ok()?,
+                        name: record
+                            .as_ref()
+                            .map_or_else(|| own.to_string(), |node| node.name.clone()),
+                        hostname: record.and_then(|node| node.hardware.hostname.clone()),
+                        principal_name: carried.as_ref().and_then(|(_, principal)| {
+                            principals
+                                .get_value(&Arc::<str>::from(principal.as_ref()))
+                                .map(|principal| principal.name.clone())
+                        }),
+                        says,
+                    })
+                };
                 let mut wanted = BTreeMap::new();
                 for (_, link) in links.snapshot() {
-                    let asked = (link.endpoint.clone(), shown.clone());
-                    let mut follow =
-                        |walk: Walk| wanted.insert((link.endpoint.id, walk), asked.clone());
                     let peer = node_key(link.endpoint.id);
-                    follow(description(&peer));
-                    follow(slip_walk(&peer));
+                    let mut follow = |walk: Walk, introduction: Option<Introduction>| {
+                        wanted.insert(
+                            (link.endpoint.id, walk),
+                            (link.endpoint.clone(), shown.clone(), introduction),
+                        )
+                    };
+                    follow(description(&peer), None);
+                    let vouched = carried.as_ref().and_then(|(_, principal)| {
+                        vouched_at(&held, &slips, &own, principal, &peer)
+                    });
+                    follow(
+                        slip_walk(&peer),
+                        vouched.and_then(|at| introduce(Says::Vouched { at })),
+                    );
                     if let Some((_, principal)) = &carried {
-                        follow(principal_walk(principal));
+                        follow(principal_walk(principal), None);
                     }
                     for (_, watch) in watches.snapshot() {
                         // NOTE(ts): a node that carries a slip stops asking for
                         // one, so no other linked node can replace it.
-                        if carried.is_none() || watch.walk != awaited {
-                            follow(watch.walk.clone());
+                        match (&carried, watch.walk == awaited) {
+                            (None, true) => {
+                                follow(watch.walk.clone(), introduce(Says::AsksToJoin));
+                            }
+                            (_, false) => {
+                                follow(watch.walk.clone(), None);
+                            }
+                            (Some(_), true) => {}
                         }
                     }
                 }
@@ -710,7 +767,7 @@ impl WalkSupervisor {
     pub fn statuses(&self) -> Result<Vec<WalkSyncStatus>, NodeError> {
         Ok(locked(&self.followers)?
             .iter()
-            .filter(|((peer, walk), ((_, slip), _))| {
+            .filter(|((peer, walk), ((_, slip, _), _))| {
                 let own_list = slip.as_ref().is_some_and(|slip| {
                     is_own_list(walk, &PrincipalId::from(slip.principal.as_str()))
                 });
@@ -730,6 +787,26 @@ impl WalkSupervisor {
         }
         Ok(())
     }
+}
+
+/// Where this journal last wrote the slip this node vouched for `peer` with,
+/// while it stands for `principal`.
+fn vouched_at(
+    held: &NodeHandle,
+    slips: &TypedViewCellMap<Slip>,
+    own: &NodeKey,
+    principal: &PrincipalId,
+    peer: &NodeKey,
+) -> Option<LogPosition> {
+    let slip = slips.get_value(&Arc::<str>::from(peer.as_ref()))?;
+    let ours = slip.acting_for() == Some(principal)
+        && slip.established == (Established::Vouched { by: own.clone() });
+    if !ours {
+        return None;
+    }
+    held.read_entities(|held| last_changed(held, &slip_subject(peer)))
+        .ok()
+        .flatten()
 }
 
 /// Stops the followers nothing asks for any more and starts the missing
@@ -761,7 +838,7 @@ async fn reconcile(
         let follower = replicator.follow_walk(
             asked.0.clone(),
             walk.clone(),
-            asked.1.clone(),
+            (asked.1.clone(), asked.2.clone()),
             Arc::clone(checkpoints),
             retry_interval,
         )?;

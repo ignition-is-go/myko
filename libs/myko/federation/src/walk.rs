@@ -95,12 +95,43 @@ pub struct PresentedSlip {
     pub role: PermissionRole,
 }
 
+/// What a calling node says about itself, and why it calls, with a walk it
+/// asks for.
+///
+/// Nothing signs it, so the node called keeps it as a claim and shows it as
+/// one. It decides nothing a [`WalkGate`] decides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Introduction {
+    /// How to reach the caller, as its transport writes a peer reference.
+    pub reference: String,
+    /// What the caller calls itself, and the machine it runs on.
+    pub name: String,
+    pub hostname: Option<String>,
+    /// What the principal the caller acts for is called, when it acts for one.
+    pub principal_name: Option<String>,
+    pub says: Says,
+}
+
+/// Why a node introduces itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Says {
+    /// It acts for nobody and asks the node it calls to vouch for it.
+    AsksToJoin,
+    /// It wrote the node it calls a slip for the principal its own slip
+    /// names, at `at` in its journal, and waits for that node to ask for it.
+    Vouched { at: LogPosition },
+}
+
 /// Who asks for a walk.
 #[derive(Debug, Clone, Copy)]
 pub struct WalkCaller<'a> {
     /// The calling node, as the transport authenticated it.
     pub node: &'a PrincipalId,
     pub slip: Option<&'a PresentedSlip>,
+    pub introduction: Option<&'a Introduction>,
 }
 
 /// Decides, from what a node holds, whether it serves a walk to a caller.

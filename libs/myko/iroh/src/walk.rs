@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use myko_federation::{PresentedSlip, Walk, WalkBatchPart, WalkBatchRest};
+use myko_federation::{Introduction, PresentedSlip, Walk, WalkBatchPart, WalkBatchRest};
 
 use super::{
     Arc, Connection, Duration, EndpointAddr, EndpointId, IrohReplicationError, IrohReplicator,
@@ -102,6 +102,13 @@ pub fn walk_cursor_key(
     ))
 }
 
+/// The walk a follower asks for, the slip it shows, and what it says.
+type Asked<'a> = (
+    &'a Walk,
+    Option<&'a PresentedSlip>,
+    Option<&'a Introduction>,
+);
+
 /// What a follower holds from its peer, and how much of that is saved.
 struct Progress {
     key: ReplicationCursorKey,
@@ -186,7 +193,7 @@ impl IrohReplicator {
         &self,
         peer: EndpointAddr,
         walk: Walk,
-        slip: Option<PresentedSlip>,
+        (slip, introduction): (Option<PresentedSlip>, Option<Introduction>),
         store: Arc<dyn ReplicationCursorStore>,
         retry_interval: Duration,
     ) -> Result<WalkSync, IrohReplicationError> {
@@ -218,7 +225,7 @@ impl IrohReplicator {
                 let ended = replicator
                     .consume_walk_stream(
                         peer.clone(),
-                        (&walk, slip.as_ref()),
+                        (&walk, slip.as_ref(), introduction.as_ref()),
                         &mut progress,
                         &task_status,
                         &mut stopped,
@@ -252,7 +259,7 @@ impl IrohReplicator {
     async fn open_walk_stream(
         &self,
         peer: EndpointAddr,
-        (walk, slip): (&Walk, Option<&PresentedSlip>),
+        (walk, slip, introduction): Asked<'_>,
         after: Option<LogPosition>,
     ) -> Result<(Connection, RecvStream), IrohReplicationError> {
         let connection = self
@@ -271,6 +278,7 @@ impl IrohReplicator {
                 walk: walk.clone(),
                 after,
                 slip: slip.cloned(),
+                introduction: introduction.cloned(),
             }),
         )
         .await?;
@@ -285,7 +293,7 @@ impl IrohReplicator {
     async fn consume_walk_stream(
         &self,
         peer: EndpointAddr,
-        asked: (&Walk, Option<&PresentedSlip>),
+        asked: Asked<'_>,
         progress: &mut Progress,
         status: &watch::Sender<WalkSyncStatus>,
         stopped: &mut watch::Receiver<()>,
