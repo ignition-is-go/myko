@@ -444,6 +444,7 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
             let whose = match &peer.acts_for {
                 ActsFor::Unknown => String::new(),
                 ActsFor::Me => " · mine".to_owned(),
+                ActsFor::WaitingToAccept => " · mine, waiting to accept".to_owned(),
                 ActsFor::Other { name, .. } => format!(" · {name}"),
             };
             ListItem::new(format!("{}{on} {}{whose}", peer.name, peer.reach))

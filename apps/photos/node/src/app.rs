@@ -19,8 +19,8 @@ use myko_photos_core::{
     ThumbnailBytes, Thumbnails,
 };
 use myko_photos_harness::{
-    Given, JoinRequest, LanDiscoveryStatus, Me, NearbyNode, Network, PermissionRole, PhotoNode,
-    PrincipalId, SlipStanding, WorkError, WorkPace,
+    Given, Heard, JoinAnswer, JoinNotice, JoinRequest, LanDiscoveryStatus, Me, NearbyNode, Network,
+    NoticeAnswer, PermissionRole, PhotoNode, PrincipalId, SlipStanding, WorkError, WorkPace,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -166,6 +166,21 @@ pub struct Snapshot {
     /// Nodes this one could ask to vouch for it, while it acts for nobody: nearby and published
     /// nodes it has not linked, and linked ones that answer and act for someone.
     pub join_offers: Vec<JoinOffer>,
+    /// Nodes that say they vouched for this one, unanswered, while it acts for nobody.
+    pub vouched_for_me: Vec<NoticeRow>,
+    /// Nodes that ask this one to vouch for them, while it acts for someone and has not.
+    pub asking: Vec<NoticeRow>,
+}
+
+/// A node that told this one something about joining. Everything but `short` is its claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeRow {
+    /// What `me join`, `me decline` and `vouch` take for it.
+    pub short: String,
+    pub name: String,
+    pub hostname: Option<String>,
+    /// Whom it says it acts for, by name.
+    pub principal: Option<String>,
 }
 
 /// How far this node is in becoming another node of a principal.
@@ -173,6 +188,9 @@ pub struct Snapshot {
 pub enum Joining {
     #[default]
     NotAsked,
+    /// A node was picked and linked, and this node has not asked it yet: the screen asks the
+    /// person whether this device is the picked node's person's too.
+    Considering(AskedNode),
     Waiting(WaitingOn),
     Joined,
 }
@@ -237,6 +255,16 @@ pub struct OwnNodeRow {
     pub short: String,
     pub which: WhichNode,
     pub standing: SlipStanding,
+    pub membership: Membership,
+}
+
+/// Whether a node with a slip for this principal has taken it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    /// It was vouched for and has not asked for its slip yet. Its own record, which it sends
+    /// only to its principal's nodes, has not arrived.
+    WaitingToAccept,
+    Joined,
 }
 
 /// Whether a listed node is the one showing the list.
@@ -253,6 +281,8 @@ pub enum ActsFor {
     Unknown,
     /// The same principal as this node: nothing needs sharing with it.
     Me,
+    /// This principal vouched for it, and it has not taken the slip yet.
+    WaitingToAccept,
     /// Another principal, by name.
     Other {
         principal: PrincipalId,
@@ -399,7 +429,9 @@ impl Snapshot {
             Count::Nodes => self
                 .nodes
                 .iter()
-                .filter(|node| node.standing == SlipStanding::Held)
+                .filter(|node| {
+                    node.standing == SlipStanding::Held && node.membership == Membership::Joined
+                })
                 .count(),
         }
     }
@@ -610,14 +642,19 @@ impl App {
                     |_| node.key.to_string(),
                     |endpoint| endpoint.fmt_short().to_string(),
                 );
+                let which = if node.key == own {
+                    WhichNode::This
+                } else {
+                    WhichNode::Another
+                };
                 OwnNodeRow {
+                    membership: match (which, &node.name) {
+                        (WhichNode::This, _) | (WhichNode::Another, Some(_)) => Membership::Joined,
+                        (WhichNode::Another, None) => Membership::WaitingToAccept,
+                    },
                     name: node.name.unwrap_or_else(|| short.clone()),
                     short,
-                    which: if node.key == own {
-                        WhichNode::This
-                    } else {
-                        WhichNode::Another
-                    },
+                    which,
                     standing: node.standing,
                 }
             })
@@ -627,7 +664,13 @@ impl App {
     fn acts_for(&self, me: Option<&Me>, endpoint: EndpointId) -> Result<ActsFor, String> {
         Ok(match (self.node.acts_for(endpoint)?, me) {
             (None, _) => ActsFor::Unknown,
-            (Some((principal, _)), Some(me)) if principal == me.principal => ActsFor::Me,
+            (Some((principal, _)), Some(me)) if principal == me.principal => {
+                if self.node.node_record(endpoint)?.is_some() {
+                    ActsFor::Me
+                } else {
+                    ActsFor::WaitingToAccept
+                }
+            }
             (Some((principal, name)), _) => ActsFor::Other { principal, name },
         })
     }
@@ -784,10 +827,11 @@ impl App {
         let joining = self.joining(me.as_ref(), &nearby, &published)?;
         let join_offers = match joining {
             Joining::Joined => Vec::new(),
-            Joining::NotAsked | Joining::Waiting(_) => {
+            Joining::NotAsked | Joining::Considering(_) | Joining::Waiting(_) => {
                 Self::join_offers(&peers, &linked, &nearby, &published)
             }
         };
+        let (vouched_for_me, asking) = self.notices(me.as_ref(), &nodes)?;
         Ok(Snapshot {
             me,
             nodes,
@@ -796,7 +840,43 @@ impl App {
             peers,
             joining,
             join_offers,
+            vouched_for_me,
+            asking,
         })
+    }
+
+    /// The open notices the screen asks about: vouches while this node acts for nobody, and
+    /// asks from nodes this principal has not vouched for while it acts for someone.
+    fn notices(
+        &self,
+        me: Option<&Me>,
+        nodes: &[OwnNodeRow],
+    ) -> Result<(Vec<NoticeRow>, Vec<NoticeRow>), String> {
+        let (mut vouched, mut asking) = (Vec::new(), Vec::new());
+        for notice in self.node.join_notices()? {
+            let endpoint = notice.reference.endpoint().id;
+            let short = endpoint.fmt_short().to_string();
+            let row = NoticeRow {
+                short: short.clone(),
+                name: notice.name.clone(),
+                hostname: notice.hostname.clone(),
+                principal: notice.principal_name.clone(),
+            };
+            match (&notice.heard, notice.answer, me) {
+                (Heard::Vouched { .. }, NoticeAnswer::Open, None) => vouched.push(row),
+                (Heard::AsksToJoin, NoticeAnswer::Open | NoticeAnswer::Accepted, Some(_))
+                    if !nodes
+                        .iter()
+                        .any(|node| node.short == short && node.standing == SlipStanding::Held) =>
+                {
+                    asking.push(row);
+                }
+                _ => {}
+            }
+        }
+        vouched.sort_by(|a, b| a.name.cmp(&b.name));
+        asking.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok((vouched, asking))
     }
 
     fn peer_rows(
@@ -852,24 +932,28 @@ impl App {
         if me.is_some() {
             return Ok(Joining::Joined);
         }
-        if self.node.join_request()? == JoinRequest::NotAsked {
-            return Ok(Joining::NotAsked);
-        }
         let through = *self
             .asked_through
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        Ok(Joining::Waiting(match through {
-            None => WaitingOn::AnyLinked,
-            Some(endpoint) => WaitingOn::Node(AskedNode {
+        let asked = |endpoint: EndpointId| -> Result<AskedNode, String> {
+            Ok(AskedNode {
                 name: published.get(&endpoint).map_or_else(
                     || self.name_of(endpoint, nearby),
                     |device| device.name().to_owned(),
                 ),
                 reach: self.reach(endpoint)?,
                 principal: self.node.acts_for(endpoint)?.map(|(_, name)| name),
-            }),
-        }))
+            })
+        };
+        Ok(match (self.node.join_request()?, through) {
+            (JoinRequest::NotAsked, None) => Joining::NotAsked,
+            (JoinRequest::NotAsked, Some(endpoint)) => Joining::Considering(asked(endpoint)?),
+            (JoinRequest::Asked, None) => Joining::Waiting(WaitingOn::AnyLinked),
+            (JoinRequest::Asked, Some(endpoint)) => {
+                Joining::Waiting(WaitingOn::Node(asked(endpoint)?))
+            }
+        })
     }
 
     /// A linked node that is away, or has not said it acts for anyone, cannot vouch now.
@@ -893,7 +977,13 @@ impl App {
                     model: peer.model.clone(),
                     principal: Some(name.clone()),
                 }),
-                (ActsFor::Other { .. } | ActsFor::Me | ActsFor::Unknown, _) => None,
+                (
+                    ActsFor::Other { .. }
+                    | ActsFor::Me
+                    | ActsFor::WaitingToAccept
+                    | ActsFor::Unknown,
+                    _,
+                ) => None,
             });
         let nearby_offers = nearby
             .iter()
@@ -988,6 +1078,19 @@ impl App {
                 format!("this node acts for {name}")
             }
             Command::MeJoin(through) => self.join(through.as_ref())?,
+            Command::MePick(peer) => self.pick(&peer)?,
+            Command::MeUnpick => {
+                *self
+                    .asked_through
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                describe_joining(&self.snapshot()?.joining)
+            }
+            Command::MeDecline(peer) => {
+                let endpoint = self.endpoint(&peer)?;
+                self.node.answer_notice(endpoint, JoinAnswer::Decline)?;
+                format!("{} was told no", self.peer_name(endpoint))
+            }
             Command::Vouch(peer) => self.vouch(&peer)?,
             Command::Unvouch(peer) => {
                 let endpoint = self.endpoint(&peer)?;
@@ -1042,9 +1145,34 @@ impl App {
                 .asked_through
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
+            if self.notice_from(endpoint)?.is_some() {
+                self.node.answer_notice(endpoint, JoinAnswer::Accept)?;
+            }
         }
         self.node.ask_to_join()?;
         Ok(describe_joining(&self.snapshot()?.joining))
+    }
+
+    /// Links a node and remembers it as the one this node may ask, without asking yet, so the
+    /// screen can first say whose it is.
+    fn pick(&self, peer: &PeerName) -> Result<String, String> {
+        if let Some(me) = self.node.me()? {
+            return Err(format!("this node already acts for {}", me.name));
+        }
+        let endpoint = self.linked_endpoint(peer)?;
+        *self
+            .asked_through
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
+        Ok(describe_joining(&self.snapshot()?.joining))
+    }
+
+    fn notice_from(&self, endpoint: EndpointId) -> Result<Option<Arc<JoinNotice>>, String> {
+        Ok(self
+            .node
+            .join_notices()?
+            .into_iter()
+            .find(|notice| notice.reference.endpoint().id == endpoint))
     }
 
     /// Says a linked node is another of this principal's nodes.
@@ -1053,9 +1181,9 @@ impl App {
         // node's record comes back only once it is one of them.
         let endpoint = self.linked_endpoint(peer)?;
         self.node.vouch(endpoint)?;
+        let name = self.peer_name(endpoint);
         Ok(format!(
-            "vouched for {}: it acts for you once it runs `me join`",
-            self.peer_name(endpoint)
+            "{name} can now be one of your devices. It shows as waiting until someone accepts on {name}"
         ))
     }
 
@@ -1075,7 +1203,10 @@ impl App {
                     {
                         Some((principal, name))
                     }
-                    ActsFor::Other { .. } | ActsFor::Me | ActsFor::Unknown => None,
+                    ActsFor::Other { .. }
+                    | ActsFor::Me
+                    | ActsFor::WaitingToAccept
+                    | ActsFor::Unknown => None,
                 }))
         };
         if let PeerName::Endpoint(text) = peer
@@ -1090,7 +1221,7 @@ impl App {
         loop {
             match self.acts_for(me.as_ref(), endpoint)? {
                 ActsFor::Other { principal, name } => return Ok((principal, name)),
-                ActsFor::Me => {
+                ActsFor::Me | ActsFor::WaitingToAccept => {
                     return Err(format!(
                         "{} is one of your own nodes, which need no sharing",
                         self.peer_name(endpoint)
@@ -1231,6 +1362,16 @@ impl App {
                 found
                     .entry(descriptor.endpoint.id)
                     .or_insert(Place::Unlinked(descriptor));
+            }
+        }
+        // NOTE(ts): a device that only spoke to this one is named last, so it never makes a name
+        // the person already uses ambiguous.
+        if found.is_empty() {
+            for notice in self.node.join_notices()? {
+                let descriptor = notice.reference.clone().into_descriptor();
+                if called(&notice.name, descriptor.endpoint.id) {
+                    found.insert(descriptor.endpoint.id, Place::Unlinked(descriptor));
+                }
             }
         }
         let count = found.len();
@@ -1494,7 +1635,19 @@ fn describe(snapshot: &Snapshot) -> String {
 
 fn describe_who(snapshot: &Snapshot) -> String {
     let Some(me) = &snapshot.me else {
-        return describe_joining(&snapshot.joining);
+        let words = snapshot.vouched_for_me.iter().map(|word| {
+            format!(
+                "{} says this device belongs to {}: `me join {}` says yes, `me decline {}` says no",
+                word.name,
+                word.principal.as_deref().unwrap_or("its owner"),
+                word.short,
+                word.short
+            )
+        });
+        return std::iter::once(describe_joining(&snapshot.joining))
+            .chain(words)
+            .collect::<Vec<_>>()
+            .join("; ");
     };
     let nodes: Vec<String> = snapshot
         .nodes
@@ -1508,9 +1661,10 @@ fn describe_who(snapshot: &Snapshot) -> String {
                     WhichNode::This => " (this node)",
                     WhichNode::Another => "",
                 },
-                match node.standing {
-                    SlipStanding::Held => "",
-                    SlipStanding::Removed => " (removed)",
+                match (node.standing, node.membership) {
+                    (SlipStanding::Held, Membership::Joined) => "",
+                    (SlipStanding::Held, Membership::WaitingToAccept) => " (waiting to accept)",
+                    (SlipStanding::Removed, _) => " (removed)",
                 }
             )
         })
@@ -1529,6 +1683,15 @@ fn describe_joining(joining: &Joining) -> String {
                               `me join <peer>` asks a node that acts for you to vouch"
             .to_owned(),
         Joining::Joined => "this node has joined".to_owned(),
+        Joining::Considering(asked) => asked.principal.as_ref().map_or_else(
+            || format!("{} is not set up for anyone yet", asked.name),
+            |principal| {
+                format!(
+                    "{} belongs to {principal}: `me join {}` says this device is {principal}'s too",
+                    asked.name, asked.name
+                )
+            },
+        ),
         Joining::Waiting(WaitingOn::AnyLinked) => "asked every linked node: waiting for one \
                                                    that acts for you to vouch for this node"
             .to_owned(),

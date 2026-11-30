@@ -9,8 +9,8 @@ use std::{
 
 use myko_photos::{
     app::{
-        ActsFor, AlbumOwner, App, Contact, Joining, Keeping, MeshDir, Reach, Reply, WaitingOn,
-        Watching, WhichNode,
+        ActsFor, AlbumOwner, App, Contact, Joining, Keeping, Membership, MeshDir, NoticeRow, Reach,
+        Reply, WaitingOn, Watching, WhichNode,
     },
     command::{Command, PeerName, PhotoSource},
 };
@@ -91,6 +91,8 @@ pub enum PeerWhose {
     Unknown,
     /// The same principal as the phone: nothing needs sharing with it.
     Mine,
+    /// The phone's principal vouched for it, and it has not accepted yet.
+    WaitingToAccept,
     /// Another principal, by name.
     Other { name: String },
 }
@@ -100,6 +102,7 @@ impl From<ActsFor> for PeerWhose {
         match acts_for {
             ActsFor::Unknown => Self::Unknown,
             ActsFor::Me => Self::Mine,
+            ActsFor::WaitingToAccept => Self::WaitingToAccept,
             ActsFor::Other { name, .. } => Self::Other { name },
         }
     }
@@ -118,7 +121,13 @@ pub enum PeerContact {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum JoinState {
     NotAsked,
-    Waiting { on: JoinWaitingOn },
+    /// A device was picked and has not been asked yet: the screen asks whose this one is.
+    Considering {
+        node: PickedNode,
+    },
+    Waiting {
+        on: JoinWaitingOn,
+    },
     Joined,
 }
 
@@ -135,10 +144,26 @@ pub enum JoinWaitingOn {
     },
 }
 
+/// The device picked on the first screen.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PickedNode {
+    pub name: String,
+    pub reach: PeerReach,
+    /// Whom it acts for, by name, once it has said.
+    pub principal: Option<String>,
+}
+
 impl From<Joining> for JoinState {
     fn from(joining: Joining) -> Self {
         match joining {
             Joining::NotAsked => Self::NotAsked,
+            Joining::Considering(asked) => Self::Considering {
+                node: PickedNode {
+                    name: asked.name,
+                    reach: asked.reach.into(),
+                    principal: asked.principal,
+                },
+            },
             Joining::Joined => Self::Joined,
             Joining::Waiting(WaitingOn::AnyLinked) => Self::Waiting {
                 on: JoinWaitingOn::AnyLinkedNode,
@@ -166,6 +191,17 @@ pub struct JoinOfferView {
     pub principal: Option<String>,
 }
 
+impl From<NoticeRow> for NoticeView {
+    fn from(row: NoticeRow) -> Self {
+        Self {
+            peer: row.short,
+            name: row.name,
+            hostname: row.hostname,
+            principal: row.principal,
+        }
+    }
+}
+
 /// The principal the phone acts for.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MeView {
@@ -178,6 +214,25 @@ pub struct MeView {
 pub enum OwnNodeWhich {
     ThisNode,
     Another,
+}
+
+/// Whether a listed node has taken the slip its principal wrote for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OwnNodeMembership {
+    /// Vouched for; it has not accepted on that device yet, so it is not counted.
+    WaitingToAccept,
+    Joined,
+}
+
+/// A device that told the phone something about joining. All but `peer` is its own claim.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct NoticeView {
+    /// What `accept_vouch`, `decline_vouch` and `vouch` take for it.
+    pub peer: String,
+    pub name: String,
+    pub hostname: Option<String>,
+    /// Whom it says it acts for, by name.
+    pub principal: Option<String>,
 }
 
 /// Whether a listed node still acts for the principal.
@@ -194,6 +249,7 @@ pub struct OwnNodeView {
     pub short_id: String,
     pub which: OwnNodeWhich,
     pub standing: OwnNodeStanding,
+    pub membership: OwnNodeMembership,
 }
 
 /// How the phone node listens; mirrors the desktop `--network` flag.
@@ -406,6 +462,10 @@ pub struct PhoneSnapshot {
     pub joining: JoinState,
     /// Nodes the phone could ask to vouch for it, while it acts for nobody.
     pub join_offers: Vec<JoinOfferView>,
+    /// Devices that say the phone is their person's, unanswered, while it acts for nobody.
+    pub vouched_for_me: Vec<NoticeView>,
+    /// Devices that ask to be the phone's person's, while it acts for someone.
+    pub asking: Vec<NoticeView>,
     /// Devices with a `.peer` file in the mesh dir, linked or not.
     pub published: Vec<String>,
     pub current_album: Option<String>,
@@ -512,6 +572,10 @@ impl PhoneNode {
                             SlipStanding::Held => OwnNodeStanding::Acting,
                             SlipStanding::Removed => OwnNodeStanding::Removed,
                         },
+                        membership: match node.membership {
+                            Membership::WaitingToAccept => OwnNodeMembership::WaitingToAccept,
+                            Membership::Joined => OwnNodeMembership::Joined,
+                        },
                     })
                     .collect(),
                 albums: snapshot.albums.into_iter().map(AlbumView::from).collect(),
@@ -555,6 +619,12 @@ impl PhoneNode {
                         principal: offer.principal,
                     })
                     .collect(),
+                vouched_for_me: snapshot
+                    .vouched_for_me
+                    .into_iter()
+                    .map(NoticeView::from)
+                    .collect(),
+                asking: snapshot.asking.into_iter().map(NoticeView::from).collect(),
                 published: app
                     .published_peers()
                     .into_iter()
@@ -650,6 +720,52 @@ impl PhoneNode {
     /// Returns an error if the phone already acts for a principal or the place is unknown.
     pub fn join_through(&self, place: &str) -> Result<String, PhotosError> {
         self.run_command(Command::MeJoin(Some(place.parse::<PeerName>()?)))
+    }
+
+    /// Links a device and learns whom it acts for, without asking it anything yet. The
+    /// snapshot's `joining` is then `Considering` it; `join_through` asks, `unpick` forgets it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone already acts for a principal or the place is unknown.
+    pub fn pick(&self, place: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::MePick(place.parse::<PeerName>()?))
+    }
+
+    /// Asks the picked device to confirm the phone is its person's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone already acts for a principal.
+    pub fn ask_picked(&self) -> Result<String, PhotosError> {
+        self.run_command(Command::MeJoin(None))
+    }
+
+    /// Forgets the picked device.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is closed.
+    pub fn unpick(&self) -> Result<String, PhotosError> {
+        self.run_command(Command::MeUnpick)
+    }
+
+    /// Accepts a device's word that the phone is its person's: links it and asks for the slip.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the phone already acts for a principal or no such device spoke.
+    pub fn accept_vouch(&self, peer: &str) -> Result<String, PhotosError> {
+        self.join_through(peer)
+    }
+
+    /// Says no to a device that says the phone is its person's, until it says so again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no such device spoke.
+    pub fn decline_vouch(&self, peer: &str) -> Result<String, PhotosError> {
+        self.run_command(Command::MeDecline(peer.parse::<PeerName>()?))
     }
 
     /// Says a linked peer is another node of the principal the phone acts for.
@@ -992,6 +1108,7 @@ mod tests {
                 on: JoinWaitingOn::AnyLinkedNode,
             }
             | JoinState::NotAsked
+            | JoinState::Considering { .. }
             | JoinState::Joined => None,
         }
     }
@@ -1278,6 +1395,168 @@ mod tests {
                 if message.starts_with("2 peers are called ipad")),
             || format!("{ambiguous:?}"),
         )?;
+        Ok(())
+    }
+
+    fn membership_of(
+        node: &PhoneNode,
+        name: &str,
+    ) -> Result<Option<OwnNodeMembership>, PhotosError> {
+        Ok(node
+            .snapshot()?
+            .nodes
+            .into_iter()
+            .find(|row| row.name == name || row.short_id == name)
+            .map(|row| row.membership))
+    }
+
+    fn joined_count(node: &PhoneNode) -> Result<usize, PhotosError> {
+        Ok(node
+            .snapshot()?
+            .nodes
+            .iter()
+            .filter(|row| row.membership == OwnNodeMembership::Joined)
+            .count())
+    }
+
+    /// The desktop says the iPad is Trevor's before the iPad has linked anything. The desktop
+    /// lists it as waiting to accept and does not count it; the iPad shows the desktop's word
+    /// and, once accepted, is Trevor's, and the desktop counts it.
+    #[test]
+    fn the_desktop_vouches_first_and_the_ipad_accepts_from_the_prompt() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Loopback)?;
+        let ipad = open_in(dir.path(), "iPad", NetworkMode::Loopback)?;
+        desktop.start_principal("Trevor")?;
+        desktop.vouch(&ipad.address()?)?;
+        let ipad_short = desktop
+            .snapshot()?
+            .peers
+            .first()
+            .map(|peer| peer.short_id.clone())
+            .ok_or_else(|| "the desktop links the iPad".to_owned())?;
+        let waiting = desktop.snapshot()?;
+        ensure(
+            membership_of(&desktop, &ipad_short)? == Some(OwnNodeMembership::WaitingToAccept),
+            || format!("the desktop lists the iPad as waiting: {:?}", waiting.nodes),
+        )?;
+        ensure(joined_count(&desktop)? == 1, || {
+            "a device that has not accepted is not counted".to_owned()
+        })?;
+        ensure(
+            waiting.peers.first().map(|peer| &peer.whose) == Some(&PeerWhose::WaitingToAccept),
+            || format!("{:?}", waiting.peers),
+        )?;
+
+        eventually("the iPad shows the desktop's word", || {
+            Ok(!ipad.snapshot()?.vouched_for_me.is_empty())
+        })?;
+        let prompt = ipad.snapshot()?;
+        let word = prompt
+            .vouched_for_me
+            .first()
+            .cloned()
+            .ok_or_else(|| "no prompt".to_owned())?;
+        ensure(
+            word.name == "home-box" && word.principal.as_deref() == Some("Trevor"),
+            || format!("{word:?}"),
+        )?;
+        ensure(prompt.me.is_none(), || "a prompt is not a yes".to_owned())?;
+
+        ipad.accept_vouch(&word.peer)?;
+        eventually("the iPad is Trevor's", || {
+            Ok(ipad.snapshot()?.me.is_some_and(|me| me.name == "Trevor"))
+        })?;
+        eventually("the desktop counts the iPad", || {
+            Ok(
+                membership_of(&desktop, "iPad")? == Some(OwnNodeMembership::Joined)
+                    && joined_count(&desktop)? == 2,
+            )
+        })?;
+        ensure(ipad.snapshot()?.vouched_for_me.is_empty(), || {
+            "the prompt is gone once answered".to_owned()
+        })?;
+        ipad.close()?;
+        desktop.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn saying_no_leaves_the_ipad_nobodys_and_the_desktop_waiting() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Loopback)?;
+        let ipad = open_in(dir.path(), "iPad", NetworkMode::Loopback)?;
+        desktop.start_principal("Trevor")?;
+        desktop.vouch(&ipad.address()?)?;
+        eventually("the iPad shows the desktop's word", || {
+            Ok(!ipad.snapshot()?.vouched_for_me.is_empty())
+        })?;
+        let peer = ipad
+            .snapshot()?
+            .vouched_for_me
+            .first()
+            .map(|word| word.peer.clone())
+            .ok_or_else(|| "no prompt".to_owned())?;
+        ipad.decline_vouch(&peer)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let after = ipad.snapshot()?;
+        ensure(
+            after.vouched_for_me.is_empty() && after.me.is_none(),
+            || format!("{after:?}"),
+        )?;
+        ensure(joined_count(&desktop)? == 1, || {
+            "the desktop still does not count the iPad".to_owned()
+        })?;
+        ipad.close()?;
+        desktop.close()?;
+        Ok(())
+    }
+
+    /// The iPad picks the desktop, sees whose it is, says yes, and the desktop sees it asking.
+    #[test]
+    fn the_ipad_asks_first_and_the_desktop_sees_it_asking() -> Result<(), PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let desktop = open_in(dir.path(), "home-box", NetworkMode::Loopback)?;
+        let ipad = open_in(dir.path(), "iPad", NetworkMode::Loopback)?;
+        desktop.start_principal("Trevor")?;
+        ipad.pick(&desktop.address()?)?;
+        eventually("the iPad learns whose the desktop is", || {
+            Ok(matches!(ipad.snapshot()?.joining,
+                JoinState::Considering { node: PickedNode { principal: Some(ref name), .. } } if name == "Trevor"))
+        })?;
+        ensure(desktop.snapshot()?.asking.is_empty(), || {
+            "picking asks nothing yet".to_owned()
+        })?;
+        ipad.ask_picked()?;
+        ensure(waiting_on(&ipad.snapshot()?.joining).is_some(), || {
+            "after yes the iPad waits on the picked desktop".to_owned()
+        })?;
+        eventually("the desktop sees the iPad asking", || {
+            Ok(desktop
+                .snapshot()?
+                .asking
+                .iter()
+                .any(|asker| asker.name == "iPad"))
+        })?;
+        let asker = desktop
+            .snapshot()?
+            .asking
+            .first()
+            .map(|asker| asker.peer.clone())
+            .ok_or_else(|| "no asker".to_owned())?;
+        desktop.vouch(&asker)?;
+        eventually("the iPad is Trevor's", || {
+            Ok(ipad.snapshot()?.me.is_some_and(|me| me.name == "Trevor"))
+        })?;
+        eventually(
+            "the desktop counts it and no longer shows it asking",
+            || {
+                let seen = desktop.snapshot()?;
+                Ok(seen.asking.is_empty() && joined_count(&desktop)? == 2)
+            },
+        )?;
+        ipad.close()?;
+        desktop.close()?;
         Ok(())
     }
 

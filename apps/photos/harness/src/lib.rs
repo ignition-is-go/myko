@@ -29,12 +29,14 @@ use myko_federation::{
     entry::EntityRef,
 };
 use myko_node::{
-    Adopt, ConfigureLanDiscovery, CreatePrincipal, EndpointId, EntityGrant, Grant, LanPresence,
-    Link, NativeNodeDescriptor, NearbyNodesView, NodeProfile, NodeRuntime, RemoveGrant, RemoveSlip,
-    RenameNode, Standing, Unlink, Unwatch, Vouch, WalkSyncStatus, Watch, WatchedWalk, WorkTally,
-    node_key, peer_id, slip_walk,
+    Adopt, AnswerJoinNotice, ConfigureLanDiscovery, CreatePrincipal, EndpointId, EntityGrant,
+    Grant, LanPresence, Link, NativeNodeDescriptor, NearbyNodesView, NodeProfile, NodeRuntime,
+    RemoveGrant, RemoveSlip, RenameNode, Standing, Unlink, Unwatch, Vouch, WalkSyncStatus, Watch,
+    WatchedWalk, WorkTally, node_key, peer_id, slip_walk,
 };
-pub use myko_node::{LanDiscoveryStatus, WorkError, WorkPace};
+pub use myko_node::{
+    Heard, JoinAnswer, JoinNotice, LanDiscoveryStatus, NoticeAnswer, WorkError, WorkPace,
+};
 pub use myko_photos_core as core;
 use myko_photos_core::{
     AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, OriginalParts, OriginalsComplete, Photo,
@@ -344,6 +346,36 @@ impl PhotoNode {
             role: PermissionRole::Full,
         })
         .map(drop)
+    }
+
+    /// What callers told this node about joining: nodes that vouched for it, and nodes that
+    /// ask this one to vouch for them. Each is a claim nobody signed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's entities cannot be read.
+    pub fn join_notices(&self) -> Result<Vec<Arc<JoinNotice>>, String> {
+        Ok(self
+            .node
+            .node()
+            .entities::<JoinNotice>()
+            .map_err(|error| error.to_string())?
+            .snapshot()
+            .into_iter()
+            .map(|(_, notice)| notice)
+            .collect())
+    }
+
+    /// Answers a notice: accepting links its node and, for a vouch, asks for the slip.
+    ///
+    /// # Errors
+    ///
+    /// Returns the command error.
+    pub fn answer_notice(&self, node: EndpointId, answer: JoinAnswer) -> Result<(), String> {
+        self.run(AnswerJoinNotice {
+            node: node_key(node),
+            answer,
+        })
     }
 
     /// Removes a node from the principal this one acts for.

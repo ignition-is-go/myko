@@ -46,6 +46,12 @@ pub enum Command {
     /// Asks to be vouched for by a node that already acts for a principal, linking it first
     /// when one is named.
     MeJoin(Option<PeerName>),
+    /// Links a node this one may ask to vouch for it, and shows whom it acts for, without asking.
+    MePick(PeerName),
+    /// Forgets the picked node.
+    MeUnpick,
+    /// Says no to a node that vouched for this one, until it vouches again.
+    MeDecline(PeerName),
     /// Says a linked node is another node of the principal this node acts for.
     Vouch(PeerName),
     /// Removes a node from the principal this node acts for.
@@ -148,7 +154,7 @@ pub enum Count {
     Nodes,
 }
 
-pub const HELP: &str = "commands: me new <name> | me join [<peer>] | vouch <peer> | unvouch <peer> | who | \
+pub const HELP: &str = "commands: me new <name> | me join [<peer>] | me pick [<peer>] | me decline <peer> | vouch <peer> | unvouch <peer> | who | \
                         album new <title> | album use <id> | add <path>|next | caption <photo-id> <text> | \
                         favorite <photo-id> on|off | link <device|address|n> | unlink <peer> | watch <album-id> | \
                         unwatch <album-id> | share <album-id> <peer|principal> watch|change | \
@@ -164,6 +170,25 @@ fn parse_role(word: Option<&str>) -> Result<PermissionRole, String> {
 }
 
 impl Command {
+    fn parse_me(rest: &str) -> Result<Self, String> {
+        Ok(match rest.split_once(' ').unwrap_or((rest, "")) {
+            ("new", name) if !name.trim().is_empty() => Self::MeNew {
+                name: name.trim().to_owned(),
+            },
+            ("join", "") => Self::MeJoin(None),
+            ("join", peer) => Self::MeJoin(Some(peer.parse()?)),
+            ("pick", "") => Self::MeUnpick,
+            ("pick", peer) => Self::MePick(peer.parse()?),
+            ("decline", peer) if !peer.trim().is_empty() => Self::MeDecline(peer.parse()?),
+            _ => {
+                return Err(
+                        "usage: me new <name> | me join [<peer>] | me pick [<peer>] | me decline <peer>"
+                            .to_owned(),
+                    );
+            }
+        })
+    }
+
     /// Parses one headless line.
     ///
     /// # Errors
@@ -228,14 +253,7 @@ impl Command {
                     peer: args.next().ok_or(usage)?.parse()?,
                 }
             }
-            "me" => match rest.split_once(' ').unwrap_or((rest, "")) {
-                ("new", name) if !name.trim().is_empty() => Self::MeNew {
-                    name: name.trim().to_owned(),
-                },
-                ("join", "") => Self::MeJoin(None),
-                ("join", peer) => Self::MeJoin(Some(peer.parse()?)),
-                _ => return Err("usage: me new <name> | me join [<peer>]".to_owned()),
-            },
+            "me" => Self::parse_me(rest)?,
             "vouch" => Self::Vouch(rest.parse()?),
             "unvouch" => Self::Unvouch(rest.parse()?),
             "who" => Self::Who,
