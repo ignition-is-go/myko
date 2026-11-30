@@ -16,7 +16,7 @@ use myko_gpui::{
     fine_query_list_from_store_with_key, live_query, live_query_store, live_view_store,
     observe_crud_store, observe_remote, provide_myko,
 };
-use myko_photos_core::{
+use myko_photo_fixtures::{
     AddPhoto, Album, CreateAlbum, DeleteAlbum, DeleteAlbumResult, DeletePhoto, DeletePhotoResult,
     Favorite, GetAllAlbums, GetPhotosWithAlbum, Photo, PhotoWithAlbum, SetCaption, SetFavorite,
 };

@@ -9,7 +9,7 @@ use myko::{
     myko_saga,
     saga::{SagaCommand, SagaContext, SagaHandler},
 };
-use myko_photos_core::{Album, AlbumId};
+use myko_photo_fixtures::{Album, AlbumId};
 use myko_server::{MykoServer, NullPersister};
 
 static OBSERVED: LazyLock<(flume::Sender<String>, flume::Receiver<String>)> =

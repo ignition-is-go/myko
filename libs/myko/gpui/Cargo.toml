@@ -23,7 +23,7 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 uuid.workspace = true
 
 [dev-dependencies]
-myko-photos-core = { path = "../../../apps/photos/core" }
+myko-photo-fixtures = { path = "../photo-fixtures" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

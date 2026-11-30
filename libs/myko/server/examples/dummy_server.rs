@@ -9,7 +9,7 @@
 use std::{env, net::SocketAddr, sync::Arc};
 
 use myko::tracing;
-use myko_photos_core::{Album, AlbumId, Favorite, Photo, PhotoId};
+use myko_photo_fixtures::{Album, AlbumId, Favorite, Photo, PhotoId};
 use myko_server::{MykoServer, NullPersister, peer_registry::PeerRegistryConfig};
 
 #[tokio::main]

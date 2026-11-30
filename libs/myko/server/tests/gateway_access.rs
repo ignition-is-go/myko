@@ -11,7 +11,7 @@ use myko::{
     server::{PersistError, Persister},
     wire::{MEvent, MEventType, MykoMessage, command::WrappedCommand},
 };
-use myko_photos_core::{AlbumId, Favorite, GetAllPhotos, Photo, PhotoId};
+use myko_photo_fixtures::{AlbumId, Favorite, GetAllPhotos, Photo, PhotoId};
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_access};
 use tokio::{
     net::{TcpListener, TcpStream},

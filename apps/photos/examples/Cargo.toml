@@ -12,4 +12,4 @@ workspace = true
 [dependencies]
 leptos = { version = "0.8" }
 myko-leptos.workspace = true
-myko-photos-core = { path = "../core" }
+myko-photo-fixtures = { path = "../../../libs/myko/photo-fixtures" }

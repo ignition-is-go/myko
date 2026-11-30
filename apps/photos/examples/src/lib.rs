@@ -1,7 +1,7 @@
 //! A Leptos client over the photo library.
 
 use leptos::prelude::*;
-use myko_photos_core::{AlbumId, GetAllPhotos};
+use myko_photo_fixtures::{AlbumId, GetAllPhotos};
 use myko_leptos::{live_query, provide_myko};
 
 /// Lists the photos in one album and keeps the list current.

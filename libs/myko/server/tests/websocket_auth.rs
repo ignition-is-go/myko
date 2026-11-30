@@ -10,7 +10,7 @@ use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer, Credentials,
     MykoAuthProvider, Principal, PrincipalKind,
 };
-use myko_photos_core::{AlbumId, Favorite, Photo, PhotoId};
+use myko_photo_fixtures::{AlbumId, Favorite, Photo, PhotoId};
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
 use std::{
     sync::{
@@ -571,7 +571,7 @@ async fn live_permission_edits_stop_pre_encoded_report_frames() -> TestResult {
         &MykoMessage::Report(myko::wire::WrappedReport {
             // NOTE(ts): generated item reports live in their item's service namespace.
             service_id: Some(
-                <myko_photos_core::Photo as myko::MykoItem>::SERVICE_ID.into(),
+                <myko_photo_fixtures::Photo as myko::MykoItem>::SERVICE_ID.into(),
             ),
             report: serde_json::json!({"tx": "count"}),
             report_id: "CountAllPhotos".into(),

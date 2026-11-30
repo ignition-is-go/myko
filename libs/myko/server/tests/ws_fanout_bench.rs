@@ -44,7 +44,7 @@ use myko::{
     report::{ReportContext, ReportHandler},
     wire::{MykoMessage, command::WrappedCommand},
 };
-use myko_photos_core::{Album, AlbumId, Favorite, GetPhotosByIds, Photo, PhotoId};
+use myko_photo_fixtures::{Album, AlbumId, Favorite, GetPhotosByIds, Photo, PhotoId};
 use myko_server::{MykoServer, NullPersister, router::route_connection};
 use serde_json::json;
 use tokio::net::TcpListener;
