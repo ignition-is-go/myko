@@ -17,7 +17,7 @@ use myko::{
     AnchorOf, ApplicationHost, CommandHandler, MykoCommand, MykoCommandContract, RowOf, Work,
     WorkRow, view::TypedViewCellMap,
 };
-use myko_federation::{Candidate, Node as FederationNode, entry::EntityRef};
+use myko_federation::{Candidate, NodeHandle, entry::EntityRef};
 use myko_items::MykoItem;
 use tokio::{
     sync::{mpsc, watch},
@@ -47,7 +47,7 @@ impl WorkError {
 
 /// What the work for one item may read: the entities this node holds.
 pub struct WorkContext<'a> {
-    node: &'a FederationNode,
+    node: &'a NodeHandle,
     resource: &'a str,
 }
 
@@ -71,7 +71,7 @@ impl WorkContext<'_> {
 
     /// The node doing the work, for reads [`Self::get`] does not cover.
     #[must_use]
-    pub const fn node(&self) -> &FederationNode {
+    pub const fn node(&self) -> &NodeHandle {
         self.node
     }
 }
@@ -140,7 +140,7 @@ impl WorkRunner {
 
 /// What every attempt at one kind of work needs.
 struct Shop<W: Work, C, F> {
-    node: FederationNode,
+    node: NodeHandle,
     application: ApplicationHost,
     list: TypedViewCellMap<RowOf<W>>,
     work: F,
@@ -246,7 +246,7 @@ fn holder(claim: &WorkClaim) -> Holder {
 /// Starts doing work of type `W` on a node, at `pace`, with `work` making the
 /// command that saves each item's result.
 pub fn start<W, C, F>(
-    node: &FederationNode,
+    node: &NodeHandle,
     application: &ApplicationHost,
     pace: WorkPace,
     work: F,

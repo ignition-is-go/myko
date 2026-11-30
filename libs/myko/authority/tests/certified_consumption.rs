@@ -14,8 +14,8 @@ use myko_federation::{
     AccessAttempt, AccessOperation, AccessTarget, AuthorityConstraints, AuthorityGrant,
     AuthorityGrantId, AuthorityLeaseRequest, AuthorityPresentation, AuthorityRealmId,
     AuthorizationDecision, AuthorizationPhase, CommandId, EventEnvelope, FederationPermission,
-    Node, NodeEvent, Principal, PrincipalId, PrincipalKind, ScopeId, ScopeSelection, ScopeTopology,
-    ServiceId,
+    NodeEvent, NodeHandle, Principal, PrincipalId, PrincipalKind, ScopeId, ScopeSelection,
+    ScopeTopology, ServiceId,
     control_quorum::{ControlBallot, ControlEpochId, ControlHead, ControlValue, ControllerId},
 };
 use myko_redb::RedbJournal;
@@ -45,14 +45,14 @@ fn anchor() -> Result<AuthorityAnchor, String> {
     )
 }
 
-fn ingest(node: &Node, events: &[EventEnvelope]) -> TestResult {
+fn ingest(node: &NodeHandle, events: &[EventEnvelope]) -> TestResult {
     for event in events {
         node.ingest(event.clone())?;
     }
     Ok(())
 }
 
-fn synchronize(a: &Node, b: &Node) -> TestResult {
+fn synchronize(a: &NodeHandle, b: &NodeHandle) -> TestResult {
     let a_events = a.events_after(None)?;
     let b_events = b.events_after(None)?;
     ingest(a, &b_events)?;
@@ -60,8 +60,8 @@ fn synchronize(a: &Node, b: &Node) -> TestResult {
 }
 
 fn choose(
-    a_node: &Node,
-    b_node: &Node,
+    a_node: &NodeHandle,
+    b_node: &NodeHandle,
     predecessor: ControlHead,
     value: &ControlValue,
 ) -> Result<ControlHead, Box<dyn Error>> {
@@ -92,7 +92,7 @@ fn choose(
     Ok(chosen)
 }
 
-fn authority_events(node: &Node) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
+fn authority_events(node: &NodeHandle) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
     Ok(node
         .events_after(None)?
         .into_iter()
@@ -394,8 +394,8 @@ fn fixed_time() -> Result<DateTime<Utc>, Box<dyn Error>> {
 
 fn chosen_permit(
     fixture: &Fixture,
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     lease: Option<AuthorityLeaseRequest>,
 ) -> Result<(ControlHead, AuthorityDecisionRoot, AccessAttempt), Box<dyn Error>> {
     let request_id = CommandId::new();

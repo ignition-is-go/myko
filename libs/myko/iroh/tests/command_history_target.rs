@@ -2,8 +2,9 @@ use std::error::Error;
 
 use myko_federation::{
     AuthorityPresentation, BatchId, ChangeBatch, CommandHistoryTarget, CommandId, CommandRequest,
-    CommandSnapshot, EventId, EventJournal, LogPosition, Node, NodeError, NodeId, PrincipalId,
-    ScopeId, ScopeSelection, SelectedHistoryManifest, SelectedHistorySnapshot, ServiceId,
+    CommandSnapshot, EventId, EventJournal, LogPosition, NodeError, NodeHandle, NodeId,
+    PrincipalId, ScopeId, ScopeSelection, SelectedHistoryManifest, SelectedHistorySnapshot,
+    ServiceId,
 };
 use myko_iroh::{
     EndpointAddr, NativeNodeDescriptor, RetainedHistorySignatureError, SecretKey,
@@ -13,7 +14,7 @@ use myko_redb::RedbJournal;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn commit(node: &Node, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error>> {
+fn commit(node: &NodeHandle, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error>> {
     let principal = PrincipalId::new("test:iroh-command-history");
     let request = CommandRequest {
         id: CommandId::new(),
@@ -43,7 +44,7 @@ fn commit(node: &Node, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error
     )?)
 }
 
-fn manifest(node: &Node, scope: &ScopeId) -> Result<SelectedHistoryManifest, Box<dyn Error>> {
+fn manifest(node: &NodeHandle, scope: &ScopeId) -> Result<SelectedHistoryManifest, Box<dyn Error>> {
     Ok(SelectedHistorySnapshot::current(node)?
         .retained_manifest(&ScopeSelection::Exact(scope.clone()))?)
 }
@@ -52,7 +53,7 @@ fn manifest(node: &Node, scope: &ScopeId) -> Result<SelectedHistoryManifest, Box
 fn signed_command_history_target_records_once_and_reopens() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("holder.redb");
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope = ScopeId::new("records:signed-target");
     let command = commit(&source, &scope)?;
     // This fixture identifies the expected assertion; it establishes no obligation policy.

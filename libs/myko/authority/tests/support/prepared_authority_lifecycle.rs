@@ -39,7 +39,7 @@ impl myko::CommandHandler for LifecycleCommand {
     }
 }
 
-fn host(node: &Node) -> Result<ApplicationHost, String> {
+fn host(node: &NodeHandle) -> Result<ApplicationHost, String> {
     ApplicationHost::new(
         node.clone(),
         MykoApplication::builder()
@@ -69,7 +69,7 @@ impl ScopedRetainedEvidenceEndpoint for HeldEvidence {
     }
 }
 
-async fn wait_committed(node: &Node, command_id: CommandId) -> TestResult {
+async fn wait_committed(node: &NodeHandle, command_id: CommandId) -> TestResult {
     tokio::time::timeout(StdDuration::from_secs(30), async {
         loop {
             if node
@@ -179,8 +179,8 @@ async fn installed_runtime_joins_inflight_coordination_and_recovers_item_effect_
 
 #[test]
 fn installation_without_an_executor_does_not_replace_the_existing_policy() -> TestResult {
-    let a = Node::in_memory();
-    let b = Node::in_memory();
+    let a = NodeHandle::in_memory();
+    let b = NodeHandle::in_memory();
     let application = host(&a)?.with_access_policy(Arc::new(AllowAllAccessPolicy))?;
     let retained = application.clone();
     if PreparedAuthorityRuntime::install(

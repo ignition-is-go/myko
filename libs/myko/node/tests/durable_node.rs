@@ -10,7 +10,7 @@ use myko_federation::{
     AccessAttempt, AccessOperation, AccessPolicy, AllowAllAccessPolicy, AuthorityPresentation,
     AuthorityUnavailable, AuthorizationDecision, BatchId, ChangeBatch, CommandClient as _,
     CommandId, CommandRequest, CommandState, CommandWatchingClient as _, DelegationId, MykoService,
-    Node as FederationNode, NodeId, Principal, PrincipalId, ProvenanceHop, ProvenanceOperation,
+    NodeHandle, NodeId, Principal, PrincipalId, ProvenanceHop, ProvenanceOperation,
     ReplicationSelection, ScopeId, ServiceId, SubscriptionLiveness,
 };
 use myko_iroh::{IrohReplicator, SecretKey, endpoint_principal_id};
@@ -146,7 +146,7 @@ fn routed_command_client(
         })
 }
 
-fn commit_test_command(node: &FederationNode, command_type: &str) -> Result<CommandId, String> {
+fn commit_test_command(node: &NodeHandle, command_type: &str) -> Result<CommandId, String> {
     let request = CommandRequest {
         id: CommandId::new(),
         service_id: ServiceId::new("myko.node.test"),
@@ -181,7 +181,7 @@ fn commit_test_command(node: &FederationNode, command_type: &str) -> Result<Comm
     Ok(request.id)
 }
 
-async fn wait_for_committed(node: &FederationNode, command_id: CommandId) -> Result<(), String> {
+async fn wait_for_committed(node: &NodeHandle, command_id: CommandId) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if node
@@ -369,7 +369,7 @@ async fn restored_policy_is_installed_before_the_router_serves() -> Result<(), S
     })
     .await
     .map_err(|error| error.to_string())?;
-    let client = IrohReplicator::bind_loopback(FederationNode::in_memory())
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     client

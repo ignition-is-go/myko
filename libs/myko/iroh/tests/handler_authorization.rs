@@ -6,7 +6,7 @@ use std::{
 use hyphae::Watchable as _;
 use myko_federation::{
     AuthorizationBlock, AuthorizationDecision, CommandClient, LiveCollectionHandle as _,
-    LiveSubscription, LiveSubscriptionHandle as _, LiveSubscriptionState, Node, NodeError,
+    LiveSubscription, LiveSubscriptionHandle as _, LiveSubscriptionState, NodeError, NodeHandle,
     ReconnectPolicy, ScopeId, SubscriptionLiveness,
 };
 use myko_iroh::{IrohCommandClient, IrohReplicationError, IrohReplicator};
@@ -33,11 +33,11 @@ async fn native_initial_item_denial_returns_explicit_error() -> TestResult {
     let (policy, _unavailable) = ReadPolicy::new();
     policy.allowed.store(false, Ordering::SeqCst);
     let server = IrohReplicator::bind_loopback_application_with_policy(
-        application(Node::in_memory())?,
+        application(NodeHandle::in_memory())?,
         policy,
     )
     .await?;
-    let remote = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let remote = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let opened = tokio::time::timeout(
         TIMEOUT,
         remote
@@ -57,7 +57,7 @@ async fn native_initial_item_denial_returns_explicit_error() -> TestResult {
 }
 
 async fn check_recovery(denied_at_open: bool) -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit_record(&node, "protected")?;
     let (policy, unavailable) = ReadPolicy::new();
     let server = IrohReplicator::bind_loopback_application_with_policy(
@@ -65,7 +65,7 @@ async fn check_recovery(denied_at_open: bool) -> TestResult {
         policy.clone(),
     )
     .await?;
-    let remote = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let remote = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let retry = ReconnectPolicy::new(Duration::from_millis(10), Duration::from_millis(20))?;
     let items = tokio::time::timeout(
         TIMEOUT,

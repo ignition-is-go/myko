@@ -6,7 +6,7 @@ use myko_federation::{
     AccessAttempt, AccessOperation, AccessPolicy as _, AuthorityPresentation, AuthorityUnavailable,
     CertifiedControlChain, CommandId, ControlAnchor, DelegationId, DenyAllAccessPolicy,
     EventEnvelope, ExecutionAssignment, ExecutionAssignmentController, ExecutionAssignmentsAtHead,
-    FederationPermission, Node, NodeId, Principal, PrincipalId, PrincipalKind, ProvenanceHop,
+    FederationPermission, NodeHandle, NodeId, Principal, PrincipalId, PrincipalKind, ProvenanceHop,
     ProvenanceOperation, ScopeGrant, ScopeGrantCoverage, ScopeGrantPolicy, ScopeId, ServiceId,
     control_quorum::{ControlBallot, ControlEpochId, ControlHead, ControlValue, ControllerId},
 };
@@ -62,7 +62,7 @@ fn assert_assignment(
 }
 
 async fn serve(
-    node: &Node,
+    node: &NodeHandle,
     socket: &Path,
     anchor: &ControlAnchor,
     key: SigningKey,
@@ -95,8 +95,13 @@ fn execution_controller_requires_unambiguous_caller_bindings() -> TestResult {
             ),
         ],
     ] {
-        if ExecutionControlEndpoint::new(Node::in_memory(), anchor.clone(), key.clone(), callers)
-            .is_ok()
+        if ExecutionControlEndpoint::new(
+            NodeHandle::in_memory(),
+            anchor.clone(),
+            key.clone(),
+            callers,
+        )
+        .is_ok()
         {
             return Err("empty or ambiguous controller bindings were accepted".into());
         }

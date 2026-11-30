@@ -7,7 +7,7 @@ use myko::{ApplicationHost, MykoApplication, prelude::*};
 use myko_federation::{
     AccessAttempt, AccessOperation, AccessPolicy, AllowAllAccessPolicy, AuthorityPresentation,
     AuthorityUnavailable, AuthorizationDecision, BatchId, ChangeBatch, CommandId, CommandRequest,
-    ItemMutation, Node, NodeId, PrincipalId, ScopeId, ServiceId,
+    ItemMutation, NodeHandle, NodeId, PrincipalId, ScopeId, ServiceId,
 };
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -76,7 +76,7 @@ impl CommandHandler for SetRecord {
     }
 }
 
-pub fn application(node: Node) -> TestResult<ApplicationHost> {
+pub fn application(node: NodeHandle) -> TestResult<ApplicationHost> {
     Ok(ApplicationHost::new(
         node,
         MykoApplication::builder()
@@ -85,7 +85,7 @@ pub fn application(node: Node) -> TestResult<ApplicationHost> {
     )?)
 }
 
-pub fn commit_record(node: &Node, id: &str) -> TestResult {
+pub fn commit_record(node: &NodeHandle, id: &str) -> TestResult {
     let principal = PrincipalId::new("node:test");
     let request = CommandRequest {
         id: CommandId::new(),

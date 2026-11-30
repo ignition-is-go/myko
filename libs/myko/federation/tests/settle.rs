@@ -80,10 +80,10 @@ fn commit(
 }
 
 /// A node over a backend the test also writes to directly, as a command does.
-fn node_and_backend() -> (Node, Arc<InMemoryBackend>) {
+fn node_and_backend() -> (NodeHandle, Arc<InMemoryBackend>) {
     let backend = Arc::new(InMemoryBackend::new(NodeId::from_uuid(Uuid::from_u128(1))));
     let shared: Arc<dyn NodeBackend> = backend.clone();
-    (Node::with_backend(shared), backend)
+    (NodeHandle::with_backend(shared), backend)
 }
 
 fn inserted(diff: &hyphae::MapDiff<Arc<str>, Arc<Photo>>, into: &mut Vec<String>) {

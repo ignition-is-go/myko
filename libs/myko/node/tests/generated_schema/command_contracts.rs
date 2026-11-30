@@ -4,7 +4,7 @@ use myko::{
     ApplicationHost, CommandContext, CommandError, CommandHandler, MykoApplication,
     command::CommandHandlerRegistration,
 };
-use myko_federation::{AllowAllAccessPolicy, CommandSubmission, Node, NodeId, PrincipalId};
+use myko_federation::{AllowAllAccessPolicy, CommandSubmission, NodeHandle, NodeId, PrincipalId};
 use myko_items::{
     MykoCommandContract,
     schema::{HandlerPayloadSchema, HandlerResultSchema, TypeSchema},
@@ -133,7 +133,7 @@ fn registered_result_schemas_validate_executed_command_results() -> TestResult {
         .build();
     let echo = contract(registration::<EchoValue>(&app)?)?;
     let ping = contract(registration::<PingRecord>(&app)?)?;
-    let host = ApplicationHost::new(Node::in_memory(), app)?
+    let host = ApplicationHost::new(NodeHandle::in_memory(), app)?
         .with_access_policy(Arc::new(AllowAllAccessPolicy))?;
     let result = host.exec_command(EchoValue {
         record_id: FacadeRecordId::from("a"),
@@ -173,7 +173,7 @@ fn inactive_commands_are_absent_from_both_metadata_and_execution() -> TestResult
     if global.payload_schema.is_some() || global.durable_factory.is_some() {
         return Err("legacy global command gained a durable service contract".into());
     }
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let host = ApplicationHost::new(node.clone(), app)?
         .with_access_policy(Arc::new(AllowAllAccessPolicy))?;
     let command = EchoValue {

@@ -11,8 +11,8 @@ use myko_authority::{
 use myko_federation::{
     AccessAttempt, AccessOperation, AccessPolicy as _, AccessTarget, AuthorityConstraints,
     AuthorityGrant, AuthorityGrantId, AuthorityPresentation, AuthorityRealmId, CommandId,
-    EventEnvelope, EventId, FederationPermission, FrameworkControlEvent, LogPosition, Node,
-    NodeEvent, NodeId, Principal, PrincipalId, PrincipalKind, ScopeId, ScopeSelection,
+    EventEnvelope, EventId, FederationPermission, FrameworkControlEvent, LogPosition, NodeEvent,
+    NodeHandle, NodeId, Principal, PrincipalId, PrincipalKind, ScopeId, ScopeSelection,
     ScopeTopology, ServiceId,
     control_quorum::{
         ControlBallot, ControlEpochId, ControlHead, ControlQuorumVerifier, ControlSlot,
@@ -156,8 +156,8 @@ fn fixture_with_selection_ids(
 }
 
 fn choose(
-    source: &Node,
-    other: &Node,
+    source: &NodeHandle,
+    other: &NodeHandle,
     predecessor: ControlHead,
     operation: CommandId,
     records: &[EventEnvelope],
@@ -189,7 +189,7 @@ fn choose(
     Ok(prepared.verify_chosen(&value, &accepted)?.head()?)
 }
 
-fn ingest(node: &Node, events: &[EventEnvelope]) -> Result<(), Box<dyn Error>> {
+fn ingest(node: &NodeHandle, events: &[EventEnvelope]) -> Result<(), Box<dyn Error>> {
     for event in events {
         node.ingest(event.clone())?;
     }
@@ -250,7 +250,7 @@ fn certified_foreign_grant_is_historical_after_founder_loss_and_reopen() -> Test
 #[test]
 fn raw_records_and_missing_selected_bodies_cannot_prove_a_head() -> TestResult {
     let fixture = fixture(None)?;
-    let raw = Node::in_memory();
+    let raw = NodeHandle::in_memory();
     ingest(&raw, &fixture.records)?;
     if AuthorityHistory::replay(&raw, anchor()?)
         .and_then(|history| {
@@ -265,7 +265,7 @@ fn raw_records_and_missing_selected_bodies_cannot_prove_a_head() -> TestResult {
     {
         return Err("raw records created a certified head".into());
     }
-    let missing = Node::in_memory();
+    let missing = NodeHandle::in_memory();
     let Some(omitted) = fixture.records.last() else {
         return Err("fixture has no records".into());
     };
@@ -295,7 +295,7 @@ fn raw_records_and_missing_selected_bodies_cannot_prove_a_head() -> TestResult {
 #[test]
 fn historical_replay_does_not_reuse_facts_across_same_head_snapshots() -> TestResult {
     let fixture = fixture(None)?;
-    let complete = Node::in_memory();
+    let complete = NodeHandle::in_memory();
     ingest(&complete, &fixture.events)?;
     let original = AuthorityHistory::replay(&complete, anchor()?)?;
     let at = Utc::now();
@@ -318,7 +318,7 @@ fn historical_replay_does_not_reuse_facts_across_same_head_snapshots() -> TestRe
                 .ok_or("record time overflow")?;
         }
     }
-    let changed = Node::in_memory();
+    let changed = NodeHandle::in_memory();
     ingest(&changed, &altered)?;
     let refreshed = AuthorityHistory::replay(&changed, anchor()?)?;
     let error = refreshed
@@ -342,7 +342,7 @@ fn historical_replay_does_not_reuse_facts_across_same_head_snapshots() -> TestRe
 fn historical_replay_recovers_missing_bodies_only_in_a_new_snapshot() -> TestResult {
     let fixture = fixture(None)?;
     let omitted = fixture.records.last().ok_or("fixture has no records")?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let retained = fixture
         .events
         .iter()
@@ -395,7 +395,7 @@ fn timestamp_mismatch_and_missing_accept_majority_are_rejected() -> TestResult {
                 && vote.message.controller == ControllerId(SigningKey::from_bytes(&[2; 32]).verifying_key().to_bytes())
     )).cloned().collect::<Vec<_>>();
     for events in [changed_time, minority] {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         ingest(&node, &events)?;
         if AuthorityHistory::replay(&node, anchor()?)
             .and_then(|history| {
@@ -417,7 +417,7 @@ fn timestamp_mismatch_and_missing_accept_majority_are_rejected() -> TestResult {
 #[test]
 fn retained_proposal_cannot_supply_its_own_anchor_electorate() -> TestResult {
     let fixture = fixture(None)?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     ingest(&node, &fixture.events)?;
     let stranger = SigningKey::from_bytes(&[55; 32]);
     let wrong = AuthorityAnchor::new(
@@ -445,7 +445,7 @@ fn retained_proposal_cannot_supply_its_own_anchor_electorate() -> TestResult {
 #[test]
 fn historical_bounded_grant_is_not_a_consumed_permit() -> TestResult {
     let fixture = fixture(Some(1))?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     ingest(&node, &fixture.events)?;
     let before = node.events_after(None)?;
     let history = AuthorityHistory::replay(&node, anchor()?)?;
@@ -471,7 +471,7 @@ fn historical_bounded_grant_is_not_a_consumed_permit() -> TestResult {
 #[test]
 fn outsider_proposal_does_not_poison_an_established_historical_head() -> TestResult {
     let fixture = fixture(None)?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     ingest(&node, &fixture.events)?;
     let mut outsider = fixture
         .events
@@ -530,7 +530,7 @@ fn malformed_duplicate_proof_cannot_erase_a_valid_chosen_head() -> TestResult {
         .to_bytes();
     malformed.origin = EventId::new(NodeId::new(), LogPosition::FIRST);
     for malformed_first in [false, true] {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         if malformed_first {
             node.ingest(malformed.clone())?;
         }
@@ -555,7 +555,7 @@ fn malformed_duplicate_proof_cannot_erase_a_valid_chosen_head() -> TestResult {
 fn operation_identity_cannot_be_reused_at_a_later_head() -> TestResult {
     let operation = CommandId::new();
     let fixture = fixture_with_selection_ids(None, [operation, operation])?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     ingest(&node, &fixture.events)?;
     let history = AuthorityHistory::replay(&node, anchor()?)?;
     if !history

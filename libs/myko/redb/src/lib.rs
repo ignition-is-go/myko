@@ -9,7 +9,7 @@
 use std::{fmt, path::Path, sync::Arc};
 
 use myko_federation::{
-    EventEnvelope, EventJournal, Node, NodeError, NodeId, ReplicationCheckpoint,
+    EventEnvelope, EventJournal, NodeError, NodeHandle, NodeId, ReplicationCheckpoint,
     ReplicationCursorKey, ReplicationCursorStore, StorageIncarnationId,
 };
 use rayon::prelude::*;
@@ -74,7 +74,7 @@ impl RedbJournal {
     /// # Errors
     ///
     /// Returns an error when the journal cannot be opened or replayed.
-    pub fn open_node(path: impl AsRef<Path>) -> Result<Node, NodeError> {
+    pub fn open_node(path: impl AsRef<Path>) -> Result<NodeHandle, NodeError> {
         Self::open_node_with_journal(path).map(|(node, _journal)| node)
     }
 
@@ -84,9 +84,11 @@ impl RedbJournal {
     /// # Errors
     ///
     /// Returns an error when the journal cannot be opened or replayed.
-    pub fn open_node_with_journal(path: impl AsRef<Path>) -> Result<(Node, Arc<Self>), NodeError> {
+    pub fn open_node_with_journal(
+        path: impl AsRef<Path>,
+    ) -> Result<(NodeHandle, Arc<Self>), NodeError> {
         let journal = Arc::new(Self::open(path)?);
-        let node = Node::from_journal(journal.clone())?;
+        let node = NodeHandle::from_journal(journal.clone())?;
         Ok((node, journal))
     }
 }
@@ -341,7 +343,7 @@ mod tests {
 
     use super::*;
 
-    fn allow_commands(node: &Node) -> Result<Arc<dyn AccessPolicy>, String> {
+    fn allow_commands(node: &NodeHandle) -> Result<Arc<dyn AccessPolicy>, String> {
         let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
         node.set_command_access_policy(policy.clone())
             .map_err(|error| error.to_string())?;
@@ -399,7 +401,7 @@ mod tests {
     }
 
     fn timestamp_source() -> Result<EventEnvelope, String> {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let _policy = allow_commands(&node)?;
         node.submit(request(CommandId::new()))
             .map_err(|error| error.to_string())?;
@@ -537,7 +539,7 @@ mod tests {
 
     #[test]
     fn retained_history_verification_checks_exact_immutable_inclusion() -> Result<(), String> {
-        let source = Node::in_memory();
+        let source = NodeHandle::in_memory();
         let _source_policy = allow_commands(&source)?;
         source
             .submit(request(CommandId::new()))
@@ -710,7 +712,7 @@ mod tests {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = directory.path().join("foreign-origin.redb");
 
-        let source = Node::in_memory();
+        let source = NodeHandle::in_memory();
         let _source_policy = allow_commands(&source)?;
         let foreign_command = request(CommandId::new());
         let admission = source
@@ -820,7 +822,7 @@ mod tests {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = directory.path().join("causal-index.redb");
 
-        let source = Node::in_memory();
+        let source = NodeHandle::in_memory();
         let _source_policy = allow_commands(&source)?;
         let command = request(CommandId::new());
         let admission = source

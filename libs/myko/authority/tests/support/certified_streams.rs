@@ -11,7 +11,7 @@ async fn installed_policy_certifies_item_streams() -> TestResult {
     let a = RedbJournal::open_node(directory.path().join("a.redb"))?;
     let b = RedbJournal::open_node(directory.path().join("b.redb"))?;
     let (head, reader, scope) = install_grant(&a, &b)?;
-    let producer = Node::in_memory();
+    let producer = NodeHandle::in_memory();
     let harness = NativeControlHarness::start(
         a.clone(),
         b.clone(),
@@ -86,8 +86,8 @@ async fn installed_policy_certifies_item_streams() -> TestResult {
 }
 
 fn append_item(
-    producer: &Node,
-    target: &Node,
+    producer: &NodeHandle,
+    target: &NodeHandle,
     reader: &Principal,
     scope: &ScopeId,
     value: u8,

@@ -11,7 +11,7 @@ use myko::{
     view::{ViewBuildArgs, ViewHandler},
 };
 use myko_discovery::{DiscoveredNode, LanAdvertisement, LanDiscovery};
-use myko_federation::{Node as FederationNode, NodeId};
+use myko_federation::{NodeHandle, NodeId};
 use myko_iroh::NativeNodeDescriptor;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
@@ -189,7 +189,7 @@ pub struct DiscoverySupervisor {
 
 impl DiscoverySupervisor {
     pub fn start(
-        node: &FederationNode,
+        node: &NodeHandle,
         descriptor: NativeNodeDescriptor,
         state: DiscoveryViewState,
         network: DiscoveryNetwork,

@@ -88,7 +88,7 @@ pub struct ApprovalUse {
 }
 
 /// Immutable explanation record. Consumers obtain live projections with the
-/// generated `GetAllDecisionAudits` query or `Node::watch_items_in`.
+/// generated `GetAllDecisionAudits` query or `NodeHandle::watch_items_in`.
 #[myko_item(service = AuthorityService, scoped_by = AuthorityRealm)]
 pub struct DecisionAudit {
     pub request: AccessAttempt,

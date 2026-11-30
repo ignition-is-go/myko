@@ -1,6 +1,6 @@
 use myko::application::ServiceHandlerKind;
 use myko::{ApplicationHost, CommandContext, CommandError, CommandHandler, MykoApplication};
-use myko_federation::{AllowAllAccessPolicy, Node, NodeId};
+use myko_federation::{AllowAllAccessPolicy, NodeHandle, NodeId};
 use myko_items::{
     MykoService,
     schema::{HandlerResultSchema, TypeSchema},
@@ -89,7 +89,7 @@ fn same_named_commands_keep_distinct_service_contracts_and_executors() -> TestRe
             return Err("service contract disagrees with its command executor".into());
         }
     }
-    let host = ApplicationHost::new(Node::in_memory(), app)?
+    let host = ApplicationHost::new(NodeHandle::in_memory(), app)?
         .with_access_policy(Arc::new(AllowAllAccessPolicy))?;
     if host.exec_command(left::Echo {
         value: "left".to_owned(),

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use myko_federation::{AllowAllAccessPolicy, Node, NodeId};
+use myko_federation::{AllowAllAccessPolicy, NodeHandle, NodeId};
 
 use crate::{ApplicationHost, item::Eventable, prelude::*};
 
@@ -173,7 +173,7 @@ fn retained_commands_carry_typed_service_and_scope_contracts() {
 #[test]
 fn item_owned_macro_commands_keep_the_durable_executor() -> Result<(), String> {
     let application = MykoApplication::builder().service::<Planning>().build();
-    let host = ApplicationHost::new(Node::in_memory(), application)?
+    let host = ApplicationHost::new(NodeHandle::in_memory(), application)?
         .with_access_policy(Arc::new(AllowAllAccessPolicy))
         .map_err(|error| error.to_string())?;
 
@@ -200,7 +200,7 @@ pub mod without_scope_or_service {
     };
 
     use hyphae::{InnerJoinExt as _, MapDiff, MapEntriesExt as _};
-    use myko_federation::{Node, NodeEvent, Subject, entry::EntityRef};
+    use myko_federation::{NodeEvent, NodeHandle, Subject, entry::EntityRef};
 
     use crate::{
         ApplicationHost, MykoApplication, MykoItem as _, TypeName,
@@ -352,7 +352,7 @@ pub mod without_scope_or_service {
 
     #[test]
     fn command_and_joined_view_declare_no_scope_or_service() -> Result<(), String> {
-        let host = ApplicationHost::new(Node::in_memory(), MykoApplication::linked())?;
+        let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
         shelve(&host, "dune", "Dune")?;
         shelve(&host, "emma", "Emma")?;
 
@@ -439,7 +439,7 @@ pub mod edges {
     use std::sync::{Arc, Mutex};
 
     use hyphae::{InnerJoinExt as _, MapDiff, MapEntriesExt as _};
-    use myko_federation::Node;
+    use myko_federation::NodeHandle;
 
     use super::without_scope_or_service::eventually;
     use crate::{
@@ -673,7 +673,7 @@ pub mod edges {
 
     #[test]
     fn view_joins_through_an_edge() -> Result<(), String> {
-        let host = ApplicationHost::new(Node::in_memory(), MykoApplication::linked())?;
+        let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
         for (gallery, picture) in [("east", "dawn"), ("west", "dawn"), ("east", "dusk")] {
             assert!(
                 hang(&host, gallery, picture)?,
@@ -744,7 +744,7 @@ pub mod edges {
 
     #[test]
     fn a_contained_child_has_one_parent_and_a_member_outlives_its_gallery() -> Result<(), String> {
-        let host = ApplicationHost::new(Node::in_memory(), MykoApplication::linked())?;
+        let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
         let (east, dawn, dusk, small) = (
             GalleryId::from("east"),
             PictureId::from("dawn"),
@@ -835,7 +835,7 @@ pub mod edges {
 mod command_cost {
     use std::time::{Duration, Instant};
 
-    use myko_federation::Node;
+    use myko_federation::NodeHandle;
 
     use super::without_scope_or_service::{BookId, RetitleBook, ShelfId, ShelveBook};
     use crate::{ApplicationHost, MykoApplication};
@@ -858,7 +858,7 @@ mod command_cost {
 
     #[test]
     fn a_command_with_no_scope_costs_the_same_after_a_long_history() -> Result<(), String> {
-        let host = ApplicationHost::new(Node::in_memory(), MykoApplication::linked())?;
+        let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
         host.exec_command(ShelveBook {
             shelf: ShelfId::from("fiction"),
             shelf_label: "Fiction".to_owned(),
@@ -905,7 +905,7 @@ mod command_cost {
 
     #[test]
     fn connecting_costs_the_same_however_many_edges_exist() -> Result<(), String> {
-        let host = ApplicationHost::new(Node::in_memory(), MykoApplication::linked())?;
+        let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
         let per_command = |sample: Duration| sample.checked_div(SAMPLE).unwrap_or(sample);
         let few = SHORT_HISTORY;
         let many = LONG_HISTORY.saturating_sub(SAMPLE);

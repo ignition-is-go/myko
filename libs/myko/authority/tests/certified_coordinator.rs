@@ -24,8 +24,8 @@ use myko_federation::{
     AuthorityConstraints, AuthorityGrant, AuthorityGrantId, AuthorityPresentation,
     AuthorityRealmId, AuthorityUnavailable, AuthorizationDecision, AuthorizationFailure,
     AuthorizationPhase, BatchId, ChangeBatch, CommandAdmission, CommandId, CommandRequest,
-    EventEnvelope, FederationPermission, FrameworkControlEvent, MykoService as _, Node, NodeEvent,
-    PreparedCommandEffect, Principal, PrincipalId, PrincipalKind, ReplicationSelection,
+    EventEnvelope, FederationPermission, FrameworkControlEvent, MykoService as _, NodeEvent,
+    NodeHandle, PreparedCommandEffect, Principal, PrincipalId, PrincipalKind, ReplicationSelection,
     ResourceClaim, ResourceClaimKind, ScopeId, ScopeSelection, ScopeTopology, ServiceId,
     control_quorum::{
         ControlBallot, ControlEpochId, ControlHead, ControlValue, ControllerId,
@@ -95,7 +95,7 @@ fn anchor_for(controllers: Vec<ControllerId>) -> Result<AuthorityAnchor, String>
     )
 }
 
-fn authority_events(node: &Node) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
+fn authority_events(node: &NodeHandle) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
     let realm_scope = authority_realm_scope(&realm());
     let authority_service = ServiceId::new(myko_authority::AuthorityService::SERVICE_ID);
     Ok(node
@@ -118,7 +118,7 @@ fn authority_events(node: &Node) -> Result<Vec<EventEnvelope>, Box<dyn Error>> {
         .collect())
 }
 
-fn sync_authority(a: &Node, b: &Node) -> TestResult {
+fn sync_authority(a: &NodeHandle, b: &NodeHandle) -> TestResult {
     let a_events = authority_events(a)?;
     let b_events = authority_events(b)?;
     for event in a_events {
@@ -131,8 +131,8 @@ fn sync_authority(a: &Node, b: &Node) -> TestResult {
 }
 
 fn choose_selection_with_anchor(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     selected_anchor: AuthorityAnchor,
     a_key: &SigningKey,
     b_key: &SigningKey,
@@ -181,8 +181,8 @@ fn command_request(reader: Principal, scope: ScopeId, command_id: CommandId) -> 
 }
 
 fn prepare_command_evidence(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     reader: Principal,
     scope: ScopeId,
     command_id: CommandId,
@@ -195,7 +195,7 @@ fn prepare_command_evidence(
 }
 
 fn prepare_command_evidence_at(
-    a: &Node,
+    a: &NodeHandle,
     reader: Principal,
     scope: ScopeId,
     command_id: CommandId,
@@ -234,14 +234,17 @@ fn prepare_command_evidence_at(
     Ok((request, events))
 }
 
-fn install_grant(a: &Node, b: &Node) -> Result<(ControlHead, Principal, ScopeId), Box<dyn Error>> {
+fn install_grant(
+    a: &NodeHandle,
+    b: &NodeHandle,
+) -> Result<(ControlHead, Principal, ScopeId), Box<dyn Error>> {
     let [a_key, b_key] = keys();
     install_grant_with_anchor(a, b, &anchor()?, &a_key, &b_key)
 }
 
 fn install_grant_with_anchor(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     selected_anchor: &AuthorityAnchor,
     a_key: &SigningKey,
     b_key: &SigningKey,
@@ -257,8 +260,8 @@ fn install_grant_with_anchor(
 }
 
 fn install_scoped_grant(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     selected_anchor: &AuthorityAnchor,
     a_key: &SigningKey,
     b_key: &SigningKey,
@@ -268,8 +271,8 @@ fn install_scoped_grant(
 }
 
 fn install_obligated_grant(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     selected_anchor: &AuthorityAnchor,
     a_key: &SigningKey,
     b_key: &SigningKey,
@@ -292,7 +295,7 @@ fn install_obligated_grant(
 }
 
 fn record_obligated_grant(
-    a: &Node,
+    a: &NodeHandle,
     scope: ScopeId,
     obligations: impl IntoIterator<Item = myko_federation::Obligation>,
 ) -> Result<(Principal, ScopeId), Box<dyn Error>> {
@@ -355,7 +358,7 @@ fn record_obligated_grant_in(
 }
 
 fn endpoint(
-    node: Node,
+    node: NodeHandle,
     key: SigningKey,
     caller: AuthorityControllerPrincipal,
     max_skew: i64,
@@ -478,7 +481,7 @@ impl ControlEndpoint for UnavailableControlEndpoint {
     }
 }
 
-fn add_unrelated_canary(node: &Node, label: &str) -> Result<CommandId, Box<dyn Error>> {
+fn add_unrelated_canary(node: &NodeHandle, label: &str) -> Result<CommandId, Box<dyn Error>> {
     let command_id = CommandId::new();
     let policy = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
@@ -491,7 +494,10 @@ fn add_unrelated_canary(node: &Node, label: &str) -> Result<CommandId, Box<dyn E
     Ok(command_id)
 }
 
-fn coordinator(a: &Node, b: &Node) -> Result<AuthorityDecisionCoordinator, Box<dyn Error>> {
+fn coordinator(
+    a: &NodeHandle,
+    b: &NodeHandle,
+) -> Result<AuthorityDecisionCoordinator, Box<dyn Error>> {
     let [a_key, b_key] = keys();
     let a_principal = Principal::node(PrincipalId::new("node:controller-a"));
     let a_binding = AuthorityControllerPrincipal::new(a_principal.clone(), controller_id(&a_key));
@@ -515,8 +521,8 @@ fn coordinator(a: &Node, b: &Node) -> Result<AuthorityDecisionCoordinator, Box<d
 }
 
 fn coordinator_with_unavailable_minority(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     evidence: Arc<dyn ScopedRetainedEvidenceEndpoint>,
 ) -> Result<AuthorityDecisionCoordinator, Box<dyn Error>> {
     let [a_key, b_key, c_key] = keys3();
@@ -556,7 +562,7 @@ fn coordinator_with_unavailable_minority(
 }
 
 fn coordinator_with_unavailable_majority(
-    a: &Node,
+    a: &NodeHandle,
 ) -> Result<AuthorityDecisionCoordinator, Box<dyn Error>> {
     let [a_key, b_key, c_key] = keys3();
     let selected_anchor = anchor3()?;
@@ -603,8 +609,8 @@ struct NativeControlHarness {
 
 impl NativeControlHarness {
     async fn start(
-        a: Node,
-        b: Node,
+        a: NodeHandle,
+        b: NodeHandle,
         authority_scope: ScopeId,
         command_scope: ScopeId,
     ) -> Result<Self, Box<dyn Error>> {
@@ -612,15 +618,15 @@ impl NativeControlHarness {
     }
 
     async fn start_with_anchor(
-        a: Node,
-        b: Node,
+        a: NodeHandle,
+        b: NodeHandle,
         authority_scope: ScopeId,
         command_scope: ScopeId,
         selected_anchor: AuthorityAnchor,
     ) -> Result<Self, Box<dyn Error>> {
         let a_transport = IrohReplicator::bind_loopback(a.clone()).await?;
         let b_transport = IrohReplicator::bind_loopback(b.clone()).await?;
-        let coordinator_transport = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+        let coordinator_transport = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
         let a_transport_id = endpoint_principal_id(a_transport.address().id);
         let b_transport_id = endpoint_principal_id(b_transport.address().id);
         a_transport.set_access_policy(Arc::new(ScopedHistoryPolicy::new(
@@ -705,7 +711,7 @@ impl NativeControlHarness {
 
     async fn decide(
         &self,
-        observer: &Node,
+        observer: &NodeHandle,
         grant_head: ControlHead,
         counter: u64,
         operation: CommandId,
@@ -724,7 +730,7 @@ impl NativeControlHarness {
 
     fn coordinator_with_extra_peer(
         &self,
-        observer: &Node,
+        observer: &NodeHandle,
         remote: EndpointAddr,
         controller: ControllerId,
     ) -> Result<AuthorityDecisionCoordinator, String> {
@@ -803,8 +809,8 @@ async fn revalidation_advances_past_prior_checks_and_revocation() -> TestResult 
 }
 
 fn certify_grant_revocation(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     head: ControlHead,
 ) -> Result<ControlHead, Box<dyn Error>> {
     let policy = Arc::new(AuthorityPolicy::new(
@@ -988,7 +994,7 @@ async fn coordinator_rejects_when_unavailable_controllers_leave_no_majority() ->
 }
 
 fn expired_value(
-    a: &Node,
+    a: &NodeHandle,
     grant_head: ControlHead,
     command_id: CommandId,
     request: &CertifiedAuthorityRequest,
@@ -1075,8 +1081,8 @@ async fn reject_new_expired_value(
 }
 
 fn persist_raw_accepted_value(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     grant_head: ControlHead,
     value: &ControlValue,
     a_key: &SigningKey,
@@ -1146,8 +1152,8 @@ async fn endpoint_rejects_new_expired_decision_but_recovers_accepted_one() -> Te
 }
 
 async fn assert_expired_value_recovery(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     grant_head: ControlHead,
     old_value: ControlValue,
 ) -> TestResult {
@@ -1234,7 +1240,7 @@ async fn endpoint_reports_retained_evidence_failures_as_unavailable() -> TestRes
     let presentation = AuthorityPresentation::direct(principal.clone());
     let binding = AuthorityControllerPrincipal::new(principal.clone(), controller_id(&a_key));
     let endpoint = CertifiedAuthorityControlEndpoint::new(
-        Node::in_memory(),
+        NodeHandle::in_memory(),
         anchor()?,
         a_key.clone(),
         vec![binding],

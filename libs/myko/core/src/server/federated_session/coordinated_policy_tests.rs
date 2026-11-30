@@ -50,7 +50,7 @@ impl AccessPolicy for IdentityPolicy {
 #[tokio::test]
 async fn stream_admission_identity_is_stable_and_not_shared_between_opens() -> TestResult {
     let (send, seen) = flume::unbounded();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let request = NodeRequestEnvelope::connected(NodeRequest::FollowItems {
         request: myko_federation::ItemFollowRequest {
             serving_node: node.node_id(),
@@ -146,7 +146,7 @@ async fn coordinated_access_waits_without_policy_lock_and_preserves_outcomes() -
         let (started, waiting) = flume::bounded(1);
         let (resume, resumed) = flume::bounded(1);
         let session = FederatedSession::new(
-            Node::in_memory(),
+            NodeHandle::in_memory(),
             Arc::new(WaitingPolicy {
                 started,
                 resume: resumed,
@@ -202,7 +202,7 @@ async fn replacing_policy_invalidates_an_inflight_permit() -> TestResult {
     let (started, waiting) = flume::bounded(1);
     let (resume, resumed) = flume::bounded(1);
     let session = FederatedSession::new(
-        Node::in_memory(),
+        NodeHandle::in_memory(),
         Arc::new(WaitingPolicy {
             started,
             resume: resumed,

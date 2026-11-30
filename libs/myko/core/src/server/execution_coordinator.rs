@@ -5,7 +5,7 @@ use myko_federation::{
     AuthorityPresentation, AuthorityUnavailable, AuthorizationFailure, CertifiedControlChain,
     CertifiedControlContext, CommandId, ControlAnchor, ControlTransition, EventEnvelope,
     ExecutionAssignment, ExecutionAssignmentObservation, ExecutionAssignmentsAtHead,
-    FrameworkControlEvent, Node, NodeEvent, Principal,
+    FrameworkControlEvent, NodeEvent, NodeHandle, Principal,
     control_quorum::{ControlBallot, ControlHead, ControlValue, ControllerId, SignedControlVote},
 };
 use tokio::sync::Mutex;
@@ -70,7 +70,7 @@ impl ExecutionAssignmentReceipt {
 /// No application modules, storage placement, or execution readiness are implied.
 #[derive(Debug)]
 pub struct ExecutionAssignmentCoordinator {
-    observer: Node,
+    observer: NodeHandle,
     anchor: ControlAnchor,
     caller: AuthorityPresentation,
     proposer: ControllerId,
@@ -83,7 +83,7 @@ impl ExecutionAssignmentCoordinator {
     /// # Errors
     /// Rejects duplicate controllers and a missing proposer endpoint.
     pub fn new(
-        observer: Node,
+        observer: NodeHandle,
         anchor: ControlAnchor,
         caller: Principal,
         proposer: ControllerId,

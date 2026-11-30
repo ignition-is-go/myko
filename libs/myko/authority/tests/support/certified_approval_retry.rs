@@ -23,8 +23,8 @@ impl ScopedRetainedEvidenceEndpoint for RecoveringEvidence {
 }
 
 fn recovering_coordinator(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     evidence: Arc<RecoveringEvidence>,
 ) -> Result<AuthorityDecisionCoordinator, Box<dyn Error>> {
     let [a_key, b_key] = keys();

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use myko_federation::{
-    Node,
+    NodeHandle,
     control_quorum::{
         ControlBallot, ControlHead, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -14,14 +14,14 @@ use super::{AuthorityAnchor, AuthorityHistory};
 /// Issues durable control evidence from a freshly validated historical context.
 /// This does not establish network freshness, remote request authority or custody.
 pub struct AuthorityController {
-    node: Node,
+    node: NodeHandle,
     anchor: AuthorityAnchor,
     history_cache: AuthorityHistoryCache,
 }
 
 impl AuthorityController {
     #[must_use]
-    pub fn new(node: Node, anchor: AuthorityAnchor) -> Self {
+    pub fn new(node: NodeHandle, anchor: AuthorityAnchor) -> Self {
         let history_cache = AuthorityHistoryCache::new(node.clone(), anchor.clone());
         Self {
             node,

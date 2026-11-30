@@ -3,7 +3,7 @@ use super::*;
 #[path = "retained_selection.rs"]
 mod retained;
 
-fn record_revocation(node: &Node) -> Result<AuthoritySelection, Box<dyn Error>> {
+fn record_revocation(node: &NodeHandle) -> Result<AuthoritySelection, Box<dyn Error>> {
     let policy = Arc::new(AuthorityPolicy::new(
         ApplicationHost::new(
             node.clone(),
@@ -36,7 +36,7 @@ fn read_attempt(reader: Principal, scope: ScopeId) -> AccessAttempt {
 }
 
 fn assert_historical_permission(
-    node: &Node,
+    node: &NodeHandle,
     head: ControlHead,
     request: &AccessAttempt,
     permitted: bool,
@@ -163,8 +163,8 @@ async fn selection_rejects_missing_bodies_causal_gaps_and_wrong_realm_before_vot
     record_obligated_grant(&a, ScopeId::new("selection:data"), [])?;
     let records = authority_events(&a)?;
     let selection = AuthoritySelection::new(CommandId::new(), &records)?;
-    let missing = Node::in_memory();
-    let other_missing = Node::in_memory();
+    let missing = NodeHandle::in_memory();
+    let other_missing = NodeHandle::in_memory();
     if coordinator(&missing, &other_missing)?
         .certify_selection(&selection)
         .await
@@ -205,7 +205,7 @@ async fn selection_rejects_missing_bodies_causal_gaps_and_wrong_realm_before_vot
     {
         return Err("uncertified causal parents reached a controller vote".into());
     }
-    let foreign = Node::in_memory();
+    let foreign = NodeHandle::in_memory();
     let policy = AuthorityPolicy::new(
         ApplicationHost::new(
             foreign.clone(),

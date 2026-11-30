@@ -762,7 +762,7 @@ pub struct SelectedQueryUpdate<T> {
 /// Replay-then-live selected query. Rechecks use the continuation phase, so
 /// idle/event-driven authorization checks never consume another bounded use.
 pub struct SelectedQueryWatch<Q: ItemQuery> {
-    pub(super) node: Node,
+    pub(super) node: NodeHandle,
     pub(super) authenticated_executor: PrincipalId,
     pub(super) presentation: AuthorityPresentation,
     pub(super) source_node: NodeId,
@@ -878,7 +878,7 @@ pub struct ItemQueryWatch<Q: ItemQuery> {
     pub(super) query: Q,
     pub(super) projection: ItemProjection<Q::Item>,
     pub(super) source_node: Option<NodeId>,
-    pub(super) node: Node,
+    pub(super) node: NodeHandle,
     pub(super) service_id: ServiceId,
     pub(super) scope_id: Option<ScopeId>,
     pub(super) events: EventSubscription,
@@ -893,7 +893,7 @@ pub struct ItemProjectionWatch<T: MykoItem> {
     pub(super) projection: ItemProjection<T>,
     pub(super) liveness: SubscriptionLiveness,
     pub(super) source_node: Option<NodeId>,
-    pub(super) node: Node,
+    pub(super) node: NodeHandle,
     pub(super) service_id: ServiceId,
     pub(super) scope_id: Option<ScopeId>,
     pub(super) events: EventSubscription,

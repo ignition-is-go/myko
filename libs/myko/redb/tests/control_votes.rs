@@ -2,8 +2,8 @@ use std::{error::Error, path::Path, sync::Arc};
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use myko_federation::{
-    EventEnvelope, EventId, EventJournal, FrameworkControlEvent, IngestStatus, LogPosition, Node,
-    NodeError, NodeEvent, ScopeId, control_quorum::*,
+    EventEnvelope, EventId, EventJournal, FrameworkControlEvent, IngestStatus, LogPosition,
+    NodeError, NodeEvent, NodeHandle, ScopeId, control_quorum::*,
 };
 use myko_redb::RedbJournal;
 
@@ -40,7 +40,7 @@ fn value(bytes: &[u8]) -> ControlValue {
     ControlValue(bytes.to_vec())
 }
 
-fn open(path: &Path) -> Result<(Node, Arc<RedbJournal>), NodeError> {
+fn open(path: &Path) -> Result<(NodeHandle, Arc<RedbJournal>), NodeError> {
     RedbJournal::open_node_with_journal(path)
 }
 
@@ -114,7 +114,7 @@ fn sign_proposal(
 }
 
 fn propose(
-    proposer: &Node,
+    proposer: &NodeHandle,
     proposer_key: &SigningKey,
     prepared: &PreparedControlQuorum<'_>,
     value: &ControlValue,

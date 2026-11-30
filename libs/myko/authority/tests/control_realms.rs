@@ -7,8 +7,8 @@ use myko_authority::certified::{
 };
 use myko_federation::{
     AuthorityRealmId, AuthorityUnavailable, CertifiedControlChain, CommandId, ControlAnchor,
-    DenyAllAccessPolicy, ExecutionAssignment, ExecutionAssignmentsAtHead, Node, NodeId, Principal,
-    PrincipalId, ScopeId, ServiceId,
+    DenyAllAccessPolicy, ExecutionAssignment, ExecutionAssignmentsAtHead, NodeHandle, NodeId,
+    Principal, PrincipalId, ScopeId, ServiceId,
     control_quorum::{ControlBallot, ControlEpochId, ControlHead, ControllerId},
 };
 use myko_local::{LocalCommandClient, LocalNodeServer, LocalPeerError};
@@ -35,7 +35,7 @@ fn anchors(key: &SigningKey) -> Result<(AuthorityAnchor, ControlAnchor, ControlB
 }
 
 fn install(
-    node: &Node,
+    node: &NodeHandle,
     key: &SigningKey,
     authority: &AuthorityAnchor,
     execution: &ControlAnchor,

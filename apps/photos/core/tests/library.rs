@@ -8,7 +8,7 @@ use std::{
 
 use myko::{ApplicationHost, MykoApplication, MykoItem as _, hyphae::MapDiff};
 use myko_federation::{
-    ChangeKind, Node, NodeEvent, Subject,
+    ChangeKind, NodeEvent, NodeHandle, Subject,
     entry::{Change, EntityRef},
 };
 use myko_photos_core::{
@@ -32,7 +32,7 @@ fn eventually(what: &str, done: impl Fn() -> bool) -> TestResult {
 }
 
 fn host() -> Result<ApplicationHost, String> {
-    ApplicationHost::new(Node::in_memory(), MykoApplication::linked())
+    ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())
 }
 
 fn run<C>(host: &ApplicationHost, command: C) -> Result<C::Output, String>

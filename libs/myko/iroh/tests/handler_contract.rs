@@ -5,7 +5,7 @@ use myko_federation::{
     AccessAttempt, AccessOperation, AuthorizationDecision, AuthorizationPhase, DenyAllAccessPolicy,
 };
 use myko_federation::{
-    AccessPolicy, AllowAllAccessPolicy, HandlerKind, Node, NodeId, ScopeId, ServiceId,
+    AccessPolicy, AllowAllAccessPolicy, HandlerKind, NodeHandle, NodeId, ScopeId, ServiceId,
 };
 use myko_iroh::IrohReplicator;
 use myko_wire::HandlerRequest;
@@ -72,7 +72,7 @@ fn request(node: NodeId, kind: HandlerKind, handler: &str) -> HandlerRequest {
 
 async fn application(policy: Arc<dyn AccessPolicy>) -> Result<IrohReplicator, Box<dyn Error>> {
     let host = ApplicationHost::new(
-        Node::in_memory(),
+        NodeHandle::in_memory(),
         MykoApplication::builder()
             .service::<ContractService>()
             .build(),
@@ -102,7 +102,7 @@ async fn native_descriptions_match_generated_schemas_without_running_handlers() 
     use myko_wire::HandlerResultContract;
 
     let server = application(Arc::new(AllowAllAccessPolicy)).await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let server_id = server.sessions().node().node_id();
     for (kind, id, generated) in [
         (
@@ -155,13 +155,13 @@ async fn native_descriptions_match_generated_schemas_without_running_handlers() 
 
 #[tokio::test]
 async fn storage_and_inactive_applications_cannot_describe_handlers() -> TestResult {
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let storage = IrohReplicator::bind_loopback_with_policy(
-        Node::in_memory(),
+        NodeHandle::in_memory(),
         Arc::new(AllowAllAccessPolicy),
     )
     .await?;
-    let empty = ApplicationHost::new(Node::in_memory(), MykoApplication::builder().build())?;
+    let empty = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::builder().build())?;
     let inactive = IrohReplicator::bind_loopback_application_with_policy(
         empty,
         Arc::new(AllowAllAccessPolicy),
@@ -196,7 +196,7 @@ async fn storage_and_inactive_applications_cannot_describe_handlers() -> TestRes
 
 #[tokio::test]
 async fn descriptor_requests_reject_forged_owners_scopes_and_malformed_parameters() -> TestResult {
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let server = application(Arc::new(AllowAllAccessPolicy)).await?;
     let base = request(
         server.sessions().node().node_id(),
@@ -300,7 +300,7 @@ impl AccessPolicy for DeclaredReportAccess {
 #[cfg(feature = "schema")]
 #[tokio::test]
 async fn native_description_uses_authenticated_typed_handler_claims() -> TestResult {
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let policy = DeclaredReportAccess {
         executor: myko_iroh::endpoint_principal_id(client.address().id),
     };
@@ -344,7 +344,7 @@ impl AccessPolicy for AdmissionOnly {
 
 #[tokio::test]
 async fn native_description_requires_admission_and_release_authority() -> TestResult {
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let policies: [(Arc<dyn AccessPolicy>, &str); 2] = [
         (
             Arc::new(DenyAllAccessPolicy),
@@ -382,7 +382,7 @@ async fn native_description_requires_admission_and_release_authority() -> TestRe
 #[tokio::test]
 async fn build_without_schema_rejects_instead_of_advertising_empty_contract() -> TestResult {
     let server = application(Arc::new(AllowAllAccessPolicy)).await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let result = describe(
         &client,
         &server,

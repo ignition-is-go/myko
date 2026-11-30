@@ -23,9 +23,9 @@ use myko_federation::{
     AuthorityGrant, AuthorityGrantId, AuthorityLease, AuthorityLeaseRequest, AuthorityPresentation,
     AuthorityRealmId as AuthorityRealmKey, AuthorizationBinding, AuthorizationDecision,
     AuthorizationExplanation, AuthorizationReport, CapabilityId, ChallengeId, CommandState,
-    DelegationId, DenyDecision, FederationPermission, LeaseId, MykoService as _, Node, Obligation,
-    PermitDecision, Principal, PrincipalId, PrincipalKind, ReplicationSelection, ResourceClaim,
-    ResourceClaimKind, ResourceVisibility, ScopeId, ScopeSelection, ScopeTopology,
+    DelegationId, DenyDecision, FederationPermission, LeaseId, MykoService as _, NodeHandle,
+    Obligation, PermitDecision, Principal, PrincipalId, PrincipalKind, ReplicationSelection,
+    ResourceClaim, ResourceClaimKind, ResourceVisibility, ScopeId, ScopeSelection, ScopeTopology,
 };
 use myko_items::{myko_command, myko_item, myko_service};
 use serde::{Deserialize, Serialize};

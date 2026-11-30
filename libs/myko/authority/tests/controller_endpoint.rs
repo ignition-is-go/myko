@@ -7,7 +7,7 @@ use myko_authority::certified::{
 };
 use myko_federation::{
     AuthorityPresentation, AuthorityRealmId, AuthorityUnavailable, AuthorizationFailure,
-    DenyAllAccessPolicy, FederationPermission, Node, Principal, PrincipalId, ScopeGrant,
+    DenyAllAccessPolicy, FederationPermission, NodeHandle, Principal, PrincipalId, ScopeGrant,
     ScopeGrantCoverage, ScopeGrantPolicy, ScopeId,
     control_quorum::{ControlBallot, ControlEpochId, ControlHead, ControllerId},
 };
@@ -33,7 +33,7 @@ fn anchor() -> Result<AuthorityAnchor, String> {
 }
 
 async fn serve(
-    node: &Node,
+    node: &NodeHandle,
     socket: &Path,
     authenticated: Principal,
 ) -> Result<LocalNodeServer, Box<dyn Error>> {
@@ -153,7 +153,7 @@ async fn native_controller_adapter_preserves_identity_and_typed_unavailability()
     let directory = tempfile::tempdir()?;
     let node = RedbJournal::open_node(directory.path().join("native.redb"))?;
     let server = IrohReplicator::bind_loopback(node.clone()).await?;
-    let observer = Node::in_memory();
+    let observer = NodeHandle::in_memory();
     let sender = IrohReplicator::bind_loopback(observer.clone()).await?;
     let principal = Principal::node(endpoint_principal_id(sender.address().id));
     let presentation = AuthorityPresentation::direct(principal.clone());
@@ -231,8 +231,8 @@ async fn native_controller_adapter_preserves_identity_and_typed_unavailability()
 async fn assert_scoped_evidence_refresh(
     server: &IrohReplicator,
     sender: &IrohReplicator,
-    source: &Node,
-    observer: &Node,
+    source: &NodeHandle,
+    observer: &NodeHandle,
 ) -> Result<(), Box<dyn Error>> {
     let evidence = IrohScopedEvidenceEndpoint::new(sender.clone(), server.address());
     let scope = myko_authority::authority_realm_scope(anchor()?.realm_id());

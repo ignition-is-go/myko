@@ -8,8 +8,8 @@ use std::{
 
 use myko_federation::{
     AccessAttempt, AccessPolicy, AccessTarget, AllowAllAccessPolicy, AuthorityPresentation,
-    AuthorityUnavailable, AuthorizationPhase, CommandId, CommandRequest, CommandState, Node,
-    NodeError, NodeEvent, PrincipalId, ResourceClaim, ResourceClaimKind, ScopeId, ServiceId,
+    AuthorityUnavailable, AuthorizationPhase, CommandId, CommandRequest, CommandState, NodeError,
+    NodeEvent, NodeHandle, PrincipalId, ResourceClaim, ResourceClaimKind, ScopeId, ServiceId,
     TypedCommandAdmission,
 };
 use myko_redb::RedbJournal;
@@ -29,7 +29,7 @@ impl AccessPolicy for AuthorityGate {
     }
 }
 
-fn request(node: &Node) -> CommandRequest {
+fn request(node: &NodeHandle) -> CommandRequest {
     let principal = PrincipalId::for_node(node.node_id());
     let scope = ScopeId::new("scope:authority-unavailable");
     CommandRequest {

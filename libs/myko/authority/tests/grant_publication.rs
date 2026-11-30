@@ -9,8 +9,8 @@ use myko::{
 use myko_authority::{AuthorityGrantsView, AuthorityPolicy, GrantRecord, authority_realm_scope};
 use myko_federation::{
     AccessOperation, AuthorityConstraints, AuthorityGrant, AuthorityGrantId, AuthorityPresentation,
-    AuthorityRealmId, FederationPermission, Node, Principal, PrincipalId, PrincipalKind, ScopeId,
-    ScopeSelection, SubscriptionLiveness,
+    AuthorityRealmId, FederationPermission, NodeHandle, Principal, PrincipalId, PrincipalKind,
+    ScopeId, ScopeSelection, SubscriptionLiveness,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -20,7 +20,7 @@ fn principal(id: &str) -> Principal {
 }
 
 fn open_authority() -> Result<(ApplicationHost, Arc<AuthorityPolicy>, Principal), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let application =
         AuthorityPolicy::install(MykoApplication::new()).map_err(|error| error.to_string())?;
     let application = ApplicationHost::new(node.clone(), application)?;

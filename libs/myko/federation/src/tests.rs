@@ -2,15 +2,15 @@ use super::*;
 use myko_items::{myko_item, myko_service};
 use sha2::Sha256;
 
-fn install_allow_all(node: &Node) -> Arc<dyn AccessPolicy> {
+fn install_allow_all(node: &NodeHandle) -> Arc<dyn AccessPolicy> {
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone()).unwrap();
     policy
 }
 
-fn allow_all_node() -> Node {
+fn allow_all_node() -> NodeHandle {
     static POLICY: std::sync::OnceLock<Arc<dyn AccessPolicy>> = std::sync::OnceLock::new();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let policy = POLICY
         .get_or_init(|| Arc::new(AllowAllAccessPolicy))
         .clone();
@@ -321,7 +321,7 @@ fn nested_scope_parent_is_immutable() {
     ));
 }
 
-fn pending_nested_scope() -> (Node, EventEnvelope, ScopeId, ScopeId) {
+fn pending_nested_scope() -> (NodeHandle, EventEnvelope, ScopeId, ScopeId) {
     let dependency_source = allow_all_node();
     commit_test_record(&dependency_source, "topology-parent", "ready");
     let dependency_history = dependency_source.events_after(None).unwrap();
@@ -523,7 +523,7 @@ fn local_pending_history_is_not_authoritative_absence_and_does_not_block_other_s
         .unwrap()
         .origin
         .node_id;
-    let node = Node::with_backend(Arc::new(InMemoryBackend::new(origin)));
+    let node = NodeHandle::with_backend(Arc::new(InMemoryBackend::new(origin)));
     let _policy = install_allow_all(&node);
     for event in history {
         node.ingest(event).unwrap();
@@ -755,7 +755,7 @@ fn selected_authorization_cannot_use_a_parent_edge_received_after_its_cut() {
     assert_eq!(current.value.unwrap().len(), 1);
 }
 
-fn pending_item_without_its_scope_ancestor() -> (Node, EventEnvelope, ScopeId) {
+fn pending_item_without_its_scope_ancestor() -> (NodeHandle, EventEnvelope, ScopeId) {
     let ancestor = allow_all_node();
     let project = FederationProjectId::from("unknown-ancestor-project");
     let scene = FederationSceneId::from("unknown-ancestor-scene");
@@ -794,7 +794,7 @@ fn pending_item_without_its_scope_ancestor() -> (Node, EventEnvelope, ScopeId) {
             Vec::new(),
         )
         .unwrap();
-    let node = Node::with_backend(Arc::new(InMemoryBackend::new(writer.node_id())));
+    let node = NodeHandle::with_backend(Arc::new(InMemoryBackend::new(writer.node_id())));
     for event in writer
         .events_after(None)
         .unwrap()
@@ -842,7 +842,7 @@ fn selected_subtree_is_incomplete_when_a_pending_items_ancestor_is_missing() {
     assert_eq!(ready.value.unwrap().len(), 1);
 }
 
-fn ready_nested_scope_on_its_author() -> (Node, ScopeId, ScopeId) {
+fn ready_nested_scope_on_its_author() -> (NodeHandle, ScopeId, ScopeId) {
     let (retained, dependency, project_scope, scene_scope) = pending_nested_scope();
     retained.ingest(dependency).unwrap();
     let history = retained.events_after(None).unwrap();
@@ -852,7 +852,7 @@ fn ready_nested_scope_on_its_author() -> (Node, ScopeId, ScopeId) {
         .unwrap()
         .origin
         .node_id;
-    let node = Node::with_backend(Arc::new(InMemoryBackend::new(origin)));
+    let node = NodeHandle::with_backend(Arc::new(InMemoryBackend::new(origin)));
     let _policy = install_allow_all(&node);
     for event in history {
         node.ingest(event).unwrap();
@@ -1259,11 +1259,16 @@ fn batch(command: &CommandRequest) -> ChangeBatch {
     }
 }
 
-fn commit_test_record(node: &Node, id: &str, value: &str) -> TestRecord {
+fn commit_test_record(node: &NodeHandle, id: &str, value: &str) -> TestRecord {
     commit_test_record_in(node, ScopeId::new("session:test"), id, value)
 }
 
-fn commit_test_record_in(node: &Node, scope_id: ScopeId, id: &str, value: &str) -> TestRecord {
+fn commit_test_record_in(
+    node: &NodeHandle,
+    scope_id: ScopeId,
+    id: &str,
+    value: &str,
+) -> TestRecord {
     let mut request = request(CommandId::new());
     request.scope_id = scope_id;
     let executing = node.admit(request.clone()).unwrap().snapshot().clone();
@@ -1288,7 +1293,7 @@ fn commit_test_record_in(node: &Node, scope_id: ScopeId, id: &str, value: &str) 
     record
 }
 
-fn commit_test_marker(node: &Node, id: &str, value: &str) {
+fn commit_test_marker(node: &NodeHandle, id: &str, value: &str) {
     let request = request(CommandId::new());
     let executing = node.admit(request.clone()).unwrap().snapshot().clone();
     let marker = TestMarker {
@@ -1341,7 +1346,7 @@ fn mutation_in<T: MykoItem>(scope_id: &ScopeId, item: &T) -> ItemMutation {
 }
 
 fn commit_nested_scene(
-    node: &Node,
+    node: &NodeHandle,
     project_id: &FederationProjectId,
     scene_id: &FederationSceneId,
     element_id: &FederationSceneElementId,
@@ -1843,7 +1848,7 @@ fn typed_command_context_owns_atomic_item_batch_and_result_encoding() {
 
 #[test]
 fn command_effects_fail_closed_without_an_installed_policy() {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let request = request(CommandId::new());
     assert!(matches!(
         node.submit(request.clone()),
@@ -2074,7 +2079,7 @@ fn declared_command_schema_mismatch_does_not_claim_execution() {
 
 #[test]
 fn trusted_submission_cannot_be_claimed_by_an_ordinary_dispatcher() {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     node.set_command_access_policy(Arc::new(DenyAllAccessPolicy))
         .unwrap();
     let command = DeclaredCommand::new(
@@ -2230,7 +2235,7 @@ fn local_pending_discovery_never_executes_a_replicated_submission() {
 
 #[test]
 fn pending_discovery_includes_prepared_effects_but_not_handler_bodies() {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let policy = install_allow_all(&node);
     let command = DeclaredCommand::new(
         CommandId::new(),
@@ -2572,7 +2577,7 @@ fn current_item_state_is_bounded_and_rehydrates_a_typed_query() {
 
 #[test]
 fn raw_item_snapshot_rejects_unqualified_scope_payloads() {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let project_id = FederationProjectId::from("project-1");
     let scene_id = FederationSceneId::from("scene-1");
     let current_parent_scope = ScopeId::for_item::<FederationProject>(&project_id);
@@ -3180,7 +3185,7 @@ fn selected_queries_use_authorized_view_and_node_owned_completeness() {
     let principal = PrincipalId::new("node:selected-reader");
     let presentation = AuthorityPresentation::direct_node(principal.clone());
 
-    let unavailable = Node::in_memory().query_items_selected(
+    let unavailable = NodeHandle::in_memory().query_items_selected(
         principal.clone(),
         presentation.clone(),
         source.node_id(),
@@ -3485,7 +3490,7 @@ fn stale_lifecycle_events_cannot_resurrect_a_cancelled_command() {
 
 #[test]
 fn failed_durable_append_never_changes_visible_state() {
-    let node = Node::from_journal(Arc::new(FailingJournal {
+    let node = NodeHandle::from_journal(Arc::new(FailingJournal {
         node_id: NodeId::new(),
         storage_incarnation: StorageIncarnationId::new(),
     }))
@@ -4455,7 +4460,7 @@ fn live_events_are_filtered_and_drop_only_for_a_slow_subscriber() {
 
 #[test]
 fn command_snapshot_requires_canonical_scope_spelling() {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = install_allow_all(&node);
     let record_id = TestRecordId::from("record-1");
     let current_scope = ScopeId::for_item::<TestRecord>(&record_id);

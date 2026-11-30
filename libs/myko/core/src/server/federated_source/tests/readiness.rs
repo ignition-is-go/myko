@@ -4,7 +4,7 @@ async fn native_map_open_preserves_pending_history(
     kind: myko_federation::HandlerKind,
     handler_id: &str,
 ) -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let dependency = unrelated_dependency_event()?;
     commit_after(&node, Some(&record(2)), vec![dependency.origin])?;
@@ -131,7 +131,7 @@ async fn nested_view_open_preserves_pending_history() -> Result<(), String> {
 #[tokio::test]
 async fn cached_query_retains_lifecycle_and_rejects_raw_map_conversion() -> Result<(), String> {
     let _serial = crate::test_util::scheduler_test_serial();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let server = retained_context(node.clone())?;
     let request = Arc::new(RequestContext::internal(
@@ -185,7 +185,7 @@ async fn cached_query_retains_lifecycle_and_rejects_raw_map_conversion() -> Resu
 #[tokio::test(flavor = "current_thread")]
 async fn cached_origin_query_opens_after_another_origin_advances_history() -> Result<(), String> {
     let _serial = crate::test_util::scheduler_test_serial();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let host = ApplicationHost::new(
         node.clone(),
@@ -213,7 +213,7 @@ async fn cached_origin_query_opens_after_another_origin_advances_history() -> Re
     )?;
     wait_for_frames(&priming_frames, 1).await?;
 
-    let other = Node::in_memory();
+    let other = NodeHandle::in_memory();
     commit(&other, Some(&record(2)))?;
     for event in other
         .events_after(None)
@@ -248,7 +248,7 @@ async fn cached_origin_query_opens_after_another_origin_advances_history() -> Re
 #[test]
 fn handler_setup_errors_reach_callers_without_empty_results() -> Result<(), String> {
     let _serial = crate::test_util::scheduler_test_serial();
-    let server = retained_context(Node::in_memory())?;
+    let server = retained_context(NodeHandle::in_memory())?;
     let request = Arc::new(RequestContext::internal(
         "missing-federated-route".into(),
         server.host_id,
@@ -266,7 +266,7 @@ fn handler_setup_errors_reach_callers_without_empty_results() -> Result<(), Stri
 #[tokio::test]
 async fn cached_and_composed_reports_preserve_dependency_lifecycle() -> Result<(), String> {
     let _serial = crate::test_util::scheduler_test_serial();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let server = retained_context(node.clone())?;
     let request = Arc::new(crate::request::RequestContext::internal(
@@ -321,7 +321,7 @@ async fn cached_and_composed_reports_preserve_dependency_lifecycle() -> Result<(
 #[tokio::test]
 async fn native_report_preserves_readiness_when_its_value_does_not_change() -> Result<(), String> {
     let _serial = crate::test_util::scheduler_test_serial();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let host = ApplicationHost::new(
         node.clone(),
@@ -391,7 +391,7 @@ fn value(source: &FederatedMapSource) -> Result<u64, String> {
 }
 
 async fn initial_pending_projection(source_filtered: bool) -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let dependency = unrelated_dependency_event()?;
     commit_after(&node, Some(&record(2)), vec![dependency.origin])?;
@@ -415,7 +415,7 @@ async fn initial_pending_projection(source_filtered: bool) -> Result<(), String>
 }
 
 async fn live_pending_projection(source_filtered: bool) -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit(&node, Some(&record(1)))?;
     let source = FederatedMapSource::start::<ProjectionRecord>(
         &node,
@@ -479,7 +479,7 @@ async fn next_publication<T, C>(
     publications: &mut myko_federation::LivePublicationStream<
         myko_federation::LiveSubscriptionState<T, C>,
     >,
-    node: &Node,
+    node: &NodeHandle,
 ) -> Result<myko_federation::LivePublication<myko_federation::LiveSubscriptionState<T, C>>, String>
 where
     T: hyphae::CellValue,
@@ -509,7 +509,7 @@ where
 
 async fn next_report_frame(
     frames: &Mutex<Vec<myko_wire::NodeFrame>>,
-    node: &Node,
+    node: &NodeHandle,
 ) -> Result<myko_wire::NodeFrame, String> {
     let through = node
         .local_history_cut()
@@ -565,7 +565,7 @@ async fn source_filtered_live_projection_withholds_and_recovers_pending_history(
 async fn pending_history_is_scoped_but_unscoped_projections_remain_desynchronized()
 -> Result<(), String> {
     let _serial = crate::test_util::scheduler_test_serial();
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let dependency = unrelated_dependency_event()?;
     commit_after(&node, Some(&record(2)), vec![dependency.origin])?;
     for source in [None, Some(node.node_id())] {
@@ -596,7 +596,7 @@ async fn readiness_recovers_even_when_the_released_event_does_not_change_rows() 
 {
     let _serial = crate::test_util::scheduler_test_serial();
     for source_filtered in [false, true] {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let source = FederatedMapSource::start::<ProjectionRecord>(
             &node,
             source_filtered.then(|| node.node_id()),
@@ -643,7 +643,7 @@ async fn queued_projection_updates_do_not_borrow_readiness_from_a_later_cut() ->
 {
     let _serial = crate::test_util::scheduler_test_serial();
     for source in [false, true] {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         commit(&node, Some(&record(1)))?;
         let (_, mut watch) = node
             .watch_item_projection::<ProjectionRecord>(

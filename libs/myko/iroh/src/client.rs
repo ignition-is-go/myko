@@ -10,8 +10,8 @@ use super::{
     IrohReplicationError, ItemClient, ItemProjection, ItemQuery, ItemQueryResult,
     ItemQuerySnapshot, ItemQueryStream, ItemQueryUpdate, ItemStatePageFuture, ItemStateRequest,
     ItemStateSnapshot, JoinHandle, LiveSubscription, LiveSubscriptionState, MYKO_REPLICATION_ALPN,
-    MykoClient, Node, NodeId, NodeRequestEnvelope, ProvenanceHop, ReconnectPolicy, RecvStream,
-    ReplicationCursorKey, ReplicationCursorStore, ReplicationFrame, ReplicationRequest,
+    MykoClient, NodeHandle, NodeId, NodeRequestEnvelope, ProvenanceHop, ReconnectPolicy,
+    RecvStream, ReplicationCursorKey, ReplicationCursorStore, ReplicationFrame, ReplicationRequest,
     ReplicationSelection, Router, ScopeId, SignedControlProposal, SignedControlVote,
     SubscriptionLiveness, authorization_error, live_subscription, pairing, read_command_frame,
     read_frame, write_request_envelope, write_request_with_authority,
@@ -23,7 +23,7 @@ mod authorization_tests;
 /// Running Iroh endpoint that serves and pulls Myko replication batches.
 #[derive(Debug, Clone)]
 pub struct IrohReplicator {
-    pub(super) node: Node,
+    pub(super) node: NodeHandle,
     pub(super) sessions: FederatedSession,
     pub(super) pairing: pairing::PairingRegistry,
     pub(super) router: Router,

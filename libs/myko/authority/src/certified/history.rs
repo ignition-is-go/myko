@@ -7,8 +7,8 @@ use chrono::{DateTime, Utc};
 use myko_federation::{
     AccessAttempt, AuthorizationBinding, AuthorizationDecision, AuthorizationPhase,
     CertifiedControlChain, CertifiedControlContext, ChallengeId, CommandId, ControlAnchor,
-    ControlTransition, EventEnvelope, EventId, LogPosition, MykoService as _, Node, NodeEvent,
-    ScopeId, ScopeTopology, ServiceId, causal_replay,
+    ControlTransition, EventEnvelope, EventId, LogPosition, MykoService as _, NodeEvent,
+    NodeHandle, ScopeId, ScopeTopology, ServiceId, causal_replay,
     control_quorum::{ControlEpochId, ControlHead, ControlValue, ControllerId},
 };
 use serde::{Deserialize, Serialize};
@@ -499,7 +499,7 @@ impl AuthorityHistory {
     /// # Errors
     /// Returns an error when the local history itself contains conflicting
     /// immutable event identities or cannot be read.
-    pub fn replay(node: &Node, anchor: AuthorityAnchor) -> Result<Self, String> {
+    pub fn replay(node: &NodeHandle, anchor: AuthorityAnchor) -> Result<Self, String> {
         let history = node.events_after(None).map_err(|error| error.to_string())?;
         Self::from_events(history, anchor)
     }

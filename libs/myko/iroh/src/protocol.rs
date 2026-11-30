@@ -394,7 +394,7 @@ impl IrohReplicator {
     /// # Errors
     ///
     /// Returns an error if the Iroh endpoint cannot bind.
-    pub async fn bind(node: Node) -> Result<Self, IrohReplicationError> {
+    pub async fn bind(node: NodeHandle) -> Result<Self, IrohReplicationError> {
         Self::bind_with_policy(node, Arc::new(myko_federation::DenyAllAccessPolicy)).await
     }
 
@@ -405,7 +405,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the Iroh endpoint cannot bind.
     pub async fn bind_with_policy(
-        node: Node,
+        node: NodeHandle,
         initial_policy: Arc<dyn AccessPolicy>,
     ) -> Result<Self, IrohReplicationError> {
         let endpoint = Endpoint::bind(presets::N0)
@@ -458,7 +458,7 @@ impl IrohReplicator {
     /// # Errors
     ///
     /// Returns an error if the loopback address is invalid or cannot be bound.
-    pub async fn bind_loopback(node: Node) -> Result<Self, IrohReplicationError> {
+    pub async fn bind_loopback(node: NodeHandle) -> Result<Self, IrohReplicationError> {
         Self::bind_loopback_with_policy(node, Arc::new(myko_federation::DenyAllAccessPolicy)).await
     }
 
@@ -468,7 +468,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the loopback address is invalid or cannot be bound.
     pub async fn bind_loopback_with_policy(
-        node: Node,
+        node: NodeHandle,
         initial_policy: Arc<dyn AccessPolicy>,
     ) -> Result<Self, IrohReplicationError> {
         let endpoint = Endpoint::builder(presets::Minimal)
@@ -538,7 +538,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the loopback address is invalid or cannot be bound.
     pub async fn bind_loopback_with_secret(
-        node: Node,
+        node: NodeHandle,
         secret_key: SecretKey,
     ) -> Result<Self, IrohReplicationError> {
         Self::bind_loopback_with_secret_and_policy(
@@ -556,7 +556,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the loopback address is invalid or cannot be bound.
     pub async fn bind_loopback_with_secret_and_policy(
-        node: Node,
+        node: NodeHandle,
         secret_key: SecretKey,
         initial_policy: Arc<dyn AccessPolicy>,
     ) -> Result<Self, IrohReplicationError> {
@@ -613,7 +613,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the Iroh endpoint cannot bind.
     pub async fn bind_with_secret(
-        node: Node,
+        node: NodeHandle,
         secret_key: SecretKey,
     ) -> Result<Self, IrohReplicationError> {
         Self::bind_with_secret_and_policy(
@@ -633,7 +633,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the Iroh endpoint cannot bind.
     pub async fn bind_edge_with_secret(
-        node: Node,
+        node: NodeHandle,
         secret_key: SecretKey,
     ) -> Result<Self, IrohReplicationError> {
         Self::bind_with_secret_and_policy(node, secret_key, Arc::new(DenyAllAccessPolicy)).await
@@ -645,7 +645,7 @@ impl IrohReplicator {
     ///
     /// Returns an error if the Iroh endpoint cannot bind.
     pub async fn bind_with_secret_and_policy(
-        node: Node,
+        node: NodeHandle,
         secret_key: SecretKey,
         initial_policy: Arc<dyn AccessPolicy>,
     ) -> Result<Self, IrohReplicationError> {
@@ -681,7 +681,7 @@ impl IrohReplicator {
     }
 
     fn from_endpoint(
-        node: Node,
+        node: NodeHandle,
         endpoint: Endpoint,
         initial_policy: Arc<dyn AccessPolicy>,
     ) -> Self {
@@ -698,7 +698,7 @@ impl IrohReplicator {
     }
 
     fn from_endpoint_inner(
-        node: Node,
+        node: NodeHandle,
         application: Option<ApplicationHost>,
         endpoint: Endpoint,
         initial_policy: Arc<dyn AccessPolicy>,
@@ -1357,7 +1357,7 @@ impl IrohReplicator {
     }
 
     pub(super) async fn pull_scope_on(
-        node: &Node,
+        node: &NodeHandle,
         endpoint: &Endpoint,
         peer: EndpointAddr,
         scope_id: ScopeId,

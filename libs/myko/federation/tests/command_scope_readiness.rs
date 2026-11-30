@@ -2,8 +2,8 @@ use std::{error::Error, sync::Arc};
 
 use myko_federation::{
     AccessPolicy, AllowAllAccessPolicy, AuthorityPresentation, BatchId, ChangeBatch, CommandId,
-    CommandRequest, EventEnvelope, Node, NodeError, PrincipalId, ResourceClaim, ResourceClaimKind,
-    ScopeId, ScopeSelection, ServiceId,
+    CommandRequest, EventEnvelope, NodeError, NodeHandle, PrincipalId, ResourceClaim,
+    ResourceClaimKind, ScopeId, ScopeSelection, ServiceId,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -24,14 +24,14 @@ fn request(scope: &ScopeId, claims: Vec<ResourceClaim>) -> CommandRequest {
     }
 }
 
-fn allow(node: &Node) -> Result<Arc<dyn AccessPolicy>, NodeError> {
+fn allow(node: &NodeHandle) -> Result<Arc<dyn AccessPolicy>, NodeError> {
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(Arc::clone(&policy))?;
     Ok(policy)
 }
 
 fn dependent_history(scope: &ScopeId) -> Result<(EventEnvelope, EventEnvelope), Box<dyn Error>> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let request = request(scope, Vec::new());
     let admission = source.admit(request.clone())?;
     source.commit(
@@ -55,7 +55,7 @@ fn dependent_history(scope: &ScopeId) -> Result<(EventEnvelope, EventEnvelope), 
 
 #[test]
 fn new_submission_into_incomplete_scope_is_not_accepted_or_queued() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let scope = ScopeId::new("records/workspace:one");
     let (parent, child) = dependent_history(&scope)?;
@@ -87,7 +87,7 @@ fn new_submission_into_incomplete_scope_is_not_accepted_or_queued() -> TestResul
 
 #[test]
 fn pending_history_arriving_after_preflight_is_checked_at_durable_submission() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let scope = ScopeId::new("records/workspace:one");
     let command = request(&scope, Vec::new());
@@ -110,7 +110,7 @@ fn pending_history_arriving_after_preflight_is_checked_at_durable_submission() -
 
 #[test]
 fn exact_unrelated_scope_remains_usable_but_declared_dependency_is_checked() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let blocked = ScopeId::new("records/workspace:catching-up");
     let healthy = ScopeId::new("records/workspace:ready");
@@ -137,7 +137,7 @@ fn exact_unrelated_scope_remains_usable_but_declared_dependency_is_checked() -> 
 
 #[test]
 fn accepted_identity_recovery_is_not_a_new_submission() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let scope = ScopeId::new("records/workspace:one");
     let command = request(&scope, Vec::new());
@@ -166,7 +166,7 @@ fn accepted_identity_recovery_is_not_a_new_submission() -> TestResult {
 
 #[test]
 fn unresolved_topology_cannot_prove_an_event_is_outside_a_subtree() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let root = ScopeId::new("records/workspace:root");
     let possible_child = ScopeId::new("records/folder:child");
@@ -186,7 +186,7 @@ fn unresolved_topology_cannot_prove_an_event_is_outside_a_subtree() -> TestResul
 #[test]
 fn concurrent_ingestion_and_submission_have_one_history_order() -> TestResult {
     for _ in 0..32 {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let _policy = allow(&node)?;
         let scope = ScopeId::new("records/workspace:one");
         let (_, child) = dependent_history(&scope)?;

@@ -13,7 +13,7 @@ fn retains(history: &[EventEnvelope], expected: &EventEnvelope) -> bool {
 }
 
 fn controller_endpoint(
-    nodes: &[Node; 3],
+    nodes: &[NodeHandle; 3],
     transports: &[IrohReplicator; 3],
     keys: &[SigningKey; 3],
 ) -> Result<CertifiedAuthorityControlEndpoint, Box<dyn Error>> {
@@ -40,7 +40,7 @@ fn controller_endpoint(
 }
 
 async fn check_proposer_routes(
-    nodes: &[Node; 3],
+    nodes: &[NodeHandle; 3],
     transports: &[IrohReplicator; 3],
     keys: &[SigningKey; 3],
 ) -> TestResult {
@@ -155,7 +155,7 @@ fn evidence_bindings_reject_unknown_and_duplicate_callers() -> TestResult {
     let caller = Principal::node(PrincipalId::new("bound"));
     let endpoint = || {
         CertifiedAuthorityControlEndpoint::new(
-            Node::in_memory(),
+            NodeHandle::in_memory(),
             anchor()?,
             key.clone(),
             vec![AuthorityControllerPrincipal::new(

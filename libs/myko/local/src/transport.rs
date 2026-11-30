@@ -99,7 +99,7 @@ impl LocalNodeServer {
     /// permission failure.
     pub async fn spawn(
         socket_path: impl AsRef<Path>,
-        node: Node,
+        node: NodeHandle,
         principal_id: PrincipalId,
         access_policy: Arc<dyn AccessPolicy>,
     ) -> Result<Self, LocalPeerError> {

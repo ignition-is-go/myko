@@ -1,6 +1,10 @@
 use super::*;
 
-async fn wait_for_permission(node: &Node, request: &AccessAttempt, permitted: bool) -> TestResult {
+async fn wait_for_permission(
+    node: &NodeHandle,
+    request: &AccessAttempt,
+    permitted: bool,
+) -> TestResult {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let node = node.clone();

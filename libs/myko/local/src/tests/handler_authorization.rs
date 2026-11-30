@@ -47,7 +47,7 @@ async fn handler_authorization_preserves_idle_revocation() -> Result<(), Box<dyn
 async fn check_handler_denial(denied_at_open: bool) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("local-scope");
     let record = commit_record(&node, scope.clone(), "protected-record")?;
     let (denials_tx, denials_rx) = flume::unbounded();
@@ -153,7 +153,7 @@ async fn check_handler_reactive_recovery(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("local-scope");
     commit_record(&node, scope.clone(), "protected-record")?;
     let (denials_tx, _denials_rx) = flume::unbounded();

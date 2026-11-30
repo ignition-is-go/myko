@@ -151,7 +151,7 @@ impl AuthorityFactSources {
 }
 
 pub(super) fn load_state(
-    node: &Node,
+    node: &NodeHandle,
     realm_id: &AuthorityRealmKey,
 ) -> Result<EvaluationState, myko_federation::NodeError> {
     let scope = authority_realm_scope(realm_id);

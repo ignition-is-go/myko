@@ -13,7 +13,7 @@ async fn forged_handler_service_is_rejected() -> Result<(), Box<dyn std::error::
 {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     commit_record(&node, ScopeId::new("local-scope"), "owned-record")?;
     let server = LocalNodeServer::spawn_application(
         &socket,
@@ -54,9 +54,9 @@ async fn node_without_application_retains_history_but_rejects_handlers()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     commit_record(&source, ScopeId::new("local-scope"), "owned-record")?;
-    let storage = Node::in_memory();
+    let storage = NodeHandle::in_memory();
     let history = source.events_after(None)?;
     for event in &history {
         storage.ingest(event.clone())?;
@@ -170,7 +170,7 @@ async fn open_service_scoped_handler(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("local-scope");
     let record = commit_record(&node, scope.clone(), "owned-record")?;
     let server = LocalNodeServer::spawn_application(

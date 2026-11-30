@@ -7,8 +7,8 @@ use myko::server::{
 };
 use myko_federation::{
     CertifiedControlChain, CommandId, ControlAnchor, ExecutionAssignment,
-    ExecutionAssignmentController, ExecutionAssignmentsAtHead, FederationPermission, Node, NodeId,
-    Principal, ScopeGrant, ScopeGrantCoverage, ScopeGrantPolicy, ScopeId, ServiceId,
+    ExecutionAssignmentController, ExecutionAssignmentsAtHead, FederationPermission, NodeHandle,
+    NodeId, Principal, ScopeGrant, ScopeGrantCoverage, ScopeGrantPolicy, ScopeId, ServiceId,
     control_quorum::{ControlBallot, ControlEpochId, ControlHead, ControllerId},
 };
 use myko_iroh::{IrohReplicator, IrohScopedEvidenceEndpoint, endpoint_principal_id};
@@ -22,7 +22,7 @@ mod history_boundary;
 mod observations;
 
 struct Peer {
-    node: Node,
+    node: NodeHandle,
     key: SigningKey,
     transport: IrohReplicator,
 }

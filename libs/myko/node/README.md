@@ -2,7 +2,7 @@
 
 `myko-node` is the restartable native-node composition for Myko federation. It combines:
 
-- a transport-neutral `myko-federation::Node`;
+- a transport-neutral `myko-federation::NodeHandle`;
 - an immutable `myko-redb::RedbJournal` and source-aware peer checkpoints;
 - one persistent-identity `myko-iroh::IrohReplicator`; and
 - framework-owned `Peer` items with a retained reactive Iroh reconciler.

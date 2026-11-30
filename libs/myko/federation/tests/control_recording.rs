@@ -71,7 +71,7 @@ fn durable_backend_records_matching_unverified_statement_only_after_manifest_ver
         events: Mutex::new(Vec::new()),
         fail_next_append: AtomicBool::new(false),
     });
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     if node.storage_incarnation()? != Some(journal.storage_incarnation) {
         return Err("node did not expose its journal incarnation".into());
     }
@@ -116,7 +116,7 @@ fn durable_backend_records_matching_unverified_statement_only_after_manifest_ver
         return Err("same-process retry appended or broadcast a duplicate statement".into());
     }
     drop(node);
-    let reopened = Node::from_journal(journal)?;
+    let reopened = NodeHandle::from_journal(journal)?;
     if reopened.record_retained_history_statement(signed, &manifest)? != recorded
         || reopened.local_history_cut()? != recorded_cut
     {
@@ -133,7 +133,7 @@ fn volatile_backend_cannot_record_a_retained_history_statement() -> Result<(), B
         events: Mutex::new(Vec::new()),
         fail_next_append: AtomicBool::new(false),
     });
-    let durable = Node::from_journal(durable_journal)?;
+    let durable = NodeHandle::from_journal(durable_journal)?;
     let scope = ScopeId::new("control:scope");
     let manifest = SelectedHistorySnapshot::current(&durable)?
         .retained_manifest(&ScopeSelection::Exact(scope))?;
@@ -144,7 +144,7 @@ fn volatile_backend_cannot_record_a_retained_history_statement() -> Result<(), B
         &manifest,
     )?;
     let signed = SignedRetainedHistoryStatement::from_signature(statement, [7; 32], [8; 64]);
-    let volatile = Node::in_memory();
+    let volatile = NodeHandle::in_memory();
     if volatile.storage_incarnation()?.is_some() {
         return Err("volatile backend advertised a durable storage identity".into());
     }
@@ -166,7 +166,7 @@ fn failed_control_append_is_invisible_and_retry_reuses_the_position() -> Result<
         events: Mutex::new(Vec::new()),
         fail_next_append: AtomicBool::new(false),
     });
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
     let _policy = policy;
@@ -224,7 +224,7 @@ fn recording_rejects_another_storage_incarnation_without_changing_history()
         events: Mutex::new(Vec::new()),
         fail_next_append: AtomicBool::new(false),
     });
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
     let _policy = policy;
@@ -267,7 +267,7 @@ fn recording_rejects_another_storage_incarnation_without_changing_history()
 #[test]
 fn retained_verification_rejects_conflicting_replay_even_when_last_body_matches()
 -> Result<(), Box<dyn Error>> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
     let _policy = policy;
@@ -323,7 +323,7 @@ fn volatile_backend_cannot_release_a_control_vote() -> Result<(), Box<dyn Error>
         counter: 9,
         proposer: ControllerId(key.verifying_key().to_bytes()),
     };
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     if !matches!(
         node.vote_control(&verifier.prepare_request(ballot)?, &key),
         Err(NodeError::DurableJournalRequired)
@@ -344,7 +344,7 @@ fn control_vote_is_ready_without_fake_obligations_and_stays_in_its_realm()
         proposer: ControllerId(key.verifying_key().to_bytes()),
     };
     let journal = voting_journal();
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let vote = node.vote_control(&verifier.prepare_request(ballot)?, &key)?;
     let realm = ScopeSelection::Exact(vote.message.slot.realm);
     let event = journal.replay()?.pop().ok_or("missing vote event")?;
@@ -385,7 +385,7 @@ fn failed_prepare_does_not_release_broadcast_or_remember_a_promise() -> Result<(
     };
     let low = ControlBallot { counter: 1, ..high };
     let journal = voting_journal();
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let before_cut = node.local_history_cut()?;
     let mut events = node.subscribe_from_now()?;
     journal.fail_next_append.store(true, Ordering::Release);
@@ -414,7 +414,7 @@ fn failed_prepare_does_not_release_broadcast_or_remember_a_promise() -> Result<(
         return Err("exact prepare retry appended or broadcast a second vote".into());
     }
     drop(node);
-    let reopened = Node::from_journal(journal.clone())?;
+    let reopened = NodeHandle::from_journal(journal.clone())?;
     if reopened.vote_control(&verifier.prepare_request(low)?, &key)? != response
         || journal.replay()? != history
     {
@@ -432,7 +432,7 @@ fn failed_accept_preserves_only_the_promise_until_retry_commits() -> Result<(), 
         proposer: ControllerId(key.verifying_key().to_bytes()),
     };
     let journal = voting_journal();
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let prepare_request = verifier.prepare_request(ballot)?;
     let promise = node.vote_control(&prepare_request, &key)?;
     let prepared = verifier.verify_prepare(ballot, std::slice::from_ref(&promise))?;
@@ -451,7 +451,7 @@ fn failed_accept_preserves_only_the_promise_until_retry_commits() -> Result<(), 
         return Err("failed accept released a vote, appended state, or broadcast".into());
     }
     drop(node);
-    let reopened = Node::from_journal(journal.clone())?;
+    let reopened = NodeHandle::from_journal(journal.clone())?;
     if reopened.vote_control(&prepare_request, &key)? != promise || journal.replay()? != before {
         return Err("failed accept appeared in a reopened prepare response".into());
     }
@@ -476,7 +476,7 @@ fn concurrent_same_ballot_accepts_share_the_journal_lock() -> Result<(), Box<dyn
         proposer: ControllerId(key.verifying_key().to_bytes()),
     };
     let journal = voting_journal();
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let promise = node.vote_control(&verifier.prepare_request(ballot)?, &key)?;
     let first_proposal = adversarial_proposal(&key, &promise, b"first")?;
     let second_proposal = adversarial_proposal(&key, &promise, b"second")?;
@@ -565,7 +565,7 @@ fn ambiguous_append_cannot_issue_lower_vote_from_stale_memory() -> Result<(), Bo
         inner: voting_journal(),
         fail_after_append: AtomicBool::new(true),
     });
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let mut events = node.subscribe_from_now()?;
     if !matches!(
         node.vote_control(&verifier.prepare_request(high)?, &key),
@@ -588,7 +588,7 @@ fn ambiguous_append_cannot_issue_lower_vote_from_stale_memory() -> Result<(), Bo
         );
     }
     drop(node);
-    let reopened = Node::from_journal(journal.clone())?;
+    let reopened = NodeHandle::from_journal(journal.clone())?;
     if reopened
         .vote_control(&verifier.prepare_request(low)?, &key)
         .is_ok()
@@ -612,13 +612,13 @@ fn proposal_requires_durability_and_failed_append_remains_retryable() -> Result<
         proposer: ControllerId(key.verifying_key().to_bytes()),
     };
     let journal = voting_journal();
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let promise = node.vote_control(&verifier.prepare_request(ballot)?, &key)?;
     let prepared = verifier.verify_prepare(ballot, &[promise])?;
     let request = prepared.proposal_request(&ControlValue(b"chosen proposal".to_vec()))?;
     if node.propose_control(&request, &SigningKey::from_bytes(&[2; 32]))
         != Err(NodeError::ControlVote(ControlQuorumError::UnknownProposer))
-        || Node::in_memory().propose_control(&request, &key)
+        || NodeHandle::in_memory().propose_control(&request, &key)
             != Err(NodeError::DurableJournalRequired)
     {
         return Err("proposal accepted wrong key or volatile storage".into());
@@ -661,7 +661,7 @@ fn ambiguous_proposal_append_recovers_original_binding_after_reopen() -> Result<
         inner: voting_journal(),
         fail_after_append: AtomicBool::new(false),
     });
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let promise = node.vote_control(&verifier.prepare_request(ballot)?, &key)?;
     let prepared = verifier.verify_prepare(ballot, &[promise])?;
     let value = ControlValue(b"durable despite error".to_vec());
@@ -682,7 +682,7 @@ fn ambiguous_proposal_append_recovers_original_binding_after_reopen() -> Result<
         return Err("ambiguous proposal allowed stale-cache reuse".into());
     }
     drop(node);
-    let reopened = Node::from_journal(journal.clone())?;
+    let reopened = NodeHandle::from_journal(journal.clone())?;
     let recovered = reopened.propose_control(&request, &key)?;
     if recovered.message.value != value
         || journal.replay()?.len() != 2
@@ -705,7 +705,7 @@ fn concurrent_proposal_requests_cannot_split_one_ballot() -> Result<(), Box<dyn 
         proposer: ControllerId(key.verifying_key().to_bytes()),
     };
     let journal = voting_journal();
-    let node = Node::from_journal(journal.clone())?;
+    let node = NodeHandle::from_journal(journal.clone())?;
     let promise = node.vote_control(&verifier.prepare_request(ballot)?, &key)?;
     let prepared = verifier.verify_prepare(ballot, &[promise])?;
     let first = prepared.proposal_request(&ControlValue(b"first".to_vec()))?;

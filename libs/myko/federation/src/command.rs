@@ -525,7 +525,7 @@ impl CommandStateStream {
 
 /// Gap-free current-then-live watch for one durable command lifecycle.
 pub struct CommandWatch {
-    pub(super) node: Node,
+    pub(super) node: NodeHandle,
     pub(super) command_id: CommandId,
     pub(super) current: CommandSnapshot,
     pub(super) events: EventSubscription,
@@ -582,7 +582,7 @@ impl CommandWatch {
 
 /// Causally ready catalog changes, with one atomic batch per consumed log cut.
 pub struct CommandCatalogWatch {
-    pub(super) node: Node,
+    pub(super) node: NodeHandle,
     pub(super) request: CommandWatchRequest,
     pub(super) current: BTreeMap<String, CommandStateEntry>,
     pub(super) events: EventSubscription,

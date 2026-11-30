@@ -25,8 +25,8 @@ fn obligations(approver: &Principal, names: &[&str]) -> Vec<Obligation> {
 }
 
 async fn challenges(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     approver: &Principal,
     names: &[&str],
 ) -> Result<AuthorityChallenge, Box<dyn Error>> {

@@ -1,19 +1,19 @@
 use std::sync::Arc;
 
-use myko_federation::Node;
+use myko_federation::NodeHandle;
 use tokio::sync::Mutex;
 
 use super::{AuthorityAnchor, AuthorityHistory};
 
 #[derive(Debug)]
 pub(in crate::certified) struct AuthorityHistoryCache {
-    node: Node,
+    node: NodeHandle,
     anchor: AuthorityAnchor,
     snapshot: Mutex<Option<Arc<AuthorityHistory>>>,
 }
 
 impl AuthorityHistoryCache {
-    pub(in crate::certified) fn new(node: Node, anchor: AuthorityAnchor) -> Self {
+    pub(in crate::certified) fn new(node: NodeHandle, anchor: AuthorityAnchor) -> Self {
         Self {
             node,
             anchor,
@@ -135,7 +135,7 @@ mod tests {
             ControlHead([43; 32]),
             vec![ControllerId(key.verifying_key().to_bytes())],
         )?;
-        let cache = Arc::new(AuthorityHistoryCache::new(Node::in_memory(), anchor));
+        let cache = Arc::new(AuthorityHistoryCache::new(NodeHandle::in_memory(), anchor));
         let held = Arc::clone(&cache);
         let (ready, acquired) = flume::bounded(1);
         let (release, released) = flume::bounded(1);
@@ -178,7 +178,7 @@ mod tests {
             ControlHead([53; 32]),
             vec![ControllerId(key.verifying_key().to_bytes())],
         )?;
-        let cache = AuthorityHistoryCache::new(Node::in_memory(), anchor);
+        let cache = AuthorityHistoryCache::new(NodeHandle::in_memory(), anchor);
         let mut replay = std::pin::pin!(cache.history_for_exact_snapshot());
         let mut context = Context::from_waker(Waker::noop());
         match replay.as_mut().poll(&mut context) {

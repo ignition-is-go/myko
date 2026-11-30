@@ -122,7 +122,7 @@ async fn photo_latency() -> Outcome<(Vec<f64>, Vec<f64>)> {
 /// tell the command's own cost from the journal's.
 fn add_in_memory() -> Outcome<Vec<f64>> {
     let host = myko::ApplicationHost::new(
-        myko_federation::Node::in_memory(),
+        myko_federation::NodeHandle::in_memory(),
         myko::MykoApplication::linked(),
     )?;
     let album = AlbumId::from("bench");

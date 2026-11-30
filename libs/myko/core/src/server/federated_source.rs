@@ -9,9 +9,9 @@ use std::{
 
 use hyphae::{Cell, CellImmutable, CellMap, CellMutable, Gettable as _, MapDiff, Mutable as _};
 use myko_federation::{
-    EventEnvelope, LiveSubscription, LiveSubscriptionWriter, LogPosition, MutationOperation, Node,
-    NodeEvent, NodeId, ScopeId, ScopeSelection, ScopeTopology, SelectedHistorySnapshot, ServiceId,
-    SubscriptionLiveness, live_subscription,
+    EventEnvelope, LiveSubscription, LiveSubscriptionWriter, LogPosition, MutationOperation,
+    NodeEvent, NodeHandle, NodeId, ScopeId, ScopeSelection, ScopeTopology, SelectedHistorySnapshot,
+    ServiceId, SubscriptionLiveness, live_subscription,
 };
 
 use crate::{
@@ -120,7 +120,7 @@ where
     T: MykoItem,
 {
     fn start(
-        node: &Node,
+        node: &NodeHandle,
         selection: ScopeSelection,
         executor: &tokio::runtime::Handle,
     ) -> Result<Self, String> {
@@ -284,7 +284,7 @@ impl FederatedMapSource {
     ///
     /// Returns an error when history cannot be projected or followed.
     pub fn start<T>(
-        node: &Node,
+        node: &NodeHandle,
         source_node: Option<NodeId>,
         scope_id: Option<ScopeId>,
         executor: &tokio::runtime::Handle,
@@ -569,7 +569,7 @@ impl Drop for DedicatedExecutor {
 
 /// Node-owned federation projections shared by all retained handlers.
 pub struct FederatedRuntime {
-    node: Node,
+    node: NodeHandle,
     executor: DedicatedExecutor,
     sources: Mutex<HashMap<SourceKey, Arc<FederatedMapSource>>>,
     sourced_sources: Mutex<HashMap<SourcedSourceKey, Arc<dyn Any + Send + Sync>>>,
@@ -581,7 +581,7 @@ impl FederatedRuntime {
     /// # Errors
     ///
     /// Returns an error when the joined executor thread cannot start.
-    pub fn new(node: Node) -> Result<Self, String> {
+    pub fn new(node: NodeHandle) -> Result<Self, String> {
         Ok(Self {
             node,
             executor: DedicatedExecutor::start()?,
@@ -596,7 +596,7 @@ impl FederatedRuntime {
         self.node.node_id()
     }
 
-    pub(crate) const fn node(&self) -> &Node {
+    pub(crate) const fn node(&self) -> &NodeHandle {
         &self.node
     }
 
@@ -1107,7 +1107,7 @@ mod tests {
         }
     }
 
-    fn retained_context(node: Node) -> Result<Arc<MykoServerContext>, String> {
+    fn retained_context(node: NodeHandle) -> Result<Arc<MykoServerContext>, String> {
         let application = MykoApplication::builder()
             .service::<ProjectionService>()
             .build();
@@ -1129,12 +1129,12 @@ mod tests {
         .map(Arc::new)
     }
 
-    fn commit(node: &Node, item: Option<&ProjectionRecord>) -> Result<(), String> {
+    fn commit(node: &NodeHandle, item: Option<&ProjectionRecord>) -> Result<(), String> {
         commit_after(node, item, Vec::new())
     }
 
     fn commit_after(
-        node: &Node,
+        node: &NodeHandle,
         item: Option<&ProjectionRecord>,
         causal_parents: Vec<myko_federation::EventId>,
     ) -> Result<(), String> {
@@ -1180,7 +1180,7 @@ mod tests {
     #[tokio::test]
     async fn revision_observers_see_matching_rows_in_the_same_wave() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&ProjectionRecordId::from("record"));
         let source = FederatedMapSource::start::<ProjectionRecord>(
             &node,
@@ -1240,8 +1240,8 @@ mod tests {
     async fn sourced_projection_preserves_colliding_ids_and_revision_metadata() -> Result<(), String>
     {
         let _serial = crate::test_util::scheduler_test_serial();
-        let local = Node::in_memory();
-        let remote = Node::in_memory();
+        let local = NodeHandle::in_memory();
+        let remote = NodeHandle::in_memory();
         commit(
             &local,
             Some(&ProjectionRecord {
@@ -1324,7 +1324,7 @@ mod tests {
     }
 
     fn unrelated_dependency_event() -> Result<EventEnvelope, String> {
-        let dependency_source = Node::in_memory();
+        let dependency_source = NodeHandle::in_memory();
         let dependency_request = CommandRequest {
             id: CommandId::new(),
             service_id: ServiceId::new(ProjectionService::SERVICE_ID),
@@ -1354,7 +1354,7 @@ mod tests {
         let dependency_envelope = unrelated_dependency_event()?;
         let dependency = dependency_envelope.origin;
 
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record_id = ProjectionRecordId::from("record");
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&record_id);
         let command = CommandRequest {
@@ -1432,7 +1432,7 @@ mod tests {
     async fn sourced_deletion_waits_for_its_parent_without_changing_an_earlier_cut()
     -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record = ProjectionRecord {
             id: ProjectionRecordId::from("record"),
             value: 1,
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn application_snapshot_reports_pending_then_released_selected_history() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record = ProjectionRecord {
             id: ProjectionRecordId::from("record"),
             value: 1,
@@ -1572,7 +1572,7 @@ mod tests {
     #[tokio::test]
     async fn sourced_snapshot_advances_cut_when_rows_do_not_change() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let selection = ScopeSelection::Exact(ScopeId::for_item::<ProjectionRecord>(
             &ProjectionRecordId::from("record"),
         ));
@@ -1607,7 +1607,7 @@ mod tests {
     #[tokio::test]
     async fn stopping_sourced_driver_invalidates_and_retains_its_payload() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record = ProjectionRecord {
             id: ProjectionRecordId::from("record"),
             value: 9,
@@ -1643,7 +1643,7 @@ mod tests {
     #[tokio::test]
     async fn releasing_one_consumer_keeps_the_node_owned_source_live() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&ProjectionRecordId::from("record"));
         let runtime = FederatedRuntime::new(node.clone())?;
         let first =
@@ -1675,7 +1675,7 @@ mod tests {
     #[tokio::test]
     async fn retained_query_registration_materializes_the_durable_source() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record_id = ProjectionRecordId::from("record");
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&record_id);
         commit(
@@ -1728,7 +1728,7 @@ mod tests {
     #[tokio::test]
     async fn retained_view_registration_materializes_the_durable_source() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record_id = ProjectionRecordId::from("record");
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&record_id);
         commit(
@@ -1781,7 +1781,7 @@ mod tests {
     #[tokio::test]
     async fn nested_views_preserve_the_federated_source_request() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record_id = ProjectionRecordId::from("record");
         commit(
             &node,
@@ -1817,7 +1817,7 @@ mod tests {
     #[tokio::test]
     async fn retained_report_registration_materializes_the_durable_source() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record_id = ProjectionRecordId::from("record");
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&record_id);
         commit(
@@ -1877,7 +1877,7 @@ mod tests {
     #[tokio::test]
     async fn application_host_opens_handlers_in_the_retained_session() -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record_id = ProjectionRecordId::from("record");
         let scope_id = ScopeId::for_item::<ProjectionRecord>(&record_id);
         commit(
@@ -1937,7 +1937,7 @@ mod tests {
     async fn registered_retained_view_gates_cached_output_and_preserves_publications()
     -> Result<(), String> {
         let _serial = crate::test_util::scheduler_test_serial();
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let record = ProjectionRecord {
             id: ProjectionRecordId::from("record"),
             value: 1,

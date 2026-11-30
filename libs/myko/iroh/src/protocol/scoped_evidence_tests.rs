@@ -63,7 +63,7 @@ struct Peer {
 }
 
 impl Peer {
-    async fn open(node: Node) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn open(node: NodeHandle) -> Result<Self, Box<dyn std::error::Error>> {
         let endpoint = Endpoint::builder(presets::Minimal)
             .clear_ip_transports()
             .bind_addr_with_opts(
@@ -105,7 +105,7 @@ impl Peer {
     }
 }
 
-fn admit(node: &Node, scope: &ScopeId) -> Result<(), myko_federation::NodeError> {
+fn admit(node: &NodeHandle, scope: &ScopeId) -> Result<(), myko_federation::NodeError> {
     node.admit(CommandRequest {
         id: CommandId::new(),
         service_id: ServiceId::new("evidence-test"),
@@ -123,13 +123,13 @@ fn admit(node: &Node, scope: &ScopeId) -> Result<(), myko_federation::NodeError>
 
 #[tokio::test]
 async fn cloned_evidence_refresh_transfers_only_new_exact_scope_history() -> TestResult {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let a = ScopeId::new("a");
     let b = ScopeId::new("b");
     admit(&source, &a)?;
     admit(&source, &b)?;
     let peer = Peer::open(source.clone()).await?;
-    let sink = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let sink = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let evidence = IrohScopedEvidenceEndpoint::new(sink.clone(), peer.router.endpoint().addr());
     evidence.refresh_scopes(std::slice::from_ref(&a)).await?;
     let first = peer.batches.recv_async().await?;
@@ -174,11 +174,11 @@ async fn cloned_evidence_refresh_transfers_only_new_exact_scope_history() -> Tes
 
 #[tokio::test]
 async fn evidence_refresh_rechecks_permission_without_advancing_on_denial() -> TestResult {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope = ScopeId::new("protected");
     admit(&source, &scope)?;
     let peer = Peer::open(source.clone()).await?;
-    let sink = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let sink = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let evidence = IrohScopedEvidenceEndpoint::new(sink.clone(), peer.router.endpoint().addr());
     let scopes = [scope.clone()];
     evidence.refresh_scopes(&scopes).await?;
@@ -206,18 +206,18 @@ async fn evidence_refresh_rechecks_permission_without_advancing_on_denial() -> T
 
 #[tokio::test]
 async fn evidence_refresh_resets_checkpoint_when_peer_replaces_source_history() -> TestResult {
-    let first_source = Node::in_memory();
+    let first_source = NodeHandle::in_memory();
     let scope = ScopeId::new("replaced");
     for _ in 0..3 {
         admit(&first_source, &scope)?;
     }
     let peer = Peer::open(first_source).await?;
-    let sink = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let sink = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let evidence = IrohScopedEvidenceEndpoint::new(sink.clone(), peer.router.endpoint().addr());
     let scopes = [scope.clone()];
     evidence.refresh_scopes(&scopes).await?;
     let first = peer.batches.recv_async().await?;
-    let replacement = Node::in_memory();
+    let replacement = NodeHandle::in_memory();
     admit(&replacement, &scope)?;
     *peer.sessions.lock().await =
         FederatedSession::new(replacement, Arc::new(AllowAllAccessPolicy));
@@ -240,13 +240,13 @@ async fn evidence_refresh_resets_checkpoint_when_peer_replaces_source_history() 
 
 #[tokio::test]
 async fn evidence_refresh_bounds_scope_lock_wait_and_cancellation() -> TestResult {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let a = ScopeId::new("blocked");
     let b = ScopeId::new("independent");
     admit(&source, &a)?;
     admit(&source, &b)?;
     let peer = Peer::open(source).await?;
-    let sink = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let sink = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let evidence = IrohScopedEvidenceEndpoint::new(sink.clone(), peer.router.endpoint().addr());
     *peer.held_scope.lock().await = Some(a.clone());
     let first = evidence.clone();
@@ -300,11 +300,11 @@ async fn evidence_refresh_bounds_scope_lock_wait_and_cancellation() -> TestResul
 
 #[tokio::test]
 async fn evidence_refresh_keeps_last_checkpoint_after_partial_ingest_failure() -> TestResult {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope = ScopeId::new("conflict");
     admit(&source, &scope)?;
     let peer = Peer::open(source.clone()).await?;
-    let sink = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let sink = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let evidence = IrohScopedEvidenceEndpoint::new(sink.clone(), peer.router.endpoint().addr());
     evidence
         .refresh_scopes(std::slice::from_ref(&scope))

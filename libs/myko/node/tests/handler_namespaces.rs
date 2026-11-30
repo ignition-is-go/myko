@@ -1,7 +1,7 @@
 use std::{error::Error, sync::Arc};
 
 use myko::{ApplicationHost, CommandContext, CommandError, CommandHandler, MykoApplication};
-use myko_federation::{AllowAllAccessPolicy, Node, NodeId, PrincipalId, ScopeId};
+use myko_federation::{AllowAllAccessPolicy, NodeHandle, NodeId, PrincipalId, ScopeId};
 use myko_local::{LocalClientSession, LocalNodeServer};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -205,7 +205,7 @@ impl Fixture {
     async fn start() -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let socket = directory.path().join("namespaces.sock");
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let application = MykoApplication::builder()
             .service::<left::Service>()
             .service::<right::Service>()

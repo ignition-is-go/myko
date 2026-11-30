@@ -4,7 +4,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use myko_federation::{
     CertifiedControlChain, CommandId, ControlAnchor, ControlTransition, ExecutionAssignment,
     ExecutionAssignmentController, ExecutionAssignmentObservation, ExecutionAssignmentsAtHead,
-    Node, NodeId, ScopeId, ServiceId,
+    NodeHandle, NodeId, ScopeId, ServiceId,
     control_quorum::{
         ControlBallot, ControlEpochId, ControlHead, ControlProposal, ControlSlot, ControlValue,
         ControllerId, SignedControlProposal, SignedControlVote,
@@ -48,7 +48,10 @@ fn value(
     .control_value()
 }
 
-fn assignments(node: &Node, anchor: &ControlAnchor) -> Result<ExecutionAssignmentsAtHead, String> {
+fn assignments(
+    node: &NodeHandle,
+    anchor: &ControlAnchor,
+) -> Result<ExecutionAssignmentsAtHead, String> {
     let history = node.events_after(None).map_err(|error| error.to_string())?;
     let chain = CertifiedControlChain::replay(&history, anchor.clone())?;
     ExecutionAssignmentsAtHead::replay(&chain, chain.retained_head()?)
@@ -248,7 +251,7 @@ fn execution_controller_rejects_foreign_payloads_before_persistence() -> TestRes
 fn volatile_execution_controller_cannot_issue_a_promise() -> TestResult {
     let key = SigningKey::from_bytes(&[81; 32]);
     let anchor = anchor(std::slice::from_ref(&key))?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let controller = ExecutionAssignmentController::new(node.clone(), anchor.clone());
     if controller
         .prepare(anchor.genesis(), ballot(&key, 1), &key)

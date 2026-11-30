@@ -23,7 +23,7 @@ use myko_federation::{
     AccessAttempt, AccessOperation, AccessPolicy, AccessTarget, AuthorityPresentation,
     AuthorityUnavailable, AuthorizationDecision, AuthorizationExplanation, AuthorizationFailure,
     AuthorizationPhase, AuthorizationReport, CommandId, CommandResponse, CommandSubmission,
-    DenyAllAccessPolicy, DenyDecision, FederationPermission, LiveEventHub, LogPosition, Node,
+    DenyAllAccessPolicy, DenyDecision, FederationPermission, LiveEventHub, LogPosition, NodeHandle,
     NodeId, PermitDecision, Principal, PrincipalId, ReplicationBatch, ReplicationSelection,
     ResourceClaim, ResourceClaimKind, ResourceVisibility, ScopeCatalogPage, ScopeId,
     ScopedReplicationBatch, ServiceId, Walk, WalkAccess, WalkGate,
@@ -313,7 +313,7 @@ pub struct ControlProposeRequest {
 ///
 /// Transport adapters authenticate the peer and deliver typed requests here.
 /// This endpoint owns certified-history validation, local controller key use,
-/// and the durable [`Node::vote_control`] / [`Node::propose_control`] path.
+/// and the durable [`NodeHandle::vote_control`] / [`NodeHandle::propose_control`] path.
 /// It must reject targets outside its independently configured control realm.
 pub trait ControlEndpoint: std::fmt::Debug + Send + Sync + 'static {
     /// Persist a prepare vote at the addressed certified predecessor.
@@ -347,7 +347,7 @@ pub trait ControlEndpoint: std::fmt::Debug + Send + Sync + 'static {
 #[derive(Clone)]
 pub struct FederatedSession {
     admission_id: CommandId,
-    node: Node,
+    node: NodeHandle,
     application: Arc<RwLock<Option<crate::ApplicationHost>>>,
     live_events: LiveEventHub,
     access_policy: Arc<RwLock<Arc<dyn AccessPolicy>>>,
@@ -361,7 +361,7 @@ pub struct FederatedSession {
 /// One open stream's hold on a served walk. The node keeps the walk's
 /// members only while some stream follows it.
 struct FollowedWalk {
-    node: Node,
+    node: NodeHandle,
     walk: Walk,
     followers: Arc<Mutex<HashMap<Walk, usize>>>,
 }
@@ -417,7 +417,7 @@ impl std::fmt::Debug for FederatedSession {
 impl FederatedSession {
     /// Creates a session service for a node without application handlers.
     #[must_use]
-    pub fn new(node: Node, access_policy: Arc<dyn AccessPolicy>) -> Self {
+    pub fn new(node: NodeHandle, access_policy: Arc<dyn AccessPolicy>) -> Self {
         Self::new_inner(node, None, access_policy)
     }
 
@@ -432,7 +432,7 @@ impl FederatedSession {
     }
 
     fn new_inner(
-        node: Node,
+        node: NodeHandle,
         application: Option<crate::ApplicationHost>,
         access_policy: Arc<dyn AccessPolicy>,
     ) -> Self {
@@ -470,7 +470,7 @@ impl FederatedSession {
 
     /// Returns the node served by this semantic endpoint.
     #[must_use]
-    pub const fn node(&self) -> &Node {
+    pub const fn node(&self) -> &NodeHandle {
         &self.node
     }
 
@@ -2985,7 +2985,8 @@ mod tests {
     async fn full_principal_kind_is_transport_bound() {
         let authenticated = Principal::new(PrincipalId::new("same-id"), PrincipalKind::Node);
         let asserted = Principal::new(PrincipalId::new("same-id"), PrincipalKind::Person);
-        let session = FederatedSession::new(Node::in_memory(), Arc::new(AllowAllAccessPolicy));
+        let session =
+            FederatedSession::new(NodeHandle::in_memory(), Arc::new(AllowAllAccessPolicy));
         let envelope = NodeRequestEnvelope::connected(NodeRequest::PullScope {
             scope_id: ScopeId::new("scope:a"),
             after: None,
@@ -3003,7 +3004,7 @@ mod tests {
     #[tokio::test]
     async fn live_topics_are_grantable_and_permit_precedes_prompt_revocation() {
         let policy = Arc::new(CapturingPolicy::allow());
-        let session = FederatedSession::new(Node::in_memory(), policy.clone());
+        let session = FederatedSession::new(NodeHandle::in_memory(), policy.clone());
         let principal = PrincipalId::new("node:subscriber");
         let mut frames = session
             .open(
@@ -3047,7 +3048,7 @@ mod tests {
         let policy = Arc::new(TemporarilyUnavailablePolicy {
             unavailable: AtomicBool::new(true),
         });
-        let session = FederatedSession::new(Node::in_memory(), policy.clone());
+        let session = FederatedSession::new(NodeHandle::in_memory(), policy.clone());
         let request = NodeRequestEnvelope::connected(NodeRequest::PullScope {
             scope_id: ScopeId::new("retryable:scope"),
             after: None,
@@ -3084,7 +3085,7 @@ mod tests {
 
     #[tokio::test]
     async fn control_prepare_uses_authenticated_endpoint() {
-        let session = FederatedSession::new(Node::in_memory(), Arc::new(DenyAllAccessPolicy));
+        let session = FederatedSession::new(NodeHandle::in_memory(), Arc::new(DenyAllAccessPolicy));
         let head = ControlHead([1; 32]);
         let ballot = ControlBallot {
             counter: 7,
@@ -3190,7 +3191,7 @@ mod tests {
 
     #[tokio::test]
     async fn handler_authority_includes_typed_scope_and_runtime_capability() {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let source_node = node.node_id();
         let scope_id = ScopeId::new("protected:handler");
         let application = crate::ApplicationHost::new(node, crate::MykoApplication::new()).unwrap();
@@ -3260,7 +3261,7 @@ mod tests {
     #[tokio::test]
     async fn handler_frames_require_authority_after_admission()
     -> Result<(), Box<dyn std::error::Error>> {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let source_node = node.node_id();
         let scope_id = ScopeId::new("protected:handler");
         let application = crate::ApplicationHost::new(node, crate::MykoApplication::new())?;
@@ -3303,7 +3304,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_watch_closes_when_visible_entry_authority_changes() {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let session = FederatedSession::new(
             node.clone(),
             Arc::new(CatalogEntryPolicy {
@@ -3378,7 +3379,7 @@ mod tests {
     }
 
     struct PendingCatalog {
-        node: Node,
+        node: NodeHandle,
         parent: myko_federation::EventEnvelope,
         watch: myko_federation::CommandWatchRequest,
         commands: Vec<CommandId>,
@@ -3403,14 +3404,14 @@ mod tests {
             command_type: "test.command".to_owned(),
             payload: Vec::new(),
         };
-        let parent_source = Node::in_memory();
+        let parent_source = NodeHandle::in_memory();
         let parent = parent_source
             .admit(request(CommandId::new()))
             .unwrap()
             .snapshot()
             .clone();
         let parent_envelope = parent_source.events_after(None).unwrap().pop().unwrap();
-        let source = Node::in_memory();
+        let source = NodeHandle::in_memory();
         source.ingest(parent_envelope.clone()).unwrap();
         let mut command_ids = Vec::new();
         for _ in 0..2 {
@@ -3433,7 +3434,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let target = Node::in_memory();
+        let target = NodeHandle::in_memory();
         for event in source.events_after(None).unwrap() {
             if event.origin != parent_envelope.origin {
                 target.ingest(event).unwrap();
@@ -3563,7 +3564,7 @@ mod tests {
     #[tokio::test]
     async fn scope_follow_advances_past_subtree_control_without_leaking_it() {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let node = Node::in_memory();
+            let node = NodeHandle::in_memory();
             let principal = PrincipalId::new("node:scope-reader");
             let scope_id = ScopeId::new("scope:retained");
             node.admit(CommandRequest {
@@ -3743,7 +3744,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_watch_closes_when_visible_entry_authority_expires() {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let principal = PrincipalId::new("node:catalog-reader");
         let service_id = ServiceId::new("test.service");
         let scope_id = ScopeId::new("scope:catalog");
@@ -3808,7 +3809,7 @@ mod tests {
 
     #[tokio::test]
     async fn item_type_constraints_and_command_existence_are_fail_closed() {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let policy = Arc::new(CapturingPolicy::item_type("VisibleItem"));
         let session = FederatedSession::new(node.clone(), policy);
         let principal = PrincipalId::new("node:reader");

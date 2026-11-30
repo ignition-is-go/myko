@@ -170,8 +170,8 @@ async fn certified_grant_revocation_recovers_all_owned_outputs() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut a = open_node(&directory.path().join("a")).await?;
     let mut b = open_node(&directory.path().join("b")).await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
-    let stranger = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
+    let stranger = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let reader = Principal::node(endpoint_principal_id(client.address().id));
     let a_startup = a.node().hold_startup();
     let b_startup = b.node().hold_startup();
@@ -342,7 +342,7 @@ async fn assert_stranger_denied(server: &myko_node::Node, stranger: &IrohReplica
     Ok(())
 }
 
-async fn wait_command(node: &Node, id: CommandId) -> TestResult {
+async fn wait_command(node: &NodeHandle, id: CommandId) -> TestResult {
     let started = std::time::Instant::now();
     let mut events = node.subscribe_from_now()?;
     tokio::time::timeout(PHASE_TIMEOUT, async {

@@ -169,12 +169,16 @@ impl CommandHandler for SetLocalRecord {
     }
 }
 
-fn local_record_application(node: Node) -> Result<ApplicationHost, LocalPeerError> {
+fn local_record_application(node: NodeHandle) -> Result<ApplicationHost, LocalPeerError> {
     let application = MykoApplication::builder().service::<LocalService>().build();
     ApplicationHost::new(node, application).map_err(LocalPeerError::Protocol)
 }
 
-fn commit_record(node: &Node, scope_id: ScopeId, id: &str) -> Result<LocalRecord, LocalPeerError> {
+fn commit_record(
+    node: &NodeHandle,
+    scope_id: ScopeId,
+    id: &str,
+) -> Result<LocalRecord, LocalPeerError> {
     let request = CommandRequest {
         id: CommandId::new(),
         service_id: ServiceId::new(<LocalService as myko_federation::MykoService>::SERVICE_ID),
@@ -218,7 +222,7 @@ fn commit_record(node: &Node, scope_id: ScopeId, id: &str) -> Result<LocalRecord
 async fn local_peer_drives_reactive_query_without_polling() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope_id = ScopeId::new("local-scope");
     let initial = commit_record(&node, scope_id.clone(), "record-1")?;
     let server = LocalNodeServer::spawn(
@@ -321,7 +325,7 @@ async fn local_peer_drives_reactive_query_without_polling() -> Result<(), LocalP
 async fn local_handler_connector_follows_retained_query() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope_id = ScopeId::new("local-scope");
     let first = commit_record(&node, scope_id.clone(), "record-1")?;
     let server = LocalNodeServer::spawn_application(
@@ -375,7 +379,7 @@ async fn retained_query_recovers_from_authority_outage_on_the_same_socket()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("local-scope");
     let first = commit_record(&node, scope.clone(), "record-1")?;
     let (attempts_tx, attempts_rx) = flume::unbounded();
@@ -530,7 +534,7 @@ async fn one_connector_family_multiplexes_128_handler_subscriptions() -> Result<
 
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope_id = ScopeId::new("local-scope");
     let first = commit_record(&node, scope_id.clone(), "record-1")?;
     let probe = LocalServerProbe::default();
@@ -626,7 +630,7 @@ async fn reactive_handlers_open_before_local_server_and_share_one_socket()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("local-scope");
     let record = commit_record(&node, scope.clone(), "record-1")?;
     let local = LocalClientSession::new(&socket).with_reconnect_policy(ReconnectPolicy::new(
@@ -722,7 +726,7 @@ async fn reactive_handlers_open_before_local_server_and_share_one_socket()
 async fn live_handler_survives_local_server_restart() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope_id = ScopeId::new("local-scope");
     let first = commit_record(&node, scope_id.clone(), "record-1")?;
     let reconnect_policy =
@@ -993,7 +997,7 @@ async fn live_handler_survives_local_server_restart() -> Result<(), LocalPeerErr
 async fn dropped_handler_clients_release_connection_capacity() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let server = LocalNodeServer::spawn_application(
         &socket,
         local_record_application(node.clone())?,
@@ -1024,7 +1028,7 @@ async fn local_submission_rejects_incomplete_scope_without_queuing()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let probe = LocalServerProbe::default();
     let server = LocalNodeServer::spawn_application_with_probe(
         &socket,
@@ -1044,7 +1048,7 @@ async fn local_submission_rejects_incomplete_scope_without_queuing()
         .await?
         .command
         .ok_or("first submission returned no command state")?;
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     commit_record(&source, first.request.scope_id, "source-record")?;
     let mut history = source.events_after(None)?.into_iter();
     let parent = history.next().ok_or("source did not record admission")?;
@@ -1090,7 +1094,7 @@ async fn local_submission_rejects_incomplete_scope_without_queuing()
 async fn local_peer_watches_command_lifecycle_without_polling() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let application = local_record_application(node.clone())?;
     let probe = LocalServerProbe::default();
     let server = LocalNodeServer::spawn_application_with_probe(
@@ -1175,7 +1179,7 @@ async fn local_peer_watches_command_lifecycle_without_polling() -> Result<(), Lo
 async fn local_client_submits_and_decodes_authenticated_approval() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let principal = Principal::node(PrincipalId::new("local:approver"));
     let sessions = FederatedSession::new(node, Arc::new(ApprovalPolicy));
     let server =
@@ -1194,7 +1198,7 @@ async fn local_item_application_and_live_clients_preserve_authority_presentation
 -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _record = commit_record(&node, ScopeId::new("local-scope"), "presented")?;
     let application = local_record_application(node.clone())?;
     let original = Principal::new(PrincipalId::new("person:owner"), PrincipalKind::Person);
@@ -1261,7 +1265,7 @@ async fn local_item_application_and_live_clients_preserve_authority_presentation
 async fn local_peer_executes_typed_command_to_its_result() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let application = local_record_application(node.clone())?;
     let server = LocalNodeServer::spawn_application(
         &socket,
@@ -1303,7 +1307,7 @@ async fn unavailable_local_server_does_not_queue_a_submission()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let local = LocalClientSession::new(&socket);
     let client = local.command_client();
     let command = CommandSubmission::for_command(&SetLocalRecord {
@@ -1360,7 +1364,7 @@ async fn lost_submission_is_not_replayed_on_a_new_connection()
     assert!(error.to_string().contains("acceptance is unknown"));
     assert!(error.to_string().contains(&command_id.to_string()));
 
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let server = LocalNodeServer::spawn_application(
         &socket,
         local_record_application(node.clone())?,
@@ -1380,7 +1384,7 @@ async fn lost_submission_is_not_replayed_on_a_new_connection()
 async fn local_client_waits_until_the_socket_starts_listening() -> Result<(), LocalPeerError> {
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("myko.sock");
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let expected_node = node.node_id();
     let reconnect_policy =
         ReconnectPolicy::new(Duration::from_millis(10), Duration::from_millis(20))

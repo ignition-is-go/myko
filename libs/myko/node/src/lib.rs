@@ -65,7 +65,7 @@ use myko_federation::{
     AuthorityPresentation, CapabilityId, CommandClient, CommandClientFuture, CommandId,
     CommandSnapshot, CommandSubmission, CommandSubscription, CommandSubscriptionFuture,
     CommandWatchFuture, CommandWatchingClient, DenyAllAccessPolicy, ItemQuery, ItemQueryResult,
-    ItemQueryWatch, LiveSubscription, LiveSubscriptionState, Node as FederationNode,
+    ItemQueryWatch, LiveSubscription, LiveSubscriptionState, NodeHandle,
     NodeError as FederationNodeError, NodeId, NodeStartupGuard, Principal, PrincipalId,
     ProvenanceOperation, ReconnectPolicy, ReplicationSelection, ScopeId, ServiceId,
     SubscriptionLiveness, live_subscription,
@@ -186,7 +186,7 @@ pub enum NodeError {
 /// configured source-aware peer relationship.
 pub struct Node {
     data_dir: PathBuf,
-    federation: FederationNode,
+    federation: NodeHandle,
     application: ApplicationHost,
     journal: Arc<RedbJournal>,
     replicator: IrohReplicator,
@@ -623,7 +623,7 @@ async fn reconcile_peers(
 #[derive(Debug, Clone)]
 struct FederationRouter {
     replicator: IrohReplicator,
-    node: FederationNode,
+    node: NodeHandle,
 }
 
 impl FederationRouter {
@@ -728,7 +728,7 @@ struct FederationRuntimeParts {
 }
 
 fn ensure_discovery_settings(
-    node: &FederationNode,
+    node: &NodeHandle,
     application: &ApplicationHost,
 ) -> Result<(), NodeError> {
     if node
@@ -745,7 +745,7 @@ fn ensure_discovery_settings(
 }
 
 fn ensure_advertised_services(
-    node: &FederationNode,
+    node: &NodeHandle,
     application: &ApplicationHost,
     desired: Vec<ServiceId>,
 ) -> Result<(), NodeError> {
@@ -770,7 +770,7 @@ fn ensure_advertised_services(
 
 async fn initialize_federation_runtime(
     retry_interval: Duration,
-    node: &FederationNode,
+    node: &NodeHandle,
     journal: &Arc<RedbJournal>,
     application: &ApplicationHost,
     replicator: &IrohReplicator,
@@ -1337,7 +1337,7 @@ impl Node {
 
     /// Returns the transport-neutral event-sourced node.
     #[must_use]
-    pub const fn node(&self) -> &FederationNode {
+    pub const fn node(&self) -> &NodeHandle {
         &self.federation
     }
 

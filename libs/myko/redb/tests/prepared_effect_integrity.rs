@@ -9,15 +9,15 @@ use std::{
 use myko_federation::{
     AccessAttempt, AccessPolicy, AllowAllAccessPolicy, AuthorityPresentation, AuthorizationPhase,
     BatchId, ChangeBatch, CommandAdmission, CommandId, CommandRequest, CommandSnapshot,
-    CommandState, EventEnvelope, EventJournal, Node, NodeError, NodeEvent, PreparedCommandEffect,
-    PrincipalId, ResourceClaim, ResourceClaimKind, ScopeId, ScopeTopology, ServiceId,
-    StorageIncarnationId, TypedCommandAdmission,
+    CommandState, EventEnvelope, EventJournal, NodeError, NodeEvent, NodeHandle,
+    PreparedCommandEffect, PrincipalId, ResourceClaim, ResourceClaimKind, ScopeId, ScopeTopology,
+    ServiceId, StorageIncarnationId, TypedCommandAdmission,
 };
 use myko_redb::RedbJournal;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn request(node: &Node, command_id: CommandId, scope: &str) -> CommandRequest {
+fn request(node: &NodeHandle, command_id: CommandId, scope: &str) -> CommandRequest {
     let scope_id = ScopeId::new(scope);
     let principal_id = PrincipalId::for_node(node.node_id());
     CommandRequest {
@@ -34,7 +34,7 @@ fn request(node: &Node, command_id: CommandId, scope: &str) -> CommandRequest {
     }
 }
 
-fn executing(node: &Node, command_id: CommandId) -> Result<CommandSnapshot, Box<dyn Error>> {
+fn executing(node: &NodeHandle, command_id: CommandId) -> Result<CommandSnapshot, Box<dyn Error>> {
     node.submit(request(node, command_id, "prepared-effect-integrity:scope"))?;
     match node.claim(command_id)? {
         CommandAdmission::Execute(snapshot) => Ok(snapshot),
@@ -225,7 +225,7 @@ fn ambiguous_prepared_append_does_not_authorize_until_reopen() -> TestResult {
     let path = directory.path().join("ambiguous.redb");
     let real_journal = Arc::new(RedbJournal::open(&path)?);
     let failing_journal = Arc::new(FailingPreparedAppendJournal::new(Arc::clone(&real_journal)));
-    let node = Node::from_journal(failing_journal)?;
+    let node = NodeHandle::from_journal(failing_journal)?;
     let effect_decisions = Arc::new(AtomicUsize::new(0));
     let policy: Arc<dyn AccessPolicy> = Arc::new(CountingPermitPolicy {
         effect_decisions: Arc::clone(&effect_decisions),

@@ -10,7 +10,7 @@ use myko_federation::{
     AccessAttempt, AccessOperation, AccessTarget, AuthorityPresentation, AuthorityUnavailable,
     AuthorizationBinding, AuthorizationDecision, AuthorizationExplanation, AuthorizationFailure,
     AuthorizationPhase, AuthorizationReport, CommandId, ControlTransition, EventEnvelope,
-    FrameworkControlEvent, MykoService as _, Node, NodeEvent, Principal, PrincipalId,
+    FrameworkControlEvent, MykoService as _, NodeEvent, NodeHandle, Principal, PrincipalId,
     ResourceVisibility, ScopeId, ScopeSelection, ScopeTopology, ServiceId,
     control_quorum::{
         ControlBallot, ControlHead, ControlTarget, ControlValue, ControlVoteKind, ControllerId,
@@ -42,12 +42,12 @@ pub use runtime::{CertifiedRuntimePolicy, PreparedAuthorityGuard, PreparedAuthor
 /// Framework-owned source for evidence used by certified coordination.
 #[derive(Clone)]
 pub struct AuthorityRequestSource {
-    node: Node,
+    node: NodeHandle,
 }
 
 impl AuthorityRequestSource {
     #[must_use]
-    pub const fn new(node: Node) -> Self {
+    pub const fn new(node: NodeHandle) -> Self {
         Self { node }
     }
 
@@ -168,7 +168,7 @@ impl AuthorityControllerPrincipal {
 
 /// Concrete authority endpoint installed on controller sessions.
 pub struct CertifiedAuthorityControlEndpoint {
-    node: Node,
+    node: NodeHandle,
     anchor: AuthorityAnchor,
     controller: AuthorityController,
     key: SigningKey,
@@ -184,7 +184,7 @@ impl CertifiedAuthorityControlEndpoint {
     /// # Errors
     /// Rejects an empty or duplicate authenticated-caller map.
     pub fn new(
-        node: Node,
+        node: NodeHandle,
         anchor: AuthorityAnchor,
         key: SigningKey,
         callers: Vec<AuthorityControllerPrincipal>,
@@ -762,7 +762,10 @@ fn required_accepted_value(promises: &[SignedControlVote]) -> Option<&ControlVal
         .map(|(_, value)| value)
 }
 
-fn certified_events(node: &Node, realm: &AuthorityRealmKey) -> Result<Vec<EventEnvelope>, String> {
+fn certified_events(
+    node: &NodeHandle,
+    realm: &AuthorityRealmKey,
+) -> Result<Vec<EventEnvelope>, String> {
     let realm_scope = authority_realm_scope(realm);
     let authority_service = ServiceId::new(AuthorityService::SERVICE_ID);
     Ok(node
@@ -800,7 +803,7 @@ pub struct AuthorityCoordinatorPeer {
     endpoint: Arc<dyn MykoControlEndpoint>,
     principal: Principal,
     controller_id: ControllerId,
-    retained_node: Option<Node>,
+    retained_node: Option<NodeHandle>,
     realm: AuthorityRealmKey,
     evidence: Option<Arc<dyn ScopedRetainedEvidenceEndpoint>>,
 }
@@ -841,7 +844,7 @@ impl AuthorityCoordinatorPeer {
     /// Remote integrations should supply the same scoped events through the
     /// normal replication path before requiring a recovered historical result.
     #[must_use]
-    pub fn with_retained_node(mut self, node: Node) -> Self {
+    pub fn with_retained_node(mut self, node: NodeHandle) -> Self {
         self.retained_node = Some(node);
         self
     }
@@ -861,7 +864,7 @@ impl AuthorityCoordinatorPeer {
     /// # Errors
     /// Rejects invalid endpoint caller configuration.
     pub fn local(
-        node: Node,
+        node: NodeHandle,
         anchor: AuthorityAnchor,
         key: SigningKey,
         principal: Principal,
@@ -1037,7 +1040,7 @@ impl CoordinatedAuthorityDecision {
 pub struct AuthorityDecisionCoordinator {
     history_cache: history_cache::AuthorityHistoryCache,
     anchor: AuthorityAnchor,
-    observer: Node,
+    observer: NodeHandle,
     proposer: AuthorityControllerPrincipal,
     peers: Vec<AuthorityCoordinatorPeer>,
     max_rounds: usize,
@@ -1052,7 +1055,7 @@ impl AuthorityDecisionCoordinator {
     /// Rejects an empty peer set.
     pub fn new(
         anchor: AuthorityAnchor,
-        observer: Node,
+        observer: NodeHandle,
         proposer: AuthorityControllerPrincipal,
         peers: Vec<AuthorityCoordinatorPeer>,
     ) -> Result<Self, String> {

@@ -1118,7 +1118,7 @@ pub trait DurableCommandExecutor: Send + Sync + 'static {
     /// Returns an error when declaration, authorization, execution, or commit fails.
     fn dispatch(
         &self,
-        node: &myko_federation::Node,
+        node: &myko_federation::NodeHandle,
         resources: ApplicationResources,
         command_id: myko_federation::CommandId,
         trusted_framework: bool,
@@ -1131,7 +1131,7 @@ pub trait DurableCommandExecutor: Send + Sync + 'static {
     /// Returns an error when authorization, admission, execution, or commit fails.
     fn execute(
         &self,
-        node: &myko_federation::Node,
+        node: &myko_federation::NodeHandle,
         resources: ApplicationResources,
         authenticated_executor: myko_federation::PrincipalId,
         request: myko_federation::CommandRequest,
@@ -1143,7 +1143,7 @@ pub trait DurableCommandExecutor: Send + Sync + 'static {
 #[cfg(not(target_arch = "wasm32"))]
 fn authorize_then_dispatch<E: DurableCommandExecutor + ?Sized>(
     executor: &E,
-    node: &myko_federation::Node,
+    node: &myko_federation::NodeHandle,
     resources: ApplicationResources,
     authenticated_executor: myko_federation::PrincipalId,
     request: myko_federation::CommandRequest,
@@ -1205,7 +1205,7 @@ where
 
     fn dispatch(
         &self,
-        node: &myko_federation::Node,
+        node: &myko_federation::NodeHandle,
         resources: ApplicationResources,
         command_id: myko_federation::CommandId,
         trusted_framework: bool,
@@ -1223,7 +1223,7 @@ where
 
     fn execute(
         &self,
-        node: &myko_federation::Node,
+        node: &myko_federation::NodeHandle,
         resources: ApplicationResources,
         authenticated_executor: myko_federation::PrincipalId,
         request: myko_federation::CommandRequest,
@@ -1301,7 +1301,7 @@ where
 
     fn dispatch(
         &self,
-        node: &myko_federation::Node,
+        node: &myko_federation::NodeHandle,
         resources: ApplicationResources,
         command_id: myko_federation::CommandId,
         trusted_framework: bool,

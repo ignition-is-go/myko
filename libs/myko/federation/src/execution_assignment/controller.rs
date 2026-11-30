@@ -2,7 +2,7 @@ use ed25519_dalek::SigningKey;
 
 use super::{AssignmentPayload, ExecutionAssignmentObservation, ExecutionAssignmentsAtHead};
 use crate::{
-    CertifiedControlChain, ControlAnchor, ControlTransition, EventEnvelope, Node,
+    CertifiedControlChain, ControlAnchor, ControlTransition, EventEnvelope, NodeHandle,
     control_quorum::{
         ControlBallot, ControlHead, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -17,13 +17,13 @@ use crate::{
 /// Each signing key belongs to one durable controller store; independent stores
 /// must not share a key or roll back its voting history.
 pub struct ExecutionAssignmentController {
-    node: Node,
+    node: NodeHandle,
     anchor: ControlAnchor,
 }
 
 impl ExecutionAssignmentController {
     #[must_use]
-    pub const fn new(node: Node, anchor: ControlAnchor) -> Self {
+    pub const fn new(node: NodeHandle, anchor: ControlAnchor) -> Self {
         Self { node, anchor }
     }
 

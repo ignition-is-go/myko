@@ -6,7 +6,7 @@ use myko_federation::{CommandSnapshot, CommandState, NodeError, TypedCommandAdmi
 use super::*;
 
 pub fn saved_effect(
-    node: &Node,
+    node: &NodeHandle,
     command_id: CommandId,
 ) -> Result<Box<PreparedCommandEffect>, Box<dyn Error>> {
     match node.command(command_id)?.ok_or("missing command")?.state {
@@ -16,7 +16,7 @@ pub fn saved_effect(
 }
 
 pub fn assert_exact_commit(
-    node: &Node,
+    node: &NodeHandle,
     command_id: CommandId,
     saved: &PreparedCommandEffect,
 ) -> TestResult {

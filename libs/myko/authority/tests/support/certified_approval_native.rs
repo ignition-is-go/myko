@@ -18,7 +18,7 @@ async fn native_client_approves_each_round_with_native_controller_certification(
     let directory = tempfile::tempdir()?;
     let a = RedbJournal::open_node(directory.path().join("a.redb"))?;
     let b = RedbJournal::open_node(directory.path().join("b.redb"))?;
-    let client_transport = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client_transport = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let approver = Principal::node(endpoint_principal_id(client_transport.address().id));
     let [a_key, b_key] = keys();
     let (_, reader, scope) = install_obligated_grant(

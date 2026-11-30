@@ -376,7 +376,7 @@ impl CommandContext {
     }
 }
 
-impl Node {
+impl NodeHandle {
     /// Returns the log this node records in when a command declares no scope.
     #[doc(hidden)]
     #[must_use]

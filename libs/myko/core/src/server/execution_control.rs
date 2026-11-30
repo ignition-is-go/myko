@@ -5,7 +5,7 @@ use ed25519_dalek::SigningKey;
 use myko_federation::{
     AccessOperation, AuthorityPresentation, AuthorityUnavailable, AuthorizationExplanation,
     AuthorizationFailure, AuthorizationReport, ControlAnchor, DenyDecision,
-    ExecutionAssignmentController, Node, Principal, PrincipalId, ResourceVisibility, ScopeId,
+    ExecutionAssignmentController, NodeHandle, Principal, PrincipalId, ResourceVisibility, ScopeId,
     control_quorum::{
         ControlBallot, ControlHead, ControlTarget, ControllerId, SignedControlProposal,
         SignedControlVote,
@@ -36,7 +36,7 @@ impl ExecutionControlEndpoint {
     /// # Errors
     /// Rejects an empty caller set or duplicate principal identities.
     pub fn new(
-        node: Node,
+        node: NodeHandle,
         anchor: ControlAnchor,
         key: SigningKey,
         callers: Vec<(Principal, ControllerId)>,

@@ -17,7 +17,7 @@ use std::{
 
 use myko::{CommandContext, CommandError, CommandHandler, TypeName, myko_command, myko_item};
 use myko_federation::{
-    EdgeDeclaration, EdgePreset, EndType, EntityStore, LogPosition, Node as FederationNode, NodeId,
+    EdgeDeclaration, EdgePreset, EndType, EntityStore, LogPosition, NodeHandle, NodeId,
     PrincipalId, ReplicationCursorStore, Subject, Walk, WalkAccess, WalkGate,
     entry::{Change, EdgeRef, EntityRef},
 };
@@ -396,7 +396,7 @@ impl WalkSupervisor {
     /// Starts following what the node's settings ask for, and keeps to them
     /// as they change.
     pub fn start(
-        node: &FederationNode,
+        node: &NodeHandle,
         replicator: IrohReplicator,
         checkpoints: Arc<dyn ReplicationCursorStore>,
         retry_interval: Duration,

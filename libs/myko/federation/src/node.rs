@@ -386,7 +386,7 @@ pub trait NodeBackend: Send + Sync + 'static {
 
 /// Cloneable application handle to a transport- and storage-neutral node.
 #[derive(Clone)]
-pub struct Node {
+pub struct NodeHandle {
     backend: Arc<dyn NodeBackend>,
     readiness: Arc<NodeReadiness>,
     command_dispatch: Arc<ReentrantMutex<()>>,
@@ -415,7 +415,7 @@ enum ReplicationSourceAvailability {
 /// A command whose complete declared claims were authorized before handler
 /// execution. Private fields prevent callers from manufacturing preflight.
 pub struct PreparedCommand {
-    node: Node,
+    node: NodeHandle,
     request: CommandRequest,
     permit: PermitDecision,
 }
@@ -515,10 +515,10 @@ impl Future for NodeReadyFuture {
     }
 }
 
-impl fmt::Debug for Node {
+impl fmt::Debug for NodeHandle {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("Node")
+            .debug_struct("NodeHandle")
             .field("node_id", &self.node_id())
             .finish_non_exhaustive()
     }
@@ -839,7 +839,7 @@ pub trait CommandStateClient: Send + Sync {
     }
 }
 
-impl CommandStateClient for Node {
+impl CommandStateClient for NodeHandle {
     type Error = NodeError;
 
     fn command_state_page(
@@ -936,7 +936,7 @@ pub trait ItemClient: Send + Sync {
     }
 }
 
-impl ItemClient for Node {
+impl ItemClient for NodeHandle {
     type Error = NodeError;
 
     fn item_state_page(&self, request: ItemStateRequest) -> ItemStatePageFuture<'_, Self::Error> {
@@ -1203,7 +1203,7 @@ where
 /// validation, and durable commit.
 #[derive(Debug, Clone)]
 pub struct CommandContext {
-    node: Node,
+    node: NodeHandle,
     command: CommandSnapshot,
     authorization: CommandAuthorization,
     changes: Arc<Mutex<Vec<ItemMutation>>>,
@@ -1224,7 +1224,7 @@ enum CommandAuthorization {
 
 impl CommandContext {
     fn executing(
-        node: Node,
+        node: NodeHandle,
         command: CommandSnapshot,
         authorization: CommandAuthorization,
     ) -> Self {
@@ -1259,7 +1259,7 @@ impl CommandContext {
     /// Returns the node executing this command.
     #[doc(hidden)]
     #[must_use]
-    pub const fn node(&self) -> &Node {
+    pub const fn node(&self) -> &NodeHandle {
         &self.node
     }
 
@@ -1660,7 +1660,7 @@ impl CommandContext {
     }
 }
 
-impl Node {
+impl NodeHandle {
     /// Creates a node backed by an in-memory immutable log.
     #[must_use]
     pub fn in_memory() -> Self {

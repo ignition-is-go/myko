@@ -3,14 +3,14 @@ use std::error::Error;
 use myko_federation::{
     AuthorityPresentation, BatchId, ChangeBatch, CommandHistoryTarget, CommandHistoryTargetError,
     CommandId, CommandRequest, CommandSnapshot, CommandState, EventId, EventJournal, LogPosition,
-    Node, PrincipalId, Reconciliation, ScopeId, ScopeSelection, SelectedHistoryManifest,
+    NodeHandle, PrincipalId, Reconciliation, ScopeId, ScopeSelection, SelectedHistoryManifest,
     SelectedHistorySnapshot, ServiceId, StorageIncarnationId,
 };
 use myko_redb::RedbJournal;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn commit(node: &Node, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error>> {
+fn commit(node: &NodeHandle, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error>> {
     let principal = PrincipalId::new("test:command-history");
     let request = CommandRequest {
         id: CommandId::new(),
@@ -40,14 +40,14 @@ fn commit(node: &Node, scope: &ScopeId) -> Result<CommandSnapshot, Box<dyn Error
     )?)
 }
 
-fn manifest(node: &Node, scope: &ScopeId) -> Result<SelectedHistoryManifest, Box<dyn Error>> {
+fn manifest(node: &NodeHandle, scope: &ScopeId) -> Result<SelectedHistoryManifest, Box<dyn Error>> {
     Ok(SelectedHistorySnapshot::current(node)?
         .retained_manifest(&ScopeSelection::Exact(scope.clone()))?)
 }
 
 #[test]
 fn target_binds_commit_and_stays_frozen_as_history_advances() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("records:one");
     let command = commit(&node, &scope)?;
     let obligation = command.updated_at;
@@ -84,7 +84,7 @@ fn target_binds_commit_and_stays_frozen_as_history_advances() -> TestResult {
 
 #[test]
 fn target_rejects_uncommitted_and_mismatched_command_snapshots() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("records:one");
     let command = commit(&node, &scope)?;
     let history = manifest(&node, &scope)?;
@@ -144,7 +144,7 @@ fn target_rejects_uncommitted_and_mismatched_command_snapshots() -> TestResult {
 
 #[test]
 fn lifecycle_counts_and_reconciliation_cannot_replace_a_commit_event() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("records:one");
     let empty = manifest(&node, &scope)?;
     let command = commit(&node, &scope)?;
@@ -189,7 +189,7 @@ fn lifecycle_counts_and_reconciliation_cannot_replace_a_commit_event() -> TestRe
 #[test]
 fn imported_history_reopens_with_the_same_target_at_different_local_positions() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope = ScopeId::new("records:one");
     let command = commit(&source, &scope)?;
     let target = CommandHistoryTarget::from_committed(

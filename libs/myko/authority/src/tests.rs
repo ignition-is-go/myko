@@ -11,7 +11,7 @@ fn node_principal(value: &str) -> Principal {
     Principal::new(PrincipalId::new(value), PrincipalKind::Node)
 }
 
-fn open(node: Node) -> Result<(ApplicationHost, Arc<AuthorityPolicy>, Principal), String> {
+fn open(node: NodeHandle) -> Result<(ApplicationHost, Arc<AuthorityPolicy>, Principal), String> {
     let application =
         AuthorityPolicy::install(MykoApplication::new()).map_err(|error| error.to_string())?;
     let application = ApplicationHost::new(node.clone(), application)?;
@@ -86,7 +86,7 @@ fn planned_authority_records_repeat_exactly_and_respect_consumption_phase() -> R
     use crate::decision_records::{DecisionRecord, decision_records};
     use myko_federation::AuthorizationPhase;
 
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let (_application, policy, administrator) = open(node.clone())?;
     let user = node_principal("node:record-planning");
     let mut allowance = grant(
@@ -176,7 +176,7 @@ fn planned_challenges_are_recorded_once_and_leases_keep_exact_binding() -> Resul
     use crate::decision_records::{DecisionRecord, decision_records};
     use crate::evaluator::evaluate_seeded;
 
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let (_application, policy, administrator) = open(node.clone())?;
     let realm = AuthorityRealmKey::new("main");
     let user = node_principal("node:planned-records");
@@ -309,7 +309,7 @@ fn wait_for_retained_grant_record(
 
 #[test]
 fn retained_authority_facts_open_at_the_authoritative_frontier() -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let application =
         AuthorityPolicy::install(MykoApplication::new()).map_err(|error| error.to_string())?;
     let application = ApplicationHost::new(node, application)?;
@@ -360,7 +360,7 @@ fn authority_grants_view_keeps_revoked_records_live() -> Result<(), String> {
     use myko::core::request::RequestContext;
     use myko::view::{RegisteredViewOutput, ViewIdStatic as _};
 
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let retained = ApplicationHost::new(
         application.node().clone(),
         MykoApplication::builder()
@@ -416,7 +416,7 @@ fn authority_grants_view_keeps_revoked_records_live() -> Result<(), String> {
 
 #[test]
 fn default_deny_and_bootstrap_is_one_time() -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let application =
         AuthorityPolicy::install(MykoApplication::new()).map_err(|error| error.to_string())?;
     let application = ApplicationHost::new(node.clone(), application)?;
@@ -445,7 +445,7 @@ fn default_deny_and_bootstrap_is_one_time() -> Result<(), String> {
 
 #[test]
 fn grants_compose_dimensions_but_claims_are_all_or_nothing() -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:user");
     let capability = ApplicationCapability {
         id: myko_federation::CapabilityId::new("test.export"),
@@ -535,7 +535,7 @@ fn grants_compose_dimensions_but_claims_are_all_or_nothing() -> Result<(), Strin
 
 #[test]
 fn prospective_nested_scope_is_authorized_only_by_its_proven_parent() -> Result<(), String> {
-    let (_application, policy, administrator) = open(Node::in_memory())?;
+    let (_application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:nested-writer");
     let parent = ScopeId::new("scope:parent");
     let child = ScopeId::new("scope:child");
@@ -609,7 +609,7 @@ fn prospective_nested_scope_is_authorized_only_by_its_proven_parent() -> Result<
 
 #[test]
 fn immutable_fact_ids_cannot_reset_revocation() -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:user");
     let value = grant(
         "immutable",
@@ -636,7 +636,7 @@ fn immutable_fact_ids_cannot_reset_revocation() -> Result<(), String> {
 
 #[tokio::test]
 async fn approval_is_bound_and_single_use() -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:user");
     let approver = node_principal("node:approver");
     let obligation = Obligation {
@@ -699,7 +699,7 @@ async fn approval_is_bound_and_single_use() -> Result<(), String> {
 
 #[tokio::test]
 async fn approval_cannot_rebind_a_command_result_effect() -> Result<(), String> {
-    let (_application, policy, administrator) = open(Node::in_memory())?;
+    let (_application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:effect-user");
     let obligation = Obligation {
         id: ObligationId::new("effect-review"),
@@ -757,7 +757,7 @@ async fn approval_cannot_rebind_a_command_result_effect() -> Result<(), String> 
 
 #[test]
 fn provenance_is_store_bound_and_never_grants_ambient_authority() -> Result<(), String> {
-    let (_application, policy, administrator) = open(Node::in_memory())?;
+    let (_application, policy, administrator) = open(NodeHandle::in_memory())?;
     let person = Principal::new(PrincipalId::new("person:one"), PrincipalKind::Person);
     let agent = Principal::new(PrincipalId::new("agent:one"), PrincipalKind::Agent);
     let parent = grant(
@@ -834,7 +834,7 @@ fn provenance_is_store_bound_and_never_grants_ambient_authority() -> Result<(), 
 
 #[test]
 fn delegation_binds_issuer_and_exact_parent_obligations() -> Result<(), String> {
-    let (_application, policy, administrator) = open(Node::in_memory())?;
+    let (_application, policy, administrator) = open(NodeHandle::in_memory())?;
     let person = Principal::new(PrincipalId::new("person:delegator"), PrincipalKind::Person);
     let agent = Principal::new(PrincipalId::new("agent:delegate"), PrincipalKind::Agent);
     let approver = node_principal("node:reviewer");
@@ -1019,7 +1019,7 @@ fn bounded_uses_survive_redb_restart() -> Result<(), String> {
 
 #[test]
 fn replication_intersection_is_partial_and_consumes_once() -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:user");
     let mut read = grant(
         "replicate-a",
@@ -1173,7 +1173,7 @@ fn retained_foreign_grants_do_not_become_local_authority_after_restart() -> Resu
 
 #[test]
 fn replication_preserves_a_fully_authorized_subtree_but_not_an_exact_grant() -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let broad_user = node_principal("node:subtree-reader");
     let exact_user = node_principal("node:exact-reader");
     let subtree = ScopeSelection::Subtree(ScopeId::new("scope:a"));
@@ -1234,7 +1234,7 @@ fn replication_preserves_a_fully_authorized_subtree_but_not_an_exact_grant() -> 
 
 #[test]
 fn ungranted_replication_reports_no_authorized_scopes() -> Result<(), String> {
-    let (application, policy, _) = open(Node::in_memory())?;
+    let (application, policy, _) = open(NodeHandle::in_memory())?;
     let mut access = request(
         node_principal("node:ungranted"),
         "scope:a",
@@ -1269,7 +1269,7 @@ async fn idle_stream_does_not_consume_and_revocation_closes_it() -> Result<(), S
     use myko::server::FederatedSession;
     use myko_wire::{NodeFrame, NodeRequest, NodeRequestEnvelope};
 
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:user");
     let mut streaming = grant(
         "stream",
@@ -1346,7 +1346,7 @@ async fn idle_stream_does_not_consume_and_revocation_closes_it() -> Result<(), S
 
 #[test]
 fn leases_enforce_online_revocation_offline_expiry_and_exact_binding() -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let online_user = node_principal("node:online-user");
     let mut online_grant = grant(
         "online-lease",
@@ -1517,7 +1517,7 @@ fn leases_enforce_online_revocation_offline_expiry_and_exact_binding() -> Result
 #[tokio::test]
 async fn effect_challenges_park_exact_batch_and_multiple_approvals_commit_once()
 -> Result<(), String> {
-    let (application, policy, administrator) = open(Node::in_memory())?;
+    let (application, policy, administrator) = open(NodeHandle::in_memory())?;
     let user = node_principal("node:user");
     let obligations = ["review-one", "review-two"]
         .into_iter()

@@ -2,7 +2,7 @@ use std::{error::Error, sync::Arc};
 
 use myko_federation::{
     AllowAllAccessPolicy, AuthorityPresentation, CommandId, CommandRequest, EventId, LogPosition,
-    Node, NodeId, PrincipalId, RetainedHistoryStatement, ScopeId, ScopeSelection,
+    NodeHandle, NodeId, PrincipalId, RetainedHistoryStatement, ScopeId, ScopeSelection,
     SelectedHistorySnapshot, ServiceId, SignedRetainedHistoryStatement, StorageIncarnationId,
 };
 use myko_iroh::{
@@ -13,7 +13,7 @@ use myko_iroh::{
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn statement() -> Result<RetainedHistoryStatement, Box<dyn Error>> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let policy = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
     let scope = ScopeId::new("statement:scope");

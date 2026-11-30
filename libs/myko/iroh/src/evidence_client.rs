@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use myko::server::{RetainedEvidenceError, RetainedEvidenceFuture, ScopedRetainedEvidenceEndpoint};
 use myko_federation::{
-    AuthorityUnavailable, Node, NodeError, ScopeId, ScopedReplicationCheckpoint,
+    AuthorityUnavailable, NodeError, NodeHandle, ScopeId, ScopedReplicationCheckpoint,
 };
 use tokio::sync::Mutex;
 
@@ -17,7 +17,7 @@ type ScopeCheckpoint = Arc<Mutex<Option<ScopedReplicationCheckpoint>>>;
 /// Clones share transient checkpoints and serialize refreshes of the same scope.
 #[derive(Debug, Clone)]
 pub struct IrohScopedEvidenceEndpoint {
-    node: Node,
+    node: NodeHandle,
     endpoint: iroh::Endpoint,
     remote: EndpointAddr,
     request_timeout: std::time::Duration,

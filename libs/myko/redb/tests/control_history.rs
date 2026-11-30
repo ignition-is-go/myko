@@ -2,16 +2,16 @@ use std::{error::Error, sync::Arc};
 
 use myko_federation::{
     AccessPolicy, AllowAllAccessPolicy, AuthorityPresentation, CommandId, CommandRequest,
-    EventEnvelope, EventJournal, FrameworkControlEvent, IngestStatus, Node, NodeError, NodeEvent,
-    PrincipalId, ReplicationSelection, RetainedHistoryStatement, ScopeId, ScopeSelection,
-    SelectedHistoryManifest, SelectedHistoryManifestError, SelectedHistorySnapshot, ServiceId,
-    SignedRetainedHistoryStatement, StorageIncarnationId,
+    EventEnvelope, EventJournal, FrameworkControlEvent, IngestStatus, NodeError, NodeEvent,
+    NodeHandle, PrincipalId, ReplicationSelection, RetainedHistoryStatement, ScopeId,
+    ScopeSelection, SelectedHistoryManifest, SelectedHistoryManifestError, SelectedHistorySnapshot,
+    ServiceId, SignedRetainedHistoryStatement, StorageIncarnationId,
 };
 use myko_redb::RedbJournal;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn seed(node: &Node, scope: &ScopeId) -> Result<EventEnvelope, Box<dyn Error>> {
+fn seed(node: &NodeHandle, scope: &ScopeId) -> Result<EventEnvelope, Box<dyn Error>> {
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
     let principal = PrincipalId::new("test:control-history");
@@ -34,7 +34,7 @@ fn seed(node: &Node, scope: &ScopeId) -> Result<EventEnvelope, Box<dyn Error>> {
 }
 
 fn statement(
-    node: &Node,
+    node: &NodeHandle,
     journal: &RedbJournal,
     obligation: &EventEnvelope,
     selection: &ScopeSelection,
@@ -163,7 +163,7 @@ fn subtree_control_requires_the_full_selection_and_cannot_establish_topology() -
         );
     }
 
-    let replica = Node::in_memory();
+    let replica = NodeHandle::in_memory();
     replica.ingest(record.clone())?;
     let snapshot = SelectedHistorySnapshot::current(&replica)?;
     if snapshot.topology().knows(&scope) || !snapshot.ready().is_empty() {
@@ -188,7 +188,7 @@ fn subtree_control_requires_the_full_selection_and_cannot_establish_topology() -
 #[test]
 fn missing_retained_history_cannot_be_recorded_in_a_durable_receiver() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope = ScopeId::new("control:missing");
     let obligation = seed(&source, &scope)?;
     let manifest = SelectedHistorySnapshot::current(&source)?

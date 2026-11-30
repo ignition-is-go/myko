@@ -201,7 +201,7 @@ pub struct MykoApplicationBuilder {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct ApplicationHost {
-    node: myko_federation::Node,
+    node: myko_federation::NodeHandle,
     application: Arc<MykoApplication>,
     server: Arc<crate::server::MykoServerContext>,
     access_policy: Option<Arc<dyn myko_federation::AccessPolicy>>,
@@ -249,7 +249,10 @@ impl ApplicationHost {
     /// # Errors
     ///
     /// Returns an error when its joined durable-source executor cannot start.
-    pub fn new(node: myko_federation::Node, application: MykoApplication) -> Result<Self, String> {
+    pub fn new(
+        node: myko_federation::NodeHandle,
+        application: MykoApplication,
+    ) -> Result<Self, String> {
         let application = Arc::new(application);
         let server = Arc::new(
             crate::server::MykoServerContext::for_federated_application(
@@ -267,7 +270,7 @@ impl ApplicationHost {
     }
 
     #[must_use]
-    pub const fn node(&self) -> &myko_federation::Node {
+    pub const fn node(&self) -> &myko_federation::NodeHandle {
         &self.node
     }
 
@@ -522,7 +525,7 @@ impl ApplicationHost {
     ///
     /// Every open view shows what the command wrote by the time this returns,
     /// except to a caller that is itself running a command or a view's
-    /// notification (see [`myko_federation::Node::settle`]).
+    /// notification (see [`myko_federation::NodeHandle::settle`]).
     ///
     /// # Errors
     ///
@@ -1316,7 +1319,7 @@ mod tests {
 
     use myko_federation::{
         AccessAttempt, AccessPolicy, AuthorityPresentation, AuthorityUnavailable,
-        CommandClient as _, CommandWatchingClient as _, Node, NodeError, PrincipalId,
+        CommandClient as _, CommandWatchingClient as _, NodeError, NodeHandle, PrincipalId,
         PrincipalKind,
     };
 
@@ -1360,7 +1363,7 @@ mod tests {
 
     fn unavailable_host() -> Result<ApplicationHost, AppError> {
         ApplicationHost::new(
-            Node::in_memory(),
+            NodeHandle::in_memory(),
             MykoApplication::builder()
                 .service::<UnavailableService>()
                 .build(),
@@ -1378,7 +1381,7 @@ mod tests {
     #[tokio::test]
     async fn typed_command_resumption_does_not_submit_again() -> Result<(), String> {
         let host = ApplicationHost::new(
-            Node::in_memory(),
+            NodeHandle::in_memory(),
             MykoApplication::builder()
                 .service::<UnavailableService>()
                 .build(),

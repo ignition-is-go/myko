@@ -28,8 +28,8 @@ use myko_federation::{
     CommandResponse, CommandSnapshot, CommandSubmission, CommandSubscription,
     CommandSubscriptionFuture, CommandWatchFuture, CommandWatchingClient, ItemClient, ItemQuery,
     ItemQueryResult, ItemQuerySnapshot, ItemQueryStream, ItemQueryUpdate, ItemStatePageFuture,
-    ItemStateRequest, LiveEvent, LiveSubscription, LiveSubscriptionState, Node, NodeError, NodeId,
-    Principal, PrincipalId, ProvenanceHop, ReconnectPolicy, ScopeId, SubscriptionLiveness,
+    ItemStateRequest, LiveEvent, LiveSubscription, LiveSubscriptionState, NodeError, NodeHandle,
+    NodeId, Principal, PrincipalId, ProvenanceHop, ReconnectPolicy, ScopeId, SubscriptionLiveness,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },

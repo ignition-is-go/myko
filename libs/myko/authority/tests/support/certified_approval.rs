@@ -145,8 +145,8 @@ async fn certified_approval_quorum_outage_is_unavailable_not_denied() -> TestRes
 }
 
 async fn challenge(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     approver: &Principal,
 ) -> Result<AuthorityChallenge, Box<dyn Error>> {
     let [a_key, b_key] = keys();
@@ -180,7 +180,7 @@ async fn challenge(
 }
 
 fn reject_missing_or_expired_approval(
-    a: &Node,
+    a: &NodeHandle,
     challenge: &AuthorityChallenge,
     approver: &Principal,
 ) -> TestResult {

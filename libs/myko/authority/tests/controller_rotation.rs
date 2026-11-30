@@ -13,8 +13,8 @@ use myko_authority::{
 use myko_federation::{
     AccessAttempt, AccessOperation, AccessTarget, AuthorityConstraints, AuthorityGrant,
     AuthorityGrantId, AuthorityPresentation, AuthorityRealmId, CommandId, DenyAllAccessPolicy,
-    EventEnvelope, FederationPermission, Node, Principal, PrincipalId, PrincipalKind, ScopeId,
-    ScopeSelection, ScopeTopology, ServiceId,
+    EventEnvelope, FederationPermission, NodeHandle, Principal, PrincipalId, PrincipalKind,
+    ScopeId, ScopeSelection, ScopeTopology, ServiceId,
     control_quorum::{
         ControlBallot, ControlEpochId, ControlHead, ControlQuorumVerifier, ControlSlot,
         ControlValue, ControllerId,
@@ -47,14 +47,14 @@ fn anchor() -> Result<AuthorityAnchor, String> {
     )
 }
 
-fn ingest(node: &Node, events: &[EventEnvelope]) -> TestResult {
+fn ingest(node: &NodeHandle, events: &[EventEnvelope]) -> TestResult {
     for event in events {
         node.ingest(event.clone())?;
     }
     Ok(())
 }
 
-fn synchronize(nodes: &[Node; 2]) -> TestResult {
+fn synchronize(nodes: &[NodeHandle; 2]) -> TestResult {
     let a = nodes[0].events_after(None)?;
     let b = nodes[1].events_after(None)?;
     ingest(&nodes[0], &b)?;
@@ -62,7 +62,7 @@ fn synchronize(nodes: &[Node; 2]) -> TestResult {
 }
 
 fn choose(
-    nodes: &[Node; 2],
+    nodes: &[NodeHandle; 2],
     keys: &[SigningKey; 3],
     head: ControlHead,
     value: &ControlValue,
@@ -95,7 +95,7 @@ fn choose(
 
 struct Handoff {
     directory: tempfile::TempDir,
-    successors: [Node; 2],
+    successors: [NodeHandle; 2],
     grant_head: ControlHead,
     rotation_head: ControlHead,
     pending: Vec<EventEnvelope>,

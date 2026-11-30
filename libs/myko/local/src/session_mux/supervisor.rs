@@ -901,8 +901,8 @@ mod tests {
     use super::*;
     use myko_federation::{
         AuthorityPresentation, CommandId, CommandRequest, CommandStateEntry, CommandStateUpdate,
-        CommandWatchRequest, LogPosition, Node, PrincipalId, ResourceClaim, ResourceClaimKind,
-        ScopeId, ServiceId,
+        CommandWatchRequest, LogPosition, NodeHandle, PrincipalId, ResourceClaim,
+        ResourceClaimKind, ScopeId, ServiceId,
     };
 
     #[test]
@@ -991,7 +991,7 @@ mod tests {
     }
 
     fn admitted_command(
-        node: &Node,
+        node: &NodeHandle,
         principal: &PrincipalId,
         scope: &ScopeId,
     ) -> Result<CommandStateEntry, myko_federation::NodeError> {
@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn command_catalog_batch_advances_reopen_cursor_once() -> Result<(), myko_federation::NodeError>
     {
-        let node = Node::in_memory();
+        let node = NodeHandle::in_memory();
         let principal = PrincipalId::new("node:local-client");
         let scope = ScopeId::new("scope:local-catalog");
         let through = LogPosition::new(42);

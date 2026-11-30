@@ -35,7 +35,7 @@ impl myko::CommandHandler for NativeCommand {
     }
 }
 
-pub async fn wait_prepared(node: &Node, id: CommandId) -> TestResult {
+pub async fn wait_prepared(node: &NodeHandle, id: CommandId) -> TestResult {
     tokio::time::timeout(StdDuration::from_secs(10), async {
         loop {
             if node.command(id)?.is_some_and(|command| {
@@ -135,8 +135,8 @@ async fn authority_worker_leaves_native_dispatch_owned_by_the_node() -> TestResu
 
 #[test]
 fn worker_start_without_an_executor_returns_an_error() -> TestResult {
-    let a = Node::in_memory();
-    let b = Node::in_memory();
+    let a = NodeHandle::in_memory();
+    let b = NodeHandle::in_memory();
     let (runtime, _policy) =
         PreparedAuthorityRuntime::new(coordinator(&a, &b)?, Arc::new(AllowAllAccessPolicy));
     if runtime.start(|_| {}).is_ok() {
@@ -149,7 +149,7 @@ fn worker_start_without_an_executor_returns_an_error() -> TestResult {
 async fn trusted_bootstrap_is_not_rejected_by_the_background_dispatcher() -> TestResult {
     for iteration in 0..64 {
         let application = ApplicationHost::new(
-            Node::in_memory(),
+            NodeHandle::in_memory(),
             AuthorityPolicy::install(MykoApplication::new())?,
         )?;
         let dispatch = application.drive_commands()?;

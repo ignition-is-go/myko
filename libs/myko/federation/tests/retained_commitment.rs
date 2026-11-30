@@ -46,7 +46,7 @@ fn manifest(
     selection: &ScopeSelection,
     prefix: Option<EventEnvelope>,
 ) -> Result<SelectedHistoryManifest, Box<dyn Error>> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     if let Some(prefix) = prefix {
         node.ingest(prefix)?;
     }

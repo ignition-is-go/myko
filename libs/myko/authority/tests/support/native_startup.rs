@@ -8,7 +8,7 @@ async fn native_controller_votes_before_application_startup_completes() -> TestR
     let node = RedbJournal::open_node(directory.path().join("starting.redb"))?;
     let startup = node.hold_startup();
     let server = IrohReplicator::bind_loopback(node.clone()).await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let [a_key, b_key] = keys();
     let principal = Principal::node(endpoint_principal_id(client.address().id));
     let binding = AuthorityControllerPrincipal::new(principal.clone(), controller_id(&a_key));

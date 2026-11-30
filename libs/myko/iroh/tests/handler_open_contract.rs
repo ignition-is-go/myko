@@ -12,7 +12,7 @@ use std::{
 use myko::{ApplicationHost, MykoApplication, MykoService as _, prelude::*};
 use myko_federation::{
     AccessAttempt, AccessPolicy, AllowAllAccessPolicy, AuthorizationDecision, AuthorizationPhase,
-    HandlerKind, Node, ServiceId,
+    HandlerKind, NodeHandle, ServiceId,
 };
 use myko_iroh::IrohReplicator;
 use myko_wire::{HandlerRequest, SchemaDocument};
@@ -58,7 +58,7 @@ impl ViewHandler for StableRecords {
     }
 }
 
-fn application(node: Node) -> Result<ApplicationHost, String> {
+fn application(node: NodeHandle) -> Result<ApplicationHost, String> {
     ApplicationHost::new(
         node,
         MykoApplication::builder()
@@ -69,7 +69,7 @@ fn application(node: Node) -> Result<ApplicationHost, String> {
 
 async fn server() -> Result<IrohReplicator, Box<dyn Error>> {
     Ok(IrohReplicator::bind_loopback_application_with_policy(
-        application(Node::in_memory())?,
+        application(NodeHandle::in_memory())?,
         Arc::new(AllowAllAccessPolicy),
     )
     .await?)
@@ -89,7 +89,7 @@ fn request(server: &IrohReplicator, handler: &str) -> HandlerRequest {
 #[tokio::test]
 async fn changed_observed_contract_is_rejected_before_running_the_handler() -> TestResult {
     let server = server().await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let connector = client.handler_connector(server.address());
     let request = request(&server, "GuardedRecords");
     let observed = connector.describe(request.clone()).await?;
@@ -126,7 +126,7 @@ async fn changed_observed_contract_is_rejected_before_running_the_handler() -> T
 #[tokio::test]
 async fn replacing_an_application_ends_its_inspected_stream() -> TestResult {
     let server = server().await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let connector = client.handler_connector(server.address());
     let request = request(&server, "StableRecords");
     let observed = connector.describe(request.clone()).await?;
@@ -170,7 +170,7 @@ impl AccessPolicy for AdmissionOnly {
 #[tokio::test]
 async fn continuation_denial_hides_a_changed_contract() -> TestResult {
     let server = server().await?;
-    let client = IrohReplicator::bind_loopback(Node::in_memory()).await?;
+    let client = IrohReplicator::bind_loopback(NodeHandle::in_memory()).await?;
     let connector = client.handler_connector(server.address());
     let request = request(&server, "StableRecords");
     let mut observed = connector.describe(request.clone()).await?;

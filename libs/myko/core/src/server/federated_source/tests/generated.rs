@@ -7,13 +7,13 @@ async fn generated_handler_retains_history(
     before: serde_json::Value,
     after: serde_json::Value,
 ) -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let record = |value| ProjectionRecord {
         id: ProjectionRecordId::from("record"),
         value,
     };
     commit(&node, Some(&record(1)))?;
-    let other_origin = Node::in_memory();
+    let other_origin = NodeHandle::in_memory();
     commit(&other_origin, Some(&record(99)))?;
     for event in other_origin.events_after(None).map_err(|e| e.to_string())? {
         node.ingest(event).map_err(|e| e.to_string())?;

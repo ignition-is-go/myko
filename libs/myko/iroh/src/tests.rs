@@ -23,12 +23,12 @@ fn all_replication_uses_the_authority_constrained_handshake() {
     ));
 }
 
-async fn bind_allow_all(node: Node) -> Result<IrohReplicator, IrohReplicationError> {
+async fn bind_allow_all(node: NodeHandle) -> Result<IrohReplicator, IrohReplicationError> {
     IrohReplicator::bind_loopback_with_policy(node, Arc::new(AllowAllAccessPolicy)).await
 }
 
 async fn bind_with_secret_allow_all(
-    node: Node,
+    node: NodeHandle,
     secret_key: SecretKey,
 ) -> Result<IrohReplicator, IrohReplicationError> {
     IrohReplicator::bind_loopback_with_secret_and_policy(
@@ -101,11 +101,13 @@ impl AccessPolicy for PresentationPolicy {
 
 #[tokio::test]
 async fn iroh_client_submits_and_decodes_authenticated_approval() -> Result<(), String> {
-    let server =
-        IrohReplicator::bind_loopback_with_policy(Node::in_memory(), Arc::new(ApprovalPolicy))
-            .await
-            .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let server = IrohReplicator::bind_loopback_with_policy(
+        NodeHandle::in_memory(),
+        Arc::new(ApprovalPolicy),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let decision = client
@@ -203,14 +205,14 @@ impl CommandHandler for SetRemoteRecord {
 #[tokio::test]
 async fn iroh_item_application_and_live_clients_preserve_authority_presentations()
 -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let _record = commit_remote_record(
         &source,
         ScopeId::new("application-handler"),
         "presented",
         "authority",
     )?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let original = Principal::new(PrincipalId::new("person:owner"), PrincipalKind::Person);
@@ -335,12 +337,12 @@ impl AccessPolicy for DenyAllPolicy {
     }
 }
 
-fn commit_test_command(node: &Node, command_type: &str) -> Result<CommandRequest, String> {
+fn commit_test_command(node: &NodeHandle, command_type: &str) -> Result<CommandRequest, String> {
     commit_test_command_in_scope(node, command_type, ScopeId::new("durable-cursor"))
 }
 
 fn commit_test_command_in_scope(
-    node: &Node,
+    node: &NodeHandle,
     command_type: &str,
     scope_id: ScopeId,
 ) -> Result<CommandRequest, String> {
@@ -348,7 +350,7 @@ fn commit_test_command_in_scope(
 }
 
 fn commit_test_command_for_service(
-    node: &Node,
+    node: &NodeHandle,
     command_type: &str,
     service_id: ServiceId,
     scope_id: ScopeId,
@@ -386,7 +388,7 @@ fn commit_test_command_for_service(
 }
 
 fn commit_remote_record(
-    node: &Node,
+    node: &NodeHandle,
     scope_id: ScopeId,
     id: &str,
     value: &str,
@@ -428,7 +430,7 @@ fn commit_remote_record(
 }
 
 fn commit_selected_project(
-    node: &Node,
+    node: &NodeHandle,
     project_id: &SelectedProjectId,
 ) -> Result<CommandRequest, String> {
     let project_scope = ScopeId::for_item::<SelectedProject>(project_id);
@@ -481,7 +483,7 @@ fn commit_selected_project(
 }
 
 fn commit_selected_scene(
-    node: &Node,
+    node: &NodeHandle,
     project_id: &SelectedProjectId,
     scene_id: &SelectedSceneId,
     element_id: &SelectedElementId,
@@ -557,7 +559,7 @@ fn commit_selected_scene(
     Ok(request)
 }
 
-async fn wait_for_committed(node: &Node, command_id: CommandId) -> Result<(), String> {
+async fn wait_for_committed(node: &NodeHandle, command_id: CommandId) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if node
@@ -606,7 +608,7 @@ async fn wait_for_connection(follower: &PeerSync) -> Result<(), String> {
 
 #[tokio::test]
 async fn remote_item_client_executes_the_same_typed_query_contract() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let service_id = ServiceId::new(RemoteService::SERVICE_ID);
     let scope_id = ScopeId::new("session:records");
     let request = CommandRequest {
@@ -654,7 +656,7 @@ async fn remote_item_client_executes_the_same_typed_query_contract() -> Result<(
     let server = bind_allow_all(source.clone())
         .await
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let state = client
@@ -682,7 +684,7 @@ async fn remote_item_client_executes_the_same_typed_query_contract() -> Result<(
 
 #[tokio::test]
 async fn every_item_state_page_is_authorized_independently() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let service_id = ServiceId::new(RemoteService::SERVICE_ID);
     let scope_id = ScopeId::new("session:paged-policy");
     let request = CommandRequest {
@@ -735,7 +737,7 @@ async fn every_item_state_page_is_authorized_independently() -> Result<(), Strin
             scope_id: scope_id.clone(),
         }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let item_client = client.item_client(server.address());
@@ -763,7 +765,7 @@ async fn every_item_state_page_is_authorized_independently() -> Result<(), Strin
 
 #[tokio::test]
 async fn native_typed_item_stream_filters_history_and_observes_revocation() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope_id = ScopeId::new("session:typed-stream");
     let initial = commit_remote_record(&source, scope_id.clone(), "record-1", "initial")?;
     let server = bind_allow_all(source.clone())
@@ -774,7 +776,7 @@ async fn native_typed_item_stream_filters_history_and_observes_revocation() -> R
             scope_id: scope_id.clone(),
         }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let (snapshot, mut subscription) = client
@@ -824,7 +826,7 @@ async fn native_typed_item_stream_filters_history_and_observes_revocation() -> R
 async fn native_typed_item_stream_drives_hyphae_lifecycle_state() -> Result<(), String> {
     use hyphae::{Signal, Watchable as _};
 
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope_id = ScopeId::new("session:reactive-stream");
     let initial = commit_remote_record(&source, scope_id.clone(), "record-1", "initial")?;
     let server = bind_allow_all(source.clone())
@@ -835,7 +837,7 @@ async fn native_typed_item_stream_drives_hyphae_lifecycle_state() -> Result<(), 
             scope_id: scope_id.clone(),
         }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let reactive = client
@@ -941,8 +943,8 @@ async fn assert_remote_cancellation(
 
 #[tokio::test]
 async fn two_iroh_endpoints_exchange_immutable_history() -> Result<(), String> {
-    let source = Node::in_memory();
-    let target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let request = CommandRequest {
         id: CommandId::new(),
         service_id: ServiceId::new("test"),
@@ -1006,13 +1008,13 @@ async fn two_iroh_endpoints_exchange_immutable_history() -> Result<(), String> {
 
 #[tokio::test]
 async fn native_descriptor_verifies_transport_and_myko_identities() -> Result<(), String> {
-    let source = bind_allow_all(Node::in_memory())
+    let source = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     source
         .set_access_policy(Arc::new(DenyAllPolicy))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let descriptor = source.descriptor();
@@ -1063,10 +1065,10 @@ fn assert_pairing_ttl_bounds(server: &IrohReplicator) -> Result<(), String> {
 
 #[tokio::test]
 async fn pairing_is_identity_bound_one_use_expiring_and_operator_visible() -> Result<(), String> {
-    let server = bind_allow_all(Node::in_memory())
+    let server = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let mut receipts = server.subscribe_pairing_receipts();
@@ -1167,10 +1169,10 @@ async fn pairing_is_identity_bound_one_use_expiring_and_operator_visible() -> Re
 
 #[tokio::test]
 async fn pairing_offer_delivers_one_receipt_to_both_nodes() -> Result<(), String> {
-    let initiator = bind_allow_all(Node::in_memory())
+    let initiator = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
-    let recipient = bind_allow_all(Node::in_memory())
+    let recipient = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let mut initiator_receipts = initiator.subscribe_pairing_receipts();
@@ -1237,7 +1239,7 @@ fn persistent_secret_key_restores_the_same_transport_identity() -> Result<(), St
 
 #[tokio::test]
 async fn native_scope_catalog_is_paginated_and_policy_filtered() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let first = ScopeId::new("session:alpha");
     let second = ScopeId::new("session:bravo");
     let secret = ScopeId::new("session:secret");
@@ -1252,7 +1254,7 @@ async fn native_scope_catalog_is_paginated_and_policy_filtered() -> Result<(), S
             scope_ids: vec![first.clone(), second.clone()],
         }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
 
@@ -1283,7 +1285,7 @@ async fn native_scope_catalog_is_paginated_and_policy_filtered() -> Result<(), S
 
 #[tokio::test]
 async fn native_command_watch_is_gap_free_and_observes_revocation() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let command_policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     source
         .set_command_access_policy(command_policy.clone())
@@ -1310,7 +1312,7 @@ async fn native_command_watch_is_gap_free_and_observes_revocation() -> Result<()
     server
         .set_access_policy(Arc::new(ReadOnlyScopePolicy { scope_id }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let (initial, mut subscription) = client
@@ -1354,8 +1356,8 @@ async fn native_command_watch_is_gap_free_and_observes_revocation() -> Result<()
 
 #[tokio::test]
 async fn native_scoped_pull_omits_unrelated_history_and_advances_cursor() -> Result<(), String> {
-    let source = Node::in_memory();
-    let target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let wanted_scope = ScopeId::new("session:wanted");
     let wanted = commit_test_command_in_scope(&source, "wanted", wanted_scope.clone())?;
     let hidden = commit_test_command_in_scope(&source, "hidden", ScopeId::new("session:hidden"))?;
@@ -1420,9 +1422,9 @@ async fn native_scoped_pull_omits_unrelated_history_and_advances_cursor() -> Res
 
 #[tokio::test]
 async fn native_selected_pull_filters_service_and_service_scope() -> Result<(), String> {
-    let source = Node::in_memory();
-    let service_target = Node::in_memory();
-    let scope_target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let service_target = NodeHandle::in_memory();
+    let scope_target = NodeHandle::in_memory();
     let wanted_scope = ScopeId::new("session:wanted");
     let wanted = commit_test_command_in_scope(&source, "wanted", wanted_scope.clone())?;
     let other_scope =
@@ -1517,7 +1519,7 @@ async fn native_selected_pull_filters_service_and_service_scope() -> Result<(), 
 #[tokio::test]
 async fn subtree_intersection_crosses_iroh_and_revalidates_complete_checkpoint()
 -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let project_id = SelectedProjectId::from("project-1");
     let scene_one = SelectedSceneId::from("scene-1");
     let scene_two = SelectedSceneId::from("scene-2");
@@ -1563,7 +1565,7 @@ async fn subtree_intersection_crosses_iroh_and_revalidates_complete_checkpoint()
         .await
         .map_err(|error| error.to_string())?;
 
-    let pull_target = Node::in_memory();
+    let pull_target = NodeHandle::in_memory();
     let pull_transport = bind_allow_all(pull_target.clone())
         .await
         .map_err(|error| error.to_string())?;
@@ -1724,7 +1726,7 @@ async fn subtree_intersection_crosses_iroh_and_revalidates_complete_checkpoint()
 #[tokio::test]
 async fn persisted_selected_follower_skips_other_services() -> Result<(), String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let hidden = commit_test_command_for_service(
         &source,
         "hidden",
@@ -1779,9 +1781,9 @@ async fn persisted_selected_follower_skips_other_services() -> Result<(), String
 #[tokio::test]
 async fn scoped_pull_resets_on_replacement_history_and_rejects_cross_scope_cursor()
 -> Result<(), String> {
-    let first_source = Node::in_memory();
-    let replacement_source = Node::in_memory();
-    let target = Node::in_memory();
+    let first_source = NodeHandle::in_memory();
+    let replacement_source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let scope = ScopeId::new("session:source-aware");
     commit_test_command_in_scope(&first_source, "first-a", scope.clone())?;
     commit_test_command_in_scope(&first_source, "first-b", scope.clone())?;
@@ -1851,8 +1853,8 @@ async fn scoped_pull_resets_on_replacement_history_and_rejects_cross_scope_curso
 
 #[tokio::test]
 async fn scoped_follower_replays_then_tracks_only_one_scope() -> Result<(), String> {
-    let source = Node::in_memory();
-    let target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let wanted_scope = ScopeId::new("session:wanted-follow");
     let hidden = commit_test_command_in_scope(
         &source,
@@ -1907,7 +1909,7 @@ async fn scoped_follower_replays_then_tracks_only_one_scope() -> Result<(), Stri
 
 #[tokio::test]
 async fn embedded_command_client_uses_the_same_unclaimed_contract() -> Result<(), String> {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())
         .map_err(|error| error.to_string())?;
@@ -1940,7 +1942,7 @@ async fn embedded_command_client_uses_the_same_unclaimed_contract() -> Result<()
 
 #[tokio::test]
 async fn native_command_catalog_collects_authorized_pages() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope_id = ScopeId::new("session:catalog");
     let first = commit_test_command_in_scope(&source, "prompt", scope_id.clone())?;
     let second = commit_test_command_in_scope(&source, "prompt", scope_id.clone())?;
@@ -1952,7 +1954,7 @@ async fn native_command_catalog_collects_authorized_pages() -> Result<(), String
             scope_id: scope_id.clone(),
         }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
 
@@ -1997,7 +1999,7 @@ async fn native_command_catalog_collects_authorized_pages() -> Result<(), String
 
 #[tokio::test]
 async fn native_command_catalog_watches_new_and_changed_commands() -> Result<(), String> {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let scope_id = ScopeId::new("session:catalog-follow");
     let first = commit_test_command_in_scope(&source, "prompt", scope_id.clone())?;
     let server = bind_allow_all(source.clone())
@@ -2008,7 +2010,7 @@ async fn native_command_catalog_watches_new_and_changed_commands() -> Result<(),
             scope_id: scope_id.clone(),
         }))
         .map_err(|error| error.to_string())?;
-    let client = bind_allow_all(Node::in_memory())
+    let client = bind_allow_all(NodeHandle::in_memory())
         .await
         .map_err(|error| error.to_string())?;
     let remote = client.command_client(server.address());
@@ -2033,7 +2035,7 @@ async fn native_command_catalog_watches_new_and_changed_commands() -> Result<(),
         return Err("command watch returned the wrong initial catalog".to_owned());
     }
     let mut wrong_server = initial.clone();
-    wrong_server.serving_node = Node::in_memory().node_id();
+    wrong_server.serving_node = NodeHandle::in_memory().node_id();
     match remote.watch_command_states(&wrong_server).await {
         Err(IrohReplicationError::Stream(message)) if message.contains("another serving node") => {}
         Err(error) => {
@@ -2106,8 +2108,8 @@ async fn native_command_catalog_watches_new_and_changed_commands() -> Result<(),
 
 #[tokio::test]
 async fn native_remote_submission_is_idempotent_and_never_claims_execution() -> Result<(), String> {
-    let server = Node::in_memory();
-    let client = Node::in_memory();
+    let server = NodeHandle::in_memory();
+    let client = NodeHandle::in_memory();
     let application = MykoApplication::builder()
         .service::<RemoteService>()
         .build();
@@ -2199,8 +2201,8 @@ async fn native_remote_submission_is_idempotent_and_never_claims_execution() -> 
 #[tokio::test]
 async fn native_policy_limits_history_and_commands_before_exposure_or_mutation()
 -> Result<(), String> {
-    let source = Node::in_memory();
-    let target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let granted_scope = ScopeId::new("session:granted");
     let granted = commit_test_command_in_scope(&source, "granted", granted_scope.clone())?;
     let hidden =
@@ -2293,8 +2295,8 @@ async fn native_policy_limits_history_and_commands_before_exposure_or_mutation()
 
 #[tokio::test]
 async fn replacing_policy_revokes_open_history_and_live_streams() -> Result<(), String> {
-    let source = Node::in_memory();
-    let target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let source_transport = bind_allow_all(source.clone())
         .await
         .map_err(|error| error.to_string())?;
@@ -2371,8 +2373,8 @@ async fn replacing_policy_revokes_open_history_and_live_streams() -> Result<(), 
 #[tokio::test]
 async fn native_live_stream_filters_best_effort_events_without_durable_history()
 -> Result<(), String> {
-    let source = Node::in_memory();
-    let client = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let client = NodeHandle::in_memory();
     let source_transport = bind_allow_all(source.clone())
         .await
         .map_err(|error| error.to_string())?;
@@ -2434,8 +2436,8 @@ async fn native_live_stream_filters_best_effort_events_without_durable_history()
 
 #[tokio::test]
 async fn follower_delivers_changes_committed_after_it_starts() -> Result<(), String> {
-    let source = Node::in_memory();
-    let target = Node::in_memory();
+    let source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let source_transport = bind_allow_all(source.clone())
         .await
         .map_err(|error| error.to_string())?;
@@ -2522,9 +2524,9 @@ async fn follower_delivers_changes_committed_after_it_starts() -> Result<(), Str
 
 #[tokio::test]
 async fn peer_supervisor_multiplexes_and_removes_independent_followers() -> Result<(), String> {
-    let first_source = Node::in_memory();
-    let second_source = Node::in_memory();
-    let target = Node::in_memory();
+    let first_source = NodeHandle::in_memory();
+    let second_source = NodeHandle::in_memory();
+    let target = NodeHandle::in_memory();
     let first_initial = commit_test_command(&first_source, "first-initial")?;
     let second_initial = commit_test_command(&second_source, "second-initial")?;
 
@@ -2612,7 +2614,7 @@ async fn peer_supervisor_multiplexes_and_removes_independent_followers() -> Resu
 async fn follower_resumes_from_a_redb_cursor_after_restart() -> Result<(), String> {
     let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
     let path = directory.path().join("target.redb");
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let first = commit_test_command(&source, "before-restart")?;
     let source_transport = bind_allow_all(source.clone())
         .await
@@ -2680,7 +2682,7 @@ async fn persisted_follower_resets_when_transport_peer_has_a_new_myko_history() 
     let target_path = directory.path().join("target.redb");
     let transport_secret = SecretKey::generate();
 
-    let first_source = Node::in_memory();
+    let first_source = NodeHandle::in_memory();
     let first_source_id = first_source.node_id();
     let first_command = commit_test_command(&first_source, "first-history")?;
     let first_transport = bind_with_secret_allow_all(first_source, transport_secret.clone())
@@ -2717,7 +2719,7 @@ async fn persisted_follower_resets_when_transport_peer_has_a_new_myko_history() 
     drop(target);
     drop(journal);
 
-    let replacement_source = Node::in_memory();
+    let replacement_source = NodeHandle::in_memory();
     let replacement_source_id = replacement_source.node_id();
     if replacement_source_id == first_source_id {
         return Err("fresh source unexpectedly reused its Myko node identity".to_owned());

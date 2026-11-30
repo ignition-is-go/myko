@@ -3,14 +3,14 @@ use std::{error::Error, sync::Arc};
 use myko_federation::{
     AccessPolicy, AllowAllAccessPolicy, ApprovalId, AuthorityPresentation, BatchId, ChallengeId,
     ChangeBatch, CommandAdmission, CommandId, CommandRequest, CommandSnapshot, CommandState,
-    EventEnvelope, EventId, EventJournal, LogPosition, Node, NodeError, NodeEvent,
+    EventEnvelope, EventId, EventJournal, LogPosition, NodeError, NodeEvent, NodeHandle,
     PreparedCommandEffect, PrincipalId, ResourceClaim, ResourceClaimKind, ScopeId, ScopeTopology,
     ServiceId, TypedCommandAdmission,
 };
 use myko_redb::RedbJournal;
 
 type TestResult = Result<(), Box<dyn Error>>;
-type OpenedNode = (Node, Arc<RedbJournal>, Arc<dyn AccessPolicy>);
+type OpenedNode = (NodeHandle, Arc<RedbJournal>, Arc<dyn AccessPolicy>);
 
 fn open(path: &std::path::Path) -> Result<OpenedNode, NodeError> {
     let (node, journal) = RedbJournal::open_node_with_journal(path)?;
@@ -19,7 +19,7 @@ fn open(path: &std::path::Path) -> Result<OpenedNode, NodeError> {
     Ok((node, journal, policy))
 }
 
-fn request(node: &Node, command_id: CommandId) -> CommandRequest {
+fn request(node: &NodeHandle, command_id: CommandId) -> CommandRequest {
     let scope_id = ScopeId::new("prepared-effect:test");
     let principal_id = PrincipalId::for_node(node.node_id());
     CommandRequest {
@@ -36,7 +36,7 @@ fn request(node: &Node, command_id: CommandId) -> CommandRequest {
     }
 }
 
-fn executing(node: &Node, command_id: CommandId) -> Result<CommandSnapshot, Box<dyn Error>> {
+fn executing(node: &NodeHandle, command_id: CommandId) -> Result<CommandSnapshot, Box<dyn Error>> {
     node.submit(request(node, command_id))?;
     match node.claim(command_id)? {
         CommandAdmission::Execute(snapshot) => Ok(snapshot),

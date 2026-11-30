@@ -650,7 +650,7 @@ impl MykoServerContext {
     /// Returns an error when the joined durable-source executor cannot start.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn for_federated_application(
-        node: myko_federation::Node,
+        node: myko_federation::NodeHandle,
         handlers: Arc<HandlerRegistry>,
     ) -> Result<Self, String> {
         Self::new(
@@ -748,7 +748,7 @@ impl MykoServerContext {
     ///
     /// Returns an error when its joined executor cannot start.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn with_federation(mut self, node: myko_federation::Node) -> Result<Self, String> {
+    pub fn with_federation(mut self, node: myko_federation::NodeHandle) -> Result<Self, String> {
         self.federated = Some(Arc::new(
             crate::server::federated_source::FederatedRuntime::new(node)?,
         ));

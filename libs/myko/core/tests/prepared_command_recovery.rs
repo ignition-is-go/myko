@@ -17,7 +17,7 @@ use hyphae::{Cell, CellImmutable, CellMutable, Mutable as _};
 use myko_federation::{
     AccessAttempt, AccessPolicy, AllowAllAccessPolicy, ApplicationCapability, AuthorityConstraints,
     AuthorityUnavailable, AuthorizationPhase, CapabilityId, CommandId, CommandSnapshot,
-    CommandState, Node, NodeEvent, PrincipalId,
+    CommandState, NodeEvent, NodeHandle, PrincipalId,
 };
 use myko_redb::RedbJournal;
 
@@ -177,7 +177,7 @@ fn execution_capability() -> ApplicationCapability {
 }
 
 fn recovery_host(
-    node: Node,
+    node: NodeHandle,
     policy: Arc<dyn AccessPolicy>,
     counter: ExecutionCounter,
 ) -> TestResult<ApplicationHost> {
@@ -199,17 +199,17 @@ fn submit(host: &ApplicationHost, label: &str) -> TestResult<CommandId> {
     Ok(submitted.request.id)
 }
 
-fn command_state(node: &Node, command_id: CommandId) -> TestResult<Option<CommandState>> {
+fn command_state(node: &NodeHandle, command_id: CommandId) -> TestResult<Option<CommandState>> {
     Ok(node.command(command_id)?.map(|command| command.state))
 }
 
-fn command_snapshot(node: &Node, command_id: CommandId) -> TestResult<CommandSnapshot> {
+fn command_snapshot(node: &NodeHandle, command_id: CommandId) -> TestResult<CommandSnapshot> {
     node.command(command_id)?
         .ok_or_else(|| format!("command {command_id} was not retained").into())
 }
 
 fn wait_for_state(
-    node: &Node,
+    node: &NodeHandle,
     command_id: CommandId,
     accepts: fn(&CommandState) -> bool,
     label: &str,
@@ -249,7 +249,7 @@ fn expected_result(label: &str) -> TestResult<Vec<u8>> {
 }
 
 fn assert_prepared_result(
-    node: &Node,
+    node: &NodeHandle,
     command_id: CommandId,
     label: &str,
 ) -> TestResult<myko_federation::PreparedCommandEffect> {
@@ -268,7 +268,7 @@ fn assert_prepared_result(
 }
 
 fn assert_saved_effect_released_once(
-    node: &Node,
+    node: &NodeHandle,
     command_id: CommandId,
     saved: &myko_federation::PreparedCommandEffect,
 ) -> TestResult {
@@ -288,7 +288,7 @@ fn assert_saved_effect_released_once(
     Ok(())
 }
 
-fn assert_committed_result(node: &Node, command_id: CommandId, label: &str) -> TestResult {
+fn assert_committed_result(node: &NodeHandle, command_id: CommandId, label: &str) -> TestResult {
     let snapshot = command_snapshot(node, command_id)?;
     let (CommandState::CommittedLocally { batch_id, .. }
     | CommandState::Replicating { batch_id, .. }

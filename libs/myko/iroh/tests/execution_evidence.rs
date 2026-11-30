@@ -5,7 +5,7 @@ use myko::server::{ExecutionControlEndpoint, ScopedRetainedEvidenceEndpoint as _
 use myko_federation::{
     AuthorityPresentation, AuthorityUnavailable, CertifiedControlChain, CommandId, ControlAnchor,
     DenyAllAccessPolicy, ExecutionAssignment, ExecutionAssignmentController,
-    ExecutionAssignmentsAtHead, FederationPermission, Node, NodeId, Principal, PrincipalId,
+    ExecutionAssignmentsAtHead, FederationPermission, NodeHandle, NodeId, Principal, PrincipalId,
     ScopeGrant, ScopeGrantCoverage, ScopeGrantPolicy, ScopeId, ServiceId,
     control_quorum::{ControlBallot, ControlEpochId, ControlHead, ControllerId},
 };
@@ -17,8 +17,8 @@ use myko_redb::RedbJournal;
 type TestResult = Result<(), Box<dyn Error>>;
 
 struct Controllers {
-    a: Node,
-    b: Node,
+    a: NodeHandle,
+    b: NodeHandle,
     a_transport: IrohReplicator,
     b_transport: IrohReplicator,
     a_key: SigningKey,
@@ -145,7 +145,7 @@ fn identity(key: &SigningKey) -> ControllerId {
     ControllerId(key.verifying_key().to_bytes())
 }
 
-fn retained_head(node: &Node, anchor: &ControlAnchor) -> Result<ControlHead, Box<dyn Error>> {
+fn retained_head(node: &NodeHandle, anchor: &ControlAnchor) -> Result<ControlHead, Box<dyn Error>> {
     Ok(
         CertifiedControlChain::replay(&node.events_after(None)?, anchor.clone())?
             .retained_head()?,

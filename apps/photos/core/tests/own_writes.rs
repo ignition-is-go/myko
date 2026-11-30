@@ -10,7 +10,7 @@
 use std::sync::{Arc, mpsc};
 
 use myko::{ApplicationHost, MykoApplication};
-use myko_federation::Node;
+use myko_federation::NodeHandle;
 use myko_photos_core::{
     AddPhoto, AlbumId, Albums, CreateAlbum, PhotoId, PhotosInAlbum, PhotosWithAlbums, PlaceInAlbum,
     fake_image,
@@ -77,7 +77,7 @@ const TRIES: usize = 50;
 
 #[test]
 fn an_open_view_shows_a_command_by_the_time_it_returns() -> TestResult {
-    let host = ApplicationHost::new(Node::in_memory(), MykoApplication::linked())?;
+    let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
     create_album(&host, "summer")?;
     let (add, _rest) = AddPhoto::split(
         AlbumId::from("summer"),

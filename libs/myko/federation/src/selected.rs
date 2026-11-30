@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use super::{
     AuthorityPresentation, AuthorizationPhase, CommandRequest, EventEnvelope, EventId, LogPosition,
-    MutationOperation, MykoItem, Node, NodeError, NodeEvent, NodeId, PrincipalId, ScopeId,
+    MutationOperation, MykoItem, NodeError, NodeEvent, NodeHandle, NodeId, PrincipalId, ScopeId,
     ScopeSelection, ScopeTopology, SubscriptionLiveness, command_from_event,
 };
 
@@ -85,7 +85,7 @@ impl SelectedHistorySnapshot {
     /// # Errors
     ///
     /// Returns an error if the cut, history, or scope topology cannot be read.
-    pub fn current(node: &Node) -> Result<Self, NodeError> {
+    pub fn current(node: &NodeHandle) -> Result<Self, NodeError> {
         Self::at(node, node.local_history_cut()?)
     }
 
@@ -94,7 +94,7 @@ impl SelectedHistorySnapshot {
     /// # Errors
     ///
     /// Returns an error if history or scope topology cannot be read.
-    pub fn at(node: &Node, through: Option<LogPosition>) -> Result<Self, NodeError> {
+    pub fn at(node: &NodeHandle, through: Option<LogPosition>) -> Result<Self, NodeError> {
         let available = node.local_history_cut()?;
         if let Some(requested) = through
             && available.is_none_or(|available| requested > available)

@@ -163,8 +163,8 @@ async fn controllers_certify_a_read_without_a_prepared_application_command() -> 
 }
 
 async fn propose_candidate(
-    a: &Node,
-    b: &Node,
+    a: &NodeHandle,
+    b: &NodeHandle,
     head: ControlHead,
     value: ControlValue,
     evidence: Option<Arc<dyn ScopedRetainedEvidenceEndpoint>>,

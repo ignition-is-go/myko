@@ -22,7 +22,7 @@ fn command(value: String) -> SetLocalRecord {
 async fn non_current_dependency_never_builds_or_submits_a_command()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let socket = directory.path().join("myko.sock");
     let server = LocalNodeServer::spawn_application(
         &socket,
@@ -74,7 +74,7 @@ async fn non_current_dependency_never_builds_or_submits_a_command()
 async fn deferred_command_rechecks_dependency_and_never_waits_for_recovery()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let socket = directory.path().join("myko.sock");
     let server = LocalNodeServer::spawn_application(
         &socket,
@@ -120,7 +120,7 @@ async fn deferred_command_rechecks_dependency_and_never_waits_for_recovery()
 async fn command_builder_cannot_bypass_a_newly_stale_dependency()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let socket = directory.path().join("myko.sock");
     let server = LocalNodeServer::spawn_application(
         &socket,
@@ -153,7 +153,7 @@ async fn command_builder_cannot_bypass_a_newly_stale_dependency()
 async fn authority_outage_blocks_composed_dependency_on_a_healthy_socket()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let scope = ScopeId::new("local-scope");
     commit_record(&node, scope.clone(), "record-1")?;
     let socket = directory.path().join("myko.sock");

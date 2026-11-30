@@ -4,7 +4,7 @@ use myko_federation::*;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn allow(node: &Node) -> Result<Arc<dyn AccessPolicy>, NodeError> {
+fn allow(node: &NodeHandle) -> Result<Arc<dyn AccessPolicy>, NodeError> {
     let policy: Arc<dyn AccessPolicy> = Arc::new(AllowAllAccessPolicy);
     node.set_command_access_policy(policy.clone())?;
     Ok(policy)
@@ -41,7 +41,7 @@ fn mutation(scope: &ScopeId, operation: MutationOperation) -> ItemMutation {
 }
 
 fn commit(
-    node: &Node,
+    node: &NodeHandle,
     scope: &ScopeId,
     changes: Vec<ItemMutation>,
     extra_parent: Option<EventId>,
@@ -70,7 +70,7 @@ fn commit(
 
 #[test]
 fn fixed_cut_keeps_lifecycle_and_replaced_deleted_history() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let scope = ScopeId::new("manifest:one");
     commit(
@@ -129,7 +129,7 @@ fn fixed_cut_keeps_lifecycle_and_replaced_deleted_history() -> TestResult {
 
 #[test]
 fn pending_and_external_dependencies_are_never_silently_omitted() -> TestResult {
-    let source = Node::in_memory();
+    let source = NodeHandle::in_memory();
     let _source_policy = allow(&source)?;
     let selected = ScopeId::new("manifest:selected");
     source.admit(request(&selected, Vec::new()))?;
@@ -138,7 +138,7 @@ fn pending_and_external_dependencies_are_never_silently_omitted() -> TestResult 
         .into_iter()
         .next()
         .ok_or("dependency source emitted no event")?;
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     commit(
         &node,
@@ -162,7 +162,7 @@ fn pending_and_external_dependencies_are_never_silently_omitted() -> TestResult 
         return Err("same-scope dependency did not release the manifest".into());
     }
 
-    let empty = Node::in_memory();
+    let empty = NodeHandle::in_memory();
     let _empty_policy = allow(&empty)?;
     let manifest = SelectedHistorySnapshot::current(&empty)?.retained_manifest(&selection)?;
     if manifest.through().is_some() || !manifest.events().is_empty() {
@@ -173,7 +173,7 @@ fn pending_and_external_dependencies_are_never_silently_omitted() -> TestResult 
 
 #[test]
 fn external_dependency_and_unrelated_pending_history_are_distinguished() -> TestResult {
-    let dependency_source = Node::in_memory();
+    let dependency_source = NodeHandle::in_memory();
     let _source_policy = allow(&dependency_source)?;
     let outside = ScopeId::new("manifest:outside");
     dependency_source.admit(request(&outside, Vec::new()))?;
@@ -183,7 +183,7 @@ fn external_dependency_and_unrelated_pending_history_are_distinguished() -> Test
         .next()
         .ok_or("external dependency source emitted no event")?;
 
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let selected = ScopeId::new("manifest:selected");
     commit(
@@ -202,7 +202,7 @@ fn external_dependency_and_unrelated_pending_history_are_distinguished() -> Test
         return Err("external causal dependency was silently omitted".into());
     }
 
-    let independent = Node::in_memory();
+    let independent = NodeHandle::in_memory();
     let _independent_policy = allow(&independent)?;
     commit(
         &independent,
@@ -224,7 +224,7 @@ fn external_dependency_and_unrelated_pending_history_are_distinguished() -> Test
 
 #[test]
 fn subtree_blocks_ordinary_pending_history_with_unknown_topology() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let child = ScopeId::new("manifest:unknown-child");
     commit(
@@ -246,7 +246,7 @@ fn subtree_blocks_ordinary_pending_history_with_unknown_topology() -> TestResult
 
 #[test]
 fn manifest_retains_the_implicit_same_author_predecessor() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let scope = ScopeId::new("manifest:author-stream");
     let predecessor = commit(
@@ -294,7 +294,7 @@ fn manifest_retains_the_implicit_same_author_predecessor() -> TestResult {
 
 #[test]
 fn exact_child_rejects_parent_spanning_establishment_but_parent_subtree_accepts_it() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let parent_entity = EntityRef::new("manifest", "Parent", "parent");
     let parent = ScopeId::for_entity(&parent_entity);
@@ -343,7 +343,7 @@ fn exact_child_rejects_parent_spanning_establishment_but_parent_subtree_accepts_
 
 #[test]
 fn retained_scopes_ignore_read_claims_and_reject_atomic_write_crossings() -> TestResult {
-    let node = Node::in_memory();
+    let node = NodeHandle::in_memory();
     let _policy = allow(&node)?;
     let selected = ScopeId::new("manifest:selected");
     let outside = ScopeId::new("manifest:outside");
