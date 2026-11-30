@@ -12,14 +12,14 @@ use std::{
 };
 
 use hyphae::MapDiff;
-use myko::CommandHandler;
+use myko::{CommandHandler, entities::principal::PrincipalId};
 use myko_federation::{
-    Candidate, ChangeKind, Line, MykoCommand, MykoCommandContract, MykoItem, NodeId, Subject, Walk,
-    entry::EntityRef,
+    Candidate, ChangeKind, Line, MykoCommand, MykoCommandContract, MykoItem, NodeId,
+    PermissionRole, Subject, Walk, entry::EntityRef,
 };
 use myko_node::{
-    Grant, Link, NodeRuntime, Share, Watch, WorkClaim, WorkError, WorkOffer, WorkPace, WorkTally,
-    endpoint_principal_id,
+    CreatePrincipal, EntityGrant, Link, NodeRuntime, Vouch, Watch, WorkClaim, WorkError, WorkOffer,
+    WorkPace, WorkTally, slip_walk,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -66,6 +66,7 @@ mod library {
 
     impl CommandHandler for CreateAlbum {
         fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            ctx.own::<Album>(&self.album)?;
             ctx.emit_set(&Album {
                 title: format!("Album {}", self.album),
                 id: self.album,
@@ -205,8 +206,8 @@ fn quick(step_in: Duration) -> WorkPace {
     }
 }
 
-/// Three nodes that each link to, watch from, and serve the other two, with
-/// one album made on the first.
+/// Three nodes of one principal that each link to, watch from, and serve the
+/// other two, with one album made on the first. Nothing is granted.
 struct Mesh {
     nodes: Vec<NodeRuntime>,
     album: AlbumId,
@@ -225,21 +226,18 @@ impl Mesh {
         }
         run(
             &nodes[0],
+            CreatePrincipal {
+                principal: PrincipalId::from("the-owner"),
+                name: "Owner".to_owned(),
+                label: None,
+            },
+        )?;
+        run(
+            &nodes[0],
             CreateAlbum {
                 album: album.clone(),
             },
         )?;
-        for other in nodes.iter().skip(1) {
-            run(
-                &nodes[0],
-                Grant {
-                    start: EntityRef::new(Album::TYPE_NAME, album.as_ref()),
-                    granter: endpoint_principal_id(nodes[0].address().id),
-                    grantee: endpoint_principal_id(other.address().id),
-                    share: Share::Change,
-                },
-            )?;
-        }
         for node in &nodes {
             for other in &nodes {
                 if node.node().node_id() == other.node().node_id() {
@@ -259,6 +257,21 @@ impl Mesh {
                 },
             )?;
         }
+        for other in nodes.iter().skip(1) {
+            run(
+                other,
+                Watch {
+                    walk: slip_walk(&other.node_key()),
+                },
+            )?;
+            run(
+                &nodes[0],
+                Vouch {
+                    node: other.node_key(),
+                    role: PermissionRole::Full,
+                },
+            )?;
+        }
         let mesh = Self {
             nodes,
             album,
@@ -268,6 +281,12 @@ impl Mesh {
             matches!(node.node().entity::<Album>(&mesh.album), Ok(Some(_)))
         })
         .await?;
+        for node in &mesh.nodes {
+            assert!(
+                node.node().entities::<EntityGrant>()?.snapshot().is_empty(),
+                "nodes of one principal work together with nothing granted"
+            );
+        }
         Ok(mesh)
     }
 

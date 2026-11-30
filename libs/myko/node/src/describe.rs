@@ -1,10 +1,12 @@
 //! What a node says about itself: its [`Node`], and its [`NodePresence`]
 //! inside it.
 //!
-//! The node writes both under its transport key, and serves the walk from its
-//! `Node` through [`PresenceOf`] to any node that dials it. Every node that
-//! links it follows that walk, so a linked node holds a copy of both and sees
-//! a rename or a new address when it is written.
+//! The node writes both under its transport key. Once it carries a slip, its
+//! principal owns its `Node`, and it serves the walk from its `Node` through
+//! [`PresenceOf`] only to nodes whose slip names the same principal. Each of
+//! those holds a copy of both and sees a rename or a new address when it is
+//! written. Every node that links it asks for that walk, served or not, and
+//! the open stream is how it knows the node answers.
 
 use std::sync::Arc;
 
@@ -201,7 +203,7 @@ impl CommandHandler for RefreshPresence {
     }
 }
 
-/// Names this node. Every node that links it sees the new name.
+/// Names this node. Every node of its principal sees the new name.
 #[myko_command(Node)]
 pub struct RenameNode {
     pub name: String,

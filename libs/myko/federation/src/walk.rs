@@ -65,12 +65,50 @@ pub enum WalkAccess {
     Withdrawn { notice: Subject },
 }
 
+/// What a slip or a grant lets its holder do with a thing.
+///
+/// A stand-in for the permission roles an owning principal lists: reading
+/// only, or everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRole {
+    /// Keep a copy and see it change. A node that may only view serves the
+    /// thing to nobody, so what it changes in its copy stays on it.
+    // NOTE(ts): the alias reads grants written when a grant said watch.
+    #[serde(alias = "watch")]
+    Viewer,
+    /// Everything: change the thing, and serve it to whoever has a path to
+    /// it, which is how changes reach the others.
+    #[serde(alias = "change")]
+    Full,
+}
+
+/// The slip a node presents with a request: its key, which the transport
+/// proves, acts for `principal` within `role`.
+///
+/// Nothing signs a slip yet, so a receiver that holds no record of it takes
+/// it on trust.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PresentedSlip {
+    pub principal: PrincipalId,
+    pub role: PermissionRole,
+}
+
+/// Who asks for a walk.
+#[derive(Debug, Clone, Copy)]
+pub struct WalkCaller<'a> {
+    /// The calling node, as the transport authenticated it.
+    pub node: &'a PrincipalId,
+    pub slip: Option<&'a PresentedSlip>,
+}
+
 /// Decides, from what a node holds, whether it serves a walk to a caller.
 ///
 /// It is asked while the node's state is held, at every export, so a decision
 /// and the batch it shapes are read from the same journal end.
 pub trait WalkGate: Send + Sync + 'static {
-    fn access(&self, caller: &PrincipalId, walk: &Walk, held: &EntityStore) -> WalkAccess;
+    fn access(&self, caller: WalkCaller<'_>, walk: &Walk, held: &EntityStore) -> WalkAccess;
 }
 
 /// One transport frame of a [`WalkBatch`].

@@ -22,9 +22,9 @@ use myko_federation::{
     ApprovalDecision, AuthorityPresentation, AuthorityUnavailable, AuthorizationDecision,
     ChallengeId, CommandId, CommandResponse, CommandStatePage, CommandStateRequest,
     CommandStateUpdate, CommandSubmission, CommandWatchRequest, ItemFollowRequest, ItemStatePage,
-    ItemStateRequest, ItemStateUpdate, LiveEvent, LogPosition, NodeId, ProvenanceHop,
-    ReplicationBatch, ReplicationSelection, ScopeCatalogPage, ScopeId, ScopedReplicationBatch,
-    SelectedReplicationBatch, Walk, WalkBatchPart,
+    ItemStateRequest, ItemStateUpdate, LiveEvent, LogPosition, NodeId, PresentedSlip,
+    ProvenanceHop, ReplicationBatch, ReplicationSelection, ScopeCatalogPage, ScopeId,
+    ScopedReplicationBatch, SelectedReplicationBatch, Walk, WalkBatchPart,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Transport adapters may version their framing independently, but a peer must
 /// not decode an envelope whose message schema it does not understand.
-pub const WIRE_PROTOCOL_VERSION: u32 = 17;
+pub const WIRE_PROTOCOL_VERSION: u32 = 18;
 
 /// A versioned message envelope for framed transports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +213,9 @@ pub enum NodeRequest {
         walk: Walk,
         /// Where the caller's last complete batch for this walk ended.
         after: Option<LogPosition>,
+        /// The slip the calling node carries, if it carries one.
+        #[serde(default)]
+        slip: Option<PresentedSlip>,
     },
     /// Follows best-effort live events for explicit topics.
     FollowLive {
@@ -439,7 +442,7 @@ mod tests {
 
     #[test]
     fn walk_frames_use_schema_version_seventeen() {
-        assert_eq!(WIRE_PROTOCOL_VERSION, 17);
+        assert_eq!(WIRE_PROTOCOL_VERSION, 18);
         let old = WireEnvelope {
             version: 16,
             body: NodeRequestEnvelope::connected(NodeRequest::Identify),

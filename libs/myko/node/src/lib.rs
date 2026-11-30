@@ -12,6 +12,7 @@ mod describe;
 mod discovery;
 mod pairing;
 mod peer;
+mod principal;
 mod status;
 mod walks;
 mod work;
@@ -40,10 +41,14 @@ pub use peer::{
     SetPeerReplicationSelection, peer_id, peer_scope,
 };
 pub use status::{PeerConnection, PeerConnectionsView};
-use walks::{EntityGrants, NodeGate, WalkSupervisor};
+pub use principal::{
+    Adopt, CreatePrincipal, Establish, RemoveSlip, SlipTerms, Vouch, establish, presented,
+    principal_walk, slip_walk,
+};
+use walks::{NodeGate, WalkSupervisor};
 pub use walks::{
-    EntityGrant, EntityGrantId, GRANTED_ON, Grant, Link, LinkedPeer, LinkedPeerId, RemoveGrant,
-    Share, Standing, Unlink, Unwatch, Watch, WatchedWalk, WatchedWalkId,
+    EntityGrant, EntityGrantId, GIVEN, GRANTED_ON, Grant, GrantNotice, Link, LinkedPeer,
+    LinkedPeerId, RemoveGrant, Standing, Unlink, Unwatch, Watch, WatchedWalk, WatchedWalkId,
 };
 pub use work::{
     CLAIMED_ON, ClaimWork, OFFERED_ON, OfferWork, WorkClaim, WorkClaimId, WorkContext, WorkError,
@@ -62,7 +67,10 @@ use std::{
 use myko::{
     ApplicationHost, CommandDispatchGuard, MykoApplication,
     client::{HandlerClientError, HandlerConnection, HandlerConnector, HandlerFrame, MykoClient},
-    entities::node::{KeepingRole, NodeConnection, NodeKey},
+    entities::{
+        node::{KeepingRole, NodeConnection, NodeKey},
+        principal::{LocalNodeKey, OWNS, Slip, SlipId},
+    },
     server::{FederatedSession, NodeFrameStream, NodeRequestRouter, NodeRouteFuture},
 };
 use myko_federation::{
@@ -824,6 +832,9 @@ async fn initialize_federation_runtime(
     let _previous_replicator = application.resources().insert(replicator.clone())?;
     let _previous_status = application.resources().insert(peer_connections.clone())?;
     let _previous_discovery = application.resources().insert(discovery.clone())?;
+    let _previous_key = application
+        .resources()
+        .insert(LocalNodeKey(node_key(replicator.address().id)))?;
     let _described = application.exec_command(DescribeNode {
         keeping: profile.keeping,
         model: profile.model,
@@ -1300,10 +1311,7 @@ impl NodeRuntime {
         replicator
             .sessions()
             .set_walk_gate(Arc::new(NodeGate {
-                description: description(&node_key(replicator.address().id)),
-                grants: EntityGrants {
-                    holder: endpoint_principal_id(replicator.address().id),
-                },
+                node: node_key(replicator.address().id),
             }))
             .map_err(NodeError::State)?;
         let checkpoints: Arc<dyn myko_federation::ReplicationCursorStore> = journal.clone();
@@ -1690,6 +1698,55 @@ impl NodeRuntime {
     #[must_use]
     pub fn node_key(&self) -> NodeKey {
         node_key(self.replicator.address().id)
+    }
+
+    /// Returns the slip this node carries, if one stands: the principal it
+    /// acts for and within which role.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's state cannot be read.
+    pub fn slip(&self) -> Result<Option<Arc<Slip>>, NodeError> {
+        Ok(self
+            .federation
+            .entity::<Slip>(&SlipId::from(self.node_key().as_ref()))?
+            .filter(|slip| slip.acting_for().is_some()))
+    }
+
+    /// Returns the entities of one type that have no owner and that this
+    /// node wrote first: what it made before it acted for a principal. Pass
+    /// them to [`Adopt`] to give them the owner the node acts for now.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's state cannot be read.
+    pub fn ownerless<T: myko_federation::MykoItem>(
+        &self,
+    ) -> Result<Vec<myko_federation::entry::EntityRef>, NodeError> {
+        use myko_federation::Subject;
+        let here = self.federation.node_id();
+        Ok(self.federation.read_entities(|held| {
+            held.subjects()
+                .filter_map(|subject| match subject {
+                    Subject::Entity(entity) if entity.ty == T::TYPE_NAME => Some(entity),
+                    Subject::Entity(_) | Subject::Edge(_) => None,
+                })
+                .filter(|entity| {
+                    held.reaching(entity, &OWNS).next().is_none()
+                        && held
+                            .history(&Subject::Entity((*entity).clone()))
+                            .iter()
+                            .min_by_key(|header| (header.height, header.id))
+                            .is_some_and(|first| first.id.node == here)
+                        && matches!(
+                            held.current(&Subject::Entity((*entity).clone()))
+                                .map(|entry| &entry.change),
+                            Some(myko_federation::entry::Change::Set { .. })
+                        )
+                })
+                .cloned()
+                .collect()
+        })?)
     }
 
     /// Whether a linked node answers right now. A node this one does not link

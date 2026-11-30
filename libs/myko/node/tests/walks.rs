@@ -6,15 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use myko::CommandHandler;
+use myko::{CommandHandler, entities::principal::PrincipalId};
 use myko_federation::{
-    LogPosition, MykoCommand, MykoCommandContract, MykoItem, NodeEvent, NodeId, PrincipalId,
-    ReplicationCheckpoint, ReplicationCursorStore as _, Subject, Walk, WalkBatchRest,
+    LogPosition, MykoCommand, MykoCommandContract, MykoItem, NodeEvent, NodeId, PermissionRole,
+    PresentedSlip, ReplicationCheckpoint, ReplicationCursorStore as _, Subject, Walk,
+    WalkBatchRest,
     entry::{EdgeRef, EntityRef},
 };
 use myko_node::{
-    EntityGrant, Grant, Link, NodeRuntime, RemoveGrant, Share, Standing, Unlink, Unwatch,
-    WalkLinkState, Watch, endpoint_principal_id, peer_id,
+    CreatePrincipal, EntityGrant, Grant, Link, NodeRuntime, RemoveGrant, Standing, Unlink, Unwatch,
+    WalkLinkState, Watch, peer_id, presented,
 };
 use myko_wire::{NodeFrame, NodeRequest, NodeRequestEnvelope};
 
@@ -55,6 +56,7 @@ mod library {
 
     impl CommandHandler for CreateAlbum {
         fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            ctx.own::<Album>(&self.album)?;
             ctx.emit_set(&Album {
                 title: format!("Album {}", self.album),
                 id: self.album,
@@ -108,6 +110,48 @@ mod library {
         }
     }
 
+    /// Gives the principal this node acts for many more albums and many
+    /// more nodes, as one group.
+    #[myko_command]
+    pub struct Populate {
+        pub albums: u32,
+        pub nodes: u32,
+    }
+
+    impl CommandHandler for Populate {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            use myko::entities::principal::{Established, Slip, SlipId, SlipStanding, owner_edge};
+            use myko_federation::{MykoItem as _, PermissionRole, entry::EntityRef};
+
+            let Some(own) = ctx.slip()? else {
+                return Err(CommandError::reject("this node acts for nobody"));
+            };
+            for index in 0..self.albums {
+                let album = AlbumId::from(format!("owned-{index}"));
+                ctx.own::<Album>(&album)?;
+                ctx.emit_set(&Album {
+                    title: format!("Owned {index}"),
+                    id: album,
+                })?;
+            }
+            for index in 0..self.nodes {
+                let id = SlipId::from(format!("node-{index}"));
+                ctx.connect_named(owner_edge(
+                    &own.principal,
+                    EntityRef::new(Slip::TYPE_NAME, id.as_ref()),
+                ))?;
+                ctx.emit_set(&Slip {
+                    id,
+                    principal: own.principal.clone(),
+                    role: PermissionRole::Full,
+                    standing: SlipStanding::Held,
+                    established: Established::Vouched { by: own.node() },
+                })?;
+            }
+            Ok(())
+        }
+    }
+
     #[myko_command]
     pub struct PlaceInAlbum {
         pub album: AlbumId,
@@ -138,13 +182,26 @@ mod library {
 
 use library::{
     AddPhoto, AddPhotos, Album, AlbumId, Chunk, ChunkId, CreateAlbum, InAlbum, Photo, PhotoId,
-    Piece, PlaceInAlbum, SetCaption,
+    Piece, PlaceInAlbum, Populate, SetCaption,
 };
 
 const RETRY: Duration = Duration::from_millis(50);
 
-async fn open(directory: &Path) -> Result<NodeRuntime, myko_node::NodeError> {
-    NodeRuntime::open_loopback(directory, RETRY).await
+/// Opens a node that acts for a principal of its own, so two nodes opened
+/// here are strangers to each other until a grant names one.
+async fn open(directory: &Path) -> Result<NodeRuntime, Box<dyn std::error::Error>> {
+    let node = NodeRuntime::open_loopback(directory, RETRY).await?;
+    if node.slip()?.is_none() {
+        run(
+            &node,
+            CreatePrincipal {
+                principal: PrincipalId::from(format!("owner-of-{}", node.node_key())),
+                name: "Owner".to_owned(),
+                label: None,
+            },
+        )?;
+    }
+    Ok(node)
 }
 
 fn run<C>(node: &NodeRuntime, command: C) -> Result<C::Output, myko::AppError>
@@ -165,29 +222,39 @@ async fn eventually(what: &str, done: impl Fn() -> bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The principal a node acts for.
 fn principal(node: &NodeRuntime) -> PrincipalId {
-    endpoint_principal_id(node.address().id)
+    PrincipalId::from(format!("owner-of-{}", node.node_key()))
+}
+
+fn shown(node: &NodeRuntime) -> Option<PresentedSlip> {
+    node.slip().ok().flatten().and_then(|slip| presented(&slip))
 }
 
 fn album_ref(album: &AlbumId) -> EntityRef {
     EntityRef::new(Album::TYPE_NAME, album.as_ref())
 }
 
-fn grant(source: &NodeRuntime, album: &AlbumId, grantee: PrincipalId, share: Share) -> TestResult {
+fn grant(
+    source: &NodeRuntime,
+    album: &AlbumId,
+    grantee: PrincipalId,
+    role: PermissionRole,
+) -> TestResult {
     run(
         source,
         Grant {
             start: album_ref(album),
-            granter: principal(source),
             grantee,
-            share,
+            role,
+            what: album.to_string(),
         },
     )?;
     Ok(())
 }
 
 fn share(source: &NodeRuntime, album: &AlbumId, with: &NodeRuntime) -> TestResult {
-    grant(source, album, principal(with), Share::Watch)
+    grant(source, album, principal(with), PermissionRole::Viewer)
 }
 
 /// What a node holds of the grant on an album to a principal.
@@ -234,14 +301,17 @@ fn has_album(node: &NodeRuntime, album: &AlbumId) -> bool {
     matches!(node.node().entity::<Album>(album), Ok(Some(_)))
 }
 
-/// Counts the entries a node holds that it copied from another node.
-/// Entries copied from other nodes, leaving out the records every linked
-/// node describes itself with.
+/// Entries copied from other nodes, leaving out what a node is sent without
+/// watching anything: whom each linked node acts for, and the notice of each
+/// grant that names its principal.
 fn copied_entries(node: &NodeRuntime) -> Result<usize, myko_federation::NodeError> {
+    use myko::entities::principal::{Principal, SLIP_FOR, Slip};
     let description = [
-        myko::entities::node::Node::TYPE_NAME,
-        myko::entities::node::NodePresence::TYPE_NAME,
-        <myko_node::PresenceOf as myko_federation::MykoEdge>::TYPE,
+        Slip::TYPE_NAME,
+        Principal::TYPE_NAME,
+        SLIP_FOR,
+        EntityGrant::TYPE_NAME,
+        myko_node::GIVEN,
     ];
     Ok(node
         .node()
@@ -305,6 +375,12 @@ async fn linked_node_receives_nothing_until_it_watches() -> TestResult {
         (0, 0),
         "a link alone copies nothing and follows nothing"
     );
+    assert_eq!(
+        granted(&watcher, &album, &watcher),
+        Some(Standing::Given(PermissionRole::Viewer)),
+        "the notice of the grant arrived without the album"
+    );
+    assert!(!has_album(&watcher, &album));
 
     watch(&watcher, &album)?;
     eventually("the watcher holds the album and its photo", || {
@@ -597,8 +673,9 @@ fn follow_raw(
     let (frames, received) = flume::unbounded();
     let replicator = caller.replicator().clone();
     let peer = source.address();
+    let slip = shown(caller);
     tokio::spawn(async move {
-        let request = NodeRequestEnvelope::connected(NodeRequest::FollowWalk { walk, after });
+        let request = NodeRequestEnvelope::connected(NodeRequest::FollowWalk { walk, after, slip });
         let _closed = replicator.forward_request(peer, request, &frames).await;
     });
     received
@@ -771,7 +848,7 @@ async fn a_grant_given_later_sends_the_whole_walk_and_one_taken_back_stops_it() 
 /// node, `bystanders` included, links every other and watches the album.
 async fn shared_album(
     owner: &NodeRuntime,
-    grantees: &[(&NodeRuntime, Share)],
+    grantees: &[(&NodeRuntime, PermissionRole)],
     bystanders: &[&NodeRuntime],
 ) -> Result<(AlbumId, PhotoId), Box<dyn std::error::Error>> {
     let (album, photo) = (AlbumId::from("shared"), PhotoId::from("shared-photo"));
@@ -848,15 +925,15 @@ async fn a_start_granted_once_and_watched_once_flows_both_ways() -> TestResult {
     let (owner_dir, friend_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let owner = open(owner_dir.path()).await?;
     let friend = open(friend_dir.path()).await?;
-    let (album, photo) = shared_album(&owner, &[(&friend, Share::Change)], &[]).await?;
+    let (album, photo) = shared_album(&owner, &[(&friend, PermissionRole::Full)], &[]).await?;
     assert_eq!(
         (
             granted(&friend, &album, &friend),
             granted(&friend, &album, &owner)
         ),
         (
-            Some(Standing::Given(Share::Change)),
-            Some(Standing::Given(Share::Change))
+            Some(Standing::Given(PermissionRole::Full)),
+            Some(Standing::Given(PermissionRole::Full))
         ),
         "the grants came with the album, the owner's own included"
     );
@@ -899,7 +976,8 @@ async fn a_node_no_grant_names_gets_nothing_from_any_holder() -> TestResult {
     let owner = open(owner_dir.path()).await?;
     let friend = open(friend_dir.path()).await?;
     let stranger = open(stranger_dir.path()).await?;
-    let (album, photo) = shared_album(&owner, &[(&friend, Share::Change)], &[&stranger]).await?;
+    let (album, photo) =
+        shared_album(&owner, &[(&friend, PermissionRole::Full)], &[&stranger]).await?;
 
     for holder in [&owner, &friend] {
         let (asked, missing) = asked_and_missing(&stranger, holder, &album).await?;
@@ -932,7 +1010,7 @@ async fn a_node_that_may_only_watch_serves_nobody() -> TestResult {
     let (owner_dir, viewer_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
     let owner = open(owner_dir.path()).await?;
     let viewer = open(viewer_dir.path()).await?;
-    let (album, photo) = shared_album(&owner, &[(&viewer, Share::Watch)], &[]).await?;
+    let (album, photo) = shared_album(&owner, &[(&viewer, PermissionRole::Viewer)], &[]).await?;
 
     set_caption(&viewer, &photo, "changed on the viewer")?;
     let (asked, missing) = asked_and_missing(&owner, &viewer, &album).await?;
@@ -948,7 +1026,7 @@ async fn a_node_that_may_only_watch_serves_nobody() -> TestResult {
         "what the viewer changed in its copy stayed on the viewer"
     );
 
-    grant(&owner, &album, principal(&viewer), Share::Change)?;
+    grant(&owner, &album, principal(&viewer), PermissionRole::Full)?;
     eventually(
         "once it may change, what it changed reaches the owner",
         || caption(&owner, &photo).as_deref() == Some("changed on the viewer"),
@@ -972,7 +1050,10 @@ async fn a_grant_taken_back_reaches_every_holder_and_silences_the_removed_node()
     let removed = open(removed_dir.path()).await?;
     let (album, photo) = shared_album(
         &owner,
-        &[(&friend, Share::Change), (&removed, Share::Change)],
+        &[
+            (&friend, PermissionRole::Full),
+            (&removed, PermissionRole::Full),
+        ],
         &[],
     )
     .await?;
@@ -1068,7 +1149,7 @@ async fn a_grant_copied_after_a_follower_began_sends_the_whole_walk() -> TestRes
     let owner = open(owner_dir.path()).await?;
     let friend = open(friend_dir.path()).await?;
     let late = open(late_dir.path()).await?;
-    let (album, photo) = shared_album(&owner, &[(&friend, Share::Change)], &[]).await?;
+    let (album, photo) = shared_album(&owner, &[(&friend, PermissionRole::Full)], &[]).await?;
     let walk = Walk::from::<Album>(&album);
 
     let at_friend = follow_raw(&late, &friend, walk.clone(), None);
@@ -1086,7 +1167,7 @@ async fn a_grant_copied_after_a_follower_began_sends_the_whole_walk() -> TestRes
     settled().await;
     assert!(at_friend.is_empty());
 
-    grant(&owner, &album, principal(&late), Share::Watch)?;
+    grant(&owner, &album, principal(&late), PermissionRole::Viewer)?;
     let sent = entries_in(next_frame(&at_friend).await?)?;
     let whole = friend
         .node()
@@ -1117,7 +1198,8 @@ async fn copied_grants_decide_the_same_after_a_restart() -> TestResult {
     let owner = open(owner_dir.path()).await?;
     let friend = open(friend_dir.path()).await?;
     let stranger = open(stranger_dir.path()).await?;
-    let (album, photo) = shared_album(&owner, &[(&friend, Share::Change)], &[&stranger]).await?;
+    let (album, photo) =
+        shared_album(&owner, &[(&friend, PermissionRole::Full)], &[&stranger]).await?;
     friend.shutdown().await?;
     owner.shutdown().await?;
 
@@ -1128,7 +1210,7 @@ async fn copied_grants_decide_the_same_after_a_restart() -> TestResult {
     link(&friend, &owner)?;
     assert_eq!(
         granted(&friend, &album, &owner),
-        Some(Standing::Given(Share::Change)),
+        Some(Standing::Given(PermissionRole::Full)),
         "the friend still holds the grant that names the owner"
     );
     set_caption(&friend, &photo, "after the restart")?;
@@ -1209,7 +1291,11 @@ fn leave_checkpoint(
     album: &AlbumId,
     checkpoint: ReplicationCheckpoint,
 ) -> TestResult {
-    let key = myko_iroh::walk_cursor_key(source.address().id, &Walk::from::<Album>(album))?;
+    let key = myko_iroh::walk_cursor_key(
+        source.address().id,
+        &Walk::from::<Album>(album),
+        shown(watcher).as_ref(),
+    )?;
     watcher.journal().save_checkpoint(&key, checkpoint)?;
     Ok(())
 }
@@ -1219,7 +1305,11 @@ fn saved_cursor(
     source: &NodeRuntime,
     album: &AlbumId,
 ) -> Result<Option<LogPosition>, Box<dyn std::error::Error>> {
-    let key = myko_iroh::walk_cursor_key(source.address().id, &Walk::from::<Album>(album))?;
+    let key = myko_iroh::walk_cursor_key(
+        source.address().id,
+        &Walk::from::<Album>(album),
+        shown(watcher).as_ref(),
+    )?;
     Ok(watcher
         .journal()
         .load_checkpoint(&key)?
@@ -1455,7 +1545,7 @@ impl Measured {
                 &source,
                 &album,
                 PrincipalId::new(format!("measured:{extra}")),
-                Share::Change,
+                PermissionRole::Full,
             )?;
         }
         link(&watcher, &source)?;
@@ -1625,6 +1715,24 @@ async fn small_change_latency_and_burst_rate() -> TestResult {
         )
         .await?;
     measure_changes("large history", source, arrived, photo, samples).await?;
+
+    let (owned, nodes) = (setting("WALK_OWNED", 5_000), setting("WALK_NODES", 200));
+    run(
+        source,
+        Populate {
+            albums: owned,
+            nodes,
+        },
+    )?;
+    println!("the source's principal now owns {owned} more albums and has {nodes} more nodes");
+    measure_changes(
+        "many owned things and nodes",
+        source,
+        arrived,
+        photo,
+        samples,
+    )
+    .await?;
 
     let export_started = Instant::now();
     let whole = source

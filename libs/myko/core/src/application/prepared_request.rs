@@ -1,7 +1,7 @@
 use myko_federation::{
     AccessTarget, AuthorityPresentation, ChallengeId, CommandId, CommandStateRequest,
     CommandSubmission, CommandWatchRequest, HandlerAccess, ItemFollowRequest, ItemStateRequest,
-    LogPosition, NodeId, ProvenanceHop, ReplicationSelection, ScopeId, Walk,
+    LogPosition, NodeId, PresentedSlip, ProvenanceHop, ReplicationSelection, ScopeId, Walk,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -35,6 +35,7 @@ pub enum PreparedRequest {
     FollowWalk {
         walk: Walk,
         after: Option<LogPosition>,
+        slip: Option<PresentedSlip>,
     },
     FollowLive {
         topics: Vec<String>,
@@ -189,7 +190,9 @@ impl PreparedEnvelope {
                 selection: HistorySelection::Selected(selection),
                 after,
             },
-            NodeRequest::FollowWalk { walk, after } => PreparedRequest::FollowWalk { walk, after },
+            NodeRequest::FollowWalk { walk, after, slip } => {
+                PreparedRequest::FollowWalk { walk, after, slip }
+            }
             NodeRequest::FollowLive { topics } => PreparedRequest::FollowLive { topics },
             NodeRequest::Submit { command } => PreparedRequest::SubmitCommand(command),
             NodeRequest::Command { command_id } => PreparedRequest::ReadCommand(command_id),

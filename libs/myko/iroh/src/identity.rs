@@ -14,6 +14,13 @@ pub fn endpoint_principal_id(endpoint_id: EndpointId) -> PrincipalId {
     PrincipalId::new(format!("iroh:{endpoint_id}"))
 }
 
+/// Returns the endpoint a transport principal names, the reverse of
+/// [`endpoint_principal_id`].
+#[must_use]
+pub fn principal_endpoint_id(principal: &PrincipalId) -> Option<EndpointId> {
+    principal.as_str().strip_prefix("iroh:")?.parse().ok()
+}
+
 /// Loads or creates one persistent Iroh transport identity.
 ///
 /// The key is JSON encoded for compatibility with Iroh's serde contract. New

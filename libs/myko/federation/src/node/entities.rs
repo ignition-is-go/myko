@@ -316,6 +316,22 @@ impl CommandContext {
             .collect()
     }
 
+    /// Returns whether an edge named by its type and ends stands: as this
+    /// command connected or disconnected it so far, or else as the node
+    /// holds it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node's state or the command's entries are
+    /// unavailable.
+    #[doc(hidden)]
+    pub fn connected_named(&self, edge: EdgeRef) -> Result<bool, NodeError> {
+        let drafts = self.entries.lock().map_err(|_| NodeError::Poisoned)?;
+        let change = self.change_of(&drafts, &Subject::Edge(edge))?;
+        drop(drafts);
+        Ok(matches!(change, Some(Change::Set { .. })))
+    }
+
     /// Returns what decides a subject for this command: its own latest draft,
     /// or else the node's state.
     fn change_of(

@@ -1,4 +1,5 @@
-//! What a node says about itself, and what other nodes learn of it.
+//! What a node says about itself, and which other nodes learn of it: the
+//! nodes that act for the same principal.
 
 use std::{
     path::Path,
@@ -8,10 +9,15 @@ use std::{
 
 use myko::{
     MykoApplication,
-    entities::node::{KeepingRole, Node, NodeConnection, NodeKey, NodePresence, NodePresenceId},
+    entities::{
+        node::{KeepingRole, Node, NodeConnection, NodeKey, NodePresence, NodePresenceId},
+        principal::PrincipalId,
+    },
 };
-use myko_federation::{AccessPolicy, DenyAllAccessPolicy};
-use myko_node::{Link, NodeProfile, NodeRuntime, RenameNode, dial};
+use myko_federation::{AccessPolicy, DenyAllAccessPolicy, PermissionRole};
+use myko_node::{
+    CreatePrincipal, Link, NodeProfile, NodeRuntime, RenameNode, Vouch, Watch, dial, slip_walk,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -32,6 +38,30 @@ fn link(from: &NodeRuntime, to: &NodeRuntime) -> Result<(), myko::AppError> {
             reference: to.descriptor().into(),
         })
         .map(drop)
+}
+
+/// Links two nodes both ways and makes them nodes of one new principal: the
+/// first creates it and vouches for the second.
+async fn same_principal(first: &NodeRuntime, second: &NodeRuntime) -> TestResult {
+    link(first, second)?;
+    link(second, first)?;
+    first.application().exec_command(CreatePrincipal {
+        principal: PrincipalId::from("the-owner"),
+        name: "Owner".to_owned(),
+        label: None,
+    })?;
+    second.application().exec_command(Watch {
+        walk: slip_walk(&second.node_key()),
+    })?;
+    first.application().exec_command(Vouch {
+        node: second.node_key(),
+        role: PermissionRole::Full,
+    })?;
+    eventually("the second node carries its slip", || {
+        matches!(second.slip(), Ok(Some(_)))
+    })
+    .await?;
+    Ok(())
 }
 
 /// The `Node` a node holds under `key`, its own or a copy.
@@ -79,7 +109,7 @@ fn name_of(on: &NodeRuntime, key: &NodeKey) -> Option<String> {
 }
 
 #[tokio::test]
-async fn linked_nodes_see_each_others_name_hardware_and_roles() -> TestResult {
+async fn nodes_of_one_principal_see_each_others_name_hardware_and_roles() -> TestResult {
     let directories = (tempfile::tempdir()?, tempfile::tempdir()?);
     let desk = open(
         directories.0.path(),
@@ -97,8 +127,7 @@ async fn linked_nodes_see_each_others_name_hardware_and_roles() -> TestResult {
     tablet.application().exec_command(RenameNode {
         name: "tablet".to_owned(),
     })?;
-    link(&desk, &tablet)?;
-    link(&tablet, &desk)?;
+    same_principal(&desk, &tablet).await?;
 
     let (desk_key, tablet_key) = (desk.node_key(), tablet.node_key());
     eventually("each node holds the other's record", || {
@@ -132,10 +161,16 @@ async fn linked_nodes_see_each_others_name_hardware_and_roles() -> TestResult {
 
 #[tokio::test]
 async fn presence_says_how_to_reach_a_node_and_the_link_says_whether_it_answers() -> TestResult {
-    let directories = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let directories = (
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
     let desk = open(directories.0.path(), NodeProfile::new(KeepingRole::Archive)).await?;
     let tablet = open(directories.1.path(), NodeProfile::new(KeepingRole::Cached)).await?;
-    link(&tablet, &desk)?;
+    let guest = open(directories.2.path(), NodeProfile::new(KeepingRole::Cached)).await?;
+    same_principal(&desk, &tablet).await?;
+    link(&guest, &desk)?;
     let desk_key = desk.node_key();
 
     eventually(
@@ -153,10 +188,20 @@ async fn presence_says_how_to_reach_a_node_and_the_link_says_whether_it_answers(
         "a copied presence names the endpoint to dial"
     );
     assert_eq!(
-        desk.node_connection(&tablet.node_key())?,
+        desk.node_connection(&guest.node_key())?,
         NodeConnection::Absent,
-        "the desk does not link the tablet, so it follows nothing there"
+        "the desk does not link the guest, so it follows nothing there"
     );
+    eventually("the guest sees that the desk answers", || {
+        guest.node_connection(&desk_key).ok() == Some(NodeConnection::Connected)
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        held_presence(&guest, &desk_key).is_none() && held(&guest, &desk_key).is_none(),
+        "a node that acts for nobody links and is not told where the desk is"
+    );
+    guest.shutdown().await?;
 
     desk.shutdown().await?;
     eventually("the tablet sees the desk away", || {
@@ -209,7 +254,7 @@ async fn a_restart_keeps_the_nodes_key_and_its_name() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_node_nobody_linked_holds_only_its_own_record() -> TestResult {
+async fn a_node_of_no_principal_holds_only_its_own_record() -> TestResult {
     let directories = (
         tempfile::tempdir()?,
         tempfile::tempdir()?,
@@ -218,12 +263,14 @@ async fn a_node_nobody_linked_holds_only_its_own_record() -> TestResult {
     let desk = open(directories.0.path(), NodeProfile::new(KeepingRole::Archive)).await?;
     let tablet = open(directories.1.path(), NodeProfile::new(KeepingRole::Cached)).await?;
     let stranger = open(directories.2.path(), NodeProfile::new(KeepingRole::Cached)).await?;
-    link(&desk, &tablet)?;
-    link(&tablet, &desk)?;
-    eventually("the linked pair hold each other's records", || {
+    same_principal(&desk, &tablet).await?;
+    link(&stranger, &desk)?;
+    link(&desk, &stranger)?;
+    eventually("the pair hold each other's records", || {
         held(&desk, &tablet.node_key()).is_some() && held(&tablet, &desk.node_key()).is_some()
     })
     .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     assert_eq!(keys_held(&stranger)?, vec![stranger.node_key().to_string()]);
     let mut pair = vec![desk.node_key().to_string(), tablet.node_key().to_string()];

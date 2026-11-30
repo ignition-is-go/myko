@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use myko_federation::{Walk, WalkBatchPart, WalkBatchRest};
+use myko_federation::{PresentedSlip, Walk, WalkBatchPart, WalkBatchRest};
 
 use super::{
     Arc, Connection, Duration, EndpointAddr, EndpointId, IrohReplicationError, IrohReplicator,
@@ -80,16 +80,25 @@ impl WalkSync {
 
 /// Returns where a follower of `walk` on one peer keeps its checkpoint.
 ///
+/// A cursor counts only for the principal it was earned as: what a peer
+/// sends depends on the slip presented, so a node that takes a slip, or a
+/// different one, starts each walk from the beginning.
+///
 /// # Errors
 ///
 /// Returns an error if the walk cannot be encoded.
 pub fn walk_cursor_key(
     peer_id: EndpointId,
     walk: &Walk,
+    slip: Option<&PresentedSlip>,
 ) -> Result<ReplicationCursorKey, IrohReplicationError> {
+    let walk = serde_json::to_string(walk)?;
     Ok(ReplicationCursorKey::new(
         "iroh-walk",
-        format!("{peer_id}|{}", serde_json::to_string(walk)?),
+        slip.map_or_else(
+            || format!("{peer_id}|{walk}"),
+            |slip| format!("{peer_id}|{walk}|{}", slip.principal),
+        ),
     ))
 }
 
@@ -177,10 +186,11 @@ impl IrohReplicator {
         &self,
         peer: EndpointAddr,
         walk: Walk,
+        slip: Option<PresentedSlip>,
         store: Arc<dyn ReplicationCursorStore>,
         retry_interval: Duration,
     ) -> Result<WalkSync, IrohReplicationError> {
-        let key = walk_cursor_key(peer.id, &walk)?;
+        let key = walk_cursor_key(peer.id, &walk, slip.as_ref())?;
         let checkpoint = store
             .load_checkpoint(&key)
             .map_err(|error| IrohReplicationError::Cursor(error.to_string()))?;
@@ -208,7 +218,7 @@ impl IrohReplicator {
                 let ended = replicator
                     .consume_walk_stream(
                         peer.clone(),
-                        &walk,
+                        (&walk, slip.as_ref()),
                         &mut progress,
                         &task_status,
                         &mut stopped,
@@ -242,7 +252,7 @@ impl IrohReplicator {
     async fn open_walk_stream(
         &self,
         peer: EndpointAddr,
-        walk: &Walk,
+        (walk, slip): (&Walk, Option<&PresentedSlip>),
         after: Option<LogPosition>,
     ) -> Result<(Connection, RecvStream), IrohReplicationError> {
         let connection = self
@@ -260,6 +270,7 @@ impl IrohReplicator {
             &NodeRequestEnvelope::connected(ReplicationRequest::FollowWalk {
                 walk: walk.clone(),
                 after,
+                slip: slip.cloned(),
             }),
         )
         .await?;
@@ -274,13 +285,13 @@ impl IrohReplicator {
     async fn consume_walk_stream(
         &self,
         peer: EndpointAddr,
-        walk: &Walk,
+        asked: (&Walk, Option<&PresentedSlip>),
         progress: &mut Progress,
         status: &watch::Sender<WalkSyncStatus>,
         stopped: &mut watch::Receiver<()>,
     ) -> Result<StreamEnd, IrohReplicationError> {
         let (connection, mut receive) = tokio::select! {
-            opened = self.open_walk_stream(peer, walk, progress.cursor) => opened?,
+            opened = self.open_walk_stream(peer, asked, progress.cursor) => opened?,
             _ = stopped.changed() => return Ok(StreamEnd::Stopped),
         };
         loop {

@@ -581,6 +581,23 @@ impl CommandContext {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Whether an edge named by its type and ends stands, including what
+    /// this command has connected or disconnected so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command declared a scope.
+    #[doc(hidden)]
+    pub fn connected_named(
+        &self,
+        edge: myko_federation::entry::EdgeRef,
+    ) -> Result<bool, CommandError> {
+        self.entities()?
+            .connected_named(edge)
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// Remove the edge of type `E` between two entities, leaving both.
     ///
     /// # Errors

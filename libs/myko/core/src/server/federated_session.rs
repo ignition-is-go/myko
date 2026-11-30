@@ -24,9 +24,9 @@ use myko_federation::{
     AuthorityUnavailable, AuthorizationDecision, AuthorizationExplanation, AuthorizationFailure,
     AuthorizationPhase, AuthorizationReport, CommandId, CommandResponse, CommandSubmission,
     DenyAllAccessPolicy, DenyDecision, FederationPermission, LiveEventHub, LogPosition, NodeHandle,
-    NodeId, PermitDecision, Principal, PrincipalId, ReplicationBatch, ReplicationSelection,
-    ResourceClaim, ResourceClaimKind, ResourceVisibility, ScopeCatalogPage, ScopeId,
-    ScopedReplicationBatch, ServiceId, Walk, WalkAccess, WalkGate,
+    NodeId, PermitDecision, PresentedSlip, Principal, PrincipalId, ReplicationBatch,
+    ReplicationSelection, ResourceClaim, ResourceClaimKind, ResourceVisibility, ScopeCatalogPage,
+    ScopeId, ScopedReplicationBatch, ServiceId, Walk, WalkAccess, WalkCaller, WalkGate,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -850,8 +850,9 @@ impl FederatedSession {
                 self.follow_selected(principal, presentation, request, selection, after, send)
                     .await
             }
-            NodeRequest::FollowWalk { walk, after } => {
-                self.follow_walk(&principal, &walk, after, send).await
+            NodeRequest::FollowWalk { walk, after, slip } => {
+                self.follow_walk(&principal, slip.as_ref(), &walk, after, send)
+                    .await
             }
             NodeRequest::FollowLive { topics } => {
                 self.follow_live(principal, presentation, request, topics, send)
@@ -1667,10 +1668,15 @@ impl FederatedSession {
     async fn follow_walk(
         &self,
         principal: &PrincipalId,
+        slip: Option<&PresentedSlip>,
         walk: &Walk,
         after: Option<LogPosition>,
         send: &flume::Sender<NodeFrame>,
     ) -> Result<(), String> {
+        let caller = WalkCaller {
+            node: principal,
+            slip,
+        };
         // NOTE(ts): listening starts before the first read, so a record
         // journaled during it still wakes the stream.
         let wakes = self
@@ -1684,9 +1690,8 @@ impl FederatedSession {
             .clone();
         let _followed = FollowedWalk::hold(self, walk);
         let access = |held: &myko_federation::EntityStore| {
-            gate.as_ref().map_or(WalkAccess::Denied, |gate| {
-                gate.access(principal, walk, held)
-            })
+            gate.as_ref()
+                .map_or(WalkAccess::Denied, |gate| gate.access(caller, walk, held))
         };
         let position = |cursor: Option<LogPosition>| cursor.map_or(0, LogPosition::get);
         let mut cursor = after;
