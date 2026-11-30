@@ -1438,8 +1438,15 @@ fn album_owner(
                 name.clone()
             },
         },
-        None if made_here.contains(album) => AlbumOwner::MadeHere,
-        None => AlbumOwner::Nobody,
+        // NOTE(ts): the owner edge leads from the owning principal and does not travel to another
+        // principal's holder, so a shared album is known as the giver's by the grant that gave it.
+        None => match given.iter().find(|given| given.album == *album) {
+            Some(given) => AlbumOwner::Other {
+                name: given.from_name.clone(),
+            },
+            None if made_here.contains(album) => AlbumOwner::MadeHere,
+            None => AlbumOwner::Nobody,
+        },
     }
 }
 
