@@ -3,10 +3,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use myko::{server::PendingWrites, wire::MykoMessage};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-
-use myko::{server::PendingWrites, wire::MykoMessage};
 
 use super::{SubscriptionReady, WS_SUBSCRIPTION_BLOCKING};
 
