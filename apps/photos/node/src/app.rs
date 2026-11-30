@@ -35,6 +35,8 @@ const POLL: Duration = Duration::from_millis(100);
 const PHOTO_ID_LEN: usize = 12;
 /// How long `whoami` waits in Lan mode for the endpoint to learn its relay before printing anyway.
 const ADDRESS_SETTLE: Duration = Duration::from_secs(5);
+/// What `nearby` and the phone's Nearby list say when every node advertising is linked already.
+pub const NOTHING_NEW_NEARBY: &str = "nothing nearby that is not linked already";
 
 /// Whether a device takes part in thumbnail work, and at what cost. Lower costs go first,
 /// so a desktop with a GPU or a fan is asked before a phone on a battery.
@@ -752,11 +754,9 @@ impl App {
             let described = record.as_deref().or(near);
             peers.push(PeerRow {
                 name: self.name_of(endpoint, nearby),
-                hostname: record
-                    .as_ref()
-                    .and_then(|node| node.hardware.hostname.clone()),
-                model: record.as_ref().and_then(|node| node.hardware.model.clone()),
-                keeping: record.as_ref().map(|node| node.keeping),
+                hostname: described.and_then(|node| node.hardware.hostname.clone()),
+                model: described.and_then(|node| node.hardware.model.clone()),
+                keeping: described.map(|node| node.keeping),
                 short: endpoint.fmt_short().to_string(),
                 device: published.get(&endpoint).copied(),
                 contact: match (&described, &acts_for, reach) {
@@ -1188,16 +1188,18 @@ impl App {
     }
 
     fn nearby_node(&self, n: usize) -> Result<NearbyNode, String> {
-        self.node
-            .nearby()?
+        self.nearby()?
             .into_iter()
             .nth(n.saturating_sub(1))
             .ok_or_else(|| format!("no nearby node {n}; run `nearby`"))
     }
 
     fn describe_nearby(&self) -> Result<String, String> {
-        let nearby = self.node.nearby()?;
+        let nearby = self.nearby()?;
         if nearby.is_empty() {
+            if !self.node.nearby()?.is_empty() {
+                return Ok(NOTHING_NEW_NEARBY.to_owned());
+            }
             return Ok(match self.node.discovery_status()? {
                 LanDiscoveryStatus::Browsing | LanDiscoveryStatus::Settling => {
                     "nobody nearby yet".to_owned()
@@ -1246,13 +1248,17 @@ impl App {
         self.node.address()
     }
 
-    /// Nodes advertising on the LAN, in the order `nearby` numbers them.
+    /// Nodes advertising on the LAN that this one has not linked, in the order `nearby` numbers
+    /// them. A linked node is listed once, among the peers.
     ///
     /// # Errors
     ///
     /// Returns an error if the discovery view cannot be read.
     pub fn nearby(&self) -> Result<Vec<NearbyNode>, String> {
-        self.node.nearby()
+        let linked = self.linked();
+        let mut nearby = self.node.nearby()?;
+        nearby.retain(|near| !linked.contains(&near.descriptor.endpoint.id));
+        Ok(nearby)
     }
 
     fn add(&self, source: PhotoSource) -> Result<String, String> {

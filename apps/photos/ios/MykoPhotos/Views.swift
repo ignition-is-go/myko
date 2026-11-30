@@ -380,14 +380,21 @@ struct PeersScreen: View {
                 if !store.status.isEmpty {
                     Text(store.status).font(.caption).accessibilityIdentifier("peer-status")
                 }
-                ForEach(linkedElsewhere, id: \.shortId) { peer in
-                    PeerRow(device: peer.name, link: .linked(peer))
+            }
+            if !linkedElsewhere.isEmpty {
+                Section("Linked") {
+                    ForEach(linkedElsewhere, id: \.shortId) { peer in
+                        PeerRow(device: peer.name, link: .linked(peer))
+                    }
                 }
             }
             if store.paths.network == .lan {
+                // NOTE(ts): a node already linked is listed once, under Linked, so Nearby offers only new ones.
                 Section("Nearby (LAN discovery)") {
                     if store.nearby.isEmpty {
-                        Text("No other node is advertising on this network yet.").foregroundStyle(.secondary)
+                        Text("Nothing nearby that is not linked already.")
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("nearby-none")
                     }
                     ForEach(store.nearby, id: \.number) { node in
                         HStack {
