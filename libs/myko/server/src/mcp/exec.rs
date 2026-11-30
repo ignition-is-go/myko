@@ -246,7 +246,7 @@ impl Executor {
     pub async fn execute_report(&self, report_id: &str, args: Value) -> Result<Value, String> {
         match self {
             Self::Client(client) => client_execute_report(client.clone(), report_id, args).await,
-            Self::InProcess(ctx) => in_process_execute_report(ctx.clone(), report_id, args, None),
+            Self::InProcess(ctx) => in_process_execute_report(ctx, report_id, args, None),
             Self::External { ctx, session } => {
                 session
                     .authorize(AuthorizationRequest::Execute {
@@ -255,8 +255,7 @@ impl Executor {
                         arguments: &args,
                     })
                     .map_err(|error| operation_auth_error(error, "report", report_id))?;
-                let result =
-                    in_process_execute_report(ctx.clone(), report_id, args.clone(), Some(session));
+                let result = in_process_execute_report(ctx, report_id, args.clone(), Some(session));
                 session
                     .authorize(AuthorizationRequest::Execute {
                         kind: OperationKind::Report,
@@ -801,7 +800,7 @@ fn spanned_view_part(output: myko::view::RegisteredViewOutput) -> Result<ErasedV
 }
 
 fn in_process_execute_report(
-    ctx: Arc<MykoServerContext>,
+    ctx: &MykoServerContext,
     report_id: &str,
     arguments: Value,
     session: Option<&AuthSession>,
