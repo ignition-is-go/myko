@@ -50,6 +50,64 @@ impl<TView: ViewItemType> ViewBuildArgs<TView> {
             .application_resource::<T>()
     }
 
+    /// The live rows of one entity type this node holds, keyed by entity id.
+    ///
+    /// A change to one entity changes one row, so a view built over these
+    /// rows moves only the rows that depend on it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the view is not running on a durable node.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn entities<T>(
+        &self,
+    ) -> Result<hyphae::CellMap<Arc<str>, Arc<T>, hyphae::CellImmutable>, String>
+    where
+        T: crate::MykoItem,
+    {
+        self.view_context
+            .view_context
+            .server_ctx
+            .federated()
+            .ok_or_else(|| "server has no federation runtime".to_owned())?
+            .node()
+            .entities::<T>()
+            .map_err(|error| error.to_string())
+    }
+
+    /// The live rows of one edge type this node holds, keyed by the ids of
+    /// the two entities each edge connects.
+    ///
+    /// A change to one edge changes one row, so a view that joins entities
+    /// through these rows moves only the rows that edge takes part in.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the view is not running on a durable node.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn edges<E>(
+        &self,
+    ) -> Result<
+        hyphae::CellMap<
+            myko_federation::EdgeRowKey,
+            Arc<myko_federation::EdgeRow<E>>,
+            hyphae::CellImmutable,
+        >,
+        String,
+    >
+    where
+        E: myko_federation::MykoEdge,
+    {
+        self.view_context
+            .view_context
+            .server_ctx
+            .federated()
+            .ok_or_else(|| "server has no federation runtime".to_owned())?
+            .node()
+            .edges::<E>()
+            .map_err(|error| error.to_string())
+    }
+
     /// Open the request's durable item source through the retained map runtime.
     ///
     /// # Errors

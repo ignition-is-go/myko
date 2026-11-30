@@ -118,10 +118,41 @@ pub fn myko_command_impl(options: CommandOptions, mut input_struct: ItemStruct) 
 
     let (service_id, typed_contract, handler_registration) = owner.map_or_else(
         || {
+            // NOTE(ts): a command that names no owner declares no scope. On a node it
+            // runs in the node's own command log, which the framework supplies.
+            let (node_contract, node_registration) = if custom_serialize {
+                (quote!(), quote!())
+            } else {
+                (
+                    quote! {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        impl #krate::MykoOperation for #struct_name {
+                            const OPERATION_ID: &'static str = stringify!(#struct_name);
+                        }
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        impl #krate::MykoCommandContract for #struct_name {
+                            type Output = #result_type_tokens;
+                            type Service = #krate::node_commands::NodeCommands;
+                            type Scope = #krate::node_commands::NodeCommandLog;
+                        }
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        impl #krate::MykoCommand for #struct_name {}
+                    },
+                    quote! {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        #krate::register_node_command_handler!(#struct_name);
+                    },
+                )
+            };
             (
                 quote!(None),
-                quote!(),
-                quote!(#krate::register_command_handler!(#struct_name, service_id = None);),
+                node_contract,
+                quote! {
+                    #krate::register_command_handler!(#struct_name, service_id = None);
+                    #node_registration
+                },
             )
         },
         |owner| {

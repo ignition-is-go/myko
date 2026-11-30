@@ -11,7 +11,10 @@ pub use handler::{
     CommandHandlerRegistration, DynCommandExecutor,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use handler::{DurableCommandExecutor, durable_command_executor};
+pub use handler::{
+    DurableCommandExecutor, NodeCommandRegistration, durable_command_executor,
+    node_command_executor,
+};
 // Re-export registration types (server-only)
 pub use registration::CommandRegistration;
 // Re-export request type

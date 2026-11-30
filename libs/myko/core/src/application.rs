@@ -117,6 +117,7 @@ pub use service_contract::{ServiceContract, ServiceContractError, ServiceHandler
 
 /// An immutable selection of application services and their retained handlers.
 pub struct MykoApplication {
+    inventory: Inventory,
     services: BTreeSet<ServiceTypeId>,
     #[cfg(feature = "schema")]
     service_schemas: BTreeMap<ServiceTypeId, Vec<crate::schema::ItemSchema>>,
@@ -140,8 +141,18 @@ impl MykoApplication {
         MykoApplicationBuilder::default()
     }
 
-    /// Return the explicitly activated services.
+    /// Declare an application made of everything linked into the binary:
+    /// every entity, command and view of every crate it depends on.
     #[must_use]
+    pub fn linked() -> Self {
+        MykoApplicationBuilder {
+            inventory: Inventory::Linked,
+            ..MykoApplicationBuilder::default()
+        }
+        .build()
+    }
+
+    /// Return the explicitly activated services.
     pub fn services(&self) -> impl ExactSizeIterator<Item = ServiceTypeId> + '_ {
         self.services.iter().copied()
     }
@@ -158,7 +169,6 @@ impl MykoApplication {
     }
 
     /// Return the capabilities declared by this application.
-    #[must_use]
     pub fn authority_capabilities(
         &self,
     ) -> impl ExactSizeIterator<Item = &myko_federation::ApplicationCapability> {
@@ -166,9 +176,20 @@ impl MykoApplication {
     }
 }
 
+/// Which linked declarations an application takes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Inventory {
+    /// What the activated services own, and what no service owns.
+    #[default]
+    Activated,
+    /// Everything linked into the binary.
+    Linked,
+}
+
 /// Typed builder for one retained Myko application.
 #[derive(Debug, Default)]
 pub struct MykoApplicationBuilder {
+    inventory: Inventory,
     services: BTreeSet<ServiceTypeId>,
     #[cfg(feature = "schema")]
     service_schemas: BTreeMap<ServiceTypeId, Vec<crate::schema::ItemSchema>>,
@@ -276,7 +297,6 @@ impl ApplicationHost {
     }
 
     /// Return the capabilities declared by the attached application.
-    #[must_use]
     pub fn authority_capabilities(
         &self,
     ) -> impl ExactSizeIterator<Item = &myko_federation::ApplicationCapability> {
@@ -284,7 +304,6 @@ impl ApplicationHost {
     }
 
     /// Return the service identities activated on this host.
-    #[must_use]
     pub fn service_type_ids(&self) -> impl ExactSizeIterator<Item = ServiceTypeId> + '_ {
         self.application.services()
     }
@@ -501,6 +520,10 @@ impl ApplicationHost {
 
     /// Admit and execute one typed command as this node.
     ///
+    /// Every open view shows what the command wrote by the time this returns,
+    /// except to a caller that is itself running a command or a view's
+    /// notification (see [`myko_federation::Node::settle`]).
+    ///
     /// # Errors
     ///
     /// Returns an error when admission, dispatch, or typed result decoding fails.
@@ -534,8 +557,17 @@ impl ApplicationHost {
             + myko_federation::MykoCommand
             + myko_federation::MykoCommandContract<Output = C::Result>,
     {
-        let submitted = self.submit_authenticated_command(principal_id, &command)?;
-        let result = self.dispatch_typed::<C>(submitted.request.id, false)?;
+        let executor = self.typed_command::<C>()?;
+        let submission = myko_federation::CommandSubmission::for_command(&command)?;
+        let request =
+            executor.authenticate(self.node.node_id(), principal_id.clone(), submission)?;
+        let result = executor.execute(
+            &self.node,
+            self.application.resources(),
+            principal_id,
+            request,
+        )?;
+        self.node.settle();
         result
             .command
             .typed_completion::<C>()?
@@ -579,6 +611,7 @@ impl ApplicationHost {
             .map_err(myko_federation::NodeError::from)?
             .submit()?;
         let result = self.dispatch_typed::<C>(submitted.request.id, false)?;
+        self.node.settle();
         result
             .command
             .typed_completion::<C>()?
@@ -615,6 +648,7 @@ impl ApplicationHost {
             .dispatch_trusted_framework_submission(request, |command_id| {
                 self.dispatch_typed::<C>(command_id, true)
             })?;
+        self.node.settle();
         result
             .command
             .typed_completion::<C>()?
@@ -1185,8 +1219,11 @@ impl MykoApplicationBuilder {
 
     /// Freeze service activation and collect the retained handler inventory.
     #[must_use]
-    pub fn build(self) -> MykoApplication {
-        let handlers = Arc::new(HandlerRegistry::for_services(&self.services));
+    pub fn build(mut self) -> MykoApplication {
+        let handlers = Arc::new(match self.inventory {
+            Inventory::Activated => HandlerRegistry::for_services(&self.services),
+            Inventory::Linked => HandlerRegistry::new(),
+        });
         let durable_commands = handlers
             .commands()
             .filter_map(|registration| {
@@ -1195,8 +1232,28 @@ impl MykoApplicationBuilder {
                     (registration.durable_factory?)(),
                 ))
             })
-            .collect();
+            // NOTE(ts): a command that declares no scope belongs to no service an
+            // application could leave out, so every application takes it.
+            .chain(
+                inventory::iter::<crate::command::NodeCommandRegistration>
+                    .into_iter()
+                    .map(|registration| {
+                        (
+                            (
+                                <crate::node_commands::NodeCommands as MykoService>::SERVICE_ID,
+                                registration.command_id,
+                            ),
+                            (registration.executor)(),
+                        )
+                    }),
+            )
+            .collect::<BTreeMap<_, _>>();
+        if self.inventory == Inventory::Linked {
+            self.services
+                .extend(durable_commands.keys().map(|(service, _)| *service));
+        }
         MykoApplication {
+            inventory: self.inventory,
             services: self.services,
             #[cfg(feature = "schema")]
             service_schemas: self.service_schemas,
@@ -1219,6 +1276,7 @@ impl MykoApplication {
     #[must_use]
     pub fn with_framework_service<S: MykoService>(self) -> Self {
         let builder = MykoApplicationBuilder {
+            inventory: self.inventory,
             services: self.services,
             #[cfg(feature = "schema")]
             service_schemas: self.service_schemas,
@@ -1235,6 +1293,7 @@ impl MykoApplication {
         capability: myko_federation::ApplicationCapability,
     ) -> Result<Self, AppError> {
         let builder = MykoApplicationBuilder {
+            inventory: self.inventory,
             services: self.services,
             #[cfg(feature = "schema")]
             service_schemas: self.service_schemas,

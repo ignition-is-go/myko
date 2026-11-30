@@ -30,11 +30,23 @@ pub struct CommandContext {
     federation: Option<myko_federation::CommandContext>,
     resources: ApplicationResources,
     #[cfg(not(target_arch = "wasm32"))]
-    scope_id: Option<myko_federation::ScopeId>,
+    placement: Placement,
     // Durable federation commands have no server runtime, so no transaction activity.
     _activity: Option<Arc<crate::store::transactions::CommandActivity>>,
     inherited_provenance: Option<crate::server::OperationProvenance>,
     undo_of_tx: Option<Arc<str>>,
+}
+
+/// Where a command's saves go.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+enum Placement {
+    /// The server's own event path; the command runs on no durable node.
+    Server,
+    /// Item mutations in the scope the command declared.
+    Scope(myko_federation::ScopeId),
+    /// One entry per entity. The command declared no scope.
+    Entities,
 }
 
 impl CommandContext {
@@ -98,7 +110,7 @@ impl CommandContext {
             federation: None,
             resources: ApplicationResources::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            scope_id: None,
+            placement: Placement::Server,
             _activity: Some(activity),
             inherited_provenance: None,
             undo_of_tx: None,
@@ -209,6 +221,25 @@ impl CommandContext {
         inner: myko_federation::CommandContext,
         resources: ApplicationResources,
     ) -> Self {
+        let scope_id = inner.request().scope_id.clone();
+        Self::durable(inner, resources, Placement::Scope(scope_id))
+    }
+
+    /// Create a command context over a durable command that declared no scope.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn writing_entities(
+        inner: myko_federation::CommandContext,
+        resources: ApplicationResources,
+    ) -> Self {
+        Self::durable(inner, resources, Placement::Entities)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn durable(
+        inner: myko_federation::CommandContext,
+        resources: ApplicationResources,
+        placement: Placement,
+    ) -> Self {
         let request = inner.request();
         let req = Arc::new(RequestContext::internal(
             Arc::from(request.id.to_string()),
@@ -219,7 +250,7 @@ impl CommandContext {
             req,
             command_id: Arc::from(request.command_type.as_str()),
             server_ctx: None,
-            scope_id: Some(request.scope_id.clone()),
+            placement,
             federation: Some(inner),
             resources,
             _activity: None,
@@ -237,15 +268,18 @@ impl CommandContext {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn durable_scope(&self) -> Result<&myko_federation::ScopeId, CommandError> {
-        self.scope_id
-            .as_ref()
-            .ok_or_else(|| CommandError::reject("command has no durable scope"))
+        match &self.placement {
+            Placement::Scope(scope_id) => Ok(scope_id),
+            Placement::Server | Placement::Entities => {
+                Err(CommandError::reject("command has no durable scope"))
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn retarget(&self, scope_id: myko_federation::ScopeId) -> Self {
         let mut context = self.clone();
-        context.scope_id = Some(scope_id);
+        context.placement = Placement::Scope(scope_id);
         context
     }
 
@@ -412,11 +446,29 @@ impl CommandContext {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    /// Emit one typed SET mutation.
+    /// Read one entity by id from what this node holds, including what this
+    /// command has saved so far.
     ///
-    /// On a durable node the mutation goes to the active durable scope. A
-    /// command running on a server with no durable node has no scope, so the
-    /// item is applied through the server's own event path.
+    /// # Errors
+    ///
+    /// Returns an error when the command is not running on a durable node or
+    /// the entity's value does not decode.
+    pub fn get<T>(&self, id: &T::Id) -> Result<Option<Arc<T>>, CommandError>
+    where
+        T: myko_federation::MykoItem,
+    {
+        self.federation()?
+            .entity::<T>(id)
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Save one entity.
+    ///
+    /// A command that declared no scope saves the entity as one entry. A
+    /// command that declared a scope emits a mutation there. A command running
+    /// on a server with no durable node applies the item through the server's
+    /// own event path.
     ///
     /// # Errors
     ///
@@ -426,10 +478,16 @@ impl CommandContext {
     where
         T: myko_federation::MykoItem,
     {
-        if self.federation.is_none() {
-            return self.emit_set_on_server(item);
-        }
-        let scope = self.durable_scope()?;
+        let scope = match &self.placement {
+            Placement::Server => return self.emit_set_on_server(item),
+            Placement::Entities => {
+                return self
+                    .federation()?
+                    .set_entity(item)
+                    .map_err(command_capability_error);
+            }
+            Placement::Scope(scope) => scope,
+        };
         if matches!(
             T::SCOPE,
             myko_federation::ItemScope::ScopedBy { .. }
@@ -448,7 +506,8 @@ impl CommandContext {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    /// Emit one typed deletion in the active durable scope.
+    /// Remove one entity: as one entry when the command declared no scope,
+    /// otherwise as a deletion in the active durable scope.
     ///
     /// # Errors
     ///
@@ -457,8 +516,125 @@ impl CommandContext {
     where
         T: myko_federation::MykoItem,
     {
+        if matches!(self.placement, Placement::Entities) {
+            return self
+                .federation()?
+                .remove_entity::<T>(id)
+                .map_err(command_capability_error);
+        }
         self.federation()?
             .emit_delete_in::<T>(self.durable_scope()?, id)
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn entities(&self) -> Result<&myko_federation::CommandContext, CommandError> {
+        match self.placement {
+            Placement::Entities => self.federation(),
+            Placement::Server | Placement::Scope(_) => Err(CommandError::reject(
+                "edges are written by a command that declares no scope",
+            )),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Connect two entities with an edge of type `E`, carrying `payload`.
+    ///
+    /// Two commands that connect the same pair, on this node or another,
+    /// write to one edge. Connecting a pair again with the same payload
+    /// changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `E` is a `contains` edge and the child already
+    /// has a parent, or when the command declared a scope.
+    // NOTE(ts): by value so a handler writes `ctx.connect(&album, &photo, InAlbum)`.
+    #[allow(clippy::needless_pass_by_value)]
+    pub fn connect<E>(
+        &self,
+        from: &<E::From as myko_federation::MykoItem>::Id,
+        to: &<E::To as myko_federation::MykoItem>::Id,
+        payload: E,
+    ) -> Result<(), CommandError>
+    where
+        E: myko_federation::MykoEdge,
+    {
+        self.entities()?
+            .connect(from, to, &payload)
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Connect two entities with an edge that carries nothing and whose ends
+    /// are named when it is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this build does not declare the edge type, when
+    /// it is a `contains` edge and the child already has a parent, or when
+    /// the command declared a scope.
+    #[doc(hidden)]
+    pub fn connect_named(&self, edge: myko_federation::entry::EdgeRef) -> Result<(), CommandError> {
+        self.entities()?
+            .connect_named(edge, myko_federation::entry::Payload::empty())
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Remove the edge of type `E` between two entities, leaving both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command declared a scope.
+    pub fn disconnect<E>(
+        &self,
+        from: &<E::From as myko_federation::MykoItem>::Id,
+        to: &<E::To as myko_federation::MykoItem>::Id,
+    ) -> Result<(), CommandError>
+    where
+        E: myko_federation::MykoEdge,
+    {
+        self.entities()?
+            .disconnect::<E>(from, to)
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Read the edge of type `E` between two entities, including what this
+    /// command has connected or disconnected so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the edge's payload does not decode.
+    pub fn edge<E>(
+        &self,
+        from: &<E::From as myko_federation::MykoItem>::Id,
+        to: &<E::To as myko_federation::MykoItem>::Id,
+    ) -> Result<Option<Arc<myko_federation::EdgeRow<E>>>, CommandError>
+    where
+        E: myko_federation::MykoEdge,
+    {
+        self.entities()?
+            .edge::<E>(from, to)
+            .map_err(command_capability_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Read every edge of type `E` leading from an entity, including what
+    /// this command has connected or disconnected so far.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an edge's payload does not decode.
+    pub fn edges_from<E>(
+        &self,
+        from: &<E::From as myko_federation::MykoItem>::Id,
+    ) -> Result<Vec<Arc<myko_federation::EdgeRow<E>>>, CommandError>
+    where
+        E: myko_federation::MykoEdge,
+    {
+        self.entities()?
+            .edges_from::<E>(from)
             .map_err(command_capability_error)
     }
 
@@ -476,6 +652,9 @@ impl CommandContext {
             return Err(CommandError::reject(
                 "nested commands must belong to the outer durable service",
             ));
+        }
+        if matches!(self.placement, Placement::Entities) {
+            return command.execute(self.clone());
         }
         let scope = command.scope(self.node_id());
         let scope_id = myko_federation::ScopeId::for_item::<C::Scope>(&scope);
@@ -867,8 +1046,19 @@ fn normalized_command_claims<C>(
 where
     C: CommandHandler + myko_federation::MykoCommandContract,
 {
+    let claims = command.authority_claims(node_id);
+    normalized_primary_claims::<C>(claims, scope_id)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalized_primary_claims<C>(
+    mut claims: Vec<myko_federation::ResourceClaim>,
+    scope_id: myko_federation::ScopeId,
+) -> Vec<myko_federation::ResourceClaim>
+where
+    C: myko_federation::MykoCommandContract,
+{
     use myko_federation::{AccessOperation, FederationPermission, ResourceClaimKind};
-    let mut claims = command.authority_claims(node_id);
     if !claims.iter().any(|claim| {
         claim.kind == ResourceClaimKind::Primary
             && claim.selection == myko_federation::ScopeSelection::Exact(scope_id.clone())
@@ -933,6 +1123,154 @@ pub trait DurableCommandExecutor: Send + Sync + 'static {
         command_id: myko_federation::CommandId,
         trusted_framework: bool,
     ) -> Result<myko_federation::CommandDispatchResult, crate::AppError>;
+
+    /// Admit an authenticated request and run it to its first outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when authorization, admission, execution, or commit fails.
+    fn execute(
+        &self,
+        node: &myko_federation::Node,
+        resources: ApplicationResources,
+        authenticated_executor: myko_federation::PrincipalId,
+        request: myko_federation::CommandRequest,
+    ) -> Result<myko_federation::CommandDispatchResult, crate::AppError> {
+        authorize_then_dispatch(self, node, resources, authenticated_executor, request)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn authorize_then_dispatch<E: DurableCommandExecutor + ?Sized>(
+    executor: &E,
+    node: &myko_federation::Node,
+    resources: ApplicationResources,
+    authenticated_executor: myko_federation::PrincipalId,
+    request: myko_federation::CommandRequest,
+) -> Result<myko_federation::CommandDispatchResult, crate::AppError> {
+    let submitted = node
+        .prepare_command(authenticated_executor, request)
+        .map_err(myko_federation::NodeError::from)?
+        .submit()?;
+    executor.dispatch(node, resources, submitted.request.id, false)
+}
+
+/// Runs a command that declared no scope, in the node's own command log.
+#[cfg(not(target_arch = "wasm32"))]
+struct NodeCommandExecutorAdapter<C>(std::marker::PhantomData<fn() -> C>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<C> NodeCommandExecutorAdapter<C>
+where
+    C: CommandHandler
+        + myko_federation::MykoCommand
+        + myko_federation::MykoCommandContract<Output = C::Result>,
+{
+    fn handle(
+        declared: &myko_federation::DeclaredCommandContext<C>,
+        resources: ApplicationResources,
+    ) -> Result<C::Output, myko_federation::CommandHandlerError> {
+        declared
+            .body()
+            .clone()
+            .execute(CommandContext::writing_entities(
+                declared.command_context().clone(),
+                resources,
+            ))
+            .map_err(CommandError::into_federation)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<C> DurableCommandExecutor for NodeCommandExecutorAdapter<C>
+where
+    C: CommandHandler
+        + myko_federation::MykoCommand
+        + myko_federation::MykoCommandContract<Output = C::Result>,
+{
+    fn authenticate(
+        &self,
+        node_id: myko_federation::NodeId,
+        principal_id: myko_federation::PrincipalId,
+        submission: myko_federation::CommandSubmission,
+    ) -> Result<myko_federation::CommandRequest, myko_federation::NodeError> {
+        let command: C = serde_json::from_slice(&submission.payload)
+            .map_err(|error| myko_federation::NodeError::CommandDecoding(error.to_string()))?;
+        let scope_id = myko_federation::ScopeId::node_command_log(node_id);
+        let mut request = submission.authenticate(scope_id.clone(), principal_id);
+        request.resource_claims = normalized_primary_claims::<C>(Vec::new(), scope_id);
+        request.application_capabilities = command.required_capabilities();
+        Ok(request)
+    }
+
+    fn dispatch(
+        &self,
+        node: &myko_federation::Node,
+        resources: ApplicationResources,
+        command_id: myko_federation::CommandId,
+        trusted_framework: bool,
+    ) -> Result<myko_federation::CommandDispatchResult, crate::AppError> {
+        let handle = |declared: &mut myko_federation::DeclaredCommandContext<C>| {
+            Self::handle(declared, resources)
+        };
+        if trusted_framework {
+            node.dispatch_trusted_framework_command::<C, _>(command_id, handle)
+        } else {
+            node.dispatch_declared_command::<C, _>(command_id, handle)
+        }
+        .map_err(crate::AppError::Node)
+    }
+
+    fn execute(
+        &self,
+        node: &myko_federation::Node,
+        resources: ApplicationResources,
+        authenticated_executor: myko_federation::PrincipalId,
+        request: myko_federation::CommandRequest,
+    ) -> Result<myko_federation::CommandDispatchResult, crate::AppError> {
+        let owner = myko_federation::PrincipalId::for_node(node.node_id());
+        if authenticated_executor != owner || request.principal_id != owner {
+            return authorize_then_dispatch(self, node, resources, authenticated_executor, request);
+        }
+        node.run_node_command::<C, _>(request, |declared| Self::handle(declared, resources))
+            .map_err(crate::AppError::Node)
+    }
+}
+
+/// A command that declared no scope, as linked into this binary.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NodeCommandRegistration {
+    pub command_id: &'static str,
+    pub executor: fn() -> Arc<dyn DurableCommandExecutor>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+inventory::collect!(NodeCommandRegistration);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+#[must_use]
+pub fn node_command_executor<C>() -> Arc<dyn DurableCommandExecutor>
+where
+    C: CommandHandler
+        + myko_federation::MykoCommand
+        + myko_federation::MykoCommandContract<Output = C::Result>,
+{
+    Arc::new(NodeCommandExecutorAdapter::<C>(std::marker::PhantomData))
+}
+
+/// Register a command that declared no scope to run in a node's command log.
+#[cfg(not(target_arch = "wasm32"))]
+#[macro_export]
+macro_rules! register_node_command_handler {
+    ($cmd:ty) => {
+        $crate::inventory::submit! {
+            $crate::command::NodeCommandRegistration {
+                command_id: <$cmd as $crate::command::CommandIdStatic>::COMMAND_ID,
+                executor: $crate::command::node_command_executor::<$cmd>,
+            }
+        }
+    };
 }
 
 #[cfg(not(target_arch = "wasm32"))]

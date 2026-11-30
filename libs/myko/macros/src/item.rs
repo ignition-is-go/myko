@@ -19,6 +19,7 @@ pub struct ItemArgs {
     pub scoped_by: Option<Path>,
     pub filters: Option<bool>,
     pub deletes: Option<bool>,
+    pub type_name: Option<syn::LitStr>,
 }
 
 impl Parse for ItemArgs {
@@ -76,6 +77,12 @@ impl Parse for ItemArgs {
                     return Err(syn::Error::new(ident.span(), "duplicate `deletes`"));
                 }
                 args.deletes = Some(input.parse::<LitBool>()?.value);
+            } else if ident == "type_name" {
+                input.parse::<Token![=]>()?;
+                if args.type_name.is_some() {
+                    return Err(syn::Error::new(ident.span(), "duplicate `type_name`"));
+                }
+                args.type_name = Some(input.parse()?);
             } else {
                 return Err(syn::Error::new(
                     ident.span(),
@@ -1145,6 +1152,11 @@ fn generate_federated_item_impls(
             },
         );
 
+    let type_name = args.type_name.as_ref().map_or_else(
+        || quote!(concat!(env!("CARGO_CRATE_NAME"), "::", stringify!(#name))),
+        |pinned| quote!(#pinned),
+    );
+
     quote! {
         #service_impl
 
@@ -1173,6 +1185,7 @@ fn generate_federated_item_impls(
             type GetByIdsQuery = #get_by_ids;
 
             const ITEM_TYPE: &'static str = #name_str;
+            const TYPE_NAME: #krate::TypeName = #krate::TypeName::new(#type_name);
             const SCOPE: #krate::ItemScope = #scope;
 
             fn item_id(&self) -> &Self::Id {

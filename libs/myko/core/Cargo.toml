@@ -93,7 +93,7 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 [dev-dependencies]
 ahash = "0.8"
 criterion = { version = "0.5", features = ["html_reports"] }
-myko-photos-core = { path = "../../../apps/photos/core" }
+myko-photo-fixtures = { path = "../photo-fixtures" }
 myko-redb.workspace = true
 tempfile = "3"
 

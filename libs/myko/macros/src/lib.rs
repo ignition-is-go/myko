@@ -25,6 +25,7 @@ mod saga;
 mod service;
 mod setter;
 mod view;
+mod work;
 
 /// Permit explicitly selected raw client entity events: SET, DEL, or both.
 ///
@@ -52,10 +53,26 @@ pub fn myko_in(attr: TokenStream, input: TokenStream) -> TokenStream {
     graph::category_membership(&categories, &parse_macro_input!(input as syn::ItemStruct)).into()
 }
 
-/// Register a [`GraphEdge`] implementation without changing its item schema.
+/// Declare an edge type, or register a [`GraphEdge`] implementation.
+///
+/// On a struct, `#[myko_edge(Album => Photo, member)]` declares the edge type
+/// whose payload is that struct: a unit struct when the edge carries nothing.
+/// On `impl GraphEdge for E`, it registers the server graph edge without
+/// changing its item schema.
 #[proc_macro_attribute]
-pub fn myko_edge(_attr: TokenStream, input: TokenStream) -> TokenStream {
-    graph::edge(parse_macro_input!(input as syn::ItemImpl)).into()
+pub fn myko_edge(attr: TokenStream, input: TokenStream) -> TokenStream {
+    match parse_macro_input!(input as syn::Item) {
+        syn::Item::Impl(graph_edge) => graph::edge(graph_edge).into(),
+        declared => {
+            let items = myko_path();
+            let arguments = proc_macro2::TokenStream::from(attr);
+            quote::quote! {
+                #[#items::__items::myko_edge(@#items::__items; #arguments)]
+                #declared
+            }
+            .into()
+        }
+    }
 }
 
 /// Returns whether we are compiling inside the myko crate itself.
@@ -703,6 +720,19 @@ pub fn myko_view(attr: TokenStream, input: TokenStream) -> TokenStream {
     }
     let args = parse_macro_input!(attr as view::ViewArgs);
     view::myko_view_impl(args, input).into()
+}
+
+/// Declares a kind of work: a list of what is missing, which any node holding
+/// a copy may do.
+///
+/// `#[myko_work(list = ThumbnailsMissing)]` goes on a unit struct. The list is
+/// a view whose row type implements `WorkRow`. `type_name = "..."` pins the
+/// work type's identity.
+#[proc_macro_attribute]
+pub fn myko_work(attr: TokenStream, input: TokenStream) -> TokenStream {
+    let arguments = parse_macro_input!(attr as work::WorkArguments);
+    let input = parse_macro_input!(input as syn::ItemStruct);
+    work::expand(arguments, &input, &myko_path()).into()
 }
 
 /// Marks a struct as a typed view item (id/hash should already be present).

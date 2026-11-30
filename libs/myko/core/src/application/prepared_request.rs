@@ -1,7 +1,7 @@
 use myko_federation::{
     AccessTarget, AuthorityPresentation, ChallengeId, CommandId, CommandStateRequest,
     CommandSubmission, CommandWatchRequest, HandlerAccess, ItemFollowRequest, ItemStateRequest,
-    LogPosition, NodeId, ProvenanceHop, ReplicationSelection, ScopeId,
+    LogPosition, NodeId, ProvenanceHop, ReplicationSelection, ScopeId, Walk,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -30,6 +30,10 @@ pub enum PreparedRequest {
     },
     FollowHistory {
         selection: HistorySelection,
+        after: Option<LogPosition>,
+    },
+    FollowWalk {
+        walk: Walk,
         after: Option<LogPosition>,
     },
     FollowLive {
@@ -76,7 +80,10 @@ impl PreparedRequest {
     #[must_use]
     pub fn access_target(&self) -> AccessTarget {
         match self {
+            // NOTE(ts): a walk names no policy target. The serving node's entity
+            // grants decide it, and a refusal has to look like an empty walk.
             Self::Identify
+            | Self::FollowWalk { .. }
             | Self::ControlPrepare { .. }
             | Self::ControlPropose { .. }
             | Self::ControlAccept { .. } => AccessTarget::NodeIdentity,
@@ -182,6 +189,7 @@ impl PreparedEnvelope {
                 selection: HistorySelection::Selected(selection),
                 after,
             },
+            NodeRequest::FollowWalk { walk, after } => PreparedRequest::FollowWalk { walk, after },
             NodeRequest::FollowLive { topics } => PreparedRequest::FollowLive { topics },
             NodeRequest::Submit { command } => PreparedRequest::SubmitCommand(command),
             NodeRequest::Command { command_id } => PreparedRequest::ReadCommand(command_id),

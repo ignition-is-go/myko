@@ -10,11 +10,11 @@
 #![allow(clippy::result_large_err)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     future::Future,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, RwLock, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
     time::Duration,
 };
 
@@ -26,7 +26,7 @@ use myko_federation::{
     DenyAllAccessPolicy, DenyDecision, FederationPermission, LiveEventHub, LogPosition, Node,
     NodeId, PermitDecision, Principal, PrincipalId, ReplicationBatch, ReplicationSelection,
     ResourceClaim, ResourceClaimKind, ResourceVisibility, ScopeCatalogPage, ScopeId,
-    ScopedReplicationBatch, ServiceId,
+    ScopedReplicationBatch, ServiceId, Walk, WalkAccess, WalkGate,
     control_quorum::{
         ControlBallot, ControlTarget, ControlValue, SignedControlProposal, SignedControlVote,
     },
@@ -48,6 +48,11 @@ const MAX_SCOPE_CATALOG_PAGE: usize = 1_024;
 const MAX_LIVE_TOPICS: usize = 256;
 const MAX_LIVE_TOPIC_BYTES: usize = 256;
 const SESSION_FRAME_CAPACITY: usize = 256;
+/// Bytes of values one walk frame carries before the batch is cut.
+const WALK_PART_BYTES: usize = 1024 * 1024;
+/// Journal records a walk stream lets pass in silence before it tells its
+/// follower how far the journal got, so a reconnect does not reread them.
+const WALK_QUIET_RECORDS: u64 = 1_024;
 const SCOPE_CATALOG_SCAN_PAGE: NonZeroUsize = match NonZeroUsize::new(MAX_SCOPE_CATALOG_PAGE) {
     Some(capacity) => capacity,
     None => NonZeroUsize::MIN,
@@ -349,6 +354,48 @@ pub struct FederatedSession {
     policy_revision: watch::Sender<u64>,
     router: Arc<RwLock<Option<Weak<dyn NodeRequestRouter>>>>,
     control_endpoints: Arc<RwLock<BTreeMap<ScopeId, Arc<dyn ControlEndpoint>>>>,
+    walk_gate: Arc<RwLock<Option<Arc<dyn WalkGate>>>>,
+    walk_followers: Arc<Mutex<HashMap<Walk, usize>>>,
+}
+
+/// One open stream's hold on a served walk. The node keeps the walk's
+/// members only while some stream follows it.
+struct FollowedWalk {
+    node: Node,
+    walk: Walk,
+    followers: Arc<Mutex<HashMap<Walk, usize>>>,
+}
+
+impl FollowedWalk {
+    fn hold(session: &FederatedSession, walk: &Walk) -> Self {
+        if let Ok(mut followers) = session.walk_followers.lock() {
+            let count = followers.entry(walk.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+        }
+        Self {
+            node: session.node.clone(),
+            walk: walk.clone(),
+            followers: Arc::clone(&session.walk_followers),
+        }
+    }
+}
+
+impl Drop for FollowedWalk {
+    fn drop(&mut self) {
+        let Ok(mut followers) = self.followers.lock() else {
+            return;
+        };
+        let remaining = followers.get_mut(&self.walk).map(|count| {
+            *count = count.saturating_sub(1);
+            *count
+        });
+        if remaining == Some(0) {
+            followers.remove(&self.walk);
+            // NOTE(ts): forgotten under the count's lock, so a stream that
+            // starts following now tracks the walk again after this, not before.
+            let _forgotten = self.node.forget_walk(&self.walk);
+        }
+    }
 }
 
 impl std::fmt::Debug for FederatedSession {
@@ -401,7 +448,24 @@ impl FederatedSession {
             policy_revision,
             router: Arc::new(RwLock::new(None)),
             control_endpoints: Arc::new(RwLock::new(BTreeMap::new())),
+            walk_gate: Arc::new(RwLock::new(None)),
+            walk_followers: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Installs what decides which walks this node serves to which caller.
+    /// Until one is installed, every walk is answered as if it reached
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the shared gate state is poisoned.
+    pub fn set_walk_gate(&self, gate: Arc<dyn WalkGate>) -> Result<(), String> {
+        *self
+            .walk_gate
+            .write()
+            .map_err(|_| "walk-gate lock is poisoned".to_owned())? = Some(gate);
+        Ok(())
     }
 
     /// Returns the node served by this semantic endpoint.
@@ -752,6 +816,7 @@ impl FederatedSession {
         NodeFrameStream { receive, task }
     }
 
+    #[allow(clippy::too_many_lines)] // One arm per request keeps the dispatch in one place.
     async fn run(
         &self,
         principal: PrincipalId,
@@ -784,6 +849,9 @@ impl FederatedSession {
             NodeRequest::FollowSelected { selection, after } => {
                 self.follow_selected(principal, presentation, request, selection, after, send)
                     .await
+            }
+            NodeRequest::FollowWalk { walk, after } => {
+                self.follow_walk(&principal, &walk, after, send).await
             }
             NodeRequest::FollowLive { topics } => {
                 self.follow_live(principal, presentation, request, topics, send)
@@ -1589,6 +1657,68 @@ impl FederatedSession {
         }
     }
 
+    /// Serves a walk: what the caller lacks now, then each later change as
+    /// this node journals it.
+    ///
+    /// Each wake costs the journal records since the last one, whatever they
+    /// are about, and what is sent. The stream's own cursor moves on every
+    /// wake, so a walk nothing happens to never rereads the records that
+    /// passed it by.
+    async fn follow_walk(
+        &self,
+        principal: &PrincipalId,
+        walk: &Walk,
+        after: Option<LogPosition>,
+        send: &flume::Sender<NodeFrame>,
+    ) -> Result<(), String> {
+        // NOTE(ts): listening starts before the first read, so a record
+        // journaled during it still wakes the stream.
+        let wakes = self
+            .node
+            .journal_wakes()
+            .map_err(|error| error.to_string())?;
+        let gate = self
+            .walk_gate
+            .read()
+            .map_err(|_| "walk-gate lock is poisoned".to_owned())?
+            .clone();
+        let _followed = FollowedWalk::hold(self, walk);
+        let access = |held: &myko_federation::EntityStore| {
+            gate.as_ref().map_or(WalkAccess::Denied, |gate| {
+                gate.access(principal, walk, held)
+            })
+        };
+        let position = |cursor: Option<LogPosition>| cursor.map_or(0, LogPosition::get);
+        let mut cursor = after;
+        let mut told = None;
+        loop {
+            let batch = match self.node.export_walk_for(walk, cursor, &access) {
+                Ok(batch) => batch,
+                Err(myko_federation::NodeError::HistoryCutUnavailable { available, .. }) => {
+                    return emit(send, NodeFrame::WalkCursorUnavailable { available }).await;
+                }
+                Err(error) => return Err(error.to_string()),
+            };
+            cursor = batch.through;
+            let quiet = told.map_or(u64::MAX, |told: u64| position(cursor).saturating_sub(told));
+            if !batch.groups.is_empty() || quiet >= WALK_QUIET_RECORDS {
+                told = Some(position(cursor));
+                for part in batch.into_parts(WALK_PART_BYTES) {
+                    emit(
+                        send,
+                        NodeFrame::WalkBatch {
+                            part: Box::new(part),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            if wakes.recv_async().await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+
     async fn follow_live(
         &self,
         principal: PrincipalId,
@@ -1989,9 +2119,12 @@ impl FederatedSession {
         request: &NodeRequest,
         authorization_phase: AuthorizationPhase,
     ) -> Result<Option<PermitDecision>, AuthorizationFailure> {
+        // NOTE(ts): a walk is decided by the serving node's entity grants at
+        // every export, and a refusal must look like a walk that reaches
+        // nothing, so the scope policy is not asked.
         if matches!(
             request,
-            NodeRequest::Identify | NodeRequest::ListScopes { .. }
+            NodeRequest::Identify | NodeRequest::ListScopes { .. } | NodeRequest::FollowWalk { .. }
         ) {
             return Ok(None);
         }
@@ -2142,7 +2275,9 @@ impl FederatedSession {
 
     fn prepare_access(&self, request: &NodeRequest) -> Result<AccessPreparation, String> {
         Ok(match request {
-            NodeRequest::Identify | NodeRequest::ListScopes { .. } => {
+            NodeRequest::Identify
+            | NodeRequest::ListScopes { .. }
+            | NodeRequest::FollowWalk { .. } => {
                 return Err("request is authorized outside access metadata".to_owned());
             }
             NodeRequest::Pull { .. } => {
@@ -3292,6 +3427,7 @@ mod tests {
                         scope_id: scope_id.clone(),
                         causal_parents: vec![executing.updated_at, parent.updated_at],
                         changes: Vec::new(),
+                        entries: Vec::new(),
                     },
                     b"completed".to_vec(),
                 )

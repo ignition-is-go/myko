@@ -13,3 +13,4 @@ pub mod report;
 pub mod request;
 pub mod saga;
 pub mod view;
+pub mod work;

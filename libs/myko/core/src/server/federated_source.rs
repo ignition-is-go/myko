@@ -596,6 +596,10 @@ impl FederatedRuntime {
         self.node.node_id()
     }
 
+    pub(crate) const fn node(&self) -> &Node {
+        &self.node
+    }
+
     /// Return one shared retained map for the exact typed source selection.
     ///
     /// # Errors
@@ -1165,6 +1169,7 @@ mod tests {
                 scope_id,
                 causal_parents,
                 changes: vec![change],
+                entries: Vec::new(),
             },
             Vec::new(),
         )
@@ -1382,6 +1387,7 @@ mod tests {
                 scope_id: command.scope_id,
                 causal_parents: vec![dependency],
                 changes: vec![ItemMutation::set(&record).map_err(|error| error.to_string())?],
+                entries: Vec::new(),
             },
             Vec::new(),
         )

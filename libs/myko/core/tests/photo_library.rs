@@ -15,7 +15,7 @@ use myko::{
     },
     store::StoreRegistry,
 };
-use myko_photos_core::{
+use myko_photo_fixtures::{
     AddPhoto, Album, CountAllPhotos, CreateAlbum, DeleteAlbum, GetAllPhotos, Photo, SearchPhoto,
 };
 

@@ -118,6 +118,7 @@ pub use command::{CommandContext, CommandError, CommandHandler};
 pub use core::saga;
 pub use core::{
     command, common, graph, item, query, reflection, relationship, report, request, view,
+    work::{self, AnchorOf, RowOf, Work, WorkRow},
 };
 
 pub use erased_serde;
@@ -143,6 +144,14 @@ pub use application::{
 pub use application::{
     AppError, ApplicationResources, CommandDispatchGuard, MykoApplication, MykoApplicationBuilder,
 };
+// NOTE(ts): where `#[myko_edge]` finds `myko_items` in a crate that depends only on `myko`.
+#[doc(hidden)]
+pub use myko_items as __items;
+pub use myko_items::bytes;
+pub use myko_items::edge::{EdgePreset, EdgeRow, MykoEdge};
+pub use myko_items::entry::TypeName;
+#[doc(hidden)]
+pub use myko_items::node_commands;
 pub use myko_items::{
     BelongsTo, EntityRef as FederatedEntityRef, GeneratedItemQuery, ItemId, ItemProjection,
     ItemQuery, ItemScope, MykoCommand, MykoCommandContract, MykoItem, MykoOperation, MykoService,
