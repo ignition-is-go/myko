@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, FutureExt as _, Shared};
 use oauth2::{
     AuthType, ClientId, DeviceCodeErrorResponseType, RefreshToken, RequestTokenError, Scope,
     StandardDeviceAuthorizationResponse, TokenResponse,
@@ -128,7 +128,14 @@ struct Inner {
     persisted: AtomicBool,
     phase: watch::Sender<SignInPhase>,
     attempt: SyncMutex<Option<Arc<Notify>>>,
+    /// The refresh in flight, which every caller that needs a token awaits.
+    /// Set and cleared only while `session` is locked.
+    refreshing: SyncMutex<Option<Refresh>>,
 }
+
+/// A token refresh running in its own task, so a caller that gives up
+/// cannot cut it short and lose a rotated refresh token.
+type Refresh = Shared<BoxFuture<'static, Result<Credentials, AuthError>>>;
 
 #[derive(Default)]
 struct Session {
@@ -178,6 +185,7 @@ impl UserSignIn {
             persisted: AtomicBool::new(false),
             phase: watch::Sender::new(SignInPhase::Idle),
             attempt: SyncMutex::default(),
+            refreshing: SyncMutex::default(),
         })))
     }
 
@@ -338,8 +346,7 @@ impl UserSignIn {
     }
 
     async fn credentials_now(&self) -> Result<Credentials, AuthError> {
-        let inner = &self.0;
-        let mut session = inner.session.lock().await;
+        let session = self.0.session.lock().await;
         if let Some(access) = session
             .access
             .as_ref()
@@ -347,15 +354,48 @@ impl UserSignIn {
         {
             return Ok(bearer(access.token.clone()));
         }
+        if session.refresh.is_none() {
+            return Err(AuthError::Unauthenticated);
+        }
+        let refresh = self
+            .0
+            .refreshing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| {
+                let task = tokio::spawn(self.0.clone().refresh());
+                async move { task.await.unwrap_or(Err(AuthError::Unavailable)) }
+                    .boxed()
+                    .shared()
+            })
+            .clone();
+        drop(session);
+        refresh.await
+    }
+}
+
+impl Inner {
+    async fn refresh(self: Arc<Self>) -> Result<Credentials, AuthError> {
+        let mut session = self.session.lock().await;
+        let result = self.refresh_session(&mut session).await;
+        *self
+            .refreshing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        drop(session);
+        result
+    }
+
+    async fn refresh_session(&self, session: &mut Session) -> Result<Credentials, AuthError> {
         let refresh = session.refresh.clone().ok_or(AuthError::Unauthenticated)?;
-        let endpoints = inner.provider.endpoints().await?;
-        let client = BasicClient::new(inner.client_id.clone())
+        let endpoints = self.provider.endpoints().await?;
+        let client = BasicClient::new(self.client_id.clone())
             .set_auth_type(AuthType::RequestBody)
             .set_token_uri(endpoints.token.clone());
         let started = Instant::now();
         let response = match client
             .exchange_refresh_token(&refresh)
-            .request_async(inner.provider.http())
+            .request_async(self.provider.http())
             .await
         {
             Ok(response) => response,
@@ -363,8 +403,8 @@ impl UserSignIn {
                 if *response.error() == BasicErrorResponseType::InvalidGrant =>
             {
                 *session = Session::default();
-                inner.persisted.store(false, Ordering::Release);
-                inner.store.clear(&inner.key)?;
+                self.persisted.store(false, Ordering::Release);
+                self.store.clear(&self.key)?;
                 return Err(AuthError::Revoked);
             }
             Err(_) => return Err(AuthError::Unavailable),
@@ -372,16 +412,13 @@ impl UserSignIn {
         let access = cache_entry(&response, started)?;
         if let Some(rotated) = response.refresh_token() {
             session.refresh = Some(rotated.clone());
-            inner.persist(Some(rotated));
+            self.persist(Some(rotated));
         }
         let credentials = bearer(access.token.clone());
         session.access = Some(access);
-        drop(session);
         Ok(credentials)
     }
-}
 
-impl Inner {
     async fn install(&self, grant: &Grant) -> Result<bool, SignInFailure> {
         let access = cache_entry(&grant.response, grant.started).map_err(|_| {
             SignInFailure::provider("the authorization server returned an unusable token")

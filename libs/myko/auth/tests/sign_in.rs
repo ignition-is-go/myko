@@ -388,6 +388,32 @@ async fn sign_ins_with_different_scopes_never_share_a_saved_token() -> Result {
 }
 
 #[tokio::test]
+async fn a_refresh_its_caller_abandons_still_keeps_the_rotated_token() -> Result {
+    let server = FakeAs::start().await?;
+    let store = Arc::new(DiskStore::default());
+    signed_in(&server, store.clone()).await?;
+    let restarted = user(&server, Timeouts::default(), store.clone())?;
+    assert!(restarted.restore().await?);
+    server.script(
+        "/token",
+        [Reply::token("refreshed", Some("refresh-2"), 3600).after(Duration::from_millis(300))],
+    );
+    let abandoned = tokio::time::timeout(Duration::from_millis(50), bearer(&restarted)).await;
+    assert!(abandoned.is_err(), "the caller gave up mid-refresh");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.only_token().as_deref() != Some("refresh-2") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the rotated refresh token was never saved")?;
+    let before = server.requests("/token").len();
+    assert_eq!(bearer(&restarted).await?.as_deref(), Some("refreshed"));
+    assert_eq!(server.requests("/token").len(), before);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_revoked_refresh_token_signs_the_user_out() -> Result {
     let server = FakeAs::start().await?;
     let store = Arc::new(DiskStore::default());
