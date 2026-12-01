@@ -264,6 +264,37 @@ Changing a clone's scope, target, or client authentication starts a separate cac
 `ServiceAccount::from_parts` and `Secret::from_sources` report a half-configured
 account or a secret given twice as a `ConfigError`.
 
+### Signing users in
+
+`Provider::user(PublicClient, store)` returns a `client::UserSignIn` for a public (secretless) client.
+It signs a user in with the device flow (RFC 8628), `device()`, or with the system browser and a
+loopback redirect to `http://127.0.0.1:{port}/oauth/callback` with PKCE, `browser(port)`.
+It implements `CredentialProvider`, refreshing the access token with the user's refresh token.
+
+```rust,ignore
+let sign_in = provider.user(PublicClient::new("desktop-client"), Arc::new(MemoryStore::default()))?;
+let mut phases = sign_in.phases();               // watch::Receiver<SignInPhase>
+// Show SignInPhase::Waiting { verification_url, user_code, .. } to the user, or open the URL.
+sign_in.device().await?;
+client.set_credential_provider(Arc::new(sign_in.clone()));
+```
+
+`phases()` reports `Idle`, `Starting`, `Waiting`, `Complete { persisted }` and `Failed(SignInFailure)`.
+One attempt runs at a time. Starting a second returns `AuthError::Unavailable` and leaves the first running.
+`cancel()`, or dropping the attempt's future, ends it as `SignInFailure::Cancelled`.
+`Timeouts::interactive` limits a whole attempt; `Duration::ZERO` disables the limit.
+Attempts return `Unauthenticated` when cancelled, `Expired` when timed out, `Forbidden` when the user
+declines, and `Unavailable` when the authorization server cannot be used.
+
+The client always requests the `offline_access` scope, so a refresh token outlives each access token.
+A `TokenStore` keeps it between runs under a `StoreKey` derived from the issuer, client, target API and scopes.
+`restore()` loads it at startup and `sign_out()` removes it. `MemoryStore` keeps it only for the process.
+A failed save keeps the session in memory and reports `Complete { persisted: false }` and `is_persistent() == false`.
+Concurrent callers wait for one refresh, so a rotating refresh token is never spent twice.
+A refresh the provider rejects as `invalid_grant` signs the user out and returns `Revoked`.
+`client::secure_transport(url)` accepts only `wss`/`https`, or `ws`/`http` to a loopback host,
+for apps that check where they send the bearer token.
+
 ### Verifying access tokens
 
 With the `jwt` feature, `Provider::verifier` returns a `jwt::JwtAuthenticator` for the provider's target API.

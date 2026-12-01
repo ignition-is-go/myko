@@ -11,20 +11,30 @@ use std::{
     time::{Duration, Instant},
 };
 
-use oauth2::{TokenResponse, TokenUrl, basic::BasicTokenType};
-use openidconnect::{IssuerUrl, core::CoreProviderMetadata};
+use oauth2::{AuthUrl, DeviceAuthorizationUrl, TokenResponse, TokenUrl, basic::BasicTokenType};
+use openidconnect::{
+    AdditionalProviderMetadata, IssuerUrl, ProviderMetadata,
+    core::{
+        CoreAuthDisplay, CoreClaimName, CoreClaimType, CoreClientAuthMethod, CoreGrantType,
+        CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJweKeyManagementAlgorithm,
+        CoreResponseMode, CoreResponseType, CoreSubjectIdentifierType,
+    },
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
 use crate::{AuthError, Credentials, Timeouts};
 
 mod credentials;
-mod device;
 mod secret;
+mod store;
+mod user;
 
 pub use credentials::ClientCredentials;
-pub use device::{DeviceCode, DeviceCodeConfig, DevicePrompt, DeviceTokenStore};
 pub use secret::{ConfigError, Secret, ServiceAccount};
+pub use store::{MemoryStore, StoreKey, TokenStore};
+pub use user::{PublicClient, SignInFailure, SignInPhase, UserSignIn};
 
 pub(crate) const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -100,11 +110,34 @@ impl std::fmt::Debug for Provider {
 /// The endpoints a provider advertises, each checked by [`secure_url`].
 pub(crate) struct Endpoints {
     pub(crate) token: TokenUrl,
+    pub(crate) authorization: AuthUrl,
+    /// RFC 8628 device authorization endpoint, when the provider offers one.
+    pub(crate) device_authorization: Option<DeviceAuthorizationUrl>,
     #[cfg_attr(not(feature = "jwt"), allow(dead_code))]
     pub(crate) jwks: url::Url,
 }
 
-type Metadata = CoreProviderMetadata;
+/// The RFC 8628 discovery field that OIDC core metadata lacks.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct DeviceMetadata {
+    device_authorization_endpoint: Option<DeviceAuthorizationUrl>,
+}
+impl AdditionalProviderMetadata for DeviceMetadata {}
+
+type Metadata = ProviderMetadata<
+    DeviceMetadata,
+    CoreAuthDisplay,
+    CoreClientAuthMethod,
+    CoreClaimName,
+    CoreClaimType,
+    CoreGrantType,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJweKeyManagementAlgorithm,
+    CoreJsonWebKey,
+    CoreResponseMode,
+    CoreResponseType,
+    CoreSubjectIdentifierType,
+>;
 
 impl Provider {
     /// The issuer is compared exactly, as OIDC requires: it must be
@@ -158,6 +191,19 @@ impl Provider {
         ClientCredentials::new(self.clone(), account)
     }
 
+    /// Sign a user in through this public (secretless) client, with the
+    /// device flow or the system browser, keeping the refresh token in `store`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unavailable`] for a blank client ID.
+    pub fn user(
+        &self,
+        client: PublicClient,
+        store: Arc<dyn TokenStore>,
+    ) -> Result<UserSignIn, AuthError> {
+        UserSignIn::new(self.clone(), client, store)
+    }
+
     pub(crate) const fn http(&self) -> &reqwest::Client {
         &self.http
     }
@@ -177,8 +223,19 @@ impl Provider {
 fn endpoints(metadata: &Metadata) -> Result<Endpoints, AuthError> {
     let token = metadata.token_endpoint().ok_or(AuthError::Unavailable)?;
     secure_url(token.as_str())?;
+    let authorization = metadata.authorization_endpoint();
+    secure_url(authorization.as_str())?;
+    let device_authorization = metadata
+        .additional_metadata()
+        .device_authorization_endpoint
+        .clone();
+    if let Some(device) = &device_authorization {
+        secure_url(device.as_str())?;
+    }
     Ok(Endpoints {
         token: token.clone(),
+        authorization: authorization.clone(),
+        device_authorization,
         jwks: secure_url(metadata.jwks_uri().as_str())?,
     })
 }
@@ -202,6 +259,25 @@ pub fn secure_url(value: &str) -> Result<url::Url, AuthError> {
         return Err(AuthError::Unavailable);
     }
     Ok(url)
+}
+
+/// Check that a server URL may carry a bearer token: `wss`/`https` to any
+/// host, `ws`/`http` only to a loopback development host.
+///
+/// # Errors
+/// Returns [`AuthError::Unavailable`] for any other URL or one with embedded
+/// credentials.
+pub fn secure_transport(value: &str) -> Result<(), AuthError> {
+    let url = url::Url::parse(value.trim()).map_err(|_| AuthError::Unavailable)?;
+    let secure = match url.scheme() {
+        "wss" | "https" => true,
+        "ws" | "http" => is_loopback(&url),
+        _ => false,
+    };
+    if !secure || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(AuthError::Unavailable);
+    }
+    Ok(())
 }
 
 fn is_loopback(url: &url::Url) -> bool {
