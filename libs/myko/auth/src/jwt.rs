@@ -58,6 +58,7 @@ pub struct JwtAuthenticator {
     http: reqwest::Client,
     jwks: Jwks,
     keys: Arc<Mutex<KeyCache>>,
+    is_service: fn(&Value, &str, Option<&str>) -> bool,
 }
 
 impl Provider {
@@ -113,7 +114,18 @@ impl JwtAuthenticator {
             http,
             jwks,
             keys: Arc::new(Mutex::new(KeyCache::new(JwkSet { keys: Vec::new() }, None))),
+            is_service,
         }
+    }
+
+    /// Classify principals as `myko-auth0` 7.1 did: a service is any token with
+    /// `gty: client-credentials` or a subject ending in `@clients`. Kept for
+    /// the deprecated `myko-auth0` types; new code uses the default rule.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_legacy_auth0_service_rule(mut self) -> Self {
+        self.is_service = is_legacy_auth0_service;
+        self
     }
 
     /// Fetch signing keys with the caller's HTTP trust roots and policy.
@@ -305,7 +317,7 @@ impl JwtAuthenticator {
             .or_else(|| claims.get("client_id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let kind = if is_service(&claims, &subject, client_id.as_deref()) {
+        let kind = if (self.is_service)(&claims, &subject, client_id.as_deref()) {
             PrincipalKind::Service
         } else {
             PrincipalKind::User
@@ -341,6 +353,12 @@ impl JwtAuthenticator {
 fn is_service(claims: &Value, subject: &str, client_id: Option<&str>) -> bool {
     claims.get("gty").and_then(Value::as_str) == Some("client-credentials")
         || client_id.is_some_and(|id| subject == id || subject.strip_suffix("@clients") == Some(id))
+}
+
+/// `myko-auth0` 7.1's rule, which ignores the client ID.
+fn is_legacy_auth0_service(claims: &Value, subject: &str, _client_id: Option<&str>) -> bool {
+    claims.get("gty").and_then(Value::as_str) == Some("client-credentials")
+        || subject.ends_with("@clients")
 }
 
 fn decoding_key(jwk: &jsonwebtoken::jwk::Jwk) -> Result<DecodingKey, AuthError> {

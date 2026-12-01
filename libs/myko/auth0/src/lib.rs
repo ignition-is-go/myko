@@ -94,7 +94,8 @@ impl Auth0Authenticator {
     /// # Errors
     /// Rejects unsafe endpoint configuration or an empty audience.
     pub fn with_jwks_uri(issuer: &str, audience: &str, jwks_uri: &str) -> Result<Self, AuthError> {
-        JwtAuthenticator::with_jwks_uri(issuer, audience, jwks_uri, LEGACY_TIMEOUTS).map(Self)
+        JwtAuthenticator::with_jwks_uri(issuer, audience, jwks_uri, LEGACY_TIMEOUTS)
+            .map(|verifier| Self(verifier.with_legacy_auth0_service_rule()))
     }
 
     /// Configure a trusted key endpoint using the caller's HTTP trust roots and policy.
@@ -287,6 +288,50 @@ mod tests {
                     .await,
                 Err(AuthError::Unauthenticated)
             ));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_principals_are_classified_as_in_7_1() -> Result {
+        use crate::support::{FakeAs, set, sign};
+        use myko_auth::PrincipalKind;
+
+        let server = FakeAs::start().await?;
+        let verifier = Auth0Authenticator::with_jwks_uri(
+            &server.issuer,
+            "myko-api",
+            &format!("{}jwks", server.issuer),
+        )?;
+        let cases = [
+            (
+                serde_json::json!({"sub": "other@clients", "azp": "app"}),
+                PrincipalKind::Service,
+            ),
+            (
+                serde_json::json!({"sub": "x", "gty": "client-credentials"}),
+                PrincipalKind::Service,
+            ),
+            (
+                serde_json::json!({"sub": "svc", "azp": "svc"}),
+                PrincipalKind::User,
+            ),
+            (
+                serde_json::json!({"sub": "auth0|user", "azp": "app"}),
+                PrincipalKind::User,
+            ),
+        ];
+        for (extra, kind) in cases {
+            let mut claims = server.claims("myko-api", "")?;
+            for (key, value) in extra.as_object().ok_or("object")? {
+                set(&mut claims, key, value.clone());
+            }
+            let identity = verifier
+                .authenticate(Credentials {
+                    bearer: Some(sign(&claims)?),
+                })
+                .await?;
+            assert_eq!(identity.principal.kind, kind, "{extra}");
         }
         Ok(())
     }
