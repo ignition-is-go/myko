@@ -19,7 +19,10 @@
 //!   never yields back to the tokio executor, so `tokio::time::timeout`
 //!   alone would never get a chance to fire.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 
 use myko::operation_index::OperationSchema;
 use rquickjs::{
@@ -59,6 +62,66 @@ globalThis.myko = {
 };
 "#;
 
+/// Per-execute command evidence, held outside the JavaScript heap.
+#[derive(Default)]
+pub(crate) struct CommandTrace {
+    pub commands: Vec<Value>,
+    pub incomplete: bool,
+    bytes: usize,
+}
+
+impl CommandTrace {
+    fn start(&mut self, id: &str, arguments: &Value) -> Option<usize> {
+        let entry = serde_json::json!({"id": id, "arguments": arguments, "completed": false});
+        let bytes = entry.to_string().len();
+        if self.commands.len() >= 256 || self.bytes.saturating_add(bytes) > 512 * 1024 {
+            self.incomplete = true;
+            return None;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.commands.push(entry);
+        self.commands.len().checked_sub(1)
+    }
+
+    fn finish(&mut self, slot: usize, result: &Result<OperationResult, String>) {
+        let Some(entry) = self.commands.get_mut(slot).and_then(Value::as_object_mut) else {
+            self.incomplete = true;
+            return;
+        };
+        entry.insert("completed".into(), Value::Bool(true));
+        entry.insert("success".into(), Value::Bool(result.is_ok()));
+        if let Ok(OperationResult::Json(output)) = result {
+            let bytes = output.to_string().len();
+            if self.bytes.saturating_add(bytes) <= 512 * 1024 {
+                self.bytes = self.bytes.saturating_add(bytes);
+                entry.insert("output".into(), output.clone());
+            } else {
+                self.incomplete = true;
+            }
+        }
+    }
+}
+
+type Trace = Arc<Mutex<CommandTrace>>;
+
+pub(crate) async fn execute_traced(
+    code: &str,
+    executor: Arc<Executor>,
+    filter: ClientFilters,
+    index: Arc<Vec<OperationSchema>>,
+    trace: Trace,
+) -> Result<Value, String> {
+    run(
+        code,
+        executor,
+        filter,
+        index,
+        MEMORY_LIMIT_BYTES,
+        Some(trace),
+    )
+    .await
+}
+
 /// Run `code` — a JS function body that may `return` a JSON-serializable
 /// value — against `executor`, enforcing `filter` on every `myko.*` call
 /// the script makes.
@@ -80,6 +143,17 @@ async fn execute_with_memory_limit(
     filter: ClientFilters,
     index: Arc<Vec<OperationSchema>>,
     memory_limit: usize,
+) -> Result<Value, String> {
+    run(code, executor, filter, index, memory_limit, None).await
+}
+
+async fn run(
+    code: &str,
+    executor: Arc<Executor>,
+    filter: ClientFilters,
+    index: Arc<Vec<OperationSchema>>,
+    memory_limit: usize,
+    trace: Option<Trace>,
 ) -> Result<Value, String> {
     let rt = AsyncRuntime::new().map_err(|e| format!("Failed to start sandbox: {e}"))?;
     rt.set_memory_limit(memory_limit).await;
@@ -111,7 +185,7 @@ async fn execute_with_memory_limit(
     );
 
     let run = ctx.async_with(async move |ctx| {
-        install_myko_bindings(&ctx, executor, filter, index, deadline)
+        install_myko_bindings(&ctx, executor, filter, index, deadline, trace)
             .map_err(|e| e.to_string())?;
         ctx.eval::<(), _>(wrapped.into_bytes())
             .map_err(|e| e.to_string())?;
@@ -144,6 +218,7 @@ fn install_myko_bindings(
     filter: ClientFilters,
     index: Arc<Vec<OperationSchema>>,
     deadline: Option<Instant>,
+    trace: Option<Trace>,
 ) -> rquickjs::Result<()> {
     let describe_filter = filter.clone();
     let describe_index = index.clone();
@@ -170,9 +245,18 @@ fn install_myko_bindings(
                 let executor = executor.clone();
                 let filter = filter.clone();
                 let index = index.clone();
+                let trace = trace.clone();
                 async move {
-                    let result =
-                        call_operation(&executor, &filter, &index, &kind, &id, args_json.0).await;
+                    let result = call_operation_traced(
+                        &executor,
+                        &filter,
+                        &index,
+                        &kind,
+                        &id,
+                        args_json.0,
+                        trace.as_ref(),
+                    )
+                    .await;
                     BridgeResponse {
                         result,
                         executor,
@@ -190,6 +274,7 @@ fn install_myko_bindings(
     Ok(())
 }
 
+#[cfg(test)]
 async fn call_operation(
     executor: &Executor,
     filter: &ClientFilters,
@@ -197,6 +282,18 @@ async fn call_operation(
     kind: &str,
     id: &str,
     args_json: Option<std::string::String>,
+) -> Result<PendingResult, String> {
+    call_operation_traced(executor, filter, index, kind, id, args_json, None).await
+}
+
+async fn call_operation_traced(
+    executor: &Executor,
+    filter: &ClientFilters,
+    index: &[OperationSchema],
+    kind: &str,
+    id: &str,
+    args_json: Option<std::string::String>,
+    trace: Option<&Trace>,
 ) -> Result<PendingResult, String> {
     let name = format!("{kind}_{id}");
 
@@ -234,6 +331,16 @@ async fn call_operation(
         }
     }
 
+    let slot = if kind == "command" {
+        trace.and_then(|trace| {
+            trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .start(id, &args)
+        })
+    } else {
+        None
+    };
     let result = match kind {
         "query" => executor
             .execute_query_snapshot(id, args.clone())
@@ -254,6 +361,12 @@ async fn call_operation(
         _ => Err(format!("Unknown operation kind: {kind}")),
     };
 
+    if let (Some(trace), Some(slot)) = (trace, slot) {
+        trace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish(slot, &result);
+    }
     result
         .map_err(|message| {
             format!("{message}. Use myko.describe({kind:?}, {id:?}) for the contract.")
