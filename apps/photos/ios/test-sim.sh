@@ -119,6 +119,10 @@ for runtime, devices in json.load(sys.stdin)["devices"].items():
             print(d["udid"]); sys.exit(0)
 sys.exit("no available simulator named " + name)' "$device_name")"
 
+# NOTE(ts): PHOTOS_SIM_APPEARANCE=dark captures every screen in dark mode.
+xcrun simctl boot "$udid" 2>/dev/null || true
+xcrun simctl ui "$udid" appearance "${PHOTOS_SIM_APPEARANCE:-light}"
+
 result="$test_root/UITest.xcresult"
 TEST_RUNNER_PHOTOS_MESH_DIR="$mesh_dir" TEST_RUNNER_PHOTOS_SCREENSHOT_DIR="$shots_dir" \
     TEST_RUNNER_PHOTOS_PICK_DIR="$test_root/pick" \
@@ -128,9 +132,9 @@ TEST_RUNNER_PHOTOS_MESH_DIR="$mesh_dir" TEST_RUNNER_PHOTOS_SCREENSHOT_DIR="$shot
     -resultBundlePath "$result" >"$test_root/xcodebuild.log" 2>&1 &
 test_pid=$!
 
-# Waits up to five minutes for a file the UI test writes.
+# Waits up to twenty minutes for a file the UI test writes; the first test alone runs for several minutes.
 await_file() {
-    for _ in $(seq 1 3000); do
+    for _ in $(seq 1 12000); do
         [[ -e "$1" ]] && return 0
         kill -0 "$test_pid" 2>/dev/null || return 1
         sleep 0.1

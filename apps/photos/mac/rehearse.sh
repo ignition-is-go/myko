@@ -40,7 +40,9 @@ rm -rf "$root"
 mkdir -p "$root/shots" "$root/node"
 app_pid=""
 laptop_pid=""
+grace_pid=""
 cleanup() {
+    [[ -n "$grace_pid" ]] && kill "$grace_pid" 2>/dev/null || true
     if [[ -n "$laptop_pid" ]]; then
         echo quit >&3 || true
         exec 3>&-
@@ -101,12 +103,19 @@ app_until() {
     exit 1
 }
 
+# NOTE(ts): screencapture draws the sidebar's material and sheets as the screen shows them, which the app's own
+# drawing cannot; it needs Screen Recording for the terminal, so the app's own drawing is the fallback.
 shot() {
-    app shot "$1"
-    cp "$scratch/shots/$1.png" "$root/shots/"
+    app frame
+    sleep 1
+    local rect="${reply##* }"
+    if ! screencapture -x -o -R"$rect" "$root/shots/$1.png" 2>/dev/null; then
+        app shot "$1"
+        cp "$scratch/shots/$1.png" "$root/shots/"
+    fi
 }
 
-for _ in $(seq 1 300); do [[ -f "$drive.out" ]] && break; sleep 0.1; done
+for _ in $(seq 1 1200); do [[ -f "$drive.out" ]] && break; sleep 0.1; done
 app_until 'address=myko1'
 shot 01-first-run
 app start Trevor
@@ -151,11 +160,11 @@ app peers
 # NOTE(ts): the Mac goes first: it links the new device and says it is Trevor's before that device has linked
 # anything, so it lists it as waiting to accept and does not count it.
 app link "$laptop_address"
-app_until 'not set up for anyone yet'
-peer="$(sed -E 's/.*\(not set up for anyone yet, ([^)]+)\).*/\1/' <<<"$reply")"
+app_until 'Not set up yet'
+peer="$(sed -E 's/.*\(Not set up yet, ([^)]+)\).*/\1/' <<<"$reply")"
 app vouch "$peer"
 app_until 'nodes=1 waiting=\[".+"\]'
-app_until 'yours once accepted on that device'
+app_until 'Yours once it accepts'
 shot 04-mac-vouched-waiting
 for _ in $(seq 1 120); do
     laptop who
@@ -176,7 +185,105 @@ laptop add "$samples/sample-2-lake.png"
 app home
 app_until 'Holiday#[^]]+\] photos=2'
 app open Holiday
-sleep 3
+cp "$samples/sample-1-dunes.png" "$scratch/dunes.png"
+app files "$scratch/dunes.png"
+sleep 4
 shot 06-second-device-photo
+app photo forest
+shot 07-photo-detail
+app back
+
+# A listed album the Mac has not downloaded, from the laptop.
+laptop album new Garden
+app_until 'Garden#'
+shot 08-album-not-downloaded
+
+# Another person, Grace, on a second terminal node: she shares an album with the Mac, and the Mac shares one back.
+mkfifo "$root/grace.in"
+"$photos_bin" run --device gpu-box --mesh-dir "$root/grace" --photos-dir "$samples" --network "$network" --headless \
+    <"$root/grace.in" >"$root/grace.log" 2>"$root/grace.err" &
+grace_pid=$!
+exec 5>"$root/grace.in"
+grace() {
+    local before
+    before="$(wc -l <"$root/grace.log")"
+    echo "grace> $*"
+    echo "$*" >&5
+    for _ in $(seq 1 1200); do
+        if (($(wc -l <"$root/grace.log") > before)); then
+            reply="$(tail -n 1 "$root/grace.log")"
+            echo "grace< $reply"
+            [[ "$reply" == ok* ]] || { echo "grace command failed: $*" >&2; exit 1; }
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "grace did not answer: $*" >&2
+    exit 1
+}
+grace me new Grace
+grace album new Far
+far="$(awk '{print $3}' <<<"$reply")"
+grace add "$samples/sample-2-lake.png"
+grace wait thumbs 1
+grace whoami
+grace_address="${reply#ok }"
+app link "$grace_address"
+app_until 'gpu-box\(Grace'
+grace share "$far" "$mac_address" change
+app home
+app_until 'offered=\["Far"\]'
+shot 09-shared-offered
+app watch Far
+app_until 'Far#[^]]+\] photos=1'
+app open Far
+sleep 3
+shot 10-shared-album
+app open Holiday
+app share
+shot 11-share-sheet
+app share-with Grace
+sleep 2
+shot 12-shared-with-grace
+app done
+app devices
+sleep 2
+shot 13-devices
+echo quit >&5 || true
+exec 5>&-
+wait "$grace_pid" 2>/dev/null || true
+grace_pid=""
+sleep 8
+shot 14-devices-one-away
+
+app open Holiday
+app size 720 480
+sleep 1
+shot 15-min-size
+app size 1400 860
+sleep 1
+shot 16-large-size
+app appearance light
+sleep 1
+shot 17-light-album
+app devices
+sleep 1
+shot 18-light-devices
+app open Holiday
+app photo forest
+sleep 1
+shot 19-light-photo
+app back
+app appearance dark
+sleep 1
+shot 20-dark-album
+app devices
+sleep 1
+shot 21-dark-devices
+app open Holiday
+app photo forest
+sleep 1
+shot 22-dark-photo
+app back
 app state
 echo "rehearsal=ok"

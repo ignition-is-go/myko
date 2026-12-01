@@ -23,10 +23,8 @@ extension Image {
 enum Platform {
     #if os(macOS)
     static let cast = NodeCast.desktop
-    static let nodeKind = "desktop"
     #else
     static let cast = NodeCast.phone
-    static let nodeKind = "phone"
     #endif
 
     /// The Nearby list's empty state.
@@ -38,12 +36,34 @@ enum Platform {
         #endif
     }
 
-    /// What a person calls this device: "Mac", "iPad" or "phone".
+    /// What a person calls this device: "Mac", "iPad" or "iPhone".
     static var deviceWord: String {
         #if os(macOS)
         return "Mac"
         #else
-        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "phone"
+        return UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        #endif
+    }
+
+    static var deviceSymbol: String { symbol(model: deviceWord) }
+
+    /// An SF Symbol for what a device says it runs on, such as "iPad" or "Macmini9,1".
+    static func symbol(model: String?) -> String {
+        let model = model?.lowercased() ?? ""
+        if model.contains("ipad") { return "ipad" }
+        if model.contains("iphone") { return "iphone" }
+        if model.contains("macmini") || model.contains("mac mini") { return "macmini" }
+        if model.contains("macbook") { return "laptopcomputer" }
+        if model.contains("mac") || model.contains("imac") { return "desktopcomputer" }
+        return "display"
+    }
+
+    /// The grid's smallest thumbnail: larger where there is a pointer and room.
+    static var thumbnailMinimum: CGFloat {
+        #if os(macOS)
+        return 150
+        #else
+        return UIDevice.current.userInterfaceIdiom == .pad ? 160 : 100
         #endif
     }
 
@@ -61,13 +81,13 @@ enum Platform {
         #endif
     }
 
-    /// The name other nodes see for this device until PHOTOS_LABEL overrides it: the Mac's computer name, or the
-    /// phone's model.
+    /// The name other devices see for this one until PHOTOS_LABEL overrides it: the Mac's computer name, or the
+    /// name the iPhone or iPad gives itself.
     static var defaultLabel: String {
         #if os(macOS)
         return Host.current().localizedName ?? model
         #else
-        return model
+        return UIDevice.current.name
         #endif
     }
 

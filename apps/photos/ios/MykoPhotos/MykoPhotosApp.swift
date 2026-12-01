@@ -9,10 +9,10 @@ struct MykoPhotosApp: App {
 
     var body: some Scene {
         WindowGroup {
-            AlbumsView()
+            RootView()
                 .environmentObject(store)
                 #if os(macOS)
-                .frame(minWidth: 560, minHeight: 480)
+                .frame(minWidth: 720, minHeight: 480)
                 .onAppear {
                     quit.store = store
                     Rehearsal.start(store)
@@ -20,8 +20,17 @@ struct MykoPhotosApp: App {
                 #endif
         }
         #if os(macOS)
-        .defaultSize(width: 900, height: 720)
+        .defaultSize(width: 1100, height: 760)
         #endif
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Album") { store.namingAlbum = true }
+                    .keyboardShortcut("n")
+                Button("Add Photos…") { store.choosingFiles = true }
+                    .keyboardShortcut("o")
+                    .disabled(!store.albumIsOpen)
+            }
+        }
     }
 }
 

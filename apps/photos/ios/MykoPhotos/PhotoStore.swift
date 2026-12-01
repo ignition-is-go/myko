@@ -72,7 +72,15 @@ final class PhotoStore: ObservableObject {
     /// This node's address line for another node's `link`; empty until the node has opened.
     @Published private(set) var address = ""
     @Published private(set) var nearby: [NearbyView] = []
-    @Published var path: [Route] = []
+    @Published var selection: Selection?
+    /// Photos opened above the selected album's grid, by id.
+    @Published var photoPath: [String] = []
+    @Published var welcome: WelcomePresentation = .whenNeeded
+    @Published var sharing = false
+    /// Set by the New Album command or button; the screen that shows the name field clears it.
+    @Published var namingAlbum = false
+    /// Set by the Add Photos command; the open album shows its file dialog and clears it.
+    @Published var choosingFiles = false
 
     let paths = NodePaths.fromEnvironment()
     private var polling: Task<Void, Never>?
@@ -283,6 +291,31 @@ final class PhotoStore: ObservableObject {
         }
     }
 
+    /// One linked device per other person, by that person's name: sharing names a person, not a device.
+    var people: [(name: String, peer: PeerView)] {
+        var seen = Set<String>()
+        return otherPrincipals.compactMap { peer in
+            guard case .other(let name) = peer.whose, seen.insert(name).inserted else { return nil }
+            return (name, peer)
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// The welcome screen shows while the device is nobody's, until the person closes it.
+    var showsWelcome: Bool {
+        guard let snapshot, snapshot.me == nil else { return false }
+        return welcome == .whenNeeded
+    }
+
+    var albumIsOpen: Bool {
+        if case .album = selection { return true }
+        return false
+    }
+
+    func albumNamed(_ title: String) -> AlbumView? {
+        snapshot?.albums.first { $0.title == title }
+    }
+
     /// Albums other principals shared with this phone's principal that it does not hold yet.
     var offeredNotHeld: [OfferedView] {
         let held = Set(snapshot?.albums.map(\.id) ?? [])
@@ -298,8 +331,14 @@ final class PhotoStore: ObservableObject {
     }
 }
 
-/// A screen the app's navigation stack can show above the album list.
-enum Route: Hashable {
+/// What the sidebar has selected: an album, by id, or the devices screen.
+enum Selection: Hashable {
     case album(String)
-    case peers
+    case devices
+}
+
+/// Whether the welcome screen shows while the device is nobody's; the person may close it and come back.
+enum WelcomePresentation {
+    case whenNeeded
+    case closed
 }

@@ -33,9 +33,33 @@ final class PhoneNodeUITests: XCTestCase {
         waitForExpectations(timeout: timeout)
     }
 
-    private func waitForStatus(_ app: XCUIApplication, containing text: String, timeout: TimeInterval) {
-        let status = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
-        XCTAssertTrue(status.waitForExistence(timeout: timeout), "the status should say \(text)")
+    private var isPhone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
+    /// Back to the album list: on iPhone a stack pops; on iPad the list stays beside what is open.
+    private func backToList(_ app: XCUIApplication, levels: Int = 1) {
+        let pops = isPhone ? levels : levels - 1
+        for _ in 0..<max(pops, 0) { app.navigationBars.buttons.element(boundBy: 0).tap() }
+    }
+
+    private func closeWelcome(_ app: XCUIApplication) {
+        let later = app.buttons["welcome-later"].firstMatch
+        XCTAssertTrue(later.waitForExistence(timeout: 20))
+        later.tap()
+    }
+
+    private func openAdvanced(_ app: XCUIApplication) {
+        guard !app.textFields["address-field"].exists else { return }
+        let advanced = app.buttons["advanced"].firstMatch
+        if !advanced.waitForExistence(timeout: 5) { app.swipeUp() }
+        advanced.tap()
+        XCTAssertTrue(app.textFields["address-field"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    private func addMenu(_ app: XCUIApplication, _ item: String) {
+        app.buttons["add-menu"].firstMatch.tap()
+        let button = app.buttons[item].firstMatch
+        XCTAssertTrue(button.waitForExistence(timeout: 10), "the add menu offers \(item)")
+        button.tap()
     }
 
     private func newAlbum(_ app: XCUIApplication, _ name: String) -> XCUIElement {
@@ -61,30 +85,32 @@ final class PhoneNodeUITests: XCTestCase {
 
         XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
         XCTAssertTrue(
-            app.staticTexts["me-explainer"].firstMatch.waitForExistence(timeout: 20),
-            "a new phone acts for nobody and says so"
+            app.buttons["me-new"].firstMatch.waitForExistence(timeout: 20),
+            "a new phone acts for nobody and asks whose it is"
         )
         let joinLaptop = app.buttons["me-join-laptop"].firstMatch
         XCTAssertTrue(joinLaptop.waitForExistence(timeout: 20), "the laptop that started here is offered unlinked")
-        shoot(app, "01-launched")
+        shoot(app, "01-welcome-choices")
 
+        closeWelcome(app)
+        shoot(app, "01b-empty-library")
         app.buttons["peers"].firstMatch.tap()
+        openAdvanced(app)
         let linkTV = app.buttons["link-tv"].firstMatch
         XCTAssertTrue(linkTV.waitForExistence(timeout: 20), "tv.peer names a node that is gone")
         linkTV.tap()
         // NOTE(ts): the list builds rows only as they scroll into view, and the tv's row sits below the fold.
-        app.swipeUp()
         let neverReached = app.staticTexts["contact-tv"].firstMatch
         XCTAssertTrue(neverReached.waitForExistence(timeout: 20), "a linked node that never answered says so")
-        XCTAssertEqual(neverReached.label, "never reached")
-        XCTAssertEqual(app.staticTexts["reach-tv"].firstMatch.label, "away")
+        XCTAssertEqual(neverReached.label, "Never connected")
+        XCTAssertEqual(app.staticTexts["reach-tv"].firstMatch.label, "Away")
         shoot(app, "02a-stale-peer-never-reached")
         let link = app.buttons["link-laptop"].firstMatch
         XCTAssertTrue(link.waitForExistence(timeout: 20), "laptop.peer should be listed")
         shoot(app, "02-peers-before-link")
         link.tap()
-        XCTAssertTrue(app.buttons["unlink-laptop"].firstMatch.waitForExistence(timeout: 20))
         let whose = app.staticTexts["whose-laptop"].firstMatch
+        XCTAssertTrue(whose.waitForExistence(timeout: 20))
         expectation(for: NSPredicate(format: "label CONTAINS 'Ada'"), evaluatedWith: whose)
         waitForExpectations(timeout: 30)
         XCTAssertFalse(
@@ -92,12 +118,13 @@ final class PhoneNodeUITests: XCTestCase {
             "a node of another principal is not told what the laptop runs on"
         )
         shoot(app, "03-linked-laptop")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        backToList(app)
 
         XCTAssertFalse(app.buttons["album-Holiday"].exists, "a link alone lists nothing")
+        app.buttons["open-welcome"].firstMatch.tap()
         let join = app.buttons["me-join-laptop"].firstMatch
         XCTAssertTrue(join.waitForExistence(timeout: 20), "the phone offers the linked laptop")
-        expectation(for: NSPredicate(format: "label == 'The same person as laptop'"), evaluatedWith: join)
+        expectation(for: NSPredicate(format: "label CONTAINS 'laptop' AND label CONTAINS \"Ada's\""), evaluatedWith: join)
         waitForExpectations(timeout: 20)
         XCTAssertFalse(app.buttons["me-join-tv"].exists, "a linked node that is away is not offered")
         shoot(app, "03a-whose-offers")
@@ -120,7 +147,7 @@ final class PhoneNodeUITests: XCTestCase {
         let me = app.staticTexts["me-name"].firstMatch
         XCTAssertTrue(me.waitForExistence(timeout: 60), "saying yes makes the phone Ada's")
         XCTAssertTrue(me.label.hasPrefix("Ada"), "the phone acts for the laptop's person: \(me.label)")
-        XCTAssertFalse(app.staticTexts["me-explainer"].exists)
+        XCTAssertFalse(app.buttons["me-new"].exists, "the welcome screen closes once the phone is someone's")
         XCTAssertFalse(app.staticTexts["join-state"].exists, "nothing still says the phone is waiting")
         XCTAssertFalse(
             app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'asked'")).firstMatch.exists,
@@ -132,24 +159,29 @@ final class PhoneNodeUITests: XCTestCase {
         let watch = app.buttons["watch-Holiday"].firstMatch
         XCTAssertTrue(watch.waitForExistence(timeout: 20), "a listed album is kept only when the phone chooses")
         XCTAssertTrue(
-            holiday.label.contains("Yours · not kept on this device yet"),
-            "a listed album says whose it is and that its photos are not here: \(holiday.label)"
+            holiday.label.contains("Not on this"),
+            "a listed album says its photos are not here: \(holiday.label)"
         )
         shoot(app, "04-joined-album-listed")
 
         app.buttons["peers"].firstMatch.tap()
         let machine = app.staticTexts["machine-laptop"].firstMatch
         XCTAssertTrue(machine.waitForExistence(timeout: 30), "a device of the same person describes itself")
-        XCTAssertTrue(machine.label.hasSuffix("cached"), "the laptop says how much it keeps: \(machine.label)")
-        XCTAssertEqual(app.staticTexts["whose-laptop"].firstMatch.label, "yours")
-        shoot(app, "04b-laptop-is-mine")
-        app.swipeUp()
+        XCTAssertTrue(machine.label.hasSuffix("Keeps what you download"),
+                      "the laptop says how much it keeps: \(machine.label)")
+        XCTAssertEqual(app.staticTexts["whose-laptop"].firstMatch.label, "Yours")
+        shoot(app, "04b-devices-laptop-is-mine")
         app.buttons["unlink-tv"].firstMatch.tap()
+        openAdvanced(app)
         XCTAssertTrue(app.buttons["link-tv"].firstMatch.waitForExistence(timeout: 20), "one tap unlinks a stale peer")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        shoot(app, "04d-devices-advanced")
+        app.buttons["developer"].firstMatch.tap()
+        app.swipeUp()
+        shoot(app, "04e-devices-developer")
+        backToList(app)
 
         watch.tap()
-        expectation(for: NSPredicate(format: "label CONTAINS 'Yours · 1 photo on this device'"), evaluatedWith: holiday)
+        expectation(for: NSPredicate(format: "label CONTAINS '1 photo'"), evaluatedWith: holiday)
         waitForExpectations(timeout: 60)
         shoot(app, "04c-joined-album-kept")
         holiday.tap()
@@ -175,12 +207,13 @@ final class PhoneNodeUITests: XCTestCase {
             "the laptop should receive the phone's caption with nothing shared"
         )
         shoot(app, "06b-laptop-received-phone-caption")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        backToList(app, levels: 2)
 
         newAlbum(app, "Phone shots").tap()
-        XCTAssertTrue(app.buttons["pick-photo"].firstMatch.waitForExistence(timeout: 10), "the photo picker button")
-        app.buttons["add-sample"].firstMatch.tap()
+        shoot(app, "07a-empty-album")
+        addMenu(app, "add-sample")
+        addMenu(app, "add-sample")
+        addMenu(app, "add-sample")
         let phonePhoto = app.buttons["photo-sample-1-dunes"].firstMatch
         XCTAssertTrue(phonePhoto.waitForExistence(timeout: 20))
         // NOTE(ts): the phone is the only node offering work on its own album, so it makes the thumbnail itself.
@@ -208,11 +241,13 @@ final class PhoneNodeUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["PHOTOS_MESH_DIR"] = meshDir
         app.launch()
-        XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
+        // NOTE(ts): an earlier test may already have made this phone someone's, so the welcome is optional here.
+        if app.buttons["welcome-later"].firstMatch.waitForExistence(timeout: 20) { closeWelcome(app) }
+        XCTAssertTrue(app.buttons["new-album"].firstMatch.waitForExistence(timeout: 20))
 
         newAlbum(app, "Picked").tap()
 
-        app.buttons["pick-photo"].firstMatch.tap()
+        addMenu(app, "pick-photo")
         // NOTE(ts): the picker is out of process; its grid cells surface as images in the app's tree.
         let first = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 20), "the picker should list the simulator's sample photos")
@@ -220,7 +255,7 @@ final class PhoneNodeUITests: XCTestCase {
         // NOTE(ts): the remote picker's cells report not hittable, so the tap goes to the cell's centre.
         first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let picked = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'photo-picked-'")).firstMatch
-        XCTAssertTrue(picked.waitForExistence(timeout: 30), "the picked photo should join the album")
+        XCTAssertTrue(picked.waitForExistence(timeout: 90), "the picked photo should join the album")
         shoot(app, "11-picked-photo-in-album")
     }
 
@@ -237,13 +272,15 @@ final class PhoneNodeUITests: XCTestCase {
         app.launchEnvironment["PHOTOS_MESH_DIR"] = meshDir
         app.launchEnvironment["PHOTOS_PICK_FILE"] = file.path
         app.launch()
-        XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
+        // NOTE(ts): an earlier test may already have made this phone someone's, so the welcome is optional here.
+        if app.buttons["welcome-later"].firstMatch.waitForExistence(timeout: 20) { closeWelcome(app) }
+        XCTAssertTrue(app.buttons["new-album"].firstMatch.waitForExistence(timeout: 20))
 
         newAlbum(app, "HEIC").tap()
 
-        app.buttons["pick-file"].firstMatch.tap()
+        addMenu(app, "pick-file")
         let picked = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'photo-picked-'")).firstMatch
-        XCTAssertTrue(picked.waitForExistence(timeout: 30), "the converted HEIC should join the album")
+        XCTAssertTrue(picked.waitForExistence(timeout: 90), "the converted HEIC should join the album")
         waitForThumbnail(picked, timeout: 60)
         shoot(app, "12-heic-photo-with-thumbnail")
     }
@@ -262,18 +299,22 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["node-banner"].firstMatch.waitForExistence(timeout: 20))
 
         // NOTE(ts): a share names a person, so the phone says who it is for before anyone shares with it.
-        app.buttons["me-new"].firstMatch.tap()
-        let name = app.alerts.textFields.firstMatch
+        let new = app.buttons["me-new"].firstMatch
+        XCTAssertTrue(new.waitForExistence(timeout: 20))
+        new.tap()
+        let name = app.textFields["me-name-field"].firstMatch
         XCTAssertTrue(name.waitForExistence(timeout: 10))
         name.tap()
         name.typeText("Ada")
-        app.alerts.buttons["Start"].firstMatch.tap()
+        shoot(app, "12a-welcome-new-name")
+        app.buttons["me-start"].firstMatch.tap()
         let me = app.staticTexts["me-name"].firstMatch
         XCTAssertTrue(me.waitForExistence(timeout: 20), "the phone acts for the person it started")
         XCTAssertTrue(me.label.hasPrefix("Ada"), "\(me.label)")
         shoot(app, "12b-phone-started-a-person")
 
         app.buttons["peers"].firstMatch.tap()
+        openAdvanced(app)
         let own = app.staticTexts["own-address"].firstMatch
         expectation(for: NSPredicate(format: "label BEGINSWITH 'myko1:'"), evaluatedWith: own)
         waitForExpectations(timeout: 20)
@@ -290,21 +331,21 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertTrue(reply.label.hasPrefix("linked "), "link replied: \(reply.label)")
         shoot(app, "13-lan-linked-by-address")
         XCTAssertTrue(
-            app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'unlink-'")).firstMatch
+            app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'whose-'")).firstMatch
                 .waitForExistence(timeout: 20),
-            "the pasted node is listed as linked"
+            "the pasted node is listed as connected"
         )
         // NOTE(ts): the build host also runs a real node called home-box, so Nearby may rightly list one by that
         // name; the phone crate's test proves a linked node leaves Nearby.
         shoot(app, "13a-linked-not-nearby")
         // NOTE(ts): the script reads the phone's address from this file and shares Far with it.
         try phoneAddress.write(to: lan.appendingPathComponent("phone-address"), atomically: true, encoding: .utf8)
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        backToList(app)
 
         let watch = app.buttons["watch-Far"].firstMatch
         XCTAssertTrue(watch.waitForExistence(timeout: 90), "the lan node's shared album should be offered")
         XCTAssertTrue(
-            app.staticTexts["from Grace"].firstMatch.exists,
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'Shared by Grace'")).firstMatch.exists,
             "the offer names the person who shared, not a node"
         )
         shoot(app, "13b-offered-by-a-friend")
@@ -316,15 +357,25 @@ final class PhoneNodeUITests: XCTestCase {
         XCTAssertTrue(farPhoto.waitForExistence(timeout: 60))
         waitForThumbnail(farPhoto, timeout: 60)
         shoot(app, "14-lan-album-on-phone")
-        app.navigationBars.buttons.element(boundBy: 0).tap()
+        backToList(app)
+        shoot(app, "14b-list-shared-and-mine")
 
         newAlbum(app, "Near").tap()
-        app.buttons["add-sample"].firstMatch.tap()
+        addMenu(app, "add-sample")
         XCTAssertTrue(app.buttons["photo-sample-1-dunes"].firstMatch.waitForExistence(timeout: 20))
-        let share = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'share-'")).firstMatch
-        XCTAssertTrue(share.waitForExistence(timeout: 10), "the album offers to share with the linked lan node")
+        let shareButton = app.buttons["album-share-button"].firstMatch
+        XCTAssertTrue(shareButton.waitForExistence(timeout: 20), "the album offers to share with Grace")
+        shareButton.tap()
+        let share = app.buttons["share-Grace"].firstMatch
+        XCTAssertTrue(share.waitForExistence(timeout: 10), "the share sheet lists the person, not a device")
+        shoot(app, "14c-share-sheet")
         share.tap()
-        waitForStatus(app, containing: "shared", timeout: 20)
+        XCTAssertTrue(
+            app.descendants(matching: .any)["shared-Grace"].firstMatch.waitForExistence(timeout: 20),
+            "the sheet says the album is shared"
+        )
+        shoot(app, "14d-shared-with-grace")
+        app.buttons["Done"].firstMatch.tap()
         try Data().write(to: lan.appendingPathComponent("phone-shared"))
         XCTAssertTrue(
             waitForFile(lan.appendingPathComponent("lan-has-phone-photo"), timeout: 180),
