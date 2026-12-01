@@ -8,6 +8,7 @@ pub mod identity;
 pub mod oauth;
 pub mod public_access;
 pub mod scopes;
+mod service_clients;
 use std::{
     fmt,
     sync::{
@@ -25,6 +26,7 @@ pub use scopes::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use service_clients::ServiceClients;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrincipalKind {
