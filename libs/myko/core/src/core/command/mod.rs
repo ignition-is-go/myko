@@ -1,6 +1,7 @@
 //! Command types and registration.
 
 mod handler;
+mod partition;
 mod registration;
 mod request;
 mod traits;

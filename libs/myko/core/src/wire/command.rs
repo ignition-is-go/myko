@@ -35,12 +35,25 @@ pub struct WrappedCommand {
     pub command_id: String,
 }
 
+/// One partition's execution outcome when a fan-out command partially fails.
+/// A failed partition may itself have applied writes; no rollback is implied.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PartitionCommandOutcome {
+    pub partition: Option<String>,
+    pub ids: Vec<String>,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandError {
     pub tx: String,
     pub command_id: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partition_outcomes: Vec<PartitionCommandOutcome>,
 }
 
 impl CommandError {
@@ -53,6 +66,7 @@ impl CommandError {
             tx: tx.into(),
             command_id: command_id.into(),
             message: message.into(),
+            partition_outcomes: Vec::new(),
         }
     }
 }
@@ -120,5 +134,27 @@ pub fn encode_command_message<C: CommandId + Serialize>(
             ciborium::ser::into_writer(&message, &mut bytes).map_err(|e| e.to_string())?;
             Ok(EncodedCommandMessage::Cbor(bytes))
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::CommandError;
+
+    #[test]
+    fn ordinary_errors_keep_their_wire_shape_and_accept_old_payloads() {
+        let payload = serde_json::json!({"tx": "tx", "commandId": "Command", "message": "denied"});
+        let error: CommandError = serde_json::from_value(payload.clone()).expect("legacy payload");
+        assert!(error.partition_outcomes.is_empty());
+        assert_eq!(
+            serde_json::to_value(error).expect("serialize error"),
+            payload
+        );
+        assert_eq!(
+            serde_json::to_value(CommandError::new("tx", "Command", "denied"))
+                .expect("serialize constructor"),
+            payload
+        );
     }
 }

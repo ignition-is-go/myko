@@ -175,6 +175,10 @@ pub fn generate_setter_commands(entity_name: &str, setters: &[SetterField]) -> T
                         self,
                         ctx: #krate::prelude::CommandContext,
                     ) -> Result<(), #krate::prelude::CommandError> {
+                        let ctx = ctx.context_for_id(
+                            <#entity_ident as #krate::prelude::Eventable>::ENTITY_NAME_STATIC,
+                            &self.id.clone().into(),
+                        )?;
                         let report = #get_by_id_ident { id: self.id.clone() };
                         let entity = ctx.exec_report(report)?.ok_or_else(|| {
                             #krate::prelude::CommandError::new(
