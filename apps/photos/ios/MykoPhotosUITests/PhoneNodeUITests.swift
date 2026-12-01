@@ -285,6 +285,58 @@ final class PhoneNodeUITests: XCTestCase {
         shoot(app, "12-heic-photo-with-thumbnail")
     }
 
+    /// A camera-sized photo shows sharp in the grid and at full size in the detail view.
+    /// NOTE(ts): named to run after the federation test, which needs a phone that has made nothing yet.
+    func testSharpPhotoInGridAndAtFullSizeInDetail() throws {
+        let meshDir = try XCTUnwrap(env["PHOTOS_MESH_DIR"], "run through test-sim.sh, which sets PHOTOS_MESH_DIR")
+        let pickDir = try XCTUnwrap(env["PHOTOS_PICK_DIR"], "run through test-sim.sh, which sets PHOTOS_PICK_DIR")
+        let file = URL(fileURLWithPath: pickDir).appendingPathComponent("camera.jpg")
+        try cameraSizedJPEG().write(to: file)
+
+        let app = XCUIApplication()
+        app.launchEnvironment["PHOTOS_MESH_DIR"] = meshDir
+        app.launchEnvironment["PHOTOS_PICK_FILE"] = file.path
+        app.launch()
+        if app.buttons["welcome-later"].firstMatch.waitForExistence(timeout: 20) { closeWelcome(app) }
+        XCTAssertTrue(app.buttons["new-album"].firstMatch.waitForExistence(timeout: 20))
+
+        newAlbum(app, "Sharp").tap()
+        addMenu(app, "pick-file")
+        let picked = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'photo-picked-'")).firstMatch
+        XCTAssertTrue(picked.waitForExistence(timeout: 90), "the camera-sized photo should join the album")
+        waitForThumbnail(picked, timeout: 120)
+        shoot(app, "13-sharp-grid")
+        picked.tap()
+        XCTAssertTrue(app.images["photo-full-size"].firstMatch.waitForExistence(timeout: 60),
+                      "the detail view shows the original once it is decoded")
+        shoot(app, "14-sharp-detail")
+    }
+
+    /// A 4032 x 3024 JPEG, as a 12 MP camera takes, with detail fine enough that upscaling shows as blur.
+    private func cameraSizedJPEG() throws -> Data {
+        let size = CGSize(width: 4032, height: 3024)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            let colors = [UIColor.systemTeal.cgColor, UIColor.systemIndigo.cgColor] as CFArray
+            let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: nil)!
+            context.cgContext.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: size.width, y: size.height),
+                                                 options: [])
+            UIColor.white.setStroke()
+            for x in stride(from: 0, to: size.width, by: 24) {
+                context.cgContext.stroke(CGRect(x: x, y: 0, width: 2, height: size.height / 3))
+            }
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 56, weight: .semibold), .foregroundColor: UIColor.white,
+            ]
+            for row in 0..<16 {
+                ("Myko Photos full size 4032 x 3024, line \(row)" as NSString)
+                    .draw(at: CGPoint(x: 120, y: size.height / 3 + 40 + CGFloat(row) * 80), withAttributes: attributes)
+            }
+        }
+        return try XCTUnwrap(image.jpegData(compressionQuality: 0.9))
+    }
+
     /// Lan mode with no shared folder: the phone links a friend's Mac-native `--network lan` node by its pasted
     /// address. Each acts for a different person, so each album crosses by a share that names the other person.
     func testPhoneLinksLanNodeByPastedAddress() throws {

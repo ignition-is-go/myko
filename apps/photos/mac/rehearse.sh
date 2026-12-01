@@ -68,6 +68,8 @@ rm -rf "$scratch"
 mkdir -p "$scratch/mesh" "$scratch/shots"
 : >"$drive"
 cp "$samples/sample-3-forest.png" "$scratch/forest.png"
+# NOTE(ts): the samples are 120 x 90; a camera-sized photo shows whether the grid and the detail view are sharp.
+sips -z 3024 4032 "$photos_dir/photos/picsum-10.jpg" --out "$scratch/camera.jpg" >/dev/null
 
 PHOTOS_MESH_DIR="$scratch/mesh" PHOTOS_DRIVE="$drive" PHOTOS_SHOT_DIR="$scratch/shots" PHOTOS_LABEL="Rehearsal Mac" PHOTOS_NETWORK="$network" \
     "$app/Contents/MacOS/Myko Photos" >"$root/app.log" 2>&1 &
@@ -263,6 +265,17 @@ shot 15-min-size
 app size 1400 860
 sleep 1
 shot 16-large-size
+app album Sharp
+app_until 'Sharp#'
+app open Sharp
+app files "$scratch/camera.jpg"
+app_until 'Sharp#[^]]+\] photos=1 thumbs=1'
+sleep 1
+shot 16b-sharp-grid
+app photo camera
+sleep 4
+shot 16c-sharp-detail
+app back
 app appearance light
 sleep 1
 shot 17-light-album
