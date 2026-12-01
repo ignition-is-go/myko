@@ -265,7 +265,7 @@ async fn public_documents_answer_get_without_credentials() -> TestResult {
 }
 
 #[test]
-fn public_documents_reject_reserved_invalid_and_duplicate_paths() {
+fn public_documents_reject_invalid_and_duplicate_paths() {
     use myko_auth::PublicDocumentError;
     let provider = || MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy));
     for (path, expected) in [
@@ -276,11 +276,6 @@ fn public_documents_reject_reserved_invalid_and_duplicate_paths() {
         ("", PublicDocumentError::InvalidPath(String::new())),
         ("a/../b", PublicDocumentError::InvalidPath("a/../b".into())),
         ("a?b", PublicDocumentError::InvalidPath("a?b".into())),
-        ("mcp", PublicDocumentError::Reserved("mcp".into())),
-        (
-            "oauth/token",
-            PublicDocumentError::Reserved("oauth/token".into()),
-        ),
     ] {
         assert_eq!(
             provider().with_public_document(path, json!({})).err(),
@@ -295,6 +290,41 @@ fn public_documents_reject_reserved_invalid_and_duplicate_paths() {
         Some(PublicDocumentError::Duplicate("a".into()))
     );
 }
+#[tokio::test]
+async fn a_public_document_at_the_configured_mcp_path_stops_the_server_starting() -> TestResult {
+    let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy))
+        .with_public_document("tools", json!({}))?;
+    let server = MykoServer::builder()
+        .with_mcp_path("/myko/tools")
+        .with_bind_addr("127.0.0.1:0".parse()?)
+        .with_auth_provider(Arc::new(provider))
+        .build();
+    let error = timeout(Duration::from_secs(5), server.run_ws_loop())
+        .await?
+        .err()
+        .ok_or("the server started")?;
+    assert!(error.to_string().contains("/myko/tools"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_public_document_named_mcp_is_allowed_when_mcp_lives_elsewhere() -> TestResult {
+    let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy))
+        .with_public_document("mcp", json!({"ok": true}))?;
+    let server = MykoServer::builder()
+        .with_mcp_path("/mcp")
+        .with_bind_addr("127.0.0.1:0".parse()?)
+        .with_auth_provider(Arc::new(provider))
+        .build();
+    assert!(
+        timeout(Duration::from_millis(200), server.run_ws_loop())
+            .await
+            .is_err(),
+        "the server kept running"
+    );
+    Ok(())
+}
+
 async fn connect(f: &Fixture) -> TestResult<Socket> {
     Ok(
         tokio_tungstenite::connect_async(format!("ws://{}/myko", f.addr))

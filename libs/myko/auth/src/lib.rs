@@ -230,8 +230,6 @@ pub struct MykoAuthProvider {
 pub enum PublicDocumentError {
     /// The path is not a relative path of plain segments without a query or fragment.
     InvalidPath(String),
-    /// The path is `mcp` or starts with `oauth`, which Myko serves itself.
-    Reserved(String),
     /// Another public document already uses the path.
     Duplicate(String),
 }
@@ -241,7 +239,6 @@ impl fmt::Display for PublicDocumentError {
             Self::InvalidPath(path) => {
                 write!(f, "public document path {path:?} is not a relative path")
             }
-            Self::Reserved(path) => write!(f, "public document path {path:?} is reserved by Myko"),
             Self::Duplicate(path) => write!(f, "public document path {path:?} is already used"),
         }
     }
@@ -269,8 +266,9 @@ impl MykoAuthProvider {
     /// Use it for discovery documents a client reads before it can sign in.
     /// # Errors
     /// Rejects a path that is absolute, empty, has empty, `.` or `..`
-    /// segments, carries a query or fragment, is `mcp` or starts with
-    /// `oauth`, or is already registered.
+    /// segments, carries a query or fragment, or is already registered. The
+    /// server refuses to start when a document resolves to its MCP endpoint
+    /// or an OAuth endpoint.
     pub fn with_public_document(
         mut self,
         path: impl Into<String>,
@@ -285,9 +283,6 @@ impl MykoAuthProvider {
         {
             return Err(PublicDocumentError::InvalidPath(path));
         }
-        if path == "mcp" || path.starts_with("mcp/") || path.starts_with("oauth") {
-            return Err(PublicDocumentError::Reserved(path));
-        }
         if self.public_documents.contains_key(&path) {
             return Err(PublicDocumentError::Duplicate(path));
         }
@@ -299,6 +294,11 @@ impl MykoAuthProvider {
     #[must_use]
     pub fn public_document(&self, path: &str) -> Option<&Value> {
         self.public_documents.get(path)
+    }
+
+    /// The relative paths of every registered public document.
+    pub fn public_document_paths(&self) -> impl Iterator<Item = &str> {
+        self.public_documents.keys().map(String::as_str)
     }
     /// Require authenticated MCP admission and advertise its OAuth resource.
     /// Anonymous Myko WebSocket operations retain their configured policy.

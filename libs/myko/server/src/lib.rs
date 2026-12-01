@@ -1015,6 +1015,18 @@ impl MykoServer {
                 "WebSocket and MCP paths must differ",
             ));
         }
+        if let Some(provider) = &self.auth_provider {
+            let prefix = self.websocket_path.trim_end_matches('/');
+            for name in provider.public_document_paths() {
+                let path = format!("{prefix}/{name}");
+                if path == self.mcp_path || crate::oauth_http::handles(provider, &path) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("public document {path:?} collides with an endpoint Myko serves"),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
