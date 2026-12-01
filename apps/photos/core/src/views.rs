@@ -11,7 +11,8 @@ use myko::{
 };
 
 use crate::{
-    Album, AlbumId, Favorite, InAlbum, OriginalChunk, OriginalPiece, Photo, PhotoId, Thumbnail,
+    Album, AlbumId, Favorite, InAlbum, OriginalChunk, OriginalPiece, Photo, PhotoId,
+    THUMBNAIL_FITS, Thumbnail,
 };
 
 type EdgeKey = (Arc<str>, Arc<str>);
@@ -244,7 +245,7 @@ impl ViewHandler for OriginalParts {
     }
 }
 
-/// A photo in an album that has no thumbnail. `id` is `album/photo`.
+/// A photo in an album with no thumbnail, or one made for a smaller bound than [`THUMBNAIL_FITS`]. `id` is `album/photo`.
 #[myko_view_item]
 #[derive(Eq)]
 pub struct MissingThumbnail {
@@ -266,7 +267,7 @@ impl WorkRow for MissingThumbnail {
     }
 }
 
-/// Every photo in an album that has no thumbnail: the work list of [`MakeThumbnail`].
+/// Every photo in an album whose thumbnail is missing or too small: the work list of [`MakeThumbnail`].
 #[myko_view(MissingThumbnail)]
 #[derive(PartialEq, Eq)]
 pub struct ThumbnailsMissing {}
@@ -282,7 +283,11 @@ impl ViewHandler for ThumbnailsMissing {
                     |(_, photo): &EdgeKey, _| Arc::clone(photo),
                     |thumbnail: &Arc<str>, _| Arc::clone(thumbnail),
                 )
-                .map_joined_values(|_, _, thumbnails| thumbnails.is_empty())
+                .map_joined_values(|_, _, thumbnails| {
+                    thumbnails
+                        .iter()
+                        .all(|(_, thumbnail)| thumbnail.fits < THUMBNAIL_FITS)
+                })
                 .select(|missing| *missing)
                 .map_entries(|(album, photo), _| {
                     let id = Arc::<str>::from(format!("{album}/{photo}"));

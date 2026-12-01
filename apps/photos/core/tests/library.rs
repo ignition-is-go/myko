@@ -14,8 +14,8 @@ use myko_federation::{
 use myko_photos_core::{
     AddPhoto, AlbumId, CHUNK_BYTES, CHUNKS_PER_COMMAND, CreateAlbum, Favorite, InAlbum,
     OriginalParts, OriginalsComplete, Photo, PhotoId, PhotosInAlbum, PhotosWithAlbums,
-    PlaceInAlbum, RecordThumbnail, SetCaption, SetFavorite, Thumbnail, ThumbnailId, ThumbnailOf,
-    ThumbnailsMissing, fake_image,
+    PlaceInAlbum, RecordThumbnail, SetCaption, SetFavorite, THUMBNAIL_FITS, Thumbnail, ThumbnailId,
+    ThumbnailOf, ThumbnailsMissing, fake_image,
 };
 
 type TestResult = Result<(), String>;
@@ -371,10 +371,56 @@ fn recording_a_thumbnail_takes_the_photo_off_the_work_list() -> TestResult {
         RecordThumbnail {
             photo: PhotoId::from("beach"),
             bytes: vec![1],
+            fits: THUMBNAIL_FITS,
         },
     )?;
     eventually("beach left the list", || missing.snapshot().len() == 1)?;
     assert_eq!(sorted_keys(missing.snapshot()), ["summer/dunes"]);
+    Ok(())
+}
+
+#[test]
+fn a_thumbnail_made_for_a_smaller_bound_stays_on_the_work_list_until_remade() -> TestResult {
+    let host = host()?;
+    create_album(&host, "summer")?;
+    add_photo(&host, "summer", "beach", 10)?;
+    let missing = host.watch_view(&ThumbnailsMissing {})?;
+    let record = |fits| {
+        run(
+            &host,
+            RecordThumbnail {
+                photo: PhotoId::from("beach"),
+                bytes: vec![1],
+                fits,
+            },
+        )
+    };
+    record(160)?;
+    let saved = |fits| {
+        host.node()
+            .entity::<Thumbnail>(&ThumbnailId::from("beach"))
+            .ok()
+            .flatten()
+            .is_some_and(|thumbnail| thumbnail.fits == fits)
+    };
+    eventually("the small thumbnail is saved", || saved(160))?;
+    assert_eq!(
+        sorted_keys(missing.snapshot()),
+        ["summer/beach"],
+        "a small thumbnail is still work"
+    );
+    record(THUMBNAIL_FITS)?;
+    eventually("the remade thumbnail takes the photo off the list", || {
+        missing.snapshot().is_empty()
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_thumbnail_saved_before_the_bound_was_recorded_reads_as_made_for_none() -> TestResult {
+    let old: Thumbnail = serde_json::from_str(r#"{"id":"beach","hash":"h","bytes":[1]}"#)
+        .map_err(|error| error.to_string())?;
+    assert_eq!(old.fits, 0);
     Ok(())
 }
 
@@ -390,6 +436,7 @@ fn a_second_thumbnail_for_a_photo_converges_to_one() -> TestResult {
             RecordThumbnail {
                 photo: photo.clone(),
                 bytes,
+                fits: THUMBNAIL_FITS,
             },
         )?;
         assert_eq!(saved, ThumbnailId::from("beach"), "the id is the photo's");

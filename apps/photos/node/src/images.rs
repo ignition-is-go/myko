@@ -3,9 +3,8 @@
 use std::io::Cursor;
 
 use image::{DynamicImage, ImageReader, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use myko_photos_core::THUMBNAIL_FITS;
 
-/// Longest side of a saved thumbnail.
-pub const THUMB_PX: u32 = 160;
 const THUMB_QUALITY: u8 = 80;
 
 /// Decodes a JPEG or PNG fully.
@@ -31,13 +30,19 @@ pub fn dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     Ok((image.width(), image.height()))
 }
 
-/// A small JPEG that fits in [`THUMB_PX`] on its longest side.
+/// A JPEG that fits in [`THUMBNAIL_FITS`] on its longest side. An original smaller than that is not enlarged.
 ///
 /// # Errors
 ///
 /// Returns an error if the original does not decode or the thumbnail does not encode.
 pub fn make_thumbnail(original: &[u8]) -> Result<Vec<u8>, String> {
-    let thumb = decode(original)?.thumbnail(THUMB_PX, THUMB_PX).to_rgb8();
+    let thumb = decode(original)?;
+    let thumb = if thumb.width().max(thumb.height()) > THUMBNAIL_FITS {
+        thumb.thumbnail(THUMBNAIL_FITS, THUMBNAIL_FITS)
+    } else {
+        thumb
+    }
+    .to_rgb8();
     let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, THUMB_QUALITY)
         .encode_image(&thumb)
@@ -78,4 +83,25 @@ pub fn half_blocks(bytes: &[u8], cols: u16, rows: u16) -> Result<Vec<Vec<HalfBlo
                 .collect()
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use image::{ImageFormat, RgbImage};
+
+    use super::*;
+
+    fn thumbnail_size(width: u32, height: u32) -> Result<(u32, u32), String> {
+        let mut png = Vec::new();
+        RgbImage::new(width, height)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .map_err(|error| error.to_string())?;
+        dimensions(&make_thumbnail(&png)?)
+    }
+
+    #[test]
+    fn a_large_photo_shrinks_to_the_bound_and_a_small_one_keeps_its_size() {
+        assert_eq!(thumbnail_size(4032, 3024), Ok((THUMBNAIL_FITS, 480)));
+        assert_eq!(thumbnail_size(120, 90), Ok((120, 90)));
+    }
 }

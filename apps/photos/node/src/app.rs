@@ -744,6 +744,15 @@ impl App {
         Ok(open.get(album).map(rows).unwrap_or_default())
     }
 
+    /// A photo's original as this node holds it, or `None` while the photo or any chunk is missing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a view cannot be built.
+    pub fn original(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
+        self.node.original(photo)
+    }
+
     /// Reads albums, photos, thumbnails, held chunks, offers and peers from this node's views.
     ///
     /// # Errors

@@ -14,7 +14,7 @@ use myko_photos::{
     },
     command::{Command, PeerName, PhotoSource},
 };
-use myko_photos_core::{AlbumId, Device, KeepingRole};
+use myko_photos_core::{AlbumId, Device, KeepingRole, PhotoId};
 use myko_photos_harness::{Network, PermissionRole, SlipStanding};
 
 uniffi::setup_scaffolding!();
@@ -644,6 +644,15 @@ impl PhoneNode {
         self.run_command(Command::Whoami)
     }
 
+    /// A photo's original bytes, or `None` until this device holds every chunk of it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is closed or a view cannot be built.
+    pub fn original(&self, photo_id: String) -> Result<Option<Vec<u8>>, PhotosError> {
+        self.with_open(|open| Ok(open.app.original(&PhotoId::from(photo_id))?))
+    }
+
     /// Links a place: a device name with a `.peer` file, a pasted `myko1:` address, or a
     /// [`Self::nearby`] number. The phone then sees what that place shares with it.
     ///
@@ -1022,6 +1031,76 @@ mod tests {
         })
     }
 
+    struct RoundTrip {
+        added: Vec<u8>,
+        original: Option<Vec<u8>>,
+        unknown: Option<Vec<u8>>,
+    }
+
+    /// Adds a photo spanning several chunks and reads its original back, and one for an unknown id.
+    fn original_round_trip() -> Result<RoundTrip, PhotosError> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let phone = PhoneNode::open(
+            NodeCast::Phone,
+            dir.path().join("mesh").display().to_string(),
+            dir.path().join("photos").display().to_string(),
+            NetworkMode::Loopback,
+            "phone".to_owned(),
+            None,
+        )?;
+        phone.run("album new Phone")?;
+        let noisy = image::RgbImage::from_fn(400, 300, |x, y| {
+            let byte = |n: u32| u8::try_from(n.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0);
+            image::Rgb([
+                byte(x ^ y),
+                byte(x.wrapping_add(y)),
+                byte(x.wrapping_mul(y)),
+            ])
+        });
+        let mut bytes = Vec::new();
+        noisy
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .map_err(|error| error.to_string())?;
+        phone.add_photo("noise.png".to_owned(), bytes.clone())?;
+        let id = phone
+            .snapshot()?
+            .albums
+            .iter()
+            .flat_map(|album| &album.photos)
+            .map(|photo| photo.id.clone())
+            .next()
+            .ok_or_else(|| "no photo".to_owned())?;
+        let original = phone.original(id)?;
+        let missing = phone.original("no-such-photo".to_owned())?;
+        phone.close()?;
+        Ok(RoundTrip {
+            added: bytes,
+            original,
+            unknown: missing,
+        })
+    }
+
+    #[test]
+    fn the_original_comes_back_whole_and_an_unknown_photo_has_none() {
+        let seen = original_round_trip();
+        assert!(seen.is_ok(), "{:?}", seen.as_ref().err());
+        if let Ok(seen) = seen {
+            assert!(
+                seen.added.len() > myko_photos_core::CHUNK_BYTES,
+                "the original spans chunks"
+            );
+            assert_eq!(
+                seen.original,
+                Some(seen.added),
+                "the original is the bytes added"
+            );
+            assert_eq!(seen.unknown, None);
+        }
+    }
+
     #[test]
     fn phone_runs_desktop_commands_and_adds_bytes() {
         let seen = scenario();
@@ -1254,7 +1333,7 @@ mod tests {
     /// data is since gone: such an album is served to nobody now, so the copy is made as it was
     /// then, by handing the album's walk across directly.
     fn copied_from_a_gone_node(dir: &std::path::Path) -> Result<String, PhotosError> {
-        use myko_photos_core::{Album, PhotoId};
+        use myko_photos_core::Album;
         let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
         runtime.block_on(async {
             let old = myko_photos_harness::PhotoNode::open(

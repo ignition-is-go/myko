@@ -27,6 +27,12 @@ pub const CHUNK_BYTES: usize = 64 * 1024;
 /// `AddPhoto`.
 pub const CHUNKS_PER_COMMAND: usize = 64;
 
+/// Longest side a thumbnail is made to fit in. A thumbnail made for a smaller bound is made again.
+///
+/// NOTE(ts): the iPad and Mac grids draw square cells of up to about 220 points, cropping a 3:2 photo
+/// to its short side; at 2x that wants about 430 pixels on the short side, which a 640 bound gives.
+pub const THUMBNAIL_FITS: u32 = 640;
+
 #[myko_item(filters = false, deletes = false)]
 pub struct Album {
     pub title: String,
@@ -56,6 +62,9 @@ pub struct OriginalChunk {
 pub struct Thumbnail {
     #[serde(with = "myko::bytes")]
     pub bytes: Vec<u8>,
+    /// The longest side it was made to fit in; 0 for one saved before the bound was recorded.
+    #[serde(default)]
+    pub fits: u32,
 }
 
 /// A photo sits in any number of albums.
@@ -334,6 +343,8 @@ pub struct RecordThumbnail {
     pub photo: PhotoId,
     #[serde(with = "myko::bytes")]
     pub bytes: Vec<u8>,
+    /// The longest side the bytes were made to fit in.
+    pub fits: u32,
 }
 
 impl CommandHandler for RecordThumbnail {
@@ -345,6 +356,7 @@ impl CommandHandler for RecordThumbnail {
         ctx.emit_set(&Thumbnail {
             id: thumbnail.clone(),
             bytes: self.bytes,
+            fits: self.fits,
         })?;
         ctx.connect(&self.photo, &thumbnail, ThumbnailOf)?;
         Ok(thumbnail)

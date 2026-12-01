@@ -40,7 +40,7 @@ pub use myko_node::{
 pub use myko_photos_core as core;
 use myko_photos_core::{
     AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, OriginalParts, OriginalsComplete, Photo,
-    PhotoId, RecordThumbnail,
+    PhotoId, RecordThumbnail, THUMBNAIL_FITS,
 };
 pub use myko_photos_core::{Capacity, Device};
 
@@ -753,6 +753,7 @@ impl PhotoNode {
             .perform_at::<MakeThumbnail, _>(pace, move |photo, _| {
                 Ok(RecordThumbnail {
                     bytes: make(&photo)?,
+                    fits: THUMBNAIL_FITS,
                     photo: photo.id.clone(),
                 })
             })
