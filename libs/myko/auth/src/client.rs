@@ -107,6 +107,14 @@ impl std::fmt::Debug for Provider {
     }
 }
 
+/// The parts of RFC 9728 protected-resource metadata a client relies on.
+#[derive(Deserialize)]
+struct ResourceMetadata {
+    resource: String,
+    #[serde(default)]
+    authorization_servers: Vec<String>,
+}
+
 /// The endpoints a provider advertises, each checked by [`secure_url`].
 pub(crate) struct Endpoints {
     pub(crate) token: TokenUrl,
@@ -160,6 +168,75 @@ impl Provider {
             http: http_client(timeouts.http)?,
             endpoints: Arc::new(OnceCell::new()),
         })
+    }
+
+    /// The authorization server `expected_issuer`, requesting tokens for the
+    /// API of the server at `server_url`, which is learned from the server's
+    /// RFC 9728 protected-resource metadata. A machine client then needs
+    /// only the server's URL, the issuer it trusts, and its credentials.
+    ///
+    /// The metadata is read at `/.well-known/oauth-protected-resource`
+    /// followed by `server_url`'s path, then without the path. Its
+    /// `authorization_servers` must list `expected_issuer` exactly: the
+    /// server is never trusted to choose where a client secret is sent. Its
+    /// `resource` must share `server_url`'s origin (`ws` counts as `http`,
+    /// `wss` as `https`) and becomes the RFC 8707 `resource` target.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unavailable`] for an unusable issuer or server
+    /// URL, metadata that cannot be read, or metadata that fails either check.
+    pub async fn for_resource(
+        server_url: &str,
+        expected_issuer: &str,
+        timeouts: Timeouts,
+    ) -> Result<Self, AuthError> {
+        const METADATA: &str = "/.well-known/oauth-protected-resource";
+        let provider = Self::new(expected_issuer, timeouts)?;
+        secure_transport(server_url)?;
+        let mut server = url::Url::parse(server_url.trim()).map_err(|_| AuthError::Unavailable)?;
+        let scheme = if matches!(server.scheme(), "ws" | "http") {
+            "http"
+        } else {
+            "https"
+        };
+        server
+            .set_scheme(scheme)
+            .map_err(|()| AuthError::Unavailable)?;
+        server.set_query(None);
+        server.set_fragment(None);
+        let path = server.path().trim_end_matches('/').to_owned();
+        let mut candidates = vec![format!("{METADATA}{path}")];
+        if !path.is_empty() {
+            candidates.push(METADATA.to_owned());
+        }
+        let mut metadata = None;
+        for candidate in candidates {
+            let mut url = server.clone();
+            url.set_path(&candidate);
+            let response = provider
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| AuthError::Unavailable)?;
+            if response.status() != reqwest::StatusCode::NOT_FOUND {
+                metadata = Some(read_json(response).await?);
+                break;
+            }
+        }
+        let metadata: ResourceMetadata =
+            serde_json::from_value(metadata.ok_or(AuthError::Unavailable)?)
+                .map_err(|_| AuthError::Unavailable)?;
+        let resource = secure_url(&metadata.resource)?;
+        if !metadata
+            .authorization_servers
+            .iter()
+            .any(|issuer| issuer == provider.issuer())
+            || resource.origin() != server.origin()
+        {
+            return Err(AuthError::Unavailable);
+        }
+        Ok(provider.with_target(TargetResource::Resource(metadata.resource)))
     }
 
     /// The API every token from this provider is requested for, unless a flow

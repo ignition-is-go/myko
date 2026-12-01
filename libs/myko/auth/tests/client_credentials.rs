@@ -237,3 +237,69 @@ async fn reconfigured_clones_do_not_share_tokens() -> Result {
     assert_eq!(form(3, "client_secret").as_deref(), Some("fixture-secret"));
     Ok(())
 }
+
+/// A Myko server's RFC 9728 metadata naming `resource` and `issuers`.
+fn resource_metadata(resource: &str, issuers: &[&str]) -> Reply {
+    Reply::json(&serde_json::json!({
+        "resource": resource,
+        "authorization_servers": issuers,
+    }))
+}
+
+#[tokio::test]
+async fn a_server_url_is_enough_to_request_tokens_for_its_api() -> Result {
+    let authority = FakeAs::start().await?;
+    let server = FakeAs::start().await?;
+    let api = server.issuer.trim_end_matches('/').to_owned();
+    server.script(
+        "/.well-known/oauth-protected-resource",
+        [resource_metadata(&api, &[&authority.issuer])],
+    );
+    authority.script("/token", [Reply::token("machine-token", None, 3600)]);
+    let provider = Provider::for_resource(
+        &format!("{}myko", server.issuer.replace("http://", "ws://")),
+        &authority.issuer,
+        Timeouts::default(),
+    )
+    .await?;
+    assert_eq!(provider.target(), &TargetResource::Resource(api.clone()));
+    let credentials = provider.client_credentials(account()?);
+    assert_eq!(
+        bearer(&credentials).await?.as_deref(),
+        Some("machine-token")
+    );
+    let requests = authority.requests("/token");
+    assert_eq!(requests.first().and_then(|r| r.form("resource")), Some(api));
+    assert_eq!(
+        server
+            .requests("/.well-known/oauth-protected-resource/myko")
+            .len(),
+        1,
+        "the path-specific metadata is tried first"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_cannot_point_a_client_secret_at_another_issuer_or_api() -> Result {
+    let authority = FakeAs::start().await?;
+    let server = FakeAs::start().await?;
+    let api = server.issuer.trim_end_matches('/').to_owned();
+    let hostile = FakeAs::start().await?;
+    for metadata in [
+        resource_metadata(&api, &[&hostile.issuer]),
+        resource_metadata(&api, &[authority.issuer.trim_end_matches('/')]),
+        resource_metadata("https://api.example", &[&authority.issuer]),
+    ] {
+        server.script("/.well-known/oauth-protected-resource", [metadata]);
+        assert_eq!(
+            Provider::for_resource(&server.issuer, &authority.issuer, Timeouts::default())
+                .await
+                .err(),
+            Some(AuthError::Unavailable)
+        );
+    }
+    assert!(authority.requests("/token").is_empty());
+    assert!(hostile.requests("/token").is_empty());
+    Ok(())
+}
