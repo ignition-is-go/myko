@@ -24,10 +24,27 @@ impl StoreKey {
         scopes.sort_unstable();
         scopes.dedup();
         let (param, api) = target.param().unwrap_or_default();
+        Self::digest(
+            [issuer, &client.client_id, param, api]
+                .into_iter()
+                .chain(scopes),
+        )
+    }
+
+    /// The key for the same sign-in kept apart under `scope`, such as the
+    /// server it was made for when several servers share one authorization
+    /// server.
+    #[must_use]
+    pub fn scoped(&self, scope: &str) -> Self {
+        Self::digest([self.as_str(), scope])
+    }
+
+    /// Each part is length-prefixed, so no two part lists hash alike.
+    fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> Self {
         let mut hash = Sha256::new();
-        for part in [issuer, &client.client_id, param, api, &scopes.join(" ")] {
+        for part in parts {
+            hash.update(u64::try_from(part.len()).unwrap_or(u64::MAX).to_be_bytes());
             hash.update(part.as_bytes());
-            hash.update([0]);
         }
         let mut hex = String::with_capacity(64);
         for byte in hash.finalize() {

@@ -362,6 +362,32 @@ async fn concurrent_callers_share_one_refresh() -> Result {
 }
 
 #[tokio::test]
+async fn sign_ins_with_different_scopes_never_share_a_saved_token() -> Result {
+    let server = FakeAs::start().await?;
+    let store = Arc::new(DiskStore::default());
+    let provider = Provider::new(&server.issuer, Timeouts::default())?
+        .with_target(TargetResource::Audience("rship-api".into()));
+    let with_scopes = |scopes: &[&str]| {
+        provider.user(
+            PublicClient {
+                scopes: scopes.iter().map(|&scope| scope.to_owned()).collect(),
+                ..PublicClient::new("rship-link")
+            },
+            store.clone(),
+        )
+    };
+    server.script("/device", [device_reply(&server)]);
+    server.script("/token", [Reply::token("first", Some("refresh-1"), 3600)]);
+    with_scopes(&["read write"])?.device().await?;
+    assert!(
+        !with_scopes(&["read", "write"])?.restore().await?,
+        "one scope containing a space is not two scopes"
+    );
+    assert!(with_scopes(&["read write"])?.restore().await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_revoked_refresh_token_signs_the_user_out() -> Result {
     let server = FakeAs::start().await?;
     let store = Arc::new(DiskStore::default());
