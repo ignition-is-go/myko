@@ -49,6 +49,7 @@ crate::register_typegen_type!(
     command::CommandResponse,
     command::WrappedCommand,
     command::CommandError,
+    command::PartitionCommandOutcome,
     // NOTE(ts): QueryResponse and QueryChange no longer derive TS — manual TS export needed later
     query::WrappedQuery,
     query::QueryError,

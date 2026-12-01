@@ -488,3 +488,180 @@ fn root_reads_the_shared_edges_a_loaded_snapshot_holds() {
         "root's graph read holds the shared edge the snapshot loaded"
     );
 }
+
+#[test]
+fn generated_bulk_connect_routes_each_partition_and_preserves_unrelated_edges() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    let command = |name: &str| {
+        CommandContext::new(
+            name.into(),
+            fixture.root.new_server_transaction(),
+            Arc::new(fixture.root.clone()),
+        )
+    };
+    let deleted = labelling::DeletePgLabellings {
+        ids: vec!["labelling-a".into(), "labelling-b".into()],
+    }
+    .execute(command("DeletePgLabellings"))
+    .expect("delete both partitioned edges");
+    assert_eq!(deleted.deleted_count, 2);
+    fixture.root.settle();
+    assert!(labelled(&fixture.a).is_empty());
+    assert!(labelled(&fixture.b).is_empty());
+    let affected = labelling::ConnectPgLabellings {
+        edges: vec![labelling("b"), labelling("a")],
+    }
+    .execute(command("ConnectPgLabellings"))
+    .expect("connect across partitions");
+    assert_eq!(affected, 2);
+    fixture.root.settle();
+    assert_eq!(labelled(&fixture.a), [Arc::<str>::from("labelling-a")]);
+    assert_eq!(labelled(&fixture.b), [Arc::<str>::from("labelling-b")]);
+    assert_eq!(
+        fixture
+            .a
+            .registry
+            .get_or_create(PgCard::ENTITY_NAME_STATIC)
+            .snapshot()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .b
+            .registry
+            .get_or_create(PgCard::ENTITY_NAME_STATIC)
+            .snapshot()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn generated_bulk_connect_resolves_all_destinations_before_writing() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    fixture
+        .root
+        .set(&PgCard {
+            id: "card-c".into(),
+            board: "c".into(),
+        })
+        .expect_err("c is closed");
+    fixture
+        .root
+        .set(&PgLabel {
+            id: "preflight-label".into(),
+        })
+        .expect("new label");
+    let mut first = labelling("a");
+    first.id = "preflight-a".into();
+    first.label_id = "preflight-label".into();
+    let error = labelling::ConnectPgLabellings {
+        edges: vec![first, labelling("c")],
+    }
+    .execute(CommandContext::new(
+        "ConnectPgLabellings".into(),
+        fixture.root.new_server_transaction(),
+        Arc::new(fixture.root.clone()),
+    ))
+    .expect_err("closed destination");
+    assert!(error.partition_outcomes.is_empty());
+    assert!(error.message.contains("not open"));
+    fixture.root.settle();
+    assert_eq!(labelled(&fixture.a), [Arc::<str>::from("labelling-a")]);
+    assert_eq!(
+        fixture
+            .a
+            .registry
+            .get_or_create(PgLabelling::ENTITY_NAME_STATIC)
+            .snapshot()
+            .len(),
+        1
+    );
+}
+
+fn reject_bulk_edge(
+    state: &myko::server::ProposedState<'_>,
+    _reversal: bool,
+) -> Result<(), String> {
+    if state
+        .upserts
+        .iter()
+        .any(|row| row.id().as_ref() == "rejected-bulk-edge")
+    {
+        Err("edge rejected".into())
+    } else {
+        Ok(())
+    }
+}
+
+myko::inventory::submit! {
+    myko::server::MutationValidatorRegistration {
+        validate_reversal_deletes: false,
+        entity_types: &[PgLabelling::ENTITY_NAME_STATIC],
+        validate: reject_bulk_edge,
+    }
+}
+
+#[test]
+fn generated_bulk_connect_reports_partial_failure_without_rolling_back() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    fixture
+        .root
+        .set(&PgLabel {
+            id: "new-label".into(),
+        })
+        .expect("new label");
+    let mut a = labelling("a");
+    a.id = "new-a-edge".into();
+    a.label_id = "new-label".into();
+    let mut b = labelling("b");
+    b.id = "rejected-bulk-edge".into();
+    b.label_id = "new-label".into();
+    let error = labelling::ConnectPgLabellings { edges: vec![b, a] }
+        .execute(CommandContext::new(
+            "ConnectPgLabellings".into(),
+            fixture.root.new_server_transaction(),
+            Arc::new(fixture.root.clone()),
+        ))
+        .expect_err("b rejected");
+    let successful = error.partition_outcomes.first().expect("a outcome");
+    assert_eq!(successful.partition.as_deref(), Some("a"));
+    assert_eq!(successful.result, Some(serde_json::json!(1)));
+    let failed = error.partition_outcomes.get(1).expect("b outcome");
+    assert_eq!(failed.partition.as_deref(), Some("b"));
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("edge rejected"))
+    );
+    fixture.root.settle();
+    assert_eq!(
+        fixture
+            .a
+            .registry
+            .get_or_create(PgLabelling::ENTITY_NAME_STATIC)
+            .snapshot()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fixture
+            .b
+            .registry
+            .get_or_create(PgLabelling::ENTITY_NAME_STATIC)
+            .snapshot()
+            .len(),
+        1
+    );
+}

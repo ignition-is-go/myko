@@ -786,9 +786,11 @@ fn graph_mutation_tokens(
                 self,
                 ctx: #krate::prelude::CommandContext,
             ) -> Result<usize, #krate::prelude::CommandError> {
-                let affected = self.edges.len();
-                #krate::prelude::EventPublishing::emit_set_batch(&ctx, &self.edges)?;
-                Ok(affected)
+                let counts = ctx.execute_partitioned_items(&self.edges, |ctx, edges| {
+                    #krate::prelude::EventPublishing::emit_set_batch(ctx, edges)?;
+                    Ok(edges.len())
+                })?;
+                Ok(counts.into_iter().sum())
             }
         }
 

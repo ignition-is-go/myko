@@ -557,6 +557,7 @@ fn generate_delete_commands(input: &DeleteGeneration<'_>) -> TokenStream {
         pub struct #delete_ident { pub id: #id }
         impl #krate::command::CommandHandler for #delete_ident {
             fn execute(self, ctx: #krate::prelude::CommandContext) -> Result<#delete_result, #krate::prelude::CommandError> {
+                let ctx = ctx.context_for_id(<#entity as #krate::prelude::Eventable>::ENTITY_NAME_STATIC, &self.id.clone().into())?;
                 match ctx.exec_report(#get_one { id: self.id.clone() })? {
                     Some(entity) => { ctx.emit_del(entity)?; Ok(#delete_result { deleted: true }) }
                     None => Err(#krate::prelude::CommandError::new(
@@ -577,9 +578,17 @@ fn generate_delete_commands(input: &DeleteGeneration<'_>) -> TokenStream {
         pub struct #delete_many_ident { pub ids: Vec<#id> }
         impl #krate::command::CommandHandler for #delete_many_ident {
             fn execute(self, ctx: #krate::prelude::CommandContext) -> Result<#delete_many_result, #krate::prelude::CommandError> {
-                let entities = ctx.exec_query(#get_many { ids: self.ids.clone() })?;
-                let deleted_count = entities.len();
-                ctx.emit_del_batch(entities.iter().map(|entity| entity.as_ref()))?;
+                let ids: Vec<std::sync::Arc<str>> = self.ids.iter().cloned().map(Into::into).collect();
+                let counts = ctx.execute_partitioned_ids(
+                    <#entity as #krate::prelude::Eventable>::ENTITY_NAME_STATIC,
+                    &ids,
+                    |ctx, ids| {
+                        let entities = ctx.exec_query(#get_many { ids: ids.iter().cloned().map(Into::into).collect() })?;
+                        ctx.emit_del_batch(entities.iter().map(|entity| entity.as_ref()))?;
+                        Ok(entities.len())
+                    },
+                )?;
+                let deleted_count = counts.into_iter().sum();
                 Ok(#delete_many_result { deleted_count })
             }
         }

@@ -87,6 +87,7 @@ pub mod reading {
     pub struct PrReading {
         #[myko_partition_key]
         pub runtime: Arc<str>,
+        #[myko_setter]
         pub level: i64,
     }
 }
@@ -2356,4 +2357,385 @@ fn a_service_without_partitions_runs_once_on_the_context() {
     assert_eq!(log.lock().readings.get("root"), Some(&vec![3]));
     drop(services);
     assert_eq!(log.lock().stopped, vec!["root".to_owned()]);
+}
+
+#[test]
+fn id_only_bulk_delete_routes_to_one_non_root_partition() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    for (runtime, id) in [
+        ("a", "delete-one"),
+        ("a", "delete-two"),
+        ("a", "keep-a"),
+        ("b", "keep-b"),
+    ] {
+        fixture.root.set(&reading(runtime, id, 1)).expect("reading");
+    }
+    fixture.root.settle();
+    let ctx = CommandContext::new(
+        "DeletePrReadings".into(),
+        fixture.root.new_server_transaction(),
+        Arc::new(fixture.root.clone()),
+    );
+    let result = reading::DeletePrReadings {
+        ids: vec!["delete-one".into(), "delete-two".into()],
+    }
+    .execute(ctx)
+    .expect("ID-only bulk delete");
+    assert_eq!(result.deleted_count, 2);
+    fixture.root.settle();
+    let remaining_a = fixture
+        .a
+        .query_snapshot(GetAllPrReadings {}, request(&fixture.a));
+    assert_eq!(remaining_a.len(), 1);
+    assert_eq!(
+        remaining_a.first().expect("remaining row").id().as_ref(),
+        "keep-a"
+    );
+    let remaining_b = fixture
+        .b
+        .query_snapshot(GetAllPrReadings {}, request(&fixture.b));
+    assert_eq!(remaining_b.len(), 1);
+    assert_eq!(
+        remaining_b.first().expect("remaining row").id().as_ref(),
+        "keep-b"
+    );
+}
+
+#[test]
+fn id_only_bulk_delete_routes_resolved_rows_and_ignores_missing_ids() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    for id in ["delete-one", "delete-two", "keep"] {
+        assign(&fixture.root, id, "a");
+        fixture.root.set(&sample(id, 1)).expect("sample");
+    }
+    fixture.root.settle();
+    let result = sample::DeletePrSamples {
+        ids: vec!["missing".into(), "delete-one".into(), "delete-two".into()],
+    }
+    .execute(CommandContext::new(
+        "DeletePrSamples".into(),
+        fixture.root.new_server_transaction(),
+        Arc::new(fixture.root.clone()),
+    ))
+    .expect("resolved ID-only bulk delete");
+    assert_eq!(result.deleted_count, 2);
+    fixture.root.settle();
+    let remaining = fixture
+        .a
+        .query_snapshot(GetAllPrSamples {}, request(&fixture.a));
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining.first().expect("remaining row").id().as_ref(),
+        "keep"
+    );
+}
+
+#[test]
+fn id_only_bulk_delete_routes_cross_partition_batches() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    for runtime in ["a", "b"] {
+        fixture
+            .root
+            .set(&reading(runtime, runtime, 1))
+            .expect("reading");
+    }
+    fixture.root.settle();
+    let result = reading::DeletePrReadings {
+        ids: vec!["a".into(), "b".into()],
+    }
+    .execute(CommandContext::new(
+        "DeletePrReadings".into(),
+        fixture.root.new_server_transaction(),
+        Arc::new(fixture.root.clone()),
+    ));
+    assert_eq!(
+        result.expect("cross-partition bulk delete").deleted_count,
+        2
+    );
+    fixture.root.settle();
+    for ctx in [&fixture.a, &fixture.b] {
+        assert_eq!(
+            ctx.query_snapshot(GetAllPrReadings {}, request(ctx)).len(),
+            0
+        );
+    }
+}
+
+#[test]
+fn id_only_bulk_delete_with_no_matching_rows_is_a_noop() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    for ids in [vec![], vec!["missing".into()]] {
+        let result = reading::DeletePrReadings { ids }
+            .execute(CommandContext::new(
+                "DeletePrReadings".into(),
+                fixture.root.new_server_transaction(),
+                Arc::new(fixture.root.clone()),
+            ))
+            .expect("no-op bulk delete");
+        assert_eq!(result.deleted_count, 0);
+    }
+}
+
+#[test]
+fn bulk_delete_preserves_explicit_partition_and_shared_contexts() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    for runtime in ["a", "b"] {
+        fixture
+            .root
+            .set(&reading(runtime, "same-id", 1))
+            .expect("reading");
+    }
+    fixture.root.settle();
+    let result = reading::DeletePrReadings {
+        ids: vec!["same-id".into()],
+    }
+    .execute(CommandContext::new(
+        "DeletePrReadings".into(),
+        fixture.a.new_server_transaction(),
+        Arc::new(fixture.a.clone()),
+    ))
+    .expect("explicit partition delete");
+    assert_eq!(result.deleted_count, 1);
+    let result = setting::DeletePrSettings {
+        ids: vec!["gain".into()],
+    }
+    .execute(CommandContext::new(
+        "DeletePrSettings".into(),
+        fixture.root.new_server_transaction(),
+        Arc::new(fixture.root.clone()),
+    ))
+    .expect("shared bulk delete");
+    assert_eq!(result.deleted_count, 1);
+    fixture.root.settle();
+    assert!(
+        fixture
+            .a
+            .query_snapshot(GetAllPrReadings {}, request(&fixture.a))
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .b
+            .query_snapshot(GetAllPrReadings {}, request(&fixture.b))
+            .len(),
+        1
+    );
+    assert!(
+        fixture
+            .root
+            .query_snapshot(GetAllPrSettings {}, request(&fixture.root))
+            .is_empty()
+    );
+}
+
+fn protect_bulk_delete(state: &ProposedState<'_>, _reversal: bool) -> Result<(), String> {
+    if state
+        .deletes
+        .iter()
+        .any(|row| row.id().as_ref() == "protected-bulk")
+    {
+        Err("protected bulk record".into())
+    } else {
+        Ok(())
+    }
+}
+
+myko::inventory::submit! {
+    MutationValidatorRegistration {
+        validate_reversal_deletes: false,
+        entity_types: &[PrReading::ENTITY_NAME_STATIC],
+        validate: protect_bulk_delete,
+    }
+}
+
+#[test]
+fn bulk_delete_reports_partial_failure_and_continues_other_partitions() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    fixture
+        .root
+        .set(&PrRuntime {
+            id: "c".into(),
+            label: "c".into(),
+        })
+        .expect("runtime c");
+    for (runtime, id) in [
+        ("a", "delete-a"),
+        ("b", "protected-bulk"),
+        ("c", "delete-c"),
+        ("a", "keep-a"),
+    ] {
+        fixture.root.set(&reading(runtime, id, 1)).expect("reading");
+    }
+    fixture.root.settle();
+    let req = fixture.root.new_server_transaction();
+    let error = reading::DeletePrReadings {
+        ids: vec![
+            "delete-c".into(),
+            "protected-bulk".into(),
+            "delete-a".into(),
+        ],
+    }
+    .execute(CommandContext::new(
+        "DeletePrReadings".into(),
+        req.clone(),
+        Arc::new(fixture.root.clone()),
+    ))
+    .expect_err("partition b rejects deletion");
+    assert_eq!(error.tx, req.tx.as_ref());
+    assert_eq!(error.partition_outcomes.len(), 3);
+    let outcomes = &error.partition_outcomes;
+    let a = outcomes.first().expect("a outcome");
+    assert_eq!(a.partition.as_deref(), Some("a"));
+    assert_eq!(a.result, Some(serde_json::json!(1)));
+    assert!(a.error.is_none());
+    let b = outcomes.get(1).expect("b outcome");
+    assert_eq!(b.partition.as_deref(), Some("b"));
+    assert!(
+        b.error
+            .as_deref()
+            .is_some_and(|error| error.contains("protected bulk record"))
+    );
+    assert!(b.result.is_none());
+    let c = outcomes.get(2).expect("c outcome");
+    assert_eq!(c.partition.as_deref(), Some("c"));
+    assert_eq!(c.result, Some(serde_json::json!(1)));
+    assert!(c.error.is_none());
+    assert!(error.message.contains("not rolled back"));
+    assert!(error.message.contains("delete-a"));
+    let wire = serde_json::to_value(&error).expect("wire error");
+    assert_eq!(
+        wire.get("partitionOutcomes")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(3)
+    );
+    let decoded: myko::command::CommandError =
+        serde_json::from_value(wire).expect("decode outcomes");
+    assert_eq!(decoded.partition_outcomes.len(), 3);
+    fixture.root.settle();
+    let a = fixture
+        .a
+        .query_snapshot(GetAllPrReadings {}, request(&fixture.a));
+    assert_eq!(a.len(), 1);
+    assert_eq!(a.first().expect("unrelated row").id().as_ref(), "keep-a");
+    let b = fixture
+        .b
+        .query_snapshot(GetAllPrReadings {}, request(&fixture.b));
+    assert_eq!(b.len(), 1);
+    assert_eq!(
+        b.first().expect("failed row").id().as_ref(),
+        "protected-bulk"
+    );
+    let c = fixture.root.partition(&PartitionKey::new("c")).expect("c");
+    assert!(
+        c.query_snapshot(GetAllPrReadings {}, request(&c))
+            .is_empty()
+    );
+}
+
+#[test]
+fn ambiguous_bulk_ids_fail_preflight_without_deleting() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    for runtime in ["a", "b"] {
+        fixture
+            .root
+            .set(&reading(runtime, "duplicate", 1))
+            .expect("reading");
+    }
+    fixture
+        .root
+        .set(&reading("a", "otherwise-valid", 1))
+        .expect("reading");
+    fixture.root.settle();
+    let error = reading::DeletePrReadings {
+        ids: vec!["otherwise-valid".into(), "duplicate".into()],
+    }
+    .execute(CommandContext::new(
+        "DeletePrReadings".into(),
+        fixture.root.new_server_transaction(),
+        Arc::new(fixture.root.clone()),
+    ))
+    .expect_err("ambiguous placement");
+    assert!(error.message.contains("ambiguous"));
+    assert!(error.partition_outcomes.is_empty());
+    fixture.root.settle();
+    assert_eq!(
+        fixture
+            .a
+            .query_snapshot(GetAllPrReadings {}, request(&fixture.a))
+            .len(),
+        2
+    );
+    assert_eq!(
+        fixture
+            .b
+            .query_snapshot(GetAllPrReadings {}, request(&fixture.b))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn generated_setter_and_single_delete_auto_route_by_id() {
+    use myko::command::{CommandContext, CommandHandler};
+
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    fixture
+        .root
+        .set(&reading("b", "target", 1))
+        .expect("reading");
+    fixture.root.settle();
+    let context = |command: &str| {
+        CommandContext::new(
+            command.into(),
+            fixture.root.new_server_transaction(),
+            Arc::new(fixture.root.clone()),
+        )
+    };
+    reading::SetPrReadingLevel {
+        id: "target".into(),
+        level: 2,
+    }
+    .execute(context("SetPrReadingLevel"))
+    .expect("setter routes");
+    fixture.root.settle();
+    let rows = fixture
+        .b
+        .query_snapshot(GetAllPrReadings {}, request(&fixture.b));
+    assert_eq!(rows.first().expect("updated row").level, 2);
+    let deleted = reading::DeletePrReading {
+        id: "target".into(),
+    }
+    .execute(context("DeletePrReading"))
+    .expect("single delete routes");
+    assert!(deleted.deleted);
+    fixture.root.settle();
+    assert!(
+        fixture
+            .b
+            .query_snapshot(GetAllPrReadings {}, request(&fixture.b))
+            .is_empty()
+    );
 }
