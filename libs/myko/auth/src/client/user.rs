@@ -3,7 +3,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex as SyncMutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -131,6 +131,9 @@ struct Inner {
     /// The refresh in flight, which every caller that needs a token awaits.
     /// Set and cleared only while `session` is locked.
     refreshing: SyncMutex<Option<Refresh>>,
+    /// Bumped by [`UserSignIn::cancel`] and [`UserSignIn::sign_out`]; an
+    /// attempt that began in an older generation never installs its grant.
+    generation: AtomicU64,
 }
 
 /// A token refresh running in its own task, so a caller that gives up
@@ -186,6 +189,7 @@ impl UserSignIn {
             phase: watch::Sender::new(SignInPhase::Idle),
             attempt: SyncMutex::default(),
             refreshing: SyncMutex::default(),
+            generation: AtomicU64::new(0),
         })))
     }
 
@@ -217,6 +221,7 @@ impl UserSignIn {
 
     /// End the running attempt, if any, as [`SignInFailure::Cancelled`].
     pub fn cancel(&self) {
+        self.0.generation.fetch_add(1, Ordering::AcqRel);
         if let Some(cancel) = self
             .0
             .attempt
@@ -276,7 +281,7 @@ impl UserSignIn {
             () = deadline(self.0.provider.timeouts().interactive) => Err(SignInFailure::TimedOut),
         };
         let phase = match outcome {
-            Ok(grant) => match self.0.install(&grant).await {
+            Ok(grant) => match self.0.install(&grant, attempt.generation).await {
                 Ok(persisted) => SignInPhase::Complete { persisted },
                 Err(failure) => SignInPhase::Failed(failure),
             },
@@ -419,11 +424,14 @@ impl Inner {
         Ok(credentials)
     }
 
-    async fn install(&self, grant: &Grant) -> Result<bool, SignInFailure> {
+    async fn install(&self, grant: &Grant, generation: u64) -> Result<bool, SignInFailure> {
         let access = cache_entry(&grant.response, grant.started).map_err(|_| {
             SignInFailure::provider("the authorization server returned an unusable token")
         })?;
         let mut session = self.session.lock().await;
+        if self.generation.load(Ordering::Acquire) != generation {
+            return Err(SignInFailure::Cancelled);
+        }
         session.access = Some(access);
         session.refresh = grant.response.refresh_token().cloned();
         let persisted = self.persist(session.refresh.as_ref());
@@ -455,6 +463,7 @@ impl CredentialProvider for UserSignIn {
 struct Attempt<'a> {
     inner: &'a Inner,
     cancel: Arc<Notify>,
+    generation: u64,
     finished: bool,
 }
 
@@ -466,11 +475,13 @@ impl<'a> Attempt<'a> {
         }
         let cancel = Arc::new(Notify::new());
         *slot = Some(cancel.clone());
+        let generation = inner.generation.load(Ordering::Acquire);
         drop(slot);
         inner.phase.send_replace(SignInPhase::Starting);
         Ok(Self {
             inner,
             cancel,
+            generation,
             finished: false,
         })
     }
@@ -514,5 +525,44 @@ async fn deadline(limit: Duration) {
         std::future::pending::<()>().await;
     } else {
         tokio::time::sleep(limit).await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    use crate::{Timeouts, client::MemoryStore};
+
+    #[tokio::test]
+    async fn a_sign_in_that_completes_after_sign_out_is_dropped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sign_in = Provider::new("https://issuer.example/", Timeouts::default())?
+            .user(PublicClient::new("app"), Arc::new(MemoryStore::default()))?;
+        let response: BasicTokenResponse = serde_json::from_value(serde_json::json!({
+            "access_token": "late",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "late-refresh",
+        }))?;
+        let signing_out = sign_in.clone();
+        // The flow has its grant in hand when the user signs out, the window
+        // between the attempt finishing and its grant being installed.
+        let flow = async move {
+            signing_out
+                .sign_out()
+                .await
+                .map_err(|_| SignInFailure::provider("sign-out failed"))?;
+            Ok(Grant {
+                response,
+                started: Instant::now(),
+            })
+        };
+        assert_eq!(sign_in.attempt(flow).await, Err(AuthError::Unauthenticated));
+        assert_eq!(
+            sign_in.credentials().await.map(|c| c.bearer),
+            Err(AuthError::Unauthenticated)
+        );
+        Ok(())
     }
 }
