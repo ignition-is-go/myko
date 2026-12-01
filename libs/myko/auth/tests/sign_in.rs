@@ -190,8 +190,6 @@ async fn device_sign_in_shows_the_code_and_survives_a_restart() -> Result {
 async fn a_device_token_ages_from_the_request_that_issued_it() -> Result {
     let server = FakeAs::start().await?;
     server.script("/device", [device_reply(&server)]);
-    // Expires two seconds after it is requested, so it is due for renewal
-    // one second in: before the slow response arrives.
     server.script(
         "/token",
         [

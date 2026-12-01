@@ -128,16 +128,10 @@ struct Inner {
     persisted: AtomicBool,
     phase: watch::Sender<SignInPhase>,
     attempt: SyncMutex<Option<Arc<Notify>>>,
-    /// The refresh in flight, which every caller that needs a token awaits.
-    /// Set and cleared only while `session` is locked.
     refreshing: SyncMutex<Option<Refresh>>,
-    /// Bumped by [`UserSignIn::cancel`] and [`UserSignIn::sign_out`]; an
-    /// attempt that began in an older generation never installs its grant.
     generation: AtomicU64,
 }
 
-/// A token refresh running in its own task, so a caller that gives up
-/// cannot cut it short and lose a rotated refresh token.
 type Refresh = Shared<BoxFuture<'static, Result<Credentials, AuthError>>>;
 
 #[derive(Default)]
@@ -414,8 +408,6 @@ impl Inner {
             {
                 *session = Session::default();
                 self.persisted.store(false, Ordering::Release);
-                // The token is dead either way; a failed clear only leaves a
-                // token that will be refused again.
                 let _ = self.store.clear(&self.key);
                 return Err(AuthError::Revoked);
             }
@@ -446,9 +438,6 @@ impl Inner {
         Ok(persisted)
     }
 
-    /// Save the refresh token. A failure keeps the session in memory only,
-    /// which [`UserSignIn::is_persistent`] reports, and removes the saved
-    /// token it replaces, which a rotating provider has already spent.
     fn persist(&self, refresh: Option<&RefreshToken>) -> bool {
         let saved = refresh.map_or_else(
             || self.store.clear(&self.key),
@@ -469,9 +458,6 @@ impl CredentialProvider for UserSignIn {
     }
 }
 
-/// Notes when each request is sent, because a token's lifetime runs from the
-/// device-flow poll that was answered with it, not from when the answer
-/// arrived.
 struct TimedHttp<'a> {
     http: &'a reqwest::Client,
     last_sent: SyncMutex<Instant>,
@@ -490,8 +476,6 @@ impl<'c> AsyncHttpClient<'c> for TimedHttp<'_> {
     }
 }
 
-/// The running attempt. Dropping it unfinished, as when the caller drops the
-/// attempt's future, ends the attempt as cancelled.
 struct Attempt<'a> {
     inner: &'a Inner,
     cancel: Arc<Notify>,
@@ -518,8 +502,6 @@ impl<'a> Attempt<'a> {
         })
     }
 
-    /// Free the slot before publishing the outcome, so an observer that
-    /// reacts to it can start the next attempt at once.
     fn finish(mut self, phase: SignInPhase) {
         self.release();
         self.inner.phase.send_replace(phase);
@@ -578,8 +560,6 @@ mod tests {
             "refresh_token": "late-refresh",
         }))?;
         let signing_out = sign_in.clone();
-        // The flow has its grant in hand when the user signs out, the window
-        // between the attempt finishing and its grant being installed.
         let flow = async move {
             signing_out
                 .sign_out()

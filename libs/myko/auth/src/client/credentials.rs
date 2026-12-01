@@ -57,7 +57,6 @@ impl ClientCredentials {
     /// Request tokens for this API instead of the provider's target.
     #[must_use]
     pub fn with_target(mut self, target: TargetResource) -> Self {
-        // A reconfigured clone must never reuse a token issued for another scope or target.
         self.token = Arc::default();
         self.target = target;
         self

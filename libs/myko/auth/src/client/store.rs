@@ -39,7 +39,6 @@ impl StoreKey {
         Self::digest([self.as_str(), scope])
     }
 
-    /// Each part is length-prefixed, so no two part lists hash alike.
     fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> Self {
         let mut hash = Sha256::new();
         for part in parts {

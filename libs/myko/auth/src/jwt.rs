@@ -355,7 +355,6 @@ fn is_service(claims: &Value, subject: &str, client_id: Option<&str>) -> bool {
         || client_id.is_some_and(|id| subject == id || subject.strip_suffix("@clients") == Some(id))
 }
 
-/// `myko-auth0` 7.1's rule, which ignores the client ID.
 fn is_legacy_auth0_service(claims: &Value, subject: &str, _client_id: Option<&str>) -> bool {
     claims.get("gty").and_then(Value::as_str) == Some("client-credentials")
         || subject.ends_with("@clients")

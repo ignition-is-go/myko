@@ -1,4 +1,3 @@
-// These tests pin the released behaviour of the deprecated Auth0 types.
 #![allow(deprecated)]
 #![allow(clippy::panic_in_result_fn)]
 

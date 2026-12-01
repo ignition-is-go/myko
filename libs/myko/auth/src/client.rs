@@ -107,7 +107,6 @@ impl std::fmt::Debug for Provider {
     }
 }
 
-/// The parts of RFC 9728 protected-resource metadata a client relies on.
 #[derive(Deserialize)]
 struct ResourceMetadata {
     resource: String,
@@ -115,7 +114,6 @@ struct ResourceMetadata {
     authorization_servers: Vec<String>,
 }
 
-/// The endpoints a provider advertises, each checked by [`secure_url`].
 pub(crate) struct Endpoints {
     pub(crate) token: TokenUrl,
     pub(crate) authorization: AuthUrl,
@@ -390,7 +388,6 @@ pub async fn read_json(mut response: reqwest::Response) -> Result<Value, AuthErr
 }
 
 pub(crate) fn http_client(timeout: Duration) -> Result<reqwest::Client, AuthError> {
-    // Following redirects would let an endpoint forward a client secret elsewhere.
     let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     let builder = if timeout.is_zero() {
         builder
@@ -423,7 +420,6 @@ pub(crate) fn cache_entry(
     if started.elapsed() >= lifetime {
         return Err(AuthError::Expired);
     }
-    // Renew before expiry so a reconnect never presents a token that lapses in flight.
     let margin = Duration::from_secs((lifetime.as_secs() / 10).clamp(1, 30));
     let renew_at = started
         .checked_add(lifetime.saturating_sub(margin))

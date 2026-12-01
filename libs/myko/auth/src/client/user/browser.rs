@@ -63,8 +63,6 @@ pub(super) async fn flow(inner: &Inner, callback_port: u16) -> Result<Grant, Sig
     Ok(Grant { response, started })
 }
 
-/// Wait for the provider's redirect carrying this attempt's `state`.
-/// Requests without it, such as a stray browser fetch, are answered and ignored.
 async fn callback_code(
     listener: &TcpListener,
     state: &CsrfToken,
