@@ -442,13 +442,16 @@ impl Inner {
     }
 
     /// Save the refresh token. A failure keeps the session in memory only,
-    /// which [`UserSignIn::is_persistent`] reports.
+    /// which [`UserSignIn::is_persistent`] reports, and removes the saved
+    /// token it replaces, which a rotating provider has already spent.
     fn persist(&self, refresh: Option<&RefreshToken>) -> bool {
         let saved = refresh.map_or_else(
             || self.store.clear(&self.key),
             |token| self.store.save(&self.key, token.secret()),
         );
-
+        if saved.is_err() {
+            let _ = self.store.clear(&self.key);
+        }
         let persisted = saved.is_ok() && refresh.is_some() && self.store.persistent();
         self.persisted.store(persisted, Ordering::Release);
         persisted

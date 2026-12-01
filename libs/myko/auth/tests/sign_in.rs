@@ -446,6 +446,26 @@ async fn a_revoked_session_is_reported_even_when_the_store_cannot_forget_it() ->
 }
 
 #[tokio::test]
+async fn a_rotated_token_the_store_cannot_save_replaces_the_stale_one_with_nothing() -> Result {
+    let server = FakeAs::start().await?;
+    let store = Arc::new(DiskStore::default());
+    signed_in(&server, store.clone()).await?;
+    let restarted = user(&server, Timeouts::default(), store.clone())?;
+    assert!(restarted.restore().await?);
+    assert!(restarted.is_persistent());
+    store.broken.store(true, Ordering::Release);
+    server.script("/token", [Reply::token("refreshed", Some("refresh-2"), 3600)]);
+    assert_eq!(bearer(&restarted).await?.as_deref(), Some("refreshed"));
+    assert_eq!(
+        store.only_token(),
+        None,
+        "the spent refresh token is not left to fail the next run"
+    );
+    assert!(!restarted.is_persistent());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_sign_in_the_store_cannot_save_is_reported_as_not_persisted() -> Result {
     let server = FakeAs::start().await?;
     let store = Arc::new(DiskStore::default());
