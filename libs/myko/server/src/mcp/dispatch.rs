@@ -90,6 +90,11 @@ pub struct ServerInfo {
     /// MCP clients surface this to the model on connect; use it to teach
     /// agents how to use this server.
     pub instructions: Option<String>,
+    /// Optional domain report run after execute commands. Receives bounded actual
+    /// command evidence plus caller-supplied `diagnosticsContext`. Its response is
+    /// separate MCP content, not editable or suppressible by the script's return.
+    /// The report uses the same caller authority and client filters as script calls.
+    pub execute_diagnostics_report: Option<String>,
     /// Backs the `search` tool and the `execute` sandbox's `myko.*` API
     /// surface. Built automatically from `inventory`-registered operations
     /// (see [`myko::operation_index::build_operation_index`]) — no I/O, no
@@ -104,6 +109,7 @@ impl Default for ServerInfo {
             name: "myko-mcp".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             instructions: None,
+            execute_diagnostics_report: None,
             operation_index: Arc::new(myko::operation_index::build_operation_index()),
         }
     }
@@ -250,6 +256,10 @@ fn handle_tools_list(id: Value, filter: &ClientFilters) -> McpResponse {
                         "description": "JSON Schema for the final returned value. Validated after computation. Use code to join/filter/count, and return a compact summary. Earlier operations are not rolled back if output validation fails.",
                         "anyOf": [{"type": "object"}, {"type": "boolean"}]
                     },
+                    "diagnosticsContext": {
+                        "type": "object",
+                        "description": "Optional domain context for automatic post-edit diagnostics (for example sessionId). Does not define expected elements; those derive from executed commands."
+                    },
                     "code": {
                         "type": "string",
                         "description": "JavaScript function body to run."
@@ -320,17 +330,17 @@ async fn handle_tools_call(
         );
     }
 
-    let result = execute_tool(executor, info, filter, &tool_name, arguments)
-        .await
-        .and_then(|value| {
-            if tool_name == EXECUTE_TOOL {
-                super::schema::serialize_result(&value)
-            } else {
-                serde_json::to_string(&value).map_err(|error| error.to_string())
-            }
-        });
+    let (result, diagnostics) =
+        execute_with_diagnostics(executor, info, filter, &tool_name, &arguments).await;
+    let result = result.and_then(|value| {
+        if tool_name == EXECUTE_TOOL {
+            super::schema::serialize_result(&value)
+        } else {
+            serde_json::to_string(&value).map_err(|error| error.to_string())
+        }
+    });
 
-    match result {
+    let mut response = match result {
         Ok(data) => McpResponse::success(
             id,
             json!({
@@ -350,7 +360,88 @@ async fn handle_tools_call(
                 "isError": true,
             }),
         ),
+    };
+    if let Some(diagnostics) = diagnostics
+        && let Some(content) = response
+            .result
+            .as_mut()
+            .and_then(|result| result.get_mut("content"))
+            .and_then(Value::as_array_mut)
+    {
+        content.push(json!({"type": "text", "text": diagnostics}));
     }
+    response
+}
+
+async fn execute_with_diagnostics(
+    executor: &Executor,
+    info: &ServerInfo,
+    filter: &ClientFilters,
+    tool_name: &str,
+    arguments: &Value,
+) -> (Result<Value, String>, Option<String>) {
+    let trace = (tool_name == EXECUTE_TOOL && info.execute_diagnostics_report.is_some())
+        .then(|| Arc::new(std::sync::Mutex::new(sandbox::CommandTrace::default())));
+    let result = if let Some(trace) = &trace {
+        handle_execute_traced(
+            arguments,
+            executor,
+            filter,
+            info.operation_index.clone(),
+            Some(trace.clone()),
+        )
+        .await
+    } else {
+        execute_tool(executor, info, filter, tool_name, arguments.clone()).await
+    };
+    let diagnostics = if let (Some(trace), Some(report)) = (trace, &info.execute_diagnostics_report)
+    {
+        let evidence = {
+            let trace = trace
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (!trace.commands.is_empty() || trace.incomplete).then(|| {
+                json!({
+                    "commands": trace.commands,
+                    "incomplete": trace.incomplete || result.is_err(),
+                    "context": arguments.get("diagnosticsContext"),
+                })
+            })
+        };
+        if let Some(evidence) = evidence {
+            Some(run_execute_diagnostics(executor, filter, report, evidence).await)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (result, diagnostics)
+}
+
+async fn run_execute_diagnostics(
+    executor: &Executor,
+    filter: &ClientFilters,
+    report: &str,
+    arguments: Value,
+) -> String {
+    let result = async {
+        let name = format!("report_{report}");
+        if !filter.tool_visible(&name) {
+            return Err("Diagnostics unavailable".to_string());
+        }
+        filter.tool_callable(&name, &arguments)?;
+        let output = executor.execute_report(report, arguments.clone()).await?;
+        executor.authorize_result("report", report, &arguments)?;
+        super::schema::serialize_result(&json!({"executeDiagnostics": output}))
+    }
+    .await;
+    result.unwrap_or_else(|message| {
+        json!({"executeDiagnostics": {
+            "outcome": "unverified", "error": super::schema::bounded_error(message),
+        }})
+        .to_string()
+    })
 }
 
 async fn execute_tool(
@@ -451,6 +542,16 @@ async fn handle_execute(
     filter: &ClientFilters,
     index: Arc<Vec<OperationSchema>>,
 ) -> Result<Value, String> {
+    handle_execute_traced(args, executor, filter, index, None).await
+}
+
+async fn handle_execute_traced(
+    args: &Value,
+    executor: &Executor,
+    filter: &ClientFilters,
+    index: Arc<Vec<OperationSchema>>,
+    trace: Option<Arc<std::sync::Mutex<sandbox::CommandTrace>>>,
+) -> Result<Value, String> {
     let Some(code) = args.get("code").and_then(|v| v.as_str()) else {
         return Err("Missing required `code` argument".to_string());
     };
@@ -458,7 +559,12 @@ async fn handle_execute(
         .get("outputSchema")
         .map(super::schema::compile)
         .transpose()?;
-    let value = sandbox::execute(code, Arc::new(executor.clone()), filter.clone(), index).await?;
+    let executor = Arc::new(executor.clone());
+    let value = if let Some(trace) = trace {
+        sandbox::execute_traced(code, executor, filter.clone(), index, trace).await?
+    } else {
+        sandbox::execute(code, executor, filter.clone(), index).await?
+    };
     if let Some(schema) = output_schema {
         super::schema::validate(&schema, &value)
             .map_err(|error| format!("Returned value does not match outputSchema: {error}"))?;
@@ -645,6 +751,126 @@ mod tests {
                 }
             }
         };
+    }
+
+    #[myko::myko_command(String)]
+    pub struct DiagnosticsEdit {
+        value: String,
+    }
+    impl myko::command::CommandHandler for DiagnosticsEdit {
+        fn execute(
+            self,
+            _: myko::command::CommandContext,
+        ) -> Result<String, myko::command::CommandError> {
+            Ok(self.value)
+        }
+    }
+
+    #[myko::myko_report(Value)]
+    pub struct DiagnosticsEcho {
+        commands: Vec<Value>,
+        incomplete: bool,
+        context: Option<Value>,
+    }
+    impl myko::report::ReportHandler for DiagnosticsEcho {
+        type Output = Value;
+        fn compute(
+            &self,
+            _: myko::report::ReportContext,
+        ) -> impl myko::hyphae::Materialize<Arc<Value>, myko::hyphae::Definite> {
+            myko::hyphae::Cell::new(Arc::new(json!({"commands": self.commands, "incomplete": self.incomplete, "context": self.context}))).lock()
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_diagnostics_use_actual_commands_even_when_return_hides_them()
+    -> anyhow::Result<()> {
+        let server = crate::MykoServer::builder().build();
+        let executor = Executor::InProcess(Arc::new(server.ctx()));
+        let info = ServerInfo {
+            execute_diagnostics_report: Some("DiagnosticsEcho".into()),
+            ..Default::default()
+        };
+        for (code, errored) in [
+            (
+                "await myko.command('DiagnosticsEdit', {value:'actual'}); return 'valid';",
+                false,
+            ),
+            (
+                "await myko.command('DiagnosticsEdit', {value:'actual'}); throw new Error('later');",
+                true,
+            ),
+        ] {
+            let response = handle_tools_call(json!(1), Some(json!({"name":"execute", "arguments": {"code":code, "diagnosticsContext":{"sessionId":"s"}}})), &ClientFilters::default(), &executor, &info).await;
+            let body = response
+                .result
+                .ok_or_else(|| anyhow::anyhow!("missing result"))?;
+            anyhow::ensure!((body.get("isError") == Some(&json!(true))) == errored);
+            let extra: Value = serde_json::from_str(
+                body.pointer("/content/1/text")
+                    .unwrap_or(&Value::Null)
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing diagnostics"))?,
+            )?;
+            let evidence = &extra
+                .pointer("/executeDiagnostics/result")
+                .unwrap_or(&Value::Null);
+            anyhow::ensure!(evidence.pointer("/commands/0/id") == Some(&json!("DiagnosticsEdit")));
+            anyhow::ensure!(
+                evidence.pointer("/commands/0/arguments/value") == Some(&json!("actual"))
+            );
+            anyhow::ensure!(
+                evidence.pointer("/commands/0/output/result") == Some(&json!("actual"))
+            );
+            anyhow::ensure!(evidence.get("incomplete") == Some(&json!(errored)));
+            anyhow::ensure!(evidence.pointer("/context/sessionId") == Some(&json!("s")));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hidden_diagnostics_are_unverified_and_read_only_calls_have_no_extra_content()
+    -> anyhow::Result<()> {
+        let server = crate::MykoServer::builder().build();
+        let executor = Executor::InProcess(Arc::new(server.ctx()));
+        let info = ServerInfo {
+            execute_diagnostics_report: Some("DiagnosticsEcho".into()),
+            ..Default::default()
+        };
+        let filter = ClientFilters::from_strings(None, Some("report_DiagnosticsEcho"), None, None);
+        let denied = handle_tools_call(json!(1), Some(json!({"name":"execute", "arguments":{"code":"await myko.command('DiagnosticsEdit', {value:'actual'}); return true;"}})), &filter, &executor, &info).await;
+        let denied = denied
+            .result
+            .ok_or_else(|| anyhow::anyhow!("missing result"))?;
+        let diagnostics: Value = serde_json::from_str(
+            denied
+                .pointer("/content/1/text")
+                .unwrap_or(&Value::Null)
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing diagnostics"))?,
+        )?;
+        anyhow::ensure!(
+            diagnostics.pointer("/executeDiagnostics/outcome") == Some(&json!("unverified"))
+        );
+        anyhow::ensure!(diagnostics.pointer("/executeDiagnostics/result").is_none());
+        let response = handle_tools_call(
+            json!(1),
+            Some(json!({"name":"execute", "arguments":{"code":"return 42;"}})),
+            &ClientFilters::default(),
+            &executor,
+            &info,
+        )
+        .await;
+        anyhow::ensure!(
+            response
+                .result
+                .as_ref()
+                .and_then(|r| r.get("content"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                == Some(1)
+        );
+        Ok(())
     }
 
     fn make_request(method: &str) -> McpRequest {
