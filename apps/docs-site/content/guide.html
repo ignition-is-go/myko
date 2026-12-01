@@ -903,7 +903,11 @@ pub struct ThumbnailOf;</code></pre></div>
                     |(_, photo): &amp;EdgeKey, _| Arc::clone(photo),
                     |thumbnail: &amp;Arc&lt;str&gt;, _| Arc::clone(thumbnail),
                 )
-                .map_joined_values(|_, _, thumbnails| thumbnails.is_empty())
+                .map_joined_values(|_, _, thumbnails| {
+                    thumbnails
+                        .iter()
+                        .all(|(_, thumbnail)| thumbnail.fits &lt; THUMBNAIL_FITS)
+                })
                 .select(|missing| *missing)
 // ...
 /// Making a photo's thumbnail, saved with [`crate::RecordThumbnail`].
@@ -1043,6 +1047,9 @@ pub struct MakeThumbnail;</code></pre></div>
   <div class="g-body">
   <span id="server"></span>
   <ul class="parts">
+    <li data-rule="N10" data-mk="not"><p class="p-claim"><span class="mk"></span><strong>Large bytes travel as blobs, outside the log.</strong> An entity field holds the hash of its bytes, not the bytes. The entity copies and keeps its history as any other; the bytes are fetched on demand from any node allowed to serve them, checked against the hash as they arrive, and resumable. Whoever may read the entity may fetch its blobs, and nobody else. A node's role decides whether it keeps a blob or fetches it only to show it, and an old hash in an entity's history keeps its bytes only as long as some node chooses to. The transfer is Iroh's content-addressed blob transfer, on the same connections nodes already use. A blob is always named by its content address, its hash, wherever it is kept, so the same bytes have the same key on every node and in every store. Where a node keeps its blobs is a storage backend it chooses, as it chooses where its history lives (N4): a local directory first, and later others such as an object store, without changing the key, the entity that names it, or how it travels. Today, a photo's original is stored as chunk entities in the log, so every byte is journaled, copied as entries and kept in history, and one command carries at most about 4 MiB of it.</p></li>
+    <li data-rule="N11" data-mk="not"><p class="p-claim"><span class="mk"></span><strong>An application can open a live channel on an entity.</strong> A channel is named on an entity, such as the feed of a camera or the cursors in a document, and carries typed frames that are never journaled. Who may join follows from the path to the entity when the channel opens. Frames go over Iroh streams when they must arrive in order, and over datagrams when a lost frame should be skipped. Today, the only route between nodes is the log, so an application that needs a live stream opens its own connection and makes its own access check.</p></li>
+    <li data-rule="N12" data-mk="not"><p class="p-claim"><span class="mk"></span><strong>Blobs and channels fan out through relaying nodes.</strong> A node that may read an entity can relay its blobs and channel frames to other nodes that may, so one source can reach many viewers without sending to each, and an always-on node can serve a feed it does not originate. A relay forwards frames without parsing them, as it forwards entries. Today, there is no relay of either.</p></li>
     <li data-rule="N4" data-mk="open"><p class="p-claim"><span class="mk"></span><strong>Whether storage is a choice per node.</strong> The candidate: the same history can sit in an embedded file or a database. Today, PostgreSQL and an embedded store both exist, and a node that copies between devices can use only the embedded store.</p></li>
     <li data-mk="partly"><p class="p-claim"><span class="mk"></span><strong>A node replays its stored history before it accepts connections.</strong> Today, this holds for PostgreSQL storage.</p></li>
     <li data-mk="partly"><p class="p-claim"><span class="mk"></span><strong>Database storage keeps one row per event and announces new ones as they commit.</strong> A node listens before it replays, so nothing committed during replay is missed. Today, PostgreSQL does this, and a node that copies between devices cannot use it.</p></li>
