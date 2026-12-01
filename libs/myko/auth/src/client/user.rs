@@ -10,8 +10,8 @@ use std::{
 
 use futures::future::{BoxFuture, FutureExt as _, Shared};
 use oauth2::{
-    AuthType, ClientId, DeviceCodeErrorResponseType, RefreshToken, RequestTokenError, Scope,
-    StandardDeviceAuthorizationResponse, TokenResponse,
+    AsyncHttpClient, AuthType, ClientId, DeviceCodeErrorResponseType, RefreshToken,
+    RequestTokenError, Scope, StandardDeviceAuthorizationResponse, TokenResponse,
     basic::{BasicClient, BasicErrorResponseType, BasicTokenResponse},
 };
 use tokio::sync::{Mutex, Notify, watch};
@@ -332,9 +332,13 @@ impl UserSignIn {
             user_code: Some(details.user_code().secret().clone()),
             expires_at: SystemTime::now().checked_add(details.expires_in()),
         });
+        let poll = TimedHttp {
+            http: inner.provider.http(),
+            last_sent: SyncMutex::new(Instant::now()),
+        };
         let response = client
             .exchange_device_access_token(&details)
-            .request_async(inner.provider.http(), tokio::time::sleep, None)
+            .request_async(&poll, tokio::time::sleep, None)
             .await
             .map_err(|error| match error {
                 RequestTokenError::ServerResponse(response) => match response.error() {
@@ -344,10 +348,11 @@ impl UserSignIn {
                 },
                 _ => SignInFailure::provider("the token request failed"),
             })?;
-        Ok(Grant {
-            response,
-            started: Instant::now(),
-        })
+        let started = *poll
+            .last_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(Grant { response, started })
     }
 
     async fn credentials_now(&self) -> Result<Credentials, AuthError> {
@@ -461,6 +466,27 @@ impl Inner {
 impl CredentialProvider for UserSignIn {
     fn credentials(&self) -> BoxFuture<'_, Result<Credentials, AuthError>> {
         Box::pin(self.credentials_now())
+    }
+}
+
+/// Notes when each request is sent, because a token's lifetime runs from the
+/// device-flow poll that was answered with it, not from when the answer
+/// arrived.
+struct TimedHttp<'a> {
+    http: &'a reqwest::Client,
+    last_sent: SyncMutex<Instant>,
+}
+
+impl<'c> AsyncHttpClient<'c> for TimedHttp<'_> {
+    type Error = <reqwest::Client as AsyncHttpClient<'c>>::Error;
+    type Future = <reqwest::Client as AsyncHttpClient<'c>>::Future;
+
+    fn call(&'c self, request: oauth2::HttpRequest) -> Self::Future {
+        *self
+            .last_sent
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        self.http.call(request)
     }
 }
 

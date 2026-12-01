@@ -187,6 +187,29 @@ async fn device_sign_in_shows_the_code_and_survives_a_restart() -> Result {
 }
 
 #[tokio::test]
+async fn a_device_token_ages_from_the_request_that_issued_it() -> Result {
+    let server = FakeAs::start().await?;
+    server.script("/device", [device_reply(&server)]);
+    // Expires two seconds after it is requested, so it is due for renewal
+    // one second in: before the slow response arrives.
+    server.script(
+        "/token",
+        [
+            Reply::token("slow", Some("refresh-1"), 2).after(Duration::from_millis(1500)),
+            Reply::token("renewed", Some("refresh-2"), 3600),
+        ],
+    );
+    let sign_in = user(
+        &server,
+        Timeouts::default(),
+        Arc::new(MemoryStore::default()),
+    )?;
+    sign_in.device().await?;
+    assert_eq!(bearer(&sign_in).await?.as_deref(), Some("renewed"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_second_attempt_is_refused_and_cancel_ends_the_first() -> Result {
     let server = FakeAs::start().await?;
     server.script("/device", [device_reply(&server)]);
@@ -454,7 +477,10 @@ async fn a_rotated_token_the_store_cannot_save_replaces_the_stale_one_with_nothi
     assert!(restarted.restore().await?);
     assert!(restarted.is_persistent());
     store.broken.store(true, Ordering::Release);
-    server.script("/token", [Reply::token("refreshed", Some("refresh-2"), 3600)]);
+    server.script(
+        "/token",
+        [Reply::token("refreshed", Some("refresh-2"), 3600)],
+    );
     assert_eq!(bearer(&restarted).await?.as_deref(), Some("refreshed"));
     assert_eq!(
         store.only_token(),
