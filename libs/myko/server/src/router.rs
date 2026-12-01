@@ -318,6 +318,30 @@ pub(crate) async fn route_connection_with_paths_and_auth(
         return Ok(());
     }
 
+    if head.method == "GET"
+        && path != mcp_path
+        && let Some(document) = path
+            .strip_prefix(websocket_path.trim_end_matches('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .and_then(|name| provider.as_ref()?.public_document(name))
+    {
+        let body = serde_json::to_vec(document)?;
+        write_full(
+            &mut stream,
+            200,
+            "OK",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cache-Control", "no-store"),
+                ("Access-Control-Allow-Origin", "*"),
+            ],
+            &body,
+        )
+        .await?;
+        shutdown_cleanly(stream).await;
+        return Ok(());
+    }
+
     if head.method == "POST"
         && path == mcp_path
         && let Some(provider) = &provider

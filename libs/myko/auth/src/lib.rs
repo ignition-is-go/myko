@@ -13,6 +13,7 @@ pub mod scopes;
 mod service_clients;
 mod timeouts;
 use std::{
+    collections::BTreeMap,
     fmt,
     sync::{
         Arc,
@@ -221,7 +222,32 @@ pub struct MykoAuthProvider {
     live_permissions: bool,
     mcp_oauth: Option<OAuthResource>,
     oauth_server: Option<Arc<oauth::OAuthServer>>,
+    public_documents: BTreeMap<String, Value>,
 }
+
+/// Why [`MykoAuthProvider::with_public_document`] refused a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicDocumentError {
+    /// The path is not a relative path of plain segments without a query or fragment.
+    InvalidPath(String),
+    /// The path is `mcp` or starts with `oauth`, which Myko serves itself.
+    Reserved(String),
+    /// Another public document already uses the path.
+    Duplicate(String),
+}
+impl fmt::Display for PublicDocumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(path) => {
+                write!(f, "public document path {path:?} is not a relative path")
+            }
+            Self::Reserved(path) => write!(f, "public document path {path:?} is reserved by Myko"),
+            Self::Duplicate(path) => write!(f, "public document path {path:?} is already used"),
+        }
+    }
+}
+impl std::error::Error for PublicDocumentError {}
+
 impl MykoAuthProvider {
     pub fn new(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
         Self {
@@ -231,7 +257,48 @@ impl MykoAuthProvider {
             live_permissions: false,
             mcp_oauth: None,
             oauth_server: None,
+            public_documents: BTreeMap::new(),
         }
+    }
+
+    /// Serve `body` as JSON to unauthenticated `GET` requests for `path`,
+    /// resolved under the server's Myko WebSocket path: `auth/device` is
+    /// served at `/myko/auth/device` by default. Keeping every document under
+    /// that prefix lets one ingress rule cover the whole server.
+    ///
+    /// Use it for discovery documents a client reads before it can sign in.
+    /// # Errors
+    /// Rejects a path that is absolute, empty, has empty, `.` or `..`
+    /// segments, carries a query or fragment, is `mcp` or starts with
+    /// `oauth`, or is already registered.
+    pub fn with_public_document(
+        mut self,
+        path: impl Into<String>,
+        body: Value,
+    ) -> Result<Self, PublicDocumentError> {
+        let path = path.into();
+        if path.contains(['?', '#'])
+            || path.chars().any(char::is_whitespace)
+            || path
+                .split('/')
+                .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            return Err(PublicDocumentError::InvalidPath(path));
+        }
+        if path == "mcp" || path.starts_with("mcp/") || path.starts_with("oauth") {
+            return Err(PublicDocumentError::Reserved(path));
+        }
+        if self.public_documents.contains_key(&path) {
+            return Err(PublicDocumentError::Duplicate(path));
+        }
+        self.public_documents.insert(path, body);
+        Ok(self)
+    }
+
+    /// The public document registered at the relative `path`, if any.
+    #[must_use]
+    pub fn public_document(&self, path: &str) -> Option<&Value> {
+        self.public_documents.get(path)
     }
     /// Require authenticated MCP admission and advertise its OAuth resource.
     /// Anonymous Myko WebSocket operations retain their configured policy.
