@@ -7,6 +7,8 @@ use std::{
     },
 };
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod async_report_dispatch;
 mod cbor_json;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod entity_sync;
@@ -1331,19 +1333,17 @@ impl MykoClient {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            wasm_bindgen_futures::spawn_local(async move {
-                loop {
-                    while let Ok((tx, response)) = rx.try_recv() {
-                        let Some(inner) = weak.upgrade() else { return };
-                        dispatch_report_result(&inner, &tx, response);
-                    }
-                    if rx.is_disconnected() {
-                        break;
-                    }
-                    gloo_timers::future::TimeoutFuture::new(8).await;
-                }
+            let (worker, guard) = async_report_dispatch::worker(rx, move |(tx, response)| {
+                let Some(inner) = weak.upgrade() else {
+                    return false;
+                };
+                dispatch_report_result(&inner, &tx, response);
+                true
             });
-            CallbackGuard::noop()
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = worker.await;
+            });
+            guard
         }
     }
 
