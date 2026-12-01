@@ -1,6 +1,10 @@
 //! Auth0 login methods using shared OIDC verification and PKCE binding.
-use crate::{JwtVerifier, read_json};
-use myko_auth::AuthError;
+use crate::LEGACY_TIMEOUTS;
+use myko_auth::{
+    AuthError,
+    client::{read_json, secure_url},
+    jwt::JwtAuthenticator,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -42,7 +46,7 @@ pub enum ProviderEmailError {
 pub struct LoginProvider {
     config: LoginConfig,
     http: reqwest::Client,
-    verifier: JwtVerifier,
+    verifier: JwtAuthenticator,
 }
 impl LoginProvider {
     /// Configure an explicitly trusted Auth0 key endpoint.
@@ -57,12 +61,13 @@ impl LoginProvider {
         if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
             return Err(AuthError::Unavailable);
         }
-        let verifier = JwtVerifier::with_jwks_uri_and_client(
+        let verifier = JwtAuthenticator::with_jwks_uri(
             &config.issuer,
             &config.client_id,
             jwks_uri,
-            http.clone(),
-        )?;
+            LEGACY_TIMEOUTS,
+        )?
+        .with_http_client(http.clone());
         Ok(Self {
             config,
             http,
@@ -225,22 +230,9 @@ impl LoginProvider {
     }
 }
 
-pub(crate) fn endpoint(value: &str) -> Result<reqwest::Url, AuthError> {
-    let url = reqwest::Url::parse(value.trim()).map_err(|_| AuthError::Unavailable)?;
-    let local = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+fn endpoint(value: &str) -> Result<reqwest::Url, AuthError> {
+    let url = secure_url(value)?;
+    if url.query().is_some() {
         return Err(AuthError::Unavailable);
     }
     Ok(url)

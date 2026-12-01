@@ -1,0 +1,368 @@
+//! Verification of RS256 JWT access tokens from an external authorization server.
+//!
+//! Access tokens must target the configured API audience. Verification never
+//! contacts the authorization server per request: signing keys are cached, and
+//! ID tokens are never accepted as API credentials.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use futures::future::BoxFuture;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use crate::{
+    AuthError, AuthenticatedIdentity, Authenticator, Credentials, Principal, PrincipalKind,
+    Timeouts,
+    client::{MAX_TOKEN_BYTES, Provider, http_client, read_json, secure_url},
+};
+
+const KEY_TTL: Duration = Duration::from_mins(10);
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_KEYS: usize = 128;
+
+struct KeyCache {
+    keys: JwkSet,
+    fetched_at: Option<Instant>,
+    last_attempt: Option<Instant>,
+}
+
+impl KeyCache {
+    const fn new(keys: JwkSet, fetched_at: Option<Instant>) -> Self {
+        Self {
+            keys,
+            fetched_at,
+            last_attempt: fetched_at,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Jwks {
+    Uri(url::Url),
+    Discovered(Provider),
+}
+
+/// Verifies RS256 API access tokens with cached signing keys.
+///
+/// Keys refresh after ten minutes. Unknown key IDs trigger at most one refresh
+/// per thirty seconds. A stale cache fails closed when refreshing fails.
+/// Clones and [`for_audience`](Self::for_audience) share the key cache.
+#[derive(Clone)]
+pub struct JwtAuthenticator {
+    issuer: String,
+    audience: String,
+    http: reqwest::Client,
+    jwks: Jwks,
+    keys: Arc<Mutex<KeyCache>>,
+}
+
+impl Provider {
+    /// Verify access tokens issued for this provider's target API, with signing
+    /// keys from the `jwks_uri` of its discovery document.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unavailable`] when the provider has no target API.
+    pub fn verifier(&self) -> Result<JwtAuthenticator, AuthError> {
+        let audience = self.target().api().ok_or(AuthError::Unavailable)?;
+        Ok(JwtAuthenticator::build(
+            self.issuer().to_owned(),
+            audience,
+            self.http().clone(),
+            Jwks::Discovered(self.clone()),
+        ))
+    }
+}
+
+impl JwtAuthenticator {
+    /// Verify tokens from `issuer` for `audience` with signing keys from an
+    /// explicitly trusted key endpoint. The issuer is compared exactly.
+    /// Loopback HTTP is permitted for local providers; others require HTTPS.
+    ///
+    /// # Errors
+    /// Rejects unsafe URLs or an empty audience.
+    pub fn with_jwks_uri(
+        issuer: &str,
+        audience: &str,
+        jwks_uri: &str,
+        timeouts: Timeouts,
+    ) -> Result<Self, AuthError> {
+        let issuer_url = secure_url(issuer)?;
+        let jwks_uri = secure_url(jwks_uri)?;
+        if issuer_url.query().is_some() || jwks_uri.query().is_some() {
+            return Err(AuthError::Unavailable);
+        }
+        if audience.trim().is_empty() {
+            return Err(AuthError::Unavailable);
+        }
+        Ok(Self::build(
+            issuer.to_owned(),
+            audience,
+            http_client(timeouts.http)?,
+            Jwks::Uri(jwks_uri),
+        ))
+    }
+
+    fn build(issuer: String, audience: &str, http: reqwest::Client, jwks: Jwks) -> Self {
+        Self {
+            issuer,
+            audience: audience.to_owned(),
+            http,
+            jwks,
+            keys: Arc::new(Mutex::new(KeyCache::new(JwkSet { keys: Vec::new() }, None))),
+        }
+    }
+
+    /// Fetch signing keys with the caller's HTTP trust roots and policy.
+    #[must_use]
+    pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
+    /// Seed keys from a trusted source, such as an app's startup key fetch.
+    /// The same expiry and refresh rules apply to seeded and downloaded keys.
+    ///
+    /// # Errors
+    /// Rejects more than 128 keys.
+    pub fn with_keys(mut self, keys: JwkSet) -> Result<Self, AuthError> {
+        if keys.keys.len() > MAX_KEYS {
+            return Err(AuthError::Unavailable);
+        }
+        self.keys = Arc::new(Mutex::new(KeyCache::new(keys, Some(Instant::now()))));
+        Ok(self)
+    }
+
+    /// Bind another expected audience while sharing the signing-key cache.
+    /// # Errors
+    /// Rejects an empty audience.
+    pub fn for_audience(&self, audience: &str) -> Result<Self, AuthError> {
+        if audience.trim().is_empty() {
+            return Err(AuthError::Unavailable);
+        }
+        let mut verifier = self.clone();
+        audience.clone_into(&mut verifier.audience);
+        Ok(verifier)
+    }
+
+    /// The exact issuer that verified tokens must carry.
+    #[must_use]
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    async fn key(&self, kid: &str) -> Result<DecodingKey, AuthError> {
+        let mut cache = self.keys.lock().await;
+        let fresh = cache.fetched_at.is_some_and(|at| at.elapsed() < KEY_TTL);
+        if fresh && let Some(key) = cache.keys.find(kid) {
+            return decoding_key(key);
+        }
+        if cache
+            .last_attempt
+            .is_some_and(|at| at.elapsed() < REFRESH_COOLDOWN)
+        {
+            return Err(if fresh {
+                AuthError::Unauthenticated
+            } else {
+                AuthError::Unavailable
+            });
+        }
+        cache.last_attempt = Some(Instant::now());
+        cache.keys = self.fetch_keys().await?;
+        cache.fetched_at = Some(Instant::now());
+        cache
+            .keys
+            .find(kid)
+            .ok_or(AuthError::Unauthenticated)
+            .and_then(decoding_key)
+    }
+
+    async fn fetch_keys(&self) -> Result<JwkSet, AuthError> {
+        let uri = match &self.jwks {
+            Jwks::Uri(uri) => uri.clone(),
+            Jwks::Discovered(provider) => provider.endpoints().await?.jwks.clone(),
+        };
+        let response = self
+            .http
+            .get(uri)
+            .send()
+            .await
+            .map_err(|_| AuthError::Unavailable)?;
+        let keys: JwkSet = serde_json::from_value(read_json(response).await?)
+            .map_err(|_| AuthError::Unavailable)?;
+        if keys.keys.is_empty()
+            || keys.keys.len() > MAX_KEYS
+            || !keys.keys.iter().any(|key| decoding_key(key).is_ok())
+        {
+            return Err(AuthError::Unavailable);
+        }
+        Ok(keys)
+    }
+
+    /// Load trusted signing keys before accepting traffic.
+    /// # Errors
+    /// Rejects unavailable or invalid key documents.
+    pub async fn preload(&self) -> Result<(), AuthError> {
+        let mut cache = self.keys.lock().await;
+        cache.last_attempt = Some(Instant::now());
+        cache.keys = self.fetch_keys().await?;
+        cache.fetched_at = Some(Instant::now());
+        drop(cache);
+        Ok(())
+    }
+
+    /// Verify signature, signing-key restrictions, issuer, audience, expiry and not-before.
+    /// # Errors
+    /// Rejects invalid credentials or unavailable signing-key authority.
+    pub async fn verify_claims(&self, token: &str) -> Result<Value, AuthError> {
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(AuthError::Unauthenticated);
+        }
+        let header = decode_header(token).map_err(|_| AuthError::Unauthenticated)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(AuthError::Unauthenticated);
+        }
+        let kid = header
+            .kid
+            .filter(|s| !s.is_empty())
+            .ok_or(AuthError::Unauthenticated)?;
+        let key = self.key(&kid).await?;
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.leeway = 0;
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.set_audience(&[self.audience.as_str()]);
+        let claims = decode::<Value>(token, &key, &validation)
+            .map_err(|error| {
+                if matches!(
+                    error.kind(),
+                    jsonwebtoken::errors::ErrorKind::ExpiredSignature
+                ) {
+                    AuthError::Expired
+                } else {
+                    AuthError::Unauthenticated
+                }
+            })?
+            .claims;
+        if claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .is_none_or(|subject| subject.trim().is_empty())
+        {
+            return Err(AuthError::Unauthenticated);
+        }
+        Ok(claims)
+    }
+
+    /// Enforce OIDC authorized-party and nonce binding in addition to JWT validation.
+    /// # Errors
+    /// Rejects tokens for another client or login transaction.
+    pub async fn verify_id_token(
+        &self,
+        token: &str,
+        nonce: Option<&str>,
+    ) -> Result<Value, AuthError> {
+        let claims = self.verify_claims(token).await?;
+        let azp = claims.get("azp").and_then(Value::as_str);
+        if azp.is_some_and(|azp| azp != self.audience)
+            || (claims
+                .get("aud")
+                .and_then(Value::as_array)
+                .is_some_and(|aud| aud.len() > 1)
+                && azp != Some(self.audience.as_str()))
+            || nonce.is_some_and(|nonce| claims.get("nonce").and_then(Value::as_str) != Some(nonce))
+        {
+            return Err(AuthError::Unauthenticated);
+        }
+        Ok(claims)
+    }
+
+    async fn verify(&self, credentials: Credentials) -> Result<AuthenticatedIdentity, AuthError> {
+        let token = credentials.bearer.ok_or(AuthError::Unauthenticated)?;
+        let claims = self.verify_claims(&token).await?;
+        let subject = claims
+            .get("sub")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(AuthError::Unauthenticated)?
+            .to_owned();
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_u64)
+            .ok_or(AuthError::Unauthenticated)?;
+        let expires_at = UNIX_EPOCH
+            .checked_add(Duration::from_secs(exp))
+            .ok_or(AuthError::Unauthenticated)?;
+        if expires_at <= SystemTime::now() {
+            return Err(AuthError::Expired);
+        }
+        let client_id = claims
+            .get("azp")
+            .or_else(|| claims.get("client_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let kind = if is_service(&claims, &subject, client_id.as_deref()) {
+            PrincipalKind::Service
+        } else {
+            PrincipalKind::User
+        };
+        let scopes = claims
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        Ok(AuthenticatedIdentity {
+            user_id: None,
+            principal: Principal {
+                issuer: self.issuer.clone(),
+                subject,
+                kind,
+            },
+            client_id,
+            scopes,
+            delegation: Vec::new(),
+            claims,
+            expires_at,
+        })
+    }
+}
+
+/// Whether a token was issued to a client acting for itself rather than for a user.
+///
+/// RFC 9068 gives a client-credentials token the client's own ID as subject.
+/// Auth0 writes the subject as `{client id}@clients` and marks the grant with
+/// `gty: client-credentials`. Any of these makes the principal a service.
+fn is_service(claims: &Value, subject: &str, client_id: Option<&str>) -> bool {
+    claims.get("gty").and_then(Value::as_str) == Some("client-credentials")
+        || client_id.is_some_and(|id| subject == id || subject.strip_suffix("@clients") == Some(id))
+}
+
+fn decoding_key(jwk: &jsonwebtoken::jwk::Jwk) -> Result<DecodingKey, AuthError> {
+    let value = serde_json::to_value(jwk).map_err(|_| AuthError::Unauthenticated)?;
+    if value.get("kty").and_then(Value::as_str) != Some("RSA")
+        || value.get("alg").is_some_and(|v| v != "RS256")
+        || value.get("use").is_some_and(|v| v != "sig")
+        || value.get("key_ops").is_some_and(|v| {
+            !v.as_array()
+                .is_some_and(|ops| ops.iter().any(|op| op == "verify"))
+        })
+    {
+        return Err(AuthError::Unauthenticated);
+    }
+    DecodingKey::from_jwk(jwk).map_err(|_| AuthError::Unauthenticated)
+}
+
+impl Authenticator for JwtAuthenticator {
+    fn authenticate(
+        &self,
+        credentials: Credentials,
+    ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(self.verify(credentials))
+    }
+}

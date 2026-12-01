@@ -1,3 +1,5 @@
+// These tests pin the released behaviour of the deprecated Auth0 types.
+#![allow(deprecated)]
 #![allow(clippy::panic_in_result_fn)]
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -194,6 +196,7 @@ async fn tokens_for_an_api_can_have_multiple_audiences() -> Result {
 }
 
 #[test]
+#[cfg_attr(not(feature = "client-credentials"), allow(clippy::unnecessary_wraps))]
 fn invalid_issuer_configuration_and_debug_secrets_are_rejected() -> Result {
     for issuer in [
         "http://tenant.example/",

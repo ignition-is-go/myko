@@ -5,10 +5,13 @@ pub use access::AuthenticatedAccess;
 pub mod client;
 pub mod client_events;
 pub mod identity;
+#[cfg(all(feature = "jwt", not(target_arch = "wasm32")))]
+pub mod jwt;
 pub mod oauth;
 pub mod public_access;
 pub mod scopes;
 mod service_clients;
+mod timeouts;
 use std::{
     fmt,
     sync::{
@@ -27,6 +30,7 @@ pub use scopes::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use service_clients::ServiceClients;
+pub use timeouts::Timeouts;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrincipalKind {

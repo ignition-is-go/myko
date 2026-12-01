@@ -1,19 +1,22 @@
+#![allow(deprecated)]
 use std::fmt;
 
 use futures::future::BoxFuture;
 use myko_auth::{
     AuthError, CredentialProvider, Credentials,
-    client::{ClientAuth, ClientCredentials, TargetResource, TokenEndpoint},
+    client::{ClientAuth, ClientCredentials, Provider, Secret, ServiceAccount, TargetResource},
 };
 
-use crate::Issuer;
+use crate::{LEGACY_TIMEOUTS, tenant_issuer};
 
 /// Obtains API access tokens using Auth0's client credentials grant.
 ///
-/// This is [`ClientCredentials`] configured for Auth0's fixed token endpoint,
-/// `client_secret_post`, and `audience` parameter. Clones share the token cache.
-/// Reconnects reuse a valid token and renew it before expiry. The client secret
-/// is sent only to the configured HTTPS issuer.
+/// Clones share the token cache. Reconnects reuse a valid token and renew it
+/// before expiry. The client secret is sent only to the tenant's token endpoint.
+#[deprecated(
+    since = "7.2.0",
+    note = "use `myko_auth::client::Provider::new(issuer, timeouts)?.with_target(TargetResource::Audience(api)).client_credentials(account).with_client_auth(ClientAuth::Post)`"
+)]
 #[derive(Clone)]
 pub struct Auth0ClientCredentials {
     issuer: String,
@@ -40,24 +43,23 @@ impl Auth0ClientCredentials {
         client_id: String,
         client_secret: String,
     ) -> Result<Self, AuthError> {
-        Self::for_issuer(&Issuer::new(issuer, audience)?, client_id, client_secret)
+        let issuer = tenant_issuer(issuer, audience)?;
+        let provider = Provider::new(issuer.as_str(), LEGACY_TIMEOUTS)?
+            .with_target(TargetResource::Audience(audience.to_owned()));
+        Self::from_provider(&provider, client_id, client_secret)
     }
 
-    fn for_issuer(
-        issuer: &Issuer,
+    fn from_provider(
+        provider: &Provider,
         client_id: String,
         client_secret: String,
     ) -> Result<Self, AuthError> {
-        let inner = ClientCredentials::new(
-            TokenEndpoint::Fixed(issuer.endpoint("oauth/token")?.to_string()),
-            client_id,
-            client_secret,
-        )?
-        .with_client_auth(ClientAuth::Post)
-        .with_target(TargetResource::Audience(issuer.audience.clone()));
+        let account = ServiceAccount::new(client_id, Secret::new(client_secret))?;
         Ok(Self {
-            issuer: issuer.url.to_string(),
-            inner,
+            issuer: provider.issuer().to_owned(),
+            inner: provider
+                .client_credentials(account)
+                .with_client_auth(ClientAuth::Post),
         })
     }
 
@@ -79,106 +81,58 @@ impl CredentialProvider for Auth0ClientCredentials {
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-    };
-
-    type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+    use crate::support::{FakeAs, Reply, Result};
 
     async fn fixture(
-        expires_in: u64,
-        tokens: &[&str],
-    ) -> Result<(
-        Auth0ClientCredentials,
-        tokio::task::JoinHandle<Result<usize>>,
-    )> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let tokens: Vec<String> = tokens.iter().map(|token| (*token).to_owned()).collect();
-        let handle = tokio::spawn(async move {
-            let mut count = 0usize;
-            for token in tokens {
-                let (mut stream, _) = listener.accept().await?;
-                let mut bytes = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = stream.read(&mut chunk).await?;
-                    if n == 0 {
-                        return Err("incomplete request".into());
-                    }
-                    bytes.extend_from_slice(chunk.get(..n).ok_or("chunk")?);
-                    if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let request = String::from_utf8(bytes)?;
-                let headers_end = request.find("\r\n\r\n").ok_or("headers")?.saturating_add(4);
-                let length = request
-                    .lines()
-                    .find_map(|line| {
-                        line.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .map(str::trim)
-                            .and_then(|n| n.parse::<usize>().ok())
-                    })
-                    .ok_or("content length")?;
-                let mut body = request
-                    .get(headers_end..)
-                    .ok_or("body")?
-                    .as_bytes()
-                    .to_vec();
-                while body.len() < length {
-                    let n = stream.read(&mut chunk).await?;
-                    if n == 0 {
-                        return Err("incomplete body".into());
-                    }
-                    body.extend_from_slice(chunk.get(..n).ok_or("chunk")?);
-                }
-                let body = String::from_utf8(body)?;
-                assert!(request.starts_with("POST /oauth/token HTTP/1.1\r\n"));
-                assert!(body.contains("grant_type=client_credentials"));
-                assert!(body.contains("audience=myko-api"));
-                assert!(body.contains("client_id=machine-1"));
-                assert!(body.contains("client_secret=fixture-secret"));
-                let response = serde_json::json!({"access_token":token,"token_type":"Bearer","expires_in":expires_in}).to_string();
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",response.len()).as_bytes()).await?;
-                count = count.saturating_add(1);
-            }
-            Ok(count)
-        });
-        let url = reqwest::Url::parse(&format!("http://{address}/"))?;
-        let issuer = Issuer {
-            identifier: url.to_string(),
-            url,
-            audience: "myko-api".to_owned(),
-        };
-        let provider = Auth0ClientCredentials::for_issuer(
-            &issuer,
+        replies: impl IntoIterator<Item = Reply>,
+    ) -> Result<(Auth0ClientCredentials, FakeAs)> {
+        let server = FakeAs::start().await?;
+        server.script("/token", replies);
+        let provider = Provider::new(&server.issuer, LEGACY_TIMEOUTS)?
+            .with_target(TargetResource::Audience("myko-api".into()));
+        let credentials = Auth0ClientCredentials::from_provider(
+            &provider,
             "machine-1".to_owned(),
             "fixture-secret".to_owned(),
         )?;
-        Ok((provider, handle))
+        Ok((credentials, server))
     }
 
     #[tokio::test]
     async fn repeated_connections_share_cached_machine_credentials() -> Result {
-        let (provider, requests) = fixture(60, &["first-token"]).await?;
+        let (provider, server) = fixture([Reply::token("first-token", None, 60)]).await?;
         assert_eq!(
             provider.credentials().await?.bearer.as_deref(),
             Some("first-token")
         );
-        assert_eq!(requests.await??, 1);
         assert_eq!(
             provider.clone().credentials().await?.bearer.as_deref(),
             Some("first-token")
+        );
+        let requests = server.requests("/token");
+        let [request] = requests.as_slice() else {
+            return Err("expected one token request".into());
+        };
+        assert_eq!(
+            request.form("grant_type").as_deref(),
+            Some("client_credentials")
+        );
+        assert_eq!(request.form("audience").as_deref(), Some("myko-api"));
+        assert_eq!(request.form("client_id").as_deref(), Some("machine-1"));
+        assert_eq!(
+            request.form("client_secret").as_deref(),
+            Some("fixture-secret")
         );
         Ok(())
     }
 
     #[tokio::test]
     async fn tokens_inside_renewal_margin_are_replaced() -> Result {
-        let (provider, requests) = fixture(1, &["first-token", "second-token"]).await?;
+        let (provider, server) = fixture([
+            Reply::token("first-token", None, 1),
+            Reply::token("second-token", None, 1),
+        ])
+        .await?;
         assert_eq!(
             provider.credentials().await?.bearer.as_deref(),
             Some("first-token")
@@ -187,18 +141,17 @@ mod tests {
             provider.credentials().await?.bearer.as_deref(),
             Some("second-token")
         );
-        assert_eq!(requests.await??, 2);
+        assert_eq!(server.requests("/token").len(), 2);
         Ok(())
     }
 
     #[tokio::test]
     async fn zero_lifetime_tokens_are_rejected() -> Result {
-        let (provider, requests) = fixture(0, &["invalid-token"]).await?;
+        let (provider, _server) = fixture([Reply::token("invalid-token", None, 0)]).await?;
         assert!(matches!(
             provider.credentials().await,
             Err(AuthError::Unavailable)
         ));
-        assert_eq!(requests.await??, 1);
         Ok(())
     }
 }

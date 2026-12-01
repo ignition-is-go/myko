@@ -8,7 +8,7 @@ use oauth2::{
     basic::{BasicClient, BasicErrorResponseType, BasicTokenResponse},
 };
 
-use super::{CachedToken, TargetResource, bearer, cache_entry, http_client, require_secure};
+use super::{CachedToken, TargetResource, bearer, cache_entry, http_client, secure_url};
 use crate::{AuthError, CredentialProvider, Credentials};
 
 /// Endpoints and scopes for a public native OAuth client.
@@ -83,7 +83,7 @@ impl DeviceCode {
                 .map_err(|_| AuthError::Unavailable)?,
             target: config.target,
             scopes: config.scopes.into_iter().map(Scope::new).collect(),
-            http: http_client()?,
+            http: http_client(std::time::Duration::from_secs(10))?,
             session: Arc::new(Mutex::new(Session {
                 access: None,
                 refresh: refresh.map(RefreshToken::new),
@@ -105,14 +105,8 @@ impl DeviceCode {
         let mut request = client
             .exchange_device_code()
             .add_scopes(self.scopes.clone());
-        match &self.target {
-            TargetResource::Default => {}
-            TargetResource::Resource(resource) => {
-                request = request.add_extra_param("resource", resource.clone());
-            }
-            TargetResource::Audience(audience) => {
-                request = request.add_extra_param("audience", audience.clone());
-            }
+        if let Some((name, value)) = self.target.param() {
+            request = request.add_extra_param(name, value.to_owned());
         }
         let details: StandardDeviceAuthorizationResponse = request
             .request_async(&self.http)
@@ -174,14 +168,8 @@ impl DeviceCode {
             .authorize_url(CsrfToken::new_random)
             .set_pkce_challenge(challenge)
             .add_scopes(self.scopes.clone());
-        match &self.target {
-            TargetResource::Default => {}
-            TargetResource::Resource(resource) => {
-                request = request.add_extra_param("resource", resource);
-            }
-            TargetResource::Audience(audience) => {
-                request = request.add_extra_param("audience", audience);
-            }
+        if let Some((name, value)) = self.target.param() {
+            request = request.add_extra_param(name, value);
         }
         let (url, state) = request.url();
         open(url.to_string())?;
@@ -332,4 +320,8 @@ impl CredentialProvider for DeviceCode {
     fn credentials(&self) -> BoxFuture<'_, Result<Credentials, AuthError>> {
         Box::pin(self.get())
     }
+}
+
+fn require_secure(url: &str) -> Result<String, AuthError> {
+    secure_url(url).map(Into::into)
 }
