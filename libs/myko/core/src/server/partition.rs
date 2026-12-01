@@ -93,6 +93,28 @@
 //! every later write to it is refused with that error, and
 //! [`MykoServerContext::partition_failure`] reports it.
 //!
+//! # Crash recovery
+//!
+//! A propagation panic closes only the affected child domain. The native
+//! server automatically rebuilds it in a fresh domain, restores its latest
+//! admitted state (including startup-loaded rows and writes still in transit),
+//! restarts registered partition services and reopens watched client
+//! subscriptions. Recovery does not persist or emit the restored rows again.
+//!
+//! There are three automatic rebuild attempts, with exponential backoff. The
+//! budget resets after 30 seconds of healthy operation, not on every rebuild,
+//! so a repeatedly crashing service cannot create an endless restart loop.
+//! After exhaustion, inspect [`MykoServerContext::partition_recovery`] and request
+//! another bounded cycle with [`MykoServerContext::retry_partition`]. Writes are
+//! refused while the current generation is failed. A close cancels recovery;
+//! reopening intentionally starts empty for keyed rows, as it always has.
+//!
+//! Retained local contexts and graph handles belong to the old generation;
+//! reacquire the context with [`MykoServerContext::partition`] after recovery.
+//! Use watched subscriptions and [`in_each_partition`](MykoServerContext::in_each_partition) services for automatic
+//! rebinding. Refused derived writes are still reported as failures rather
+//! than being silently retried as propagation crashes.
+//!
 //! # Re-routing
 //!
 //! Each routed type keeps the placement of every row it has seen. A write to
@@ -126,6 +148,10 @@ use crate::{
     store::StoreRegistry,
     wire::MEventType,
 };
+
+mod recovery;
+pub use recovery::PartitionRecovery;
+use recovery::Recovery;
 
 type Item = Arc<dyn AnyItem>;
 type KeyOf = Arc<dyn Fn(&dyn AnyItem) -> Option<PartitionKey> + Send + Sync>;
@@ -867,11 +893,20 @@ pub(crate) struct Partition {
     services: Mutex<HashMap<u64, Box<dyn std::any::Any + Send>>>,
     /// Set once something an admitted write derived here was refused.
     failure: std::sync::OnceLock<PersistError>,
+    recovery: Arc<Recovery>,
     _relay: SubscriptionGuard,
 }
 
 impl Partition {
     fn open(partitions: &Arc<Partitions>, key: PartitionKey) -> Arc<Self> {
+        Self::with_recovery(partitions, key, Arc::new(Recovery::default()))
+    }
+
+    fn with_recovery(
+        partitions: &Arc<Partitions>,
+        key: PartitionKey,
+        recovery: Arc<Recovery>,
+    ) -> Arc<Self> {
         let domain = Domain::child();
         let schema = Arc::clone(&partitions.schema);
         let is_partitioned: crate::store::IsPartitioned =
@@ -919,6 +954,7 @@ impl Partition {
             sequencer: Sequencer::default(),
             services: Mutex::new(HashMap::new()),
             failure: std::sync::OnceLock::new(),
+            recovery,
             _relay: relay,
         })
     }
@@ -1380,7 +1416,7 @@ impl Partitions {
             .declare_partitioned(Arc::new(move |entity_type| {
                 declared.is_partitioned(entity_type)
             }));
-        Arc::new_cyclic(|partitions: &Weak<Self>| Self {
+        let partitions = Arc::new_cyclic(|partitions: &Weak<Self>| Self {
             schema,
             root: root.as_partition_member(partitions.clone()),
             open: DashMap::with_hasher(ahash::RandomState::new()),
@@ -1393,7 +1429,9 @@ impl Partitions {
             next_watch: AtomicU64::new(0),
             services: Mutex::new(BTreeMap::new()),
             next_service: AtomicU64::new(0),
-        })
+        });
+        Self::supervise(&partitions);
+        partitions
     }
 
     pub(crate) const fn root(&self) -> &MykoServerContext {

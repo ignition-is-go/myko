@@ -297,3 +297,15 @@ root = ["sh", "scripts/test-postgres-history.sh", "--test", "transaction_undo"]
 
 [tasks.lint-transaction-undo]
 root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-server", "--test", "transaction_undo", "--no-deps", "--", "-D", "warnings"]
+
+[tasks.test-partition-recovery]
+root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko", "--test", "partition_recovery", "--", "--test-threads=1"]
+
+[tasks.test-partition-regressions]
+root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko", "--test", "partitioned_runtimes", "--test", "partitioned_relations", "--test", "partitioned_graph", "--test", "partitioned_shared_reads", "--test", "partitioned_route_dependencies", "--", "--test-threads=1"]
+
+[tasks.check-partition-recovery]
+root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko", "--lib", "--test", "partition_recovery", "--no-deps", "--", "-D", "warnings"]
+
+[tasks.test-partition-server]
+root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-server", "--lib", "partition_tests", "--", "--test-threads=1"]
