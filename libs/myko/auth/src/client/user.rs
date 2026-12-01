@@ -409,7 +409,9 @@ impl Inner {
             {
                 *session = Session::default();
                 self.persisted.store(false, Ordering::Release);
-                self.store.clear(&self.key)?;
+                // The token is dead either way; a failed clear only leaves a
+                // token that will be refused again.
+                let _ = self.store.clear(&self.key);
                 return Err(AuthError::Revoked);
             }
             Err(_) => return Err(AuthError::Unavailable),
@@ -446,6 +448,7 @@ impl Inner {
             || self.store.clear(&self.key),
             |token| self.store.save(&self.key, token.secret()),
         );
+
         let persisted = saved.is_ok() && refresh.is_some() && self.store.persistent();
         self.persisted.store(persisted, Ordering::Release);
         persisted

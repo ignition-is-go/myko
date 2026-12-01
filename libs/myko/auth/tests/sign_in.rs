@@ -23,11 +23,12 @@ use serde_json::json;
 use support::{FakeAs, Reply, Result};
 use tokio::sync::watch;
 
-/// A store that survives restarts, and whose saves can be made to fail.
+/// A store that survives restarts, and whose saves or clears can be made to fail.
 #[derive(Default)]
 struct DiskStore {
     tokens: Mutex<BTreeMap<String, String>>,
     broken: AtomicBool,
+    unclearable: AtomicBool,
 }
 
 impl DiskStore {
@@ -55,6 +56,9 @@ impl TokenStore for DiskStore {
     }
 
     fn clear(&self, key: &StoreKey) -> std::result::Result<(), AuthError> {
+        if self.unclearable.load(Ordering::Acquire) {
+            return Err(AuthError::Unavailable);
+        }
         self.tokens
             .lock()
             .map_err(|_| AuthError::Unavailable)?
@@ -423,6 +427,20 @@ async fn a_revoked_refresh_token_signs_the_user_out() -> Result {
     server.script("/token", [Reply::error("invalid_grant")]);
     assert_eq!(bearer(&restarted).await, Err(AuthError::Revoked));
     assert_eq!(store.only_token(), None);
+    assert_eq!(bearer(&restarted).await, Err(AuthError::Unauthenticated));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revoked_session_is_reported_even_when_the_store_cannot_forget_it() -> Result {
+    let server = FakeAs::start().await?;
+    let store = Arc::new(DiskStore::default());
+    signed_in(&server, store.clone()).await?;
+    let restarted = user(&server, Timeouts::default(), store.clone())?;
+    assert!(restarted.restore().await?);
+    store.unclearable.store(true, Ordering::Release);
+    server.script("/token", [Reply::error("invalid_grant")]);
+    assert_eq!(bearer(&restarted).await, Err(AuthError::Revoked));
     assert_eq!(bearer(&restarted).await, Err(AuthError::Unauthenticated));
     Ok(())
 }
