@@ -645,12 +645,43 @@ impl MykoServerContext {
         }
     }
 
-    /// Why the open partition `key` stopped admitting writes: something an
-    /// admitted write derived there was refused after its writer was
-    /// answered. `None` while it follows every write it admitted.
+    /// Why the open partition `key` stopped admitting writes: propagation
+    /// panicked, or something an admitted write derived there was refused.
+    /// A recovered generation has no failure; inspect
+    /// [`partition_recovery`](Self::partition_recovery) for the retry budget.
+    /// Refused derived writes are not retried as crashes.
     #[must_use]
     pub fn partition_failure(&self, key: &PartitionKey) -> Option<PersistError> {
         self.partitions()?.get(key)?.failure()
+    }
+
+    /// Automatic crash-recovery attempts for an open partition. A successful
+    /// rebuild keeps its retry budget until it has stayed healthy for 30 seconds.
+    #[must_use]
+    pub fn partition_recovery(&self, key: &PartitionKey) -> Option<super::PartitionRecovery> {
+        Some(self.partitions()?.get(key)?.recovery_status())
+    }
+
+    /// Request another automatic recovery cycle after a crashed partition has
+    /// exhausted its retries. Returns `true` when a new cycle was scheduled;
+    /// `false` for a healthy, closed, or already-retrying partition.
+    /// Existing contexts/graphs belong to the old generation: obtain a fresh
+    /// context with [`partition`](Self::partition) after recovery.
+    /// Watched client subscriptions and services registered with [`in_each_partition`](Self::in_each_partition) restart automatically.
+    #[must_use]
+    pub fn retry_partition(&self, key: &PartitionKey) -> bool {
+        self.partitions()
+            .and_then(|partitions| partitions.get(key))
+            .is_some_and(|partition| partition.retry_recovery())
+    }
+
+    fn remember_partition_row(&self, item: &Arc<dyn AnyItem>, change: MEventType) {
+        if let (Some(home), Some(partitions)) = (&self.home, self.partitions())
+            && let Some(partition) = partitions.get(&home.key)
+            && partition.ctx().domain() == self.domain()
+        {
+            partition.remember(item, change);
+        }
     }
 
     /// Keys of the open partitions.
@@ -2942,6 +2973,9 @@ impl MykoServerContext {
             let persist_result = if origin.should_persist() {
                 self.persist_mutation(&item, change, old.as_ref())
             } else {
+                if !matches!(origin, Origin::Admitted) {
+                    self.remember_partition_row(&item, change);
+                }
                 Ok(())
             };
             let watch_result = coordinated_graph
@@ -3149,6 +3183,8 @@ impl MykoServerContext {
                                     .get(&(item.entity_type(), item.id()))
                                     .and_then(Option::as_ref),
                             )?;
+                        } else if !matches!(origin, Origin::Admitted) {
+                            self.remember_partition_row(item, change);
                         }
                     }
                 }
@@ -3604,6 +3640,7 @@ impl MykoServerContext {
         old: Option<&Arc<dyn AnyItem>>,
     ) -> Result<(), PersistError> {
         let Some(backend) = self.persisters.resolve(item.entity_type()) else {
+            self.remember_partition_row(item, change);
             return Ok(());
         };
         let event = match change {
@@ -3630,6 +3667,7 @@ impl MykoServerContext {
         });
         backend.persist_record_with_preview(record.clone(), preview)?;
         self.registry.transactions.recorded(&record, backend);
+        self.remember_partition_row(item, change);
         Ok(())
     }
 

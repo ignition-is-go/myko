@@ -1692,3 +1692,41 @@ async fn an_unplaced_query_windows_the_merged_rows() {
     client.wait_query_rows(&mut held, &[("c", 1)]);
     client.assert_no_error();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_report_reopens_after_its_partition_crashes() {
+    let _serial = SERIAL.lock().await;
+    let ctx = server();
+    for partition in ["a", "b"] {
+        ctx.set(&reading(partition, 1))
+            .unwrap_or_else(|error| panic!("reading: {error}"));
+    }
+    let mut client_a = Client::new("recovery-a");
+    let mut client_b = Client::new("recovery-b");
+    client_a.subscribe_levels(&ctx, "a");
+    client_a.register().await;
+    client_b.subscribe_levels(&ctx, "b");
+    client_b.register().await;
+    client_a.wait_level(1);
+    client_b.wait_level(1);
+    let old = ctx
+        .partition(&PartitionKey::new("a"))
+        .unwrap_or_else(|| panic!("partition a"));
+    old.domain().hand_off(|| panic!("injected partition crash"));
+    old.domain().flush();
+    ctx.set(&reading("b", 5))
+        .unwrap_or_else(|error| panic!("healthy b: {error}"));
+    client_b.wait_level(5);
+    client_a.follow_move(&ctx).await;
+    client_a.register().await;
+    client_a.wait_level(1);
+    assert_ne!(
+        ctx.partition(&PartitionKey::new("a"))
+            .unwrap_or_else(|| panic!("recovered a"))
+            .domain(),
+        old.domain()
+    );
+    ctx.set(&reading("a", 7))
+        .unwrap_or_else(|error| panic!("recovered write: {error}"));
+    client_a.wait_level(7);
+}
