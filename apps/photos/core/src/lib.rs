@@ -1,31 +1,21 @@
 //! Shared photo library: the domain the photos harness uses to exercise federation.
 //!
-//! Albums, photos, the chunks that hold original bytes, and thumbnails are
-//! entities. A photo's place in an album is an `InAlbum` edge, so one photo
-//! sits in any number of albums with one history. A photo contains its chunks
-//! and its thumbnail, so whatever reaches a photo reaches its bytes.
+//! Albums, photos and thumbnails are entities. A photo's place in an album is
+//! an `InAlbum` edge, so one photo sits in any number of albums with one
+//! history. A photo's original and a thumbnail's image are blobs: the entity
+//! holds the hash, and a node fetches the bytes from one that may serve them.
+//! A photo contains its thumbnail, so whatever reaches a photo reaches both.
 
+pub use myko::blob::Blob;
 pub use myko::entities::node::KeepingRole;
 use myko::{CommandContext, CommandError, CommandHandler, myko_command, myko_edge, myko_item};
-use sha2::{Digest as _, Sha256};
 
 mod views;
 
 pub use views::{
-    AlbumListing, AlbumPhoto, AlbumTitle, Albums, MakeThumbnail, MissingThumbnail, OriginalPart,
-    OriginalParts, OriginalStatus, OriginalsComplete, PhotoWithAlbums, PhotosInAlbum,
-    PhotosWithAlbums, ThumbnailBytes, Thumbnails, ThumbnailsMissing,
+    AlbumListing, AlbumPhoto, AlbumTitle, Albums, MakeThumbnail, MissingThumbnail, PhotoWithAlbums,
+    PhotosInAlbum, PhotosWithAlbums, ThumbnailImage, Thumbnails, ThumbnailsMissing,
 };
-
-/// Largest original chunk. Originals larger than this split into several chunk entities.
-pub const CHUNK_BYTES: usize = 64 * 1024;
-
-/// Most chunks one command writes.
-///
-/// NOTE(ts): one command's group travels in one wire frame of about 48 MB, and the
-/// request carries the same bytes again, so a whole large original cannot go in one
-/// `AddPhoto`.
-pub const CHUNKS_PER_COMMAND: usize = 64;
 
 /// Longest side a thumbnail is made to fit in. A thumbnail made for a smaller bound is made again.
 ///
@@ -45,37 +35,21 @@ pub struct Photo {
     pub favorite: Favorite,
     pub width: u32,
     pub height: u32,
-    /// How many chunks the original has, so a holder can tell when it has them all.
-    pub chunks: u32,
-}
-
-/// One piece of an original. Its id is [`chunk_id`].
-#[myko_item(filters = false, deletes = false)]
-pub struct OriginalChunk {
-    #[serde(with = "myko::bytes")]
-    pub bytes: Vec<u8>,
+    pub original: Blob,
 }
 
 /// A photo's thumbnail. Its id is the photo's id, so two nodes that make one
 /// for the same photo write the same entity.
 #[myko_item(filters = false, deletes = false)]
 pub struct Thumbnail {
-    #[serde(with = "myko::bytes")]
-    pub bytes: Vec<u8>,
-    /// The longest side it was made to fit in; 0 for one saved before the bound was recorded.
-    #[serde(default)]
+    pub image: Blob,
+    /// The longest side it was made to fit in.
     pub fits: u32,
 }
 
 /// A photo sits in any number of albums.
 #[myko_edge(Album => Photo, member)]
 pub struct InAlbum;
-
-/// A chunk of a photo's original, at its place in the original.
-#[myko_edge(Photo => OriginalChunk, contains)]
-pub struct OriginalPiece {
-    pub index: u32,
-}
 
 #[myko_edge(Photo => Thumbnail, contains)]
 pub struct ThumbnailOf;
@@ -105,66 +79,6 @@ pub enum Favorite {
     NotMarked,
 }
 
-/// Id of one chunk of one photo: lowercase hex SHA-256 of the photo id, the chunk's index and its bytes.
-///
-/// NOTE(ts): a `contains` child has one parent, so equal bytes in two photos need two ids. The
-/// index is in the hash too, because an edge is one per pair: two equal chunks of one photo
-/// sharing an id would leave one index unrecorded.
-#[must_use]
-pub fn chunk_id(photo: &PhotoId, index: u32, bytes: &[u8]) -> OriginalChunkId {
-    let mut hasher = Sha256::new();
-    hasher.update(photo.as_bytes());
-    hasher.update([0]);
-    hasher.update(index.to_le_bytes());
-    hasher.update(bytes);
-    OriginalChunkId::from(hex::encode(hasher.finalize()))
-}
-
-/// Number of chunks an original of `len` bytes splits into.
-#[must_use]
-pub fn chunk_count(len: usize) -> u32 {
-    u32::try_from(len.div_ceil(CHUNK_BYTES)).unwrap_or(u32::MAX)
-}
-
-/// Reassembles an original from its pieces, or `None` while any of the photo's chunks is missing.
-#[must_use]
-pub fn reassemble<'a>(
-    photo: &Photo,
-    pieces: impl IntoIterator<Item = (u32, &'a [u8])>,
-) -> Option<Vec<u8>> {
-    let mut ordered = pieces.into_iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|(index, _)| *index);
-    ordered.dedup_by_key(|(index, _)| *index);
-    let in_order = ordered
-        .iter()
-        .zip(0..photo.chunks)
-        .all(|((index, _), expected)| *index == expected);
-    (in_order && ordered.len() == usize::try_from(photo.chunks).ok()?).then(|| {
-        ordered
-            .into_iter()
-            .flat_map(|(_, bytes)| bytes.iter().copied())
-            .collect()
-    })
-}
-
-/// Writes chunks of a photo's original, starting at chunk `first`.
-fn write_chunks(
-    ctx: &CommandContext,
-    photo: &PhotoId,
-    first: u32,
-    bytes: &[u8],
-) -> Result<(), CommandError> {
-    for (index, piece) in (first..).zip(bytes.chunks(CHUNK_BYTES)) {
-        let id = chunk_id(photo, index, piece);
-        ctx.emit_set(&OriginalChunk {
-            id: id.clone(),
-            bytes: piece.to_vec(),
-        })?;
-        ctx.connect(photo, &id, OriginalPiece { index })?;
-    }
-    Ok(())
-}
-
 #[myko_command(AlbumId)]
 pub struct CreateAlbum {
     pub album: AlbumId,
@@ -182,11 +96,9 @@ impl CommandHandler for CreateAlbum {
     }
 }
 
-/// Adds a photo to an album with the start of its original: the photo, those
-/// chunks, their pieces and the photo's place in the album, as one group.
-///
-/// Build it with [`AddPhoto::split`], which puts the rest of a large original
-/// in [`AddOriginalChunks`] commands.
+/// Adds a photo to an album: the photo and its place in the album, as one
+/// group. The original is in this node's blob store already, and the command
+/// carries only the [`Blob`] that names it.
 #[myko_command(PhotoId)]
 pub struct AddPhoto {
     pub album: AlbumId,
@@ -194,47 +106,7 @@ pub struct AddPhoto {
     pub caption: String,
     pub width: u32,
     pub height: u32,
-    /// How many chunks the whole original has.
-    pub chunks: u32,
-    /// The first chunks of the original, at most [`CHUNKS_PER_COMMAND`] of them.
-    #[serde(with = "myko::bytes")]
-    pub original: Vec<u8>,
-}
-
-impl AddPhoto {
-    /// The commands that add a photo and its whole original: this one first,
-    /// then one per further [`CHUNKS_PER_COMMAND`] chunks.
-    #[must_use]
-    pub fn split(
-        album: AlbumId,
-        photo: PhotoId,
-        caption: String,
-        (width, height): (u32, u32),
-        original: &[u8],
-    ) -> (Self, Vec<AddOriginalChunks>) {
-        let mut parts = original.chunks(CHUNK_BYTES * CHUNKS_PER_COMMAND);
-        let first = parts.next().unwrap_or_default().to_vec();
-        let rest = (0..)
-            .step_by(CHUNKS_PER_COMMAND)
-            .skip(1)
-            .zip(parts)
-            .map(|(first, bytes)| AddOriginalChunks {
-                photo: photo.clone(),
-                first,
-                bytes: bytes.to_vec(),
-            })
-            .collect();
-        let add = Self {
-            album,
-            photo,
-            caption,
-            width,
-            height,
-            chunks: chunk_count(original.len()),
-            original: first,
-        };
-        (add, rest)
-    }
+    pub original: Blob,
 }
 
 impl CommandHandler for AddPhoto {
@@ -251,32 +123,10 @@ impl CommandHandler for AddPhoto {
             favorite: Favorite::NotMarked,
             width: self.width,
             height: self.height,
-            chunks: self.chunks,
+            original: self.original,
         })?;
-        write_chunks(&ctx, &self.photo, 0, &self.original)?;
         ctx.connect(&self.album, &self.photo, InAlbum)?;
         Ok(self.photo)
-    }
-}
-
-/// Adds further chunks of a photo's original, starting at chunk `first`.
-#[myko_command]
-pub struct AddOriginalChunks {
-    pub photo: PhotoId,
-    pub first: u32,
-    #[serde(with = "myko::bytes")]
-    pub bytes: Vec<u8>,
-}
-
-impl CommandHandler for AddOriginalChunks {
-    fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
-        let photo = ctx
-            .get::<Photo>(&self.photo)?
-            .ok_or_else(|| CommandError::reject("no such photo"))?;
-        if self.first.saturating_add(chunk_count(self.bytes.len())) > photo.chunks {
-            return Err(CommandError::reject("more chunks than the photo has"));
-        }
-        write_chunks(&ctx, &self.photo, self.first, &self.bytes)
     }
 }
 
@@ -341,9 +191,9 @@ impl CommandHandler for SetFavorite {
 #[myko_command(ThumbnailId)]
 pub struct RecordThumbnail {
     pub photo: PhotoId,
-    #[serde(with = "myko::bytes")]
-    pub bytes: Vec<u8>,
-    /// The longest side the bytes were made to fit in.
+    /// The image, in this node's blob store already.
+    pub image: Blob,
+    /// The longest side the image was made to fit in.
     pub fits: u32,
 }
 
@@ -355,7 +205,7 @@ impl CommandHandler for RecordThumbnail {
         let thumbnail = ThumbnailId::from(self.photo.as_ref());
         ctx.emit_set(&Thumbnail {
             id: thumbnail.clone(),
-            bytes: self.bytes,
+            image: self.image,
             fits: self.fits,
         })?;
         ctx.connect(&self.photo, &thumbnail, ThumbnailOf)?;
@@ -449,7 +299,7 @@ impl std::str::FromStr for Device {
 pub fn fake_image(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed;
     std::iter::repeat_with(|| {
-        // NOTE(ts): xorshift is enough to make distinct seeds give distinct chunk hashes.
+        // NOTE(ts): xorshift is enough to make distinct seeds give distinct hashes.
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -457,47 +307,4 @@ pub fn fake_image(seed: u64, len: usize) -> Vec<u8> {
     })
     .take(len)
     .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_large_original_splits_and_reassembles() {
-        let bytes = fake_image(7, CHUNK_BYTES * (CHUNKS_PER_COMMAND * 2 + 1) + 3);
-        let (add, rest) = AddPhoto::split(
-            AlbumId::from("a"),
-            PhotoId::from("p"),
-            String::new(),
-            (1, 1),
-            &bytes,
-        );
-        assert_eq!(add.chunks, chunk_count(bytes.len()));
-        assert_eq!(
-            rest.iter().map(|part| part.first).collect::<Vec<_>>(),
-            [64, 128]
-        );
-        let photo = Photo {
-            id: add.photo.clone(),
-            caption: String::new(),
-            favorite: Favorite::NotMarked,
-            width: 1,
-            height: 1,
-            chunks: add.chunks,
-        };
-        let mut pieces = Vec::new();
-        for (first, part) in std::iter::once((0, &add.original))
-            .chain(rest.iter().map(|part| (part.first, &part.bytes)))
-        {
-            pieces.extend((first..).zip(part.chunks(CHUNK_BYTES)));
-        }
-        assert_eq!(reassemble(&photo, pieces.iter().copied()), Some(bytes));
-        assert_eq!(reassemble(&photo, pieces.iter().copied().skip(1)), None);
-        assert_ne!(
-            chunk_id(&photo.id, 0, b"same"),
-            chunk_id(&photo.id, 1, b"same")
-        );
-        assert_ne!(fake_image(1, 32), fake_image(2, 32));
-    }
 }

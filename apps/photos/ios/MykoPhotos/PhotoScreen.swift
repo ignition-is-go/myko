@@ -70,7 +70,7 @@ private enum FullSize {
     /// The original is complete here and being decoded; the thumbnail stands in.
     case decoding
     case shown(CGImage)
-    /// Some chunks have not arrived; the thumbnail stands in.
+    /// Some of the original has not arrived; the thumbnail stands in.
     case arriving
     /// The bytes are here but do not decode as an image.
     case unreadable
@@ -96,7 +96,7 @@ private struct FullSizePicture: View {
                     .onTapGesture(count: 2) { withAnimation { zoom = 1 } }
                 caption
             }
-            .task(id: DecodeRequest(photo: photo.id, held: photo.chunksHeld, pixels: pixels(space.size))) {
+            .task(id: DecodeRequest(photo: photo.id, held: photo.originalHeld, pixels: pixels(space.size))) {
                 await decode(longestSide: pixels(space.size))
             }
         }
@@ -146,6 +146,8 @@ private struct FullSizePicture: View {
     private func decode(longestSide: Int) async {
         guard !photo.arriving else {
             fullSize = .arriving
+            // Asking starts the fetch when nothing is fetching the original yet.
+            _ = await store.original(photo.id)
             return
         }
         if case .shown = fullSize {} else { fullSize = .decoding }
@@ -161,10 +163,10 @@ private struct FullSizePicture: View {
     }
 }
 
-/// What the decode depends on: a new chunk or a new drawn size decodes again.
+/// What the decode depends on: more of the original or a new drawn size decodes again.
 private struct DecodeRequest: Equatable {
     let photo: String
-    let held: UInt32
+    let held: UInt64
     let pixels: Int
 }
 

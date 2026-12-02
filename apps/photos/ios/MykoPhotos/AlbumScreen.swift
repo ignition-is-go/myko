@@ -190,9 +190,9 @@ struct Thumbnail: View {
 }
 
 extension PhotoView {
-    var arriving: Bool { chunksHeld < chunksTotal }
+    var arriving: Bool { originalHeld < originalSize }
 
-    var progress: Double { chunksTotal == 0 ? 0 : Double(chunksHeld) / Double(chunksTotal) }
+    var progress: Double { originalSize == 0 ? 0 : Double(originalHeld) / Double(originalSize) }
 
     var accessibilityText: String {
         var parts = [caption]

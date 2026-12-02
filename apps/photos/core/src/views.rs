@@ -10,10 +10,7 @@ use myko::{
     view::{LocalView, ViewBuildArgs, ViewBuildOutput, ViewHandler},
 };
 
-use crate::{
-    Album, AlbumId, Favorite, InAlbum, OriginalChunk, OriginalPiece, Photo, PhotoId,
-    THUMBNAIL_FITS, Thumbnail,
-};
+use crate::{Album, AlbumId, Blob, Favorite, InAlbum, Photo, PhotoId, THUMBNAIL_FITS, Thumbnail};
 
 type EdgeKey = (Arc<str>, Arc<str>);
 
@@ -56,6 +53,7 @@ pub struct AlbumPhoto {
     pub favorite: Favorite,
     pub width: u32,
     pub height: u32,
+    pub original: Blob,
 }
 
 /// The photos in one album.
@@ -87,6 +85,7 @@ impl ViewHandler for PhotosInAlbum {
                             favorite: photo.favorite,
                             width: photo.width,
                             height: photo.height,
+                            original: photo.original.clone(),
                         }),
                     )
                 }),
@@ -153,98 +152,6 @@ impl ViewHandler for PhotosWithAlbums {
     }
 }
 
-/// How much of a photo's original a node holds. `id` is the photo's id.
-#[myko_view_item]
-#[derive(Eq)]
-pub struct OriginalStatus {
-    pub id: Arc<str>,
-    pub held: u32,
-    pub total: u32,
-}
-
-impl OriginalStatus {
-    #[must_use]
-    pub const fn is_complete(&self) -> bool {
-        self.held == self.total
-    }
-}
-
-/// For every photo, how many of its original's chunks this node holds.
-#[myko_view(OriginalStatus)]
-#[derive(PartialEq, Eq)]
-pub struct OriginalsComplete {}
-
-impl ViewHandler for OriginalsComplete {
-    fn build_cell(
-        ctx: ViewBuildArgs<Self>,
-    ) -> Result<impl ViewBuildOutput<Item = Self::Item>, String> {
-        let held = ctx.edges::<OriginalPiece>()?.inner_join_by(
-            ctx.entities::<OriginalChunk>()?,
-            |(_, chunk): &EdgeKey, _| Arc::clone(chunk),
-            |chunk: &Arc<str>, _| Arc::clone(chunk),
-        );
-        Ok(LocalView::new(
-            ctx.entities::<Photo>()?
-                .left_join_by(
-                    held,
-                    |photo: &Arc<str>, _| Arc::clone(photo),
-                    |((photo, _), _): &(EdgeKey, Arc<str>), _| Arc::clone(photo),
-                )
-                .map_joined_values(|id, photo, held| {
-                    Arc::new(OriginalStatus {
-                        id: Arc::clone(id),
-                        held: u32::try_from(held.len()).unwrap_or(u32::MAX),
-                        total: photo.chunks,
-                    })
-                }),
-        ))
-    }
-}
-
-/// One chunk of a photo's original. `id` is the chunk's id.
-#[myko_view_item]
-#[derive(Eq)]
-pub struct OriginalPart {
-    pub id: Arc<str>,
-    pub index: u32,
-    #[serde(with = "myko::bytes")]
-    pub bytes: Vec<u8>,
-}
-
-/// The chunks of one photo's original this node holds, for reassembling it with [`crate::reassemble`].
-#[myko_view(OriginalPart)]
-#[derive(PartialEq, Eq)]
-pub struct OriginalParts {
-    pub photo: PhotoId,
-}
-
-impl ViewHandler for OriginalParts {
-    fn build_cell(
-        ctx: ViewBuildArgs<Self>,
-    ) -> Result<impl ViewBuildOutput<Item = Self::Item>, String> {
-        let photo = Arc::<str>::from(ctx.view.photo.clone());
-        Ok(LocalView::new(
-            ctx.edges::<OriginalPiece>()?
-                .select_by(move |(from, _): &EdgeKey, _| *from == photo)
-                .inner_join_by(
-                    ctx.entities::<OriginalChunk>()?,
-                    |(_, chunk): &EdgeKey, _| Arc::clone(chunk),
-                    |chunk: &Arc<str>, _| Arc::clone(chunk),
-                )
-                .map_entries(|((_, id), _), (piece, chunk)| {
-                    (
-                        Arc::clone(id),
-                        Arc::new(OriginalPart {
-                            id: Arc::clone(id),
-                            index: piece.payload.index,
-                            bytes: chunk.bytes.clone(),
-                        }),
-                    )
-                }),
-        ))
-    }
-}
-
 /// A photo in an album with no thumbnail, or one made for a smaller bound than [`THUMBNAIL_FITS`]. `id` is `album/photo`.
 #[myko_view_item]
 #[derive(Eq)]
@@ -304,17 +211,16 @@ impl ViewHandler for ThumbnailsMissing {
     }
 }
 
-/// A thumbnail's bytes. `id` is the photo's id.
+/// A thumbnail's image. `id` is the photo's id.
 #[myko_view_item]
 #[derive(Eq)]
-pub struct ThumbnailBytes {
+pub struct ThumbnailImage {
     pub id: Arc<str>,
-    #[serde(with = "myko::bytes")]
-    pub bytes: Vec<u8>,
+    pub image: Blob,
 }
 
 /// Every thumbnail this node holds.
-#[myko_view(ThumbnailBytes)]
+#[myko_view(ThumbnailImage)]
 #[derive(PartialEq, Eq)]
 pub struct Thumbnails {}
 
@@ -326,9 +232,9 @@ impl ViewHandler for Thumbnails {
             |id, thumbnail| {
                 (
                     Arc::clone(id),
-                    Arc::new(ThumbnailBytes {
+                    Arc::new(ThumbnailImage {
                         id: Arc::clone(id),
-                        bytes: thumbnail.bytes.clone(),
+                        image: thumbnail.image.clone(),
                     }),
                 )
             },

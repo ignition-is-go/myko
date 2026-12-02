@@ -19,8 +19,8 @@ use myko_node::{EntityGrant, GIVEN, WalkLinkState, WorkClaim, WorkOffer, WorkTal
 use myko_photos_harness::{
     Device, Mesh, PermissionRole, PhotoNode, WorkError, WorkPace,
     core::{
-        AlbumId, Albums, CHUNK_BYTES, CHUNKS_PER_COMMAND, InAlbum, PhotoId, PhotosInAlbum,
-        PhotosWithAlbums, PlaceInAlbum, SetCaption, Thumbnail, ThumbnailsMissing, fake_image,
+        AlbumId, Albums, InAlbum, PhotoId, PhotosInAlbum, PhotosWithAlbums, PlaceInAlbum,
+        SetCaption, Thumbnail, ThumbnailsMissing, fake_image,
     },
     eventually, sketch,
 };
@@ -177,7 +177,7 @@ async fn my_own_devices_need_no_sharing() -> TestResult {
     let (beach, original) = (PhotoId::from("beach"), fake_image(1, 100_000));
     let (laptop, phone) = (mesh.get(Laptop)?, mesh.get(Phone)?);
     laptop.watch(&album)?;
-    laptop.add_photo(&album, &beach, (4, 3), &original)?;
+    laptop.add_photo(&album, &beach, (4, 3), &original).await?;
 
     mesh.on_all(&mine, "every device lists the album", |node| {
         Ok(album_ids(node)? == ["trip"])
@@ -234,7 +234,9 @@ async fn a_friend_reaches_only_what_was_shared() -> TestResult {
     laptop.create_album(&trip, "Trip")?;
     laptop.create_album(&private, "Private")?;
     let beach = PhotoId::from("beach");
-    laptop.add_photo(&trip, &beach, (4, 3), &fake_image(1, 1_000))?;
+    laptop
+        .add_photo(&trip, &beach, (4, 3), &fake_image(1, 1_000))
+        .await?;
     mesh.link(HomeBox, Laptop)?;
     for album in [&trip, &private] {
         friends_box.watch(album)?;
@@ -285,7 +287,7 @@ async fn rule_02_watching_an_album_keeps_a_copy() -> TestResult {
     let (mesh, album) = trip(&[Laptop, HomeBox, Phone]).await?;
     let (beach, original) = (PhotoId::from("beach"), fake_image(1, 100_000));
     let laptop = mesh.get(Laptop)?;
-    laptop.add_photo(&album, &beach, (4, 3), &original)?;
+    laptop.add_photo(&album, &beach, (4, 3), &original).await?;
     for watcher in [HomeBox, Phone] {
         mesh.share(Laptop, &album, watcher, PermissionRole::Viewer)?;
         mesh.link(watcher, Laptop)?;
@@ -354,7 +356,9 @@ async fn a_linked_node_that_did_not_ask_receives_nothing() -> TestResult {
     let (mesh, album) = trip(&[Laptop, Phone, Tv]).await?;
     let beach = PhotoId::from("beach");
     let laptop = mesh.get(Laptop)?;
-    laptop.add_photo(&album, &beach, (4, 3), &fake_image(1, 1000))?;
+    laptop
+        .add_photo(&album, &beach, (4, 3), &fake_image(1, 1000))
+        .await?;
     // NOTE(ts): the TV is shared with and linked, so only its not watching keeps it empty.
     for device in [Phone, Tv] {
         mesh.share(Laptop, &album, device, PermissionRole::Viewer)?;
@@ -382,11 +386,11 @@ async fn a_linked_node_that_did_not_ask_receives_nothing() -> TestResult {
 async fn one_photo_in_two_albums_reaches_a_watcher_of_one() -> TestResult {
     let mesh = Mesh::start(&[Laptop, HomeBox, Phone]).await?;
     let (a, b, shared) = (AlbumId::from("a"), AlbumId::from("b"), PhotoId::from("p"));
-    let original = fake_image(5, CHUNK_BYTES * 3 + 11);
+    let original = fake_image(5, 200_011);
     let laptop = mesh.get(Laptop)?;
     laptop.create_album(&a, "A")?;
     laptop.create_album(&b, "B")?;
-    laptop.add_photo(&a, &shared, (4, 3), &original)?;
+    laptop.add_photo(&a, &shared, (4, 3), &original).await?;
     laptop.run(PlaceInAlbum {
         album: b.clone(),
         photo: shared.clone(),
@@ -462,7 +466,7 @@ async fn rule_11_an_entity_grant_decides_what_a_watcher_receives() -> TestResult
     let original = fake_image(2, 5000);
     for (album, photo) in [(&private, &kept), (&open, &shown)] {
         laptop.create_album(album, album.as_ref())?;
-        laptop.add_photo(album, photo, (4, 3), &original)?;
+        laptop.add_photo(album, photo, (4, 3), &original).await?;
     }
     // Nothing is shared with the phone; the home box gets the open album only.
     mesh.share(Laptop, &open, HomeBox, PermissionRole::Full)?;
@@ -555,7 +559,9 @@ async fn rule_11_a_grant_and_its_removal_travel_with_the_album() -> TestResult {
     let (mesh, album) = trip(&[Laptop, HomeBox, Phone]).await?;
     let beach = PhotoId::from("beach");
     let (laptop, home_box, phone) = (mesh.get(Laptop)?, mesh.get(HomeBox)?, mesh.get(Phone)?);
-    laptop.add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))?;
+    laptop
+        .add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))
+        .await?;
     // Only the laptop grants. The phone links only the home box, which granted nothing.
     mesh.share(Laptop, &album, HomeBox, PermissionRole::Full)?;
     mesh.share(Laptop, &album, Phone, PermissionRole::Viewer)?;
@@ -579,7 +585,9 @@ async fn rule_11_a_grant_and_its_removal_travel_with_the_album() -> TestResult {
     // NOTE(ts): a new photo, not another caption: the laptop links nobody, so its caption
     // would be a concurrent save against the home box's.
     let dunes = PhotoId::from("dunes");
-    laptop.add_photo(&album, &dunes, (4, 3), &fake_image(2, 3000))?;
+    laptop
+        .add_photo(&album, &dunes, (4, 3), &fake_image(2, 3000))
+        .await?;
     mesh.on_all(&[HomeBox], "the home box keeps receiving", |node| {
         Ok(photo_ids(node, &album)? == ["beach", "dunes"])
     })
@@ -598,7 +606,9 @@ async fn a_shared_album_flows_both_ways_after_one_share_and_one_watch() -> TestR
     let (mesh, album) = trip(&[Laptop, Phone, Tv]).await?;
     let (beach, dunes) = (PhotoId::from("beach"), PhotoId::from("dunes"));
     let (laptop, phone, tv) = (mesh.get(Laptop)?, mesh.get(Phone)?, mesh.get(Tv)?);
-    laptop.add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))?;
+    laptop
+        .add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))
+        .await?;
     // The owner watches its own album and links whom it shares with: the app's `album new`
     // and `share` do both. The one share and the one watch are the lines marked below.
     laptop.watch(&album)?;
@@ -617,8 +627,8 @@ async fn a_shared_album_flows_both_ways_after_one_share_and_one_watch() -> TestR
     .await?;
 
     set_caption(phone, &beach, "captioned on the phone")?;
-    let original = fake_image(2, CHUNK_BYTES + 9);
-    phone.add_photo(&album, &dunes, (4, 3), &original)?;
+    let original = fake_image(2, 70_009);
+    phone.add_photo(&album, &dunes, (4, 3), &original).await?;
     mesh.on_all(
         &[Laptop],
         "what the phone changed and added reaches the laptop",
@@ -649,14 +659,15 @@ async fn a_shared_album_flows_both_ways_after_one_share_and_one_watch() -> TestR
 async fn a_large_original_arrives_complete_and_reassembles() -> TestResult {
     let (mesh, album) = trip(&[Laptop, HomeBox, Phone]).await?;
     let panorama = PhotoId::from("panorama");
-    let original = fake_image(8, CHUNK_BYTES * (CHUNKS_PER_COMMAND * 2 + 3) + 17);
+    let original = fake_image(8, 12 * 1024 * 1024 + 17);
     for watcher in [HomeBox, Phone] {
         mesh.share(Laptop, &album, watcher, PermissionRole::Viewer)?;
         mesh.link(watcher, Laptop)?;
         mesh.get(watcher)?.watch(&album)?;
     }
     mesh.get(Laptop)?
-        .add_photo(&album, &panorama, (12, 3), &original)?;
+        .add_photo(&album, &panorama, (12, 3), &original)
+        .await?;
     mesh.on_all(
         &[HomeBox, Phone],
         "the original, written by three commands, is complete on both watchers",
@@ -676,7 +687,8 @@ async fn rule_04_any_holder_does_what_the_work_list_says_is_missing() -> TestRes
     }
     let beach = PhotoId::from("beach");
     mesh.get(Laptop)?
-        .add_photo(&album, &beach, (4, 3), &fake_image(3, 2000))?;
+        .add_photo(&album, &beach, (4, 3), &fake_image(3, 2000))
+        .await?;
     mesh.on_all(
         &circle,
         "every holder lists the photo as missing its thumbnail",
@@ -688,7 +700,7 @@ async fn rule_04_any_holder_does_what_the_work_list_says_is_missing() -> TestRes
     mesh.stop(Laptop).await?;
     for device in [GpuBox, Phone] {
         mesh.get(device)?
-            .make_thumbnails(quick(), |photo| Ok(sketch(photo)))?;
+            .make_thumbnails(quick(), |photo, _| Ok(sketch(photo)))?;
     }
     mesh.on_all(&[GpuBox, Phone], "a holder made the thumbnail", |node| {
         has_thumbnail(node, &album, &beach)
@@ -723,14 +735,15 @@ async fn rule_06_the_cheapest_candidate_makes_the_one_thumbnail() -> TestResult 
     .await?;
     for device in circle {
         mesh.get(device)?
-            .make_thumbnails(quick(), |photo| Ok(sketch(photo)))?;
+            .make_thumbnails(quick(), |photo, _| Ok(sketch(photo)))?;
     }
     let photos = (0..4)
         .map(|index| PhotoId::from(format!("p{index}")))
         .collect::<Vec<_>>();
     for (photo, device) in photos.iter().zip(circle.iter().cycle()) {
         mesh.get(*device)?
-            .add_photo(&album, photo, (4, 3), &fake_image(9, 500))?;
+            .add_photo(&album, photo, (4, 3), &fake_image(9, 500))
+            .await?;
     }
     mesh.on_all(&circle, "every node holds every thumbnail", |node| {
         photos.iter().try_fold(true, |all, photo| {
@@ -779,17 +792,18 @@ async fn rule_06_another_holder_steps_in_when_the_claimer_is_gone() -> TestResul
     // The phone claims first, starts, and never finishes.
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    mesh.get(Phone)?.make_thumbnails(quick(), move |_| {
+    mesh.get(Phone)?.make_thumbnails(quick(), move |_, _| {
         let _released = held.lock().map(|held| held.recv());
         Err(WorkError::new("the phone went away"))
     })?;
     for device in [GpuBox, Laptop] {
         mesh.get(device)?
-            .make_thumbnails(quick(), |photo| Ok(sketch(photo)))?;
+            .make_thumbnails(quick(), |photo, _| Ok(sketch(photo)))?;
     }
     let beach = PhotoId::from("beach");
     mesh.get(Laptop)?
-        .add_photo(&album, &beach, (4, 3), &fake_image(4, 700))?;
+        .add_photo(&album, &beach, (4, 3), &fake_image(4, 700))
+        .await?;
     let phone = mesh.get(Phone)?.node_id();
     mesh.on_all(
         &circle,
@@ -835,7 +849,8 @@ async fn a_watcher_away_or_restarted_catches_up_and_keeps_its_watches() -> TestR
     let (mut mesh, album) = trip(&[Laptop, HomeBox, Phone]).await?;
     let (beach, dunes) = (PhotoId::from("beach"), PhotoId::from("dunes"));
     mesh.get(Laptop)?
-        .add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))?;
+        .add_photo(&album, &beach, (4, 3), &fake_image(1, 3000))
+        .await?;
     // The phone reaches the laptop's album only through the home box, which serves it by the
     // laptop's grant.
     mesh.share(Laptop, &album, HomeBox, PermissionRole::Full)?;
@@ -854,8 +869,8 @@ async fn a_watcher_away_or_restarted_catches_up_and_keeps_its_watches() -> TestR
     mesh.stop(Phone).await?;
     let laptop = mesh.get(Laptop)?;
     set_caption(laptop, &beach, "changed while away")?;
-    let original = fake_image(2, CHUNK_BYTES + 9);
-    laptop.add_photo(&album, &dunes, (4, 3), &original)?;
+    let original = fake_image(2, 70_009);
+    laptop.add_photo(&album, &dunes, (4, 3), &original).await?;
     mesh.on_all(&[HomeBox], "the home box holds what changed", |node| {
         Ok(node.original(&dunes)?.as_ref() == Some(&original))
     })

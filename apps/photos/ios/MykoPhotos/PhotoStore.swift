@@ -130,7 +130,7 @@ final class PhotoStore: ObservableObject {
         }
     }
 
-    /// A photo's original bytes, or nil until this device holds every chunk; read off the main thread.
+    /// A photo's original bytes, or nil until this device holds all of them; read off the main thread.
     func original(_ photoID: String) async -> Data? {
         guard let node else { return nil }
         return await Task.detached { (try? node.original(photoId: photoID)).flatMap { $0 }.map { Data($0) } }.value

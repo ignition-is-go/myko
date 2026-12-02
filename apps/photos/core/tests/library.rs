@@ -6,16 +6,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use myko::blob::{Blob, BlobHash};
 use myko::{ApplicationHost, MykoApplication, MykoItem as _, hyphae::MapDiff};
 use myko_federation::{
     ChangeKind, NodeEvent, NodeHandle, Subject,
     entry::{Change, EntityRef},
 };
 use myko_photos_core::{
-    AddPhoto, AlbumId, CHUNK_BYTES, CHUNKS_PER_COMMAND, CreateAlbum, Favorite, InAlbum,
-    OriginalParts, OriginalsComplete, Photo, PhotoId, PhotosInAlbum, PhotosWithAlbums,
-    PlaceInAlbum, RecordThumbnail, SetCaption, SetFavorite, THUMBNAIL_FITS, Thumbnail, ThumbnailId,
-    ThumbnailOf, ThumbnailsMissing, fake_image,
+    AddPhoto, AlbumId, CreateAlbum, Favorite, InAlbum, Photo, PhotoId, PhotosInAlbum,
+    PhotosWithAlbums, PlaceInAlbum, RecordThumbnail, SetCaption, SetFavorite, THUMBNAIL_FITS,
+    Thumbnail, ThumbnailId, ThumbnailOf, ThumbnailsMissing,
 };
 
 type TestResult = Result<(), String>;
@@ -56,19 +56,31 @@ fn create_album(host: &ApplicationHost, album: &str) -> TestResult {
     Ok(())
 }
 
-/// Adds a photo and its whole original, in as many commands as it takes.
-fn add_photo(host: &ApplicationHost, album: &str, photo: &str, len: usize) -> TestResult {
-    let (add, rest) = AddPhoto::split(
-        AlbumId::from(album),
-        PhotoId::from(photo),
-        format!("Photo {photo}"),
-        (4, 3),
-        &fake_image(photo.len().try_into().unwrap_or_default(), len),
-    );
-    run(host, add)?;
-    for more in rest {
-        run(host, more)?;
+/// A blob value; these hosts keep no bytes, so nothing is stored under it.
+fn blob(fill: u8, size: u64) -> Blob {
+    Blob {
+        blake3: BlobHash::from_bytes([fill; 32]),
+        size,
+        media_type: "image/jpeg".to_owned(),
     }
+}
+
+/// Adds a photo whose original is `len` bytes.
+fn add_photo(host: &ApplicationHost, album: &str, photo: &str, len: usize) -> TestResult {
+    run(
+        host,
+        AddPhoto {
+            album: AlbumId::from(album),
+            photo: PhotoId::from(photo),
+            caption: format!("Photo {photo}"),
+            width: 4,
+            height: 3,
+            original: blob(
+                photo.len().try_into().unwrap_or_default(),
+                len.try_into().unwrap_or_default(),
+            ),
+        },
+    )?;
     Ok(())
 }
 
@@ -172,29 +184,42 @@ fn one_photo_in_two_albums_appears_under_both_with_one_history() -> TestResult {
 }
 
 #[test]
-fn add_photo_writes_its_entries_as_one_group() -> TestResult {
+fn add_photo_writes_its_entries_as_one_group_and_never_the_bytes() -> TestResult {
     let host = host()?;
     create_album(&host, "summer")?;
-    let chunks = 3;
-    add_photo(&host, "summer", "beach", CHUNK_BYTES * (chunks - 1) + 1)?;
+    add_photo(&host, "summer", "beach", 12 * 1024 * 1024)?;
 
-    let groups = host
+    let committed = host
         .node()
         .events_after(None)
         .map_err(|error| error.to_string())?
         .into_iter()
         .filter_map(|envelope| match envelope.event {
-            NodeEvent::CommandCommitted { batch, .. } => {
-                Some((batch.entries.len(), batch.changes.len()))
-            }
+            NodeEvent::CommandCommitted { batch, .. } => Some(batch),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        groups,
-        [(1, 0), (1 + chunks * 2 + 1, 0)],
-        "the album, then the photo with its chunks, their pieces and its place in the album, \
-         each one group of entries and no scoped mutation"
+        committed
+            .iter()
+            .map(|batch| (batch.entries.len(), batch.changes.len()))
+            .collect::<Vec<_>>(),
+        [(1, 0), (2, 0)],
+        "the album, then the photo and its place in the album, each one group of entries and no \
+         scoped mutation"
+    );
+    let largest = committed
+        .iter()
+        .flat_map(|batch| &batch.entries)
+        .filter_map(|draft| match &draft.change {
+            Change::Set { payload } => Some(payload.as_bytes().len()),
+            Change::Removed => None,
+        })
+        .max()
+        .ok_or("no entry was written")?;
+    assert!(
+        largest < 512,
+        "a 12 MiB original is named in {largest} bytes"
     );
     let photo = PhotoId::from("beach");
     assert!(
@@ -203,73 +228,7 @@ fn add_photo_writes_its_entries_as_one_group() -> TestResult {
             .map_err(|error| error.to_string())?
             .is_some()
     );
-    let complete = host.watch_view(&OriginalsComplete {})?;
-    eventually("the original is complete", || {
-        complete
-            .get_value(&Arc::from("beach"))
-            .is_some_and(|row| row.is_complete() && row.total == 3)
-    })
-}
-
-#[test]
-fn a_chunk_is_stored_at_about_its_own_size() -> TestResult {
-    let host = host()?;
-    create_album(&host, "summer")?;
-    add_photo(&host, "summer", "beach", CHUNK_BYTES)?;
-
-    let largest = host
-        .node()
-        .events_after(None)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter_map(|envelope| match envelope.event {
-            NodeEvent::CommandCommitted { batch, .. } => Some(batch.entries),
-            _ => None,
-        })
-        .flatten()
-        .filter_map(|draft| match draft.change {
-            Change::Set { payload } => Some(payload.as_bytes().len()),
-            Change::Removed => None,
-        })
-        .max()
-        .ok_or("no entry was written")?;
-    assert!(
-        (CHUNK_BYTES..CHUNK_BYTES * 3 / 2).contains(&largest),
-        "a {CHUNK_BYTES} byte chunk was stored as {largest} bytes"
-    );
     Ok(())
-}
-
-#[test]
-fn a_large_original_completes_over_several_commands() -> TestResult {
-    let host = host()?;
-    create_album(&host, "summer")?;
-    let total = CHUNKS_PER_COMMAND + 1;
-    let (add, rest) = AddPhoto::split(
-        AlbumId::from("summer"),
-        PhotoId::from("panorama"),
-        String::new(),
-        (1, 1),
-        &fake_image(3, CHUNK_BYTES * total),
-    );
-    assert_eq!(rest.len(), 1, "the last chunk goes in a second command");
-    let complete = host.watch_view(&OriginalsComplete {})?;
-    run(&host, add)?;
-    eventually("the first command's chunks are held", || {
-        complete
-            .get_value(&Arc::from("panorama"))
-            .is_some_and(|row| usize::try_from(row.held).ok() == Some(CHUNKS_PER_COMMAND))
-    })?;
-    let row = complete.get_value(&Arc::from("panorama")).ok_or("no row")?;
-    assert!(!row.is_complete(), "one chunk is still missing");
-    for more in rest {
-        run(&host, more)?;
-    }
-    eventually("the original is complete", || {
-        complete
-            .get_value(&Arc::from("panorama"))
-            .is_some_and(|row| row.is_complete())
-    })
 }
 
 #[test]
@@ -370,7 +329,7 @@ fn recording_a_thumbnail_takes_the_photo_off_the_work_list() -> TestResult {
         &host,
         RecordThumbnail {
             photo: PhotoId::from("beach"),
-            bytes: vec![1],
+            image: blob(1, 1),
             fits: THUMBNAIL_FITS,
         },
     )?;
@@ -390,7 +349,7 @@ fn a_thumbnail_made_for_a_smaller_bound_stays_on_the_work_list_until_remade() ->
             &host,
             RecordThumbnail {
                 photo: PhotoId::from("beach"),
-                bytes: vec![1],
+                image: blob(1, 1),
                 fits,
             },
         )
@@ -417,25 +376,17 @@ fn a_thumbnail_made_for_a_smaller_bound_stays_on_the_work_list_until_remade() ->
 }
 
 #[test]
-fn a_thumbnail_saved_before_the_bound_was_recorded_reads_as_made_for_none() -> TestResult {
-    let old: Thumbnail = serde_json::from_str(r#"{"id":"beach","hash":"h","bytes":[1]}"#)
-        .map_err(|error| error.to_string())?;
-    assert_eq!(old.fits, 0);
-    Ok(())
-}
-
-#[test]
 fn a_second_thumbnail_for_a_photo_converges_to_one() -> TestResult {
     let host = host()?;
     create_album(&host, "summer")?;
     add_photo(&host, "summer", "beach", 10)?;
     let photo = PhotoId::from("beach");
-    for bytes in [vec![1], vec![2]] {
+    for image in [blob(1, 1), blob(2, 1)] {
         let saved = run(
             &host,
             RecordThumbnail {
                 photo: photo.clone(),
-                bytes,
+                image,
                 fits: THUMBNAIL_FITS,
             },
         )?;
@@ -449,8 +400,8 @@ fn a_second_thumbnail_for_a_photo_converges_to_one() -> TestResult {
     assert_eq!(
         node.entity::<Thumbnail>(&ThumbnailId::from("beach"))
             .map_err(read)?
-            .map(|thumbnail| thumbnail.bytes.clone()),
-        Some(vec![2]),
+            .map(|thumbnail| thumbnail.image.clone()),
+        Some(blob(2, 1)),
         "the later save is the value"
     );
     assert_eq!(
@@ -469,45 +420,5 @@ fn a_second_thumbnail_for_a_photo_converges_to_one() -> TestResult {
         2,
         "both saves are in the thumbnail's one history"
     );
-    Ok(())
-}
-
-#[test]
-fn original_parts_reassemble_to_the_bytes_that_were_added() -> TestResult {
-    let host = host()?;
-    create_album(&host, "summer")?;
-    let bytes = fake_image(9, CHUNK_BYTES * (CHUNKS_PER_COMMAND + 1) + 5);
-    let (add, rest) = AddPhoto::split(
-        AlbumId::from("summer"),
-        PhotoId::from("panorama"),
-        String::new(),
-        (1, 1),
-        &bytes,
-    );
-    let photo = Photo {
-        id: add.photo.clone(),
-        caption: String::new(),
-        favorite: Favorite::NotMarked,
-        width: 1,
-        height: 1,
-        chunks: add.chunks,
-    };
-    run(&host, add)?;
-    for more in rest {
-        run(&host, more)?;
-    }
-    let parts = host.watch_view(&OriginalParts {
-        photo: PhotoId::from("panorama"),
-    })?;
-    let whole = || {
-        let rows = parts.snapshot();
-        myko_photos_core::reassemble(
-            &photo,
-            rows.iter()
-                .map(|(_, part)| (part.index, part.bytes.as_slice())),
-        )
-    };
-    eventually("every part is listed", || whole().is_some())?;
-    assert_eq!(whole(), Some(bytes));
     Ok(())
 }

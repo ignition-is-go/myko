@@ -52,7 +52,7 @@ case "${1:-}" in
     ;;
 esac
 
-# A release build: decoding photos and hashing chunks are many times slower unoptimized.
+# A release build: decoding photos and hashing originals are many times slower unoptimized.
 (cd "$repo" && cargo build --release -p myko-photos)
 bin="$(cd "$repo" && cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')/release/photos"
 mkdir -p "$mesh"

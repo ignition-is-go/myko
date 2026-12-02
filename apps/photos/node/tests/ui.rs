@@ -21,7 +21,7 @@ use ratatui::{
     style::Color,
 };
 
-fn photo(id: &str, caption: &str, held: u32, total: u32) -> PhotoRow {
+fn photo(id: &str, caption: &str, held: u64, total: u64) -> PhotoRow {
     PhotoRow {
         id: PhotoId::from(id),
         caption: caption.to_owned(),
@@ -29,8 +29,8 @@ fn photo(id: &str, caption: &str, held: u32, total: u32) -> PhotoRow {
         width: 1600,
         height: 1067,
         thumbnail: None,
-        chunks_held: held,
-        chunks_total: total,
+        original_held: held,
+        original_size: total,
     }
 }
 
@@ -46,7 +46,7 @@ fn snapshot() -> Snapshot {
             watch: Watching::Watched,
             photos: vec![
                 PhotoRow {
-                    thumbnail: Some(thumb),
+                    thumbnail: Some(std::sync::Arc::new(thumb)),
                     ..photo("p1", "beach", 3, 3)
                 },
                 PhotoRow {
@@ -109,9 +109,9 @@ fn screen_shows_album_photos_thumbnail_offer_and_peer() {
         "beach",
         "1600x1067",
         "thumb",
-        "3/3",
+        "100%",
         "* mountain",
-        "1/4",
+        "25%",
         "home-box@box.local away",
         "w watch",
         "q quit",

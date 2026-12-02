@@ -145,7 +145,7 @@ impl std::str::FromStr for PeerName {
 pub enum Count {
     Albums,
     Photos,
-    /// Photos whose original chunks are all on this node.
+    /// Photos whose whole original is on this node.
     Complete,
     Thumbs,
     /// Albums other principals shared with this node's principal.

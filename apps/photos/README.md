@@ -105,8 +105,8 @@ endpoint id `peers` prints. `share` and `unshare` name the principal that peer a
 principal's name. `who` prints the principal this node acts for and its nodes. `ls` prints every album this
 node lists with its id, kept here or not; `offered` prints the albums other principals shared with this node's
 principal, with their ids. `unvouch` removes a node from your principal: it is told, and served nothing more.
-`wait complete <n>` waits until `n` photos have all their
-original chunks on this node. Adding a file that is already a photo on this node, to another album, places that
+`wait complete <n>` waits until `n` photos have their whole
+original on this node. Adding a file that is already a photo on this node, to another album, places that
 one photo in both.
 
 ## What is real and what is a stand-in
@@ -117,10 +117,10 @@ one photo in both.
 | principals own things, nodes act for them  | real: `me new`, `me join` and `vouch`; a slip is unsigned and taken on trust            |
 | nodes of one principal never share         | real: each lists what the principal owns and its nodes; a node keeps what it watches    |
 | any copy-holder may do the work, by claims | real: thumbnail work with offers, a ranked line and claims; not durable across restart |
-| roles (screen, cached, archive)            | labels only; every node keeps everything it copies                                     |
+| roles (screen, cached, archive)            | blobs only: a screen fetches what it shows; the others fetch every blob they watch     |
 | screen role (tv)                           | stand-in: the tv starts empty, shows what it watches, refuses saves, deletes its copy  |
 | finding what was shared with you           | real: a grant names a principal, and its notice reaches every node of that principal   |
-| content-addressed originals                | real: 64 KiB chunks, reassembled from views before a thumbnail is made                 |
+| content-addressed originals                | real: blobs named by an entity field, fetched verified from a node that may serve them |
 | durable nodes, restart                     | real: identity, journal, links and watches survive restart                             |
 
 A loopback node binds a new port each start, so a linked peer's address goes stale when that peer restarts.
@@ -151,8 +151,8 @@ join <peer>" asks a linked device that is already yours to vouch for it. Under P
 linked device from the phone. The phone makes thumbnails by work, as the desktop does, at the highest cost.
 
 On the phone, real: the durable node (identity and journal in files under the mesh dir, no Keychain), Iroh
-over loopback to Mac-native nodes, link / unlink, watching an offered album, sharing an album, captions, chunk
-counts, thumbnails made on the phone or elsewhere, and the photo picker. `test-sim.sh` checks that the phone
+over loopback to Mac-native nodes, link / unlink, watching an offered album, sharing an album, captions, original
+progress, thumbnails made on the phone or elsewhere, and the photo picker. `test-sim.sh` checks that the phone
 joins the laptop's principal, lists the laptop's album with nothing shared, watches it and receives its photo
 and thumbnail, captions that photo and the laptop receives the caption, makes a thumbnail for its own photo,
 and that the laptop lists and receives that album, still with nothing shared; a second test method picks a

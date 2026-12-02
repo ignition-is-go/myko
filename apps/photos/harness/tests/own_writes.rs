@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use myko_federation::Walk;
 use myko_photos_harness::{
-    Device, Network, PhotoNode,
-    core::{Album, AlbumId, Albums, PhotoId, PhotosInAlbum, PhotosWithAlbums, PlaceInAlbum},
+    Blob, BlobHash, Device, JPEG, Network, PhotoNode,
+    core::{
+        AddPhoto, Album, AlbumId, Albums, PhotoId, PhotosInAlbum, PhotosWithAlbums, PlaceInAlbum,
+    },
 };
 
 type TestResult = Result<(), String>;
@@ -31,7 +33,19 @@ fn misses(node: &PhotoNode) -> Result<Misses, String> {
     let mut misses = Misses::default();
     let photo = PhotoId::from("beach");
     node.create_album(&AlbumId::from("summer"), "Summer")?;
-    node.add_photo(&AlbumId::from("summer"), &photo, (4, 3), &[7; 10])?;
+    // NOTE(ts): views are what is measured, so the photo names bytes it never stores.
+    node.run(AddPhoto {
+        album: AlbumId::from("summer"),
+        photo: photo.clone(),
+        caption: String::new(),
+        width: 4,
+        height: 3,
+        original: Blob {
+            blake3: BlobHash::from_bytes([7; 32]),
+            size: 10,
+            media_type: JPEG.to_owned(),
+        },
+    })?;
     let albums = node.view(&Albums {})?;
     let photos = node.view(&PhotosWithAlbums {})?;
     for index in 0..TRIES {
@@ -111,7 +125,7 @@ async fn a_settled_node_shows_a_copied_batch_in_an_open_view() -> TestResult {
     let mut after = None;
     for index in 0..TRIES {
         let photo = PhotoId::from(format!("photo-{index}"));
-        owner.add_photo(&album, &photo, (4, 3), &[7; 10])?;
+        owner.add_photo(&album, &photo, (4, 3), &[7; 10]).await?;
         let batch = owner
             .node
             .node()

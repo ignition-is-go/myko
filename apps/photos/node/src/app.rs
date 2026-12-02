@@ -14,13 +14,13 @@ use myko::{
 };
 use myko_node::{EndpointId, NativeNodeDescriptor, node_key};
 use myko_photos_core::{
-    AddPhoto, AlbumId, AlbumListing, AlbumPhoto, Albums, Device, Favorite, OriginalStatus,
-    OriginalsComplete, PhotoId, PhotosInAlbum, PlaceInAlbum, SetCaption, SetFavorite,
-    ThumbnailBytes, Thumbnails,
+    AlbumId, AlbumListing, AlbumPhoto, Albums, Device, Favorite, Photo, PhotoId, PhotosInAlbum,
+    PlaceInAlbum, SetCaption, SetFavorite, ThumbnailImage, Thumbnails,
 };
 use myko_photos_harness::{
-    Given, Heard, JoinAnswer, JoinNotice, JoinRequest, LanDiscoveryStatus, Me, NearbyNode, Network,
-    NoticeAnswer, PermissionRole, PhotoNode, PrincipalId, SlipStanding, WorkError, WorkPace,
+    BlobHash, Given, Heard, Held, JoinAnswer, JoinNotice, JoinRequest, LanDiscoveryStatus, Me,
+    NearbyNode, Network, NoticeAnswer, PermissionRole, PhotoNode, PrincipalId, SlipStanding,
+    WorkError, WorkPace,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -366,15 +366,16 @@ pub struct PhotoRow {
     pub favorite: Favorite,
     pub width: u32,
     pub height: u32,
-    pub thumbnail: Option<Vec<u8>>,
-    pub chunks_held: u32,
-    pub chunks_total: u32,
+    pub thumbnail: Option<Arc<Vec<u8>>>,
+    /// Bytes of the original this node holds, verified.
+    pub original_held: u64,
+    pub original_size: u64,
 }
 
 impl PhotoRow {
     #[must_use]
     pub const fn complete(&self) -> bool {
-        self.chunks_held == self.chunks_total
+        self.original_held == self.original_size
     }
 }
 
@@ -458,8 +459,11 @@ pub enum Reply {
 struct Screen {
     albums: TypedViewCellMap<AlbumListing>,
     photos: Mutex<BTreeMap<AlbumId, TypedViewCellMap<AlbumPhoto>>>,
-    originals: TypedViewCellMap<OriginalStatus>,
-    thumbnails: TypedViewCellMap<ThumbnailBytes>,
+    thumbnails: TypedViewCellMap<ThumbnailImage>,
+    /// Thumbnails read from the blob store, by hash: bytes of a hash never change.
+    thumbnail_bytes: Mutex<BTreeMap<BlobHash, Arc<Vec<u8>>>>,
+    /// Originals held whole, by hash.
+    complete: Mutex<BTreeSet<BlobHash>>,
     links: TypedViewCellMap<LinkRow>,
     watched: TypedViewCellMap<WatchedAlbum>,
 }
@@ -514,22 +518,16 @@ impl App {
             node.enable_discovery()?;
         }
         if let Thumbnailing::Offers { .. } = Thumbnailing::of(device) {
-            // NOTE(ts): the work runner hands over only the photo, so the original's bytes come
-            // from this node's own views; a node missing a chunk leaves the photo to the next in line.
-            let originals = node.originals();
-            node.make_thumbnails(WorkPace::default(), move |photo| {
-                let original = originals
-                    .get(&photo.id)
-                    .map_err(WorkError::new)?
-                    .ok_or_else(|| WorkError::new("the original is not all here yet"))?;
-                images::make_thumbnail(&original).map_err(WorkError::new)
+            node.make_thumbnails(WorkPace::default(), move |_, original| {
+                images::make_thumbnail(original).map_err(WorkError::new)
             })?;
         }
         let screen = Screen {
             albums: node.view(&Albums {})?,
             photos: Mutex::default(),
-            originals: node.view(&OriginalsComplete {})?,
             thumbnails: node.view(&Thumbnails {})?,
+            thumbnail_bytes: Mutex::default(),
+            complete: Mutex::default(),
             links: node.view(&Links {})?,
             watched: node.view(&WatchedAlbums {})?,
         };
@@ -744,16 +742,65 @@ impl App {
         Ok(open.get(album).map(rows).unwrap_or_default())
     }
 
-    /// A photo's original as this node holds it, or `None` while the photo or any chunk is missing.
+    /// A photo's original as this node holds it, or `None` while the photo or any of its bytes is
+    /// missing here.
     ///
     /// # Errors
     ///
     /// Returns an error if a view cannot be built.
     pub fn original(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
-        self.node.original(photo)
+        let original = self.node.original(photo)?;
+        if original.is_none() {
+            self.node.start_fetching_original(photo);
+        }
+        Ok(original)
     }
 
-    /// Reads albums, photos, thumbnails, held chunks, offers and peers from this node's views.
+    /// A thumbnail's bytes when this node holds them.
+    fn thumbnail_of(&self, photo: &Arc<str>) -> Option<Arc<Vec<u8>>> {
+        let image = self.screen.thumbnails.get_value(photo)?.image.clone();
+        let known = |hash| {
+            self.screen
+                .thumbnail_bytes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&hash)
+                .cloned()
+        };
+        if let Some(bytes) = known(image.blake3) {
+            return Some(bytes);
+        }
+        let bytes = Arc::new(self.node.held(&image).ok()??);
+        self.screen
+            .thumbnail_bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(image.blake3, Arc::clone(&bytes));
+        Some(bytes)
+    }
+
+    /// How many bytes of an original this node holds, verified.
+    fn original_held(&self, photo: &AlbumPhoto) -> u64 {
+        let hash = photo.original.blake3;
+        let mut complete = self
+            .screen
+            .complete
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if complete.contains(&hash) {
+            return photo.original.size;
+        }
+        match self.node.holding(&photo.original) {
+            Ok(Held::Complete { size }) => {
+                complete.insert(hash);
+                size
+            }
+            Ok(Held::Partial { bytes }) => bytes,
+            Ok(Held::Missing) | Err(_) => 0,
+        }
+    }
+
+    /// Reads albums, photos, thumbnails, how much of each original is held, offers and peers.
     ///
     /// # Errors
     ///
@@ -780,22 +827,15 @@ impl App {
             let mut photos: Vec<PhotoRow> = self
                 .album_photos(&id)?
                 .iter()
-                .map(|photo| {
-                    let status = self.screen.originals.get_value(&photo.id);
-                    PhotoRow {
-                        id: PhotoId::from(Arc::clone(&photo.id)),
-                        caption: photo.caption.clone(),
-                        favorite: photo.favorite,
-                        width: photo.width,
-                        height: photo.height,
-                        thumbnail: self
-                            .screen
-                            .thumbnails
-                            .get_value(&photo.id)
-                            .map(|thumbnail| thumbnail.bytes.clone()),
-                        chunks_held: status.as_ref().map_or(0, |status| status.held),
-                        chunks_total: status.as_ref().map_or(0, |status| status.total),
-                    }
+                .map(|photo| PhotoRow {
+                    id: PhotoId::from(Arc::clone(&photo.id)),
+                    caption: photo.caption.clone(),
+                    favorite: photo.favorite,
+                    width: photo.width,
+                    height: photo.height,
+                    thumbnail: self.thumbnail_of(&photo.id),
+                    original_held: self.original_held(photo),
+                    original_size: photo.original.size,
                 })
                 .collect();
             photos.sort_by(|a, b| a.caption.cmp(&b.caption).then(a.id.cmp(&b.id)));
@@ -1054,7 +1094,7 @@ impl App {
                 self.current_album = Some(album.clone());
                 format!("using album {album}")
             }
-            Command::Add(source) => self.add(source)?,
+            Command::Add(source) => self.add(source).await?,
             Command::Caption { photo, text } => {
                 self.node.run(SetCaption {
                     photo: photo.clone(),
@@ -1475,7 +1515,7 @@ impl App {
         Ok(nearby)
     }
 
-    fn add(&self, source: PhotoSource) -> Result<String, String> {
+    async fn add(&self, source: PhotoSource) -> Result<String, String> {
         let album = self
             .current_album
             .clone()
@@ -1505,9 +1545,11 @@ impl App {
         }
         // NOTE(ts): one file is one photo; adding it to a second album places the same photo there.
         if self
-            .screen
-            .originals
-            .get_value(&Arc::from(photo.as_ref()))
+            .node
+            .node
+            .node()
+            .entity::<Photo>(&photo)
+            .map_err(|error| error.to_string())?
             .is_some()
         {
             self.node.run(PlaceInAlbum {
@@ -1521,13 +1563,14 @@ impl App {
             .file_stem()
             .map(|stem| stem.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let (add, rest) = AddPhoto::split(album, photo.clone(), caption, (width, height), &bytes);
-        let chunks = add.chunks;
-        self.node.run(add)?;
-        for more in rest {
-            self.node.run(more)?;
-        }
-        Ok(format!("added {photo} {width}x{height} chunks {chunks}"))
+        let original = self
+            .node
+            .add_photo_captioned(&album, &photo, caption, (width, height), &bytes)
+            .await?;
+        Ok(format!(
+            "added {photo} {width}x{height} {} bytes",
+            original.size
+        ))
     }
 
     fn next_from_folder(
@@ -1613,12 +1656,12 @@ fn describe(snapshot: &Snapshot) -> String {
                 .iter()
                 .map(|photo| {
                     format!(
-                        "{} {}x{} chunks {}/{} thumb {} {:?}",
+                        "{} {}x{} original {}/{} thumb {} {:?}",
                         photo.id,
                         photo.width,
                         photo.height,
-                        photo.chunks_held,
-                        photo.chunks_total,
+                        photo.original_held,
+                        photo.original_size,
                         if photo.thumbnail.is_some() {
                             "yes"
                         } else {

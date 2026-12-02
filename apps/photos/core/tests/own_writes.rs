@@ -9,11 +9,13 @@
 
 use std::sync::{Arc, mpsc};
 
-use myko::{ApplicationHost, MykoApplication};
+use myko::{
+    ApplicationHost, MykoApplication,
+    blob::{Blob, BlobHash},
+};
 use myko_federation::NodeHandle;
 use myko_photos_core::{
     AddPhoto, AlbumId, Albums, CreateAlbum, PhotoId, PhotosInAlbum, PhotosWithAlbums, PlaceInAlbum,
-    fake_image,
 };
 
 type TestResult = Result<(), String>;
@@ -79,14 +81,21 @@ const TRIES: usize = 50;
 fn an_open_view_shows_a_command_by_the_time_it_returns() -> TestResult {
     let host = ApplicationHost::new(NodeHandle::in_memory(), MykoApplication::linked())?;
     create_album(&host, "summer")?;
-    let (add, _rest) = AddPhoto::split(
-        AlbumId::from("summer"),
-        PhotoId::from("beach"),
-        "Beach".to_owned(),
-        (4, 3),
-        &fake_image(5, 10),
-    );
-    run(&host, add)?;
+    run(
+        &host,
+        AddPhoto {
+            album: AlbumId::from("summer"),
+            photo: PhotoId::from("beach"),
+            caption: "Beach".to_owned(),
+            width: 4,
+            height: 3,
+            original: Blob {
+                blake3: BlobHash::from_bytes([5; 32]),
+                size: 10,
+                media_type: "image/jpeg".to_owned(),
+            },
+        },
+    )?;
     let albums = host.watch_view(&Albums {})?;
     let photos = host.watch_view(&PhotosWithAlbums {})?;
     let _batch = OpenBatch::open()?;

@@ -478,7 +478,13 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
                 } else {
                     "-"
                 }),
-                Cell::from(format!("{}/{}", row.chunks_held, row.chunks_total)),
+                Cell::from(format!(
+                    "{}%",
+                    row.original_held
+                        .saturating_mul(100)
+                        .checked_div(row.original_size)
+                        .unwrap_or(100)
+                )),
             ])
         })
         .collect();
@@ -495,7 +501,7 @@ pub fn render(frame: &mut Frame<'_>, snapshot: &Snapshot, view: &View) {
             ],
         )
         .header(
-            Row::new(vec!["caption", "size", "thumb", "chunks"])
+            Row::new(vec!["caption", "size", "thumb", "original"])
                 .style(Style::new().add_modifier(Modifier::BOLD)),
         )
         .block(panel("Photos", view.focus == Focus::Photos))
@@ -569,7 +575,7 @@ fn render_preview(frame: &mut Frame<'_>, area: Rect, photo: Option<&PhotoRow>) {
         None => "no photo selected",
         Some(row) => match &row.thumbnail {
             None if row.complete() => "no thumbnail yet",
-            None => "waiting for chunks",
+            None => "waiting for the original",
             Some(bytes) => match images::half_blocks(bytes, inner.width, inner.height) {
                 Ok(cells) => {
                     let buffer = frame.buffer_mut();

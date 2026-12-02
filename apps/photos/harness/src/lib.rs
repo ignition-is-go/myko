@@ -16,7 +16,7 @@ use std::{
 use base64::Engine as _;
 pub use myko::entities::principal::{PrincipalId, SlipStanding};
 use myko::{
-    ApplicationHost, MykoApplication, MykoItem as _,
+    MykoApplication, MykoItem as _,
     entities::{
         node::{Node, NodeConnection, NodeKey},
         principal::{OWNS, Principal, Slip, SlipId},
@@ -28,6 +28,7 @@ use myko_federation::{
     AccessPolicy, DenyAllAccessPolicy, MykoCommand, MykoCommandContract, NodeId, Walk,
     entry::EntityRef,
 };
+pub use myko_node::blobs::{Blob, BlobError, BlobFetch, BlobHash, BlobRef, Blobs, Fetching, Held};
 use myko_node::{
     Adopt, AnswerJoinNotice, ConfigureLanDiscovery, CreatePrincipal, EndpointId, EntityGrant,
     Grant, LanPresence, Link, NativeNodeDescriptor, NearbyNodesView, NodeProfile, NodeRuntime,
@@ -39,10 +40,13 @@ pub use myko_node::{
 };
 pub use myko_photos_core as core;
 use myko_photos_core::{
-    AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, OriginalParts, OriginalsComplete, Photo,
-    PhotoId, RecordThumbnail, THUMBNAIL_FITS,
+    AddPhoto, Album, AlbumId, CreateAlbum, MakeThumbnail, Photo, PhotoId, RecordThumbnail,
+    THUMBNAIL_FITS, Thumbnail, ThumbnailId,
 };
 pub use myko_photos_core::{Capacity, Device};
+
+/// The media type photos and thumbnails are stored as.
+pub const JPEG: &str = "image/jpeg";
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(20);
 /// Upper bound for anything a test waits on across the mesh.
@@ -183,6 +187,8 @@ pub struct Given {
 pub struct PhotoNode {
     pub device: Device,
     pub node: NodeRuntime,
+    /// The runtime the node was opened on, which reads of its blob store wait on.
+    runtime: tokio::runtime::Handle,
 }
 
 impl PhotoNode {
@@ -230,7 +236,11 @@ impl PhotoNode {
             }
         }
         .map_err(|error| format!("open {device}: {error}"))?;
-        Ok(Self { device, node })
+        Ok(Self {
+            device,
+            node,
+            runtime: tokio::runtime::Handle::current(),
+        })
     }
 
     /// This node's current address as one line of text (see [`address_text`]).
@@ -580,23 +590,55 @@ impl PhotoNode {
         .map(drop)
     }
 
-    /// Adds a photo with its whole original to an album, in as many commands as the original needs.
+    /// Stores a photo's original in this node's blob store and adds the photo to an album.
     ///
     /// # Errors
     ///
-    /// Returns the first command error.
-    pub fn add_photo(
+    /// Returns the store or command error.
+    pub async fn add_photo(
         &self,
         album: &AlbumId,
         photo: &PhotoId,
         size: (u32, u32),
         original: &[u8],
-    ) -> Result<(), String> {
-        let (add, rest) =
-            AddPhoto::split(album.clone(), photo.clone(), String::new(), size, original);
-        self.run(add)?;
-        rest.into_iter()
-            .try_for_each(|more| self.run(more).map(drop))
+    ) -> Result<Blob, String> {
+        self.add_photo_captioned(album, photo, String::new(), size, original)
+            .await
+    }
+
+    /// [`Self::add_photo`] with a caption.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store or command error.
+    pub async fn add_photo_captioned(
+        &self,
+        album: &AlbumId,
+        photo: &PhotoId,
+        caption: String,
+        (width, height): (u32, u32),
+        original: &[u8],
+    ) -> Result<Blob, String> {
+        let original = self
+            .blobs()
+            .add(original.to_vec(), JPEG)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.run(AddPhoto {
+            album: album.clone(),
+            photo: photo.clone(),
+            caption,
+            width,
+            height,
+            original: original.clone(),
+        })?;
+        Ok(original)
+    }
+
+    /// This node's blobs.
+    #[must_use]
+    pub const fn blobs(&self) -> &Blobs {
+        self.node.blobs()
     }
 
     /// Remembers `place` as somewhere that may hold what this node watches. Copies nothing by itself.
@@ -708,19 +750,92 @@ impl PhotoNode {
             .collect())
     }
 
-    /// A photo's original as this node holds it, or `None` while the photo or any chunk is missing.
+    /// A photo's original as this node holds it, or `None` while the photo or any of its bytes is
+    /// missing here.
     ///
     /// # Errors
     ///
-    /// Returns an error if a view cannot be built.
+    /// Returns an error if the store cannot be read.
     pub fn original(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
-        self.originals().get(photo)
+        let Some(photo) = self
+            .node
+            .node()
+            .entity::<Photo>(photo)
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        self.held(&photo.original)
     }
 
-    /// A reader of originals that outlives this borrow, for work that needs a photo's bytes.
-    #[must_use]
-    pub fn originals(&self) -> Originals {
-        Originals(self.node.application().clone())
+    /// A photo's thumbnail image as this node holds it, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read.
+    pub fn thumbnail(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
+        let Some(thumbnail) = self
+            .node
+            .node()
+            .entity::<Thumbnail>(&ThumbnailId::from(photo.as_ref()))
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        self.held(&thumbnail.image)
+    }
+
+    /// The bytes of a blob this node holds whole, or `None`.
+    ///
+    /// It waits on the store, so call it from a blocking thread, a multi-threaded runtime, or
+    /// outside any runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read.
+    pub fn held(&self, blob: &Blob) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .wait(self.blobs().read(blob))?
+            .map_err(|error| error.to_string())?
+            .map(|bytes| bytes.to_vec()))
+    }
+
+    /// What this node holds of a blob. It waits on the store as [`Self::held`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the store cannot be read.
+    pub fn holding(&self, blob: &Blob) -> Result<Held, String> {
+        self.wait(self.blobs().held(blob))?
+            .map_err(|error| error.to_string())
+    }
+
+    fn wait<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, String> {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                Ok(tokio::task::block_in_place(|| handle.block_on(future)))
+            }
+            Ok(_) => Err("blob reads need a multi-threaded runtime".to_owned()),
+            Err(_) => Ok(self.runtime.block_on(future)),
+        }
+    }
+
+    /// Starts fetching a photo's original, if this node holds the photo and nothing is fetching
+    /// it already, from any thread.
+    pub fn start_fetching_original(&self, photo: &PhotoId) {
+        let _entered = self.runtime.enter();
+        let _started = self.fetch_original(photo);
+    }
+
+    /// Fetches a photo's original from linked nodes unless this node holds it, sharing a fetch
+    /// already running, with its progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobError::NotNamed`] when this node holds no such photo.
+    pub fn fetch_original(&self, photo: &PhotoId) -> Result<BlobFetch, BlobError> {
+        self.blobs()
+            .fetch(&BlobRef::new::<Photo>(photo, Photo::ORIGINAL))
     }
 
     /// Offers this node for the thumbnails of what `album` holds, at `cost`. Lower costs go first.
@@ -747,12 +862,23 @@ impl PhotoNode {
     pub fn make_thumbnails(
         &self,
         pace: WorkPace,
-        make: impl Fn(&Photo) -> Result<Vec<u8>, WorkError> + Send + Sync + 'static,
+        make: impl Fn(&Photo, &[u8]) -> Result<Vec<u8>, WorkError> + Send + Sync + 'static,
     ) -> Result<(), String> {
+        let blobs = self.blobs().clone();
+        let runtime = tokio::runtime::Handle::current();
         self.node
             .perform_at::<MakeThumbnail, _>(pace, move |photo, _| {
+                // NOTE(ts): work runs on a blocking thread, so it may wait on the store here; a
+                // node that cannot get the original leaves the photo to the next in line.
+                let original = runtime
+                    .block_on(blobs.get::<Photo>(&photo.id, Photo::ORIGINAL))
+                    .map_err(|error| WorkError::new(error.to_string()))?;
+                let image = make(&photo, &original)?;
+                let image = runtime
+                    .block_on(blobs.add(image, JPEG))
+                    .map_err(|error| WorkError::new(error.to_string()))?;
                 Ok(RecordThumbnail {
-                    bytes: make(&photo)?,
+                    image,
                     fits: THUMBNAIL_FITS,
                     photo: photo.id.clone(),
                 })
@@ -880,47 +1006,6 @@ impl PhotoNode {
             .shutdown()
             .await
             .map_err(|error| format!("shutdown {device}: {error}"))
-    }
-}
-
-/// Reads originals from one node's views. Cheap to clone, and `'static`, so a
-/// thumbnail maker can carry it: the work runner hands over only the photo.
-#[derive(Clone)]
-pub struct Originals(ApplicationHost);
-
-impl Originals {
-    /// A photo's original, or `None` while the photo or any chunk is missing.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a view cannot be built.
-    pub fn get(&self, photo: &PhotoId) -> Result<Option<Vec<u8>>, String> {
-        let Some(status) = self
-            .0
-            .watch_view(&OriginalsComplete {})?
-            .get_value(&Arc::from(photo.as_ref()))
-        else {
-            return Ok(None);
-        };
-        let mut parts: Vec<_> = self
-            .0
-            .watch_view(&OriginalParts {
-                photo: photo.clone(),
-            })?
-            .snapshot()
-            .into_iter()
-            .map(|(_, part)| part)
-            .collect();
-        if usize::try_from(status.total).ok() != Some(parts.len()) {
-            return Ok(None);
-        }
-        parts.sort_by_key(|part| part.index);
-        Ok(Some(
-            parts
-                .iter()
-                .flat_map(|part| part.bytes.iter().copied())
-                .collect(),
-        ))
     }
 }
 

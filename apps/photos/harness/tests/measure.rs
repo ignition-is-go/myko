@@ -19,17 +19,17 @@ use std::{
 use Device::{GpuBox, HomeBox, Laptop, Phone};
 use myko_node::WorkClaim;
 use myko_photos_harness::{
-    Device, Mesh, PermissionRole, WorkError, WorkPace,
-    core::{
-        AlbumId, OriginalsComplete, PhotoId, PhotosInAlbum, SetCaption, ThumbnailsMissing,
-        fake_image,
-    },
+    Blob, Device, Held, Mesh, PermissionRole, PhotoNode, WorkError, WorkPace,
+    core::{AlbumId, PhotoId, PhotosInAlbum, SetCaption, ThumbnailsMissing, fake_image},
     sketch,
 };
 
 type Outcome<T> = Result<T, String>;
 
 const PHOTO_BYTES: usize = 1024 * 1024;
+const LARGE_BYTES: usize = 12 * 1024 * 1024;
+/// Ten photos of this size make the 100 MiB the throughput row copies.
+const THROUGHPUT_BYTES: usize = 10 * 1024 * 1024;
 const PHOTO_SAMPLES: usize = 20;
 const SMALL_SAMPLES: usize = 200;
 const TEN: usize = 10;
@@ -50,6 +50,32 @@ async fn until(what: &str, mut done: impl FnMut() -> Outcome<bool>) -> Outcome<D
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+async fn holds(node: &PhotoNode, blobs: &[Blob]) -> Outcome<bool> {
+    for blob in blobs {
+        if !matches!(
+            node.blobs()
+                .held(blob)
+                .await
+                .map_err(|error| error.to_string())?,
+            Held::Complete { .. }
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+async fn until_held(node: &PhotoNode, blobs: &[Blob]) -> Outcome<()> {
+    let start = Instant::now();
+    while !holds(node, blobs).await? {
+        if start.elapsed() > WAIT {
+            return Err("timed out: the watcher never held the bytes".to_owned());
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
 }
 
 fn seed(base: u64, index: usize) -> u64 {
@@ -80,7 +106,8 @@ async fn pair() -> Outcome<(Mesh, AlbumId)> {
         album: album.clone(),
     })?;
     mesh.get(Laptop)?
-        .add_photo(&album, &PhotoId::from("seed"), (4, 3), &fake_image(0, 16))?;
+        .add_photo(&album, &PhotoId::from("seed"), (4, 3), &fake_image(0, 16))
+        .await?;
     until("the watcher holds the seed photo", || {
         Ok(albums.get_value(&Arc::from("seed")).is_some())
     })
@@ -88,63 +115,60 @@ async fn pair() -> Outcome<(Mesh, AlbumId)> {
     Ok((mesh, album))
 }
 
-/// Milliseconds from `AddPhoto` of a 1 MiB original on the laptop to the original complete on the watcher.
-async fn photo_latency() -> Outcome<(Vec<f64>, Vec<f64>)> {
+/// Milliseconds from `AddPhoto` of a `len` byte original on the laptop to the original held whole
+/// on the watcher, and to `AddPhoto` returning on the laptop.
+async fn photo_latency(len: usize, samples: usize) -> Outcome<(Vec<f64>, Vec<f64>)> {
     let (mesh, album) = pair().await?;
-    let complete = mesh.get(HomeBox)?.view(&OriginalsComplete {})?;
-    let (mut samples, mut commits) = (Vec::new(), Vec::new());
-    for index in 0..PHOTO_SAMPLES {
-        let photo = PhotoId::from(format!("l{index}"));
-        let original = fake_image(seed(1000, index), PHOTO_BYTES);
+    let (mut arrived, mut commits) = (Vec::new(), Vec::new());
+    let mut first = None;
+    for index in 0..samples {
+        let photo = PhotoId::from(format!("l{len}-{index}"));
+        let original = fake_image(seed(1000, index), len);
         let started = Instant::now();
-        mesh.get(Laptop)?
-            .add_photo(&album, &photo, (4, 3), &original)?;
+        let blob = mesh
+            .get(Laptop)?
+            .add_photo(&album, &photo, (4, 3), &original)
+            .await?;
         commits.push(millis(started.elapsed()));
-        until("the original never completed on the watcher", || {
-            Ok(complete
-                .get_value(&Arc::from(photo.as_ref()))
-                .is_some_and(|row| row.is_complete()))
-        })
-        .await?;
-        samples.push(millis(started.elapsed()));
+        until_held(mesh.get(HomeBox)?, std::slice::from_ref(&blob)).await?;
+        arrived.push(millis(started.elapsed()));
+        first.get_or_insert((photo, original));
     }
-    let bytes = mesh.get(HomeBox)?.original(&PhotoId::from("l0"))?;
-    if bytes != Some(fake_image(1000, PHOTO_BYTES)) {
+    if let Some((photo, original)) = first
+        && mesh.get(HomeBox)?.original(&photo)? != Some(original)
+    {
         return Err(
             "the watcher's copy of the first photo is not the bytes that were added".into(),
         );
     }
     mesh.shutdown().await?;
-    Ok((samples, commits))
+    Ok((arrived, commits))
 }
 
-/// Milliseconds for `AddPhoto` of a 1 MiB original on a node with no journal and no transport, to
-/// tell the command's own cost from the journal's.
-fn add_in_memory() -> Outcome<Vec<f64>> {
-    let host = myko::ApplicationHost::new(
-        myko_federation::NodeHandle::in_memory(),
-        myko::MykoApplication::linked(),
-    )?;
-    let album = AlbumId::from("bench");
-    host.exec_command(myko_photos_harness::core::CreateAlbum {
-        album: album.clone(),
-        title: String::new(),
-    })
-    .map_err(|error| error.to_string())?;
-    (0..PHOTO_SAMPLES)
-        .map(|index| {
-            let (add, _) = myko_photos_harness::core::AddPhoto::split(
-                album.clone(),
-                PhotoId::from(format!("m{index}")),
-                String::new(),
-                (4, 3),
-                &fake_image(seed(3000, index), PHOTO_BYTES),
-            );
-            let started = Instant::now();
-            host.exec_command(add).map_err(|error| error.to_string())?;
-            Ok(millis(started.elapsed()))
-        })
-        .collect()
+/// MiB per second from adding ten 10 MiB photos on the laptop to the watcher holding them all.
+async fn throughput() -> Outcome<f64> {
+    let (mesh, album) = pair().await?;
+    let originals: Vec<Vec<u8>> = (0..10)
+        .map(|index| fake_image(seed(7000, index), THROUGHPUT_BYTES))
+        .collect();
+    let started = Instant::now();
+    let mut blobs = Vec::new();
+    for (index, original) in originals.iter().enumerate() {
+        blobs.push(
+            mesh.get(Laptop)?
+                .add_photo(
+                    &album,
+                    &PhotoId::from(format!("x{index}")),
+                    (4, 3),
+                    original,
+                )
+                .await?,
+        );
+    }
+    until_held(mesh.get(HomeBox)?, &blobs).await?;
+    let took = started.elapsed().as_secs_f64();
+    mesh.shutdown().await?;
+    Ok((THROUGHPUT_BYTES * 10) as f64 / (1024.0 * 1024.0) / took)
 }
 
 /// Milliseconds from `SetCaption` on the laptop to the watcher's view row showing it.
@@ -192,34 +216,38 @@ async fn ten_photos() -> Outcome<f64> {
     for (device, cost) in [(GpuBox, 1), (HomeBox, 2)] {
         mesh.get(device)?.offer_thumbnails(&album, cost)?;
         mesh.get(device)?
-            .make_thumbnails(pace(), |photo| Ok(sketch(photo)))?;
+            .make_thumbnails(pace(), |photo, _| Ok(sketch(photo)))?;
     }
-    let views = circle
+    let missing = circle
         .iter()
-        .map(|&device| {
-            let node = mesh.get(device)?;
-            Ok((
-                node.view(&OriginalsComplete {})?,
-                node.view(&ThumbnailsMissing {})?,
-            ))
-        })
+        .map(|&device| mesh.get(device)?.view(&ThumbnailsMissing {}))
         .collect::<Outcome<Vec<_>>>()?;
     let started = Instant::now();
+    let mut originals = Vec::new();
     for index in 0..TEN {
-        mesh.get(Laptop)?.add_photo(
-            &album,
-            &PhotoId::from(format!("t{index}")),
-            (4, 3),
-            &fake_image(seed(5000, index), PHOTO_BYTES),
-        )?;
+        originals.push(
+            mesh.get(Laptop)?
+                .add_photo(
+                    &album,
+                    &PhotoId::from(format!("t{index}")),
+                    (4, 3),
+                    &fake_image(seed(5000, index), PHOTO_BYTES),
+                )
+                .await?,
+        );
     }
     let written = started.elapsed();
-    until("the ten photos never settled everywhere", || {
-        Ok(views.iter().all(|(complete, missing)| {
-            let rows = complete.snapshot();
-            rows.len() == TEN
-                && rows.iter().all(|(_, row)| row.is_complete())
-                && missing.snapshot().is_empty()
+    for &device in &circle {
+        until_held(mesh.get(device)?, &originals).await?;
+    }
+    until("the ten thumbnails never settled everywhere", || {
+        Ok(circle.iter().zip(&missing).all(|(&device, missing)| {
+            missing.snapshot().is_empty()
+                && (0..TEN).all(|index| {
+                    mesh.get(device)
+                        .and_then(|node| node.thumbnail(&PhotoId::from(format!("t{index}"))))
+                        .is_ok_and(|thumbnail| thumbnail.is_some())
+                })
         }))
     })
     .await?;
@@ -246,13 +274,13 @@ async fn takeover() -> Outcome<(f64, f64)> {
     }
     let (release, held) = mpsc::channel::<()>();
     let held = Mutex::new(held);
-    mesh.get(Phone)?.make_thumbnails(pace(), move |_| {
+    mesh.get(Phone)?.make_thumbnails(pace(), move |_, _| {
         let _released = held.lock().map(|held| held.recv());
         Err(WorkError::new("killed"))
     })?;
     for device in [GpuBox, Laptop] {
         mesh.get(device)?
-            .make_thumbnails(pace(), |photo| Ok(sketch(photo)))?;
+            .make_thumbnails(pace(), |photo, _| Ok(sketch(photo)))?;
     }
     until("every node holds every offer", || {
         circle.iter().try_fold(true, |all, &device| {
@@ -271,7 +299,8 @@ async fn takeover() -> Outcome<(f64, f64)> {
     .await?;
     let photo = PhotoId::from("p");
     mesh.get(GpuBox)?
-        .add_photo(&album, &photo, (4, 3), &fake_image(7, PHOTO_BYTES))?;
+        .add_photo(&album, &photo, (4, 3), &fake_image(7, PHOTO_BYTES))
+        .await?;
     let phone = mesh.get(Phone)?.node_id();
     until("the third node never saw the phone's claim", || {
         Ok(mesh
@@ -338,31 +367,35 @@ async fn measure_photos_between_nodes() -> Outcome<()> {
         let small = caption_latency().await?;
         push(&mut rows, "latency small p50", "ms", quantile(&small, 0.5));
         push(&mut rows, "latency small p95", "ms", quantile(&small, 0.95));
-        let memory = add_in_memory()?;
+        for (len, samples, name) in [
+            (PHOTO_BYTES, PHOTO_SAMPLES, "1MiB"),
+            (LARGE_BYTES, PHOTO_SAMPLES / 4, "12MiB"),
+        ] {
+            let (arrived, commits) = photo_latency(len, samples).await?;
+            push(
+                &mut rows,
+                &format!("{name} photo: AddPhoto returned on the writer p50"),
+                "ms",
+                quantile(&commits, 0.5),
+            );
+            push(
+                &mut rows,
+                &format!("latency {name} photo, original held on the watcher p50"),
+                "ms",
+                quantile(&arrived, 0.5),
+            );
+            push(
+                &mut rows,
+                &format!("latency {name} photo, original held on the watcher p95"),
+                "ms",
+                quantile(&arrived, 0.95),
+            );
+        }
         push(
             &mut rows,
-            "1MiB photo: AddPhoto on an in-memory node p50",
-            "ms",
-            quantile(&memory, 0.5),
-        );
-        let (photo, commits) = photo_latency().await?;
-        push(
-            &mut rows,
-            "1MiB photo: AddPhoto returned on the writer p50",
-            "ms",
-            quantile(&commits, 0.5),
-        );
-        push(
-            &mut rows,
-            "latency 1MiB photo p50",
-            "ms",
-            quantile(&photo, 0.5),
-        );
-        push(
-            &mut rows,
-            "latency 1MiB photo p95",
-            "ms",
-            quantile(&photo, 0.95),
+            "100MiB of photos between two nodes",
+            "MiB/s",
+            throughput().await?,
         );
         push(
             &mut rows,

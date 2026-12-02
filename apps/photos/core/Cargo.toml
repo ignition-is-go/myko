@@ -13,7 +13,6 @@ workspace = true
 hex.workspace = true
 myko.workspace = true
 serde.workspace = true
-sha2.workspace = true
 
 [dev-dependencies]
 myko-federation.workspace = true

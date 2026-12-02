@@ -324,8 +324,9 @@ pub struct PhotoView {
     pub caption: String,
     pub width: u32,
     pub height: u32,
-    pub chunks_held: u32,
-    pub chunks_total: u32,
+    /// Bytes of the original this device holds, verified as they arrived.
+    pub original_held: u64,
+    pub original_size: u64,
     pub thumbnail: Option<Vec<u8>>,
 }
 
@@ -408,9 +409,9 @@ impl From<myko_photos::app::AlbumRow> for AlbumView {
                     caption: photo.caption,
                     width: photo.width,
                     height: photo.height,
-                    chunks_held: photo.chunks_held,
-                    chunks_total: photo.chunks_total,
-                    thumbnail: photo.thumbnail,
+                    original_held: photo.original_held,
+                    original_size: photo.original_size,
+                    thumbnail: photo.thumbnail.map(|bytes| bytes.to_vec()),
                 })
                 .collect(),
         }
@@ -644,7 +645,8 @@ impl PhoneNode {
         self.run_command(Command::Whoami)
     }
 
-    /// A photo's original bytes, or `None` until this device holds every chunk of it.
+    /// A photo's original bytes, or `None` until this device holds all of them. Asking starts
+    /// fetching it from a linked device that may serve it, if nothing is fetching it yet.
     ///
     /// # Errors
     ///
@@ -1037,7 +1039,7 @@ mod tests {
         unknown: Option<Vec<u8>>,
     }
 
-    /// Adds a photo spanning several chunks and reads its original back, and one for an unknown id.
+    /// Adds a photo and reads its original back, and one for an unknown id.
     fn original_round_trip() -> Result<RoundTrip, PhotosError> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let phone = PhoneNode::open(
@@ -1088,10 +1090,6 @@ mod tests {
         let seen = original_round_trip();
         assert!(seen.is_ok(), "{:?}", seen.as_ref().err());
         if let Ok(seen) = seen {
-            assert!(
-                seen.added.len() > myko_photos_core::CHUNK_BYTES,
-                "the original spans chunks"
-            );
             assert_eq!(
                 seen.original,
                 Some(seen.added),
@@ -1349,7 +1347,8 @@ mod tests {
                 ("old-red", png([200, 30, 30])?),
                 ("old-blue", png([30, 30, 200])?),
             ] {
-                old.add_photo(&album, &PhotoId::from(photo), (8, 6), &bytes)?;
+                old.add_photo(&album, &PhotoId::from(photo), (8, 6), &bytes)
+                    .await?;
             }
             let ipad = myko_photos_harness::PhotoNode::open(
                 Device::Phone,
