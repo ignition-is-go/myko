@@ -382,11 +382,15 @@ final class PhoneNodeUITests: XCTestCase {
         waitForExpectations(timeout: 30)
         XCTAssertTrue(reply.label.hasPrefix("linked "), "link replied: \(reply.label)")
         shoot(app, "13-lan-linked-by-address")
-        XCTAssertTrue(
-            app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'whose-'")).firstMatch
-                .waitForExistence(timeout: 20),
-            "the pasted node is listed as connected"
-        )
+        // NOTE(ts): rows are made only on screen, and nearby devices on the build host's network (a running Mac
+        // app, an iPad) can push the linked row above the open Advanced section, so scroll back to the top.
+        let whose = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'whose-'")).firstMatch
+        let deadline = Date().addingTimeInterval(20)
+        while !whose.exists && Date() < deadline {
+            app.swipeDown()
+            _ = whose.waitForExistence(timeout: 1)
+        }
+        XCTAssertTrue(whose.exists, "the pasted node is listed as connected")
         // NOTE(ts): the build host also runs a real node called home-box, so Nearby may rightly list one by that
         // name; the phone crate's test proves a linked node leaves Nearby.
         shoot(app, "13a-linked-not-nearby")

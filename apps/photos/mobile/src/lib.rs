@@ -1268,6 +1268,41 @@ mod tests {
         Ok(())
     }
 
+    /// The phone links a friend's lan node by its pasted address, with no shared folder between
+    /// them, and lists it as a peer that says whom it acts for.
+    #[test]
+    fn a_pasted_address_links_a_lan_node() -> Result<(), PhotosError> {
+        let phone_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let lan_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let phone = open_in(phone_dir.path(), "phone", NetworkMode::Lan)?;
+        let lan = open_in(lan_dir.path(), "home-box", NetworkMode::Lan)?;
+        lan.start_principal("Grace")?;
+        lan.run("album new Far")?;
+        let lake = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ios/MykoPhotos/Samples/sample-2-lake.png"
+        );
+        lan.run(&format!("add {lake}"))?;
+        lan.run("wait thumbs 1")?;
+        phone.start_principal("Ada")?;
+        let reply = phone.link(&lan.address()?)?;
+        let listed = eventually("the pasted node is listed as a peer", || {
+            Ok(phone.snapshot()?.peers.iter().any(|peer| {
+                peer.whose
+                    == PeerWhose::Other {
+                        name: "Grace".to_owned(),
+                    }
+            }))
+        });
+        let peers = phone.snapshot()?.peers;
+        phone.close()?;
+        lan.close()?;
+        ensure(reply.starts_with("linked "), || {
+            format!("link replied: {reply}")
+        })?;
+        listed.map_err(|error| format!("{error}: {peers:?}").into())
+    }
+
     /// The iPad links the desktop it found nearby. From then on the desktop is listed once, as a
     /// linked peer that says what it runs on and whom it acts for, and Nearby leaves it out.
     #[test]
