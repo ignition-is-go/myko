@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod authority;
+pub mod blobs;
 mod describe;
 mod discovery;
 mod join;
@@ -213,6 +214,8 @@ pub struct NodeRuntime {
     certified_authority: Option<myko_authority::certified::PreparedAuthorityGuard>,
     supervisor: Arc<PeerSupervisor>,
     walks: Option<WalkSupervisor>,
+    blobs: blobs::Blobs,
+    blob_keeping: Option<JoinHandle<()>>,
     /// The kinds of work this node does, by work type.
     work: Mutex<BTreeMap<myko::TypeName, work::WorkRunner>>,
     peer_reconciler: Option<PeerReconcilerGuard>,
@@ -1300,6 +1303,7 @@ impl NodeRuntime {
         node.act_for(Arc::new(NodeActing {
             node: node_key(replicator.address().id),
         }))?;
+        let keeping = profile.keeping;
         let FederationRuntimeParts {
             request_router,
             supervisor,
@@ -1319,13 +1323,35 @@ impl NodeRuntime {
         replicator.set_access_policy(initial_policy)?;
         let hearing = Arc::new(Hearing::default());
         let notices = keep_notices(Arc::clone(&hearing), application.clone());
+        let gate = Arc::new(NodeGate {
+            node: node_key(replicator.address().id),
+            hearing: Arc::clone(&hearing),
+        });
+        let walk_gate: Arc<dyn myko_federation::WalkGate> = gate.clone();
         replicator
             .sessions()
-            .set_walk_gate(Arc::new(NodeGate {
-                node: node_key(replicator.address().id),
-                hearing: Arc::clone(&hearing),
-            }))
+            .set_walk_gate(walk_gate)
             .map_err(NodeError::State)?;
+        let own_slip = {
+            let node = node.clone();
+            let own = SlipId::from(node_key(replicator.address().id).as_ref());
+            Box::new(move || {
+                node.entity::<Slip>(&own)
+                    .ok()
+                    .flatten()
+                    .and_then(|slip| presented(&slip))
+            })
+        };
+        let (blobs, blob_keeping) = blobs::Blobs::open(
+            data_dir,
+            node.clone(),
+            replicator.clone(),
+            keeping,
+            gate,
+            own_slip,
+        )
+        .await
+        .map_err(|error| NodeError::State(error.to_string()))?;
         let checkpoints: Arc<dyn myko_federation::ReplicationCursorStore> = journal.clone();
         let walks = WalkSupervisor::start(&node, replicator.clone(), checkpoints, retry_interval)?;
         let command_dispatch = application.drive_commands()?;
@@ -1366,6 +1392,8 @@ impl NodeRuntime {
                 certified_authority: None,
                 supervisor,
                 walks: Some(walks),
+                blobs,
+                blob_keeping: Some(blob_keeping),
                 work: Mutex::new(BTreeMap::new()),
                 peer_reconciler: Some(peer_reconciler),
                 pairing: Some(pairing),
@@ -1376,6 +1404,12 @@ impl NodeRuntime {
             },
             startup,
         ))
+    }
+
+    /// This node's blobs: bytes entity fields name, and fetching them.
+    #[must_use]
+    pub const fn blobs(&self) -> &blobs::Blobs {
+        &self.blobs
     }
 
     /// Returns the transport-neutral event-sourced node.
@@ -1836,6 +1870,11 @@ impl NodeRuntime {
         if let Some(walks) = self.walks.take() {
             walks.shutdown().await?;
         }
+        if let Some(keeping) = self.blob_keeping.take() {
+            keeping.abort();
+            let _stopped = keeping.await;
+        }
+        self.blobs.close().await;
         if let Some(dispatch) = self.command_dispatch.take() {
             dispatch.shutdown().await;
         }

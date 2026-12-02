@@ -296,6 +296,23 @@ impl EntityStore {
         .flatten()
     }
 
+    /// Whether a walk reaches `entity` now, read from the edges alone, so a
+    /// single question tracks nothing.
+    #[must_use]
+    pub fn reaches(&self, walk: &Walk, entity: &EntityRef) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![&walk.start];
+        while let Some(near) = pending.pop() {
+            if near == entity {
+                return true;
+            }
+            if seen.insert(near) {
+                pending.extend(followed(walk, &self.out, near).map(|(_, far)| far));
+            }
+        }
+        false
+    }
+
     /// Stops tracking a walk nothing exports any more.
     pub fn forget_walk(&mut self, walk: &Walk) {
         self.walks.0.remove(walk);

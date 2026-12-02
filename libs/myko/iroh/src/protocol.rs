@@ -713,8 +713,15 @@ impl IrohReplicator {
         let protocol = ReplicationProtocol {
             sessions: sessions.clone(),
         };
+        let blob_slot = crate::blob::BlobSlot::default();
         let router = Router::builder(endpoint)
             .accept(MYKO_REPLICATION_ALPN, protocol)
+            .accept(
+                crate::blob::MYKO_BLOB_ALPN,
+                crate::blob::BlobProtocol {
+                    slot: blob_slot.clone(),
+                },
+            )
             .accept(
                 MYKO_PAIRING_ALPN,
                 pairing::PairingProtocol::new(pairing.clone()),
@@ -729,6 +736,8 @@ impl IrohReplicator {
             sessions,
             pairing,
             router,
+            blob_slot,
+            blob_connections: crate::blob::BlobConnections::default(),
         }
     }
 

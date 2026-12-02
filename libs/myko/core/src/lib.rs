@@ -80,6 +80,7 @@ extern crate self as myko;
 
 // Main module structure
 pub mod application;
+pub mod blob;
 pub mod cache;
 pub mod client;
 #[cfg(all(not(target_arch = "wasm32"), feature = "codegen-ts"))]

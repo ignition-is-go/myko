@@ -1037,6 +1037,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
     });
     let entity_description =
         crate::operation_contract::entity_description_tokens(&input_struct, krate);
+    let blob_fields = crate::operation_contract::blob_field_tokens(&input_struct, krate);
     quote! {
         use #krate::prelude::Query as _;
         use #krate::hyphae::MapExt as _;
@@ -1074,6 +1075,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         #(#foreign_key_impls)*
         #(#generated_items)*
         #entity_description
+        #blob_fields
     }
 }
 

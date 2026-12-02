@@ -27,6 +27,8 @@ pub struct IrohReplicator {
     pub(super) sessions: FederatedSession,
     pub(super) pairing: pairing::PairingRegistry,
     pub(super) router: Router,
+    pub(super) blob_slot: crate::blob::BlobSlot,
+    pub(super) blob_connections: crate::blob::BlobConnections,
 }
 
 /// Command-only client bound to one authenticated Iroh peer.

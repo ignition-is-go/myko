@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod attestation;
+mod blob;
 mod pairing;
 #[cfg(feature = "schema")]
 pub mod schema;
@@ -26,6 +27,8 @@ pub use attestation::{
     RetainedHistorySignatureError, sign_retained_history_statement,
     verify_retained_history_statement,
 };
+
+pub use blob::{BlobAsk, BlobService, MYKO_BLOB_ALPN};
 
 pub use pairing::{
     MYKO_PAIRING_ALPN, MYKO_PAIRING_OFFER_ALPN, PairingInvitation, PairingReceipt,

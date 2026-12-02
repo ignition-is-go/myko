@@ -135,6 +135,50 @@ pub fn entity_description_tokens(input: &syn::ItemStruct, krate: &syn::Path) -> 
     }
 }
 
+/// One associated `BlobField` constant per field whose type is `Blob`, named
+/// after the field in capitals and carrying the name serde stores it under.
+pub fn blob_field_tokens(input: &syn::ItemStruct, krate: &syn::Path) -> TokenStream {
+    let name = &input.ident;
+    let definition = normalized_definition(input);
+    let context = Ctxt::new();
+    let container = ast::Container::from_ast(&context, &definition, Derive::Serialize);
+    if let Err(error) = context.check() {
+        return error.into_compile_error();
+    }
+    let Some(ast::Container {
+        data: ast::Data::Struct(_, fields),
+        ..
+    }) = container
+    else {
+        return quote!();
+    };
+    let constants = fields
+        .iter()
+        .filter(|field| is_blob(field.ty) && !field.attrs.skip_serializing())
+        .filter_map(|field| {
+            let syn::Member::Named(ident) = &field.member else {
+                return None;
+            };
+            let stored = field.attrs.name().serialize_name();
+            let constant = quote::format_ident!("{}", ident.to_string().to_uppercase());
+            Some(quote! {
+                pub const #constant: #krate::blob::BlobField<Self> =
+                    #krate::blob::BlobField::new(#stored, |item| &item.#ident);
+            })
+        })
+        .collect::<Vec<_>>();
+    if constants.is_empty() {
+        return quote!();
+    }
+    quote! { impl #name { #(#constants)* } }
+}
+
+fn is_blob(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Path(path)
+        if path.qself.is_none()
+            && path.path.segments.last().is_some_and(|last| last.ident == "Blob" && last.arguments.is_none()))
+}
+
 fn normalized_definition(input: &syn::ItemStruct) -> syn::DeriveInput {
     let mut input = input.clone();
     if !crate::attrs_have_serde_rename_all(&input.attrs) {
