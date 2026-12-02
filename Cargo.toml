@@ -162,7 +162,7 @@ hyphae-leptos = { version = "^4.0.1" }
 hyphae-gpui = "=4.0.1"
 iroh = "1.1"
 # Content-addressed blob store and verified streaming for entity blob fields.
-iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }
+iroh-blobs = { version = "=0.104.0", default-features = false, features = ["fs-store"] }
 
 # GPUI native/web stack. Pin the unofficial packages so every adapter shares one type universe.
 gpui = { package = "gpui-unofficial", version = "=1.16.1" }
