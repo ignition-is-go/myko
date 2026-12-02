@@ -8,6 +8,7 @@ use std::{
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
 
 use myko_auth::AuthError;
 use myko_auth_client::{Provider, read_json};
@@ -96,18 +97,75 @@ pub fn verified_email(claims: &Value) -> Option<String> {
 
 const MAX_CACHED: usize = 4096;
 
+/// A cacheable `UserInfo` answer: an admission or a definitive refusal.
+type Answer = Result<Arc<Value>, AuthError>;
+
 /// `UserInfo` answers keyed by the SHA-256 of the access token, kept until the
-/// token expires. Outages are never cached.
+/// token expires. Concurrent first requests for a token share one lookup.
+/// Only admissions and [`AuthError::Forbidden`] are kept: a rejected token or
+/// an outage is asked again. When full, the least recently used entry goes.
 #[derive(Clone)]
 pub struct UserInfoCache {
     provider: Option<Provider>,
     domains: Option<EmailDomains>,
-    cache: Arc<Mutex<HashMap<[u8; 32], Cached>>>,
+    capacity: usize,
+    cache: Arc<Mutex<Entries>>,
 }
 
-struct Cached {
+#[derive(Default)]
+struct Entries {
+    clock: u64,
+    map: HashMap<[u8; 32], Entry>,
+}
+
+struct Entry {
     expires_at: SystemTime,
-    answer: Result<Arc<Value>, AuthError>,
+    last_used: u64,
+    answer: Arc<OnceCell<Answer>>,
+}
+
+impl Entries {
+    /// The token's slot, inserted if absent, evicting when full.
+    fn slot(
+        &mut self,
+        key: [u8; 32],
+        expires_at: SystemTime,
+        capacity: usize,
+    ) -> Arc<OnceCell<Answer>> {
+        let now = SystemTime::now();
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if let Some(entry) = self
+            .map
+            .get_mut(&key)
+            .filter(|entry| entry.expires_at > now)
+        {
+            entry.last_used = clock;
+            return entry.answer.clone();
+        }
+        if !self.map.contains_key(&key) && self.map.len() >= capacity {
+            self.map.retain(|_, entry| entry.expires_at > now);
+            if self.map.len() >= capacity
+                && let Some(oldest) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| *key)
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        let answer = Arc::new(OnceCell::new());
+        self.map.insert(
+            key,
+            Entry {
+                expires_at,
+                last_used: clock,
+                answer: answer.clone(),
+            },
+        );
+        answer
+    }
 }
 
 impl UserInfoCache {
@@ -115,6 +173,7 @@ impl UserInfoCache {
         Self {
             provider,
             domains,
+            capacity: MAX_CACHED,
             cache: Arc::default(),
         }
     }
@@ -124,7 +183,10 @@ impl UserInfoCache {
     }
 
     pub fn with_domains(&self, domains: Option<EmailDomains>) -> Self {
-        Self::new(self.provider.clone(), domains)
+        Self {
+            capacity: self.capacity,
+            ..Self::new(self.provider.clone(), domains)
+        }
     }
 
     pub fn with_http(mut self, http: reqwest::Client) -> Self {
@@ -142,33 +204,19 @@ impl UserInfoCache {
         expires_at: SystemTime,
     ) -> Result<Arc<Value>, AuthError> {
         let key: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let now = SystemTime::now();
-        if let Some(cached) = self
-            .cache
-            .lock()
-            .map_err(|_| AuthError::Unavailable)?
-            .get(&key)
-            .filter(|cached| cached.expires_at > now)
-        {
-            return cached.answer.clone();
-        }
-        let answer = self.fetch(http, token, subject).await;
-        if answer != Err(AuthError::Unavailable) {
-            let mut cache = self.cache.lock().map_err(|_| AuthError::Unavailable)?;
-            if cache.len() >= MAX_CACHED {
-                cache.retain(|_, cached| cached.expires_at > now);
+        let slot = self.cache.lock().map_err(|_| AuthError::Unavailable)?.slot(
+            key,
+            expires_at,
+            self.capacity,
+        );
+        slot.get_or_try_init(|| async {
+            match self.fetch(http, token, subject).await {
+                answer @ (Ok(_) | Err(AuthError::Forbidden)) => Ok(answer),
+                Err(error) => Err(error),
             }
-            if cache.len() < MAX_CACHED {
-                cache.insert(
-                    key,
-                    Cached {
-                        expires_at,
-                        answer: answer.clone(),
-                    },
-                );
-            }
-        }
-        answer
+        })
+        .await?
+        .clone()
     }
 
     async fn fetch(
@@ -202,5 +250,43 @@ impl UserInfoCache {
             domains.admit(&claims)?;
         }
         Ok(Arc::new(claims))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod tests {
+    use std::time::Duration;
+
+    use crate::test_support::{FakeAs, Reply, Result};
+    use myko_auth::Timeouts;
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_cache_evicts_the_least_recently_used_token() -> Result {
+        let server = FakeAs::start().await?;
+        let cache = UserInfoCache {
+            capacity: 3,
+            ..UserInfoCache::new(
+                Some(Provider::new(&server.issuer, Timeouts::default())?),
+                None,
+            )
+        };
+        let http = reqwest::Client::new();
+        let expires_at = SystemTime::now() + Duration::from_secs(300);
+        server.script(
+            "/userinfo",
+            std::iter::repeat_with(|| Reply::json(&json!({ "sub": "u" }))).take(10),
+        );
+        let calls = || server.requests("/userinfo").len();
+        for token in ["hot", "a", "b", "hot", "c", "d", "hot", "d"] {
+            cache.get(&http, token, "u", expires_at).await?;
+        }
+        assert_eq!(calls(), 5, "hot and the newest tokens stay cached");
+        cache.get(&http, "a", "u", expires_at).await?;
+        assert_eq!(calls(), 6, "the least recently used token was evicted");
+        Ok(())
     }
 }

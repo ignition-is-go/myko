@@ -61,6 +61,9 @@
 //! ```
 
 mod admission;
+#[cfg(test)]
+#[path = "../../auth-client/tests/support/mod.rs"]
+mod test_support;
 
 use std::{
     sync::Arc,

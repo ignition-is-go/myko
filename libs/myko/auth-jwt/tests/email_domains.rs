@@ -153,6 +153,51 @@ async fn userinfo_must_describe_the_tokens_user_and_accept_the_token() -> Result
 }
 
 #[tokio::test]
+async fn a_rejected_userinfo_answer_is_asked_again() -> Result {
+    let server = FakeAs::start().await?;
+    let verifier = verifier(&server, &["example.com"])?;
+    let token = user_token(&server, "user-1")?;
+    server.script(
+        "/userinfo",
+        [
+            Reply::status(401),
+            user_info("someone-else", "person@example.com", &json!(true)),
+            user_info("user-1", "person@example.com", &json!(true)),
+        ],
+    );
+
+    for _ in 0..2 {
+        assert_eq!(
+            authenticate(&verifier, &token).await.err(),
+            Some(AuthError::Unauthenticated)
+        );
+    }
+    authenticate(&verifier, &token).await?;
+    authenticate(&verifier, &token).await?;
+    assert_eq!(server.requests("/userinfo").len(), 3, "admission is cached");
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_first_requests_share_one_userinfo_call() -> Result {
+    let server = FakeAs::start().await?;
+    let verifier = verifier(&server, &["example.com"])?;
+    let token = user_token(&server, "user-1")?;
+    server.script(
+        "/userinfo",
+        [user_info("user-1", "person@example.com", &json!(true))
+            .after(std::time::Duration::from_millis(200))],
+    );
+
+    let results = futures::future::join_all((0..16).map(|_| authenticate(&verifier, &token))).await;
+    for result in results {
+        result?;
+    }
+    assert_eq!(server.requests("/userinfo").len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn service_principals_are_not_asked_for_userinfo() -> Result {
     let server = FakeAs::start().await?;
     let verifier = verifier(&server, &["example.com"])?;
