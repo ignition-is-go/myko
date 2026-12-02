@@ -166,6 +166,13 @@ impl LoginProvider {
     ) -> Result<Value, AuthError> {
         self.verifier.verify_id_token(token, nonce).await
     }
+    /// The tenant's token verifier, expecting this client as audience. Use
+    /// [`JwtAuthenticator::for_audience`] for API tokens; clones share its
+    /// signing keys.
+    #[must_use]
+    pub const fn verifier(&self) -> &JwtAuthenticator {
+        &self.verifier
+    }
     /// Verify an API token for a host-selected resource audience.
     /// # Errors
     /// Rejects invalid tokens or signing-key failures.
@@ -251,15 +258,7 @@ pub fn normalize_issuer(value: &str) -> Result<String, AuthError> {
 }
 #[must_use]
 pub fn normalize_email(value: &str) -> Option<String> {
-    let email = value.trim().to_lowercase();
-    let (local, domain) = email.split_once('@')?;
-    (!local.is_empty()
-        && !domain.is_empty()
-        && domain.contains('.')
-        && !domain.contains('@')
-        && email.len() <= 254
-        && !email.chars().any(char::is_whitespace))
-    .then_some(email)
+    myko_auth::jwt::normalize_email(value)
 }
 
 #[derive(Deserialize)]

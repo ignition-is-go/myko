@@ -67,6 +67,14 @@ impl Reply {
         }
     }
 
+    pub const fn status(status: u16) -> Self {
+        Self {
+            status,
+            body: String::new(),
+            delay: Duration::ZERO,
+        }
+    }
+
     pub fn token(access: &str, refresh: Option<&str>, expires_in: u64) -> Self {
         let mut body = json!({
             "access_token": access,
@@ -173,6 +181,7 @@ fn discovery(issuer: &str) -> Value {
         "token_endpoint": format!("{issuer}token"),
         "device_authorization_endpoint": format!("{issuer}device"),
         "jwks_uri": format!("{issuer}jwks"),
+        "userinfo_endpoint": format!("{issuer}userinfo"),
         "response_types_supported": ["code"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],

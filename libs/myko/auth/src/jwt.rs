@@ -1,8 +1,11 @@
 //! Verification of RS256 JWT access tokens from an external authorization server.
 //!
-//! Access tokens must target the configured API audience. Verification never
-//! contacts the authorization server per request: signing keys are cached, and
-//! ID tokens are never accepted as API credentials.
+//! Access tokens must target the configured API audience. Signing keys are
+//! cached, and ID tokens are never accepted as API credentials. A verifier
+//! that admits users by email domain asks the authorization server's
+//! `UserInfo` endpoint once per access token.
+
+mod admission;
 
 use std::{
     sync::Arc,
@@ -13,6 +16,9 @@ use futures::future::BoxFuture;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+use admission::UserInfoCache;
+pub use admission::{EmailDomains, normalize_email, verified_email};
 
 use crate::{
     AuthError, AuthenticatedIdentity, Authenticator, Credentials, Principal, PrincipalKind,
@@ -50,7 +56,8 @@ enum Jwks {
 ///
 /// Keys refresh after ten minutes. Unknown key IDs trigger at most one refresh
 /// per thirty seconds. A stale cache fails closed when refreshing fails.
-/// Clones and [`for_audience`](Self::for_audience) share the key cache.
+/// Clones and [`for_audience`](Self::for_audience) share the key cache and
+/// the `UserInfo` cache.
 #[derive(Clone)]
 pub struct JwtAuthenticator {
     issuer: String,
@@ -59,6 +66,15 @@ pub struct JwtAuthenticator {
     jwks: Jwks,
     keys: Arc<Mutex<KeyCache>>,
     is_service: fn(&Value, &str, Option<&str>) -> bool,
+    user_info: UserInfoCache,
+}
+
+/// A user's access token and the OIDC `UserInfo` the authorization server
+/// returned for it.
+#[derive(Clone, Debug)]
+pub struct VerifiedUser {
+    pub identity: AuthenticatedIdentity,
+    pub user_info: Value,
 }
 
 impl Provider {
@@ -74,6 +90,7 @@ impl Provider {
             audience,
             self.http().clone(),
             Jwks::Discovered(self.clone()),
+            Some(self.clone()),
         ))
     }
 }
@@ -99,15 +116,24 @@ impl JwtAuthenticator {
         if audience.trim().is_empty() {
             return Err(AuthError::Unavailable);
         }
+        let http = http_client(timeouts.http)?;
+        let discovery = Provider::new(issuer, timeouts)?.with_http(http.clone());
         Ok(Self::build(
             issuer.to_owned(),
             audience,
-            http_client(timeouts.http)?,
+            http,
             Jwks::Uri(jwks_uri),
+            Some(discovery),
         ))
     }
 
-    fn build(issuer: String, audience: &str, http: reqwest::Client, jwks: Jwks) -> Self {
+    fn build(
+        issuer: String,
+        audience: &str,
+        http: reqwest::Client,
+        jwks: Jwks,
+        discovery: Option<Provider>,
+    ) -> Self {
         Self {
             issuer,
             audience: audience.to_owned(),
@@ -115,7 +141,24 @@ impl JwtAuthenticator {
             jwks,
             keys: Arc::new(Mutex::new(KeyCache::new(JwkSet { keys: Vec::new() }, None))),
             is_service,
+            user_info: UserInfoCache::new(discovery, None),
         }
+    }
+
+    /// Admit user principals only when the authorization server's `UserInfo`
+    /// reports a verified email in one of `domains`. Service principals are
+    /// not affected.
+    ///
+    /// Authentication then asks the `UserInfo` endpoint named by the issuer's
+    /// discovery document, with the access token, once per token; the answer
+    /// is kept until the token expires. A user outside the domains, with an
+    /// unverified email or none, is refused with [`AuthError::Forbidden`];
+    /// a `UserInfo` outage fails closed with [`AuthError::Unavailable`]. Tokens
+    /// must therefore be granted the `openid` and `email` scopes.
+    #[must_use]
+    pub fn with_email_domains(mut self, domains: EmailDomains) -> Self {
+        self.user_info = self.user_info.with_domains(Some(domains));
+        self
     }
 
     /// Classify principals as `myko-auth0` 7.1 did: a service is any token with
@@ -131,6 +174,7 @@ impl JwtAuthenticator {
     /// Fetch signing keys with the caller's HTTP trust roots and policy.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
+        self.user_info = self.user_info.with_http(http.clone());
         self.http = http;
         self
     }
@@ -293,6 +337,37 @@ impl JwtAuthenticator {
         Ok(claims)
     }
 
+    /// Authenticate a user's access token and read the user's OIDC `UserInfo`
+    /// with it. With [`with_email_domains`](Self::with_email_domains), only
+    /// admitted users pass. The answer is cached until the token expires.
+    ///
+    /// # Errors
+    /// As [`Authenticator::authenticate`], and [`AuthError::Forbidden`] for a
+    /// service principal, which has no `UserInfo`.
+    pub async fn verify_user(&self, token: &str) -> Result<VerifiedUser, AuthError> {
+        let identity = self
+            .verify(Credentials {
+                bearer: Some(token.to_owned()),
+            })
+            .await?;
+        if identity.principal.kind != PrincipalKind::User {
+            return Err(AuthError::Forbidden);
+        }
+        let user_info = self
+            .user_info
+            .get(
+                &self.http,
+                token,
+                &identity.principal.subject,
+                identity.expires_at,
+            )
+            .await?;
+        Ok(VerifiedUser {
+            identity,
+            user_info: Value::clone(&user_info),
+        })
+    }
+
     async fn verify(&self, credentials: Credentials) -> Result<AuthenticatedIdentity, AuthError> {
         let token = credentials.bearer.ok_or(AuthError::Unauthenticated)?;
         let claims = self.verify_claims(&token).await?;
@@ -322,6 +397,11 @@ impl JwtAuthenticator {
         } else {
             PrincipalKind::User
         };
+        if kind == PrincipalKind::User && self.user_info.admits_by_email() {
+            self.user_info
+                .get(&self.http, &token, &subject, expires_at)
+                .await?;
+        }
         let scopes = claims
             .get("scope")
             .and_then(Value::as_str)

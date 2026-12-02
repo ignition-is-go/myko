@@ -121,6 +121,8 @@ pub(crate) struct Endpoints {
     pub(crate) device_authorization: Option<DeviceAuthorizationUrl>,
     #[cfg_attr(not(feature = "jwt"), allow(dead_code))]
     pub(crate) jwks: url::Url,
+    #[cfg_attr(not(feature = "jwt"), allow(dead_code))]
+    pub(crate) userinfo: Option<url::Url>,
 }
 
 /// The RFC 8628 discovery field that OIDC core metadata lacks.
@@ -283,6 +285,12 @@ impl Provider {
         &self.http
     }
 
+    #[cfg(feature = "jwt")]
+    pub(crate) fn with_http(mut self, http: reqwest::Client) -> Self {
+        self.http = http;
+        self
+    }
+
     pub(crate) async fn endpoints(&self) -> Result<&Endpoints, AuthError> {
         self.endpoints
             .get_or_try_init(|| async {
@@ -307,11 +315,16 @@ fn endpoints(metadata: &Metadata) -> Result<Endpoints, AuthError> {
     if let Some(device) = &device_authorization {
         secure_url(device.as_str())?;
     }
+    let userinfo = metadata
+        .userinfo_endpoint()
+        .map(|userinfo| secure_url(userinfo.as_str()))
+        .transpose()?;
     Ok(Endpoints {
         token: token.clone(),
         authorization: authorization.clone(),
         device_authorization,
         jwks: secure_url(metadata.jwks_uri().as_str())?,
+        userinfo,
     })
 }
 
