@@ -12,7 +12,7 @@
 //! Header parsing is bounded (8 KB) and lower-cased for lookup.
 
 use base64::Engine as _;
-use myko_auth::{AuthError, AuthSession, Credentials, MykoAuthProvider};
+use myko_auth::{AuthError, AuthSession, Credentials, MykoAuthProvider, OAuthResource};
 use std::{fmt::Write as _, net::SocketAddr, sync::Arc};
 
 use myko::server::MykoServerContext;
@@ -403,35 +403,37 @@ pub(crate) async fn route_connection_with_paths_and_auth(
                     .unwrap_or(Err(AuthError::Unavailable)),
                 Err(error) => Err(error),
             };
-            match result {
-                Ok(session) => Some(session),
-                Err(error) => {
-                    let status = if error == AuthError::Unavailable {
-                        503
-                    } else {
-                        401
-                    };
-                    let reason = if status == 503 {
-                        "Service Unavailable"
-                    } else {
-                        "Unauthorized"
-                    };
-                    let challenge = provider
-                        .mcp_oauth()
-                        .filter(|_| path == mcp_path)
-                        .map_or_else(|| "Bearer".to_owned(), myko_auth::OAuthResource::challenge);
-                    write_full(
-                        &mut stream,
-                        status,
-                        reason,
-                        &[("WWW-Authenticate", &challenge), ("Content-Length", "0")],
-                        b"",
-                    )
-                    .await?;
-                    shutdown_cleanly(stream).await;
-                    return Ok(());
+            let resource = provider.mcp_oauth().filter(|_| path == mcp_path);
+            let challenge =
+                || resource.map_or_else(|| "Bearer".to_owned(), OAuthResource::challenge);
+            let denial = match &result {
+                Ok(session)
+                    if resource.is_some()
+                        && mcp::http::lacks_required_scope(&provider, session) =>
+                {
+                    Some((
+                        403,
+                        "Forbidden",
+                        resource.map(OAuthResource::insufficient_scope_challenge),
+                    ))
                 }
+                Ok(_) => None,
+                Err(AuthError::Unavailable) => {
+                    Some((503, "Service Unavailable", Some(challenge())))
+                }
+                Err(AuthError::Forbidden) if resource.is_some() => Some((403, "Forbidden", None)),
+                Err(_) => Some((401, "Unauthorized", Some(challenge()))),
+            };
+            if let Some((status, reason, challenge)) = denial {
+                let mut headers = vec![("Content-Length", "0")];
+                if let Some(challenge) = &challenge {
+                    headers.push(("WWW-Authenticate", challenge));
+                }
+                write_full(&mut stream, status, reason, &headers, b"").await?;
+                shutdown_cleanly(stream).await;
+                return Ok(());
             }
+            result.ok()
         } else {
             None
         }

@@ -2,6 +2,8 @@
 //! the way the MCP authorization specification describes: the 401 challenge
 //! leads to protected-resource metadata, then authorization-server metadata,
 //! client registration, PKCE authorization and a token bound to the resource.
+//! A token without a required scope meets a 403 `insufficient_scope`
+//! challenge, and rmcp's scope step-up obtains one that has it.
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
@@ -23,7 +25,7 @@ use rmcp::{
     model::CallToolRequestParams,
     transport::{
         StreamableHttpClientTransport,
-        auth::{AuthClient, AuthorizationRequest, OAuthState},
+        auth::{AuthClient, AuthorizationCallback, AuthorizationRequest, OAuthState},
         streamable_http_client::StreamableHttpClientTransportConfig,
     },
 };
@@ -98,6 +100,9 @@ struct FakeAs {
     issuer: String,
     registration: Registration,
     state: Mutex<AsState>,
+    /// The scope of the next token, whatever was requested: an authorization
+    /// server may grant less than a client asks for.
+    next_grant: Mutex<Option<String>>,
 }
 
 impl FakeAs {
@@ -107,6 +112,7 @@ impl FakeAs {
             issuer: format!("http://{}/", listener.local_addr()?),
             registration,
             state: Mutex::default(),
+            next_grant: Mutex::default(),
         });
         let served = fake.clone();
         tokio::spawn(async move {
@@ -271,6 +277,12 @@ impl FakeAs {
         {
             return Ok(Reply::error("invalid_grant"));
         }
+        let scope = self
+            .next_grant
+            .lock()
+            .map_err(|_| "poisoned")?
+            .take()
+            .unwrap_or(grant.scope);
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some("fixture-key".into());
@@ -281,7 +293,7 @@ impl FakeAs {
                 "aud": grant.resource,
                 "sub": SUBJECT,
                 "client_id": grant.client_id,
-                "scope": grant.scope,
+                "scope": scope,
                 "iat": now,
                 "exp": now.saturating_add(300),
             }),
@@ -293,7 +305,7 @@ impl FakeAs {
                 "access_token": access_token,
                 "token_type": "Bearer",
                 "expires_in": 300,
-                "scope": grant.scope,
+                "scope": scope,
             }),
         ))
     }
@@ -394,8 +406,25 @@ struct Run {
     admitted: Vec<String>,
 }
 
-async fn sign_in_with_rmcp(registration: Registration) -> TestResult<Run> {
-    let fake = FakeAs::start(registration).await?;
+struct Served {
+    origin: String,
+    mcp_url: String,
+    admitted: Arc<Mutex<Vec<String>>>,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.accept.abort();
+    }
+}
+
+/// A myko server whose MCP endpoint is protected by `resource`, built for the
+/// server's origin and `fake`'s issuer.
+async fn serve_myko(
+    fake: &FakeAs,
+    resource: impl FnOnce(OAuthResource) -> Result<OAuthResource, AuthError>,
+) -> TestResult<Served> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
     let admitted = Arc::new(Mutex::new(Vec::new()));
@@ -413,10 +442,10 @@ async fn sign_in_with_rmcp(registration: Registration) -> TestResult<Run> {
             }),
             Arc::new(AllowAll),
         )
-        .with_mcp_oauth(
-            OAuthResource::new(origin.clone(), vec![fake.issuer.clone()])?
-                .with_scopes(vec![SCOPE.into()])?,
-        ),
+        .with_mcp_oauth(resource(OAuthResource::new(
+            origin.clone(),
+            vec![fake.issuer.clone()],
+        )?)?),
     );
     let server = Arc::new(MykoServer::builder().build());
     let accept = tokio::spawn(async move {
@@ -430,9 +459,35 @@ async fn sign_in_with_rmcp(registration: Registration) -> TestResult<Run> {
             });
         }
     });
-    let mcp_url = format!("{origin}/myko/mcp");
+    Ok(Served {
+        mcp_url: format!("{origin}/myko/mcp"),
+        origin,
+        admitted,
+        accept,
+    })
+}
 
-    let anonymous = ().serve(StreamableHttpClientTransport::from_uri(mcp_url.clone())).await?;
+/// Follow an authorization URL as a user who approves it, returning the
+/// redirect back to the client.
+async fn approve(authorization_url: &str) -> TestResult<String> {
+    let consent = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
+        .get(authorization_url)
+        .send()
+        .await?;
+    assert_eq!(consent.status(), reqwest::StatusCode::FOUND);
+    Ok(consent
+        .headers()
+        .get("location")
+        .ok_or("authorization must redirect back to the client")?
+        .to_str()?
+        .to_owned())
+}
+
+/// The challenge an anonymous tool call meets.
+async fn anonymous_challenge(mcp_url: &str) -> TestResult<String> {
+    let anonymous = ().serve(StreamableHttpClientTransport::from_uri(mcp_url.to_owned())).await?;
     let denied = anonymous
         .call_tool(CallToolRequestParams::new("connection_status"))
         .await
@@ -443,50 +498,58 @@ async fn sign_in_with_rmcp(registration: Registration) -> TestResult<Run> {
         .ok_or("the denial must carry a WWW-Authenticate challenge")?
         .to_owned();
     anonymous.cancel().await?;
+    Ok(challenge)
+}
 
-    let mut oauth = OAuthState::new(mcp_url.as_str(), None).await?;
+/// Authorize rmcp from `challenge` the way an agent would.
+async fn authorize(
+    mcp_url: &str,
+    challenge: &str,
+    registration: Registration,
+) -> TestResult<AuthClient<rmcp_reqwest::Client>> {
+    let mut oauth = OAuthState::new(mcp_url, None).await?;
     let mut request = AuthorizationRequest::new(REDIRECT_URI)
-        .with_challenge(challenge.clone())
+        .with_challenge(challenge.to_owned())
         .with_client_name("myko conformance agent");
     if registration == Registration::MetadataDocument {
         request = request.with_client_metadata_url(CLIENT_METADATA_URL);
     }
     oauth.start_authorization(request).await?;
-    let consent = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?
-        .get(oauth.get_authorization_url().await?)
-        .send()
-        .await?;
-    assert_eq!(consent.status(), reqwest::StatusCode::FOUND);
-    let callback = consent
-        .headers()
-        .get("location")
-        .ok_or("authorization must redirect back to the client")?
-        .to_str()?
-        .to_owned();
+    let callback = approve(&oauth.get_authorization_url().await?).await?;
     oauth.handle_callback_url(&callback).await?;
     let manager = oauth
         .into_authorization_manager()
         .ok_or("the callback must leave rmcp authorized")?;
+    Ok(AuthClient::new(rmcp_reqwest::Client::new(), manager))
+}
 
-    let agent = ()
-        .serve(StreamableHttpClientTransport::with_client(
-            AuthClient::new(rmcp_reqwest::Client::new(), manager),
-            StreamableHttpClientTransportConfig::with_uri(mcp_url),
-        ))
-        .await?;
+fn transport(
+    client: &AuthClient<rmcp_reqwest::Client>,
+    mcp_url: &str,
+) -> StreamableHttpClientTransport<AuthClient<rmcp_reqwest::Client>> {
+    StreamableHttpClientTransport::with_client(
+        client.clone(),
+        StreamableHttpClientTransportConfig::with_uri(mcp_url.to_owned()),
+    )
+}
+
+async fn sign_in_with_rmcp(registration: Registration) -> TestResult<Run> {
+    let fake = FakeAs::start(registration).await?;
+    let served = serve_myko(&fake, |resource| resource.with_scopes(vec![SCOPE.into()])).await?;
+    let challenge = anonymous_challenge(&served.mcp_url).await?;
+    let client = authorize(&served.mcp_url, &challenge, registration).await?;
+
+    let agent = ().serve(transport(&client, &served.mcp_url)).await?;
     let status = agent
         .call_tool(CallToolRequestParams::new("connection_status"))
         .await?;
     assert_ne!(status.is_error, Some(true), "{status:?}");
     agent.cancel().await?;
-    accept.abort();
 
-    let admitted = admitted.lock().map_err(|_| "poisoned")?.clone();
+    let admitted = served.admitted.lock().map_err(|_| "poisoned")?.clone();
     Ok(Run {
         fake,
-        origin,
+        origin: served.origin.clone(),
         challenge,
         admitted,
     })
@@ -549,5 +612,78 @@ async fn rmcp_prefers_a_client_id_metadata_document_over_registration() -> TestR
             "{path}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rmcp_steps_up_when_its_token_lacks_a_required_scope() -> TestResult {
+    let fake = FakeAs::start(Registration::Dynamic).await?;
+    let served = serve_myko(&fake, |resource| {
+        resource.with_required_scopes(vec![SCOPE.into()])
+    })
+    .await?;
+    let challenge = anonymous_challenge(&served.mcp_url).await?;
+    assert!(
+        challenge.ends_with(&format!(", scope=\"{SCOPE}\"")),
+        "required scopes are advertised: {challenge}"
+    );
+    *fake.next_grant.lock().map_err(|_| "poisoned")? = Some(String::new());
+    let client = authorize(&served.mcp_url, &challenge, Registration::Dynamic).await?;
+
+    let refused = ()
+        .serve(transport(&client, &served.mcp_url))
+        .await
+        .err()
+        .ok_or("a token without the required scope must be refused")?;
+    assert_eq!(
+        refused.auth_challenge(),
+        Some(
+            format!(
+                "Bearer error=\"insufficient_scope\", scope=\"{SCOPE}\", \
+                 resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+                served.origin
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        served.admitted.lock().map_err(|_| "poisoned")?.len() == 1,
+        "the token was authenticated before its scope was checked"
+    );
+
+    let upgrade = client
+        .auth_manager
+        .lock()
+        .await
+        .request_scope_upgrade(SCOPE)
+        .await?;
+    let callback = AuthorizationCallback::from_redirect_url(&approve(&upgrade).await?)?;
+    client
+        .auth_manager
+        .lock()
+        .await
+        .exchange_code_for_token_with_issuer(
+            &callback.code,
+            &callback.csrf_token,
+            callback.issuer.as_deref(),
+        )
+        .await?;
+
+    let agent = ().serve(transport(&client, &served.mcp_url)).await?;
+    let status = agent
+        .call_tool(CallToolRequestParams::new("connection_status"))
+        .await?;
+    assert_ne!(status.is_error, Some(true), "{status:?}");
+    agent.cancel().await?;
+
+    let authorize = fake.requests("/authorize");
+    assert_eq!(authorize.len(), 2, "one sign-in, one step-up");
+    assert!(
+        authorize
+            .last()
+            .and_then(|request| request.get("scope"))
+            .is_some_and(|scope| scope.split(' ').any(|s| s == SCOPE)),
+        "the step-up asks for the required scope"
+    );
     Ok(())
 }
