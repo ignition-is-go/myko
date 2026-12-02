@@ -35,6 +35,7 @@ pub struct Photo {
     pub favorite: Favorite,
     pub width: u32,
     pub height: u32,
+    #[blob]
     pub original: Blob,
 }
 
@@ -42,6 +43,7 @@ pub struct Photo {
 /// for the same photo write the same entity.
 #[myko_item(filters = false, deletes = false)]
 pub struct Thumbnail {
+    #[blob]
     pub image: Blob,
     /// The longest side it was made to fit in.
     pub fits: u32,

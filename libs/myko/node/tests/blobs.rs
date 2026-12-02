@@ -33,6 +33,7 @@ mod library {
     #[myko_item(filters = false, deletes = false)]
     pub struct Photo {
         pub caption: String,
+        #[blob]
         pub original: Blob,
     }
 

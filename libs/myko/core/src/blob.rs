@@ -144,8 +144,9 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// A field of entity type `T` that holds a [`Blob`]: the name it is stored
 /// under and how to read it from a value.
 ///
-/// `#[myko_item]` declares one as an associated constant for every `Blob`
-/// field, named after the field in capitals, such as `Photo::ORIGINAL`.
+/// `#[myko_item]` declares one as an associated constant for every field
+/// marked `#[blob]`, named after the field in capitals, such as
+/// `Photo::ORIGINAL`.
 pub struct BlobField<T> {
     name: &'static str,
     get: fn(&T) -> &Blob,

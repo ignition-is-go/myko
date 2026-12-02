@@ -135,8 +135,13 @@ pub fn entity_description_tokens(input: &syn::ItemStruct, krate: &syn::Path) -> 
     }
 }
 
-/// One associated `BlobField` constant per field whose type is `Blob`, named
-/// after the field in capitals and carrying the name serde stores it under.
+/// One associated `BlobField` constant per field marked `#[blob]`, named after
+/// the field in capitals and carrying the name serde stores it under.
+///
+/// The mark, not the type's name, says a field is a blob: a macro sees only
+/// the spelling of a type, and an app may have its own type named `Blob`. The
+/// constant reads the field as the framework's `Blob`, so a mark on a field of
+/// any other type does not compile.
 pub fn blob_field_tokens(input: &syn::ItemStruct, krate: &syn::Path) -> TokenStream {
     let name = &input.ident;
     let definition = normalized_definition(input);
@@ -154,7 +159,7 @@ pub fn blob_field_tokens(input: &syn::ItemStruct, krate: &syn::Path) -> TokenStr
     };
     let constants = fields
         .iter()
-        .filter(|field| is_blob(field.ty) && !field.attrs.skip_serializing())
+        .filter(|field| is_marked_blob(field.original) && !field.attrs.skip_serializing())
         .filter_map(|field| {
             let syn::Member::Named(ident) = &field.member else {
                 return None;
@@ -173,10 +178,8 @@ pub fn blob_field_tokens(input: &syn::ItemStruct, krate: &syn::Path) -> TokenStr
     quote! { impl #name { #(#constants)* } }
 }
 
-fn is_blob(ty: &syn::Type) -> bool {
-    matches!(ty, syn::Type::Path(path)
-        if path.qself.is_none()
-            && path.path.segments.last().is_some_and(|last| last.ident == "Blob" && last.arguments.is_none()))
+fn is_marked_blob(field: &syn::Field) -> bool {
+    field.attrs.iter().any(|attr| attr.path().is_ident("blob"))
 }
 
 fn normalized_definition(input: &syn::ItemStruct) -> syn::DeriveInput {

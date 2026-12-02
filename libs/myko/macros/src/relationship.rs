@@ -139,6 +139,7 @@ pub fn is_relationship_attr(attr: &Attribute) -> bool {
         || path.is_ident("searchable")
         || path.is_ident("exclude_from_tree")
         || path.is_ident("node_owned")
+        || path.is_ident("blob")
 }
 
 /// Check if a type is Option<T>

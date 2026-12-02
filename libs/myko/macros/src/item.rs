@@ -723,6 +723,7 @@ struct PreparedItem {
     partial_eq_impl: TokenStream,
     post_deserialize: Option<TokenStream>,
     ingest_registration: Option<TokenStream>,
+    blob_fields: TokenStream,
 }
 
 // Preparation deliberately centralizes mutations to the parsed struct before
@@ -776,6 +777,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<Prepare
         }
     });
     crate::gate_ts_attrs(&mut input_struct.attrs);
+    let blob_fields = crate::operation_contract::blob_field_tokens(&input_struct, krate);
     let filter_fields =
         if let syn::Fields::Named(FieldsNamed { named, .. }) = &mut input_struct.fields {
             for field in named.iter_mut() {
@@ -878,6 +880,7 @@ fn prepare_item(args: &ItemArgs, mut input_struct: ItemStruct) -> Result<Prepare
         partial_eq_impl,
         post_deserialize,
         ingest_registration,
+        blob_fields,
     })
 }
 
@@ -1004,6 +1007,7 @@ struct ItemExpansion {
     post_deserialize: Option<TokenStream>,
     ingest_registration: Option<TokenStream>,
     item_registration: TokenStream,
+    blob_fields: TokenStream,
     node_owned_impls: TokenStream,
     foreign_key_impls: Vec<TokenStream>,
     federated_item_impls: TokenStream,
@@ -1023,6 +1027,7 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         post_deserialize,
         ingest_registration,
         item_registration,
+        blob_fields,
         node_owned_impls,
         foreign_key_impls,
         federated_item_impls,
@@ -1037,7 +1042,6 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
     });
     let entity_description =
         crate::operation_contract::entity_description_tokens(&input_struct, krate);
-    let blob_fields = crate::operation_contract::blob_field_tokens(&input_struct, krate);
     quote! {
         use #krate::prelude::Query as _;
         use #krate::hyphae::MapExt as _;
@@ -1297,6 +1301,7 @@ fn expand_prepared_item(
         partial_eq_impl,
         post_deserialize: post_deserialize_impl,
         ingest_registration: ingest_buffer_registration,
+        blob_fields,
     } = prepared;
     let name = &name;
     let krate = &ctx.krate;
@@ -1483,6 +1488,7 @@ fn expand_prepared_item(
         post_deserialize: post_deserialize_impl,
         ingest_registration: ingest_buffer_registration,
         item_registration,
+        blob_fields,
         node_owned_impls,
         foreign_key_impls: has_foreign_key_impls,
         federated_item_impls,
