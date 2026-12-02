@@ -57,7 +57,7 @@
 //!     .with_email_domains(EmailDomains::new(["example.com"])?);
 //! let auth = MykoAuthProvider::new(Arc::new(verifier), Arc::new(AnyVerifiedCaller));
 //! # drop(auth);
-//! # Ok::<(), AuthError>(())
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 mod admission;
@@ -76,7 +76,7 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use admission::UserInfoCache;
-pub use admission::{EmailDomains, normalize_email, verified_email};
+pub use admission::{EmailDomains, EmailDomainsError, normalize_email, verified_email};
 
 use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, Credentials, Principal, PrincipalKind,
@@ -201,7 +201,8 @@ impl JwtAuthenticator {
     }
 
     /// Admit user principals only when the authorization server's `UserInfo`
-    /// reports a verified email in one of `domains`. Service principals are
+    /// reports a verified email in one of `domains`, or any verified email
+    /// when `domains` is empty. Service principals are
     /// not affected.
     ///
     /// Authentication then asks the `UserInfo` endpoint named by the issuer's

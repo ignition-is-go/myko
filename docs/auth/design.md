@@ -44,7 +44,7 @@ A server admits the token:
 
 1. The Myko transport hands the bearer token to the `Authenticator`, usually a `JwtAuthenticator`.
 2. The verifier checks the signature, issuer, audience, and expiry. It classifies the caller as a user or a service principal.
-3. With `EmailDomains`, the verifier asks `UserInfo` for the person's verified email and refuses other domains.
+3. With `EmailDomains`, the verifier asks `UserInfo` for the person's verified email and refuses other domains. An empty `EmailDomains` admits any verified email.
 4. The `Authorizer` decides each operation from the app's current policy. `ServiceClients::guard` refuses service principals the app did not list.
 
 An MCP agent finds where to sign in:

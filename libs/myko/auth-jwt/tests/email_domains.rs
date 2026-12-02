@@ -7,7 +7,7 @@ use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, Credentials, PrincipalKind, Timeouts,
 };
 use myko_auth_client::{Provider, TargetResource};
-use myko_auth_jwt::{EmailDomains, JwtAuthenticator};
+use myko_auth_jwt::{EmailDomains, EmailDomainsError, JwtAuthenticator};
 use serde_json::{Value, json};
 use support::{FakeAs, Reply, Result, set, sign};
 
@@ -245,9 +245,30 @@ async fn a_verifier_with_an_explicit_key_endpoint_discovers_userinfo() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn an_empty_domain_list_admits_any_verified_email() -> Result {
+    let server = FakeAs::start().await?;
+    let verifier = verifier(&server, &[])?;
+    server.script(
+        "/userinfo",
+        [
+            user_info("a", "person@anywhere.example", &json!(true)),
+            user_info("b", "person@anywhere.example", &json!(false)),
+        ],
+    );
+    authenticate(&verifier, &user_token(&server, "a")?).await?;
+    assert_eq!(
+        authenticate(&verifier, &user_token(&server, "b")?)
+            .await
+            .err(),
+        Some(AuthError::Forbidden),
+        "the email must still be verified"
+    );
+    Ok(())
+}
+
 #[test]
 fn email_domains_are_dotted_names() {
-    assert!(EmailDomains::new(Vec::<String>::new()).is_err());
     for bad in [
         "",
         " ",
@@ -256,9 +277,20 @@ fn email_domains_are_dotted_names() {
         ".example.com",
         "a b.com",
         "x/y.com",
+        "https://example.com",
+        "example.com:443",
     ] {
-        assert!(EmailDomains::new([bad]).is_err(), "{bad:?}");
+        assert_eq!(
+            EmailDomains::new(["example.com", bad]),
+            Err(EmailDomainsError::Invalid(bad.to_owned())),
+            "{bad:?}"
+        );
     }
+    assert!(
+        EmailDomainsError::Invalid("x/y.com".into())
+            .to_string()
+            .contains("\"x/y.com\"")
+    );
     let domains = EmailDomains::new([" Example.COM "]).ok();
     assert!(
         domains
@@ -266,4 +298,6 @@ fn email_domains_are_dotted_names() {
             .is_some_and(|d| d.allows("someone@example.com"))
     );
     assert!(domains.is_some_and(|d| !d.allows("someone@sub.example.com")));
+    let any = EmailDomains::new(Vec::<String>::new()).ok();
+    assert!(any.is_some_and(|d| d.allows("someone@anywhere.example")));
 }

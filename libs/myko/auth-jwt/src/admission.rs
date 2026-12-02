@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -17,45 +18,66 @@ use myko_auth_client::{Provider, read_json};
 ///
 /// A user is admitted when the authorization server's `UserInfo` reports
 /// `email_verified: true` and an email whose domain equals one of these,
-/// ignoring ASCII case. Subdomains are not included: list each one.
+/// ignoring ASCII case. Subdomains are not included: list each one. An empty
+/// list sets no domain rule, so any verified email is admitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmailDomains(Arc<[String]>);
 
+/// Why an [`EmailDomains`] list was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EmailDomainsError {
+    /// This entry is not a dotted domain name.
+    Invalid(String),
+}
+
+impl fmt::Display for EmailDomainsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(entry) => {
+                write!(f, "{entry:?} is not an email domain such as example.com")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EmailDomainsError {}
+
 impl EmailDomains {
     /// # Errors
-    /// Returns [`AuthError::Unavailable`] for an empty list, or an entry that
-    /// is not a dotted domain name: blank, containing `@`, `/` or whitespace,
-    /// or starting or ending with `.`.
-    pub fn new<I, S>(domains: I) -> Result<Self, AuthError>
+    /// Returns [`EmailDomainsError::Invalid`] naming the first entry that is
+    /// not a dotted domain name: blank, containing `@`, `/`, `:` or
+    /// whitespace, or starting or ending with `.`.
+    pub fn new<I, S>(domains: I) -> Result<Self, EmailDomainsError>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let domains = domains
             .into_iter()
-            .map(|domain| {
-                let domain = domain.as_ref().trim().to_ascii_lowercase();
+            .map(|entry| {
+                let domain = entry.as_ref().trim().to_ascii_lowercase();
                 let valid = domain.contains('.')
                     && !domain.starts_with('.')
                     && !domain.ends_with('.')
-                    && !domain.contains(['@', '/'])
+                    && !domain.contains(['@', '/', ':'])
                     && !domain.chars().any(char::is_whitespace);
-                valid.then_some(domain).ok_or(AuthError::Unavailable)
+                valid
+                    .then_some(domain)
+                    .ok_or_else(|| EmailDomainsError::Invalid(entry.as_ref().to_owned()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if domains.is_empty() {
-            return Err(AuthError::Unavailable);
-        }
         Ok(Self(domains.into()))
     }
 
-    /// Whether `email`'s domain is listed. `email` need not be normalized.
+    /// Whether `email`'s domain is listed, or no domains are. `email` need
+    /// not be normalized.
     #[must_use]
     pub fn allows(&self, email: &str) -> bool {
         normalize_email(email).is_some_and(|email| {
-            email
-                .rsplit_once('@')
-                .is_some_and(|(_, domain)| self.0.iter().any(|allowed| allowed == domain))
+            email.rsplit_once('@').is_some_and(|(_, domain)| {
+                self.0.is_empty() || self.0.iter().any(|allowed| allowed == domain)
+            })
         })
     }
 
@@ -63,8 +85,8 @@ impl EmailDomains {
     /// admits.
     ///
     /// # Errors
-    /// Returns [`AuthError::Forbidden`] unless `email_verified` is `true` and
-    /// the email's domain is listed.
+    /// Returns [`AuthError::Forbidden`] unless `email_verified` is `true` and the
+    /// email is [allowed](Self::allows).
     pub fn admit(&self, claims: &Value) -> Result<String, AuthError> {
         verified_email(claims)
             .filter(|email| self.allows(email))
