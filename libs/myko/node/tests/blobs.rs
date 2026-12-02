@@ -393,3 +393,53 @@ fn a_blob_ref_names_the_field_as_it_is_stored() {
     assert_eq!(of.field, "original");
     assert_eq!(of.entity, EntityRef::new(Photo::TYPE_NAME, "p"));
 }
+
+/// Bytes are served only through Myko's own ask, which the walk gate decides:
+/// a node that speaks the Iroh blob protocol, which names bytes by hash alone,
+/// is refused before it can name a hash, so a held hash and an unknown one are
+/// answered alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_iroh_blob_protocol_is_refused_for_held_and_unknown_hashes() -> TestResult {
+    let owner_dir = tempfile::tempdir()?;
+    let owner = open(owner_dir.path()).await?;
+    let (_, blob) = add_photo(&owner, "p", bytes(3, 70_000)).await?;
+    assert!(holds(&owner, &blob).await, "the owner holds the bytes");
+    let raw = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr("127.0.0.1:0")?
+        .bind()
+        .await?;
+
+    let mut answers = Vec::new();
+    for hash in [*blob.blake3.as_bytes(), [7; 32]] {
+        let answer = match raw.connect(owner.address(), iroh_blobs::ALPN).await {
+            Ok(connection) => {
+                match iroh_blobs::get::request::get_blob(connection, hash.into())
+                    .bytes()
+                    .await
+                {
+                    Ok(bytes) => format!("served {} bytes", bytes.len()),
+                    Err(_) => "no bytes".to_owned(),
+                }
+            }
+            Err(_) => "refused".to_owned(),
+        };
+        answers.push(answer);
+    }
+    let myko = raw
+        .connect(owner.address(), myko_iroh::MYKO_BLOB_ALPN)
+        .await;
+    raw.close().await;
+    owner.shutdown().await?;
+
+    assert_eq!(
+        answers,
+        ["refused", "refused"],
+        "the Iroh blob protocol serves no hash, held or not"
+    );
+    assert!(
+        myko.is_ok(),
+        "the same endpoint reaches Myko's blob ask: {myko:?}"
+    );
+    Ok(())
+}
