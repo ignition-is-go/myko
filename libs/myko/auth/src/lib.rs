@@ -1,4 +1,84 @@
-//! Verified identities and app-owned local authorization.
+//! Authentication and authorization contracts for Myko servers and clients.
+//!
+//! A Myko server asks two questions of every connection and request. The
+//! [`Authenticator`] answers "who is this?" once per WebSocket connection or
+//! HTTP request, from the bearer token or session the transport carried. The
+//! [`Authorizer`] answers "may they do this?" for every query, report,
+//! command and client event, from the app's current policy. A
+//! [`MykoAuthProvider`] pairs the two and is handed to `myko-server`.
+//!
+//! Depend on this crate to write or compose those policies. It also defines
+//! [`CredentialProvider`], which a native or browser Myko client uses to
+//! attach a token to each connection, and the protected-resource metadata an
+//! MCP endpoint advertises ([`OAuthResource`]). It builds for
+//! `wasm32-unknown-unknown`.
+//!
+//! The protocol work lives in two native-only crates:
+//!
+//! - `myko-auth-client` obtains tokens from an external OAuth 2.0
+//!   authorization server: a service with client credentials, or a person
+//!   through the device flow or the system browser.
+//! - `myko-auth-jwt` verifies those tokens on the server and implements
+//!   [`Authenticator`] for them.
+//!
+//! Myko never reads environment variables and is not an authorization
+//! server: the app passes its configuration in, and an external provider
+//! issues every token.
+//!
+//! # Example
+//!
+//! A server that admits only the Asset Store's service client, refuses
+//! commands from everyone else, and tells MCP clients where to sign in:
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use futures::future::BoxFuture;
+//! use myko_auth::{
+//!     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer,
+//!     Credentials, MykoAuthProvider, OAuthResource, OperationKind, ServiceClients,
+//! };
+//!
+//! // Stands in for `myko_auth_jwt::JwtAuthenticator` or an app's session check.
+//! struct Sessions;
+//! impl Authenticator for Sessions {
+//!     fn authenticate(
+//!         &self,
+//!         _credentials: Credentials,
+//!     ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
+//!         Box::pin(async { Err(AuthError::Unauthenticated) })
+//!     }
+//! }
+//!
+//! struct ReadOnly;
+//! impl Authorizer for ReadOnly {
+//!     fn authorize(
+//!         &self,
+//!         _identity: &AuthenticatedIdentity,
+//!         request: AuthorizationRequest<'_>,
+//!     ) -> Result<(), AuthError> {
+//!         match request {
+//!             AuthorizationRequest::Execute { kind: OperationKind::Command, .. } => {
+//!                 Err(AuthError::Forbidden)
+//!             }
+//!             _ => Ok(()),
+//!         }
+//!     }
+//! }
+//!
+//! let mcp = OAuthResource::new(
+//!     "https://api.example.com/myko/mcp",
+//!     vec!["https://login.example.com/".into()],
+//! )?
+//! .with_required_scopes(vec!["openid".into(), "email".into()])?;
+//! let provider = MykoAuthProvider::new(
+//!     Arc::new(Sessions),
+//!     Arc::new(ServiceClients::allow(["asset-store"]).guard(ReadOnly)),
+//! )
+//! .with_mcp_oauth(mcp);
+//! assert!(provider.mcp_oauth().is_some());
+//! # Ok::<(), AuthError>(())
+//! ```
 mod access;
 pub use access::AuthenticatedAccess;
 pub mod client_events;
@@ -6,7 +86,10 @@ pub mod identity;
 pub mod oauth;
 pub mod public_access;
 pub mod scopes;
+mod service_clients;
+mod timeouts;
 use std::{
+    collections::BTreeMap,
     fmt,
     sync::{
         Arc,
@@ -23,6 +106,8 @@ pub use scopes::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use service_clients::ServiceClients;
+pub use timeouts::Timeouts;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PrincipalKind {
@@ -213,7 +298,29 @@ pub struct MykoAuthProvider {
     live_permissions: bool,
     mcp_oauth: Option<OAuthResource>,
     oauth_server: Option<Arc<oauth::OAuthServer>>,
+    public_documents: BTreeMap<String, Value>,
 }
+
+/// Why [`MykoAuthProvider::with_public_document`] refused a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublicDocumentError {
+    /// The path is not a relative path of plain segments without a query or fragment.
+    InvalidPath(String),
+    /// Another public document already uses the path.
+    Duplicate(String),
+}
+impl fmt::Display for PublicDocumentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath(path) => {
+                write!(f, "public document path {path:?} is not a relative path")
+            }
+            Self::Duplicate(path) => write!(f, "public document path {path:?} is already used"),
+        }
+    }
+}
+impl std::error::Error for PublicDocumentError {}
+
 impl MykoAuthProvider {
     pub fn new(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
         Self {
@@ -223,7 +330,51 @@ impl MykoAuthProvider {
             live_permissions: false,
             mcp_oauth: None,
             oauth_server: None,
+            public_documents: BTreeMap::new(),
         }
+    }
+
+    /// Serve `body` as JSON to unauthenticated `GET` requests for `path`,
+    /// resolved under the server's Myko WebSocket path: `auth/device` is
+    /// served at `/myko/auth/device` by default. Keeping every document under
+    /// that prefix lets one ingress rule cover the whole server.
+    ///
+    /// Use it for discovery documents a client reads before it can sign in.
+    /// # Errors
+    /// Rejects a path that is absolute, empty, has empty, `.` or `..`
+    /// segments, carries a query or fragment, or is already registered. The
+    /// server refuses to start when a document resolves to its MCP endpoint
+    /// or an OAuth endpoint.
+    pub fn with_public_document(
+        mut self,
+        path: impl Into<String>,
+        body: Value,
+    ) -> Result<Self, PublicDocumentError> {
+        let path = path.into();
+        if path.contains(['?', '#'])
+            || path.chars().any(char::is_whitespace)
+            || path
+                .split('/')
+                .any(|segment| matches!(segment, "" | "." | ".."))
+        {
+            return Err(PublicDocumentError::InvalidPath(path));
+        }
+        if self.public_documents.contains_key(&path) {
+            return Err(PublicDocumentError::Duplicate(path));
+        }
+        self.public_documents.insert(path, body);
+        Ok(self)
+    }
+
+    /// The public document registered at the relative `path`, if any.
+    #[must_use]
+    pub fn public_document(&self, path: &str) -> Option<&Value> {
+        self.public_documents.get(path)
+    }
+
+    /// The relative paths of every registered public document.
+    pub fn public_document_paths(&self) -> impl Iterator<Item = &str> {
+        self.public_documents.keys().map(String::as_str)
     }
     /// Require authenticated MCP admission and advertise its OAuth resource.
     /// Anonymous Myko WebSocket operations retain their configured policy.

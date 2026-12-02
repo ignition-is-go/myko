@@ -3,11 +3,90 @@
 Myko accepts app-owned authentication and authorization through `MykoAuthProvider`.
 Authentication establishes an identity once per WebSocket connection or HTTP request.
 Authorization reads current app policy locally for each operation.
+Tokens come from an external OAuth 2.0 and OpenID Connect provider, such as Auth0.
+The first sections of this page tell you which crate to use and what to configure.
+The sections after "Provider composition" describe each part in detail.
+
+## Pick the crate for the job
+
+Each crate pulls in only the dependencies its job needs.
+`myko-auth` builds for `wasm32-unknown-unknown`.
+`myko-auth-client` and `myko-auth-jwt` are native-only.
+
+| Job | Crate | Start from |
+| --- | --- | --- |
+| A native app signs a person in | `myko-auth-client` | `Provider::user`, then `UserSignIn::device` or `UserSignIn::browser` |
+| A service calls an API as itself | `myko-auth-client` | `Provider::client_credentials`, or `Provider::for_resource` to learn the API from the server |
+| A Myko client sends the token | `myko-auth` | `CredentialProvider`, which both client flows implement |
+| A server verifies access tokens | `myko-auth-jwt` | `JwtAuthenticator::for_provider` |
+| A server admits people by email domain | `myko-auth-jwt` | `JwtAuthenticator::with_email_domains` with `EmailDomains` |
+| A server decides what a caller may do | `myko-auth`, optionally `myko-permissions` | `Authorizer`, `ScopedAuthorizer`, `ServiceClients::guard` |
+| An MCP endpoint tells agents where to sign in | `myko-auth` | `OAuthResource`, `MykoAuthProvider::with_mcp_oauth` |
+| A browser app uses Auth0's hosted login | `myko-auth0` | `login::LoginProvider` |
+
+Each crate's rustdoc opens with a compiling example of its main entry point.
+
+## Follow a token from issue to decision
+
+A service signs in as itself:
+
+1. The app builds a `Provider` from the issuer URL and names the API with a `TargetResource`.
+2. `Provider::client_credentials` takes the service's `ServiceAccount`.
+3. The resulting `ClientCredentials` asks the token endpoint for a token, caches it, and renews it before it expires.
+
+A person signs in to a native app:
+
+1. `Provider::user` takes the app's public client ID and a `TokenStore` for the refresh token.
+2. `UserSignIn::device` or `UserSignIn::browser` runs one sign-in. The app shows each `SignInPhase` to the person.
+3. `UserSignIn` refreshes the access token with the stored refresh token. `restore` reloads it at the next start.
+
+A server admits the token:
+
+1. The Myko transport hands the bearer token to the `Authenticator`, usually a `JwtAuthenticator`.
+2. The verifier checks the signature, issuer, audience, and expiry. It classifies the caller as a user or a service principal.
+3. With `EmailDomains`, the verifier asks `UserInfo` for the person's verified email and refuses other domains. An empty `EmailDomains` admits any verified email.
+4. The `Authorizer` decides each operation from the app's current policy. `ServiceClients::guard` refuses service principals the app did not list.
+
+An MCP agent finds where to sign in:
+
+1. The agent calls the MCP endpoint without a token and receives `401` with a `WWW-Authenticate` challenge.
+2. The challenge names the RFC 9728 protected-resource metadata, which lists the authorization server and the scopes.
+3. The agent signs in there and retries. A token without the required scopes receives `403` with an `insufficient_scope` challenge.
+
+## Configure the values the app owns
+
+Myko never reads environment variables. The app reads its own configuration and passes these values in:
+
+- The issuer URL, exactly as the provider writes it in tokens, including any trailing slash.
+- The API identifier: the `resource` or `audience` clients request, and the audience the verifier expects. For an MCP endpoint it is also the `OAuthResource` URL.
+- The client ID of each public client (people) or service client (machines). A service also needs its secret, from `Secret::from_file` or `Secret::new`.
+- `Timeouts` for each HTTP request and for a whole interactive sign-in. `Duration::ZERO` disables a limit.
+- A `TokenStore` for refresh tokens. `MemoryStore` keeps them only for the process.
+- The allowed email domains, the service clients the server admits, and the scopes MCP tokens must carry.
+
+## Standards the crates follow
+
+- OpenID Connect Discovery 1.0 for every endpoint and for the signing keys.
+- RFC 6749 section 4.4 for client credentials.
+- RFC 8628 for the device flow.
+- RFC 7636 (PKCE) and RFC 8252 for browser sign-in through a loopback redirect.
+- RFC 8707 resource indicators, or Auth0's `audience` parameter, to name the API.
+- RFC 9068 and Auth0's conventions to recognize a service principal.
+- RFC 9728 protected-resource metadata, RFC 6750 bearer challenges, and the MCP authorization specification, revision 2025-11-25, for MCP endpoints.
+
+## What Myko leaves to others
+
+- Myko does not read environment variables, files, or command-line flags on its own. `Secret::from_file` reads only the path the app passes.
+- Myko does not authenticate people. The external provider, or the host's own login page behind the optional OAuth handoff, does that.
+- Myko is not a general authorization server. The optional `OAuthServer` handoff issues opaque tokens for one MCP resource only. It has no login or consent screens of its own.
+- Myko does not open a browser. The app opens `SignInPhase::Waiting`'s URL or shows it to the person.
+- Myko does not store refresh tokens durably. The app supplies a `TokenStore`; pulse-auth-client ships keyring and file stores.
 
 ## Provider composition
 
 `myko-auth` defines `Authenticator`, `Authorizer`, `AuthSession`, and the operation model.
-`myko-auth0` implements authentication and optional machine credential acquisition.
+`myko-auth-jwt` verifies JWT access tokens from an external OAuth 2.0 / OIDC provider,
+and `myko-auth-client` obtains tokens from one. `myko-auth0` keeps Auth0's hosted login methods.
 Apps can use `myko-permissions` for persisted principals, groups, roles, and grants,
 or implement `ScopePolicy` using their own permission store.
 `ScopedAuthorizer` resolves generated operation scopes and inheritance before calling that policy.
@@ -18,9 +97,9 @@ bootstrap, and host-only recovery. Custom policies retain ownership of their sto
 Compose the provider before starting a server.
 
 ```rust,ignore
-let authentication = Arc::new(myko_auth0::Auth0Authenticator::new(
-    "https://tenant.auth0.com/",
-    "https://api.example.com/",
+let authentication = Arc::new(myko_auth_jwt::JwtAuthenticator::for_provider(
+    &myko_auth_client::Provider::new("https://tenant.auth0.com/", myko_auth::Timeouts::default())?
+        .with_target(TargetResource::Audience("https://api.example.com/".into())),
 )?);
 let authorization = Arc::new(myko_auth::ScopedAuthorizer::new(app_scope_policy));
 let provider = Arc::new(myko_auth::MykoAuthProvider::new(authentication, authorization));
@@ -221,11 +300,95 @@ The server selects only public `myko` and never echoes the credential.
 Use TLS and redact authorization and WebSocket protocol headers in proxy logs.
 Tokens never belong in a connection URL.
 
-With the `client-credentials` feature, `Auth0ClientCredentials` implements `CredentialProvider`.
-It exchanges the service's client credentials for an API access token, caches the token, and renews it before expiry.
-The secret goes only to the configured HTTPS issuer.
-Auth0 token verification uses cached signing keys and validates RS256, issuer, audience, subject, expiry, and optional not-before.
+### Machine clients with an external authorization server
+
+Myko does not issue machine tokens. A service obtains them from an external OAuth 2.0
+authorization server with the client credentials grant (RFC 6749 section 4.4).
+The token identifies the client itself; no user is involved.
+
+Depend on the native-only `myko-auth-client` crate.
+A `Provider` names the authorization server by its issuer.
+Every flow built from one provider shares its HTTP client and one discovery of its endpoints.
+Protocol requests use the `oauth2` crate, and discovery uses the `openidconnect` crate.
+
+```rust,ignore
+use myko_auth::Timeouts;
+use myko_auth_client::{Provider, Secret, ServiceAccount, TargetResource};
+
+// The app reads its own configuration; the library never reads the environment.
+let account = ServiceAccount::from_parts(
+    client_id,                                         // Option<String>
+    Secret::from_sources(inline_secret, secret_file)?, // Option<String>, Option<&Path>
+)?;
+if let Some(account) = account {
+    let provider = Provider::new("https://login.example.com/", Timeouts::default())?
+        .with_target(TargetResource::Audience("https://api.example.com/".into()));
+    let credentials = provider.client_credentials(account).with_scope("Camera:read");
+    client.set_credential_provider(Arc::new(credentials));
+}
+```
+
+The issuer must equal the `issuer` of its discovery document exactly, including any trailing slash.
+Endpoints come from that document on first use; a failed discovery is retried on the next use.
+`TargetResource` selects the RFC 8707 `resource` parameter or the `audience` parameter Auth0 uses.
+That choice is the only provider-specific request convention.
+`ClientAuth` selects `client_secret_basic`, the default, or `client_secret_post`.
+`Timeouts::http` limits each request; `Duration::ZERO` disables it.
+Endpoints must use HTTPS; plain HTTP is accepted only for loopback development hosts.
+The provider does not follow redirects, so the secret goes only to the advertised endpoint.
+Clones share one token cache, which renews tokens shortly before expiry,
+and concurrent callers wait for a single token request.
+Changing a clone's scope, target, or client authentication starts a separate cache.
+`ServiceAccount::from_parts` and `Secret::from_sources` report a half-configured
+account or a secret given twice as a `ConfigError`.
+
+### Signing users in
+
+`Provider::user(PublicClient, store)` returns a `UserSignIn` for a public (secretless) client.
+It signs a user in with the device flow (RFC 8628), `device()`, or with the system browser and a
+loopback redirect to `http://127.0.0.1:{port}/oauth/callback` with PKCE, `browser(port)`.
+It implements `CredentialProvider`, refreshing the access token with the user's refresh token.
+
+```rust,ignore
+let sign_in = provider.user(PublicClient::new("desktop-client"), Arc::new(MemoryStore::default()))?;
+let mut phases = sign_in.phases();               // watch::Receiver<SignInPhase>
+// Show SignInPhase::Waiting { verification_url, user_code, .. } to the user, or open the URL.
+sign_in.device().await?;
+client.set_credential_provider(Arc::new(sign_in.clone()));
+```
+
+`phases()` reports `Idle`, `Starting`, `Waiting`, `Complete { persisted }` and `Failed(SignInFailure)`.
+One attempt runs at a time. Starting a second returns `AuthError::Unavailable` and leaves the first running.
+`cancel()`, or dropping the attempt's future, ends it as `SignInFailure::Cancelled`.
+`Timeouts::interactive` limits a whole attempt; `Duration::ZERO` disables the limit.
+Attempts return `Unauthenticated` when cancelled, `Expired` when timed out, `Forbidden` when the user
+declines, and `Unavailable` when the authorization server cannot be used.
+
+The client always requests the `offline_access` scope, so a refresh token outlives each access token.
+A `TokenStore` keeps it between runs under a `StoreKey` derived from the issuer, client, target API and scopes.
+`restore()` loads it at startup and `sign_out()` removes it. `MemoryStore` keeps it only for the process.
+A failed save keeps the session in memory and reports `Complete { persisted: false }` and `is_persistent() == false`.
+Concurrent callers wait for one refresh, so a rotating refresh token is never spent twice.
+A refresh the provider rejects as `invalid_grant` signs the user out and returns `Revoked`.
+`myko_auth_client::secure_transport(url)` accepts only `wss`/`https`, or `ws`/`http` to a loopback host,
+for apps that check where they send the bearer token.
+
+### Verifying access tokens
+
+`myko_auth_jwt::JwtAuthenticator::for_provider(&provider)` verifies tokens for the provider's target API.
+It reads signing keys from the discovery document's `jwks_uri`, caches them, and validates RS256,
+issuer, audience, subject, expiry, and optional not-before.
 JWT validation never runs as a network request for each command.
+`JwtAuthenticator::with_jwks_uri` names the key endpoint explicitly instead.
+A token is a service principal when its `gty` is `client-credentials`, or when its subject is
+its client ID (RFC 9068) or the client ID followed by `@clients` (Auth0).
+
+`ServiceClients::allow(ids).guard(authorizer)` denies service principals whose client ID is not listed
+before the app's authorizer sees the request.
+
+`myko-auth0` keeps `Auth0Authenticator`, `JwtVerifier`, and `Auth0ClientCredentials` as deprecated
+wrappers of these types with their released behaviour. Auth0 needs no other configuration:
+use its tenant issuer, with the trailing slash, and `TargetResource::Audience`.
 
 The legacy stdio MCP adapter accepts `McpServer::with_credential_provider` for its remote Myko connection.
 Its local discovery uses compiled registrations and client filters.
@@ -396,8 +559,8 @@ claims. Hosts choose supported methods, render their own login UI, and apply
 profile/email-domain admission policy. These provider operations do not require
 a hosted login page or prescribe a component library.
 
-`myko-auth0::JwtVerifier` exposes the same key cache and issuer/audience/lifetime
-verification used by the Auth0 authenticator, including explicit trusted JWKS
+`myko_auth_jwt::JwtAuthenticator` provides the key cache and issuer/audience/lifetime
+verification the login methods use, including explicit trusted JWKS
 configuration for other OIDC workload issuers. ID-token checks additionally bind
 the authorized party and nonce; API-token verification binds its resource audience.
 

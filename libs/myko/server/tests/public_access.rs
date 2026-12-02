@@ -111,11 +111,18 @@ async fn fixture(access: GatewayAccess) -> TestResult<Fixture> {
     fixture_oauth(access, false).await
 }
 async fn fixture_oauth(access: GatewayAccess, oauth: bool) -> TestResult<Fixture> {
+    fixture_with(access, oauth, Ok).await
+}
+async fn fixture_with(
+    access: GatewayAccess,
+    oauth: bool,
+    configure: impl FnOnce(MykoAuthProvider) -> TestResult<MykoAuthProvider>,
+) -> TestResult<Fixture> {
     let server = Arc::new(MykoServer::builder().build());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let runtime = server.clone();
-    let mut provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy));
+    let mut provider = configure(MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy)))?;
     if oauth {
         provider = provider.with_mcp_oauth(
             myko_auth::OAuthResource::new(
@@ -222,6 +229,102 @@ async fn oauth_mcp_static_discovery_is_public_while_tool_calls_require_login() -
     let _socket = connect(&f).await?;
     Ok(())
 }
+#[tokio::test]
+async fn public_documents_answer_get_without_credentials() -> TestResult {
+    let document = json!({"issuer": "https://login.example/", "client_id": "app"});
+    let body = document.clone();
+    let f = fixture_with(GatewayAccess::Full, true, move |provider| {
+        Ok(provider.with_public_document("auth/device", body)?)
+    })
+    .await?;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/myko/auth/device", f.addr);
+    let response = client.get(&url).send().await?;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    assert_eq!(response.json::<Value>().await?, document);
+    let posted = client.post(&url).send().await?;
+    assert_eq!(posted.status(), reqwest::StatusCode::NOT_FOUND);
+    let other = client
+        .get(format!("http://{}/myko/other", f.addr))
+        .send()
+        .await?;
+    assert_eq!(other.status(), reqwest::StatusCode::NOT_FOUND);
+    let at_root = client
+        .get(format!("http://{}/auth/device", f.addr))
+        .send()
+        .await?;
+    assert_eq!(at_root.status(), reqwest::StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[test]
+fn public_documents_reject_invalid_and_duplicate_paths() {
+    use myko_auth::PublicDocumentError;
+    let provider = || MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy));
+    for (path, expected) in [
+        (
+            "/myko/auth/device",
+            PublicDocumentError::InvalidPath("/myko/auth/device".into()),
+        ),
+        ("", PublicDocumentError::InvalidPath(String::new())),
+        ("a/../b", PublicDocumentError::InvalidPath("a/../b".into())),
+        ("a?b", PublicDocumentError::InvalidPath("a?b".into())),
+    ] {
+        assert_eq!(
+            provider().with_public_document(path, json!({})).err(),
+            Some(expected)
+        );
+    }
+    let duplicate = provider()
+        .with_public_document("a", json!({}))
+        .and_then(|p| p.with_public_document("a", json!({})));
+    assert_eq!(
+        duplicate.err(),
+        Some(PublicDocumentError::Duplicate("a".into()))
+    );
+}
+#[tokio::test]
+async fn a_public_document_at_the_configured_mcp_path_stops_the_server_starting() -> TestResult {
+    let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy))
+        .with_public_document("tools", json!({}))?;
+    let server = MykoServer::builder()
+        .with_mcp_path("/myko/tools")
+        .with_bind_addr("127.0.0.1:0".parse()?)
+        .with_auth_provider(Arc::new(provider))
+        .build();
+    let error = timeout(Duration::from_secs(5), server.run_ws_loop())
+        .await?
+        .err()
+        .ok_or("the server started")?;
+    assert!(error.to_string().contains("/myko/tools"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_public_document_named_mcp_is_allowed_when_mcp_lives_elsewhere() -> TestResult {
+    let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy))
+        .with_public_document("mcp", json!({"ok": true}))?;
+    let server = MykoServer::builder()
+        .with_mcp_path("/mcp")
+        .with_bind_addr("127.0.0.1:0".parse()?)
+        .with_auth_provider(Arc::new(provider))
+        .build();
+    assert!(
+        timeout(Duration::from_millis(200), server.run_ws_loop())
+            .await
+            .is_err(),
+        "the server kept running"
+    );
+    Ok(())
+}
+
 async fn connect(f: &Fixture) -> TestResult<Socket> {
     Ok(
         tokio_tungstenite::connect_async(format!("ws://{}/myko", f.addr))

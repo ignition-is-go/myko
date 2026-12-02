@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 #![allow(clippy::panic_in_result_fn)]
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -212,16 +213,13 @@ fn invalid_issuer_configuration_and_debug_secrets_are_rejected() -> Result {
         bearer: Some("sensitive-token".to_owned()),
     };
     assert!(!format!("{credentials:?}").contains("sensitive-token"));
-    #[cfg(feature = "client-credentials")]
-    {
-        let credentials = myko_auth0::Auth0ClientCredentials::new(
-            "https://tenant.example/",
-            "myko-api",
-            "client-1".to_owned(),
-            "sensitive-secret".to_owned(),
-        )?;
-        assert!(!format!("{credentials:?}").contains("sensitive-secret"));
-    }
+    let credentials = myko_auth0::Auth0ClientCredentials::new(
+        "https://tenant.example/",
+        "myko-api",
+        "client-1".to_owned(),
+        "sensitive-secret".to_owned(),
+    )?;
+    assert!(!format!("{credentials:?}").contains("sensitive-secret"));
     Ok(())
 }
 

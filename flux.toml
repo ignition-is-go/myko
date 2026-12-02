@@ -149,7 +149,7 @@ root = ["cargo", "clippy", "-p", "myko-macros", "--all-targets", "--no-deps", "-
 [tasks.lint-mcp-ci]
 root = ["cargo", "clippy", "--jobs", "4", "-p", "myko-server", "-p", "myko-macros", "--all-targets", "--features", "myko/ci", "--no-deps", "--", "-D", "warnings"]
 [tasks.test-auth]
-root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-auth", "-p", "myko-auth0", "--all-features"]
+root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-auth", "-p", "myko-auth-client", "-p", "myko-auth-jwt", "-p", "myko-auth0", "--all-features"]
 
 [tasks.test-auth-server]
 root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-server", "--lib", "--tests"]
@@ -161,7 +161,7 @@ root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "a
 root = ["cargo", "check", "--jobs", "4", "--target-dir", "target/agent", "-p", "autosocket", "-p", "myko", "--target", "wasm32-unknown-unknown"]
 
 [tasks.check-auth]
-root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-auth", "-p", "myko-auth0", "-p", "myko-macros", "-p", "myko-server", "-p", "autosocket", "--all-features", "--all-targets", "--no-deps", "--", "-D", "warnings"]
+root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-auth", "-p", "myko-auth-client", "-p", "myko-auth-jwt", "-p", "myko-auth0", "-p", "myko-macros", "-p", "myko-server", "-p", "autosocket", "--all-features", "--all-targets", "--no-deps", "--", "-D", "warnings"]
 
 [tasks.check-auth-core]
 root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko", "--all-targets", "--features", "ci", "--no-deps", "--", "-D", "warnings"]

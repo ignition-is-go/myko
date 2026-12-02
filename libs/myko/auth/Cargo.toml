@@ -23,6 +23,7 @@ base64 = "0.22"
 ts-rs = { version = "12", optional = true, features = ["serde-compat", "no-serde-warnings"] }
 
 [features]
+# Kept from 7.1 for flux's `--features ci`; gates nothing.
 ci = []
 codegen-ts = ["dep:ts-rs"]
 

@@ -3,6 +3,8 @@ resolver = "2"
 members = [
   "libs/myko/core",
   "libs/myko/auth",
+  "libs/myko/auth-client",
+  "libs/myko/auth-jwt",
   "libs/myko/auth0",
   "libs/myko/permissions",
   "libs/myko/permissions-leptos",
@@ -121,6 +123,8 @@ gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.16.1"
 
 # Internal crates
 myko-auth = { version = "7.1.0", path = "libs/myko/auth" }
+myko-auth-client = { version = "7.1.0", path = "libs/myko/auth-client" }
+myko-auth-jwt = { version = "7.1.0", path = "libs/myko/auth-jwt" }
 myko-permissions = { version = "7.1.0", path = "libs/myko/permissions", default-features = false }
 myko-permissions-leptos = { path = "libs/myko/permissions-leptos", version = "7.1.0" }
 autosocket = { version = "7.1.0", path = "libs/autosocket" }

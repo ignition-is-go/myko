@@ -65,6 +65,12 @@ opentelemetry-proto = { version = "0.32", default-features = false, features = [
 myko = { workspace = true, features = ["demo"] }
 # Loopback integration test only — no TLS toolchain needed.
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
+# The official MCP Rust SDK, driven as a real agent client in tests/mcp_oauth_rmcp.rs.
+rmcp = { version = "=3.12.0", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
+# rmcp's AuthClient wraps a client from its own reqwest major.
+rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false }
+myko-auth-jwt.workspace = true
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }
 
 [features]
 default = []

@@ -1,0 +1,33 @@
+[package]
+name = "myko-auth-client"
+version = "7.1.0"
+edition = "2024"
+description = "Native OAuth 2.0 client credentials and user sign-in for Myko clients"
+license = "AGPL-3.0-or-later"
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "publish"]
+
+[lints]
+workspace = true
+
+[dependencies]
+myko-auth.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url = "2"
+sha2 = "0.10"
+oauth2 = { version = "5", default-features = false, features = ["reqwest", "rustls-tls"] }
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["time", "net", "io-util", "sync", "rt", "macros"] }
+
+[dev-dependencies]
+base64 = "0.22"
+jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

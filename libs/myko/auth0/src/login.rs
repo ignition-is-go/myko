@@ -1,6 +1,8 @@
 //! Auth0 login methods using shared OIDC verification and PKCE binding.
-use crate::{JwtVerifier, read_json};
+use crate::LEGACY_TIMEOUTS;
 use myko_auth::AuthError;
+use myko_auth_client::{read_json, secure_url};
+use myko_auth_jwt::JwtAuthenticator;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -42,7 +44,7 @@ pub enum ProviderEmailError {
 pub struct LoginProvider {
     config: LoginConfig,
     http: reqwest::Client,
-    verifier: JwtVerifier,
+    verifier: JwtAuthenticator,
 }
 impl LoginProvider {
     /// Configure an explicitly trusted Auth0 key endpoint.
@@ -57,12 +59,13 @@ impl LoginProvider {
         if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
             return Err(AuthError::Unavailable);
         }
-        let verifier = JwtVerifier::with_jwks_uri_and_client(
+        let verifier = JwtAuthenticator::with_jwks_uri(
             &config.issuer,
             &config.client_id,
             jwks_uri,
-            http.clone(),
-        )?;
+            LEGACY_TIMEOUTS,
+        )?
+        .with_http_client(http.clone());
         Ok(Self {
             config,
             http,
@@ -161,6 +164,13 @@ impl LoginProvider {
     ) -> Result<Value, AuthError> {
         self.verifier.verify_id_token(token, nonce).await
     }
+    /// The tenant's token verifier, expecting this client as audience. Use
+    /// [`JwtAuthenticator::for_audience`] for API tokens; clones share its
+    /// signing keys.
+    #[must_use]
+    pub const fn verifier(&self) -> &JwtAuthenticator {
+        &self.verifier
+    }
     /// Verify an API token for a host-selected resource audience.
     /// # Errors
     /// Rejects invalid tokens or signing-key failures.
@@ -225,22 +235,9 @@ impl LoginProvider {
     }
 }
 
-pub(crate) fn endpoint(value: &str) -> Result<reqwest::Url, AuthError> {
-    let url = reqwest::Url::parse(value.trim()).map_err(|_| AuthError::Unavailable)?;
-    let local = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !(url.scheme() == "https" || (url.scheme() == "http" && local))
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+fn endpoint(value: &str) -> Result<reqwest::Url, AuthError> {
+    let url = secure_url(value)?;
+    if url.query().is_some() {
         return Err(AuthError::Unavailable);
     }
     Ok(url)
@@ -259,15 +256,7 @@ pub fn normalize_issuer(value: &str) -> Result<String, AuthError> {
 }
 #[must_use]
 pub fn normalize_email(value: &str) -> Option<String> {
-    let email = value.trim().to_lowercase();
-    let (local, domain) = email.split_once('@')?;
-    (!local.is_empty()
-        && !domain.is_empty()
-        && domain.contains('.')
-        && !domain.contains('@')
-        && email.len() <= 254
-        && !email.chars().any(char::is_whitespace))
-    .then_some(email)
+    myko_auth_jwt::normalize_email(value)
 }
 
 #[derive(Deserialize)]

@@ -99,6 +99,39 @@ async fn authenticate_post(
         .map(Some)
 }
 
+/// Whether `session` holds a token without every scope the MCP resource requires.
+pub(crate) fn lacks_required_scope(provider: &MykoAuthProvider, session: &AuthSession) -> bool {
+    provider
+        .mcp_oauth()
+        .zip(session.identity())
+        .is_some_and(|(resource, identity)| !resource.admits_scopes(&identity.scopes))
+}
+
+async fn write_insufficient_scope(
+    mut stream: TcpStream,
+    resource: &myko_auth::OAuthResource,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let challenge = resource.insufficient_scope_challenge();
+    let body = serde_json::to_vec(&serde_json::json!({
+        "error": "insufficient_scope",
+        "error_description": "the access token lacks a required scope",
+        "scope": resource.required_scopes().join(" "),
+    }))?;
+    write_full(
+        &mut stream,
+        403,
+        "Forbidden",
+        &[
+            ("Content-Type", "application/json"),
+            ("WWW-Authenticate", &challenge),
+        ],
+        &body,
+    )
+    .await?;
+    shutdown_cleanly(stream).await;
+    Ok(())
+}
+
 const fn auth_error_status(error: AuthError) -> (u16, &'static str, &'static str) {
     match error {
         AuthError::Forbidden => (403, "Forbidden", "permission_denied"),
@@ -171,6 +204,11 @@ async fn run_post(
         )
         .await
         {
+            Ok(Some(session)) if lacks_required_scope(provider, &session) => {
+                if let Some(resource) = provider.mcp_oauth() {
+                    return write_insufficient_scope(stream, resource).await;
+                }
+            }
             Ok(session) => auth = session,
             Err(error) => return write_auth_error(stream, provider, error).await,
         }
