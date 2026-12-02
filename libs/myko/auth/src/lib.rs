@@ -1,4 +1,84 @@
-//! Verified identities and app-owned local authorization.
+//! Authentication and authorization contracts for Myko servers and clients.
+//!
+//! A Myko server asks two questions of every connection and request. The
+//! [`Authenticator`] answers "who is this?" once per WebSocket connection or
+//! HTTP request, from the bearer token or session the transport carried. The
+//! [`Authorizer`] answers "may they do this?" for every query, report,
+//! command and client event, from the app's current policy. A
+//! [`MykoAuthProvider`] pairs the two and is handed to `myko-server`.
+//!
+//! Depend on this crate to write or compose those policies. It also defines
+//! [`CredentialProvider`], which a native or browser Myko client uses to
+//! attach a token to each connection, and the protected-resource metadata an
+//! MCP endpoint advertises ([`OAuthResource`]). It builds for
+//! `wasm32-unknown-unknown`.
+//!
+//! The protocol work lives in two native-only crates:
+//!
+//! - `myko-auth-client` obtains tokens from an external OAuth 2.0
+//!   authorization server: a service with client credentials, or a person
+//!   through the device flow or the system browser.
+//! - `myko-auth-jwt` verifies those tokens on the server and implements
+//!   [`Authenticator`] for them.
+//!
+//! Myko never reads environment variables and is not an authorization
+//! server: the app passes its configuration in, and an external provider
+//! issues every token.
+//!
+//! # Example
+//!
+//! A server that admits only the Asset Store's service client, refuses
+//! commands from everyone else, and tells MCP clients where to sign in:
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use futures::future::BoxFuture;
+//! use myko_auth::{
+//!     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer,
+//!     Credentials, MykoAuthProvider, OAuthResource, OperationKind, ServiceClients,
+//! };
+//!
+//! // Stands in for `myko_auth_jwt::JwtAuthenticator` or an app's session check.
+//! struct Sessions;
+//! impl Authenticator for Sessions {
+//!     fn authenticate(
+//!         &self,
+//!         _credentials: Credentials,
+//!     ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
+//!         Box::pin(async { Err(AuthError::Unauthenticated) })
+//!     }
+//! }
+//!
+//! struct ReadOnly;
+//! impl Authorizer for ReadOnly {
+//!     fn authorize(
+//!         &self,
+//!         _identity: &AuthenticatedIdentity,
+//!         request: AuthorizationRequest<'_>,
+//!     ) -> Result<(), AuthError> {
+//!         match request {
+//!             AuthorizationRequest::Execute { kind: OperationKind::Command, .. } => {
+//!                 Err(AuthError::Forbidden)
+//!             }
+//!             _ => Ok(()),
+//!         }
+//!     }
+//! }
+//!
+//! let mcp = OAuthResource::new(
+//!     "https://api.example.com/myko/mcp",
+//!     vec!["https://login.example.com/".into()],
+//! )?
+//! .with_required_scopes(vec!["openid".into(), "email".into()])?;
+//! let provider = MykoAuthProvider::new(
+//!     Arc::new(Sessions),
+//!     Arc::new(ServiceClients::allow(["asset-store"]).guard(ReadOnly)),
+//! )
+//! .with_mcp_oauth(mcp);
+//! assert!(provider.mcp_oauth().is_some());
+//! # Ok::<(), AuthError>(())
+//! ```
 mod access;
 pub use access::AuthenticatedAccess;
 pub mod client_events;

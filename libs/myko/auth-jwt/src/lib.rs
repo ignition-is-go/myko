@@ -1,9 +1,64 @@
-//! Verification of RS256 JWT access tokens from an external authorization server.
+//! Server-side verification of JWT access tokens from an external OAuth 2.0
+//! authorization server.
 //!
-//! Access tokens must target the configured API audience. Signing keys are
-//! cached, and ID tokens are never accepted as API credentials. A verifier
-//! that admits users by email domain asks the authorization server's
-//! `UserInfo` endpoint once per access token.
+//! Use this crate when a Myko server, or any HTTP API, accepts bearer tokens
+//! that another system issued. [`JwtAuthenticator`] implements
+//! [`Authenticator`], so it plugs straight into a
+//! [`MykoAuthProvider`](myko_auth::MykoAuthProvider).
+//!
+//! A verifier accepts an RS256 token only when its issuer, audience, expiry
+//! and signature check out. The audience is the API the server protects,
+//! the same value clients ask for with `myko_auth_client::TargetResource`.
+//! Signing keys come from the `jwks_uri` of the issuer's OpenID Connect
+//! discovery document and are cached. ID tokens are never accepted as API
+//! credentials. A token from a client acting for itself (RFC 9068, or Auth0's
+//! `gty: client-credentials` and `{client id}@clients` subject) becomes a
+//! service principal; every other token is a user.
+//!
+//! [`EmailDomains`] admits users by the verified email their OIDC `UserInfo`
+//! reports. The verifier then asks the `UserInfo` endpoint once per token and
+//! keeps the answer until the token expires. Tokens must therefore carry the
+//! `openid` and `email` scopes; an MCP endpoint can require them with
+//! [`OAuthResource::with_required_scopes`](myko_auth::OAuthResource::with_required_scopes).
+//!
+//! The crate never reads environment variables. It is native-only, like
+//! `myko-auth-client`, whose [`Provider`] it shares for discovery.
+//!
+//! # Example
+//!
+//! Verify tokens issued for `https://api.example.com` and admit people from
+//! `example.com` only:
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use myko_auth::{
+//!     AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer, MykoAuthProvider,
+//!     Timeouts,
+//! };
+//! use myko_auth_client::{Provider, TargetResource};
+//! use myko_auth_jwt::{EmailDomains, JwtAuthenticator};
+//!
+//! // Stands in for the app's policy, such as `myko_auth::ScopedAuthorizer`.
+//! struct AnyVerifiedCaller;
+//! impl Authorizer for AnyVerifiedCaller {
+//!     fn authorize(
+//!         &self,
+//!         _identity: &AuthenticatedIdentity,
+//!         _request: AuthorizationRequest<'_>,
+//!     ) -> Result<(), AuthError> {
+//!         Ok(())
+//!     }
+//! }
+//!
+//! let provider = Provider::new("https://login.example.com/", Timeouts::default())?
+//!     .with_target(TargetResource::Audience("https://api.example.com".into()));
+//! let verifier = JwtAuthenticator::for_provider(&provider)?
+//!     .with_email_domains(EmailDomains::new(["example.com"])?);
+//! let auth = MykoAuthProvider::new(Arc::new(verifier), Arc::new(AnyVerifiedCaller));
+//! # drop(auth);
+//! # Ok::<(), AuthError>(())
+//! ```
 
 mod admission;
 

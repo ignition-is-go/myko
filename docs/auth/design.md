@@ -3,13 +3,90 @@
 Myko accepts app-owned authentication and authorization through `MykoAuthProvider`.
 Authentication establishes an identity once per WebSocket connection or HTTP request.
 Authorization reads current app policy locally for each operation.
+Tokens come from an external OAuth 2.0 and OpenID Connect provider, such as Auth0.
+The first sections of this page tell you which crate to use and what to configure.
+The sections after "Provider composition" describe each part in detail.
+
+## Pick the crate for the job
+
+Each crate pulls in only the dependencies its job needs.
+`myko-auth` builds for `wasm32-unknown-unknown`.
+`myko-auth-client` and `myko-auth-jwt` are native-only.
+
+| Job | Crate | Start from |
+| --- | --- | --- |
+| A native app signs a person in | `myko-auth-client` | `Provider::user`, then `UserSignIn::device` or `UserSignIn::browser` |
+| A service calls an API as itself | `myko-auth-client` | `Provider::client_credentials`, or `Provider::for_resource` to learn the API from the server |
+| A Myko client sends the token | `myko-auth` | `CredentialProvider`, which both client flows implement |
+| A server verifies access tokens | `myko-auth-jwt` | `JwtAuthenticator::for_provider` |
+| A server admits people by email domain | `myko-auth-jwt` | `JwtAuthenticator::with_email_domains` with `EmailDomains` |
+| A server decides what a caller may do | `myko-auth`, optionally `myko-permissions` | `Authorizer`, `ScopedAuthorizer`, `ServiceClients::guard` |
+| An MCP endpoint tells agents where to sign in | `myko-auth` | `OAuthResource`, `MykoAuthProvider::with_mcp_oauth` |
+| A browser app uses Auth0's hosted login | `myko-auth0` | `login::LoginProvider` |
+
+Each crate's rustdoc opens with a compiling example of its main entry point.
+
+## Follow a token from issue to decision
+
+A service signs in as itself:
+
+1. The app builds a `Provider` from the issuer URL and names the API with a `TargetResource`.
+2. `Provider::client_credentials` takes the service's `ServiceAccount`.
+3. The resulting `ClientCredentials` asks the token endpoint for a token, caches it, and renews it before it expires.
+
+A person signs in to a native app:
+
+1. `Provider::user` takes the app's public client ID and a `TokenStore` for the refresh token.
+2. `UserSignIn::device` or `UserSignIn::browser` runs one sign-in. The app shows each `SignInPhase` to the person.
+3. `UserSignIn` refreshes the access token with the stored refresh token. `restore` reloads it at the next start.
+
+A server admits the token:
+
+1. The Myko transport hands the bearer token to the `Authenticator`, usually a `JwtAuthenticator`.
+2. The verifier checks the signature, issuer, audience, and expiry. It classifies the caller as a user or a service principal.
+3. With `EmailDomains`, the verifier asks `UserInfo` for the person's verified email and refuses other domains.
+4. The `Authorizer` decides each operation from the app's current policy. `ServiceClients::guard` refuses service principals the app did not list.
+
+An MCP agent finds where to sign in:
+
+1. The agent calls the MCP endpoint without a token and receives `401` with a `WWW-Authenticate` challenge.
+2. The challenge names the RFC 9728 protected-resource metadata, which lists the authorization server and the scopes.
+3. The agent signs in there and retries. A token without the required scopes receives `403` with an `insufficient_scope` challenge.
+
+## Configure the values the app owns
+
+Myko never reads environment variables. The app reads its own configuration and passes these values in:
+
+- The issuer URL, exactly as the provider writes it in tokens, including any trailing slash.
+- The API identifier: the `resource` or `audience` clients request, and the audience the verifier expects. For an MCP endpoint it is also the `OAuthResource` URL.
+- The client ID of each public client (people) or service client (machines). A service also needs its secret, from `Secret::from_file` or `Secret::new`.
+- `Timeouts` for each HTTP request and for a whole interactive sign-in. `Duration::ZERO` disables a limit.
+- A `TokenStore` for refresh tokens. `MemoryStore` keeps them only for the process.
+- The allowed email domains, the service clients the server admits, and the scopes MCP tokens must carry.
+
+## Standards the crates follow
+
+- OpenID Connect Discovery 1.0 for every endpoint and for the signing keys.
+- RFC 6749 section 4.4 for client credentials.
+- RFC 8628 for the device flow.
+- RFC 7636 (PKCE) and RFC 8252 for browser sign-in through a loopback redirect.
+- RFC 8707 resource indicators, or Auth0's `audience` parameter, to name the API.
+- RFC 9068 and Auth0's conventions to recognize a service principal.
+- RFC 9728 protected-resource metadata, RFC 6750 bearer challenges, and the MCP authorization specification, revision 2025-11-25, for MCP endpoints.
+
+## What Myko leaves to others
+
+- Myko does not read environment variables, files, or command-line flags on its own. `Secret::from_file` reads only the path the app passes.
+- Myko does not authenticate people. The external provider, or the host's own login page behind the optional OAuth handoff, does that.
+- Myko is not a general authorization server. The optional `OAuthServer` handoff issues opaque tokens for one MCP resource only. It has no login or consent screens of its own.
+- Myko does not open a browser. The app opens `SignInPhase::Waiting`'s URL or shows it to the person.
+- Myko does not store refresh tokens durably. The app supplies a `TokenStore`; pulse-auth-client ships keyring and file stores.
 
 ## Provider composition
 
 `myko-auth` defines `Authenticator`, `Authorizer`, `AuthSession`, and the operation model.
 `myko-auth-jwt` verifies JWT access tokens from an external OAuth 2.0 / OIDC provider,
-and `myko-auth-client` obtains tokens from one. Both are native-only; `myko-auth` itself also
-builds for `wasm32`. `myko-auth0` keeps Auth0's hosted login methods.
+and `myko-auth-client` obtains tokens from one. `myko-auth0` keeps Auth0's hosted login methods.
 Apps can use `myko-permissions` for persisted principals, groups, roles, and grants,
 or implement `ScopePolicy` using their own permission store.
 `ScopedAuthorizer` resolves generated operation scopes and inheritance before calling that policy.

@@ -1,16 +1,75 @@
-//! Token acquisition from an external OAuth 2.0 authorization server.
+//! Native clients that obtain access tokens from an external OAuth 2.0
+//! authorization server, for a Myko connection or any other API.
 //!
-//! A [`Provider`] names the authorization server by its issuer. Every flow
-//! derived from it shares one HTTP client and one discovery of the issuer's
-//! endpoints. Protocol requests are delegated to the `oauth2` and
-//! `openidconnect` crates; Myko selects the grant, applies the request target,
-//! and caches the resulting access token for reconnects.
+//! Use this crate when a program has to present a token: a service that
+//! signs in as itself with client credentials ([`ClientCredentials`]), or an
+//! app that signs a person in through the device flow or the system browser
+//! ([`UserSignIn`]). Both implement
+//! [`CredentialProvider`](myko_auth::CredentialProvider), so a Myko client
+//! asks them for a fresh token before each connection.
 //!
-//! This crate is native-only: its HTTP client, loopback listener and timers
-//! need an OS network stack and a Tokio runtime, so it does not build for
-//! `wasm32-unknown-unknown`. Browser code keeps to `myko-auth`, which supplies
-//! the [`CredentialProvider`](myko_auth::CredentialProvider) trait these
-//! flows implement.
+//! Everything starts from a [`Provider`], which names the authorization
+//! server by its issuer. The provider reads the issuer's OpenID Connect
+//! discovery document once, on first use, and every flow built from it shares
+//! that discovery and one HTTP client. [`Provider::for_resource`] instead
+//! starts from the server the token is for, and reads that server's RFC 9728
+//! protected-resource metadata to learn which API to ask for.
+//!
+//! - Client credentials follow RFC 6749 section 4.4.
+//! - The device flow follows RFC 8628. Browser sign-in uses a loopback
+//!   redirect with PKCE (RFC 7636 and RFC 8252).
+//! - [`TargetResource`] names the API with RFC 8707 `resource` or with the
+//!   `audience` parameter Auth0 uses.
+//! - Refresh tokens live in a [`TokenStore`] keyed by a [`StoreKey`]; apps
+//!   supply durable stores, and [`MemoryStore`] keeps one for the process.
+//!
+//! The crate never reads environment variables or opens a browser: the app
+//! passes its configuration in and shows the [`SignInPhase`] to the user.
+//! It is native-only. Its HTTP client, loopback listener and timers need an
+//! OS network stack and a Tokio runtime, so it does not build for
+//! `wasm32-unknown-unknown`.
+//!
+//! # Example
+//!
+//! A service that reads its client secret from a file and requests a token
+//! for one API, and an app that signs a person in with the device flow:
+//!
+//! ```no_run
+//! use std::{path::Path, sync::Arc};
+//!
+//! use myko_auth::{AuthError, CredentialProvider, Timeouts};
+//! use myko_auth_client::{
+//!     MemoryStore, Provider, PublicClient, Secret, ServiceAccount, SignInPhase, TargetResource,
+//! };
+//!
+//! async fn service() -> Result<String, AuthError> {
+//!     let provider = Provider::new("https://login.example.com/", Timeouts::default())?
+//!         .with_target(TargetResource::Audience("https://api.example.com".into()));
+//!     let account = ServiceAccount::new(
+//!         "asset-store",
+//!         Secret::from_file(Path::new("/run/secrets/asset-store"))?,
+//!     )?;
+//!     let credentials = provider.client_credentials(account).with_scope("files:write");
+//!     let bearer = credentials.credentials().await?.bearer;
+//!     bearer.ok_or(AuthError::Unauthenticated)
+//! }
+//!
+//! async fn person(provider: &Provider) -> Result<(), AuthError> {
+//!     let sign_in = provider.user(
+//!         PublicClient::new("desktop-app"),
+//!         Arc::new(MemoryStore::default()),
+//!     )?;
+//!     let mut phases = sign_in.phases();
+//!     tokio::spawn(async move {
+//!         while phases.changed().await.is_ok() {
+//!             if let SignInPhase::Waiting { verification_url, user_code, .. } = &*phases.borrow() {
+//!                 println!("Open {verification_url} and enter {user_code:?}");
+//!             }
+//!         }
+//!     });
+//!     sign_in.device().await
+//! }
+//! ```
 
 use std::{
     sync::Arc,
