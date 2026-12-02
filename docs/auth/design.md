@@ -7,8 +7,9 @@ Authorization reads current app policy locally for each operation.
 ## Provider composition
 
 `myko-auth` defines `Authenticator`, `Authorizer`, `AuthSession`, and the operation model.
-`myko-auth` also verifies JWT access tokens from an external OAuth 2.0 / OIDC provider (feature `jwt`)
-and obtains tokens from one (feature `client`). `myko-auth0` keeps Auth0's hosted login methods.
+`myko-auth-jwt` verifies JWT access tokens from an external OAuth 2.0 / OIDC provider,
+and `myko-auth-client` obtains tokens from one. Both are native-only; `myko-auth` itself also
+builds for `wasm32`. `myko-auth0` keeps Auth0's hosted login methods.
 Apps can use `myko-permissions` for persisted principals, groups, roles, and grants,
 or implement `ScopePolicy` using their own permission store.
 `ScopedAuthorizer` resolves generated operation scopes and inheritance before calling that policy.
@@ -19,11 +20,10 @@ bootstrap, and host-only recovery. Custom policies retain ownership of their sto
 Compose the provider before starting a server.
 
 ```rust,ignore
-let authentication = Arc::new(
-    myko_auth::client::Provider::new("https://tenant.auth0.com/", myko_auth::Timeouts::default())?
-        .with_target(TargetResource::Audience("https://api.example.com/".into()))
-        .verifier()?,
-);
+let authentication = Arc::new(myko_auth_jwt::JwtAuthenticator::for_provider(
+    &myko_auth_client::Provider::new("https://tenant.auth0.com/", myko_auth::Timeouts::default())?
+        .with_target(TargetResource::Audience("https://api.example.com/".into())),
+)?);
 let authorization = Arc::new(myko_auth::ScopedAuthorizer::new(app_scope_policy));
 let provider = Arc::new(myko_auth::MykoAuthProvider::new(authentication, authorization));
 let server = myko_server::MykoServer::builder()
@@ -229,13 +229,14 @@ Myko does not issue machine tokens. A service obtains them from an external OAut
 authorization server with the client credentials grant (RFC 6749 section 4.4).
 The token identifies the client itself; no user is involved.
 
-Enable the native-only `client` feature of `myko-auth`.
-A `client::Provider` names the authorization server by its issuer.
+Depend on the native-only `myko-auth-client` crate.
+A `Provider` names the authorization server by its issuer.
 Every flow built from one provider shares its HTTP client and one discovery of its endpoints.
 Protocol requests use the `oauth2` crate, and discovery uses the `openidconnect` crate.
 
 ```rust,ignore
-use myko_auth::{Timeouts, client::{Provider, Secret, ServiceAccount, TargetResource}};
+use myko_auth::Timeouts;
+use myko_auth_client::{Provider, Secret, ServiceAccount, TargetResource};
 
 // The app reads its own configuration; the library never reads the environment.
 let account = ServiceAccount::from_parts(
@@ -266,7 +267,7 @@ account or a secret given twice as a `ConfigError`.
 
 ### Signing users in
 
-`Provider::user(PublicClient, store)` returns a `client::UserSignIn` for a public (secretless) client.
+`Provider::user(PublicClient, store)` returns a `UserSignIn` for a public (secretless) client.
 It signs a user in with the device flow (RFC 8628), `device()`, or with the system browser and a
 loopback redirect to `http://127.0.0.1:{port}/oauth/callback` with PKCE, `browser(port)`.
 It implements `CredentialProvider`, refreshing the access token with the user's refresh token.
@@ -292,12 +293,12 @@ A `TokenStore` keeps it between runs under a `StoreKey` derived from the issuer,
 A failed save keeps the session in memory and reports `Complete { persisted: false }` and `is_persistent() == false`.
 Concurrent callers wait for one refresh, so a rotating refresh token is never spent twice.
 A refresh the provider rejects as `invalid_grant` signs the user out and returns `Revoked`.
-`client::secure_transport(url)` accepts only `wss`/`https`, or `ws`/`http` to a loopback host,
+`myko_auth_client::secure_transport(url)` accepts only `wss`/`https`, or `ws`/`http` to a loopback host,
 for apps that check where they send the bearer token.
 
 ### Verifying access tokens
 
-With the `jwt` feature, `Provider::verifier` returns a `jwt::JwtAuthenticator` for the provider's target API.
+`myko_auth_jwt::JwtAuthenticator::for_provider(&provider)` verifies tokens for the provider's target API.
 It reads signing keys from the discovery document's `jwks_uri`, caches them, and validates RS256,
 issuer, audience, subject, expiry, and optional not-before.
 JWT validation never runs as a network request for each command.
@@ -481,7 +482,7 @@ claims. Hosts choose supported methods, render their own login UI, and apply
 profile/email-domain admission policy. These provider operations do not require
 a hosted login page or prescribe a component library.
 
-`myko_auth::jwt::JwtAuthenticator` provides the key cache and issuer/audience/lifetime
+`myko_auth_jwt::JwtAuthenticator` provides the key cache and issuer/audience/lifetime
 verification the login methods use, including explicit trusted JWKS
 configuration for other OIDC workload issuers. ID-token checks additionally bind
 the authorized party and nonce; API-token verification binds its resource audience.

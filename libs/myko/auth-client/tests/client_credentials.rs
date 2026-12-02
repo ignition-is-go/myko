@@ -1,12 +1,11 @@
-#![cfg(all(feature = "client", not(target_arch = "wasm32")))]
 #![allow(clippy::panic_in_result_fn)]
 
 mod support;
 
 use base64::Engine as _;
-use myko_auth::{
-    AuthError, CredentialProvider, Timeouts,
-    client::{ClientAuth, ClientCredentials, Provider, Secret, ServiceAccount, TargetResource},
+use myko_auth::{AuthError, CredentialProvider, Timeouts};
+use myko_auth_client::{
+    ClientAuth, ClientCredentials, Provider, Secret, ServiceAccount, TargetResource,
 };
 use support::{FakeAs, Reply, Result};
 

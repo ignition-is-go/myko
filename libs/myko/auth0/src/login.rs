@@ -1,10 +1,8 @@
 //! Auth0 login methods using shared OIDC verification and PKCE binding.
 use crate::LEGACY_TIMEOUTS;
-use myko_auth::{
-    AuthError,
-    client::{read_json, secure_url},
-    jwt::JwtAuthenticator,
-};
+use myko_auth::AuthError;
+use myko_auth_client::{read_json, secure_url};
+use myko_auth_jwt::JwtAuthenticator;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -258,7 +256,7 @@ pub fn normalize_issuer(value: &str) -> Result<String, AuthError> {
 }
 #[must_use]
 pub fn normalize_email(value: &str) -> Option<String> {
-    myko_auth::jwt::normalize_email(value)
+    myko_auth_jwt::normalize_email(value)
 }
 
 #[derive(Deserialize)]

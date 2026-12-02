@@ -69,7 +69,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rmcp = { version = "=3.12.0", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
 # rmcp's AuthClient wraps a client from its own reqwest major.
 rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false }
-myko-auth = { workspace = true, features = ["jwt"] }
+myko-auth-jwt.workspace = true
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }
 
 [features]

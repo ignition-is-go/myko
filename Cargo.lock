@@ -5196,7 +5196,22 @@ dependencies = [
  "base64 0.22.1",
  "futures",
  "inventory",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ts-rs",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "myko-auth-client"
+version = "7.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
  "jsonwebtoken",
+ "myko-auth",
  "oauth2",
  "openidconnect",
  "reqwest 0.12.28",
@@ -5204,9 +5219,22 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "ts-rs",
  "url",
- "uuid",
+]
+
+[[package]]
+name = "myko-auth-jwt"
+version = "7.1.0"
+dependencies = [
+ "futures",
+ "jsonwebtoken",
+ "myko-auth",
+ "myko-auth-client",
+ "reqwest 0.12.28",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -5216,6 +5244,8 @@ dependencies = [
  "futures",
  "jsonwebtoken",
  "myko-auth",
+ "myko-auth-client",
+ "myko-auth-jwt",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -5327,6 +5357,7 @@ dependencies = [
  "jsonwebtoken",
  "myko",
  "myko-auth",
+ "myko-auth-jwt",
  "myko-telemetry",
  "num-traits",
  "opentelemetry",

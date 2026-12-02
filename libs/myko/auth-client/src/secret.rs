@@ -1,6 +1,6 @@
 use std::{fmt, io, path::Path};
 
-use crate::AuthError;
+use myko_auth::AuthError;
 
 /// Why service credentials supplied by an app's configuration are unusable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

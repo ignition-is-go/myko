@@ -23,21 +23,9 @@ base64 = "0.22"
 ts-rs = { version = "12", optional = true, features = ["serde-compat", "no-serde-warnings"] }
 
 [features]
-ci = ["client", "jwt"]
+# Kept from 7.1 for flux's `--features ci`; gates nothing.
+ci = []
 codegen-ts = ["dep:ts-rs"]
-client = ["dep:oauth2", "dep:openidconnect", "dep:reqwest", "dep:tokio"]
-jwt = ["client", "dep:jsonwebtoken"]
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-oauth2 = { version = "5", optional = true, default-features = false, features = ["reqwest", "rustls-tls"] }
-openidconnect = { version = "4", optional = true, default-features = false, features = ["reqwest", "rustls-tls"] }
-reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", optional = true, features = ["time", "net", "io-util", "sync", "rt", "macros"] }
-jsonwebtoken = { version = "10.3", optional = true, default-features = false, features = ["rust_crypto"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1", features = ["js"] }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
-jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }

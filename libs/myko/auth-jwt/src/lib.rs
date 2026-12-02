@@ -20,11 +20,11 @@ use tokio::sync::Mutex;
 use admission::UserInfoCache;
 pub use admission::{EmailDomains, normalize_email, verified_email};
 
-use crate::{
+use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, Credentials, Principal, PrincipalKind,
     Timeouts,
-    client::{MAX_TOKEN_BYTES, Provider, http_client, read_json, secure_url},
 };
+use myko_auth_client::{MAX_TOKEN_BYTES, Provider, read_json, secure_url};
 
 const KEY_TTL: Duration = Duration::from_mins(10);
 const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
@@ -77,25 +77,23 @@ pub struct VerifiedUser {
     pub user_info: Value,
 }
 
-impl Provider {
-    /// Verify access tokens issued for this provider's target API, with signing
+impl JwtAuthenticator {
+    /// Verify access tokens `provider` issues for its target API, with signing
     /// keys from the `jwks_uri` of its discovery document.
     ///
     /// # Errors
     /// Returns [`AuthError::Unavailable`] when the provider has no target API.
-    pub fn verifier(&self) -> Result<JwtAuthenticator, AuthError> {
-        let audience = self.target().api().ok_or(AuthError::Unavailable)?;
-        Ok(JwtAuthenticator::build(
-            self.issuer().to_owned(),
+    pub fn for_provider(provider: &Provider) -> Result<Self, AuthError> {
+        let audience = provider.target().api().ok_or(AuthError::Unavailable)?;
+        Ok(Self::build(
+            provider.issuer().to_owned(),
             audience,
-            self.http().clone(),
-            Jwks::Discovered(self.clone()),
-            Some(self.clone()),
+            provider.http().clone(),
+            Jwks::Discovered(provider.clone()),
+            Some(provider.clone()),
         ))
     }
-}
 
-impl JwtAuthenticator {
     /// Verify tokens from `issuer` for `audience` with signing keys from an
     /// explicitly trusted key endpoint. The issuer is compared exactly.
     /// Loopback HTTP is permitted for local providers; others require HTTPS.
@@ -116,12 +114,11 @@ impl JwtAuthenticator {
         if audience.trim().is_empty() {
             return Err(AuthError::Unavailable);
         }
-        let http = http_client(timeouts.http)?;
-        let discovery = Provider::new(issuer, timeouts)?.with_http(http.clone());
+        let discovery = Provider::new(issuer, timeouts)?;
         Ok(Self::build(
             issuer.to_owned(),
             audience,
-            http,
+            discovery.http().clone(),
             Jwks::Uri(jwks_uri),
             Some(discovery),
         ))
@@ -239,7 +236,7 @@ impl JwtAuthenticator {
     async fn fetch_keys(&self) -> Result<JwkSet, AuthError> {
         let uri = match &self.jwks {
             Jwks::Uri(uri) => uri.clone(),
-            Jwks::Discovered(provider) => provider.endpoints().await?.jwks.clone(),
+            Jwks::Discovered(provider) => provider.jwks_uri().await?,
         };
         let response = self
             .http

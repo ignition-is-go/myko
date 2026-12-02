@@ -1,4 +1,3 @@
-#![cfg(all(feature = "client", not(target_arch = "wasm32")))]
 #![allow(clippy::panic_in_result_fn)]
 
 mod support;
@@ -12,12 +11,10 @@ use std::{
     time::Duration,
 };
 
-use myko_auth::{
-    AuthError, CredentialProvider, Timeouts,
-    client::{
-        MemoryStore, Provider, PublicClient, SignInFailure, SignInPhase, StoreKey, TargetResource,
-        TokenStore, UserSignIn, secure_transport,
-    },
+use myko_auth::{AuthError, CredentialProvider, Timeouts};
+use myko_auth_client::{
+    MemoryStore, Provider, PublicClient, SignInFailure, SignInPhase, StoreKey, TargetResource,
+    TokenStore, UserSignIn, secure_transport,
 };
 use serde_json::json;
 use support::{FakeAs, Reply, Result};

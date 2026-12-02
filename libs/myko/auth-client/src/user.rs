@@ -16,10 +16,10 @@ use oauth2::{
 };
 use tokio::sync::{Mutex, Notify, watch};
 
-use super::{
+use crate::{
     CachedToken, Provider, StoreKey, TargetResource, TokenStore, bearer, cache_entry, secure_url,
 };
-use crate::{AuthError, CredentialProvider, Credentials};
+use myko_auth::{AuthError, CredentialProvider, Credentials};
 
 mod browser;
 
@@ -546,7 +546,9 @@ async fn deadline(limit: Duration) {
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
-    use crate::{Timeouts, client::MemoryStore};
+    use myko_auth::Timeouts;
+
+    use crate::MemoryStore;
 
     #[tokio::test]
     async fn a_sign_in_that_completes_after_sign_out_is_dropped()

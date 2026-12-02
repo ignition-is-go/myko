@@ -5,6 +5,12 @@
 //! endpoints. Protocol requests are delegated to the `oauth2` and
 //! `openidconnect` crates; Myko selects the grant, applies the request target,
 //! and caches the resulting access token for reconnects.
+//!
+//! This crate is native-only: its HTTP client, loopback listener and timers
+//! need an OS network stack and a Tokio runtime, so it does not build for
+//! `wasm32-unknown-unknown`. Browser code keeps to `myko-auth`, which supplies
+//! the [`CredentialProvider`](myko_auth::CredentialProvider) trait these
+//! flows implement.
 
 use std::{
     sync::Arc,
@@ -24,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::OnceCell;
 
-use crate::{AuthError, Credentials, Timeouts};
+use myko_auth::{AuthError, Credentials, Timeouts};
 
 mod credentials;
 mod secret;
@@ -36,7 +42,8 @@ pub use secret::{ConfigError, Secret, ServiceAccount};
 pub use store::{MemoryStore, StoreKey, TokenStore};
 pub use user::{PublicClient, SignInFailure, SignInPhase, UserSignIn};
 
-pub(crate) const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// The largest access token Myko accepts or sends.
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// How a requested token is bound to the protected API.
@@ -119,9 +126,7 @@ pub(crate) struct Endpoints {
     pub(crate) authorization: AuthUrl,
     /// RFC 8628 device authorization endpoint, when the provider offers one.
     pub(crate) device_authorization: Option<DeviceAuthorizationUrl>,
-    #[cfg_attr(not(feature = "jwt"), allow(dead_code))]
     pub(crate) jwks: url::Url,
-    #[cfg_attr(not(feature = "jwt"), allow(dead_code))]
     pub(crate) userinfo: Option<url::Url>,
 }
 
@@ -281,14 +286,37 @@ impl Provider {
         UserSignIn::new(self.clone(), client, store)
     }
 
-    pub(crate) const fn http(&self) -> &reqwest::Client {
+    /// The HTTP client every request derived from this provider uses: no
+    /// redirects, and the provider's per-request timeout.
+    #[must_use]
+    pub const fn http(&self) -> &reqwest::Client {
         &self.http
     }
 
-    #[cfg(feature = "jwt")]
-    pub(crate) fn with_http(mut self, http: reqwest::Client) -> Self {
+    /// Send discovery and every request derived from this provider through
+    /// `http`, for callers that need their own trust roots or proxy policy.
+    #[must_use]
+    pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
+    }
+
+    /// The `jwks_uri` of the issuer's discovery document, for verifying the
+    /// tokens this provider issues.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unavailable`] when discovery fails.
+    pub async fn jwks_uri(&self) -> Result<url::Url, AuthError> {
+        Ok(self.endpoints().await?.jwks.clone())
+    }
+
+    /// The OIDC `userinfo_endpoint` of the issuer's discovery document, when
+    /// it advertises one.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unavailable`] when discovery fails.
+    pub async fn userinfo_uri(&self) -> Result<Option<url::Url>, AuthError> {
+        Ok(self.endpoints().await?.userinfo.clone())
     }
 
     pub(crate) async fn endpoints(&self) -> Result<&Endpoints, AuthError> {

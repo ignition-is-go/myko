@@ -6,8 +6,9 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use super::{PublicClient, TargetResource};
-use crate::AuthError;
+use myko_auth::AuthError;
+
+use crate::{PublicClient, TargetResource};
 
 /// Names one refresh token in a [`TokenStore`].
 ///

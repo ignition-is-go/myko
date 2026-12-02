@@ -9,10 +9,8 @@ use std::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{
-    AuthError,
-    client::{Provider, read_json},
-};
+use myko_auth::AuthError;
+use myko_auth_client::{Provider, read_json};
 
 /// The email domains whose users a deployment admits.
 ///
@@ -101,7 +99,7 @@ const MAX_CACHED: usize = 4096;
 /// `UserInfo` answers keyed by the SHA-256 of the access token, kept until the
 /// token expires. Outages are never cached.
 #[derive(Clone)]
-pub(super) struct UserInfoCache {
+pub struct UserInfoCache {
     provider: Option<Provider>,
     domains: Option<EmailDomains>,
     cache: Arc<Mutex<HashMap<[u8; 32], Cached>>>,
@@ -113,7 +111,7 @@ struct Cached {
 }
 
 impl UserInfoCache {
-    pub(super) fn new(provider: Option<Provider>, domains: Option<EmailDomains>) -> Self {
+    pub fn new(provider: Option<Provider>, domains: Option<EmailDomains>) -> Self {
         Self {
             provider,
             domains,
@@ -121,22 +119,22 @@ impl UserInfoCache {
         }
     }
 
-    pub(super) const fn admits_by_email(&self) -> bool {
+    pub const fn admits_by_email(&self) -> bool {
         self.domains.is_some()
     }
 
-    pub(super) fn with_domains(&self, domains: Option<EmailDomains>) -> Self {
+    pub fn with_domains(&self, domains: Option<EmailDomains>) -> Self {
         Self::new(self.provider.clone(), domains)
     }
 
-    pub(super) fn with_http(mut self, http: reqwest::Client) -> Self {
+    pub fn with_http(mut self, http: reqwest::Client) -> Self {
         self.provider = self.provider.map(|provider| provider.with_http(http));
         self
     }
 
     /// The `UserInfo` document of the token's user, which must name `subject`
     /// and, with domains configured, pass [`EmailDomains::admit`].
-    pub(super) async fn get(
+    pub async fn get(
         &self,
         http: &reqwest::Client,
         token: &str,
@@ -181,10 +179,8 @@ impl UserInfoCache {
     ) -> Result<Arc<Value>, AuthError> {
         let provider = self.provider.as_ref().ok_or(AuthError::Unavailable)?;
         let endpoint = provider
-            .endpoints()
+            .userinfo_uri()
             .await?
-            .userinfo
-            .clone()
             .ok_or(AuthError::Unavailable)?;
         let response = http
             .get(endpoint)

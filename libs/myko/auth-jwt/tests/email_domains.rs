@@ -1,13 +1,13 @@
-#![cfg(all(feature = "jwt", not(target_arch = "wasm32")))]
 #![allow(clippy::panic_in_result_fn)]
 
+#[path = "../../auth-client/tests/support/mod.rs"]
 mod support;
 
 use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, Credentials, PrincipalKind, Timeouts,
-    client::{Provider, TargetResource},
-    jwt::{EmailDomains, JwtAuthenticator},
 };
+use myko_auth_client::{Provider, TargetResource};
+use myko_auth_jwt::{EmailDomains, JwtAuthenticator};
 use serde_json::{Value, json};
 use support::{FakeAs, Reply, Result, set, sign};
 
@@ -25,10 +25,11 @@ async fn authenticate(
 }
 
 fn verifier(server: &FakeAs, domains: &[&str]) -> Result<JwtAuthenticator> {
-    Ok(Provider::new(&server.issuer, Timeouts::default())?
-        .with_target(TargetResource::Audience(API.into()))
-        .verifier()?
-        .with_email_domains(EmailDomains::new(domains)?))
+    Ok(JwtAuthenticator::for_provider(
+        &Provider::new(&server.issuer, Timeouts::default())?
+            .with_target(TargetResource::Audience(API.into())),
+    )?
+    .with_email_domains(EmailDomains::new(domains)?))
 }
 
 fn user_token(server: &FakeAs, subject: &str) -> Result<String> {
@@ -171,9 +172,10 @@ async fn service_principals_are_not_asked_for_userinfo() -> Result {
 #[tokio::test]
 async fn without_domains_users_are_admitted_without_userinfo() -> Result {
     let server = FakeAs::start().await?;
-    let verifier = Provider::new(&server.issuer, Timeouts::default())?
-        .with_target(TargetResource::Audience(API.into()))
-        .verifier()?;
+    let verifier = JwtAuthenticator::for_provider(
+        &Provider::new(&server.issuer, Timeouts::default())?
+            .with_target(TargetResource::Audience(API.into())),
+    )?;
     authenticate(&verifier, &user_token(&server, "user-1")?).await?;
     assert!(server.requests("/userinfo").is_empty());
     Ok(())

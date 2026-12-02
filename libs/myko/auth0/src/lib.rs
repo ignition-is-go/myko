@@ -1,31 +1,29 @@
 //! Auth0 verifies identity. The consuming app supplies local authorization.
 //!
 //! Auth0 is a standard OAuth 2.0 and OIDC provider, so token acquisition and
-//! verification live in `myko-auth`: build a [`myko_auth::client::Provider`]
+//! verification live in `myko-auth-client` and `myko-auth-jwt`: build a
+//! [`myko_auth_client::Provider`]
 //! for the tenant's issuer with [`TargetResource::Audience`] set to the API
 //! identifier. This crate keeps Auth0's hosted login methods in [`login`] and
 //! deprecated aliases of the earlier Auth0-specific types.
 //!
-//! [`TargetResource::Audience`]: myko_auth::client::TargetResource::Audience
+//! [`TargetResource::Audience`]: myko_auth_client::TargetResource::Audience
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use jsonwebtoken::jwk::JwkSet;
-use myko_auth::{
-    AuthError, AuthenticatedIdentity, Authenticator, Credentials, Timeouts, jwt::JwtAuthenticator,
-};
+use myko_auth::{AuthError, AuthenticatedIdentity, Authenticator, Credentials, Timeouts};
+use myko_auth_jwt::JwtAuthenticator;
 use serde_json::Value;
 
-#[cfg(feature = "client-credentials")]
 mod machine;
-#[cfg(feature = "client-credentials")]
 #[allow(deprecated)]
 pub use machine::Auth0ClientCredentials;
 
 pub mod login;
 
 #[cfg(test)]
-#[path = "../../auth/tests/support/mod.rs"]
+#[path = "../../auth-client/tests/support/mod.rs"]
 mod support;
 
 /// The limits the deprecated types have always used.
@@ -56,13 +54,13 @@ fn tenant_issuer(issuer: &str, audience: &str) -> Result<reqwest::Url, AuthError
 /// Verifies RS256 API access tokens using cached Auth0 signing keys.
 #[deprecated(
     since = "7.2.0",
-    note = "use `myko_auth::jwt::JwtAuthenticator`, from `Provider::verifier` or `JwtAuthenticator::with_jwks_uri`"
+    note = "use `myko_auth_jwt::JwtAuthenticator`, from `JwtAuthenticator::for_provider` or `JwtAuthenticator::with_jwks_uri`"
 )]
 #[derive(Clone)]
 pub struct Auth0Authenticator(JwtAuthenticator);
 
 /// General RS256/OIDC verification using an explicitly trusted JWKS endpoint.
-#[deprecated(since = "7.2.0", note = "use `myko_auth::jwt::JwtAuthenticator`")]
+#[deprecated(since = "7.2.0", note = "use `myko_auth_jwt::JwtAuthenticator`")]
 #[allow(deprecated)]
 pub type JwtVerifier = Auth0Authenticator;
 

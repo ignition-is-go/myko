@@ -3,10 +3,10 @@ use std::{fmt, sync::Arc, time::Instant};
 use futures::{future::BoxFuture, lock::Mutex};
 use oauth2::{AuthType, ClientId, ClientSecret, Scope, basic::BasicClient};
 
-use super::{
+use crate::{
     CachedToken, ClientAuth, Provider, ServiceAccount, TargetResource, bearer, cache_entry,
 };
-use crate::{AuthError, CredentialProvider, Credentials};
+use myko_auth::{AuthError, CredentialProvider, Credentials};
 
 /// Obtains access tokens with the OAuth 2.0 client credentials grant (RFC 6749 §4.4).
 ///

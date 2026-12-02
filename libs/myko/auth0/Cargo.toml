@@ -12,7 +12,9 @@ workspace = true
 tasks = ["check", "build", "test", "lint", "publish"]
 
 [dependencies]
-myko-auth = { workspace = true, features = ["jwt"] }
+myko-auth.workspace = true
+myko-auth-client.workspace = true
+myko-auth-jwt.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,5 +28,7 @@ url = "2"
 
 [features]
 default = []
+# Deprecated: kept because 7.1 declared it. It gates nothing;
+# `Auth0ClientCredentials` is always available.
 client-credentials = []
 ci = ["client-credentials"]

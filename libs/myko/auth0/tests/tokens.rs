@@ -195,7 +195,6 @@ async fn tokens_for_an_api_can_have_multiple_audiences() -> Result {
 }
 
 #[test]
-#[cfg_attr(not(feature = "client-credentials"), allow(clippy::unnecessary_wraps))]
 fn invalid_issuer_configuration_and_debug_secrets_are_rejected() -> Result {
     for issuer in [
         "http://tenant.example/",
@@ -214,16 +213,13 @@ fn invalid_issuer_configuration_and_debug_secrets_are_rejected() -> Result {
         bearer: Some("sensitive-token".to_owned()),
     };
     assert!(!format!("{credentials:?}").contains("sensitive-token"));
-    #[cfg(feature = "client-credentials")]
-    {
-        let credentials = myko_auth0::Auth0ClientCredentials::new(
-            "https://tenant.example/",
-            "myko-api",
-            "client-1".to_owned(),
-            "sensitive-secret".to_owned(),
-        )?;
-        assert!(!format!("{credentials:?}").contains("sensitive-secret"));
-    }
+    let credentials = myko_auth0::Auth0ClientCredentials::new(
+        "https://tenant.example/",
+        "myko-api",
+        "client-1".to_owned(),
+        "sensitive-secret".to_owned(),
+    )?;
+    assert!(!format!("{credentials:?}").contains("sensitive-secret"));
     Ok(())
 }
 

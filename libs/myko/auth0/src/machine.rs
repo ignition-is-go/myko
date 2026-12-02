@@ -2,9 +2,9 @@
 use std::fmt;
 
 use futures::future::BoxFuture;
-use myko_auth::{
-    AuthError, CredentialProvider, Credentials,
-    client::{ClientAuth, ClientCredentials, Provider, Secret, ServiceAccount, TargetResource},
+use myko_auth::{AuthError, CredentialProvider, Credentials};
+use myko_auth_client::{
+    ClientAuth, ClientCredentials, Provider, Secret, ServiceAccount, TargetResource,
 };
 
 use crate::{LEGACY_TIMEOUTS, tenant_issuer};
@@ -15,7 +15,7 @@ use crate::{LEGACY_TIMEOUTS, tenant_issuer};
 /// before expiry. The client secret is sent only to the tenant's token endpoint.
 #[deprecated(
     since = "7.2.0",
-    note = "use `myko_auth::client::Provider::new(issuer, timeouts)?.with_target(TargetResource::Audience(api)).client_credentials(account).with_client_auth(ClientAuth::Post)`"
+    note = "use `myko_auth_client::Provider::new(issuer, timeouts)?.with_target(TargetResource::Audience(api)).client_credentials(account).with_client_auth(ClientAuth::Post)`"
 )]
 #[derive(Clone)]
 pub struct Auth0ClientCredentials {

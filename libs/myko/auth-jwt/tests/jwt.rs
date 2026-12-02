@@ -1,12 +1,13 @@
-#![cfg(all(feature = "jwt", not(target_arch = "wasm32")))]
 #![allow(clippy::panic_in_result_fn)]
 
+#[path = "../../auth-client/tests/support/mod.rs"]
 mod support;
 
 use myko_auth::{
     AuthError, Authenticator, CredentialProvider, Credentials, PrincipalKind, Timeouts,
-    client::{Provider, Secret, ServiceAccount, TargetResource},
 };
+use myko_auth_client::{Provider, Secret, ServiceAccount, TargetResource};
+use myko_auth_jwt::JwtAuthenticator;
 use serde_json::json;
 use support::{FakeAs, Reply, Result, set, sign};
 
@@ -37,7 +38,7 @@ async fn a_service_token_from_the_provider_verifies_as_that_service() -> Result 
         .bearer
         .ok_or("bearer")?;
 
-    let identity = authenticate(&provider.verifier()?, token).await?;
+    let identity = authenticate(&JwtAuthenticator::for_provider(&provider)?, token).await?;
     assert_eq!(identity.principal.issuer, server.issuer);
     assert_eq!(identity.principal.subject, "machine-1");
     assert_eq!(identity.principal.kind, PrincipalKind::Service);
@@ -54,9 +55,10 @@ async fn a_service_token_from_the_provider_verifies_as_that_service() -> Result 
 #[tokio::test]
 async fn service_principals_are_recognised_by_rfc_9068_and_auth0_conventions() -> Result {
     let server = FakeAs::start().await?;
-    let verifier = Provider::new(&server.issuer, Timeouts::default())?
-        .with_target(TargetResource::Resource("myko-api".into()))
-        .verifier()?;
+    let verifier = JwtAuthenticator::for_provider(
+        &Provider::new(&server.issuer, Timeouts::default())?
+            .with_target(TargetResource::Resource("myko-api".into())),
+    )?;
     let cases = [
         (json!({"sub": "svc", "azp": "svc"}), PrincipalKind::Service),
         (
@@ -95,9 +97,10 @@ async fn service_principals_are_recognised_by_rfc_9068_and_auth0_conventions() -
 #[tokio::test]
 async fn tokens_for_another_audience_or_issuer_are_rejected() -> Result {
     let server = FakeAs::start().await?;
-    let verifier = Provider::new(&server.issuer, Timeouts::default())?
-        .with_target(TargetResource::Audience("myko-api".into()))
-        .verifier()?;
+    let verifier = JwtAuthenticator::for_provider(
+        &Provider::new(&server.issuer, Timeouts::default())?
+            .with_target(TargetResource::Audience("myko-api".into())),
+    )?;
     let other_audience = server.claims("other-api", "user")?;
     let mut other_issuer = server.claims("myko-api", "user")?;
     set(
@@ -119,6 +122,9 @@ async fn tokens_for_another_audience_or_issuer_are_rejected() -> Result {
 #[test]
 fn a_verifier_needs_a_target_api() -> Result {
     let provider = Provider::new("https://issuer.example/", Timeouts::default())?;
-    assert!(matches!(provider.verifier(), Err(AuthError::Unavailable)));
+    assert!(matches!(
+        JwtAuthenticator::for_provider(&provider),
+        Err(AuthError::Unavailable)
+    ));
     Ok(())
 }

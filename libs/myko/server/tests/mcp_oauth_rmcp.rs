@@ -16,9 +16,9 @@ use futures_util::future::BoxFuture;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest as MykoRequest,
-    Authorizer, Credentials, MykoAuthProvider, OAuthResource, Timeouts, jwt::JwtAuthenticator,
-    oauth::pkce_challenge,
+    Authorizer, Credentials, MykoAuthProvider, OAuthResource, Timeouts, oauth::pkce_challenge,
 };
+use myko_auth_jwt::JwtAuthenticator;
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
 use rmcp::{
     ServiceExt,
@@ -192,7 +192,7 @@ impl FakeAs {
             }
             ("GET", "/jwks") => Ok(Reply::json(
                 200,
-                &serde_json::from_str(include_str!("../../auth/tests/fixtures/jwks.json"))?,
+                &serde_json::from_str(include_str!("../../auth-client/tests/fixtures/jwks.json"))?,
             )),
             ("POST", "/register") => Self::register(&mut state, body),
             ("GET", "/authorize") => self.authorize(&mut state, params),
@@ -297,7 +297,9 @@ impl FakeAs {
                 "iat": now,
                 "exp": now.saturating_add(300),
             }),
-            &EncodingKey::from_rsa_pem(include_bytes!("../../auth/tests/fixtures/test-key.pem"))?,
+            &EncodingKey::from_rsa_pem(include_bytes!(
+                "../../auth-client/tests/fixtures/test-key.pem"
+            ))?,
         )?;
         Ok(Reply::json(
             200,
