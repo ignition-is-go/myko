@@ -9,7 +9,7 @@
 //! A verifier accepts an RS256 token only when its issuer, audience, expiry
 //! and signature check out. The audience is the API the server protects,
 //! the same value clients ask for with `myko_auth_client::TargetResource`.
-//! Signing keys come from the `jwks_uri` of the issuer's OpenID Connect
+//! Signing keys come from the `jwks_uri` of the issuer's `OpenID Connect`
 //! discovery document and are cached. ID tokens are never accepted as API
 //! credentials. A token from a client acting for itself (RFC 9068, or Auth0's
 //! `gty: client-credentials` and `{client id}@clients` subject) becomes a

@@ -9,7 +9,7 @@
 //! asks them for a fresh token before each connection.
 //!
 //! Everything starts from a [`Provider`], which names the authorization
-//! server by its issuer. The provider reads the issuer's OpenID Connect
+//! server by its issuer. The provider reads the issuer's `OpenID Connect`
 //! discovery document once, on first use, and every flow built from it shares
 //! that discovery and one HTTP client. [`Provider::for_resource`] instead
 //! starts from the server the token is for, and reads that server's RFC 9728
