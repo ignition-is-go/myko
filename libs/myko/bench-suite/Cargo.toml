@@ -1,6 +1,6 @@
 [package]
 name = "myko-bench-suite"
-version = "7.1.0"
+version = "7.2.0"
 edition = "2024"
 description = "Level-2 benchmark, stress and regression suite for myko"
 license = "MIT OR Apache-2.0"

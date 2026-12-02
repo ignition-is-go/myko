@@ -1,6 +1,6 @@
 [package]
 name = "myko-leptos"
-version = "7.1.0"
+version = "7.2.0"
 description = "Myko client for leptos"
 license = "AGPL-3.0-or-later"
 edition.workspace = true

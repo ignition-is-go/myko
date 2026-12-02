@@ -1,6 +1,6 @@
 [package]
 name = "myko-gpui"
-version = "7.1.0"
+version = "7.2.0"
 description = "Myko client bridge for GPUI, native and web"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/ignition-is-go/myko"
