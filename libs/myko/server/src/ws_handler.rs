@@ -14,7 +14,6 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use hyphae::SelectExt;
 use myko::{
     WS_MAX_FRAME_SIZE_BYTES, WS_MAX_MESSAGE_SIZE_BYTES,
     client::MykoProtocol,
@@ -213,12 +212,6 @@ impl DropLogger {
             last_log_ms: std::sync::atomic::AtomicU64::new(0),
             overload_tx,
             diagnostics: None,
-        }
-    }
-
-    fn subscription_ready(&self, tx: &str) {
-        if let Some(diagnostics) = &self.diagnostics {
-            diagnostics.ready(tx);
         }
     }
 
@@ -1863,10 +1856,10 @@ impl WsHandler {
 
     #[allow(
         clippy::too_many_lines,
-        reason = "a query subscription's routing, build and fallback read in one place"
+        reason = "a query subscription's routing and build read in one place"
     )]
     fn handle_query_request<W: WsWriter>(
-        session: &mut ClientSession<W>,
+        session: &ClientSession<W>,
         ctx: &MykoServerContext,
         message_context: &MessageContext<'_>,
         wrapped: WrappedQuery,
@@ -1887,6 +1880,17 @@ impl WsHandler {
             );
             return;
         }
+        let Some(query_data) = ctx.handler_registry.query(&query_id) else {
+            let refused = MykoMessage::QueryError(myko::wire::QueryError::new(
+                &*tx_id,
+                &*query_id,
+                format!("No registered handler for query: {query_id}"),
+            ));
+            if let Err(error) = message_context.priority_tx.try_send(refused) {
+                message_context.drop_logger.on_drop("QueryError", &error);
+            }
+            return;
+        };
         if let Ok(mut map) = message_context.query_ids_by_tx.lock() {
             map.insert(tx_id.clone(), query_id.clone());
         }
@@ -1911,10 +1915,8 @@ impl WsHandler {
                     .placements
                     .follow_across(ctx, &parts, opening, resend);
                 Self::open_query_across(
-                    session,
-                    ctx,
                     message_context,
-                    &wrapped,
+                    (&wrapped, query_data.parse, query_data.cell_factory),
                     (&tx_id, &request),
                     parts,
                 );
@@ -1934,89 +1936,81 @@ impl WsHandler {
                 return;
             }
         };
-        if let Some(query_data) = ctx.handler_registry.query(&query_id) {
-            match (query_data.parse)(wrapped.query.clone()) {
-                Ok(query) => {
-                    let registry = ctx.registry.clone();
-                    let factory = query_data.cell_factory;
-                    let window_factory = query_data.window_cell_factory;
-                    let window = wrapped.window;
-                    let sender = message_context.subscribe_tx.clone();
-                    message_context.subscription_builds.spawn(
-                        "query-subscription",
-                        tx_id.clone(),
-                        sender,
-                        move || {
-                            if let (Some(window_factory), Some(initial_window)) =
-                                (window_factory, window.clone())
-                            {
-                                match ctx.in_domain(|| {
-                                    window_factory(
-                                        query.clone(),
-                                        registry.clone(),
-                                        request.clone(),
-                                        ctx.clone(),
-                                        initial_window,
-                                    )
-                                }) {
-                                    Ok(Some(source)) => {
-                                        return Some(Ok(SubscriptionReady::WindowedQuery {
-                                            tx_id,
-                                            query_id,
-                                            source,
-                                        }));
-                                    }
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        tracing::error!(
-                                            "Failed to create pushed query window for {}: {}",
-                                            query_id,
-                                            error
-                                        );
-                                        return None;
-                                    }
+        match (query_data.parse)(wrapped.query.clone()) {
+            Ok(query) => {
+                let registry = ctx.registry.clone();
+                let factory = query_data.cell_factory;
+                let window_factory = query_data.window_cell_factory;
+                let window = wrapped.window;
+                let sender = message_context.subscribe_tx.clone();
+                message_context.subscription_builds.spawn(
+                    "query-subscription",
+                    tx_id.clone(),
+                    sender,
+                    move || {
+                        if let (Some(window_factory), Some(initial_window)) =
+                            (window_factory, window.clone())
+                        {
+                            match ctx.in_domain(|| {
+                                window_factory(
+                                    query.clone(),
+                                    registry.clone(),
+                                    request.clone(),
+                                    ctx.clone(),
+                                    initial_window,
+                                )
+                            }) {
+                                Ok(Some(source)) => {
+                                    return Some(Ok(SubscriptionReady::WindowedQuery {
+                                        tx_id,
+                                        query_id,
+                                        source,
+                                    }));
                                 }
-                            }
-                            let built = ctx
-                                .checked(|| factory(query, registry, request, Some(ctx.clone())))
-                                .map_err(|error| error.to_string())
-                                .and_then(|built| built);
-                            match built {
-                                Ok(cellmap) => Some(Ok(SubscriptionReady::Query {
-                                    tx_id,
-                                    query_id,
-                                    cellmap: cellmap.into(),
-                                    window,
-                                })),
+                                Ok(None) => {}
                                 Err(error) => {
                                     tracing::error!(
-                                        "Failed to create query cell for {}: {}",
+                                        "Failed to create pushed query window for {}: {}",
                                         query_id,
                                         error
                                     );
-                                    Some(Err(MykoMessage::QueryError(myko::wire::QueryError::new(
-                                        tx_id.to_string(),
-                                        query_id.to_string(),
-                                        error,
-                                    ))))
+                                    return None;
                                 }
                             }
-                        },
-                    );
-                }
-                Err(error) => tracing::error!(
-                    "Failed to parse query {}: {} | payload: {}",
-                    query_id,
-                    error,
-                    serde_json::to_string(&wrapped.query).unwrap_or_default()
-                ),
+                        }
+                        let built = ctx
+                            .checked(|| factory(query, registry, request, Some(ctx.clone())))
+                            .map_err(|error| error.to_string())
+                            .and_then(|built| built);
+                        match built {
+                            Ok(cellmap) => Some(Ok(SubscriptionReady::Query {
+                                tx_id,
+                                query_id,
+                                cellmap: cellmap.into(),
+                                window,
+                            })),
+                            Err(error) => {
+                                tracing::error!(
+                                    "Failed to create query cell for {}: {}",
+                                    query_id,
+                                    error
+                                );
+                                Some(Err(MykoMessage::QueryError(myko::wire::QueryError::new(
+                                    tx_id.to_string(),
+                                    query_id.to_string(),
+                                    error,
+                                ))))
+                            }
+                        }
+                    },
+                );
             }
-        } else {
-            let store = (*ctx.registry.get_or_create(&wrapped.query_item_type)).clone();
-            let cellmap = ctx.in_domain(|| hyphae::MapQuery::materialize(store.select(|_| true)));
-            message_context.drop_logger.subscription_ready(&tx_id);
-            message_context.subscription_builds.cancel(&tx_id);
-            session.subscribe_query(tx_id, query_id, cellmap, wrapped.window);
+            Err(error) => tracing::error!(
+                "Failed to parse query {}: {} | payload: {}",
+                query_id,
+                error,
+                serde_json::to_string(&wrapped.query).unwrap_or_default()
+            ),
         }
     }
 
@@ -2027,37 +2021,20 @@ impl WsHandler {
     ///
     /// Its window is applied to the merged rows by the session. A window
     /// pushed down to one context's source would page one partition's rows.
-    fn open_query_across<W: WsWriter>(
-        session: &mut ClientSession<W>,
-        root: &MykoServerContext,
+    fn open_query_across(
         message_context: &MessageContext<'_>,
-        wrapped: &WrappedQuery,
+        (wrapped, parse, factory): (
+            &WrappedQuery,
+            myko::query::QueryParseFn,
+            myko::query::QueryCellFactory,
+        ),
         (tx_id, request): (&Arc<str>, &Arc<RequestContext>),
         parts: Vec<MykoServerContext>,
     ) {
         let tx_id = Arc::clone(tx_id);
         let query_id = wrapped.query_id.clone();
         let window = wrapped.window.clone();
-        let Some(query_data) = root.handler_registry.query(&query_id) else {
-            let rows = parts
-                .iter()
-                .map(|part| {
-                    let store = (*part.registry.get_or_create(&wrapped.query_item_type)).clone();
-                    part.in_domain(|| hyphae::MapQuery::materialize(store.select(|_| true)))
-                        .into()
-                })
-                .collect();
-            message_context.drop_logger.subscription_ready(&tx_id);
-            message_context.subscription_builds.cancel(&tx_id);
-            session.subscribe_query(
-                tx_id,
-                query_id,
-                myko::view::ErasedViewMap::merged(rows),
-                window,
-            );
-            return;
-        };
-        let query = match (query_data.parse)(wrapped.query.clone()) {
+        let query = match parse(wrapped.query.clone()) {
             Ok(query) => query,
             Err(error) => {
                 tracing::error!(
@@ -2069,7 +2046,6 @@ impl WsHandler {
                 return;
             }
         };
-        let factory = query_data.cell_factory;
         let request = Arc::clone(request);
         message_context.subscription_builds.spawn(
             "merged-query-subscription",
@@ -3164,126 +3140,6 @@ mod tests {
             install_test_subscription(session, ready);
         }
         Some(tx)
-    }
-
-    #[derive(Clone, Default)]
-    struct RecordingSubscriptionWriter(Arc<Mutex<Vec<MykoMessage>>>);
-
-    impl WsWriter for RecordingSubscriptionWriter {
-        fn send(&self, message: MykoMessage) {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(message);
-        }
-        fn send_serialized_command(
-            &self,
-            _tx: Arc<str>,
-            _command_id: String,
-            _payload: EncodedCommandMessage,
-        ) {
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn synchronous_query_fallback_retires_pending_factory() {
-        use myko::{
-            entities::server::{GetAllServers, Server},
-            wire::wrap_query,
-        };
-
-        let tx: Arc<str> = "fallback-replacement".into();
-        let builds = SubscriptionBuilds::default();
-        let (sender, mut completed) = mpsc::unbounded_channel();
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let captured = Arc::new(());
-        let released = Arc::downgrade(&captured);
-        let old_tx = tx.clone();
-        builds.spawn("test-fallback", tx.clone(), sender, move || {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-            drop(captured);
-            Some(Ok(SubscriptionReady::Query {
-                tx_id: old_tx,
-                query_id: "old-query".into(),
-                cellmap: myko::view::ErasedViewMap::merged(Vec::new()),
-                window: None,
-            }))
-        });
-        assert!(started_rx.await.is_ok());
-        let server = crate::MykoServer::builder().build();
-        let context = Arc::new(server.ctx());
-        let writer = RecordingSubscriptionWriter::default();
-        let mut session = ClientSession::new("test".into(), writer.clone());
-        let query = wrap_query(tx.clone(), &GetAllServers {});
-        assert!(query.is_ok());
-        if let Ok(mut query) = query {
-            query.query_id = "unregistered-fallback-query".into();
-            assert!(context.handler_registry.query(&query.query_id).is_none());
-            with_subscription_context(&builds, |messages| {
-                WsHandler::handle_query_request(&mut session, &context, messages, query);
-            });
-        }
-        assert!(session.has_subscription(&tx));
-        // NOTE(ts): at least one, not exactly one. The server writes its own
-        // `Server` row on its own schedule, which this query also reports.
-        assert!(
-            !writer
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_empty(),
-            "the synchronous fallback sent no initial response"
-        );
-        assert!(release_tx.send(()).is_ok());
-        let result = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await;
-        assert!(matches!(result, Ok(None)));
-        assert!(released.upgrade().is_none());
-        assert!(
-            context
-                .set(&Server {
-                    id: "fallback-server".into(),
-                    version: "test".into(),
-                    address: "127.0.0.1".into(),
-                    port: 1,
-                    started_at: String::new(),
-                })
-                .is_ok()
-        );
-        // NOTE(ts): wait for the update itself, not for a message count. The
-        // tick queue is process-wide, so when another test is mid-drain this
-        // `set` settles on that test's thread after it returns here, and the
-        // server writes its own `Server` row on its own schedule.
-        let carries_update = |message: &MykoMessage| {
-            serde_json::to_string(message).is_ok_and(|json| json.contains("fallback-server"))
-        };
-        let delivered = tokio::time::timeout(Duration::from_secs(5), async {
-            while !writer
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .any(carries_update)
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(
-            delivered.is_ok(),
-            "the live update never reached the client"
-        );
-        let messages = writer
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert!(
-            messages
-                .iter()
-                .all(|message| matches!(message, MykoMessage::QueryResponse(_)))
-        );
-        drop(messages);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
