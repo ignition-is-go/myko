@@ -549,7 +549,12 @@ not start login during discovery. This preserves the configured anonymous policy
 for the ordinary Myko WebSocket gateway.
 The router exposes RFC 9728 protected-resource metadata at both the root well-known
 URI and its resource-path variant. A 401 challenge points to that metadata and
-advertises configured scopes. Metadata retrieval itself requires no credential.
+advertises configured scopes. A 401 body is JSON with `error` and
+`error_description`, sent with `Cache-Control: no-store`. An app whose clients
+cannot follow the challenge, such as an agent with no browser, can add fields to
+it with `OAuthResource::with_unauthenticated_hint`, for example instructions for
+another way to obtain a token. Those fields never replace `error` or
+`error_description`, and 403 and 503 bodies never carry them. Metadata retrieval itself requires no credential.
 HTTPS is required except for explicit loopback HTTP development endpoints.
 
 The authenticator must accept OAuth access tokens for the advertised resource,

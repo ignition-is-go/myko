@@ -1,6 +1,6 @@
 //! Host-configured OAuth protected-resource discovery for MCP HTTP clients.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
@@ -36,6 +36,7 @@ pub struct OAuthResource {
     required_scopes: Vec<String>,
     metadata_url: String,
     metadata_path: String,
+    unauthenticated_hint: Map<String, Value>,
 }
 fn endpoint(value: &str) -> Result<Url, AuthError> {
     let url = Url::parse(value).map_err(|_| AuthError::Unavailable)?;
@@ -87,6 +88,7 @@ impl OAuthResource {
             required_scopes: Vec::new(),
             metadata_url: url.into(),
             metadata_path,
+            unauthenticated_hint: Map::new(),
         })
     }
     /// Advertise `scopes` in the metadata and the `401` challenge. Clients
@@ -107,6 +109,24 @@ impl OAuthResource {
     pub fn with_required_scopes(mut self, scopes: Vec<String>) -> Result<Self, AuthError> {
         self.required_scopes = scopes;
         self.validated()
+    }
+
+    /// Add `hint` to the JSON body of every `401` the MCP endpoint returns,
+    /// beside `error` and `error_description`, which it cannot replace. Use it
+    /// to tell clients that cannot follow the challenge, such as agents with
+    /// no browser, how else to obtain a token. `403` and `503` bodies never
+    /// carry it.
+    #[must_use]
+    pub fn with_unauthenticated_hint(mut self, hint: Map<String, Value>) -> Self {
+        self.unauthenticated_hint = hint;
+        self
+    }
+
+    /// Fields added to `401` bodies; see
+    /// [`with_unauthenticated_hint`](Self::with_unauthenticated_hint).
+    #[must_use]
+    pub const fn unauthenticated_hint(&self) -> &Map<String, Value> {
+        &self.unauthenticated_hint
     }
 
     fn validated(self) -> Result<Self, AuthError> {
