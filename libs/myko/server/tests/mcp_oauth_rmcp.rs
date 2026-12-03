@@ -689,3 +689,53 @@ async fn rmcp_steps_up_when_its_token_lacks_a_required_scope() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn unauthenticated_mcp_responses_carry_the_configured_hint() -> TestResult {
+    let fake = FakeAs::start(Registration::Dynamic).await?;
+    let mut hint = serde_json::Map::new();
+    hint.insert(
+        "device_authorization".into(),
+        json!({"url": "https://login.example/device"}),
+    );
+    hint.insert("error".into(), json!("overridden"));
+    let served = serve_myko(&fake, |resource| {
+        Ok(resource.with_unauthenticated_hint(hint))
+    })
+    .await?;
+
+    let denied = reqwest::Client::new()
+        .post(&served.mcp_url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "connection_status", "arguments": {}}}))
+        .send()
+        .await?;
+    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let header = |name: &str| {
+        denied
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        header("www-authenticate"),
+        Some(format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+            served.origin
+        ))
+    );
+    assert_eq!(header("cache-control").as_deref(), Some("no-store"));
+    let body: Value = denied.json().await?;
+    assert_eq!(
+        body.get("error"),
+        Some(&json!("authentication_required")),
+        "the hint cannot replace the error"
+    );
+    assert_eq!(
+        body.pointer("/device_authorization/url"),
+        Some(&json!("https://login.example/device"))
+    );
+    Ok(())
+}

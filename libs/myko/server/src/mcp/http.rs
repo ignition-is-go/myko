@@ -152,12 +152,17 @@ async fn write_auth_error(
         .mcp_oauth()
         .map_or_else(|| "Bearer".to_string(), myko_auth::OAuthResource::challenge);
     let mut headers = vec![("Content-Type", "application/json")];
+    let mut body = serde_json::Map::new();
     if status == 401 {
         headers.push(("WWW-Authenticate", &challenge));
+        headers.push(("Cache-Control", "no-store"));
+        if let Some(oauth) = provider.mcp_oauth() {
+            body.clone_from(oauth.unauthenticated_hint());
+        }
     }
-    let body = serde_json::to_vec(&serde_json::json!({
-        "error": code, "error_description": error.to_string()
-    }))?;
+    body.insert("error".into(), code.into());
+    body.insert("error_description".into(), error.to_string().into());
+    let body = serde_json::to_vec(&body)?;
     write_full(&mut stream, status, reason, &headers, &body).await?;
     shutdown_cleanly(stream).await;
     Ok(())
