@@ -1229,6 +1229,15 @@ impl MykoServerContext {
         self.peer_clients.len()
     }
 
+    /// Whether `entity_type` resolves to a persister that survives a restart.
+    /// A type with no persister at all is not durable.
+    #[must_use]
+    pub fn persists_durably(&self, entity_type: &str) -> bool {
+        self.persisters
+            .resolve(entity_type)
+            .is_some_and(|persister| persister.durable())
+    }
+
     /// Get the live persist health counters from the default persister.
     #[must_use]
     pub fn persist_health(&self) -> Arc<PersistHealth> {

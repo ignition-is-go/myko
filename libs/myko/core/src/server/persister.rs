@@ -231,6 +231,12 @@ pub trait Persister: Send + Sync + 'static {
         Err("durable persistence acknowledgement is unsupported".into())
     }
 
+    /// Whether events written here survive a restart. Hosts use it to refuse
+    /// to keep state such as sign-in sessions on a backend that drops it.
+    fn durable(&self) -> bool {
+        true
+    }
+
     /// Startup healthcheck hook.
     ///
     /// Persisters can override this to fail server startup when dependencies
@@ -260,6 +266,10 @@ impl Persister for NullPersister {
     fn persist(&self, _event: MEvent) -> Result<(), PersistError> {
         Ok(())
     }
+
+    fn durable(&self) -> bool {
+        false
+    }
 }
 
 /// No-op persister that intentionally drops all events for selected entity types.
@@ -268,6 +278,10 @@ pub struct BlackholePersister;
 impl Persister for BlackholePersister {
     fn persist(&self, _event: MEvent) -> Result<(), PersistError> {
         Ok(())
+    }
+
+    fn durable(&self) -> bool {
+        false
     }
 }
 
