@@ -108,6 +108,15 @@ let server = myko_server::MykoServer::builder()
     .build();
 ```
 
+Authentication that keeps state in the server, such as sessions or profiles,
+implements `myko::server::MykoServerAuth` and is passed to `with_auth` instead.
+The builder applies its provider, then calls its `start` with the server
+context after replay, before the application's `after_init` and before the
+listener opens. An error from `start` stops startup. The guard `start` returns
+lives as long as the server, so the application has no install step to call.
+`start` can call `MykoServerContext::persists_durably` to refuse state that a
+`NullPersister` or `BlackholePersister` would drop at restart.
+
 An app that owns its listener uses `router::route_connection_with_auth`.
 Its `GatewayAccess::ReadOnly` ceiling applies even when the provider permits a mutation.
 Without a configured provider, existing trusted entry points retain their prior behavior.

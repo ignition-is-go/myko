@@ -33,6 +33,18 @@ pub use commands::{
     UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
 };
 pub use error::{PermissionError, PermissionResult};
+
+/// The entity types that hold persisted permissions. A host keeps them on a
+/// durable persister, or grants are lost at restart.
+pub const ENTITY_TYPES: [&str; 7] = [
+    <PermissionAuthority as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionPrincipal as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionGroup as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionMembership as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionRole as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionRoleBinding as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionOverride as myko::item::Eventable>::ENTITY_NAME_STATIC,
+];
 pub use model::*;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use operator::{OperatorPrincipal, bootstrap, recover, replace_as_operator};

@@ -114,6 +114,7 @@ pub struct MykoServerBuilder {
     /// Defaults to a fresh empty map if not provided.
     peer_clients: Option<Arc<dashmap::DashMap<Arc<str>, Arc<MykoClient>>>>,
     after_init: Option<AfterInitCallback>,
+    auth_start: Option<Box<dyn MykoServerAuth>>,
     /// Optional MCP `ServerInfo`. Defaults to `ServerInfo::default()` if not
     /// set; binaries override this to advertise their own name / version /
     /// instructions on the `/myko/mcp` endpoint.
@@ -140,6 +141,16 @@ impl MykoServerBuilder {
         provider: impl Into<Option<Arc<myko_auth::MykoAuthProvider>>>,
     ) -> Self {
         self.auth_provider = provider.into();
+        self
+    }
+
+    /// Apply `auth`'s provider to every external transport and start `auth`
+    /// with the server; see [`MykoServerAuth`]. Replaces any provider set with
+    /// [`with_auth_provider`](Self::with_auth_provider).
+    #[must_use]
+    pub fn with_auth(mut self, auth: impl MykoServerAuth) -> Self {
+        self.auth_provider = auth.provider();
+        self.auth_start = Some(Box::new(auth));
         self
     }
 
@@ -314,6 +325,7 @@ impl MykoServerBuilder {
             peer_clients: self.peer_clients,
         });
         server.after_init = std::sync::Mutex::new(self.after_init);
+        server.auth_start = std::sync::Mutex::new(self.auth_start);
         server.server_info = server_info;
         server.auth_provider = self.auth_provider;
         server.websocket_path = self.websocket_path.unwrap_or(server.websocket_path);
@@ -366,6 +378,9 @@ pub struct MykoServer {
     peer_clients: Arc<dashmap::DashMap<Arc<str>, Arc<MykoClient>>>,
     /// Callback to run after init (catch-up + relations) but before WS loop
     after_init: std::sync::Mutex<Option<AfterInitCallback>>,
+    /// Authentication to start before `after_init`, then the guard it returned.
+    auth_start: std::sync::Mutex<Option<Box<dyn MykoServerAuth>>>,
+    auth_guard: std::sync::Mutex<Option<Box<dyn std::any::Any + Send + Sync>>>,
     /// MCP `ServerInfo` advertised on the `/myko/mcp` `initialize` response.
     /// Set via [`MykoServerBuilder::with_server_info`]; defaults to
     /// `ServerInfo::default()`.
@@ -509,6 +524,8 @@ impl MykoServer {
             peer_registry_instance: RwLock::new(None),
             peer_clients,
             after_init: std::sync::Mutex::new(None),
+            auth_start: std::sync::Mutex::new(None),
+            auth_guard: std::sync::Mutex::new(None),
             server_info: Arc::new(mcp::dispatch::ServerInfo::default()),
             websocket_path: std::env::var("MYKO_WS_PATH").unwrap_or_else(|_| "/myko".into()),
             mcp_path: std::env::var("MYKO_MCP_PATH").unwrap_or_else(|_| "/myko/mcp".into()),
@@ -911,6 +928,18 @@ impl MykoServer {
         // ever arrives) — stuck rather than cleanly failing. Binding late
         // means a connection attempt during startup gets a prompt
         // ECONNREFUSED instead, which every client/proxy already retries.
+        let auth = self
+            .auth_start
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(auth) = auth {
+            let guard = auth.start(self.ctx())?;
+            *self
+                .auth_guard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+        }
         let hook = self
             .after_init
             .lock()
