@@ -499,7 +499,12 @@ async fn live_permission_edits_stop_denied_data_but_keep_socket_and_other_subscr
         assert!(
             matches!(next_message(&mut socket).await?, MykoMessage::QueryResponse(response) if response.tx.as_ref() == "restricted")
         );
-        send(&mut socket, &live_query("unaffected", "OtherTasks"), binary).await?;
+        send(
+            &mut socket,
+            &live_query("unaffected", "GetAllDemoTasks"),
+            binary,
+        )
+        .await?;
         assert!(
             matches!(next_message(&mut socket).await?, MykoMessage::QueryResponse(response) if response.tx.as_ref() == "unaffected")
         );
@@ -722,6 +727,49 @@ async fn undeclared_entities_reject_raw_events_without_auth_and_with_permissive_
                 .downcast_ref::<InternalFixture>()
                 .is_some_and(|item| item.value == 1)
         }));
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unregistered_query_ids_cannot_list_an_entity_type() -> TestResult {
+    for authenticated in [false, true] {
+        let (_server, addr, task) = internal_fixture(authenticated).await?;
+        for binary in [false, true] {
+            let mut request = format!("ws://{addr}/myko").into_client_request()?;
+            if authenticated {
+                request
+                    .headers_mut()
+                    .insert("authorization", "Bearer user".parse()?);
+            }
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await?;
+            let query = |tx: &str, query_id: &str| {
+                MykoMessage::Query(WrappedQuery {
+                    query: serde_json::json!({"tx": tx}),
+                    query_id: query_id.into(),
+                    query_item_type: "InternalFixture".into(),
+                    window: None,
+                })
+            };
+            send(&mut socket, &query("probe", "Anything"), binary).await?;
+            let refused = next_message(&mut socket).await?;
+            assert!(
+                matches!(&refused, MykoMessage::QueryError(error) if error.tx == "probe" && error.query_id == "Anything"),
+                "unregistered query id was answered with {refused:?}"
+            );
+            send(
+                &mut socket,
+                &query("listed", "GetAllInternalFixtures"),
+                binary,
+            )
+            .await?;
+            assert!(
+                matches!(next_message(&mut socket).await?, MykoMessage::QueryResponse(response) if response.tx.as_ref() == "listed" && response.upserts.len() == 1),
+                "a registered query still lists its rows"
+            );
+            socket.close(None).await?;
+        }
         task.abort();
     }
     Ok(())
