@@ -4589,6 +4589,7 @@ dependencies = [
 [[package]]
 name = "hyphae"
 version = "4.0.1"
+source = "git+https://github.com/ignition-is-go/hyphae?rev=9c582fd501ff85640705c59007f4b1fdc9b7bf3c#9c582fd501ff85640705c59007f4b1fdc9b7bf3c"
 dependencies = [
  "anyhow",
  "arc-swap",

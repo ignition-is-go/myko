@@ -197,6 +197,6 @@ myko-server = { version = "7.0.0", path = "libs/myko/server" }
 myko = { path = "libs/myko/core" }
 # NOTE(ts): `scheduler::settle` and `scheduler::delivering`, which
 # `Node::settle` calls, are one commit past the published hyphae 4.0.1.
-# TODO(ts): local checkout. Remove this line once hyphae releases them, and
-# raise the hyphae requirement to that release.
-hyphae = { path = "../hyphae/hyphae" }
+# TODO(ts): pinned to the pushed commit. Remove this line once hyphae
+# releases them, and raise the hyphae requirement to that release.
+hyphae = { git = "https://github.com/ignition-is-go/hyphae", rev = "9c582fd501ff85640705c59007f4b1fdc9b7bf3c" }
