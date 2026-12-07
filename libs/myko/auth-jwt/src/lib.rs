@@ -518,4 +518,17 @@ impl Authenticator for JwtAuthenticator {
     ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
         Box::pin(self.verify(credentials))
     }
+
+    fn authenticate_for<'a>(
+        &'a self,
+        credentials: Credentials,
+        audience: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(async move {
+            if audience == self.audience {
+                return self.verify(credentials).await;
+            }
+            self.for_audience(audience)?.verify(credentials).await
+        })
+    }
 }

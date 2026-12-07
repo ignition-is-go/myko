@@ -298,8 +298,9 @@ pub(crate) async fn route_connection_with_paths_and_auth(
     }
 
     if head.method == "GET"
-        && let Some(resource) = provider.as_ref().and_then(|provider| provider.mcp_oauth())
-        && (path == resource.metadata_path() || path == "/.well-known/oauth-protected-resource")
+        && let Some(resource) = provider
+            .as_ref()
+            .and_then(|provider| provider.oauth_metadata_at(path))
     {
         let body = serde_json::to_vec(&resource.metadata())?;
         write_full(
@@ -393,8 +394,8 @@ pub(crate) async fn route_connection_with_paths_and_auth(
                                 .as_deref()
                                 .ok_or(AuthError::Unauthenticated)
                                 .and_then(|token| server.authenticate(token))
-                        } else if path == mcp_path && provider.mcp_oauth().is_some() {
-                            provider.authenticate(credentials).await
+                        } else if path == mcp_path && provider.protects_mcp() {
+                            provider.authenticate_mcp(credentials).await
                         } else {
                             provider.admit(credentials).await
                         }

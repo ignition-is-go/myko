@@ -27,6 +27,12 @@ pub fn pkce_challenge(verifier: &str) -> Result<String, AuthError> {
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())))
 }
 
+/// The MCP endpoint's path unless the server configures another.
+pub const DEFAULT_MCP_PATH: &str = "/myko/mcp";
+
+/// Where an origin's own protected-resource metadata is served (RFC 9728).
+pub const ROOT_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
+
 /// Discovery metadata only. The authenticator must validate resource-bound tokens.
 #[derive(Clone, Debug)]
 pub struct OAuthResource {
@@ -76,10 +82,7 @@ impl OAuthResource {
         for issuer in &authorization_servers {
             endpoint(issuer)?;
         }
-        let metadata_path = format!(
-            "/.well-known/oauth-protected-resource{}",
-            url.path().trim_end_matches('/')
-        );
+        let metadata_path = format!("{ROOT_METADATA_PATH}{}", url.path().trim_end_matches('/'));
         url.set_path(&metadata_path);
         Ok(Self {
             resource,
@@ -91,6 +94,26 @@ impl OAuthResource {
             unauthenticated_hint: Map::new(),
         })
     }
+    /// The same resource at `path` under this resource's URL, with the same
+    /// authorization servers, scopes and `401` hint.
+    /// # Errors
+    /// Rejects a `path` that does not start with `/` or does not form a valid
+    /// resource URL.
+    pub fn at_path(&self, path: &str) -> Result<Self, AuthError> {
+        if !path.starts_with('/') {
+            return Err(AuthError::Unavailable);
+        }
+        let mut at = Self::new(
+            format!("{}{path}", self.resource.trim_end_matches('/')),
+            self.authorization_servers.clone(),
+        )?;
+        at.scopes.clone_from(&self.scopes);
+        at.required_scopes.clone_from(&self.required_scopes);
+        at.unauthenticated_hint
+            .clone_from(&self.unauthenticated_hint);
+        Ok(at)
+    }
+
     /// Advertise `scopes` in the metadata and the `401` challenge. Clients
     /// request them; tokens without them are still admitted.
     /// # Errors

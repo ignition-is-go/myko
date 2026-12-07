@@ -124,13 +124,15 @@ async fn fixture_with(
     let runtime = server.clone();
     let mut provider = configure(MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy)))?;
     if oauth {
-        provider = provider.with_mcp_oauth(
+        #[allow(deprecated)]
+        let legacy = provider.with_mcp_oauth(
             myko_auth::OAuthResource::new(
                 format!("http://{addr}/myko/mcp"),
                 vec!["https://login.example/".into()],
             )?
             .with_scopes(vec!["mcp:use".into()])?,
         );
+        provider = legacy;
     }
     let provider = Arc::new(provider);
     let task = tokio::spawn(async move {

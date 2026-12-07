@@ -66,8 +66,8 @@
 //!     }
 //! }
 //!
-//! let mcp = OAuthResource::new(
-//!     "https://api.example.com/myko/mcp",
+//! let api = OAuthResource::new(
+//!     "https://api.example.com",
 //!     vec!["https://login.example.com/".into()],
 //! )?
 //! .with_required_scopes(vec!["openid".into(), "email".into()])?;
@@ -75,8 +75,12 @@
 //!     Arc::new(Sessions),
 //!     Arc::new(ServiceClients::allow(["asset-store"]).guard(ReadOnly)),
 //! )
-//! .with_mcp_oauth(mcp);
-//! assert!(provider.mcp_oauth().is_some());
+//! .with_oauth(api)
+//! .resolve_mcp_path("/myko/mcp")?;
+//! assert_eq!(
+//!     provider.mcp_oauth().map(OAuthResource::resource),
+//!     Some("https://api.example.com/myko/mcp")
+//! );
 //! # Ok::<(), AuthError>(())
 //! ```
 mod access;
@@ -213,6 +217,24 @@ pub trait Authenticator: Send + Sync + 'static {
         credentials: Credentials,
     ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>>;
 
+    /// Authenticate a request made to the protected resource `audience`. A
+    /// bearer token must have been issued for exactly that resource: its `aud`
+    /// claim names it. A server configured with
+    /// [`MykoAuthProvider::with_oauth`] calls this instead of
+    /// [`authenticate`](Self::authenticate).
+    ///
+    /// The default ignores `audience` and calls `authenticate`, which suits an
+    /// authenticator that checks one fixed audience. Override it when one
+    /// authenticator serves both the API and the MCP endpoint.
+    fn authenticate_for<'a>(
+        &'a self,
+        credentials: Credentials,
+        audience: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AuthError>> {
+        let _ = audience;
+        self.authenticate(credentials)
+    }
+
     /// Recheck local credential authority for an admitted identity.
     ///
     /// Stateless authenticators can rely on the session's expiry checks. Stateful
@@ -297,6 +319,7 @@ pub struct MykoAuthProvider {
     anonymous_access: bool,
     live_permissions: bool,
     mcp_oauth: Option<OAuthResource>,
+    api_oauth: Option<OAuthResource>,
     oauth_server: Option<Arc<oauth::OAuthServer>>,
     public_documents: BTreeMap<String, Value>,
 }
@@ -329,6 +352,7 @@ impl MykoAuthProvider {
             anonymous_access: false,
             live_permissions: false,
             mcp_oauth: None,
+            api_oauth: None,
             oauth_server: None,
             public_documents: BTreeMap::new(),
         }
@@ -378,6 +402,10 @@ impl MykoAuthProvider {
     }
     /// Require authenticated MCP admission and advertise its OAuth resource.
     /// Anonymous Myko WebSocket operations retain their configured policy.
+    #[deprecated(
+        note = "use with_oauth: it serves the API and the MCP endpoint as separate protected resources and \
+                checks each token's audience against the endpoint it was presented to"
+    )]
     #[must_use]
     pub fn with_mcp_oauth(mut self, resource: OAuthResource) -> Self {
         self.mcp_oauth = Some(resource);
@@ -388,6 +416,65 @@ impl MykoAuthProvider {
     #[must_use]
     pub const fn mcp_oauth(&self) -> Option<&OAuthResource> {
         self.mcp_oauth.as_ref()
+    }
+
+    /// Whether the MCP endpoint requires a bearer token.
+    #[must_use]
+    pub const fn protects_mcp(&self) -> bool {
+        self.mcp_oauth.is_some() || self.api_oauth.is_some()
+    }
+
+    /// The preferred way to accept OAuth bearer tokens. `api` describes the
+    /// server's public URL, with no trailing slash, such as
+    /// `https://myko.example.com` or `http://localhost:5155`. Its scopes and
+    /// `401` hint apply to both resources.
+    ///
+    /// The server derives the MCP endpoint's resource, `<public URL><MCP path>`,
+    /// and serves each resource's RFC 9728 metadata at its own well-known path.
+    /// Every bearer token is checked with
+    /// [`Authenticator::authenticate_for`] against the resource it was
+    /// presented to: the MCP endpoint's for MCP requests, the API's for the
+    /// WebSocket. So MCP clients sign in for the MCP endpoint, and its tokens
+    /// open nothing else.
+    #[must_use]
+    pub fn with_oauth(mut self, api: OAuthResource) -> Self {
+        self.mcp_oauth = api.at_path(oauth::DEFAULT_MCP_PATH).ok();
+        self.api_oauth = Some(api);
+        self.oauth_server = None;
+        self
+    }
+
+    /// Derive the MCP endpoint's resource from [`with_oauth`](Self::with_oauth)
+    /// for the server's MCP `path`. [`with_oauth`](Self::with_oauth) derives it
+    /// for [`DEFAULT_MCP_PATH`](oauth::DEFAULT_MCP_PATH); a Myko server built
+    /// with another MCP path calls this.
+    /// # Errors
+    /// Rejects a `path` that does not form a valid resource URL.
+    pub fn resolve_mcp_path(mut self, path: &str) -> Result<Self, AuthError> {
+        if let Some(api) = &self.api_oauth {
+            self.mcp_oauth = Some(api.at_path(path)?);
+        }
+        Ok(self)
+    }
+
+    #[must_use]
+    pub const fn api_oauth(&self) -> Option<&OAuthResource> {
+        self.api_oauth.as_ref()
+    }
+
+    /// The protected-resource metadata served at the well-known `path`, if any.
+    #[must_use]
+    pub fn oauth_metadata_at(&self, path: &str) -> Option<&OAuthResource> {
+        let at = |resource: &&OAuthResource| resource.metadata_path() == path;
+        self.mcp_oauth
+            .as_ref()
+            .filter(at)
+            .or_else(|| self.api_oauth.as_ref().filter(at))
+            .or_else(|| {
+                (self.api_oauth.is_none() && path == oauth::ROOT_METADATA_PATH)
+                    .then_some(self.mcp_oauth.as_ref())
+                    .flatten()
+            })
     }
 
     /// Enable the framework OAuth handoff to a host-owned login/consent UI.
@@ -555,9 +642,35 @@ impl MykoAuthProvider {
         self.authenticate(credentials).await
     }
 
+    /// [`authenticate`](Self::authenticate) a request to the MCP endpoint.
+    /// With [`with_oauth`](Self::with_oauth), tokens must be issued for the MCP
+    /// endpoint's resource.
+    /// # Errors
+    /// Returns an error when credentials are invalid, expired, or verification is unavailable.
+    pub async fn authenticate_mcp(
+        &self,
+        credentials: Credentials,
+    ) -> Result<AuthSession, AuthError> {
+        let audience = match (&self.api_oauth, &self.mcp_oauth) {
+            (Some(_), None) => return Err(AuthError::Unavailable),
+            (Some(_), Some(mcp)) => Some(mcp.resource()),
+            (None, _) => None,
+        };
+        self.authenticate_with(audience, credentials).await
+    }
+
     /// # Errors
     /// Returns an error when credentials are invalid, expired, or verification is unavailable.
     pub async fn authenticate(&self, credentials: Credentials) -> Result<AuthSession, AuthError> {
+        let audience = self.api_oauth.as_ref().map(OAuthResource::resource);
+        self.authenticate_with(audience, credentials).await
+    }
+
+    async fn authenticate_with(
+        &self,
+        audience: Option<&str>,
+        credentials: Credentials,
+    ) -> Result<AuthSession, AuthError> {
         if let Some(token) = credentials
             .bearer
             .as_deref()
@@ -569,7 +682,14 @@ impl MykoAuthProvider {
                 .ok_or(AuthError::Unauthenticated)?
                 .authenticate(token);
         }
-        let identity = self.authenticator.authenticate(credentials).await?;
+        let identity = match audience {
+            Some(audience) => {
+                self.authenticator
+                    .authenticate_for(credentials, audience)
+                    .await?
+            }
+            None => self.authenticator.authenticate(credentials).await?,
+        };
         let session = AuthSession::from_identity(
             identity,
             self.session_authorizer(),
