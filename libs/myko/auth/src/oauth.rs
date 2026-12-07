@@ -94,8 +94,10 @@ impl OAuthResource {
             unauthenticated_hint: Map::new(),
         })
     }
-    /// The same resource at `path` under this resource's URL, with the same
-    /// authorization servers, scopes and `401` hint.
+    /// The resource served at `path` on this resource's origin, with the same
+    /// authorization servers, scopes and `401` hint. `path` replaces any path
+    /// this resource has, because a server serves each endpoint at an absolute
+    /// path on its origin.
     /// # Errors
     /// Rejects a `path` that does not start with `/` or does not form a valid
     /// resource URL.
@@ -103,8 +105,12 @@ impl OAuthResource {
         if !path.starts_with('/') {
             return Err(AuthError::Unavailable);
         }
+        let origin = Url::parse(&self.resource)
+            .map_err(|_| AuthError::Unavailable)?
+            .origin()
+            .ascii_serialization();
         let mut at = Self::new(
-            format!("{}{path}", self.resource.trim_end_matches('/')),
+            format!("{origin}{path}"),
             self.authorization_servers.clone(),
         )?;
         at.scopes.clone_from(&self.scopes);
@@ -309,5 +315,24 @@ mod tests {
         assert!(required.admits_scopes(&["email".into(), "mcp:use".into(), "x".into()]));
         assert!(!required.admits_scopes(&["mcp:use".into()]));
         Ok(())
+    }
+
+    #[test]
+    fn at_path_replaces_the_resource_path_on_the_same_origin() {
+        let servers = vec!["https://login.example/".to_owned()];
+        for resource in [
+            "https://api.example",
+            "https://api.example/myko/mcp",
+            "https://api.example/other",
+        ] {
+            let derived = OAuthResource::new(resource, servers.clone())
+                .and_then(|api| api.at_path("/myko/mcp"))
+                .map(|mcp| mcp.resource().to_owned());
+            assert_eq!(
+                derived.as_deref(),
+                Ok("https://api.example/myko/mcp"),
+                "{resource}"
+            );
+        }
     }
 }
