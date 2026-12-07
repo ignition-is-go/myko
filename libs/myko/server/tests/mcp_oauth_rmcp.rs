@@ -393,6 +393,20 @@ impl Authenticator for Recording {
             Ok(identity)
         })
     }
+
+    fn authenticate_for<'a>(
+        &'a self,
+        credentials: Credentials,
+        audience: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(async move {
+            let identity = self.jwt.authenticate_for(credentials, audience).await?;
+            if let Ok(mut admitted) = self.admitted.lock() {
+                admitted.push(identity.principal.subject.clone());
+            }
+            Ok(identity)
+        })
+    }
 }
 struct AllowAll;
 impl Authorizer for AllowAll {
@@ -421,11 +435,33 @@ impl Drop for Served {
     }
 }
 
-/// A myko server whose MCP endpoint is protected by `resource`, built for the
+/// A myko server whose MCP endpoint uses the deprecated
+/// [`MykoAuthProvider::with_mcp_oauth`] with `resource`, built for the
 /// server's origin and `fake`'s issuer.
 async fn serve_myko(
     fake: &FakeAs,
     resource: impl FnOnce(OAuthResource) -> Result<OAuthResource, AuthError>,
+) -> TestResult<Served> {
+    #[allow(deprecated)]
+    serve_with(fake, |provider, origin| {
+        Ok(provider.with_mcp_oauth(resource(origin)?))
+    })
+    .await
+}
+
+/// A myko server configured the preferred way: [`MykoAuthProvider::with_oauth`]
+/// for its origin. Connections are routed directly, without a server builder,
+/// so the MCP resource comes from `with_oauth`'s own default derivation.
+async fn serve_myko_with_oauth(fake: &FakeAs) -> TestResult<Served> {
+    serve_with(fake, |provider, origin| {
+        Ok(provider.with_oauth(origin.with_scopes(vec![SCOPE.into()])?))
+    })
+    .await
+}
+
+async fn serve_with(
+    fake: &FakeAs,
+    configure: impl FnOnce(MykoAuthProvider, OAuthResource) -> Result<MykoAuthProvider, AuthError>,
 ) -> TestResult<Served> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let origin = format!("http://{}", listener.local_addr()?);
@@ -436,19 +472,16 @@ async fn serve_myko(
         &format!("{}jwks", fake.issuer),
         Timeouts::default(),
     )?;
-    let provider = Arc::new(
+    let provider = Arc::new(configure(
         MykoAuthProvider::new(
             Arc::new(Recording {
                 jwt,
                 admitted: admitted.clone(),
             }),
             Arc::new(AllowAll),
-        )
-        .with_mcp_oauth(resource(OAuthResource::new(
-            origin.clone(),
-            vec![fake.issuer.clone()],
-        )?)?),
-    );
+        ),
+        OAuthResource::new(origin.clone(), vec![fake.issuer.clone()])?,
+    )?);
     let server = Arc::new(MykoServer::builder().build());
     let accept = tokio::spawn(async move {
         while let Ok((stream, peer)) = listener.accept().await {
@@ -736,6 +769,97 @@ async fn unauthenticated_mcp_responses_carry_the_configured_hint() -> TestResult
     assert_eq!(
         body.pointer("/device_authorization/url"),
         Some(&json!("https://login.example/device"))
+    );
+    Ok(())
+}
+
+/// A token from `fake`'s issuer for `audience`, as if issued for another resource.
+fn token_for(fake: &FakeAs, audience: &str) -> TestResult<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("fixture-key".into());
+    Ok(encode(
+        &header,
+        &json!({
+            "iss": fake.issuer,
+            "aud": audience,
+            "sub": SUBJECT,
+            "scope": SCOPE,
+            "iat": now,
+            "exp": now.saturating_add(300),
+        }),
+        &EncodingKey::from_rsa_pem(include_bytes!(
+            "../../auth-client/tests/fixtures/test-key.pem"
+        ))?,
+    )?)
+}
+
+async fn metadata(url: &str) -> TestResult<Value> {
+    Ok(reqwest::get(url).await?.error_for_status()?.json().await?)
+}
+
+#[tokio::test]
+async fn with_oauth_makes_the_mcp_endpoint_its_own_protected_resource() -> TestResult {
+    let fake = FakeAs::start(Registration::Dynamic).await?;
+    let served = serve_myko_with_oauth(&fake).await?;
+    let api = served.origin.clone();
+    let mcp = format!("{api}/myko/mcp");
+
+    let challenge = anonymous_challenge(&served.mcp_url).await?;
+    assert_eq!(
+        challenge,
+        format!(
+            "Bearer resource_metadata=\"{api}/.well-known/oauth-protected-resource/myko/mcp\", scope=\"{SCOPE}\""
+        ),
+        "the MCP challenge names the MCP endpoint's own metadata"
+    );
+    assert_eq!(
+        metadata(&format!(
+            "{api}/.well-known/oauth-protected-resource/myko/mcp"
+        ))
+        .await?
+        .get("resource"),
+        Some(&json!(mcp))
+    );
+    assert_eq!(
+        metadata(&format!("{api}/.well-known/oauth-protected-resource"))
+            .await?
+            .get("resource"),
+        Some(&json!(api)),
+        "the root metadata keeps describing the API, which service clients read"
+    );
+
+    let client = authorize(&served.mcp_url, &challenge, Registration::Dynamic).await?;
+    for request in fake
+        .requests("/authorize")
+        .iter()
+        .chain(&fake.requests("/token"))
+    {
+        assert_eq!(
+            request.get("resource"),
+            Some(&mcp),
+            "RFC 8707 resource is the MCP endpoint"
+        );
+    }
+    let agent = ().serve(transport(&client, &served.mcp_url)).await?;
+    let status = agent
+        .call_tool(CallToolRequestParams::new("connection_status"))
+        .await?;
+    assert_ne!(status.is_error, Some(true), "{status:?}");
+    agent.cancel().await?;
+
+    let api_token = token_for(&fake, &api)?;
+    let refused = reqwest::Client::new()
+        .post(&served.mcp_url)
+        .bearer_auth(api_token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await?;
+    assert_eq!(
+        refused.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "a token issued for the API does not open the MCP endpoint"
     );
     Ok(())
 }

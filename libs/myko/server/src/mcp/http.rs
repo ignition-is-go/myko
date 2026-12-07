@@ -88,8 +88,8 @@ async fn authenticate_post(
                     .as_deref()
                     .ok_or(AuthError::Unauthenticated)
                     .and_then(|token| server.authenticate(token))
-            } else if provider.mcp_oauth().is_some() {
-                provider.authenticate(credentials).await
+            } else if provider.protects_mcp() {
+                provider.authenticate_mcp(credentials).await
             } else {
                 provider.admit(credentials).await
             }

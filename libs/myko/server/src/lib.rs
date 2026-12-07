@@ -327,9 +327,15 @@ impl MykoServerBuilder {
         server.after_init = std::sync::Mutex::new(self.after_init);
         server.auth_start = std::sync::Mutex::new(self.auth_start);
         server.server_info = server_info;
-        server.auth_provider = self.auth_provider;
         server.websocket_path = self.websocket_path.unwrap_or(server.websocket_path);
         server.mcp_path = self.mcp_path.unwrap_or(server.mcp_path);
+        // NOTE(ts): an invalid MCP path leaves the MCP resource underived; startup validation reports it.
+        server.auth_provider = self.auth_provider.map(|provider| {
+            (*provider)
+                .clone()
+                .resolve_mcp_path(&server.mcp_path)
+                .map_or(provider, Arc::new)
+        });
         if let Some(provider) = self.history_replay {
             server.history_replay = Some(provider);
         }
@@ -528,7 +534,8 @@ impl MykoServer {
             auth_guard: std::sync::Mutex::new(None),
             server_info: Arc::new(mcp::dispatch::ServerInfo::default()),
             websocket_path: std::env::var("MYKO_WS_PATH").unwrap_or_else(|_| "/myko".into()),
-            mcp_path: std::env::var("MYKO_MCP_PATH").unwrap_or_else(|_| "/myko/mcp".into()),
+            mcp_path: std::env::var("MYKO_MCP_PATH")
+                .unwrap_or_else(|_| myko_auth::oauth::DEFAULT_MCP_PATH.into()),
             saga_event_tx,
             saga_event_rx: std::sync::Mutex::new(Some(saga_event_rx)),
             saga_tasks: std::sync::Mutex::new(Vec::new()),
@@ -1045,6 +1052,15 @@ impl MykoServer {
             ));
         }
         if let Some(provider) = &self.auth_provider {
+            if provider.api_oauth().is_some() && provider.mcp_oauth().is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "cannot derive the MCP OAuth resource for the MCP path {:?}",
+                        self.mcp_path
+                    ),
+                ));
+            }
             let prefix = self.websocket_path.trim_end_matches('/');
             for name in provider.public_document_paths() {
                 let path = format!("{prefix}/{name}");
