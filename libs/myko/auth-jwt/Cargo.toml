@@ -1,6 +1,6 @@
 [package]
 name = "myko-auth-jwt"
-version = "7.5.1"
+version = "7.5.2"
 edition = "2024"
 description = "Verification of JWT access tokens from an external authorization server for Myko"
 license = "AGPL-3.0-or-later"
