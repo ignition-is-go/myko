@@ -196,29 +196,41 @@ impl PermissionAuthenticator {
         self
     }
 }
+impl PermissionAuthenticator {
+    /// Check liveness of an identity `inner` produced, then reconcile it.
+    fn admit(&self, identity: AuthenticatedIdentity) -> Result<AuthenticatedIdentity, AuthError> {
+        if identity.expires_at <= std::time::SystemTime::now() {
+            return Err(AuthError::Expired);
+        }
+        self.inner.validate_identity(&identity)?;
+        if let Some(email) = &self.admin_email {
+            self.permissions
+                .ensure_admin_email(email, &identity)
+                .map_err(|_| AuthError::Unavailable)?;
+        }
+        if self.discover_users {
+            self.permissions
+                .register_identity(&identity)
+                .map_err(|_| AuthError::Unavailable)?;
+        }
+        Ok(identity)
+    }
+}
 impl Authenticator for PermissionAuthenticator {
     fn authenticate(
         &self,
         credentials: Credentials,
     ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + '_>> {
-        Box::pin(async move {
-            let identity = self.inner.authenticate(credentials).await?;
-            if identity.expires_at <= std::time::SystemTime::now() {
-                return Err(AuthError::Expired);
-            }
-            self.inner.validate_identity(&identity)?;
-            if let Some(email) = &self.admin_email {
-                self.permissions
-                    .ensure_admin_email(email, &identity)
-                    .map_err(|_| AuthError::Unavailable)?;
-            }
-            if self.discover_users {
-                self.permissions
-                    .register_identity(&identity)
-                    .map_err(|_| AuthError::Unavailable)?;
-            }
-            Ok(identity)
-        })
+        Box::pin(async move { self.admit(self.inner.authenticate(credentials).await?) })
+    }
+    fn authenticate_for<'a>(
+        &'a self,
+        credentials: Credentials,
+        audience: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + 'a>> {
+        Box::pin(
+            async move { self.admit(self.inner.authenticate_for(credentials, audience).await?) },
+        )
     }
     fn validate_identity(&self, identity: &AuthenticatedIdentity) -> Result<(), AuthError> {
         self.inner.validate_identity(identity)
