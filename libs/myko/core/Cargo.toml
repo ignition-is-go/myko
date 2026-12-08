@@ -166,3 +166,6 @@ required-features = ["codegen-ts"]
 [[bin]]
 name = "docgen"
 required-features = ["codegen-ts"]
+
+[package.metadata.skills]
+forward = ["hyphae"]
