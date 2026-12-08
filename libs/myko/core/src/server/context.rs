@@ -1866,6 +1866,13 @@ impl MykoServerContext {
         let mut run: [Vec<Arc<dyn AnyItem>>; 2] = Default::default();
         let mut keys_in_run: HashSet<(&'static str, Arc<str>), ahash::RandomState> =
             HashSet::with_hasher(ahash::RandomState::new());
+        // The value each key touched so far in this batch ends at: the last
+        // accepted SET, or `None` after a DEL.
+        let mut pending: HashMap<
+            (&'static str, Arc<str>),
+            Option<Arc<dyn AnyItem>>,
+            ahash::RandomState,
+        > = HashMap::with_hasher(ahash::RandomState::new());
         let mut applied = 0usize;
 
         for (change, item) in events {
@@ -1873,10 +1880,25 @@ impl MykoServerContext {
             // is not persisted and runs no relationships or re-routes. An
             // executor repeating its instance row several times a second
             // otherwise costs a full write each time.
-            if change == MEventType::SET && self.stores_equal(&item) {
+            //
+            // "Unchanged" is judged against what the row will hold once the
+            // events ahead of this one in the batch have applied, not against
+            // the store alone: `SET b` after `SET a` is a change even when the
+            // store still holds `b`, and dropping it would leave the row at `a`.
+            let key = (item.entity_type(), item.id());
+            let unchanged = change == MEventType::SET
+                && match pending.get(&key) {
+                    Some(Some(ahead)) => ahead.equals(item.as_ref()),
+                    Some(None) => false,
+                    None => self.stores_equal(&item),
+                };
+            if unchanged {
                 continue;
             }
-            let key = (item.entity_type(), item.id());
+            pending.insert(
+                key.clone(),
+                (change == MEventType::SET).then(|| item.clone()),
+            );
             if !keys_in_run.insert(key.clone()) {
                 keys_in_run.clear();
                 runs.push(std::mem::take(&mut run));
@@ -5224,6 +5246,70 @@ mod tests {
             initial + 1,
             "a changed row is still written"
         );
+    }
+
+    #[test]
+    fn apply_event_batch_judges_unchanged_against_earlier_events_of_the_batch() {
+        fn event(value: i32, change_type: MEventType) -> MEvent {
+            MEvent {
+                item: json!({ "id": "row", "value": value }),
+                change_type,
+                item_type: "ImmediateTestItem".into(),
+                created_at: "2026-03-12T00:00:00Z".into(),
+                tx: "tx-toggle".into(),
+                source_id: Some("test".into()),
+            }
+        }
+        fn stored(ctx: &MykoServerContext) -> Option<i32> {
+            ctx.registry
+                .get_or_create("ImmediateTestItem")
+                .get(&Arc::<str>::from("row"))
+                .materialize()
+                .get()
+                .as_ref()
+                .as_ref()
+                .and_then(|item| {
+                    item.as_any()
+                        .downcast_ref::<ImmediateTestItem>()
+                        .map(|typed| typed.value)
+                })
+        }
+        let _serial = scheduler_test_serial();
+        let ctx = make_ctx();
+        assert_eq!(
+            ctx.apply_event_batch(vec![event(1, MEventType::SET)]).ok(),
+            Some(1)
+        );
+
+        let applied = ctx
+            .apply_event_batch(vec![event(2, MEventType::SET), event(1, MEventType::SET)])
+            .ok();
+        assert_eq!(
+            applied,
+            Some(2),
+            "the return to the stored value is a change"
+        );
+        assert_eq!(stored(&ctx), Some(1), "the row ends at the last value sent");
+
+        let applied = ctx
+            .apply_event_batch(vec![event(1, MEventType::DEL), event(1, MEventType::SET)])
+            .ok();
+        assert_eq!(
+            applied,
+            Some(2),
+            "a SET after a DEL in the batch restores the row"
+        );
+        assert_eq!(stored(&ctx), Some(1));
+
+        let applied = ctx
+            .apply_event_batch(vec![event(3, MEventType::SET), event(3, MEventType::SET)])
+            .ok();
+        assert_eq!(
+            applied,
+            Some(1),
+            "a repeat of the value just sent still writes nothing"
+        );
+        assert_eq!(stored(&ctx), Some(3));
     }
 
     #[test]
