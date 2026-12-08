@@ -259,3 +259,63 @@ fn concurrent_matching_sign_ins_share_one_admin_role() -> PermissionResult<()> {
     assert_eq!(stored.document.bindings.len(), 2);
     Ok(())
 }
+
+/// Admits only tokens checked for `audience`, as a JWT verifier does.
+struct AudienceAuthenticator {
+    user: AuthenticatedIdentity,
+    audience: &'static str,
+}
+impl Authenticator for AudienceAuthenticator {
+    fn authenticate(
+        &self,
+        _: Credentials,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + '_>> {
+        Box::pin(async { Err(AuthError::Unauthenticated) })
+    }
+    fn authenticate_for<'a>(
+        &'a self,
+        _: Credentials,
+        audience: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthenticatedIdentity, AuthError>> + Send + 'a>> {
+        Box::pin(async move {
+            if audience == self.audience {
+                Ok(self.user.clone())
+            } else {
+                Err(AuthError::Unauthenticated)
+            }
+        })
+    }
+    fn validate_identity(&self, _: &AuthenticatedIdentity) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn authenticator_passes_the_audience_through_and_still_reconciles_admins()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    const MCP: &str = "https://api.example/myko/mcp";
+    let storage = Arc::new(MemoryPermissionStorage::new());
+    let permissions = Permissions::new(storage.clone(), crate::CredentialScopeMode::LocalGrants);
+    let server = myko_server::MykoServer::builder().build();
+    permissions.attach(Arc::new(server.ctx()))?;
+    let authenticator = PermissionAuthenticator::new(
+        Arc::new(AudienceAuthenticator {
+            user: identity("owner"),
+            audience: MCP,
+        }),
+        permissions.clone(),
+    )
+    .with_admin_email(AdminEmail::new("owner@example.com")?);
+    assert!(matches!(
+        authenticator
+            .authenticate_for(Credentials::default(), "https://api.example")
+            .await,
+        Err(AuthError::Unauthenticated)
+    ));
+    assert!(storage.load()?.is_none());
+    authenticator
+        .authenticate_for(Credentials::default(), MCP)
+        .await?;
+    assert!(permissions.snapshot()?.is_some());
+    Ok(())
+}
