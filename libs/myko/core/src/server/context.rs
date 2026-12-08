@@ -1868,11 +1868,8 @@ impl MykoServerContext {
             HashSet::with_hasher(ahash::RandomState::new());
         // The value each key touched so far in this batch ends at: the last
         // accepted SET, or `None` after a DEL.
-        let mut pending: HashMap<
-            (&'static str, Arc<str>),
-            Option<Arc<dyn AnyItem>>,
-            ahash::RandomState,
-        > = HashMap::with_hasher(ahash::RandomState::new());
+        let mut pending: HashMap<_, Option<Arc<dyn AnyItem>>, _> =
+            HashMap::with_hasher(ahash::RandomState::new());
         let mut applied = 0usize;
 
         for (change, item) in events {
