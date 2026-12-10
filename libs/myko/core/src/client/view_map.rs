@@ -35,6 +35,26 @@ impl<T: hyphae::CellValue> ViewMapWatch<T> {
         &self.error
     }
 
+    /// Ask the server for a fresh initial response on the current connection.
+    ///
+    /// `ready` turns false at once and true again when the new snapshot
+    /// replaces the map. Every handle sharing this view observes it. While
+    /// disconnected this only marks the watch unready; the next connection
+    /// resubscribes as usual.
+    ///
+    /// # Errors
+    /// Returns an error if the subscription or client is gone, or sending fails.
+    pub fn resubscribe(&self) -> Result<(), String> {
+        use hyphae::Gettable as _;
+        let sampling = self
+            .sampling
+            .as_ref()
+            .ok_or("view subscription is unavailable")?;
+        let client = sampling.client()?;
+        let status = client.connection_status().get();
+        sampling.restart(&status)
+    }
+
     /// Update delivery cadence for every handle sharing this view subscription.
     /// The latest rate is retained across reconnects. None restores immediate delivery.
     ///
@@ -112,28 +132,29 @@ impl MykoClient {
         let tx = view.tx.clone();
         let map: CellMap<Arc<str>, Arc<V::Item>> = CellMap::new();
         let map_weak = map.downgrade();
-        let ready = Cell::<bool, CellMutable>::new(false);
-        let ready_weak = ready.downgrade();
-        let ready_read = ready.clone().lock();
-
         let Ok(mut wrapped) = wrap_view(tx.clone(), &view.view) else {
             error!("Could not serialize view map request for {view_id}");
             return ViewMapWatch {
                 map: map.lock(),
-                ready: ready_read,
+                ready: Cell::new(false).lock(),
                 error: self.subscription_error(&tx),
                 sampling: None,
             };
         };
         wrapped.sample_rate = supplied.sample_rate;
+        let ready = Cell::<bool, CellMutable>::new(false);
+        let ready_read = ready.clone().lock();
+        let sequences = Arc::new(MapSequence::new());
         let sampling = Arc::new(ViewSamplingControl {
             request: std::sync::Mutex::new(wrapped),
             client: Arc::downgrade(&self.inner),
+            sequences: Arc::clone(&sequences),
+            ready: ready.downgrade(),
         });
 
         let tx_for_handler = tx.clone();
         let view_id_for_handler = view_id.clone();
-        let sequences = Arc::new(MapSequence::new());
+        let ready_weak = ready.downgrade();
         let sequences_for_handler = Arc::clone(&sequences);
         let handler: super::QueryHandler = Arc::new(move |response_value: Value| {
             let Some(map_writer) = map_weak.upgrade() else {
@@ -195,23 +216,13 @@ impl MykoClient {
         }
 
         let sampling_for_status = sampling.clone();
-        let ready_for_status = ready.downgrade();
-        let sequences_for_status = sequences;
         let status_cell = self.connection_status();
         let send_view_id = view_id;
         let status_guard = status_cell.subscribe(move |signal| {
             if let hyphae::Signal::Value(status) = signal {
-                sequences_for_status.reset_epoch();
-                if let Some(ready_writer) = ready_for_status.upgrade() {
-                    ready_writer.set(false);
-                }
-                if let ConnectionStatus::Connected(_) = &**status {
-                    match sampling_for_status.subscribe() {
-                        Ok(()) => debug!("Watching view map {send_view_id}"),
-                        Err(error) => error!("Could not send view: {error:?}"),
-                    }
-                } else {
-                    debug!("View map {send_view_id} disconnected");
+                match sampling_for_status.restart(status) {
+                    Ok(()) => debug!("View map {send_view_id} restarted on {status:?}"),
+                    Err(error) => error!("Could not send view: {error:?}"),
                 }
             }
         });
@@ -243,15 +254,35 @@ impl MykoClient {
 pub(super) struct ViewSamplingControl {
     request: std::sync::Mutex<crate::wire::WrappedView>,
     client: std::sync::Weak<super::MykoClientInner>,
+    sequences: Arc<MapSequence>,
+    ready: hyphae::WeakCell<bool, CellMutable>,
 }
 
 // Keep rate updates ordered with reconnect subscription frames through enqueue.
 #[allow(clippy::significant_drop_tightening)]
 impl ViewSamplingControl {
-    fn subscribe(&self) -> Result<(), String> {
-        let client = MykoClient {
+    fn client(&self) -> Result<MykoClient, String> {
+        Ok(MykoClient {
             inner: self.client.upgrade().ok_or("client has been dropped")?,
-        };
+        })
+    }
+
+    /// Discard the current epoch and, when connected, request a new seq-0.
+    /// Reconnects and explicit resubscribes share this one path.
+    fn restart(&self, status: &ConnectionStatus) -> Result<(), String> {
+        self.sequences.reset_epoch();
+        if let Some(ready) = self.ready.upgrade() {
+            ready.set(false);
+        }
+        if matches!(status, ConnectionStatus::Connected(_)) {
+            self.subscribe()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn subscribe(&self) -> Result<(), String> {
+        let client = self.client()?;
         let request = self
             .request
             .lock()
