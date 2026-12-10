@@ -2347,6 +2347,13 @@ impl WsHandler {
                 Self::handle_query_request(session, &ctx, message_context, wrapped);
             }
             MykoMessage::View(wrapped) => {
+                // A repeated View on an active tx asks for a fresh snapshot:
+                // replace the subscription so the client gets a new seq-0.
+                if let Some(tx) = wrapped.view.get("tx").and_then(|value| value.as_str())
+                    && session.has_subscription(&Arc::from(tx))
+                {
+                    Self::cancel_view(session, message_context, &tx.into());
+                }
                 Self::handle_view_request(session, ctx, message_context, wrapped);
             }
             message @ (MykoMessage::QueryCancel(_)
@@ -2436,6 +2443,25 @@ impl WsHandler {
         Some((built.tx, ready))
     }
 
+    fn cancel_view<W: WsWriter>(
+        session: &mut ClientSession<W>,
+        message_context: &MessageContext<'_>,
+        tx: &Arc<str>,
+    ) {
+        message_context.placements.forget(tx);
+        message_context.subscription_builds.cancel(tx);
+        let _ = message_context
+            .view_delivery_tx
+            .send(ViewDeliveryControl::Cancel(tx.clone()));
+        if let Ok(mut map) = message_context.view_ids_by_tx.lock() {
+            map.remove(tx);
+        }
+        if let Ok(mut map) = message_context.subscribe_started_by_tx.lock() {
+            map.remove(tx);
+        }
+        session.cancel(tx);
+    }
+
     fn handle_subscription_control<W: WsWriter>(
         session: &mut ClientSession<W>,
         message_context: &MessageContext<'_>,
@@ -2470,19 +2496,7 @@ impl WsHandler {
                 session.update_query_cursor_window(&Arc::from(tx), window);
             }
             MykoMessage::ViewCancel(CancelSubscription { tx }) => {
-                message_context.placements.forget(&tx);
-                message_context.subscription_builds.cancel(&tx);
-                let tx: Arc<str> = tx.into();
-                let _ = message_context
-                    .view_delivery_tx
-                    .send(ViewDeliveryControl::Cancel(tx.clone()));
-                if let Ok(mut map) = message_context.view_ids_by_tx.lock() {
-                    map.remove(&tx);
-                }
-                if let Ok(mut map) = message_context.subscribe_started_by_tx.lock() {
-                    map.remove(&tx);
-                }
-                session.cancel(&tx);
+                Self::cancel_view(session, message_context, &tx.into());
             }
             MykoMessage::ViewSampleRate(update) => {
                 let _ = message_context
