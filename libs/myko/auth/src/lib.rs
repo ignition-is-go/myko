@@ -84,7 +84,10 @@
 //! # Ok::<(), AuthError>(())
 //! ```
 mod access;
-pub use access::AuthenticatedAccess;
+pub use access::{
+    Access, AncestryPath, AuthenticatedAccess, Capability, CapabilityError, Content, ResourceRef,
+    RoleKey, SubjectRef, Verdict, Who,
+};
 pub mod client_events;
 pub mod identity;
 pub mod oauth;
