@@ -32,6 +32,7 @@ fn in_netns(test: &str) -> bool {
             test,
             "--exact",
             "--nocapture",
+            "--include-ignored",
             "--test-threads=1",
         ])
         .env(CHILD, "1")
@@ -132,6 +133,7 @@ async fn wait_for_clients(server: &MykoServer, want: usize, limit: Duration) -> 
 }
 
 #[tokio::test]
+#[ignore = "needs unprivileged user namespaces (unshare -rn), which CI runners deny; run with --ignored"]
 async fn a_blackholed_client_is_dropped_within_six_seconds() {
     if !in_netns("a_blackholed_client_is_dropped_within_six_seconds") {
         return;
@@ -154,6 +156,7 @@ async fn a_blackholed_client_is_dropped_within_six_seconds() {
 }
 
 #[tokio::test]
+#[ignore = "needs unprivileged user namespaces (unshare -rn), which CI runners deny; run with --ignored"]
 async fn a_client_behind_a_forwarding_proxy_that_dies_is_dropped() {
     if !in_netns("a_client_behind_a_forwarding_proxy_that_dies_is_dropped") {
         return;
