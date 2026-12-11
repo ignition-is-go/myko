@@ -233,11 +233,26 @@ pub trait GraphQuerying: ServerScoped {
 
 /// Full-text search over `#[searchable]` fields.
 pub trait Searching: ServerScoped {
-    /// Matching entity ids (up to `limit`), backed by the per-type search index.
+    /// Matching entity ids (up to `limit`), backed by the per-type search
+    /// index. Only rows the request may read are matched.
     fn search(&self, entity_type: &str, query: &str, limit: usize) -> Vec<Arc<str>> {
-        self.__server_ctx()
-            .search_index()
-            .search(entity_type, query, limit)
+        let ctx = self.__server_ctx();
+        let read = self.__request().read_access();
+        if read.filtering(entity_type).is_none() {
+            return ctx.search_index().search(entity_type, query, limit);
+        }
+        // Ranked best first, so the readable prefix is the readable top
+        // `limit`. A hit whose row is not in this context fails closed.
+        let rows = ctx.registry.as_ref();
+        ctx.search_index()
+            .search(entity_type, query, usize::MAX)
+            .into_iter()
+            .filter(|id| {
+                crate::relationship::RowLookup::row(rows, entity_type, id)
+                    .is_some_and(|row| crate::query::readable_row(row.as_ref(), &read, rows))
+            })
+            .take(limit)
+            .collect()
     }
 }
 

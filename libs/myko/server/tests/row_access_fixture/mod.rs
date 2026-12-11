@@ -42,6 +42,7 @@ pub mod scene {
         #[belongs_to(RlProject)]
         pub project_id: RlProjectId,
         #[myko_setter]
+        #[searchable]
         pub name: String,
     }
 }

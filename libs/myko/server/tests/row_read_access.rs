@@ -283,3 +283,42 @@ async fn a_caller_who_reads_every_row_shares_the_unrestricted_graph() -> TestRes
     assert_eq!(unrestricted.keys_snapshot().len(), 4);
     Ok(())
 }
+
+#[tokio::test]
+async fn search_matches_only_readable_rows_within_its_limit() -> TestResult {
+    let f = fixture().await?;
+    let mut alice = connect(&f, "alice").await?;
+    let mut bob = connect(&f, "bob").await?;
+    let found = |value: Value| -> BTreeSet<String> {
+        value
+            .get("ids")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_str().map(ToString::to_string))
+            .collect()
+    };
+    let alice_found = found(
+        report(
+            &mut alice,
+            "SearchRlScene",
+            json!({ "query": "1", "limit": 10 }),
+        )
+        .await?,
+    );
+    assert!(alice_found.contains("a1"), "{alice_found:?}");
+    assert!(!alice_found.contains("b1"), "{alice_found:?}");
+    // Bob's one readable match fills a limit of one, however it ranks.
+    assert_eq!(
+        found(
+            report(
+                &mut bob,
+                "SearchRlScene",
+                json!({ "query": "1", "limit": 1 })
+            )
+            .await?
+        ),
+        ids(&["b1"])
+    );
+    Ok(())
+}
