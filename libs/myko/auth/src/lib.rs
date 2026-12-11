@@ -87,6 +87,7 @@ mod access;
 pub use access::{
     Access, AccessPolicy, AncestryPath, AuthenticatedAccess, Capability, Content,
     ProtectionRegistration, ResourceRef, RoleKey, RowDenied, RowSide, SubjectRef, Who, fingerprint,
+    is_protected,
 };
 pub mod client_events;
 pub mod identity;

@@ -19,8 +19,8 @@ use myko::{
 };
 use myko_auth::{
     Access, AccessPolicy, AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer,
-    EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind, ScopeDecision,
-    ScopePolicy, ScopedAuthorizer,
+    EntityAction, EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind,
+    ScopeDecision, ScopePolicy, ScopedAuthorizer, is_protected,
 };
 use serde_json::Value;
 use std::{
@@ -680,11 +680,17 @@ impl ScopePolicy for Permissions {
         let decision = self.effective().map_or(ScopeDecision::Deny, |snapshot| {
             self.policy(snapshot).decision(identity, scope, request)
         });
-        // A row grant admits the operation on its type; every read it serves
-        // and every write it makes is then filtered row by row.
-        if decision == ScopeDecision::Unset
-            && AccessPolicy::access(self, identity).may_attempt(scope)
-        {
+        // Reads of a protected type are open to every signed-in caller: rows
+        // are filtered, so a caller without grants reads an empty result and
+        // losing the last grant reads as deletes, not a refusal. A write needs
+        // a grant somewhere to be attempted, and is checked row by row at commit.
+        let admitted = || match scope.action {
+            EntityAction::Read => is_protected(scope.entity_type),
+            EntityAction::Write | EntityAction::Delete => {
+                AccessPolicy::access(self, identity).may_attempt(scope)
+            }
+        };
+        if decision == ScopeDecision::Unset && identity.delegation.is_empty() && admitted() {
             ScopeDecision::Allow
         } else {
             decision

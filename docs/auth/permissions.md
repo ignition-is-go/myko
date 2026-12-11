@@ -284,10 +284,13 @@ Every signed-in caller holds the built-in `@everyone` role, including one with
 no principal record and no matching email rule. Delegated identities hold
 nothing. A grant to `@everyone` needs a role record with that id.
 
-A grant also admits the operation on its type: a caller whose only access to
-projects is a grant on project `a` may run `GetAllProjects`, and gets project
-`a` back. Every read is filtered and every write is checked row by row, so the
-grant reaches nothing else.
+Every signed-in caller may run the read operations (queries, views, reports)
+of a protected type, whatever their grants. The rows come back filtered: a
+caller whose only access to projects is a grant on project `a` runs
+`GetAllProjects` and gets project `a` back, and a caller with no grant gets an
+empty result. Delegated identities may not run them. A write or delete
+operation needs a type-level allow or a grant of that action on some row, and
+is then checked row by row at commit, so a grant reaches nothing else.
 
 Declare which rows can carry grants, and how rows reach them, on the item:
 
@@ -389,7 +392,8 @@ Open subscriptions are bound again to the caller's new access without the
 client subscribing again. A query or view sends deletes for rows the caller
 lost and upserts for rows it gained. A window recomputes its page and count,
 and a report recomputes its output. Responses from the earlier binding that
-are still queued are dropped. Each MCP read uses the access at the time of
+are still queued are dropped. Losing the last grant is no different: the
+subscription stays open and sends deletes, leaving an empty result. Each MCP read uses the access at the time of
 the call.
 
 ### Known limits

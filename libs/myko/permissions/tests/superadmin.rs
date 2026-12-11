@@ -554,7 +554,7 @@ fn the_last_superadmin_cannot_be_unbound_or_disabled() -> TestResult {
         &admin,
         vec![PermissionChange::DeleteRoleBinding(own_binding)],
     )?;
-    assert!(!may(&fixture, &admin, project_scope(EntityAction::Read)));
+    assert!(!may(&fixture, &admin, project_scope(EntityAction::Write)));
     Ok(())
 }
 
@@ -617,7 +617,6 @@ fn a_verified_email_domain_rule_grants_its_role_and_an_unverified_email_does_not
             "{:?}",
             caller.claims
         );
-        assert!(!may(&fixture, &caller, read), "{:?}", caller.claims);
     }
 
     set_rule(
@@ -629,8 +628,14 @@ fn a_verified_email_domain_rule_grants_its_role_and_an_unverified_email_does_not
             PermissionEmailMatch::Pattern("*@*.PARTNER.io".into()),
         ),
     )?;
-    assert!(may(&fixture, &verified("eve", "eve@eu.partner.io"), read));
-    assert!(!may(&fixture, &verified("eve", "eve@partner.io"), read));
+    let matches = |email: &str| {
+        fixture
+            .permissions
+            .access(&verified("eve", email))
+            .may_attempt(read)
+    };
+    assert!(matches("eve@eu.partner.io"));
+    assert!(!matches("eve@partner.io"));
     Ok(())
 }
 
@@ -692,7 +697,7 @@ fn a_configured_superadmin_email_administers_an_empty_store() -> TestResult {
     assert!(!may(
         &fixture,
         &unverified,
-        project_scope(EntityAction::Read)
+        project_scope(EntityAction::Write)
     ));
     assert!(!fixture.permissions.access(&unverified).is_unrestricted());
     assert!(apply(&fixture, &unverified, vec![user("second")]).is_err());
@@ -784,24 +789,16 @@ async fn removing_an_email_rule_revokes_rows_on_an_open_subscription() -> TestRe
     let fixture = fixture(None)?;
     let admin = person("admin");
     let read = project_scope(EntityAction::Read);
-    apply(
-        &fixture,
-        &admin,
-        vec![
-            user("vee"),
-            role("members", &[]),
-            assign("members", "vee"),
-            role("vendors", &[]),
-        ],
-    )?;
+    apply(&fixture, &admin, vec![user("vee"), role("vendors", &[])])?;
+    // The vendor grant is vee's only access to projects.
     apply_grants(
         &fixture,
         &admin,
-        vec![
-            // Keeps the query admitted once the vendor grant is gone.
-            project_grant("q", PermissionGrantSubject::Role("members".into()), &[read]),
-            project_grant("p", PermissionGrantSubject::Role("vendors".into()), &[read]),
-        ],
+        vec![project_grant(
+            "p",
+            PermissionGrantSubject::Role("vendors".into()),
+            &[read],
+        )],
     )?;
     set_rule(
         &fixture,
@@ -841,10 +838,28 @@ async fn removing_an_email_rule_revokes_rows_on_an_open_subscription() -> TestRe
     let (upserts, _) = scene_frame(&mut socket).await?;
     assert_eq!(upserts, BTreeSet::from(["s1".to_owned()]));
 
+    // Losing the last grant reads as deletes; the subscription stays open.
     remove_rule(&fixture, &admin, "vendor-domain")?;
     let (upserts, deletes) = scene_frame(&mut socket).await?;
     assert!(upserts.is_empty(), "{upserts:?}");
     assert_eq!(deletes, BTreeSet::from(["s1".to_owned()]));
+    fixture.context.set(&SaScene {
+        id: "s2".into(),
+        project_id: "p".into(),
+        name: "s2".into(),
+    })?;
+    fixture.context.settle();
+    set_rule(
+        &fixture,
+        &admin,
+        rule(
+            "vendor-domain",
+            "vendors",
+            PermissionEmailMatch::Domain("vendor.com".into()),
+        ),
+    )?;
+    let (upserts, _) = scene_frame(&mut socket).await?;
+    assert_eq!(upserts, BTreeSet::from(["s1".to_owned(), "s2".to_owned()]));
     task.abort();
     Ok(())
 }
@@ -958,7 +973,7 @@ fn a_client_firm_sees_only_its_granted_project() -> TestResult {
     assert!(!acme.allows(project_read, &under("b")));
     assert!(!acme.allows(scene_read, &under("b")));
     assert!(!acme.reads_every_row(SaProject::ENTITY_NAME_STATIC));
-    // The grant alone admits the query; rows are filtered by the access above.
+    // Every signed-in caller may run the query; rows are filtered by the access above.
     assert!(may(&fixture, &client, project_read));
 
     let staff = fixture
@@ -1002,6 +1017,32 @@ fn an_everyone_grant_reaches_a_signed_in_caller_with_no_record() -> TestResult {
     delegated.delegation = vec![person("agent").principal];
     assert!(!fixture.permissions.access(&delegated).may_attempt(read));
     assert!(!may(&fixture, &delegated, read));
+    Ok(())
+}
+
+/// Reads of a securable type are open to every signed-in caller and come
+/// back filtered; writes still need a grant.
+#[test]
+fn a_caller_without_grants_reads_nothing_and_may_not_write() -> TestResult {
+    let fixture = fixture(None)?;
+    let admin = person("admin");
+    apply(&fixture, &admin, vec![user("nobody")])?;
+    let nobody = person("nobody");
+    let access = fixture.permissions.access(&nobody);
+    assert!(may(&fixture, &nobody, project_scope(EntityAction::Read)));
+    assert!(!access.allows(project_scope(EntityAction::Read), &under("p")));
+    for action in [EntityAction::Write, EntityAction::Delete] {
+        assert!(!may(&fixture, &nobody, project_scope(action)));
+        assert!(!access.allows(project_scope(action), &under("p")));
+    }
+
+    let mut delegated = person("nobody");
+    delegated.delegation = vec![person("agent").principal];
+    assert!(!may(
+        &fixture,
+        &delegated,
+        project_scope(EntityAction::Read)
+    ));
     Ok(())
 }
 

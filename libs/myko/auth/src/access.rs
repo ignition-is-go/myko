@@ -343,9 +343,13 @@ pub struct ProtectionRegistration {
 }
 inventory::collect!(ProtectionRegistration);
 
+/// Whether rows of `entity_type` are filtered by row access: a securable
+/// type sits at or above it.
+///
 /// Without a registered row model every type may sit under a grant, so
 /// grants are never ignored by mistake.
-fn is_protected(entity_type: &str) -> bool {
+#[must_use]
+pub fn is_protected(entity_type: &str) -> bool {
     inventory::iter::<ProtectionRegistration>
         .into_iter()
         .next()
