@@ -7,7 +7,7 @@ use std::{
 };
 
 use myko::{
-    command::{CommandContext, CommandHandler},
+    command::{CommandContext, CommandError, CommandHandler},
     item::Eventable,
     request::RequestContext,
     server::MykoServerContext,
@@ -18,9 +18,10 @@ use myko_auth::{
     ResourceRef, RoleKey, ScopePolicy, ScopedAuthorizer,
 };
 use myko_permissions::{
-    AUTHORITY_ID, ApplyPermissionChanges, CredentialScopeMode, MemoryPermissionStorage,
-    OperatorPrincipal, PermissionAuthority, PermissionAuthorityId, PermissionChange,
-    PermissionEffect, PermissionGrantee, PermissionOverwrite, PermissionOverwriteSubject,
+    AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionOverwriteChanges, CredentialScopeMode,
+    MemoryPermissionStorage, OperatorPrincipal, PermissionAuthority, PermissionAuthorityId,
+    PermissionChange, PermissionChangeResult, PermissionEffect, PermissionGrantee,
+    PermissionOverwrite, PermissionOverwriteChange, PermissionOverwriteSubject,
     PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionResource,
     PermissionRole, PermissionRoleBinding, PermissionRoleId, PermissionRule, Permissions,
     bootstrap,
@@ -144,6 +145,34 @@ fn accepted(fixture: &Fixture) -> TestResult<Arc<PermissionAuthority>> {
 }
 
 fn apply(fixture: &Fixture, changes: Vec<PermissionChange>) -> TestResult {
+    let expected_revision = accepted(fixture)?.revision;
+    run(fixture, "ApplyPermissionChanges", |context| {
+        ApplyPermissionChanges {
+            expected_revision,
+            changes,
+            reason: "row access fixture".into(),
+        }
+        .execute(context)
+    })
+}
+
+fn apply_overwrites(fixture: &Fixture, changes: Vec<PermissionOverwriteChange>) -> TestResult {
+    let expected_revision = accepted(fixture)?.revision;
+    run(fixture, "ApplyPermissionOverwriteChanges", |context| {
+        ApplyPermissionOverwriteChanges {
+            expected_revision,
+            changes,
+            reason: "row access fixture".into(),
+        }
+        .execute(context)
+    })
+}
+
+fn run(
+    fixture: &Fixture,
+    command_id: &str,
+    execute: impl FnOnce(CommandContext) -> Result<PermissionChangeResult, CommandError>,
+) -> TestResult {
     let session = AuthSession::new(identity("admin")?, fixture.authorizer.clone());
     let request = RequestContext::from_client(
         "fixture-tx".into(),
@@ -152,17 +181,11 @@ fn apply(fixture: &Fixture, changes: Vec<PermissionChange>) -> TestResult {
     )
     .with_auth(Some(session));
     let context = CommandContext::new(
-        "ApplyPermissionChanges".into(),
+        command_id.into(),
         Arc::new(request),
         fixture.context.clone(),
     );
-    ApplyPermissionChanges {
-        expected_revision: accepted(fixture)?.revision,
-        changes,
-        reason: "row access fixture".into(),
-    }
-    .execute(context)
-    .map_err(|error| std::io::Error::other(error.message))?;
+    execute(context).map_err(|error| std::io::Error::other(error.message))?;
     Ok(())
 }
 
@@ -219,8 +242,8 @@ fn overwrite(
     subject: PermissionOverwriteSubject,
     allow: &[String],
     deny: &[String],
-) -> PermissionChange {
-    PermissionChange::UpsertOverwrite(PermissionOverwrite {
+) -> PermissionOverwriteChange {
+    PermissionOverwriteChange::Upsert(PermissionOverwrite {
         id: format!("{}/{}/{subject:?}", resource.entity_type, resource.id).into(),
         authority_id: authority(),
         resource,
@@ -285,6 +308,11 @@ fn issue_173(fixture: &Fixture) -> TestResult {
             assign(EDITOR, "alice"),
             assign(EDITOR, "bob"),
             assign(EDITOR, "carol"),
+        ],
+    )?;
+    apply_overwrites(
+        fixture,
+        vec![
             overwrite(project("a"), everyone(), &[], &scopes),
             overwrite(project("b"), everyone(), &[], &scopes),
             overwrite(project("a"), member("alice"), &scopes, &[]),
@@ -350,14 +378,14 @@ fn rejects_overwrites_with_missing_subjects_or_contradictions() -> TestResult {
     issue_173(&fixture)?;
     let scopes = source_scopes();
     assert!(
-        apply(
+        apply_overwrites(
             &fixture,
             vec![overwrite(project("a"), member("nobody"), &scopes, &[])]
         )
         .is_err()
     );
     assert!(
-        apply(
+        apply_overwrites(
             &fixture,
             vec![overwrite(project("a"), member("bob"), &scopes, &scopes)]
         )
@@ -377,7 +405,7 @@ fn overwrite_changes_move_the_entity_revision_and_recompile_access() -> TestResu
     assert!(Arc::ptr_eq(&cached, &access(&fixture, "alice")?));
     assert!(!cached.allows(write, &shared));
 
-    apply(
+    apply_overwrites(
         &fixture,
         vec![overwrite(
             project("b"),

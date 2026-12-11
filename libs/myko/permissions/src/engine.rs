@@ -18,9 +18,9 @@ use crate::{
     model::{
         AUTHORITY_ID, PermissionAuthority, PermissionAuthorityId, PermissionChange,
         PermissionDocument, PermissionEffect, PermissionGrantee, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionOverwriteSubject,
-        PermissionPrincipal, PermissionPrincipalKind, PermissionRole, PermissionRoleBinding,
-        PermissionRule,
+        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionOverwriteChange,
+        PermissionOverwriteSubject, PermissionPrincipal, PermissionPrincipalKind, PermissionRole,
+        PermissionRoleBinding, PermissionRule,
     },
 };
 
@@ -244,14 +244,44 @@ fn remove<T: WithId>(rows: &mut Vec<T>, id: &str) {
     rows.retain(|row| row.id().as_ref() != id);
 }
 
+/// One edit of an administrative batch, of either public change type.
+#[derive(Clone, Debug)]
+pub enum Change {
+    Permission(PermissionChange),
+    Overwrite(PermissionOverwriteChange),
+}
+
+impl From<PermissionChange> for Change {
+    fn from(change: PermissionChange) -> Self {
+        Self::Permission(change)
+    }
+}
+
+impl From<PermissionOverwriteChange> for Change {
+    fn from(change: PermissionOverwriteChange) -> Self {
+        Self::Overwrite(change)
+    }
+}
+
 pub fn apply_changes(
     document: &mut PermissionDocument,
-    changes: &[PermissionChange],
+    changes: &[Change],
 ) -> PermissionResult<()> {
     if changes.len() > MAX_RECORDS {
         return Err(invalid("permission batch exceeds 10000 changes"));
     }
     for change in changes {
+        let change = match change {
+            Change::Permission(change) => change,
+            Change::Overwrite(PermissionOverwriteChange::Upsert(value)) => {
+                upsert(&mut document.overwrites, value);
+                continue;
+            }
+            Change::Overwrite(PermissionOverwriteChange::Delete(id)) => {
+                remove(&mut document.overwrites, id.as_ref());
+                continue;
+            }
+        };
         match change {
             PermissionChange::UpsertPrincipal(value) => upsert(&mut document.principals, value),
             PermissionChange::DeletePrincipal(id) => {
@@ -273,8 +303,6 @@ pub fn apply_changes(
             PermissionChange::DeleteOverride(id) => {
                 remove(&mut document.overrides, id.as_ref());
             }
-            PermissionChange::UpsertOverwrite(value) => upsert(&mut document.overwrites, value),
-            PermissionChange::DeleteOverwrite(id) => remove(&mut document.overwrites, id.as_ref()),
         }
     }
     Ok(())
@@ -632,7 +660,20 @@ pub fn has_administrator(document: &PermissionDocument) -> bool {
         })
 }
 
-pub const fn required_scope(change: &PermissionChange) -> EntityScope {
+pub const fn required_scope(change: &Change) -> EntityScope {
+    let change = match change {
+        Change::Permission(change) => change,
+        Change::Overwrite(change) => {
+            let action = match change {
+                PermissionOverwriteChange::Upsert(_) => EntityAction::Write,
+                PermissionOverwriteChange::Delete(_) => EntityAction::Delete,
+            };
+            return EntityScope {
+                entity_type: PermissionOverwrite::ENTITY_NAME_STATIC,
+                action,
+            };
+        }
+    };
     let (entity_type, action) = match change {
         PermissionChange::UpsertPrincipal(_) => {
             (PermissionPrincipal::ENTITY_NAME_STATIC, EntityAction::Write)
@@ -675,13 +716,6 @@ pub const fn required_scope(change: &PermissionChange) -> EntityScope {
         PermissionChange::DeleteOverride(_) => {
             (PermissionOverride::ENTITY_NAME_STATIC, EntityAction::Delete)
         }
-        PermissionChange::UpsertOverwrite(_) => {
-            (PermissionOverwrite::ENTITY_NAME_STATIC, EntityAction::Write)
-        }
-        PermissionChange::DeleteOverwrite(_) => (
-            PermissionOverwrite::ENTITY_NAME_STATIC,
-            EntityAction::Delete,
-        ),
     };
     EntityScope {
         entity_type,
@@ -958,18 +992,18 @@ mod tests {
         let mut document = document();
         apply_changes(
             &mut document,
-            &[PermissionChange::DeletePrincipal("admin".into())],
+            &[PermissionChange::DeletePrincipal("admin".into()).into()],
         )?;
         assert!(validate(&document, true).is_err());
         assert_eq!(document.bindings.len(), 1);
         apply_changes(
             &mut document,
-            &[PermissionChange::DeleteRoleBinding("admin-binding".into())],
+            &[PermissionChange::DeleteRoleBinding("admin-binding".into()).into()],
         )?;
         validate(&document, true)?;
         apply_changes(
             &mut document,
-            &[PermissionChange::DeletePrincipal("admin".into())],
+            &[PermissionChange::DeletePrincipal("admin".into()).into()],
         )?;
         assert!(document.principals.is_empty());
         Ok(())

@@ -4,9 +4,9 @@ use crate::{
     error::{PermissionError, PermissionResult},
     model::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
-        PermissionChange, PermissionChangeMode, PermissionChangeResult, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionPrincipal,
-        PermissionRole, PermissionRoleBinding,
+        PermissionChangeMode, PermissionChangeResult, PermissionGroup, PermissionMembership,
+        PermissionOverride, PermissionOverwrite, PermissionPrincipal, PermissionRole,
+        PermissionRoleBinding,
     },
     storage::PermissionStorage,
 };
@@ -72,7 +72,7 @@ fn runtimes() -> &'static Mutex<Vec<AttachedRuntime>> {
 
 pub struct PermissionEdit {
     pub expected_revision: u64,
-    pub changes: Vec<PermissionChange>,
+    pub changes: Vec<engine::Change>,
     pub reason: String,
 }
 impl Permissions {

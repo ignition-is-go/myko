@@ -212,8 +212,14 @@ pub enum PermissionChange {
     DeleteRoleBinding(PermissionRoleBindingId),
     UpsertOverride(PermissionOverride),
     DeleteOverride(PermissionOverrideId),
-    UpsertOverwrite(PermissionOverwrite),
-    DeleteOverwrite(PermissionOverwriteId),
+}
+
+/// One edit to row-level overwrites. Kept apart from [`PermissionChange`],
+/// whose variants existing matches name exhaustively.
+#[myko::myko_subtype]
+pub enum PermissionOverwriteChange {
+    Upsert(PermissionOverwrite),
+    Delete(PermissionOverwriteId),
 }
 
 #[myko::myko_subtype(derive(Eq))]

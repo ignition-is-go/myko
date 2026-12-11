@@ -29,16 +29,17 @@ pub mod storage;
 pub use inspection::*;
 
 pub use commands::{
-    ApplyPermissionChanges, ApplyPermissionChangesArgs, RemovePermissionGroup,
-    RemovePermissionGroupArgs, RemovePermissionMembership, RemovePermissionMembershipArgs,
-    RemovePermissionOverride, RemovePermissionOverrideArgs, RemovePermissionOverwrite,
-    RemovePermissionOverwriteArgs, RemovePermissionPrincipal, RemovePermissionPrincipalArgs,
-    RemovePermissionRole, RemovePermissionRoleArgs, RemovePermissionRoleBinding,
-    RemovePermissionRoleBindingArgs, SetPermissionOverwrite, SetPermissionOverwriteArgs,
-    UpsertPermissionGroup, UpsertPermissionGroupArgs, UpsertPermissionMembership,
-    UpsertPermissionMembershipArgs, UpsertPermissionOverride, UpsertPermissionOverrideArgs,
-    UpsertPermissionPrincipal, UpsertPermissionPrincipalArgs, UpsertPermissionRole,
-    UpsertPermissionRoleArgs, UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
+    ApplyPermissionChanges, ApplyPermissionChangesArgs, ApplyPermissionOverwriteChanges,
+    ApplyPermissionOverwriteChangesArgs, RemovePermissionGroup, RemovePermissionGroupArgs,
+    RemovePermissionMembership, RemovePermissionMembershipArgs, RemovePermissionOverride,
+    RemovePermissionOverrideArgs, RemovePermissionOverwrite, RemovePermissionOverwriteArgs,
+    RemovePermissionPrincipal, RemovePermissionPrincipalArgs, RemovePermissionRole,
+    RemovePermissionRoleArgs, RemovePermissionRoleBinding, RemovePermissionRoleBindingArgs,
+    SetPermissionOverwrite, SetPermissionOverwriteArgs, UpsertPermissionGroup,
+    UpsertPermissionGroupArgs, UpsertPermissionMembership, UpsertPermissionMembershipArgs,
+    UpsertPermissionOverride, UpsertPermissionOverrideArgs, UpsertPermissionPrincipal,
+    UpsertPermissionPrincipalArgs, UpsertPermissionRole, UpsertPermissionRoleArgs,
+    UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
 };
 pub use error::{PermissionError, PermissionResult};
 
