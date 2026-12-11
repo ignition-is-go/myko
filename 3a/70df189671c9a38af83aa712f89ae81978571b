@@ -1,0 +1,5 @@
+¶ditem©dbodyy}MykoClient (native autosocket and wasm) reconnects on a fixed 1 s interval, identical for every client. After a server restart or a proxy reload, every client reconnects in the same instant, and a server that is slow to come up gets hit by the whole fleet at once, which can loop.
+
+Wanted: first retry fast (~250-500 ms), then exponential growth to a cap of a few seconds, with full jitter per attempt; reset after a connection stays up. Applies to every myko client (Rust native, wasm, and other SDKs in the repo).
+
+Related: lv-18a2 (server WS ping liveness) adds a new reason for drops, which makes synchronized reconnects more likely.gcreatedx2026-12-11T19:47:38.719373ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 459fcfa7321b46e7868ae5272544e21fflabelsÅkreliabilityhprioritybP1iprojectIdx de9416570df4447d8687b0103b13ae27etitlexJClient reconnect: jittered exponential backoff to prevent reconnect stormsjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-11T19:47:38.719611Zbtxx$dfd98da4-3bb2-42a0-9ab5-71709ba3350chsourceIdgmalcolm
