@@ -36,7 +36,7 @@ use myko_auth::{AuthSession, AuthorizationRequest, EventChange, OperationKind};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
-    time::interval,
+    time::{MissedTickBehavior, interval},
 };
 use tokio_tungstenite::{
     accept_async_with_config,
@@ -54,6 +54,7 @@ use crate::{
     outbound_queue::{self, Pushed},
     subscription_authorization::{Delivery, SubscriptionAuthorization},
     view_sampling::{ViewDelivery, ViewDeliveryControl},
+    ws_liveness::{Liveness, PING_INTERVAL, Verdict, record_liveness_disconnect},
 };
 
 mod subscription_builds;
@@ -137,6 +138,8 @@ const MESSAGE_QUEUE_CAPACITY: usize = 10_000;
 /// Frames a writer may buffer while a backlog drains before it flushes anyway,
 /// so a client under a steady stream still receives frames promptly.
 const MAX_UNFLUSHED_FRAMES: usize = 64;
+
+pub use crate::ws_liveness::ws_liveness_disconnects;
 
 static OUTBOUND_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OVERLOAD_DISCONNECTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -421,6 +424,7 @@ struct ReadLoopState {
     access: GatewayAccess,
     ctx: Arc<MykoServerContext>,
     client_id: Arc<str>,
+    addr: SocketAddr,
     outgoing_format: Arc<AtomicU8>,
     priority_tx: mpsc::Sender<MykoMessage>,
     drop_logger: Arc<DropLogger>,
@@ -1044,6 +1048,9 @@ impl WsHandler {
         let mut overload_rx = state.overload_rx.clone();
         let mut auth_interval = interval(Duration::from_millis(100));
         let mut policy_revision = None;
+        let mut liveness = Liveness::new(Instant::now());
+        let mut liveness_interval = interval(PING_INTERVAL);
+        liveness_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             if state
                 .auth
@@ -1069,6 +1076,18 @@ impl WsHandler {
             }
             tokio::select! {
                 _ = auth_interval.tick(), if state.auth.is_some() => {}
+                _ = liveness_interval.tick() => {
+                    if let Verdict::Dead { silent_for } = liveness.check(Instant::now()) {
+                        record_liveness_disconnect();
+                        tracing::warn!(
+                            "Disconnecting WebSocket client {} from {}: no frame for {:.1}s",
+                            state.client_id,
+                            state.addr,
+                            silent_for.as_secs_f64()
+                        );
+                        break;
+                    }
+                }
                 Some(moved) = moved_rx.recv() => {
                     Self::replace_subscription(
                         session,
@@ -1118,7 +1137,10 @@ impl WsHandler {
                 msg = read.next() => {
                     let Some(msg) = msg else { break };
                     let msg = match msg {
-                        Ok(m) => m,
+                        Ok(m) => {
+                            liveness.on_frame(Instant::now());
+                            m
+                        }
                         Err(e) => {
                             if is_routine_websocket_disconnect(&e) {
                                 tracing::debug!(
@@ -1521,6 +1543,9 @@ impl WsHandler {
         let mut deferred_open = true;
         let mut delivery = ViewDelivery::default();
         let mut unflushed = 0usize;
+        let mut ping_interval = interval(PING_INTERVAL);
+        ping_interval.reset();
+        ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         while normal_open || priority_open || deferred_open {
             if unflushed > 0 {
                 let backlog = rx
@@ -1554,6 +1579,15 @@ impl WsHandler {
             let deadline = delivery.next_deadline();
             let msg = tokio::select! {
                 biased;
+                _ = ping_interval.tick() => {
+                    if let Err(error) = write.feed(Message::Ping(tungstenite::Bytes::new())).await {
+                        tracing::debug!("WebSocket ping to {} failed: {}", write_client_id, error);
+                        drop_logger.disconnect_for_overload();
+                        break;
+                    }
+                    unflushed = unflushed.saturating_add(1);
+                    continue;
+                }
                 Some(control) = view_delivery_rx.recv() => {
                     delivery.control(control, Instant::now());
                     continue;
@@ -1830,6 +1864,7 @@ impl WsHandler {
                 access,
                 ctx: ctx.clone(),
                 client_id: client_id.clone(),
+                addr,
                 outgoing_format: outgoing_format.clone(),
                 priority_tx: priority_tx.clone(),
                 drop_logger: drop_logger.clone(),
