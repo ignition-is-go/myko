@@ -362,6 +362,25 @@ fn may_attempt_finds_any_granting_content() {
 }
 
 #[test]
+fn may_attempt_on_an_unprotected_type_consults_only_root() {
+    let catalog = PermissionCatalog::registered();
+    let scoped = Access::compile(
+        who(&["editor"]),
+        [],
+        [(node("p1"), role("editor"), allow(&[read(SCENE)]))],
+    );
+    assert!(scoped.may_attempt_in(catalog, read(SCENE), true));
+    assert!(!scoped.may_attempt_in(catalog, read(SCENE), false));
+
+    let global = Access::compile(
+        who(&["editor"]),
+        [(role("editor"), allow(&[read(SCENE)]))],
+        [],
+    );
+    assert!(global.may_attempt_in(catalog, read(SCENE), false));
+}
+
+#[test]
 fn capability_rejects_contradiction() {
     assert_eq!(
         Capability::new(vec![read(SCENE)], vec![read(SCENE)]),

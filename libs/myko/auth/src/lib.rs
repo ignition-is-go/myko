@@ -86,7 +86,7 @@
 mod access;
 pub use access::{
     Access, AccessPolicy, AncestryPath, AuthenticatedAccess, Capability, CapabilityError, Content,
-    ResourceRef, RoleKey, SubjectRef, Verdict, Who,
+    ProtectionRegistration, ResourceRef, RoleKey, SubjectRef, Verdict, Who,
 };
 pub mod client_events;
 pub mod identity;

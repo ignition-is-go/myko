@@ -246,14 +246,29 @@ impl Access {
     ///
     /// The nearest level holding any verdict for `scope` decides a path on its
     /// own, so checking Root alone and each overwritten node alone is exact.
+    /// A row of an unprotected type has only Root above it, so overwrites
+    /// cannot grant it.
     #[must_use]
     pub fn may_attempt(&self, scope: EntityScope) -> bool {
-        let catalog = PermissionCatalog::registered();
+        self.may_attempt_in(
+            PermissionCatalog::registered(),
+            scope,
+            is_protected(scope.entity_type),
+        )
+    }
+
+    fn may_attempt_in(
+        &self,
+        catalog: &PermissionCatalog,
+        scope: EntityScope,
+        protected: bool,
+    ) -> bool {
         self.path_allows(catalog, scope, &[])
-            || self
-                .nodes
-                .keys()
-                .any(|node| self.path_allows(catalog, scope, std::slice::from_ref(node)))
+            || (protected
+                && self
+                    .nodes
+                    .keys()
+                    .any(|node| self.path_allows(catalog, scope, std::slice::from_ref(node))))
     }
 
     /// The row decision. Read needs any path to allow; write and delete need every path.
@@ -321,6 +336,24 @@ impl Access {
         }
         allowed
     }
+}
+
+/// Answers whether an entity type has a securable type at or above it.
+///
+/// The row model (relations, securable marks) lives in the crate that owns
+/// rows, which depends on this one, so it registers its answer here.
+pub struct ProtectionRegistration {
+    pub is_protected: fn(&str) -> bool,
+}
+inventory::collect!(ProtectionRegistration);
+
+/// Without a registered row model every type may sit under an overwrite, so
+/// overwrites are never ignored by mistake.
+fn is_protected(entity_type: &str) -> bool {
+    inventory::iter::<ProtectionRegistration>
+        .into_iter()
+        .next()
+        .is_none_or(|registration| (registration.is_protected)(entity_type))
 }
 
 /// What an application-owned row policy supplies: one compiled [`Access`]
