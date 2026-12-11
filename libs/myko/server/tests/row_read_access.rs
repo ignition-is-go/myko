@@ -2,7 +2,6 @@
 //! only the rows their access reaches, through every read surface.
 #![allow(clippy::expect_used, clippy::panic, clippy::panic_in_result_fn)]
 
-use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use myko::{
     hyphae::MapQuery,
     prelude::Querying,
@@ -14,69 +13,16 @@ use myko::{
         query::{QueryChange, QueryWindow, WrappedQuery},
     },
 };
-use myko_auth::{
-    Access, AuthError, AuthSession, AuthenticatedIdentity, Authenticator, AuthorizationRequest,
-    Authorizer, Capability, Credentials, EntityAction, EntityScope, MykoAuthProvider, Principal,
-    PrincipalKind, ResourceRef, RoleKey, SubjectRef, Who,
-};
-use myko_server::{
-    GatewayAccess, MykoServer, mcp::exec::Executor, router::route_connection_with_auth,
-};
+use myko_auth::AuthSession;
+use myko_server::mcp::exec::Executor;
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::{Duration, SystemTime},
+use std::{collections::BTreeSet, sync::Arc};
+
+mod row_access_fixture;
+use row_access_fixture::{
+    Policy, RlScene, Socket, TestResult, connect, fixture, identity, next_message,
+    scene::GetAllRlScenes, send,
 };
-use tokio::{net::TcpListener, time::timeout};
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
-
-type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-type Socket =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-pub mod project {
-    use myko::prelude::*;
-    #[myko_item(securable)]
-    pub struct RlProject {
-        pub name: String,
-    }
-}
-pub mod scene {
-    use super::project::{RlProject, RlProjectId};
-    use myko::prelude::*;
-    #[myko_item]
-    pub struct RlScene {
-        #[belongs_to(RlProject)]
-        pub project_id: RlProjectId,
-    }
-}
-pub mod source {
-    use myko::prelude::*;
-    #[myko_item]
-    #[securable_via(super::join::RlProjectSource, source_id -> project_id)]
-    pub struct RlSource {
-        pub url: String,
-    }
-}
-pub mod join {
-    use super::{
-        project::{RlProject, RlProjectId},
-        source::{RlSource, RlSourceId},
-    };
-    use myko::prelude::*;
-    #[myko_item]
-    pub struct RlProjectSource {
-        #[belongs_to(RlProject)]
-        pub project_id: RlProjectId,
-        #[belongs_to(RlSource)]
-        pub source_id: RlSourceId,
-    }
-}
-use join::RlProjectSource;
-use project::RlProject;
-use scene::{GetAllRlScenes, RlScene};
-use source::RlSource;
 
 /// Derived from a query; correct only because the query is gated.
 #[myko::myko_view(RlScene)]
@@ -84,163 +30,6 @@ pub struct RlScenesView {}
 impl ViewHandler for RlScenesView {
     fn build_cell(ctx: ViewBuildArgs<Self>) -> impl MapQuery<Key = Arc<str>, Value = Arc<RlScene>> {
         ctx.view_context.query_map_by_str(GetAllRlScenes {})
-    }
-}
-
-/// Bearer token = principal. Everyone is an editor; alice and carol hold
-/// the same per-user overwrite on project `a`, bob holds one on `b`.
-struct Tokens;
-impl Authenticator for Tokens {
-    fn authenticate(
-        &self,
-        credentials: Credentials,
-    ) -> BoxFuture<'_, std::result::Result<AuthenticatedIdentity, AuthError>> {
-        Box::pin(async move { identity(&credentials.bearer.ok_or(AuthError::Unauthenticated)?) })
-    }
-}
-
-fn identity(subject: &str) -> Result<AuthenticatedIdentity, AuthError> {
-    Ok(AuthenticatedIdentity {
-        user_id: None,
-        principal: Principal {
-            issuer: "fixture".into(),
-            kind: PrincipalKind::User,
-            subject: subject.into(),
-        },
-        client_id: None,
-        scopes: vec![],
-        delegation: vec![],
-        claims: Value::Null,
-        expires_at: SystemTime::now()
-            .checked_add(Duration::from_mins(5))
-            .ok_or(AuthError::Unavailable)?,
-    })
-}
-
-/// Same operation grants for every caller; rows differ only by overwrite.
-struct Policy;
-impl Authorizer for Policy {
-    fn authorize(
-        &self,
-        _: &AuthenticatedIdentity,
-        _: AuthorizationRequest<'_>,
-    ) -> Result<(), AuthError> {
-        Ok(())
-    }
-    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
-        let subject = identity?.principal.subject.clone();
-        let project = if subject == "bob" { "b" } else { "a" };
-        let read = |entity_type| EntityScope {
-            entity_type,
-            action: EntityAction::Read,
-        };
-        let editor = RoleKey("editor".into());
-        Some(Access::compile(
-            Who {
-                principal: subject.clone().into(),
-                roles: Arc::from([editor.clone()]),
-            },
-            [(SubjectRef::Role(editor), Capability::default())],
-            [(
-                ResourceRef {
-                    entity_type: "RlProject",
-                    id: project.into(),
-                },
-                SubjectRef::Principal(subject.into()),
-                Capability::new(
-                    vec![read("RlProject"), read("RlScene"), read("RlSource")],
-                    vec![],
-                )
-                .ok()?,
-            )],
-        ))
-    }
-}
-
-struct Fixture {
-    server: Arc<MykoServer>,
-    addr: std::net::SocketAddr,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// Project `a` holds scenes a1..a3, `b` holds b1. Source `shared` is listed
-/// by both projects, `b-only` by `b`.
-async fn fixture() -> TestResult<Fixture> {
-    let server = Arc::new(MykoServer::builder().build());
-    let ctx = server.ctx();
-    for p in ["a", "b"] {
-        ctx.set(&RlProject {
-            id: p.into(),
-            name: p.into(),
-        })?;
-    }
-    for (id, project) in [("a1", "a"), ("a2", "a"), ("a3", "a"), ("b1", "b")] {
-        ctx.set(&RlScene {
-            id: id.into(),
-            project_id: project.into(),
-        })?;
-    }
-    for id in ["shared", "b-only"] {
-        ctx.set(&RlSource {
-            id: id.into(),
-            url: id.into(),
-        })?;
-    }
-    for (project, source) in [("a", "shared"), ("b", "shared"), ("b", "b-only")] {
-        ctx.set(&RlProjectSource {
-            id: format!("{project}-{source}").into(),
-            project_id: project.into(),
-            source_id: source.into(),
-        })?;
-    }
-    ctx.settle();
-
-    let provider = Arc::new(MykoAuthProvider::new(Arc::new(Tokens), Arc::new(Policy)));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let runtime = server.clone();
-    let task = tokio::spawn(async move {
-        while let Ok((stream, peer)) = listener.accept().await {
-            let ctx = Arc::new(runtime.ctx());
-            let info = runtime.server_info();
-            let provider = provider.clone();
-            tokio::spawn(async move {
-                route_connection_with_auth(stream, peer, ctx, info, GatewayAccess::Full, provider)
-                    .await
-            });
-        }
-    });
-    Ok(Fixture { server, addr, task })
-}
-
-async fn connect(f: &Fixture, token: &str) -> TestResult<Socket> {
-    let mut request = format!("ws://{}/myko", f.addr).into_client_request()?;
-    request
-        .headers_mut()
-        .insert("Authorization", format!("Bearer {token}").parse()?);
-    Ok(tokio_tungstenite::connect_async(request).await?.0)
-}
-
-async fn send(socket: &mut Socket, message: &MykoMessage) -> TestResult {
-    socket
-        .send(Message::Text(serde_json::to_string(message)?.into()))
-        .await?;
-    Ok(())
-}
-
-async fn next_message(socket: &mut Socket) -> TestResult<MykoMessage> {
-    match timeout(Duration::from_secs(3), socket.next())
-        .await?
-        .ok_or("socket closed")??
-    {
-        Message::Text(text) => Ok(serde_json::from_str(&text)?),
-        Message::Binary(bytes) => Ok(ciborium::de::from_reader(bytes.as_ref())?),
-        other => Err(format!("unexpected frame {other:?}").into()),
     }
 }
 
