@@ -218,7 +218,9 @@ pub trait GraphQuerying: ServerScoped {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
-        self.__server_ctx().edges::<E>()
+        self.__server_ctx()
+            .edges::<E>()
+            .readable_by(&self.__request().read_access())
     }
 
     /// Start a bounded traversal over one registered edge type.
@@ -227,7 +229,9 @@ pub trait GraphQuerying: ServerScoped {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
-        self.__server_ctx().traverse::<E>()
+        self.__server_ctx()
+            .traverse::<E>()
+            .readable_by(&self.__request().read_access())
     }
 }
 

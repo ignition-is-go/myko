@@ -80,7 +80,30 @@ pub mod join {
         pub source_id: RlSourceId,
     }
 }
+pub mod link {
+    use super::{
+        project::{RlProject, RlProjectId},
+        scene::{RlScene, RlSceneId},
+    };
+    use myko::prelude::*;
+    /// A directed scene-to-scene edge whose row is itself protected.
+    #[myko_item]
+    pub struct RlSceneLink {
+        #[belongs_to(RlProject)]
+        pub project_id: RlProjectId,
+        pub from_id: RlSceneId,
+        pub to_id: RlSceneId,
+    }
+    #[myko_edge]
+    impl GraphEdge for RlSceneLink {
+        type Ends = Directed<ConcreteEndpoint<RlScene>, ConcreteEndpoint<RlScene>>;
+        fn ends(&self) -> (RlSceneId, RlSceneId) {
+            (self.from_id.clone(), self.to_id.clone())
+        }
+    }
+}
 pub use join::RlProjectSource;
+pub use link::RlSceneLink;
 pub use project::RlProject;
 pub use scene::RlScene;
 pub use source::RlSource;
@@ -115,12 +138,13 @@ pub fn identity(subject: &str) -> Result<AuthenticatedIdentity, AuthError> {
     })
 }
 
-const TYPES: [&str; 5] = [
+const TYPES: [&str; 6] = [
     "RlProject",
     "RlScene",
     "RlSource",
     "RlProjectSource",
     "RlTake",
+    "RlSceneLink",
 ];
 
 /// What each caller holds, by per-user overwrite on a project. Everyone is
@@ -294,7 +318,9 @@ impl Fixture {
 }
 
 /// Project `a` holds scenes a1..a3, `b` holds b1. Source `shared` is listed
-/// by both projects, `b-only` by `b`.
+/// by both projects, `b-only` by `b`. Scene links, named `from-to` and
+/// stored in project `a` unless suffixed: a1-a2, a1-b1, b1-a3, and a3-a2-b
+/// stored in `b`.
 pub async fn fixture() -> TestResult<Fixture> {
     fixture_with(MykoAuthProvider::new(Arc::new(Tokens), Arc::new(Policy))).await
 }
@@ -333,6 +359,20 @@ async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
             id: format!("{project}-{source}").into(),
             project_id: project.into(),
             source_id: source.into(),
+        })?;
+    }
+    for (from, to, project) in [
+        ("a1", "a2", "a"),
+        ("a1", "b1", "a"),
+        ("b1", "a3", "a"),
+        ("a3", "a2", "b"),
+    ] {
+        let suffix = if project == "a" { "" } else { "-b" };
+        ctx.set(&RlSceneLink {
+            id: format!("{from}-{to}{suffix}").into(),
+            project_id: project.into(),
+            from_id: from.into(),
+            to_id: to.into(),
         })?;
     }
     ctx.settle();

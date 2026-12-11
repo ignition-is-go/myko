@@ -4468,7 +4468,12 @@ impl GraphIndex {
         adjacency
     }
 
-    fn traverse_bounded(&self, edge_type: &str, request: &TraversalRequest) -> TraversalRun {
+    fn traverse_bounded(
+        &self,
+        edge_type: &str,
+        request: &TraversalRequest,
+        gate: Option<&crate::query::EdgeGate>,
+    ) -> TraversalRun {
         let Some(registration) = self.registration(edge_type) else {
             return TraversalRun::empty_at(&request.start, request.target.as_ref());
         };
@@ -4480,7 +4485,7 @@ impl GraphIndex {
             let Some(edges) = state.edge_types.get(edge_type) else {
                 return TraversalRun::empty_at(&request.start, request.target.as_ref());
             };
-            return run_bounded_traversal(request, |node, output| {
+            return run_bounded_traversal(request, gate, |node, output| {
                 Self::projected_traversal_neighbors(
                     registration,
                     edges,
@@ -4500,7 +4505,7 @@ impl GraphIndex {
             request.direction,
             request.scope.as_ref(),
         );
-        run_bounded_traversal(request, |node, output| {
+        run_bounded_traversal(request, gate, |node, output| {
             if let Some(neighbors) = adjacency.get(node) {
                 output.extend(neighbors.iter().cloned());
             }
@@ -4620,6 +4625,7 @@ fn traversal_path(
 
 fn run_bounded_traversal(
     request: &TraversalRequest,
+    gate: Option<&crate::query::EdgeGate>,
     mut neighbors: impl FnMut(&EntityRef, &mut Vec<(Arc<str>, EntityRef)>),
 ) -> TraversalRun {
     if request
@@ -4645,6 +4651,9 @@ fn run_bounded_traversal(
         }
         scratch.clear();
         neighbors(&node, &mut scratch);
+        if let Some(gate) = gate {
+            scratch.retain(|(edge_id, neighbor)| gate.allows_ends(edge_id, &node, neighbor));
+        }
         while let Some((edge_id, neighbor)) = scratch.pop() {
             if traversed_edges >= request.max_edges {
                 truncated = true;
@@ -4705,6 +4714,7 @@ where
     max_nodes: Option<usize>,
     max_edges: Option<usize>,
     collect_edges: bool,
+    gate: Option<crate::query::EdgeGate>,
     marker: PhantomData<E>,
 }
 
@@ -4723,8 +4733,17 @@ where
             max_nodes: None,
             max_edges: None,
             collect_edges: true,
+            gate: None,
             marker: PhantomData,
         }
+    }
+
+    /// Restrict the walk to edges `read` may see.
+    #[must_use]
+    pub(crate) fn readable_by(mut self, read: &crate::query::ReadAccess) -> Self {
+        self.gate =
+            crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, read, &self.context.registry);
+        self
     }
 
     #[must_use]
@@ -4827,6 +4846,7 @@ where
                 target,
                 record_path,
             },
+            self.gate.as_ref(),
         ))
     }
 
@@ -4888,6 +4908,7 @@ where
 /// Typed one-hop access to one registered edge item type.
 pub struct EdgeQuery<'a, E> {
     context: &'a crate::server::MykoServerContext,
+    gate: Option<crate::query::EdgeGate>,
     marker: PhantomData<E>,
 }
 
@@ -4899,8 +4920,67 @@ where
     pub(crate) const fn new(context: &'a crate::server::MykoServerContext) -> Self {
         Self {
             context,
+            gate: None,
             marker: PhantomData,
         }
+    }
+
+    /// Restrict every lookup to edges `read` may see.
+    #[must_use]
+    pub(crate) fn readable_by(mut self, read: &crate::query::ReadAccess) -> Self {
+        self.gate =
+            crate::query::EdgeGate::new(E::ENTITY_NAME_STATIC, read, &self.context.registry);
+        self
+    }
+
+    fn visible(&self, ids: Vec<Arc<str>>) -> Vec<Arc<str>> {
+        match &self.gate {
+            Some(gate) => gate.retain(ids),
+            None => ids,
+        }
+    }
+
+    fn visible_watch(
+        &self,
+        selected: crate::query::FilteredCellMap,
+    ) -> crate::query::FilteredCellMap {
+        match &self.gate {
+            Some(gate) => gate.watch(selected),
+            None => selected,
+        }
+    }
+
+    fn ids_at(&self, position: EndPosition, endpoint: &EndpointValue) -> Result<Vec<Arc<str>>> {
+        Ok(self.visible(
+            self.graph()?
+                .edge_ids_at(E::ENTITY_NAME_STATIC, position, endpoint),
+        ))
+    }
+
+    fn count_at(&self, position: EndPosition, endpoint: &EndpointValue) -> Result<usize> {
+        if self.gate.is_some() {
+            return Ok(self.ids_at(position, endpoint)?.len());
+        }
+        Ok(self
+            .graph()?
+            .edge_count_at(E::ENTITY_NAME_STATIC, position, endpoint))
+    }
+
+    fn exists_at(&self, position: EndPosition, endpoint: &EndpointValue) -> Result<bool> {
+        if self.gate.is_some() {
+            return Ok(!self.ids_at(position, endpoint)?.is_empty());
+        }
+        Ok(self
+            .graph()?
+            .has_edge_at(E::ENTITY_NAME_STATIC, position, endpoint))
+    }
+
+    fn gated_count(
+        &self,
+        selected: crate::query::FilteredCellMap,
+    ) -> hyphae::Cell<usize, hyphae::CellImmutable> {
+        use hyphae::Materialize;
+        self.visible_watch(selected).len().materialize()
     }
 
     fn graph(&self) -> Result<&GraphIndex> {
@@ -4934,9 +5014,7 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<str>>> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(value)?;
-        Ok(self
-            .graph()?
-            .edge_ids_at(E::ENTITY_NAME_STATIC, EndPosition::A, &endpoint))
+        self.ids_at(EndPosition::A, &endpoint)
     }
 
     /// Number of edges at endpoint A without materializing edge items.
@@ -4945,9 +5023,7 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
     ) -> Result<usize> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(value)?;
-        Ok(self
-            .graph()?
-            .edge_count_at(E::ENTITY_NAME_STATIC, EndPosition::A, &endpoint))
+        self.count_at(EndPosition::A, &endpoint)
     }
 
     /// Whether any edge exists at endpoint A without materializing edge items.
@@ -4956,9 +5032,7 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
     ) -> Result<bool> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(value)?;
-        Ok(self
-            .graph()?
-            .has_edge_at(E::ENTITY_NAME_STATIC, EndPosition::A, &endpoint))
+        self.exists_at(EndPosition::A, &endpoint)
     }
 
     /// Directed-style lookup at endpoint A (`from`).
@@ -4991,9 +5065,7 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<Vec<Arc<str>>> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(value)?;
-        Ok(self
-            .graph()?
-            .edge_ids_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint))
+        self.ids_at(EndPosition::B, &endpoint)
     }
 
     /// Number of edges at endpoint B without materializing edge items.
@@ -5002,9 +5074,7 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<usize> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(value)?;
-        Ok(self
-            .graph()?
-            .edge_count_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint))
+        self.count_at(EndPosition::B, &endpoint)
     }
 
     /// Whether any edge exists at endpoint B without materializing edge items.
@@ -5013,9 +5083,7 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<bool> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(value)?;
-        Ok(self
-            .graph()?
-            .has_edge_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint))
+        self.exists_at(EndPosition::B, &endpoint)
     }
 
     /// Qualified-address spelling for [`Self::to`].
@@ -5043,9 +5111,10 @@ where
     ) -> Result<Vec<Arc<str>>> {
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
-        Ok(self
-            .graph()?
-            .edge_ids_between(E::ENTITY_NAME_STATIC, &a, &b))
+        Ok(self.visible(
+            self.graph()?
+                .edge_ids_between(E::ENTITY_NAME_STATIC, &a, &b),
+        ))
     }
 
     /// Number of exact A/B edges without materializing edge items.
@@ -5056,6 +5125,12 @@ where
     ) -> Result<usize> {
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
+        if self.gate.is_some() {
+            let ids = self
+                .graph()?
+                .edge_ids_between(E::ENTITY_NAME_STATIC, &a, &b);
+            return Ok(self.visible(ids).len());
+        }
         Ok(self
             .graph()?
             .edge_count_between(E::ENTITY_NAME_STATIC, &a, &b))
@@ -5069,6 +5144,12 @@ where
     ) -> Result<bool> {
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
+        if self.gate.is_some() {
+            let ids = self
+                .graph()?
+                .edge_ids_between(E::ENTITY_NAME_STATIC, &a, &b);
+            return Ok(!self.visible(ids).is_empty());
+        }
         Ok(self
             .graph()?
             .has_edge_between(E::ENTITY_NAME_STATIC, &a, &b))
@@ -5118,9 +5199,12 @@ where
         let scope = E::Scope::erase(scope)?;
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
-        Ok(self
-            .graph()?
-            .edge_ids_between_in_scope(E::ENTITY_NAME_STATIC, &a, &b, &scope))
+        Ok(self.visible(self.graph()?.edge_ids_between_in_scope(
+            E::ENTITY_NAME_STATIC,
+            &a,
+            &b,
+            &scope,
+        )))
     }
 
     /// Number of exact scoped A/B edges without materializing edge items.
@@ -5133,6 +5217,12 @@ where
         let scope = E::Scope::erase(scope)?;
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
+        if self.gate.is_some() {
+            let ids =
+                self.graph()?
+                    .edge_ids_between_in_scope(E::ENTITY_NAME_STATIC, &a, &b, &scope);
+            return Ok(self.visible(ids).len());
+        }
         Ok(self
             .graph()?
             .edge_count_between_in_scope(E::ENTITY_NAME_STATIC, &a, &b, &scope))
@@ -5148,6 +5238,12 @@ where
         let scope = E::Scope::erase(scope)?;
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
+        if self.gate.is_some() {
+            let ids =
+                self.graph()?
+                    .edge_ids_between_in_scope(E::ENTITY_NAME_STATIC, &a, &b, &scope);
+            return Ok(!self.visible(ids).is_empty());
+        }
         Ok(self
             .graph()?
             .has_edge_between_in_scope(E::ENTITY_NAME_STATIC, &a, &b, &scope))
@@ -5188,7 +5284,7 @@ where
             .graph()?
             .watch_at(E::ENTITY_NAME_STATIC, position, endpoint)?;
         Ok(crate::item::typed_map_arc_from_any_item(
-            selected,
+            self.visible_watch(selected),
             "EdgeQuery::watch_at",
         ))
     }
@@ -5215,7 +5311,7 @@ where
             self.graph()?
                 .watch_many_at(E::ENTITY_NAME_STATIC, EndPosition::A, &endpoints)?;
         Ok(crate::item::typed_map_arc_from_any_item(
-            selected,
+            self.visible_watch(selected),
             "EdgeQuery::watch_from_many",
         ))
     }
@@ -5226,6 +5322,12 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::Value,
     ) -> Result<hyphae::Cell<usize, hyphae::CellImmutable>> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(value)?;
+        if self.gate.is_some() {
+            let selected =
+                self.graph()?
+                    .watch_at(E::ENTITY_NAME_STATIC, EndPosition::A, &endpoint)?;
+            return Ok(self.gated_count(selected));
+        }
         self.graph()?
             .watch_count_at(E::ENTITY_NAME_STATIC, EndPosition::A, &endpoint)
     }
@@ -5252,7 +5354,7 @@ where
             self.graph()?
                 .watch_many_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoints)?;
         Ok(crate::item::typed_map_arc_from_any_item(
-            selected,
+            self.visible_watch(selected),
             "EdgeQuery::watch_to_many",
         ))
     }
@@ -5263,6 +5365,12 @@ where
         value: &<<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::Value,
     ) -> Result<hyphae::Cell<usize, hyphae::CellImmutable>> {
         let endpoint = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(value)?;
+        if self.gate.is_some() {
+            let selected =
+                self.graph()?
+                    .watch_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint)?;
+            return Ok(self.gated_count(selected));
+        }
         self.graph()?
             .watch_count_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint)
     }
@@ -5277,7 +5385,7 @@ where
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
         let selected = self.graph()?.watch_between(E::ENTITY_NAME_STATIC, &a, &b)?;
         Ok(crate::item::typed_map_arc_from_any_item(
-            selected,
+            self.visible_watch(selected),
             "EdgeQuery::watch_between",
         ))
     }
@@ -5290,6 +5398,10 @@ where
     ) -> Result<hyphae::Cell<usize, hyphae::CellImmutable>> {
         let a = <<E::Ends as TypedEdgeEnds>::A as EndpointSpec>::erase(a)?;
         let b = <<E::Ends as TypedEdgeEnds>::B as EndpointSpec>::erase(b)?;
+        if self.gate.is_some() {
+            let selected = self.graph()?.watch_between(E::ENTITY_NAME_STATIC, &a, &b)?;
+            return Ok(self.gated_count(selected));
+        }
         self.graph()?
             .watch_count_between(E::ENTITY_NAME_STATIC, &a, &b)
     }
@@ -5327,7 +5439,7 @@ where
         ids.extend(graph.edge_ids_at(E::ENTITY_NAME_STATIC, EndPosition::B, &endpoint));
         ids.sort();
         ids.dedup();
-        Ok(self.materialize(ids))
+        Ok(self.materialize(self.visible(ids)))
     }
 
     /// Reactive undirected-style lookup across both endpoint positions.
@@ -5340,7 +5452,7 @@ where
             .graph()?
             .watch_incident(E::ENTITY_NAME_STATIC, &endpoint)?;
         Ok(crate::item::typed_map_arc_from_any_item(
-            selected,
+            self.visible_watch(selected),
             "EdgeQuery::watch_incident",
         ))
     }

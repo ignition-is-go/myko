@@ -121,6 +121,25 @@ impl QueryBuildContext {
         self.registry.clone()
     }
 
+    /// The caller's gate for edge type `E`, `None` when it sees every edge.
+    fn edge_gate<E: crate::graph::GraphEdge>(&self) -> Option<crate::query::EdgeGate> {
+        crate::query::EdgeGate::new(
+            E::ENTITY_NAME_STATIC,
+            &self.query_context.req.read_access(),
+            &self.registry,
+        )
+    }
+
+    fn gate_edges<E: crate::graph::GraphEdge>(
+        &self,
+        edges: Result<FilteredCellMap, String>,
+    ) -> Result<FilteredCellMap, String> {
+        match self.edge_gate::<E>() {
+            Some(gate) => edges.map(|edges| gate.watch(edges)),
+            None => edges,
+        }
+    }
+
     /// Build an index-seeded graph watch for generated edge queries.
     #[doc(hidden)]
     pub fn graph_watch_at<E>(
@@ -139,9 +158,11 @@ impl QueryBuildContext {
         let graph = server
             .graph_index()
             .ok_or_else(|| "application has no graph registrations".to_string())?;
-        graph
-            .watch_at(E::ENTITY_NAME_STATIC, position, endpoint)
-            .map_err(|error| error.to_string())
+        self.gate_edges::<E>(
+            graph
+                .watch_at(E::ENTITY_NAME_STATIC, position, endpoint)
+                .map_err(|error| error.to_string()),
+        )
     }
 
     /// Build one index-seeded graph watch for a union of endpoint addresses.
@@ -162,9 +183,11 @@ impl QueryBuildContext {
         let graph = server
             .graph_index()
             .ok_or_else(|| "application has no graph registrations".to_string())?;
-        graph
-            .watch_many_at(E::ENTITY_NAME_STATIC, position, endpoints)
-            .map_err(|error| error.to_string())
+        self.gate_edges::<E>(
+            graph
+                .watch_many_at(E::ENTITY_NAME_STATIC, position, endpoints)
+                .map_err(|error| error.to_string()),
+        )
     }
 
     /// Build a routed live view of one concrete entity type reached through
@@ -238,9 +261,11 @@ impl QueryBuildContext {
         let graph = server
             .graph_index()
             .ok_or_else(|| "application has no graph registrations".to_string())?;
-        let edges = graph
-            .watch_incident(E::ENTITY_NAME_STATIC, endpoint)
-            .map_err(|error| error.to_string())?;
+        let edges = self.gate_edges::<E>(
+            graph
+                .watch_incident(E::ENTITY_NAME_STATIC, endpoint)
+                .map_err(|error| error.to_string()),
+        )?;
         let edges = crate::item::typed_map_arc_from_any_item::<E>(
             edges,
             "QueryBuildContext::graph_neighbors_at",
@@ -270,9 +295,11 @@ impl QueryBuildContext {
         let graph = server
             .graph_index()
             .ok_or_else(|| "application has no graph registrations".to_string())?;
-        graph
-            .watch_between(E::ENTITY_NAME_STATIC, a, b)
-            .map_err(|error| error.to_string())
+        self.gate_edges::<E>(
+            graph
+                .watch_between(E::ENTITY_NAME_STATIC, a, b)
+                .map_err(|error| error.to_string()),
+        )
     }
 
     /// Build a bounded, index-backed graph watch without materializing the
@@ -288,6 +315,11 @@ impl QueryBuildContext {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
+        // A pushed-down window pages edges before the gate could drop
+        // any, so a restricted caller's window is taken over the gated map.
+        if self.edge_gate::<E>().is_some() {
+            return Ok(None);
+        }
         let server = self
             .server_ctx
             .as_ref()
@@ -312,6 +344,11 @@ impl QueryBuildContext {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
+        // A pushed-down window pages edges before the gate could drop
+        // any, so a restricted caller's window is taken over the gated map.
+        if self.edge_gate::<E>().is_some() {
+            return Ok(None);
+        }
         let server = self
             .server_ctx
             .as_ref()
@@ -336,6 +373,11 @@ impl QueryBuildContext {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
+        // A pushed-down window pages edges before the gate could drop
+        // any, so a restricted caller's window is taken over the gated map.
+        if self.edge_gate::<E>().is_some() {
+            return Ok(None);
+        }
         let server = self
             .server_ctx
             .as_ref()
