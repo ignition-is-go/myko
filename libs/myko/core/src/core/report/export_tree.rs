@@ -297,7 +297,7 @@ impl crate::report::ReportHandler for ExportEntityTree {
                 }
             }
         } else {
-            ctx.registry()
+            ctx.__registry().clone()
         };
 
         eprintln!(

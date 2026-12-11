@@ -90,6 +90,15 @@ pub trait RegistryScoped: sealed::Sealed {
 
     /// The store registry, for traversing entities by runtime-determined type
     /// name (e.g. relationship-graph walks).
+    ///
+    /// The registry holds every row. Reads through it bypass the request's
+    /// row filtering, so a handler serving a caller can return rows the
+    /// caller may not read. Use the context's queries, reports and graph
+    /// reads, which are gated.
+    #[deprecated(
+        since = "7.6.0",
+        note = "bypasses row filtering; read through the context's queries, reports or graph reads"
+    )]
     fn registry(&self) -> Arc<StoreRegistry> {
         self.__registry().clone()
     }
@@ -288,19 +297,25 @@ pub trait EventPublishing: ServerScoped {
     #[doc(hidden)]
     fn __command_id(&self) -> &Arc<str>;
 
-    /// Who the emitted writes are made by. Required: a context that can
-    /// write must say for whom, so the row policy can check it at commit.
+    /// Who the emitted writes are made by, checked by the row policy at
+    /// commit. The default writes as the system, as every implementation did
+    /// before row access existed. Myko's own request contexts override it
+    /// with the caller.
     #[doc(hidden)]
-    fn __write_authority(&self) -> &crate::server::WriteAuthority;
+    fn __write_authority(&self) -> &crate::server::WriteAuthority {
+        static SYSTEM: crate::server::WriteAuthority = crate::server::WriteAuthority::System {
+            reason: "EventPublishing implementation without a writer",
+        };
+        &SYSTEM
+    }
 
     #[doc(hidden)]
-    fn __emit_err(&self, error: crate::server::PersistError) -> CommandError {
-        let tx = self.__request().tx.to_string();
-        let command_id = self.__command_id().to_string();
-        match error.denied {
-            Some(denied) => CommandError::forbidden(tx, command_id, *denied),
-            None => CommandError::new(tx, command_id, error.to_string()),
-        }
+    fn __emit_err(&self, message: impl std::fmt::Display) -> CommandError {
+        CommandError::new(
+            self.__request().tx.to_string(),
+            self.__command_id().to_string(),
+            message.to_string(),
+        )
     }
 
     /// Emit a SET event for an item.

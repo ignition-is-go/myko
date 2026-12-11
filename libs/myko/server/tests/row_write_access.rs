@@ -122,7 +122,7 @@ async fn eventually(mut done: impl FnMut() -> bool) -> TestResult {
 
 fn refused_as_forbidden(result: Result<Value, String>) -> String {
     let message = result.expect_err("the write was refused");
-    assert!(message.starts_with("forbidden"), "{message}");
+    assert!(message.contains("forbidden: "), "{message}");
     message
 }
 

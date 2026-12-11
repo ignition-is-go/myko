@@ -582,12 +582,7 @@ impl WsWriter for Writer {
 
     fn send_serialized_command(&self, _: Arc<str>, _: String, _: EncodedCommandMessage) {}
 
-    fn send_report_response(
-        &self,
-        tx: Arc<str>,
-        _: myko::server::SubscriptionEpoch,
-        output: Arc<dyn AnyOutput>,
-    ) {
+    fn send_report_response(&self, tx: Arc<str>, output: Arc<dyn AnyOutput>) {
         self.sink.on_report(tx, output);
     }
 

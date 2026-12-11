@@ -974,7 +974,6 @@ impl Partition {
         PersistError {
             entity_type: Arc::from(entity_type),
             message: format!("partition {} is closed", self.key),
-            denied: None,
         }
     }
 
@@ -1205,7 +1204,6 @@ impl Partition {
         let cause = PersistError {
             entity_type: Arc::from("partition"),
             message: format!("its propagation panicked: {panicked}"),
-            denied: None,
         };
         if self.failure.set(cause.clone()).is_ok() {
             tracing::error!(partition = %self.key, %cause, "partition failed");
@@ -1219,7 +1217,6 @@ impl Partition {
         self.failure().map(|cause| PersistError {
             entity_type: Arc::from(entity_type),
             message: format!("partition {} failed: {cause}", self.key),
-            denied: None,
         })
     }
 
@@ -1323,7 +1320,6 @@ pub(crate) fn backwards(entity_type: &str, to: Option<&PartitionKey>) -> Persist
             "a partition's wave cannot write {target}: data flows from shared data into \
              partitions, never back or across"
         ),
-        denied: None,
     }
 }
 
@@ -1927,7 +1923,6 @@ impl Partitions {
                 || "the item names no partition".to_owned(),
                 |key| format!("partition {key} is not open"),
             ),
-            denied: None,
         }
     }
 

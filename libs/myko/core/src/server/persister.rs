@@ -19,9 +19,6 @@ use crate::wire::MEvent;
 pub struct PersistError {
     pub entity_type: std::sync::Arc<str>,
     pub message: String,
-    /// Set when the row policy refused the write; `message` is then safe
-    /// to show the writer.
-    pub denied: Option<Box<super::WriteDenied>>,
 }
 
 impl std::fmt::Display for PersistError {

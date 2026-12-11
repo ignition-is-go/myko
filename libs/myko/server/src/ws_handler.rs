@@ -518,6 +518,7 @@ enum DeferredOutbound {
     Report(Arc<str>, SubscriptionEpoch, Arc<dyn AnyOutput>, Instant),
     Query {
         response: PendingQueryResponse,
+        epoch: SubscriptionEpoch,
         is_view: bool,
         queued_at: Instant,
     },
@@ -984,7 +985,7 @@ impl WsHandler {
             })
             .collect();
         Self::apply_client_events(&session.client_id, &Self::message_context(state), || {
-            ctx.apply_item_event_batch(&writer, items)
+            ctx.apply_item_event_batch_as(&writer, items)
         });
         true
     }
@@ -1525,12 +1526,11 @@ impl WsHandler {
     }
 
     fn materialize_query(
-        response: PendingQueryResponse,
+        (response, epoch): crate::view_sampling::Stamped,
         is_view: bool,
         diagnostics: &DeliveryDiagnostics,
     ) -> OutboundMessage {
         let tx = response.tx.clone();
-        let epoch = response.epoch;
         let started = Instant::now();
         let response = response.into_wire();
         let message = OutboundMessage::Response {
@@ -1626,13 +1626,13 @@ impl WsHandler {
                                 && !diagnostics.enabled();
                             Self::materialize_report(&tx, epoch, &output, queued_at, &diagnostics, encode_json)
                         }
-                        Some(DeferredOutbound::Query { response, is_view, queued_at }) => {
+                        Some(DeferredOutbound::Query { response, epoch, is_view, queued_at }) => {
                             diagnostics.queue(deferred_rx.len().saturating_add(1), Some((&response.tx, queued_at.elapsed())));
                             if is_view {
-                                let Some(response) = delivery.push(response, queued_at) else { continue; };
+                                let Some(response) = delivery.push((response, epoch), queued_at) else { continue; };
                                 Self::materialize_query(response, true, &diagnostics)
                             } else {
-                                Self::materialize_query(response, false, &diagnostics)
+                                Self::materialize_query((response, epoch), false, &diagnostics)
                             }
                         }
                         Some(DeferredOutbound::CommandResult(response)) => {
@@ -2637,7 +2637,7 @@ impl WsHandler {
                 let writer =
                     WriteAuthority::of_request(message_context.auth.as_ref(), "trusted gateway");
                 Self::apply_client_events(&session.client_id, message_context, || {
-                    ctx.apply_item_event_batch(&writer, ctx.parse_events(vec![event]))
+                    ctx.apply_item_event_batch_as(&writer, ctx.parse_events(vec![event]))
                 });
                 drop(ctx);
             }
@@ -2645,7 +2645,7 @@ impl WsHandler {
                 let writer =
                     WriteAuthority::of_request(message_context.auth.as_ref(), "trusted gateway");
                 Self::apply_client_events(&session.client_id, message_context, || {
-                    ctx.apply_item_event_batch(&writer, ctx.parse_events(events))
+                    ctx.apply_item_event_batch_as(&writer, ctx.parse_events(events))
                 });
                 drop(ctx);
             }
@@ -3022,7 +3022,13 @@ impl WsWriter for ChannelWriter {
         pushed != Pushed::Closed
     }
 
-    fn send_report_response(
+    /// Without a binding the response is the first binding's, and is
+    /// dropped once its subscription was rebound.
+    fn send_report_response(&self, tx: Arc<str>, output: Arc<dyn AnyOutput>) {
+        self.send_report_response_at(tx, SubscriptionEpoch::default(), output);
+    }
+
+    fn send_report_response_at(
         &self,
         tx: Arc<str>,
         epoch: SubscriptionEpoch,
@@ -3053,13 +3059,24 @@ impl WsWriter for ChannelWriter {
         }
     }
 
+    /// As [`Self::send_report_response`].
     fn send_query_response(&self, response: PendingQueryResponse, is_view: bool) {
+        self.send_query_response_at(response, is_view, SubscriptionEpoch::default());
+    }
+
+    fn send_query_response_at(
+        &self,
+        response: PendingQueryResponse,
+        is_view: bool,
+        epoch: SubscriptionEpoch,
+    ) {
         if self.deferred_dead() {
             return;
         }
         let tx = response.tx.clone();
         let result = self.deferred_tx.try_send(DeferredOutbound::Query {
             response,
+            epoch,
             is_view,
             queued_at: Instant::now(),
         });
@@ -3735,7 +3752,6 @@ mod tests {
             outgoing_format: Arc::new(AtomicU8::new(MykoProtocol::JSON.into())),
         };
         let response = |sequence| PendingQueryResponse {
-            epoch: myko::server::SubscriptionEpoch::default(),
             tx: "query-tx".into(),
             sequence,
             upsert_items: Vec::new(),
@@ -3767,7 +3783,6 @@ mod tests {
     fn command_completion_follows_causally_prior_query_response() {
         let (deferred_tx, mut deferred_rx) = mpsc::channel(2);
         let query = PendingQueryResponse {
-            epoch: myko::server::SubscriptionEpoch::default(),
             tx: "query-tx".into(),
             sequence: 1,
             upsert_items: Vec::new(),
@@ -3785,6 +3800,7 @@ mod tests {
             deferred_tx
                 .try_send(DeferredOutbound::Query {
                     response: query,
+                    epoch: SubscriptionEpoch::default(),
                     is_view: false,
                     queued_at: Instant::now(),
                 })

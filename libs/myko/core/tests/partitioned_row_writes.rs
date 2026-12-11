@@ -221,7 +221,7 @@ fn a_shared_move_never_lands_between_a_partitioned_rows_check_and_its_write() {
         project_id: "a".into(),
     })
     .expect("folder in a");
-    root.apply_item_event_batch(&alice(), vec![(MEventType::SET, scene("first"))])
+    root.apply_item_event_batch_as(&alice(), vec![(MEventType::SET, scene("first"))])
         .expect("alice writes her scene in a");
     root.settle();
 
@@ -237,7 +237,7 @@ fn a_shared_move_never_lands_between_a_partitioned_rows_check_and_its_write() {
         let written = Arc::clone(&written);
         std::thread::spawn(move || {
             let result =
-                root.apply_item_event_batch(&alice(), vec![(MEventType::SET, scene("second"))]);
+                root.apply_item_event_batch_as(&alice(), vec![(MEventType::SET, scene("second"))]);
             written.store(true, Ordering::SeqCst);
             result
         })

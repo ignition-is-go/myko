@@ -125,17 +125,25 @@ pub trait WsWriter: Send + Sync + 'static {
 
     /// Send a report response while allowing implementations to defer
     /// expensive serialization/conversion work off the reactive callback path.
-    fn send_report_response(
+    fn send_report_response(&self, tx: Arc<str>, output: Arc<dyn AnyOutput>) {
+        self.send(MykoMessage::ReportResponse(ReportResponse {
+            response: output.to_value(),
+            tx: tx.to_string(),
+        }));
+    }
+
+    /// [`Self::send_report_response`] for a response produced by binding
+    /// `epoch` of its subscription. A writer that rebinds subscriptions when
+    /// row access changes drops a response of an earlier binding. The
+    /// default ignores the epoch.
+    fn send_report_response_at(
         &self,
         tx: Arc<str>,
         epoch: SubscriptionEpoch,
         output: Arc<dyn AnyOutput>,
     ) {
         let _ = epoch;
-        self.send(MykoMessage::ReportResponse(ReportResponse {
-            response: output.to_value(),
-            tx: tx.to_string(),
-        }));
+        self.send_report_response(tx, output);
     }
 
     /// Send a query/view response while allowing implementations to defer
@@ -148,12 +156,23 @@ pub trait WsWriter: Send + Sync + 'static {
             self.send(MykoMessage::QueryResponse(wire));
         }
     }
+
+    /// [`Self::send_query_response`] for a response produced by binding
+    /// `epoch` of its subscription, as [`Self::send_report_response_at`].
+    fn send_query_response_at(
+        &self,
+        response: PendingQueryResponse,
+        is_view: bool,
+        epoch: SubscriptionEpoch,
+    ) {
+        let _ = epoch;
+        self.send_query_response(response, is_view);
+    }
 }
 
 #[derive(Clone)]
 pub struct PendingQueryResponse {
     pub tx: Arc<str>,
-    pub epoch: SubscriptionEpoch,
     pub sequence: u64,
     pub upsert_items: Vec<Arc<dyn AnyItem>>,
     pub deletes: Vec<Arc<str>>,
@@ -254,7 +273,7 @@ struct QueryDelivery<S> {
     /// The binding allowed to update `state`. A callback of an earlier
     /// binding still in flight when it was rebound is ignored.
     epoch: SubscriptionEpoch,
-    pending: VecDeque<PendingQueryResponse>,
+    pending: VecDeque<(PendingQueryResponse, SubscriptionEpoch)>,
     draining: bool,
 }
 
@@ -284,10 +303,10 @@ impl<S> QueryDelivery<S> {
             if epoch.is_some_and(|epoch| epoch != delivery.epoch) {
                 return false;
             }
-            let Some(mut response) = update(&mut delivery.state) else {
+            let Some(response) = update(&mut delivery.state) else {
                 return false;
             };
-            response.epoch = delivery.epoch;
+            let response = (response, delivery.epoch);
             if delivery.draining {
                 delivery.pending.push_back(response);
                 return true;
@@ -298,7 +317,7 @@ impl<S> QueryDelivery<S> {
 
         loop {
             // NOTE(cx): A writer may reenter this subscription while publishing.
-            writer.send_query_response(response, is_view);
+            writer.send_query_response_at(response.0, is_view, response.1);
             response = {
                 let Ok(mut delivery) = delivery.lock() else {
                     tracing::error!(tx, "Query subscription delivery poisoned");
@@ -670,7 +689,7 @@ impl<W: WsWriter> ClientSession<W> {
                     *last = Some(Arc::clone(output));
                 }
                 crate::server::dispatch_metrics::record_report_response(&report_id_for_metrics);
-                writer.send_report_response(tx_clone.clone(), epoch, Arc::clone(output));
+                writer.send_report_response_at(tx_clone.clone(), epoch, Arc::clone(output));
             }
             Signal::Complete => {}
             Signal::Error(e) => {
@@ -886,7 +905,6 @@ impl PushedQuerySubscriptionState {
 
         PendingQueryResponse {
             tx,
-            epoch: SubscriptionEpoch::default(),
             sequence,
             upsert_items,
             deletes,
@@ -1021,7 +1039,6 @@ impl QuerySubscriptionState {
 
         Some(PendingQueryResponse {
             tx,
-            epoch: SubscriptionEpoch::default(),
             sequence: seq,
             upsert_items,
             deletes,
@@ -1173,7 +1190,6 @@ impl QuerySubscriptionState {
         self.sequence = self.sequence.saturating_add(1);
         Some(PendingQueryResponse {
             tx,
-            epoch: SubscriptionEpoch::default(),
             sequence,
             upsert_items,
             deletes,
@@ -1291,7 +1307,6 @@ impl QuerySubscriptionState {
 
         Some(PendingQueryResponse {
             tx,
-            epoch: SubscriptionEpoch::default(),
             sequence,
             upsert_items,
             deletes,

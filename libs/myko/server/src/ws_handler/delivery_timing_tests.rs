@@ -106,7 +106,6 @@ async fn authorization_time_is_not_serialization_or_socket_send_time()
 
 fn pending_response(tx: &str, sequence: u64) -> PendingQueryResponse {
     PendingQueryResponse {
-        epoch: myko::server::SubscriptionEpoch::default(),
         tx: tx.into(),
         sequence,
         upsert_items: Vec::new(),
@@ -126,8 +125,14 @@ fn query_and_view_materialization_preserves_wire_response_fields()
     for is_view in [false, true] {
         let diagnostics =
             DeliveryDiagnostics::for_timing_test("materialize-client", "127.0.0.1:1234".parse()?);
-        let message =
-            WsHandler::materialize_query(pending_response("response-tx", 4), is_view, &diagnostics);
+        let message = WsHandler::materialize_query(
+            (
+                pending_response("response-tx", 4),
+                SubscriptionEpoch::default(),
+            ),
+            is_view,
+            &diagnostics,
+        );
         let response = match message {
             OutboundMessage::Response {
                 message: MykoMessage::ViewResponse(response),
@@ -181,12 +186,24 @@ fn sampled_view_wait_is_not_materialization_time() -> Result<(), Box<dyn std::er
     );
     assert!(
         delivery
-            .push(pending_response("sampled-tx", 0), now)
+            .push(
+                (
+                    pending_response("sampled-tx", 0),
+                    SubscriptionEpoch::default()
+                ),
+                now
+            )
             .is_some()
     );
     assert!(
         delivery
-            .push(pending_response("sampled-tx", 1), now)
+            .push(
+                (
+                    pending_response("sampled-tx", 1),
+                    SubscriptionEpoch::default()
+                ),
+                now
+            )
             .is_none()
     );
     assert_eq!(diagnostics.timing_maxima_ms(), Some((0.0, 0.0, 0.0)));

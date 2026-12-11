@@ -113,7 +113,7 @@ impl ReportHandler for WindbackStatus {
 
     fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<Self::Output>, Definite> {
         let client_id = ctx.client_id().map_or_else(Arc::<str>::default, Arc::from);
-        let store = ctx.registry().get_or_create(Client::ENTITY_NAME_STATIC);
+        let store = ctx.__registry().get_or_create(Client::ENTITY_NAME_STATIC);
 
         store.get(&client_id).map(|client| {
             let windback = client

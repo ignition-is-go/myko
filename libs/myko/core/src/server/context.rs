@@ -1648,7 +1648,6 @@ impl MykoServerContext {
                         message: "this write of a partitioned type is only available on the \
                                   context of its partition"
                             .into(),
-                        denied: None,
                     })
                 });
         }
@@ -1670,7 +1669,6 @@ impl MykoServerContext {
                 message: "this write mixes shared and partitioned types; write each part on \
                           its own context"
                     .into(),
-                denied: None,
             });
         }
         Ok(Some(partitions.root().clone()))
@@ -1833,7 +1831,7 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn apply_event_batch(&self, events: Vec<MEvent>) -> Result<usize, PersistError> {
-        self.apply_item_event_batch(&SERVER, self.parse_events(events))
+        self.apply_item_event_batch(self.parse_events(events))
     }
 
     /// [`apply_event_batch`](Self::apply_event_batch) for events whose items
@@ -1843,7 +1841,20 @@ impl MykoServerContext {
     /// # Errors
     ///
     /// Returns an error when the requested operation cannot be completed.
-    pub fn apply_item_event_batch(
+    pub fn apply_item_event_batch(&self, events: Vec<IngestEvent>) -> Result<usize, PersistError> {
+        self.apply_item_event_batch_as(&SERVER, events)
+    }
+
+    /// [`apply_item_event_batch`](Self::apply_item_event_batch) on behalf
+    /// of `writer`, whose row access is checked when each event commits.
+    /// Transports applying a client's events use this, never the system
+    /// form above.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the requested operation cannot be completed,
+    /// or when the row policy refuses a write.
+    pub fn apply_item_event_batch_as(
         &self,
         writer: &WriteAuthority,
         events: Vec<IngestEvent>,
@@ -2162,7 +2173,6 @@ impl MykoServerContext {
         PersistError {
             entity_type: Arc::from(item.entity_type()),
             message: format!("causal loop protection: {message}"),
-            denied: None,
         }
     }
 
@@ -2433,7 +2443,6 @@ impl MykoServerContext {
         let Some(mut plan) = proposal.rewrite().map_err(|message| PersistError {
             entity_type: Arc::from("mutation"),
             message,
-            denied: None,
         })?
         else {
             return Ok(None);
@@ -2450,7 +2459,6 @@ impl MykoServerContext {
             match proposal.rewrite().map_err(|message| PersistError {
                 entity_type: Arc::from("mutation"),
                 message,
-                denied: None,
             })? {
                 Some(next) => plan = next,
                 None => return Ok(Some(plan)),
@@ -2459,7 +2467,6 @@ impl MykoServerContext {
         Err(PersistError {
             entity_type: Arc::from("mutation"),
             message: "mutation representation rewrite did not converge".into(),
-            denied: None,
         })
     }
 
@@ -2507,7 +2514,6 @@ impl MykoServerContext {
         .map_err(|denied| PersistError {
             entity_type: Arc::from(denied.denied.entity_type),
             message: denied.to_string(),
-            denied: Some(Box::new(denied)),
         })?;
         // Checked as a reversal first, which runs the most validators, so the
         // common case with none to run never reads the provenance.
@@ -2532,7 +2538,6 @@ impl MykoServerContext {
         .map_err(|message| PersistError {
             entity_type: Arc::from("mutation"),
             message,
-            denied: None,
         })
     }
 
@@ -2629,12 +2634,10 @@ impl MykoServerContext {
                     .ok_or_else(|| PersistError {
                         entity_type: event.item_type.clone(),
                         message: "no parser for this entity type".into(),
-                        denied: None,
                     })?;
                 let item = parse(event.item).map_err(|error| PersistError {
                     entity_type: event.item_type.clone(),
                     message: error.to_string(),
-                    denied: None,
                 })?;
                 Ok((item, event.change_type))
             })
@@ -2737,7 +2740,6 @@ impl MykoServerContext {
                     message: "a write a rewriter would change cannot be applied after its \
                               admission; write it outside a shared write"
                         .into(),
-                    denied: None,
                 });
             }
             let (upserts, deletes) = if change == MEventType::SET {
@@ -3105,7 +3107,6 @@ impl MykoServerContext {
         PersistError {
             entity_type: Arc::from(item.entity_type()),
             message: format!("graph mutation rejected: {error}"),
-            denied: None,
         }
     }
 
