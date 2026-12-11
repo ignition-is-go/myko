@@ -159,37 +159,91 @@ impl Authorizer for Policy {
         false
     }
     fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
-        let subject = identity?.principal.subject.clone();
-        let editor = RoleKey("editor".into());
-        let mut overwrites = Vec::new();
-        for (project, actions) in grants(&subject) {
-            let allow = TYPES
-                .iter()
-                .flat_map(|entity_type| {
-                    actions.iter().map(|action| EntityScope {
-                        entity_type,
-                        action: *action,
-                    })
-                })
-                .collect();
-            overwrites.push((
-                ResourceRef {
-                    entity_type: "RlProject",
-                    id: (*project).into(),
-                },
-                SubjectRef::Principal(subject.clone().into()),
-                Capability::new(allow, vec![]).ok()?,
-            ));
-        }
-        Some(Access::compile(
-            Who {
-                principal: subject.into(),
-                roles: Arc::from([editor.clone()]),
-            },
-            [(SubjectRef::Role(editor), Capability::default())],
-            overwrites,
-        ))
+        let subject = &identity?.principal.subject;
+        access(subject, grants(subject).iter().copied())
     }
+}
+
+/// [`Policy`] whose per-user overwrites an admin removes and restores while
+/// sessions stay open. Each edit moves the policy revision.
+#[derive(Default)]
+pub struct LivePolicy {
+    removed: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    revision: std::sync::atomic::AtomicU64,
+}
+impl LivePolicy {
+    pub fn remove(&self, subject: &str, project: &str) {
+        self.edit(|removed| removed.insert((subject.into(), project.into())));
+    }
+    pub fn restore(&self, subject: &str, project: &str) {
+        self.edit(|removed| removed.remove(&(subject.into(), project.into())));
+    }
+    fn edit(&self, change: impl FnOnce(&mut std::collections::HashSet<(String, String)>) -> bool) {
+        change(&mut self.removed.lock().expect("policy lock"));
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+impl Authorizer for LivePolicy {
+    fn authorize(
+        &self,
+        _: &AuthenticatedIdentity,
+        _: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+    fn inspects_proposed_events(&self) -> bool {
+        false
+    }
+    fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        let subject = &identity?.principal.subject;
+        let removed = self.removed.lock().ok()?;
+        access(
+            subject,
+            grants(subject)
+                .iter()
+                .copied()
+                .filter(|(project, _)| !removed.contains(&(subject.clone(), (*project).into()))),
+        )
+    }
+}
+
+fn access<'a>(
+    subject: &str,
+    grants: impl Iterator<Item = (&'a str, &'a [EntityAction])>,
+) -> Option<Arc<Access>> {
+    let editor = RoleKey("editor".into());
+    let mut overwrites = Vec::new();
+    for (project, actions) in grants {
+        let allow = TYPES
+            .iter()
+            .flat_map(|entity_type| {
+                actions.iter().map(|action| EntityScope {
+                    entity_type,
+                    action: *action,
+                })
+            })
+            .collect();
+        overwrites.push((
+            ResourceRef {
+                entity_type: "RlProject",
+                id: project.into(),
+            },
+            SubjectRef::Principal(subject.to_owned().into()),
+            Capability::new(allow, vec![]).ok()?,
+        ));
+    }
+    Some(Access::compile(
+        Who {
+            principal: subject.to_owned().into(),
+            roles: Arc::from([editor.clone()]),
+        },
+        [(SubjectRef::Role(editor), Capability::default())],
+        overwrites,
+    ))
 }
 
 pub struct Fixture {
@@ -217,6 +271,17 @@ impl Fixture {
 /// Project `a` holds scenes a1..a3, `b` holds b1. Source `shared` is listed
 /// by both projects, `b-only` by `b`.
 pub async fn fixture() -> TestResult<Fixture> {
+    fixture_with(MykoAuthProvider::new(Arc::new(Tokens), Arc::new(Policy))).await
+}
+
+/// The fixture with live permissions under a [`LivePolicy`] the test edits.
+pub async fn live_fixture() -> TestResult<(Fixture, Arc<LivePolicy>)> {
+    let policy = Arc::new(LivePolicy::default());
+    let provider = MykoAuthProvider::new(Arc::new(Tokens), policy.clone()).with_live_permissions();
+    Ok((fixture_with(provider).await?, policy))
+}
+
+async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
     let server = Arc::new(MykoServer::builder().build());
     let ctx = server.ctx();
     for p in ["a", "b"] {
@@ -247,7 +312,7 @@ pub async fn fixture() -> TestResult<Fixture> {
     }
     ctx.settle();
 
-    let provider = Arc::new(MykoAuthProvider::new(Arc::new(Tokens), Arc::new(Policy)));
+    let provider = Arc::new(provider);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let runtime = server.clone();

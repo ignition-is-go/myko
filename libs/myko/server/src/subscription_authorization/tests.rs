@@ -111,14 +111,16 @@ async fn queued_query_view_and_report_data_are_blocked_on_permission_loss() -> R
         let (cancel, mut cancelled) = mpsc::unbounded_channel();
         let subscriptions = SubscriptionAuthorization::new(cancel);
         let request = request(kind, "queued");
-        assert!(subscriptions.register(&request));
+        assert!(subscriptions.register(&request, &session));
         let queued = response(kind, "queued");
         assert!(matches!(
-            subscriptions.delivery(&queued, &session),
+            subscriptions.delivery(&queued, SubscriptionEpoch::default(), &session),
             Delivery::Allow
         ));
         policy.0.store(1, Ordering::Release);
-        let Delivery::Error(error) = subscriptions.delivery(&queued, &session) else {
+        let Delivery::Error(error) =
+            subscriptions.delivery(&queued, SubscriptionEpoch::default(), &session)
+        else {
             return Err(AuthError::Unavailable);
         };
         assert!(matches!(
@@ -135,27 +137,137 @@ async fn queued_query_view_and_report_data_are_blocked_on_permission_loss() -> R
             "queued"
         );
         assert!(matches!(
-            subscriptions.delivery(&queued, &session),
+            subscriptions.delivery(&queued, SubscriptionEpoch::default(), &session),
             Delivery::Drop
         ));
         policy.0.store(2, Ordering::Release);
         assert!(matches!(
-            subscriptions.delivery(&queued, &session),
+            subscriptions.delivery(&queued, SubscriptionEpoch::default(), &session),
             Delivery::Drop
         ));
-        assert!(!subscriptions.register(&request));
-        assert!(subscriptions.register(&self::request(kind, "new-request")));
+        assert!(!subscriptions.register(&request, &session));
+        assert!(subscriptions.register(&self::request(kind, "new-request"), &session));
         assert!(matches!(
-            subscriptions.delivery(&response(kind, "new-request"), &session),
+            subscriptions.delivery(
+                &response(kind, "new-request"),
+                SubscriptionEpoch::default(),
+                &session
+            ),
             Delivery::Allow
         ));
         subscriptions.cancel("new-request");
         assert!(!subscriptions.active("new-request"));
         assert!(matches!(
-            subscriptions.delivery(&response(kind, "new-request"), &session),
+            subscriptions.delivery(
+                &response(kind, "new-request"),
+                SubscriptionEpoch::default(),
+                &session
+            ),
             Delivery::Drop
         ));
     }
     session.check()?;
     Ok(())
+}
+
+mod revocation {
+    use super::*;
+    use myko_auth::{
+        Access, Capability, EntityAction, EntityScope, ResourceRef, RoleKey, SubjectRef, Who,
+    };
+
+    mod project {
+        use myko::prelude::*;
+        #[myko_item(securable)]
+        pub struct SaProject {
+            pub name: String,
+        }
+    }
+
+    /// Reads project `p` while the revision is even, nothing while odd.
+    struct RowPolicy(AtomicU64);
+    impl Authorizer for RowPolicy {
+        fn authorize(
+            &self,
+            _: &AuthenticatedIdentity,
+            _: AuthorizationRequest<'_>,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+        fn revision(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+        fn row_access(&self, _: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+            let read = Capability::new(
+                vec![EntityScope {
+                    entity_type: "SaProject",
+                    action: EntityAction::Read,
+                }],
+                vec![],
+            )
+            .ok()?;
+            let overwrites = self.revision().is_multiple_of(2).then(|| {
+                (
+                    ResourceRef {
+                        entity_type: "SaProject",
+                        id: "p".into(),
+                    },
+                    SubjectRef::Principal("user".into()),
+                    read,
+                )
+            });
+            Some(Access::compile(
+                Who {
+                    principal: "user".into(),
+                    roles: Arc::from([RoleKey("member".into())]),
+                },
+                [],
+                overwrites,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_built_for_revoked_access_are_not_delivered() -> Result<(), AuthError> {
+        let policy = Arc::new(RowPolicy(AtomicU64::new(0)));
+        let session = MykoAuthProvider::new(Arc::new(Identity), policy.clone())
+            .with_live_permissions()
+            .authenticate(Credentials::default())
+            .await?;
+        let (cancel, _cancelled) = mpsc::unbounded_channel();
+        let subscriptions = SubscriptionAuthorization::new(cancel);
+        let request = request(OperationKind::Query, "rows");
+        assert!(subscriptions.register(&request, &session));
+        let queued = response(OperationKind::Query, "rows");
+        let first = SubscriptionEpoch::default();
+        assert!(matches!(
+            subscriptions.delivery(&queued, first, &session),
+            Delivery::Allow
+        ));
+
+        policy.0.store(1, Ordering::Release);
+        // Before the read loop rechecks: the frame was built for the old access.
+        assert!(matches!(
+            subscriptions.delivery(&queued, first, &session),
+            Delivery::Drop
+        ));
+        let rechecked = subscriptions.recheck(&session);
+        assert!(rechecked.errors.is_empty());
+        let [rebind] = rechecked.rebinds.as_slice() else {
+            return Err(AuthError::Unavailable);
+        };
+        assert_eq!(rebind.tx.as_ref(), "rows");
+        assert!(rebind.epoch > first);
+        assert!(matches!(
+            subscriptions.delivery(&queued, first, &session),
+            Delivery::Drop
+        ));
+        assert!(matches!(
+            subscriptions.delivery(&queued, rebind.epoch, &session),
+            Delivery::Allow
+        ));
+        // Nothing changed since: no second rebind.
+        assert!(subscriptions.recheck(&session).rebinds.is_empty());
+        Ok(())
+    }
 }

@@ -361,7 +361,12 @@ impl WsWriter for Socket {
     ) {
     }
 
-    fn send_report_response(&self, tx: Arc<str>, output: Arc<dyn AnyOutput>) {
+    fn send_report_response(
+        &self,
+        tx: Arc<str>,
+        _: myko::server::SubscriptionEpoch,
+        output: Arc<dyn AnyOutput>,
+    ) {
         drop(self.0.lock().send((tx, output)));
     }
 }

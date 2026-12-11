@@ -106,6 +106,7 @@ async fn authorization_time_is_not_serialization_or_socket_send_time()
 
 fn pending_response(tx: &str, sequence: u64) -> PendingQueryResponse {
     PendingQueryResponse {
+        epoch: myko::server::SubscriptionEpoch::default(),
         tx: tx.into(),
         sequence,
         upsert_items: Vec::new(),
@@ -128,8 +129,14 @@ fn query_and_view_materialization_preserves_wire_response_fields()
         let message =
             WsHandler::materialize_query(pending_response("response-tx", 4), is_view, &diagnostics);
         let response = match message {
-            OutboundMessage::Message(MykoMessage::ViewResponse(response)) if is_view => response,
-            OutboundMessage::Message(MykoMessage::QueryResponse(response)) if !is_view => response,
+            OutboundMessage::Response {
+                message: MykoMessage::ViewResponse(response),
+                ..
+            } if is_view => response,
+            OutboundMessage::Response {
+                message: MykoMessage::QueryResponse(response),
+                ..
+            } if !is_view => response,
             _ => return Err(std::io::Error::other("wrong response kind").into()),
         };
         assert_eq!(response.tx.as_ref(), "response-tx");
@@ -191,7 +198,7 @@ fn sampled_view_wait_is_not_materialization_time() -> Result<(), Box<dyn std::er
         .ok_or_else(|| std::io::Error::other("view did not become due"))?;
     let message = WsHandler::materialize_query(response, true, &diagnostics);
     assert!(
-        matches!(message, OutboundMessage::Message(MykoMessage::ViewResponse(response)) if response.sequence == 1)
+        matches!(message, OutboundMessage::Response { message: MykoMessage::ViewResponse(response), .. } if response.sequence == 1)
     );
     let (materialize_ms, _, _) = diagnostics
         .timing_maxima_ms()

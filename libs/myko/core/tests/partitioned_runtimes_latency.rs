@@ -207,7 +207,12 @@ impl WsWriter for Socket {
     ) {
     }
 
-    fn send_report_response(&self, _tx: Arc<str>, output: Arc<dyn AnyOutput>) {
+    fn send_report_response(
+        &self,
+        _tx: Arc<str>,
+        _: myko::server::SubscriptionEpoch,
+        output: Arc<dyn AnyOutput>,
+    ) {
         if let Some(total) = output.as_any().downcast_ref::<i64>() {
             // The receiver is gone once the probe has finished.
             let _closed = self.0.lock().send(*total).is_err();

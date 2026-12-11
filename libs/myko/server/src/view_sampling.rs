@@ -233,6 +233,7 @@ mod tests {
 
     fn response(sequence: u64, rows: &[(&str, u32)], deletes: &[&str]) -> PendingQueryResponse {
         PendingQueryResponse {
+            epoch: myko::server::SubscriptionEpoch::default(),
             tx: "view".into(),
             sequence,
             upsert_items: rows
