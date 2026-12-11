@@ -50,11 +50,13 @@ struct Inner {
     watcher_started: AtomicBool,
     access: Mutex<AccessMemo>,
 }
-/// Compiled access per principal, valid for one policy revision.
+/// Compiled access per caller, valid for one policy revision. Under
+/// `TokenScopes` two sessions of one principal can hold different tokens,
+/// so the token's scopes are part of the key.
 #[derive(Default)]
 struct AccessMemo {
     revision: u64,
-    by_principal: HashMap<Principal, Arc<Access>>,
+    by_principal: HashMap<(Principal, Vec<String>), Arc<Access>>,
 }
 #[derive(Default)]
 struct PolicyState {
@@ -673,15 +675,21 @@ impl AccessPolicy for Permissions {
             memo.revision = revision;
             memo.by_principal.clear();
         }
-        if let Some(access) = memo.by_principal.get(&identity.principal) {
+        let mut scopes = match self.0.mode {
+            CredentialScopeMode::LocalGrants => Vec::new(),
+            CredentialScopeMode::TokenScopes => identity.scopes.clone(),
+        };
+        scopes.sort_unstable();
+        scopes.dedup();
+        let key = (identity.principal.clone(), scopes);
+        if let Some(access) = memo.by_principal.get(&key) {
             return access.clone();
         }
         let access = match self.snapshot() {
-            Ok(Some(snapshot)) => engine::compile_access(&snapshot.document, identity),
+            Ok(Some(snapshot)) => engine::compile_access(&snapshot.document, identity, self.0.mode),
             Ok(None) | Err(_) => return engine::deny_all(),
         };
-        memo.by_principal
-            .insert(identity.principal.clone(), access.clone());
+        memo.by_principal.insert(key, access.clone());
         access
     }
     fn revision(&self) -> u64 {

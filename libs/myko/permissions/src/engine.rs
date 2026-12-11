@@ -12,6 +12,7 @@ use myko_auth::{
 };
 
 use crate::{
+    CredentialScopeMode,
     error::{PermissionError, PermissionResult},
     inspection::PermissionRuleSource,
     model::{
@@ -323,14 +324,25 @@ fn find_principal<'a>(
 ///
 /// Group bindings and group overrides are not consulted. An unknown, disabled
 /// or kind-mismatched principal compiles to an Access that allows nothing.
+///
+/// Under [`CredentialScopeMode::TokenScopes`] an allow survives only when the
+/// token names that exact scope, as `SnapshotPolicy` checks it at the level
+/// whose rule decided. Inheritance then applies through the surviving allows:
+/// a token and rule both naming `Project:read` still grant `Scene:read`.
+/// Denies are kept whatever the token says.
 pub fn compile_access(
     document: &PermissionDocument,
     identity: &AuthenticatedIdentity,
+    mode: CredentialScopeMode,
 ) -> Arc<Access> {
     let Some(principal) = find_principal(document, identity) else {
         return deny_all();
     };
-    compile_principal(document, principal).unwrap_or_else(|_| deny_all())
+    let token = match mode {
+        CredentialScopeMode::LocalGrants => None,
+        CredentialScopeMode::TokenScopes => Some(identity.scopes.as_slice()),
+    };
+    compile_principal(document, principal, token).unwrap_or_else(|_| deny_all())
 }
 
 pub fn deny_all() -> Arc<Access> {
@@ -347,6 +359,7 @@ pub fn deny_all() -> Arc<Access> {
 fn compile_principal(
     document: &PermissionDocument,
     principal: &PermissionPrincipal,
+    token: Option<&[String]>,
 ) -> Result<Arc<Access>, CapabilityError> {
     let catalog = PermissionCatalog::registered();
     let grantee = PermissionGrantee::Principal(principal.id.clone());
@@ -369,7 +382,7 @@ fn compile_principal(
             .map(|rule| (rule.effect, rule.scope.as_str()));
         root.push((
             SubjectRef::Role(RoleKey(Arc::from(role.id.as_ref()))),
-            capability(catalog, role_rules)?,
+            capability(catalog, token, role_rules)?,
         ));
     }
     let overrides = document
@@ -380,7 +393,7 @@ fn compile_principal(
     let principal_key: Arc<str> = Arc::from(principal.id.as_ref());
     root.push((
         SubjectRef::Principal(principal_key.clone()),
-        capability(catalog, overrides)?,
+        capability(catalog, token, overrides)?,
     ));
     let mut overwrites = Vec::new();
     for overwrite in &document.overwrites {
@@ -414,7 +427,7 @@ fn compile_principal(
                 id: Arc::from(overwrite.resource.id.as_str()),
             },
             subject,
-            capability(catalog, scopes)?,
+            capability(catalog, token, scopes)?,
         ));
     }
     Ok(Access::compile(
@@ -428,8 +441,10 @@ fn compile_principal(
 }
 
 /// Unknown scopes are dropped: no request can name them.
+/// With a `token`, an allow it does not name is dropped.
 fn capability<'a>(
     catalog: &PermissionCatalog,
+    token: Option<&[String]>,
     rules: impl Iterator<Item = (PermissionEffect, &'a str)>,
 ) -> Result<Capability, CapabilityError> {
     let (mut allow, mut deny) = (Vec::new(), Vec::new());
@@ -438,6 +453,12 @@ fn capability<'a>(
             continue;
         };
         match effect {
+            PermissionEffect::Allow
+                if token.is_some_and(|granted| {
+                    !granted
+                        .iter()
+                        .any(|candidate| *candidate == scope.to_string())
+                }) => {}
             PermissionEffect::Allow => allow.push(scope),
             PermissionEffect::Deny => deny.push(scope),
         }

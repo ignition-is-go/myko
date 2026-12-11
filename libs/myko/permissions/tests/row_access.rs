@@ -13,8 +13,9 @@ use myko::{
     server::MykoServerContext,
 };
 use myko_auth::{
-    Access, AccessPolicy, AuthSession, AuthenticatedIdentity, Content, EntityAction, EntityScope,
-    Principal, PrincipalKind, ResourceRef, RoleKey, ScopedAuthorizer,
+    Access, AccessPolicy, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Content,
+    EntityAction, EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind,
+    ResourceRef, RoleKey, ScopePolicy, ScopedAuthorizer,
 };
 use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, CredentialScopeMode, MemoryPermissionStorage,
@@ -49,7 +50,21 @@ pub mod shared_source {
         pub name: String,
     }
 }
+pub mod scene {
+    #[allow(clippy::wildcard_imports)]
+    use myko::prelude::*;
+
+    use super::project::{RowAccessProject, RowAccessProjectId};
+
+    /// Inherits `RowAccessProject` scopes through the catalog.
+    #[myko::myko_item]
+    pub struct RowAccessScene {
+        #[belongs_to(RowAccessProject)]
+        pub project_id: RowAccessProjectId,
+    }
+}
 use project::RowAccessProject;
+use scene::RowAccessScene;
 use shared_source::RowAccessSource;
 
 const EDITOR: &str = "editor";
@@ -70,7 +85,11 @@ fn identity(subject: &str) -> TestResult<AuthenticatedIdentity> {
             kind: PrincipalKind::User,
         },
         client_id: None,
-        scopes: vec![],
+        // Every scope, so `TokenScopes` fixtures can still administer.
+        scopes: PermissionCatalog::registered()
+            .scopes()
+            .map(|scope| scope.to_string())
+            .collect(),
         delegation: vec![],
         claims: Value::Null,
         expires_at: SystemTime::now()
@@ -81,6 +100,10 @@ fn identity(subject: &str) -> TestResult<AuthenticatedIdentity> {
 
 /// `entities` selects the reactive entity store, whose revision moves on query diffs.
 fn fixture(entities: bool) -> TestResult<Fixture> {
+    fixture_in(entities, CredentialScopeMode::LocalGrants)
+}
+
+fn fixture_in(entities: bool, mode: CredentialScopeMode) -> TestResult<Fixture> {
     let seed = MemoryPermissionStorage::new();
     bootstrap(
         &seed,
@@ -96,9 +119,9 @@ fn fixture(entities: bool) -> TestResult<Fixture> {
     let server = Arc::new(MykoServer::builder().build());
     let context = Arc::new(server.ctx());
     let permissions = Arc::new(if entities {
-        Permissions::from_entities(CredentialScopeMode::LocalGrants)
+        Permissions::from_entities(mode)
     } else {
-        Permissions::new(Arc::new(seed.clone()), CredentialScopeMode::LocalGrants)
+        Permissions::new(Arc::new(seed.clone()), mode)
     });
     permissions.attach(context.clone())?;
     if entities {
@@ -366,5 +389,94 @@ fn overwrite_changes_move_the_entity_revision_and_recompile_access() -> TestResu
     assert_ne!(AccessPolicy::revision(fixture.permissions.as_ref()), before);
     assert!(access(&fixture, "alice")?.allows(write, &shared));
     assert!(!access(&fixture, "bob")?.allows(write, &shared));
+    Ok(())
+}
+
+/// Under `TokenScopes` the compiled access must grant nothing the operation
+/// policy (`SnapshotPolicy`) refuses. Every combination of role rules and
+/// token scopes over a parent and a child type is compared, including a
+/// token naming only the parent while the rule names only the child.
+#[test]
+fn token_scopes_grant_no_more_than_the_operation_policy() -> TestResult {
+    let fixture = fixture_in(false, CredentialScopeMode::TokenScopes)?;
+    let read = |entity_type| EntityScope {
+        entity_type,
+        action: EntityAction::Read,
+    };
+    let scopes = [
+        read(RowAccessProject::ENTITY_NAME_STATIC),
+        read(RowAccessScene::ENTITY_NAME_STATIC),
+    ];
+    let subsets: Vec<Vec<String>> = (0..4_usize)
+        .map(|bits| {
+            scopes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| bits & (1 << i) != 0)
+                .map(|(_, scope)| scope.to_string())
+                .collect()
+        })
+        .collect();
+    let mut changes = Vec::new();
+    for (i, rules) in subsets.iter().enumerate() {
+        let (principal, role_id) = (format!("u{i}"), format!("r{i}"));
+        changes.extend([
+            user(&principal),
+            role(&role_id, rules),
+            assign(&role_id, &principal),
+        ]);
+    }
+    apply(&fixture, changes)?;
+
+    let request = AuthorizationRequest::Discover {
+        kind: OperationKind::Query,
+        operation: "fixture",
+    };
+    let mut granted = 0;
+    for i in 0..subsets.len() {
+        for token in &subsets {
+            let mut caller = identity(&format!("u{i}"))?;
+            caller.scopes.clone_from(token);
+            let access = fixture.permissions.access(&caller);
+            for scope in scopes {
+                let operation = PermissionCatalog::registered()
+                    .authorize_scope(scope, |candidate| {
+                        ScopePolicy::decision(
+                            fixture.permissions.as_ref(),
+                            &caller,
+                            candidate,
+                            request,
+                        )
+                    })
+                    .is_ok();
+                let row = access.allows(scope, &Content::Unprotected);
+                assert_eq!(row, access.may_attempt(scope), "u{i} {token:?} {scope}");
+                assert!(
+                    !row || operation,
+                    "rule set {i}, token {token:?}: {scope} broadened"
+                );
+                granted += usize::from(row);
+            }
+        }
+    }
+    // Project:read in rule and token grants Scene:read by inheritance.
+    let mut caller = identity("u1")?;
+    caller.scopes = vec![scopes[0].to_string()];
+    assert!(
+        fixture
+            .permissions
+            .access(&caller)
+            .allows(scopes[1], &Content::Unprotected)
+    );
+    // Only the child in the rule, only the parent in the token: nothing.
+    let mut caller = identity("u2")?;
+    caller.scopes = vec![scopes[0].to_string()];
+    assert!(
+        !fixture
+            .permissions
+            .access(&caller)
+            .allows(scopes[1], &Content::Unprotected)
+    );
+    assert!(granted > 0);
     Ok(())
 }
