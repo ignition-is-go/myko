@@ -27,12 +27,23 @@ use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use super::{
-    HandlerRegistry, RelationshipManager,
+    HandlerRegistry, RelationshipManager, WriteAuthority, WriterScope,
     partition::{
         PartitionError, PartitionKey, PartitionSchema, Partitions, QueryPlacement,
         SubscriptionWatch,
     },
     persister::{PersistError, PersistHealth, PersisterRouter},
+};
+
+/// The writer of the server context's own public write methods: whoever
+/// holds the context is the server.
+const SERVER: WriteAuthority = WriteAuthority::System {
+    reason: "server context",
+};
+
+/// Writes a relationship or graph edge makes as a consequence of another.
+pub const CASCADE: WriteAuthority = WriteAuthority::System {
+    reason: "relationship cascade",
 };
 use crate::{
     cache::CacheKey,
@@ -316,7 +327,8 @@ struct MapCacheEntry {
 
 #[derive(Default)]
 struct BufferedIngestState {
-    events: Vec<IngestEvent>,
+    /// Each event beside its writer, so validation at flush still knows it.
+    events: Vec<(WriteAuthority, IngestEvent)>,
     flush_scheduled: bool,
 }
 
@@ -754,7 +766,7 @@ impl MykoServerContext {
                     .cascade_edges,
             );
         }
-        self.submit_mutation(cascades, MEventType::DEL, Origin::Cascade)
+        self.submit_mutation(&CASCADE, cascades, MEventType::DEL, Origin::Cascade)
     }
 
     /// Whether a write of `entity_type` runs a relationship that writes a
@@ -1143,6 +1155,12 @@ impl MykoServerContext {
         scope: RequestCacheScope,
     ) -> String {
         let payload_hash = params.cache_key_hash();
+        // Callers whose row access differs must not share a graph over
+        // protected rows; callers with identical access do.
+        let partition = request
+            .read_access()
+            .partition()
+            .map_or_else(String::new, |partition| format!(":rp:{partition}"));
         // NOTE(ts): Authorization is decided before a graph is built, so a
         // `Shared` graph is the same for every caller and is shared by them.
         // Splitting it per authenticated identity gave every executor its own
@@ -1152,7 +1170,10 @@ impl MykoServerContext {
         // identity, so a client that signs in again never reuses another's.
         match scope {
             RequestCacheScope::Shared => {
-                format!("{}:{kind}:{id}:{payload_hash:016x}", request.host_id)
+                format!(
+                    "{}:{kind}:{id}:{payload_hash:016x}{partition}",
+                    request.host_id
+                )
             }
             RequestCacheScope::PerClient => {
                 let identity = request
@@ -1162,13 +1183,13 @@ impl MykoServerContext {
                 request.client_id.as_deref().map_or_else(
                     || {
                         format!(
-                            "{}:{kind}:{id}:{payload_hash:016x}:request-server{identity}",
+                            "{}:{kind}:{id}:{payload_hash:016x}:request-server{identity}{partition}",
                             request.host_id
                         )
                     },
                     |client_id| {
                         format!(
-                            "{}:{kind}:{id}:{payload_hash:016x}:request-client:{client_id}{identity}",
+                            "{}:{kind}:{id}:{payload_hash:016x}:request-client:{client_id}{identity}{partition}",
                             request.host_id
                         )
                     },
@@ -1366,7 +1387,7 @@ impl MykoServerContext {
     where
         T: Eventable + 'static,
     {
-        self.set_with_origin(entity, Origin::Local)
+        self.set_with_origin(&SERVER, entity, Origin::Local)
     }
 
     /// Publish a live-only SET for an in-progress interaction. The item is
@@ -1380,17 +1401,22 @@ impl MykoServerContext {
     where
         T: Eventable + 'static,
     {
-        self.set_with_origin(entity, Origin::Transient)
+        self.set_with_origin(&SERVER, entity, Origin::Transient)
     }
 
     /// Internal SET: typed reduce (direct `Arc` store insert) followed by the
     /// shared `apply_effects` tail, gated by `origin`.
-    pub(crate) fn set_with_origin<T>(&self, entity: &T, origin: Origin) -> Result<(), PersistError>
+    pub(crate) fn set_with_origin<T>(
+        &self,
+        writer: &WriteAuthority,
+        entity: &T,
+        origin: Origin,
+    ) -> Result<(), PersistError>
     where
         T: Eventable + 'static,
     {
         let item: Arc<dyn AnyItem> = Arc::new(entity.clone());
-        self.submit_mutation(vec![item], MEventType::SET, origin)
+        self.submit_mutation(writer, vec![item], MEventType::SET, origin)
     }
 
     /// Delete an entity (DEL) with default options.
@@ -1404,15 +1430,20 @@ impl MykoServerContext {
     where
         T: Eventable + Clone + 'static,
     {
-        self.del_with_origin(entity, Origin::Local)
+        self.del_with_origin(&SERVER, entity, Origin::Local)
     }
 
-    pub(crate) fn del_with_origin<T>(&self, entity: &T, origin: Origin) -> Result<(), PersistError>
+    pub(crate) fn del_with_origin<T>(
+        &self,
+        writer: &WriteAuthority,
+        entity: &T,
+        origin: Origin,
+    ) -> Result<(), PersistError>
     where
         T: Eventable + Clone + 'static,
     {
         let item: Arc<dyn AnyItem> = Arc::new(entity.clone());
-        self.submit_mutation(vec![item], MEventType::DEL, origin)
+        self.submit_mutation(writer, vec![item], MEventType::DEL, origin)
     }
 
     /// Publish a batch of entities (SET) with default options.
@@ -1426,12 +1457,13 @@ impl MykoServerContext {
     where
         T: Eventable + Clone + 'static,
     {
-        self.batch_set_with_origin(entities, Origin::Local)
+        self.batch_set_with_origin(&SERVER, entities, Origin::Local)
     }
 
     /// Publish a batch of entities (SET) with one grouped store insert.
     pub(crate) fn batch_set_with_origin<T>(
         &self,
+        writer: &WriteAuthority,
         entities: &[T],
         origin: Origin,
     ) -> Result<(), PersistError>
@@ -1445,7 +1477,7 @@ impl MykoServerContext {
             .iter()
             .map(|entity| -> Arc<dyn AnyItem> { Arc::new(entity.clone()) })
             .collect();
-        self.submit_mutation(items, MEventType::SET, origin)
+        self.submit_mutation(writer, items, MEventType::SET, origin)
     }
 
     /// Delete a batch of entities (DEL) with default options.
@@ -1459,12 +1491,13 @@ impl MykoServerContext {
     where
         T: Eventable + Clone + 'static,
     {
-        self.batch_del_with_origin(entities, Origin::Local)
+        self.batch_del_with_origin(&SERVER, entities, Origin::Local)
     }
 
     /// Delete a batch of entities (DEL) with one grouped store remove.
     pub(crate) fn batch_del_with_origin<T>(
         &self,
+        writer: &WriteAuthority,
         entities: &[T],
         origin: Origin,
     ) -> Result<(), PersistError>
@@ -1478,7 +1511,7 @@ impl MykoServerContext {
             .iter()
             .map(|entity| -> Arc<dyn AnyItem> { Arc::new(entity.clone()) })
             .collect();
-        self.submit_mutation(items, MEventType::DEL, origin)
+        self.submit_mutation(writer, items, MEventType::DEL, origin)
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1493,15 +1526,16 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn set_dyn(&self, item: Arc<dyn AnyItem>) -> Result<(), PersistError> {
-        self.set_dyn_with_origin(item, Origin::Local)
+        self.set_dyn_with_origin(&SERVER, item, Origin::Local)
     }
 
     pub(crate) fn set_dyn_with_origin(
         &self,
+        writer: &WriteAuthority,
         item: Arc<dyn AnyItem>,
         origin: Origin,
     ) -> Result<(), PersistError> {
-        self.submit_mutation(vec![item], MEventType::SET, origin)
+        self.submit_mutation(writer, vec![item], MEventType::SET, origin)
     }
 
     /// Publish a batch of dynamic items (SET).
@@ -1510,15 +1544,16 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn batch_set_dyn(&self, items: &[Arc<dyn AnyItem>]) -> Result<(), PersistError> {
-        self.batch_set_dyn_with_origin(items, Origin::Local)
+        self.batch_set_dyn_with_origin(&SERVER, items, Origin::Local)
     }
 
     pub(crate) fn batch_set_dyn_with_origin(
         &self,
+        writer: &WriteAuthority,
         items: &[Arc<dyn AnyItem>],
         origin: Origin,
     ) -> Result<(), PersistError> {
-        self.submit_mutation(items.to_vec(), MEventType::SET, origin)
+        self.submit_mutation(writer, items.to_vec(), MEventType::SET, origin)
     }
 
     /// Delete a dynamic item (DEL) with default options.
@@ -1529,15 +1564,16 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn del_dyn(&self, item: Arc<dyn AnyItem>) -> Result<(), PersistError> {
-        self.del_dyn_with_origin(item, Origin::Local)
+        self.del_dyn_with_origin(&SERVER, item, Origin::Local)
     }
 
     pub(crate) fn del_dyn_with_origin(
         &self,
+        writer: &WriteAuthority,
         item: Arc<dyn AnyItem>,
         origin: Origin,
     ) -> Result<(), PersistError> {
-        self.submit_mutation(vec![item], MEventType::DEL, origin)
+        self.submit_mutation(writer, vec![item], MEventType::DEL, origin)
     }
 
     /// Publish a batch of dynamic items (DEL).
@@ -1546,15 +1582,16 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn batch_del_dyn(&self, items: &[Arc<dyn AnyItem>]) -> Result<(), PersistError> {
-        self.batch_del_dyn_with_origin(items, Origin::Local)
+        self.batch_del_dyn_with_origin(&SERVER, items, Origin::Local)
     }
 
     pub(crate) fn batch_del_dyn_with_origin(
         &self,
+        writer: &WriteAuthority,
         items: &[Arc<dyn AnyItem>],
         origin: Origin,
     ) -> Result<(), PersistError> {
-        self.submit_mutation(items.to_vec(), MEventType::DEL, origin)
+        self.submit_mutation(writer, items.to_vec(), MEventType::DEL, origin)
     }
 
     /// Delete an entity by type/id and publish DEL even if the item is not present locally.
@@ -1714,7 +1751,7 @@ impl MykoServerContext {
         items: impl IntoIterator<Item = Arc<dyn AnyItem>>,
     ) -> Result<(), PersistError> {
         let items: Vec<Arc<dyn AnyItem>> = items.into_iter().collect();
-        self.submit_mutation(items, MEventType::SET, Origin::Local)
+        self.submit_mutation(&SERVER, items, MEventType::SET, Origin::Local)
     }
 
     /// Emit a batch of typed DEL events, applied immediately. DEL counterpart of
@@ -1728,7 +1765,7 @@ impl MykoServerContext {
         items: impl IntoIterator<Item = Arc<dyn AnyItem>>,
     ) -> Result<(), PersistError> {
         let items: Vec<Arc<dyn AnyItem>> = items.into_iter().collect();
-        self.submit_mutation(items, MEventType::DEL, Origin::Local)
+        self.submit_mutation(&SERVER, items, MEventType::DEL, Origin::Local)
     }
 
     /// Atomically apply disjoint typed upserts and deletions as one final-state
@@ -1744,6 +1781,7 @@ impl MykoServerContext {
         deletes: impl IntoIterator<Item = Arc<dyn AnyItem>>,
     ) -> Result<(), PersistError> {
         self.submit_replace_mutation(
+            &SERVER,
             upserts.into_iter().collect(),
             deletes.into_iter().collect(),
             Origin::Local,
@@ -1755,11 +1793,13 @@ impl MykoServerContext {
     /// or projected state was changed.
     pub(crate) fn replace_batch_any_if_graph_generation(
         &self,
+        writer: &WriteAuthority,
         upserts: impl IntoIterator<Item = Arc<dyn AnyItem>>,
         deletes: impl IntoIterator<Item = Arc<dyn AnyItem>>,
         expected_graph_generation: u64,
     ) -> Result<bool, PersistError> {
         self.submit_replace_mutation_inner(
+            writer,
             upserts.into_iter().collect(),
             deletes.into_iter().collect(),
             Origin::Local,
@@ -1775,7 +1815,15 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn apply_events_immediate(&self, events: Vec<MEvent>) -> Result<usize, PersistError> {
-        self.apply_event_batch_immediate(events)
+        self.apply_events_immediate_as(&SERVER, events)
+    }
+
+    pub(crate) fn apply_events_immediate_as(
+        &self,
+        writer: &WriteAuthority,
+        events: Vec<MEvent>,
+    ) -> Result<usize, PersistError> {
+        self.apply_items_immediate(writer, self.parse_events(events))
     }
 
     ///
@@ -1794,6 +1842,23 @@ impl MykoServerContext {
     ///
     /// Returns an error when the requested operation cannot be completed.
     pub fn apply_item_event_batch(&self, events: Vec<IngestEvent>) -> Result<usize, PersistError> {
+        self.apply_item_event_batch_as(&SERVER, events)
+    }
+
+    /// [`apply_item_event_batch`](Self::apply_item_event_batch) on behalf
+    /// of `writer`, whose row access is checked when each event commits.
+    /// Transports applying a client's events use this, never the system
+    /// form above.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the requested operation cannot be completed,
+    /// or when the row policy refuses a write.
+    pub fn apply_item_event_batch_as(
+        &self,
+        writer: &WriteAuthority,
+        events: Vec<IngestEvent>,
+    ) -> Result<usize, PersistError> {
         if events.is_empty() {
             return Ok(0);
         }
@@ -1817,12 +1882,14 @@ impl MykoServerContext {
         }
 
         if !immediate_events.is_empty() {
-            accepted = accepted.saturating_add(self.apply_items_immediate(immediate_events)?);
+            accepted =
+                accepted.saturating_add(self.apply_items_immediate(writer, immediate_events)?);
         }
 
         for (entity_type, (window_ms, buffered_events)) in buffered_by_type {
             accepted = accepted.saturating_add(buffered_events.len());
             self.enqueue_buffered_events(
+                writer,
                 intern_entity_type(entity_type),
                 window_ms,
                 buffered_events,
@@ -1834,7 +1901,8 @@ impl MykoServerContext {
 
     /// Typed items of `events`, skipping (with a warning) any whose type is
     /// unknown or whose item does not parse.
-    fn parse_events(&self, events: Vec<MEvent>) -> Vec<IngestEvent> {
+    #[must_use]
+    pub fn parse_events(&self, events: Vec<MEvent>) -> Vec<IngestEvent> {
         events
             .into_iter()
             .filter_map(|event| {
@@ -1848,11 +1916,11 @@ impl MykoServerContext {
             .collect()
     }
 
-    fn apply_event_batch_immediate(&self, events: Vec<MEvent>) -> Result<usize, PersistError> {
-        self.apply_items_immediate(self.parse_events(events))
-    }
-
-    fn apply_items_immediate(&self, events: Vec<IngestEvent>) -> Result<usize, PersistError> {
+    fn apply_items_immediate(
+        &self,
+        writer: &WriteAuthority,
+        events: Vec<IngestEvent>,
+    ) -> Result<usize, PersistError> {
         if events.is_empty() {
             return Ok(0);
         }
@@ -1929,7 +1997,13 @@ impl MykoServerContext {
         for [set_items, del_items] in runs {
             for (items, change) in [(set_items, MEventType::SET), (del_items, MEventType::DEL)] {
                 if !items.is_empty() {
-                    self.submit_mutation_mode(items, change, Origin::Local, EdgeApplyMode::Import)?;
+                    self.submit_mutation_mode(
+                        writer,
+                        items,
+                        change,
+                        Origin::Local,
+                        EdgeApplyMode::Import,
+                    )?;
                 }
             }
         }
@@ -1954,6 +2028,7 @@ impl MykoServerContext {
 
     fn enqueue_buffered_events(
         &self,
+        writer: &WriteAuthority,
         entity_type: Arc<str>,
         window_ms: u64,
         events: Vec<IngestEvent>,
@@ -1965,13 +2040,15 @@ impl MykoServerContext {
                     "Could not acquire ingest buffer lock for entity_type={}",
                     entity_type
                 );
-                if let Err(e) = self.apply_items_immediate(events) {
+                if let Err(e) = self.apply_items_immediate(writer, events) {
                     tracing::error!("Failed to apply buffered events for {}: {}", entity_type, e);
                 }
                 return;
             };
 
-            state.events.extend(events);
+            state
+                .events
+                .extend(events.into_iter().map(|event| (writer.clone(), event)));
             if state.flush_scheduled {
                 false
             } else {
@@ -2024,13 +2101,21 @@ impl MykoServerContext {
             events.len()
         );
 
-        match self.apply_items_immediate(events) {
-            Ok(count) => count,
-            Err(e) => {
-                tracing::error!("Failed to flush buffered events for {}: {}", entity_type, e);
-                0
+        let mut applied = 0usize;
+        let mut events = events.into_iter().peekable();
+        while let Some((writer, first)) = events.next() {
+            let mut run = vec![first];
+            while let Some((_, event)) = events.next_if(|(next, _)| next.same_as(&writer)) {
+                run.push(event);
+            }
+            match self.apply_items_immediate(&writer, run) {
+                Ok(count) => applied = applied.saturating_add(count),
+                Err(e) => {
+                    tracing::error!("Failed to flush buffered events for {}: {}", entity_type, e);
+                }
             }
         }
+        applied
     }
 
     #[cfg(test)]
@@ -2315,11 +2400,12 @@ impl MykoServerContext {
     /// mutation pipeline.
     fn submit_mutation(
         &self,
+        writer: &WriteAuthority,
         items: Vec<Arc<dyn AnyItem>>,
         change: MEventType,
         origin: Origin,
     ) -> Result<(), PersistError> {
-        self.submit_mutation_mode(items, change, origin, EdgeApplyMode::Authoritative)
+        self.submit_mutation_mode(writer, items, change, origin, EdgeApplyMode::Authoritative)
     }
 
     fn mutation_request(&self) -> Option<Arc<RequestContext>> {
@@ -2401,6 +2487,34 @@ impl MykoServerContext {
         upserts: &[Arc<dyn AnyItem>],
         deletes: &[Arc<dyn AnyItem>],
     ) -> Result<(), PersistError> {
+        self.validate_plan_over(upserts, deletes, None)
+    }
+
+    /// [`Self::validate_plan`], reading each written row as `admitted`
+    /// gives it when set: its latest admitted value, which this context's
+    /// store may not hold yet.
+    fn validate_plan_over(
+        &self,
+        upserts: &[Arc<dyn AnyItem>],
+        deletes: &[Arc<dyn AnyItem>],
+        admitted: Option<&super::AdmittedRow<'_>>,
+    ) -> Result<(), PersistError> {
+        super::authorize_rows(
+            super::current_writer().as_ref(),
+            admitted,
+            &super::ProposedState {
+                server: Some(self),
+                request: None,
+                host_id: self.host_id,
+                registry: &self.registry,
+                upserts,
+                deletes,
+            },
+        )
+        .map_err(|denied| PersistError {
+            entity_type: Arc::from(denied.denied.entity_type),
+            message: denied.to_string(),
+        })?;
         // Checked as a reversal first, which runs the most validators, so the
         // common case with none to run never reads the provenance.
         if !super::proposed_state::has_validator(upserts, deletes, true) {
@@ -2547,15 +2661,25 @@ impl MykoServerContext {
 
     fn submit_mutation_mode(
         &self,
+        writer: &WriteAuthority,
         items: Vec<Arc<dyn AnyItem>>,
         change: MEventType,
         origin: Origin,
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
-        match self.partitions() {
-            Some(partitions) => partitions.submit(self, items, change, origin, mode),
-            None => self.submit_local(items, change, origin, mode),
-        }
+        let _writer = WriterScope::enter(writer);
+        // Exclusive for a checked write, so its check and its admission are
+        // one step; shared for one that can change what a check reads.
+        // Taken before anything a write locks, so a routed row's lock or a
+        // transaction gate is never held waiting for it.
+        let exclusive = writer.checks(items.iter());
+        let shared = super::affects_access(items.iter());
+        self.registry
+            .access_gate()
+            .hold(exclusive, shared, || match self.partitions() {
+                Some(partitions) => partitions.submit(self, items, change, origin, mode),
+                None => self.submit_local(items, change, origin, mode),
+            })
     }
 
     /// Apply a write to this context's own stores. With partitions, the
@@ -2568,8 +2692,11 @@ impl MykoServerContext {
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
         let entity_type = items.first().map(|item| item.entity_type());
-        self.registry.transactions.coordinate(
-            super::proposed_state::requires_authority(items.iter()),
+        let writer = super::current_writer();
+        self.registry.transactions.coordinate_guarded(
+            super::proposed_state::requires_authority(items.iter())
+                || writer.is_some_and(|writer| writer.checks(items.iter())),
+            super::affects_access(items.iter()),
             || self.submit_mutation_mode_coordinated(items, change, origin, mode),
         )?;
         if self.home.is_some()
@@ -2615,7 +2742,12 @@ impl MykoServerContext {
                         .into(),
                 });
             }
-            self.validate_mutation(items, change)?;
+            let (upserts, deletes) = if change == MEventType::SET {
+                (items, &[][..])
+            } else {
+                (&[][..], items)
+            };
+            self.validate_plan_over(upserts, deletes, Some(&before))?;
         }
         if origin.should_persist() {
             for item in items {
@@ -2763,19 +2895,43 @@ impl MykoServerContext {
         result
     }
 
-    fn submit_replace_mutation(
+    pub(crate) fn submit_replace_mutation(
         &self,
+        writer: &WriteAuthority,
         upserts: Vec<Arc<dyn AnyItem>>,
         deletes: Vec<Arc<dyn AnyItem>>,
         origin: Origin,
     ) -> Result<(), PersistError> {
-        let applied = self.submit_replace_mutation_inner(upserts, deletes, origin, None)?;
+        let applied = self.submit_replace_mutation_inner(writer, upserts, deletes, origin, None)?;
         debug_assert!(applied, "unconditional replacement must apply");
         Ok(())
     }
 
     fn submit_replace_mutation_inner(
         &self,
+        writer: &WriteAuthority,
+        upserts: Vec<Arc<dyn AnyItem>>,
+        deletes: Vec<Arc<dyn AnyItem>>,
+        origin: Origin,
+        expected_graph_generation: Option<u64>,
+    ) -> Result<bool, PersistError> {
+        let _writer = WriterScope::enter(writer);
+        let exclusive = writer.checks(upserts.iter().chain(&deletes));
+        let shared = super::affects_access(upserts.iter().chain(&deletes));
+        self.registry.access_gate().hold(exclusive, shared, || {
+            self.submit_replace_mutation_gated(
+                writer,
+                upserts,
+                deletes,
+                origin,
+                expected_graph_generation,
+            )
+        })
+    }
+
+    fn submit_replace_mutation_gated(
+        &self,
+        writer: &WriteAuthority,
         upserts: Vec<Arc<dyn AnyItem>>,
         deletes: Vec<Arc<dyn AnyItem>>,
         origin: Origin,
@@ -2788,14 +2944,17 @@ impl MykoServerContext {
                 .map(|item| item.entity_type()),
         )? {
             return root.submit_replace_mutation_inner(
+                writer,
                 upserts,
                 deletes,
                 origin,
                 expected_graph_generation,
             );
         }
-        self.registry.transactions.coordinate(
-            super::proposed_state::requires_authority(upserts.iter().chain(&deletes)),
+        self.registry.transactions.coordinate_guarded(
+            super::proposed_state::requires_authority(upserts.iter().chain(&deletes))
+                || writer.checks(upserts.iter().chain(&deletes)),
+            super::affects_access(upserts.iter().chain(&deletes)),
             || {
                 self.submit_replace_mutation_inner_coordinated(
                     upserts,
@@ -3022,7 +3181,8 @@ impl MykoServerContext {
         })?;
 
         self.apply_effects(std::slice::from_ref(&item), change, origin, true)?;
-        let result = self.submit_mutation(graph_cascades, MEventType::DEL, Origin::Cascade);
+        let result =
+            self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade);
         drop(item);
         result
     }
@@ -3235,7 +3395,7 @@ impl MykoServerContext {
         for group in by_type.values() {
             self.apply_effects(group, change, origin, true)?;
         }
-        self.submit_mutation(graph_cascades, MEventType::DEL, Origin::Cascade)
+        self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade)
     }
 
     /// Mixed final-state batch used by authoritative graph reconciliation.
@@ -3454,7 +3614,7 @@ impl MykoServerContext {
             self.apply_effects(type_deletes, MEventType::DEL, origin, true)?;
             self.apply_effects(type_upserts, MEventType::SET, origin, true)?;
         }
-        self.submit_mutation(graph_cascades, MEventType::DEL, Origin::Cascade)?;
+        self.submit_mutation(&CASCADE, graph_cascades, MEventType::DEL, Origin::Cascade)?;
         Ok(true)
     }
 
@@ -4117,6 +4277,7 @@ impl MykoServerContext {
         let query_item_type = Q::query_item_type_static();
         let store = self.registry.get_or_create(&query_item_type);
 
+        let read = request.read_access();
         let query_context = Arc::new(QueryContext { req: request });
         let query = Arc::new(query);
 
@@ -4150,6 +4311,7 @@ impl MykoServerContext {
         };
         candidates
             .into_iter()
+            .filter(|item| crate::query::readable_row(item.as_ref(), &read, self.registry.as_ref()))
             .filter_map(|item| {
                 let typed_item =
                     downcast_any_item_arc::<Q::Item>(&item, "MykoServerContext::query_snapshot")?;

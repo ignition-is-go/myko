@@ -26,6 +26,9 @@ pub struct CommandContext {
     pub command_id: Arc<str>,
 
     server_ctx: Arc<MykoServerContext>,
+    /// Who this command's writes are made by: the request's caller, or the
+    /// system for an internal request, or after [`Self::as_system`].
+    writer: crate::server::WriteAuthority,
     _activity: Arc<crate::store::transactions::CommandActivity>,
     inherited_provenance: Option<crate::server::OperationProvenance>,
     undo_of_tx: Option<Arc<str>>,
@@ -85,6 +88,10 @@ impl CommandContext {
             .transactions
             .begin(req.tx.clone(), req.user_id().ok().cloned());
         Self {
+            writer: crate::server::WriteAuthority::of_request(
+                req.auth.as_ref(),
+                "internal request",
+            ),
             req,
             command_id,
             server_ctx,
@@ -113,6 +120,17 @@ impl CommandContext {
             server_ctx: Arc::new(server_ctx),
             ..self.clone()
         })
+    }
+
+    /// This command, writing as the server rather than its caller. The row
+    /// policy does not check these writes; `reason` names why the handler
+    /// may make them, and is greppable.
+    #[must_use]
+    pub fn as_system(&self, reason: &'static str) -> Self {
+        Self {
+            writer: crate::server::WriteAuthority::System { reason },
+            ..self.clone()
+        }
     }
 
     /// The partition this command runs in. `None` on the root context.
@@ -406,8 +424,10 @@ impl CommandContext {
             }
             if self
                 .server_ctx
-                .replace_batch_any_if_graph_generation(upserts, deletes, generation)
-                .map_err(|error| self.graph_command_error(error))?
+                .replace_batch_any_if_graph_generation(&self.writer, upserts, deletes, generation)
+                .map_err(|error| {
+                    crate::core::capability::EventPublishing::__emit_err(self, error)
+                })?
             {
                 return Ok(result);
             }
@@ -440,6 +460,9 @@ impl crate::core::capability::EventPublishing for CommandContext {
     }
     fn __command_id(&self) -> &Arc<str> {
         &self.command_id
+    }
+    fn __write_authority(&self) -> &crate::server::WriteAuthority {
+        &self.writer
     }
 }
 impl crate::core::capability::CommandSending for CommandContext {

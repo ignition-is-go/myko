@@ -92,6 +92,10 @@ pub trait ScopePolicy: Send + Sync + 'static {
     ) -> Result<(), AuthError> {
         Err(AuthError::Forbidden)
     }
+    /// See [`crate::Authorizer::access`].
+    fn row_access(&self, _identity: Option<&AuthenticatedIdentity>) -> Option<Arc<crate::Access>> {
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -355,6 +359,9 @@ impl Authorizer for ScopedAuthorizer {
     }
     fn inspects_proposed_events(&self) -> bool {
         self.policy.inspects_proposed_events()
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<crate::Access>> {
+        self.policy.row_access(identity)
     }
 }
 

@@ -870,12 +870,11 @@ fn mcp_request_context(
     host_id: Uuid,
     session: Option<&AuthSession>,
 ) -> Arc<RequestContext> {
-    let mut request = match session {
+    let request = match session {
         Some(session) => RequestContext::from_client(tx, Arc::from(session.id()), host_id),
         None => RequestContext::internal(tx, host_id, "mcp"),
     };
-    request.auth = session.cloned();
-    Arc::new(request)
+    Arc::new(request.with_auth(session.cloned()))
 }
 
 fn arguments_object(arguments: Value) -> Value {

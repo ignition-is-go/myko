@@ -90,6 +90,15 @@ pub trait RegistryScoped: sealed::Sealed {
 
     /// The store registry, for traversing entities by runtime-determined type
     /// name (e.g. relationship-graph walks).
+    ///
+    /// The registry holds every row. Reads through it bypass the request's
+    /// row filtering, so a handler serving a caller can return rows the
+    /// caller may not read. Use the context's queries, reports and graph
+    /// reads, which are gated.
+    #[deprecated(
+        since = "7.6.0",
+        note = "bypasses row filtering; read through the context's queries, reports or graph reads"
+    )]
     fn registry(&self) -> Arc<StoreRegistry> {
         self.__registry().clone()
     }
@@ -218,7 +227,9 @@ pub trait GraphQuerying: ServerScoped {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
-        self.__server_ctx().edges::<E>()
+        self.__server_ctx()
+            .edges::<E>()
+            .readable_by(&self.__request().read_access())
     }
 
     /// Start a bounded traversal over one registered edge type.
@@ -227,17 +238,34 @@ pub trait GraphQuerying: ServerScoped {
         E: crate::graph::GraphEdge,
         E::Ends: crate::graph::TypedEdgeEnds,
     {
-        self.__server_ctx().traverse::<E>()
+        self.__server_ctx()
+            .traverse::<E>()
+            .readable_by(&self.__request().read_access())
     }
 }
 
 /// Full-text search over `#[searchable]` fields.
 pub trait Searching: ServerScoped {
-    /// Matching entity ids (up to `limit`), backed by the per-type search index.
+    /// Matching entity ids (up to `limit`), backed by the per-type search
+    /// index. Only rows the request may read are matched.
     fn search(&self, entity_type: &str, query: &str, limit: usize) -> Vec<Arc<str>> {
-        self.__server_ctx()
-            .search_index()
-            .search(entity_type, query, limit)
+        let ctx = self.__server_ctx();
+        let read = self.__request().read_access();
+        if read.filtering(entity_type).is_none() {
+            return ctx.search_index().search(entity_type, query, limit);
+        }
+        // Ranked best first, so the readable prefix is the readable top
+        // `limit`. A hit whose row is not in this context fails closed.
+        let rows = ctx.registry.as_ref();
+        ctx.search_index()
+            .search(entity_type, query, usize::MAX)
+            .into_iter()
+            .filter(|id| {
+                crate::relationship::RowLookup::row(rows, entity_type, id)
+                    .is_some_and(|row| crate::query::readable_row(row.as_ref(), &read, rows))
+            })
+            .take(limit)
+            .collect()
     }
 }
 
@@ -269,6 +297,18 @@ pub trait EventPublishing: ServerScoped {
     #[doc(hidden)]
     fn __command_id(&self) -> &Arc<str>;
 
+    /// Who the emitted writes are made by, checked by the row policy at
+    /// commit. The default writes as the system, as every implementation did
+    /// before row access existed. Myko's own request contexts override it
+    /// with the caller.
+    #[doc(hidden)]
+    fn __write_authority(&self) -> &crate::server::WriteAuthority {
+        static SYSTEM: crate::server::WriteAuthority = crate::server::WriteAuthority::System {
+            reason: "EventPublishing implementation without a writer",
+        };
+        &SYSTEM
+    }
+
     #[doc(hidden)]
     fn __emit_err(&self, message: impl std::fmt::Display) -> CommandError {
         CommandError::new(
@@ -291,7 +331,11 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .set(&*item)
+            .set_with_origin(
+                self.__write_authority(),
+                &*item,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -312,7 +356,11 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .set_transient(&*item)
+            .set_with_origin(
+                self.__write_authority(),
+                &*item,
+                crate::server::Origin::Transient,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -325,14 +373,19 @@ pub trait EventPublishing: ServerScoped {
         &self,
         items: &[T],
     ) -> Result<(), CommandError> {
-        let anys = items
+        let anys: Vec<_> = items
             .iter()
-            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) });
+            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) })
+            .collect();
         let _operation = self
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .set_batch_any(anys)
+            .batch_set_dyn_with_origin(
+                self.__write_authority(),
+                &anys,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -348,8 +401,13 @@ pub trait EventPublishing: ServerScoped {
         let _operation = self
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
+        let items: Vec<_> = items.into_iter().collect();
         self.__server_ctx()
-            .set_batch_any(items)
+            .batch_set_dyn_with_origin(
+                self.__write_authority(),
+                &items,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -366,7 +424,11 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .del(&*item)
+            .del_with_origin(
+                self.__write_authority(),
+                &*item,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -381,14 +443,19 @@ pub trait EventPublishing: ServerScoped {
         I: IntoIterator<Item = &'a T>,
         T: 'a,
     {
-        let anys = items
+        let anys: Vec<_> = items
             .into_iter()
-            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) });
+            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) })
+            .collect();
         let _operation = self
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .del_batch_any(anys)
+            .batch_del_dyn_with_origin(
+                self.__write_authority(),
+                &anys,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -413,7 +480,12 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .replace_batch_any(upserts, deletes)
+            .submit_replace_mutation(
+                self.__write_authority(),
+                upserts.into_iter().collect(),
+                deletes.into_iter().collect(),
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -432,7 +504,12 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .replace_batch_any(upserts, deletes)
+            .submit_replace_mutation(
+                self.__write_authority(),
+                upserts.into_iter().collect(),
+                deletes.into_iter().collect(),
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -450,7 +527,7 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .apply_events_immediate(events)
+            .apply_events_immediate_as(self.__write_authority(), events)
             .map_err(|e| self.__emit_err(e))
     }
 }

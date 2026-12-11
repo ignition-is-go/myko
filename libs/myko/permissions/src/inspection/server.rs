@@ -209,6 +209,7 @@ impl ReportHandler for InspectPermissionPrincipal {
                                 &snapshot.document,
                                 &identity,
                                 candidate,
+                                None,
                             );
                             steps.push((candidate.to_string(), decision, sources));
                             decision

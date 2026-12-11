@@ -62,3 +62,11 @@ required-features = ["server"]
 [[test]]
 name = "host_setup"
 required-features = ["server"]
+
+[[test]]
+name = "row_access"
+required-features = ["server"]
+
+[[test]]
+name = "superadmin"
+required-features = ["server"]

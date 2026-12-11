@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
@@ -23,9 +24,9 @@ use myko_permissions::{
     OperatorPrincipal, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
     PermissionChange, PermissionChangeMode, PermissionChangeResult, PermissionEffect,
     PermissionError, PermissionGrantee, PermissionGroup, PermissionGroupId, PermissionMembership,
-    PermissionMembershipId, PermissionOverride, PermissionOverrideId, PermissionPrincipal,
-    PermissionPrincipalKind, PermissionRole, PermissionRule, PermissionStorage, Permissions,
-    UpsertPermissionRole, bootstrap, recover, replace_as_operator,
+    PermissionMembershipId, PermissionPrincipal, PermissionPrincipalKind, PermissionRole,
+    PermissionRoleBinding, PermissionRule, PermissionStorage, Permissions, UpsertPermissionRole,
+    bootstrap, recover, replace_as_operator,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -182,25 +183,15 @@ fn empty_store_never_bootstraps_or_opens_administration_implicitly() -> TestResu
 }
 
 #[test]
-fn last_effective_administrator_cannot_be_disabled_unbound_or_denied_child_authority() -> TestResult
-{
+fn last_superadmin_cannot_be_disabled_or_unbound() -> TestResult {
     let fixture = fixture(true)?;
     let before = accepted(&fixture)?;
     let mut admin = principal(&fixture, "admin-a")?;
     admin.enabled = false;
     let binding = before.document.bindings.first().ok_or("binding")?.clone();
     let changes = [
-        PermissionChange::UpsertPrincipal(admin.clone()),
+        PermissionChange::UpsertPrincipal(admin),
         PermissionChange::DeleteRoleBinding(binding.id),
-        PermissionChange::UpsertOverride(PermissionOverride {
-            id: PermissionOverrideId::from("deny-role-write"),
-            authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-            grantee: PermissionGrantee::Principal(admin.id),
-            rule: PermissionRule {
-                scope: "PermissionRole:write".into(),
-                effect: PermissionEffect::Deny,
-            },
-        }),
     ];
     for change in changes {
         let error = apply(&fixture, "admin-a", 1, vec![change])
@@ -228,8 +219,7 @@ fn last_effective_administrator_cannot_be_disabled_unbound_or_denied_child_autho
 }
 
 #[test]
-fn group_membership_and_role_changes_cannot_remove_the_last_effective_administrator() -> TestResult
-{
+fn a_superadmin_bound_only_through_a_group_does_not_count() -> TestResult {
     let fixture = fixture(true)?;
     let before = accepted(&fixture)?;
     let admin = principal(&fixture, "admin-a")?;
@@ -247,43 +237,31 @@ fn group_membership_and_role_changes_cannot_remove_the_last_effective_administra
     };
     let mut binding = before.document.bindings.first().ok_or("binding")?.clone();
     binding.grantee = PermissionGrantee::Group(group.id.clone());
-    apply(
+    let error = apply(
         &fixture,
         "admin-a",
         1,
         vec![
-            PermissionChange::UpsertGroup(group.clone()),
-            PermissionChange::UpsertMembership(membership.clone()),
+            PermissionChange::UpsertGroup(group),
+            PermissionChange::UpsertMembership(membership),
             PermissionChange::UpsertRoleBinding(binding),
         ],
-    )?;
-    let accepted = accepted(&fixture)?;
-    let mut disabled_group = group;
-    disabled_group.enabled = false;
-    let mut disabled_role = accepted.document.roles.first().ok_or("role")?.clone();
-    disabled_role.enabled = false;
-    for change in [
-        PermissionChange::UpsertGroup(disabled_group),
-        PermissionChange::DeleteMembership(membership.id),
-        PermissionChange::UpsertRole(disabled_role),
-    ] {
-        let error = apply(&fixture, "admin-a", 2, vec![change])
-            .err()
-            .ok_or("group lockout succeeded")?;
-        assert!(
-            error
-                .to_string()
-                .contains("last effective permissions administrator")
-        );
-        assert_eq!(fixture.storage.load()?, Some(accepted.clone()));
-    }
+    )
+    .err()
+    .ok_or("group binding kept the policy administered")?;
+    assert!(
+        error
+            .to_string()
+            .contains("last effective permissions administrator")
+    );
+    assert_eq!(accepted(&fixture)?, before);
     Ok(())
 }
 
 #[test]
 fn accepted_role_changes_update_reactive_rows_and_revoke_old_sessions() -> TestResult {
     let fixture = fixture(true)?;
-    let old_session = AuthSession::new(identity("admin-a")?, fixture.authorizer.clone());
+    let old_session = AuthSession::new(identity("reader")?, fixture.authorizer.clone());
     let read = AuthorizationRequest::Discover {
         kind: OperationKind::Query,
         operation: "GetAllPermissionTestThings",
@@ -309,28 +287,45 @@ fn accepted_role_changes_update_reactive_rows_and_revoke_old_sessions() -> TestR
         observed_flag.store(granted, Ordering::SeqCst);
     });
     assert!(!saw_grant.load(Ordering::SeqCst));
-    let mut role = accepted(&fixture)?
-        .document
-        .roles
-        .first()
-        .ok_or("role")?
-        .clone();
-    role.rules.push(PermissionRule {
-        scope: "PermissionTestThing:read".into(),
-        effect: PermissionEffect::Allow,
-    });
-    let context = command_context(&fixture, "admin-a", "UpsertPermissionRole")?;
-    let result = UpsertPermissionRole {
-        expected_revision: 1,
-        role,
-        reason: "permit application reads".into(),
-    }
-    .execute(context)
-    .map_err(|error| std::io::Error::other(error.message))?;
+    let reader = PermissionPrincipal {
+        id: "reader".into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        issuer: "fixture".into(),
+        subject: "reader".into(),
+        kind: PermissionPrincipalKind::User,
+        enabled: true,
+        name: "Reader".into(),
+    };
+    let role = PermissionRole {
+        id: "readers".into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        name: "Readers".into(),
+        enabled: true,
+        rules: vec![PermissionRule {
+            scope: "PermissionTestThing:read".into(),
+            effect: PermissionEffect::Allow,
+        }],
+    };
+    let binding = PermissionRoleBinding {
+        id: "reader-binding".into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        role_id: role.id.clone(),
+        grantee: PermissionGrantee::Principal(reader.id.clone()),
+    };
+    let result = apply(
+        &fixture,
+        "admin-a",
+        1,
+        vec![
+            PermissionChange::UpsertPrincipal(reader),
+            PermissionChange::UpsertRole(role),
+            PermissionChange::UpsertRoleBinding(binding),
+        ],
+    )?;
     assert_eq!(result.revision, 2);
     assert!(saw_grant.load(Ordering::SeqCst));
     assert_eq!(old_session.check(), Err(AuthError::Revoked));
-    let new_session = AuthSession::new(identity("admin-a")?, fixture.authorizer.clone());
+    let new_session = AuthSession::new(identity("reader")?, fixture.authorizer.clone());
     assert_eq!(new_session.authorize(read), Ok(()));
     assert_eq!(
         accepted(&fixture)?.actor,
@@ -346,8 +341,13 @@ fn accepted_role_changes_update_reactive_rows_and_revoke_old_sessions() -> TestR
 fn normal_command_handlers_reauthorize_in_process_and_reject_missing_identity() -> TestResult {
     let fixture = fixture(true)?;
     let before = accepted(&fixture)?;
-    let mut role = before.document.roles.first().ok_or("role")?.clone();
-    role.name = "renamed".into();
+    let role = PermissionRole {
+        id: "operators".into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        name: "Operators".into(),
+        enabled: true,
+        rules: vec![],
+    };
     let outsider = command_context(&fixture, "outsider", "UpsertPermissionRole")?;
     assert!(
         UpsertPermissionRole {

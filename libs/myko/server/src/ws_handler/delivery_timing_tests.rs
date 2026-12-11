@@ -125,11 +125,23 @@ fn query_and_view_materialization_preserves_wire_response_fields()
     for is_view in [false, true] {
         let diagnostics =
             DeliveryDiagnostics::for_timing_test("materialize-client", "127.0.0.1:1234".parse()?);
-        let message =
-            WsHandler::materialize_query(pending_response("response-tx", 4), is_view, &diagnostics);
+        let message = WsHandler::materialize_query(
+            (
+                pending_response("response-tx", 4),
+                SubscriptionEpoch::default(),
+            ),
+            is_view,
+            &diagnostics,
+        );
         let response = match message {
-            OutboundMessage::Message(MykoMessage::ViewResponse(response)) if is_view => response,
-            OutboundMessage::Message(MykoMessage::QueryResponse(response)) if !is_view => response,
+            OutboundMessage::Response {
+                message: MykoMessage::ViewResponse(response),
+                ..
+            } if is_view => response,
+            OutboundMessage::Response {
+                message: MykoMessage::QueryResponse(response),
+                ..
+            } if !is_view => response,
             _ => return Err(std::io::Error::other("wrong response kind").into()),
         };
         assert_eq!(response.tx.as_ref(), "response-tx");
@@ -174,12 +186,24 @@ fn sampled_view_wait_is_not_materialization_time() -> Result<(), Box<dyn std::er
     );
     assert!(
         delivery
-            .push(pending_response("sampled-tx", 0), now)
+            .push(
+                (
+                    pending_response("sampled-tx", 0),
+                    SubscriptionEpoch::default()
+                ),
+                now
+            )
             .is_some()
     );
     assert!(
         delivery
-            .push(pending_response("sampled-tx", 1), now)
+            .push(
+                (
+                    pending_response("sampled-tx", 1),
+                    SubscriptionEpoch::default()
+                ),
+                now
+            )
             .is_none()
     );
     assert_eq!(diagnostics.timing_maxima_ms(), Some((0.0, 0.0, 0.0)));
@@ -191,7 +215,7 @@ fn sampled_view_wait_is_not_materialization_time() -> Result<(), Box<dyn std::er
         .ok_or_else(|| std::io::Error::other("view did not become due"))?;
     let message = WsHandler::materialize_query(response, true, &diagnostics);
     assert!(
-        matches!(message, OutboundMessage::Message(MykoMessage::ViewResponse(response)) if response.sequence == 1)
+        matches!(message, OutboundMessage::Response { message: MykoMessage::ViewResponse(response), .. } if response.sequence == 1)
     );
     let (materialize_ms, _, _) = diagnostics
         .timing_maxima_ms()

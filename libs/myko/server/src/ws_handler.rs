@@ -14,6 +14,7 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use myko::server::WriteAuthority;
 use myko::{
     WS_MAX_FRAME_SIZE_BYTES, WS_MAX_MESSAGE_SIZE_BYTES,
     client::MykoProtocol,
@@ -23,8 +24,8 @@ use myko::{
     report::AnyOutput,
     request::RequestContext,
     server::{
-        ClientSession, CommandValueKey, MykoServerContext, PendingQueryResponse, WsWriter,
-        client_registry::try_client_registry,
+        ClientSession, CommandValueKey, MykoServerContext, PendingQueryResponse, SubscriptionEpoch,
+        WsWriter, client_registry::try_client_registry,
     },
     wire::{
         CancelSubscription, CommandError, CommandResponse, EncodedCommandMessage, MEvent,
@@ -52,7 +53,7 @@ use crate::{
     delivery_diagnostics::DeliveryDiagnostics,
     inbound_events::{EventFrame, RawEvent, prepare_incoming_event},
     outbound_queue::{self, Pushed},
-    subscription_authorization::{Delivery, SubscriptionAuthorization},
+    subscription_authorization::{Delivery, Rebind, SubscriptionAuthorization},
     view_sampling::{ViewDelivery, ViewDeliveryControl},
 };
 
@@ -457,9 +458,16 @@ struct WriterState {
 
 enum OutboundMessage {
     Message(MykoMessage),
+    /// A query, view or report response produced by binding `epoch` of its
+    /// subscription.
+    Response {
+        message: MykoMessage,
+        epoch: SubscriptionEpoch,
+    },
     /// A `ReportResponse` already encoded as its JSON text frame.
     ReportJson {
         tx: Arc<str>,
+        epoch: SubscriptionEpoch,
         json: String,
     },
     SerializedCommand {
@@ -507,9 +515,10 @@ impl OutboundReceiver {
 }
 
 enum DeferredOutbound {
-    Report(Arc<str>, Arc<dyn AnyOutput>, Instant),
+    Report(Arc<str>, SubscriptionEpoch, Arc<dyn AnyOutput>, Instant),
     Query {
         response: PendingQueryResponse,
+        epoch: SubscriptionEpoch,
         is_view: bool,
         queued_at: Instant,
     },
@@ -687,10 +696,10 @@ impl WsHandler {
             Self::reject_incoming(state, &message, error.to_string());
             return true;
         }
-        if state
+        if let Some(auth) = state
             .auth
             .as_ref()
-            .is_some_and(AuthSession::uses_live_permissions)
+            .filter(|auth| auth.uses_live_permissions())
         {
             match &message {
                 MykoMessage::QueryCancel(w)
@@ -698,7 +707,7 @@ impl WsHandler {
                 | MykoMessage::ReportCancel(w) => state.subscription_auth.cancel(&w.tx),
                 _ => {}
             }
-            if !state.subscription_auth.register(&message) {
+            if !state.subscription_auth.register(&message, auth) {
                 Self::reject_incoming(
                     state,
                     &message,
@@ -770,6 +779,24 @@ impl WsHandler {
         message_context.subscription_builds.cancel(&tx);
         session.cancel(&tx);
         Self::handle_message(session, ctx, message_context, message);
+    }
+
+    /// Build the subscription `rebind.tx` again for the caller's current row
+    /// access. Its next frame replaces the rows the client holds.
+    fn rebind_subscription<W: WsWriter>(
+        session: &mut ClientSession<W>,
+        state: &ReadLoopState,
+        rebind: Rebind,
+    ) {
+        state.placements.forget(&rebind.tx);
+        state.subscription_builds.cancel(&rebind.tx);
+        session.rebind(&rebind.tx, rebind.epoch);
+        Self::handle_message(
+            session,
+            state.ctx.clone(),
+            &Self::message_context(state),
+            rebind.request,
+        );
     }
 
     fn reject_incoming(state: &ReadLoopState, message: &MykoMessage, reason: String) {
@@ -948,6 +975,7 @@ impl WsHandler {
             &session.client_id,
         );
         let ctx = &state.ctx;
+        let writer = WriteAuthority::of_request(state.auth.as_ref(), "trusted gateway");
         let items = frame
             .events
             .into_iter()
@@ -957,7 +985,7 @@ impl WsHandler {
             })
             .collect();
         Self::apply_client_events(&session.client_id, &Self::message_context(state), || {
-            ctx.apply_item_event_batch(items)
+            ctx.apply_item_event_batch_as(&writer, items)
         });
         true
     }
@@ -1057,12 +1085,16 @@ impl WsHandler {
             {
                 let revision = auth.policy_revision();
                 if policy_revision != Some(revision) {
-                    for error in state.subscription_auth.recheck(auth) {
+                    let rechecked = state.subscription_auth.recheck(auth);
+                    for error in rechecked.errors {
                         if let Err(error) = state.priority_tx.try_send(error) {
                             state
                                 .drop_logger
                                 .on_drop("subscription authorization error", &error);
                         }
+                    }
+                    for rebind in rechecked.rebinds {
+                        Self::rebind_subscription(session, &state, rebind);
                     }
                     policy_revision = Some(revision);
                 }
@@ -1216,27 +1248,29 @@ impl WsHandler {
         match message {
             OutboundMessage::SerializedCommand { tx, .. } => ("command", Some(tx.clone()), None),
             OutboundMessage::ReportJson { tx, .. } => ("report_response", Some(tx.clone()), None),
-            OutboundMessage::Message(message) => match message {
-                MykoMessage::ViewResponse(response) => (
-                    "view_response",
-                    Some(response.tx.clone()),
-                    Some(response.sequence),
-                ),
-                MykoMessage::QueryResponse(response) => (
-                    "query_response",
-                    Some(response.tx.clone()),
-                    Some(response.sequence),
-                ),
-                MykoMessage::CommandResponse(response) => (
-                    "command_response",
-                    Some(Arc::from(response.tx.clone())),
-                    None,
-                ),
-                MykoMessage::CommandError(error) => {
-                    ("command_error", Some(Arc::from(error.tx.clone())), None)
+            OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } => {
+                match message {
+                    MykoMessage::ViewResponse(response) => (
+                        "view_response",
+                        Some(response.tx.clone()),
+                        Some(response.sequence),
+                    ),
+                    MykoMessage::QueryResponse(response) => (
+                        "query_response",
+                        Some(response.tx.clone()),
+                        Some(response.sequence),
+                    ),
+                    MykoMessage::CommandResponse(response) => (
+                        "command_response",
+                        Some(Arc::from(response.tx.clone())),
+                        None,
+                    ),
+                    MykoMessage::CommandError(error) => {
+                        ("command_error", Some(Arc::from(error.tx.clone())), None)
+                    }
+                    _ => ("other", None, None),
                 }
-                _ => ("other", None, None),
-            },
+            }
         }
     }
 
@@ -1284,7 +1318,7 @@ impl WsHandler {
                 payload: EncodedCommandMessage::Cbor(bytes),
                 ..
             } => Some(Message::Binary(bytes.clone().into())),
-            OutboundMessage::Message(message)
+            OutboundMessage::Message(message) | OutboundMessage::Response { message, .. }
                 if outgoing_format.load(Ordering::SeqCst) == u8::from(MykoProtocol::CBOR) =>
             {
                 let mut bytes = Vec::new();
@@ -1295,12 +1329,14 @@ impl WsHandler {
                     })
                     .ok()
             }
-            OutboundMessage::Message(message) => serde_json::to_string(message)
-                .map(|json| Message::Text(json.into()))
-                .map_err(|error| {
-                    tracing::error!("Failed to serialize message to JSON: {}", error);
-                })
-                .ok(),
+            OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } => {
+                serde_json::to_string(message)
+                    .map(|json| Message::Text(json.into()))
+                    .map_err(|error| {
+                        tracing::error!("Failed to serialize message to JSON: {}", error);
+                    })
+                    .ok()
+            }
         }
     }
 
@@ -1335,15 +1371,21 @@ impl WsHandler {
             .filter(|session| session.uses_live_permissions())
             .and_then(|session| match &message {
                 OutboundMessage::Message(output) => {
-                    Some(subscription_auth.delivery(output, session))
+                    Some(subscription_auth.delivery(output, SubscriptionEpoch::default(), session))
+                }
+                OutboundMessage::Response { message, epoch } => {
+                    Some(subscription_auth.delivery(message, *epoch, session))
                 }
                 // A pre-encoded report frame gets the same per-subscription
                 // check as a report response built per message.
-                OutboundMessage::ReportJson { tx, .. } => Some(subscription_auth.delivery_for(
-                    tx,
-                    myko_auth::OperationKind::Report,
-                    session,
-                )),
+                OutboundMessage::ReportJson { tx, epoch, .. } => {
+                    Some(subscription_auth.delivery_for(
+                        tx,
+                        myko_auth::OperationKind::Report,
+                        *epoch,
+                        session,
+                    ))
+                }
                 OutboundMessage::SerializedCommand { .. } => None,
             });
         if let Some(delivery) = live_delivery {
@@ -1377,7 +1419,9 @@ impl WsHandler {
         let result = write.feed(frame).await;
         let send_elapsed = send_started.elapsed();
         let (diagnostic_message, command_id) = match &message {
-            OutboundMessage::Message(message) => (Some(message), None),
+            OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } => {
+                (Some(message), None)
+            }
             OutboundMessage::ReportJson { .. } => (None, None),
             OutboundMessage::SerializedCommand { command_id, .. } => {
                 (None, Some(command_id.as_str()))
@@ -1415,7 +1459,7 @@ impl WsHandler {
         diagnostics: &DeliveryDiagnostics,
     ) {
         match message {
-            OutboundMessage::Message(message) => {
+            OutboundMessage::Message(message) | OutboundMessage::Response { message, .. } => {
                 let tag = crate::ws_timing::resolved_message_tag(message, client_id);
                 crate::ws_timing::record_outbound_for_client(
                     crate::ws_timing::message_kind(message),
@@ -1452,6 +1496,7 @@ impl WsHandler {
     /// live permissions or delivery diagnostics.
     fn materialize_report(
         tx: &Arc<str>,
+        epoch: SubscriptionEpoch,
         output: &Arc<dyn AnyOutput>,
         queued_at: Instant,
         diagnostics: &DeliveryDiagnostics,
@@ -1463,14 +1508,16 @@ impl WsHandler {
             .then(|| myko::wire::encode_report_response_json(tx, output).ok())
             .flatten();
         let message = encoded.map_or_else(
-            || {
-                OutboundMessage::Message(MykoMessage::ReportResponse(myko::wire::ReportResponse {
+            || OutboundMessage::Response {
+                message: MykoMessage::ReportResponse(myko::wire::ReportResponse {
                     response: output.to_value(),
                     tx: tx.to_string(),
-                }))
+                }),
+                epoch,
             },
             |json| OutboundMessage::ReportJson {
                 tx: tx.clone(),
+                epoch,
                 json,
             },
         );
@@ -1479,18 +1526,21 @@ impl WsHandler {
     }
 
     fn materialize_query(
-        response: PendingQueryResponse,
+        (response, epoch): crate::view_sampling::Stamped,
         is_view: bool,
         diagnostics: &DeliveryDiagnostics,
     ) -> OutboundMessage {
         let tx = response.tx.clone();
         let started = Instant::now();
         let response = response.into_wire();
-        let message = OutboundMessage::Message(if is_view {
-            MykoMessage::ViewResponse(response)
-        } else {
-            MykoMessage::QueryResponse(response)
-        });
+        let message = OutboundMessage::Response {
+            message: if is_view {
+                MykoMessage::ViewResponse(response)
+            } else {
+                MykoMessage::QueryResponse(response)
+            },
+            epoch,
+        };
         diagnostics.materialized(&tx, started.elapsed());
         message
     }
@@ -1570,19 +1620,19 @@ impl WsHandler {
                 }
                 maybe = deferred_rx.recv(), if deferred_open => {
                     match maybe {
-                        Some(DeferredOutbound::Report(tx, output, queued_at)) => {
+                        Some(DeferredOutbound::Report(tx, epoch, output, queued_at)) => {
                             let encode_json = outgoing_format_writer.load(Ordering::SeqCst)
                                 == u8::from(MykoProtocol::JSON)
                                 && !diagnostics.enabled();
-                            Self::materialize_report(&tx, &output, queued_at, &diagnostics, encode_json)
+                            Self::materialize_report(&tx, epoch, &output, queued_at, &diagnostics, encode_json)
                         }
-                        Some(DeferredOutbound::Query { response, is_view, queued_at }) => {
+                        Some(DeferredOutbound::Query { response, epoch, is_view, queued_at }) => {
                             diagnostics.queue(deferred_rx.len().saturating_add(1), Some((&response.tx, queued_at.elapsed())));
                             if is_view {
-                                let Some(response) = delivery.push(response, queued_at) else { continue; };
+                                let Some(response) = delivery.push((response, epoch), queued_at) else { continue; };
                                 Self::materialize_query(response, true, &diagnostics)
                             } else {
-                                Self::materialize_query(response, false, &diagnostics)
+                                Self::materialize_query((response, epoch), false, &diagnostics)
                             }
                         }
                         Some(DeferredOutbound::CommandResult(response)) => {
@@ -2584,14 +2634,18 @@ impl WsHandler {
                 }
             }
             MykoMessage::Event(event) => {
+                let writer =
+                    WriteAuthority::of_request(message_context.auth.as_ref(), "trusted gateway");
                 Self::apply_client_events(&session.client_id, message_context, || {
-                    ctx.apply_event(event)
+                    ctx.apply_item_event_batch_as(&writer, ctx.parse_events(vec![event]))
                 });
                 drop(ctx);
             }
             MykoMessage::EventBatch(events) => {
+                let writer =
+                    WriteAuthority::of_request(message_context.auth.as_ref(), "trusted gateway");
                 Self::apply_client_events(&session.client_id, message_context, || {
-                    ctx.apply_event_batch(events)
+                    ctx.apply_item_event_batch_as(&writer, ctx.parse_events(events))
                 });
                 drop(ctx);
             }
@@ -2968,13 +3022,27 @@ impl WsWriter for ChannelWriter {
         pushed != Pushed::Closed
     }
 
+    /// Without a binding the response is the first binding's, and is
+    /// dropped once its subscription was rebound.
     fn send_report_response(&self, tx: Arc<str>, output: Arc<dyn AnyOutput>) {
+        self.send_report_response_at(tx, SubscriptionEpoch::default(), output);
+    }
+
+    fn send_report_response_at(
+        &self,
+        tx: Arc<str>,
+        epoch: SubscriptionEpoch,
+        output: Arc<dyn AnyOutput>,
+    ) {
         if self.deferred_dead() {
             return;
         }
-        let result =
-            self.deferred_tx
-                .try_send(DeferredOutbound::Report(tx.clone(), output, Instant::now()));
+        let result = self.deferred_tx.try_send(DeferredOutbound::Report(
+            tx.clone(),
+            epoch,
+            output,
+            Instant::now(),
+        ));
         if let Some(diagnostics) = &self.drop_logger.diagnostics {
             diagnostics.produced(
                 &tx,
@@ -2991,13 +3059,24 @@ impl WsWriter for ChannelWriter {
         }
     }
 
+    /// As [`Self::send_report_response`].
     fn send_query_response(&self, response: PendingQueryResponse, is_view: bool) {
+        self.send_query_response_at(response, is_view, SubscriptionEpoch::default());
+    }
+
+    fn send_query_response_at(
+        &self,
+        response: PendingQueryResponse,
+        is_view: bool,
+        epoch: SubscriptionEpoch,
+    ) {
         if self.deferred_dead() {
             return;
         }
         let tx = response.tx.clone();
         let result = self.deferred_tx.try_send(DeferredOutbound::Query {
             response,
+            epoch,
             is_view,
             queued_at: Instant::now(),
         });
@@ -3721,6 +3800,7 @@ mod tests {
             deferred_tx
                 .try_send(DeferredOutbound::Query {
                     response: query,
+                    epoch: SubscriptionEpoch::default(),
                     is_view: false,
                     queued_at: Instant::now(),
                 })

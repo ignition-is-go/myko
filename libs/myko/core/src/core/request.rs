@@ -100,6 +100,12 @@ impl RequestContext {
             .ok_or(myko_auth::AuthError::Unauthenticated)
     }
 
+    /// The caller's row access, resolved against the current policy.
+    #[must_use]
+    pub fn read_access(&self) -> crate::query::ReadAccess {
+        crate::query::ReadAccess::of(self.auth.as_ref())
+    }
+
     #[must_use]
     pub fn with_auth(mut self, auth: Option<myko_auth::AuthSession>) -> Self {
         self.auth = auth;

@@ -1,22 +1,23 @@
-use std::{
-    collections::BTreeSet,
-    time::{Duration, SystemTime},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use myko::{common::with_id::WithId, item::Eventable};
 use myko_auth::{
-    AuthenticatedIdentity, EntityAction, EntityScope, PermissionCatalog, Principal, PrincipalKind,
-    ScopeDecision,
+    Access, AuthenticatedIdentity, Capability, EntityAction, EntityScope, PermissionCatalog,
+    PrincipalKind, ResourceRef, RoleKey, ScopeDecision, SubjectRef, Who,
 };
 
 use crate::{
+    CredentialScopeMode,
+    admin::AdminEmail,
     error::{PermissionError, PermissionResult},
     inspection::PermissionRuleSource,
     model::{
         AUTHORITY_ID, PermissionAuthority, PermissionAuthorityId, PermissionChange,
-        PermissionDocument, PermissionEffect, PermissionGrantee, PermissionGroup,
+        PermissionDocument, PermissionEffect, PermissionEmailMatch, PermissionGrant,
+        PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionGroup,
         PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionPrincipalKind,
-        PermissionRole, PermissionRoleBinding, PermissionRule,
+        PermissionRole, PermissionRoleBinding, PermissionRoleRule, PermissionRoleRuleChange,
+        PermissionRule, SUPERADMIN_ROLE_ID,
     },
 };
 
@@ -57,8 +58,12 @@ fn authority(value: &PermissionAuthorityId) -> PermissionResult<()> {
 }
 
 fn rule(value: &PermissionRule, require_known_scopes: bool) -> PermissionResult<()> {
-    text(&value.scope, "permission scope")?;
-    let Some((entity, action)) = value.scope.rsplit_once(':') else {
+    scope_name(&value.scope, require_known_scopes)
+}
+
+fn scope_name(value: &str, require_known_scopes: bool) -> PermissionResult<()> {
+    text(value, "permission scope")?;
+    let Some((entity, action)) = value.rsplit_once(':') else {
         return Err(invalid("scope must have an entity and action"));
     };
     if entity.is_empty()
@@ -70,12 +75,9 @@ fn rule(value: &PermissionRule, require_known_scopes: bool) -> PermissionResult<
     if require_known_scopes
         && !PermissionCatalog::registered()
             .scopes()
-            .any(|scope| scope.to_string() == value.scope)
+            .any(|scope| scope.to_string() == value)
     {
-        return Err(invalid(format!(
-            "unknown permission scope: {}",
-            value.scope
-        )));
+        return Err(invalid(format!("unknown permission scope: {value}")));
     }
     Ok(())
 }
@@ -111,6 +113,9 @@ fn validate_named_records(
     }
     for role in &document.roles {
         authority(&role.authority_id)?;
+        if role.id.as_ref() == SUPERADMIN_ROLE_ID {
+            return Err(invalid("superadmin is a built-in role and has no record"));
+        }
         text(&role.name, "role name")?;
         let mut scopes = BTreeSet::new();
         for requirement in &role.rules {
@@ -131,6 +136,8 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
         document.roles.len(),
         document.bindings.len(),
         document.overrides.len(),
+        document.grants.len(),
+        document.role_rules.len(),
     ]
     .into_iter()
     .chain(document.roles.iter().map(|role| role.rules.len()))
@@ -146,6 +153,8 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
     let roles = ids(&document.roles, "role ID")?;
     ids(&document.bindings, "role binding ID")?;
     ids(&document.overrides, "override ID")?;
+    ids(&document.grants, "grant ID")?;
+    ids(&document.role_rules, "role rule ID")?;
 
     validate_named_records(document, require_known_scopes)?;
     let mut memberships = BTreeSet::new();
@@ -165,7 +174,8 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
     let mut bindings = BTreeSet::new();
     for binding in &document.bindings {
         authority(&binding.authority_id)?;
-        if !roles.contains(&binding.role_id.to_string())
+        if !(roles.contains(binding.role_id.as_ref())
+            || binding.role_id.as_ref() == SUPERADMIN_ROLE_ID)
             || !grantee_exists(&binding.grantee, &principals, &groups)
         {
             return Err(invalid("role binding references a missing role or grantee"));
@@ -188,6 +198,153 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
             return Err(invalid("duplicate grantee and scope override"));
         }
     }
+    validate_grants(document, &principals, &roles, require_known_scopes)?;
+    validate_role_rules(document, &roles)
+}
+
+fn validate_role_rules(
+    document: &PermissionDocument,
+    roles: &BTreeSet<String>,
+) -> PermissionResult<()> {
+    let mut keys = BTreeSet::new();
+    for role_rule in &document.role_rules {
+        authority(&role_rule.authority_id)?;
+        let role = role_rule.role_id.as_ref();
+        if !(roles.contains(role) || role == SUPERADMIN_ROLE_ID) {
+            return Err(invalid("role rule references a missing role"));
+        }
+        let valid = match &role_rule.email {
+            PermissionEmailMatch::Exact(email) => normalize_email(email).is_some(),
+            PermissionEmailMatch::Domain(domain) => {
+                domain.contains('.')
+                    && !domain.contains('@')
+                    && !domain.chars().any(char::is_whitespace)
+            }
+            PermissionEmailMatch::Pattern(pattern) => {
+                pattern.contains('@') && !pattern.chars().any(char::is_whitespace)
+            }
+        };
+        let (PermissionEmailMatch::Exact(value)
+        | PermissionEmailMatch::Domain(value)
+        | PermissionEmailMatch::Pattern(value)) = &role_rule.email;
+        text(value, "role rule email")?;
+        if !valid {
+            return Err(invalid(format!("invalid role rule email: {value}")));
+        }
+        if !keys.insert((&role_rule.role_id, &role_rule.email)) {
+            return Err(invalid("duplicate role and email rule"));
+        }
+    }
+    Ok(())
+}
+
+/// The trimmed address with its domain lowercased, when it has a nonempty
+/// local part and a dotted domain.
+pub fn normalize_email(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let (local, domain) = raw.rsplit_once('@')?;
+    (!local.is_empty()
+        && domain.contains('.')
+        && raw.len() <= 254
+        && !raw.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then(|| format!("{local}@{}", domain.to_ascii_lowercase()))
+}
+
+/// The identity's email when the token marks it verified: the host-trusted
+/// `verified_email` claim, or `email` with `email_verified: true`.
+pub fn verified_email(claims: &serde_json::Value) -> Option<String> {
+    let raw = claims
+        .get("verified_email")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            (claims.get("email_verified") == Some(&serde_json::Value::Bool(true)))
+                .then(|| claims.get("email").and_then(serde_json::Value::as_str))
+                .flatten()
+        })?;
+    normalize_email(raw)
+}
+
+/// `email` is normalized.
+fn email_matches(rule: &PermissionEmailMatch, email: &str) -> bool {
+    match rule {
+        PermissionEmailMatch::Exact(exact) => normalize_email(exact).as_deref() == Some(email),
+        PermissionEmailMatch::Domain(domain) => email
+            .rsplit_once('@')
+            .is_some_and(|(_, at)| at == domain.trim().to_ascii_lowercase()),
+        PermissionEmailMatch::Pattern(pattern) => {
+            let pattern = pattern.trim();
+            let pattern = pattern.rsplit_once('@').map_or_else(
+                || pattern.to_owned(),
+                |(local, domain)| format!("{local}@{}", domain.to_ascii_lowercase()),
+            );
+            glob(
+                &pattern.chars().collect::<Vec<_>>(),
+                &email.chars().collect::<Vec<_>>(),
+            )
+        }
+    }
+}
+
+/// `*` matches any run of characters, `?` exactly one. Linear backtracking
+/// to the last star, so no pattern is exponential.
+fn glob(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0_usize, 0_usize);
+    let mut star: Option<(usize, usize)> = None;
+    while let Some(&current) = text.get(t) {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, t));
+                p = p.saturating_add(1);
+            }
+            Some(&wanted) if wanted == '?' || wanted == current => {
+                p = p.saturating_add(1);
+                t = t.saturating_add(1);
+            }
+            _ => match star {
+                Some((star_p, star_t)) => {
+                    let resumed = star_t.saturating_add(1);
+                    p = star_p.saturating_add(1);
+                    t = resumed;
+                    star = Some((star_p, resumed));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern
+        .get(p..)
+        .is_some_and(|rest| rest.iter().all(|&c| c == '*'))
+}
+
+fn validate_grants(
+    document: &PermissionDocument,
+    principals: &BTreeSet<String>,
+    roles: &BTreeSet<String>,
+    require_known_scopes: bool,
+) -> PermissionResult<()> {
+    let mut keys = BTreeSet::new();
+    for grant in &document.grants {
+        authority(&grant.authority_id)?;
+        text(&grant.resource.entity_type, "grant resource type")?;
+        text(&grant.resource.id, "grant resource ID")?;
+        let subject_exists = match &grant.subject {
+            PermissionGrantSubject::Role(id) => roles.contains(id.as_ref()),
+            PermissionGrantSubject::Principal(id) => principals.contains(id.as_ref()),
+        };
+        if !subject_exists {
+            return Err(invalid("permission grant references a missing subject"));
+        }
+        if !keys.insert((&grant.resource, &grant.subject)) {
+            return Err(invalid("duplicate resource and subject grant"));
+        }
+        let mut seen = BTreeSet::new();
+        for scope in &grant.allow {
+            scope_name(scope, require_known_scopes)?;
+            if !seen.insert(scope) {
+                return Err(invalid(format!("grant names scope {scope} more than once")));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -203,14 +360,59 @@ fn remove<T: WithId>(rows: &mut Vec<T>, id: &str) {
     rows.retain(|row| row.id().as_ref() != id);
 }
 
+/// One edit of an administrative batch, of either public change type.
+#[derive(Clone, Debug)]
+pub enum Change {
+    Permission(PermissionChange),
+    Grant(PermissionGrantChange),
+    RoleRule(PermissionRoleRuleChange),
+}
+
+impl From<PermissionRoleRuleChange> for Change {
+    fn from(change: PermissionRoleRuleChange) -> Self {
+        Self::RoleRule(change)
+    }
+}
+
+impl From<PermissionChange> for Change {
+    fn from(change: PermissionChange) -> Self {
+        Self::Permission(change)
+    }
+}
+
+impl From<PermissionGrantChange> for Change {
+    fn from(change: PermissionGrantChange) -> Self {
+        Self::Grant(change)
+    }
+}
+
 pub fn apply_changes(
     document: &mut PermissionDocument,
-    changes: &[PermissionChange],
+    changes: &[Change],
 ) -> PermissionResult<()> {
     if changes.len() > MAX_RECORDS {
         return Err(invalid("permission batch exceeds 10000 changes"));
     }
     for change in changes {
+        let change = match change {
+            Change::Permission(change) => change,
+            Change::Grant(PermissionGrantChange::Upsert(value)) => {
+                upsert(&mut document.grants, value);
+                continue;
+            }
+            Change::Grant(PermissionGrantChange::Delete(id)) => {
+                remove(&mut document.grants, id.as_ref());
+                continue;
+            }
+            Change::RoleRule(PermissionRoleRuleChange::Upsert(value)) => {
+                upsert(&mut document.role_rules, value);
+                continue;
+            }
+            Change::RoleRule(PermissionRoleRuleChange::Delete(id)) => {
+                remove(&mut document.role_rules, id.as_ref());
+                continue;
+            }
+        };
         match change {
             PermissionChange::UpsertPrincipal(value) => upsert(&mut document.principals, value),
             PermissionChange::DeletePrincipal(id) => {
@@ -250,120 +452,319 @@ pub fn explicit_decision(
     document: &PermissionDocument,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
+    superadmin: Option<&AdminEmail>,
 ) -> ScopeDecision {
-    resolve_explicit(document, identity, scope, None)
+    resolve_explicit(document, identity, scope, superadmin, None)
 }
 
 pub fn explicit_decision_sources(
     document: &PermissionDocument,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
+    superadmin: Option<&AdminEmail>,
 ) -> (ScopeDecision, Vec<PermissionRuleSource>) {
     let mut sources = Vec::new();
-    let decision = resolve_explicit(document, identity, scope, Some(&mut sources));
+    let decision = resolve_explicit(document, identity, scope, superadmin, Some(&mut sources));
     (decision, sources)
 }
 
+/// The caller as the permission data sees it.
+struct Caller<'a> {
+    principal: Option<&'a PermissionPrincipal>,
+    /// The principal's id, or for an unrecorded caller a key no id can equal.
+    key: Arc<str>,
+    /// Role ids held through a binding, an email rule, or the configured
+    /// superadmin email, plus `@everyone`. Enabled state is not yet applied.
+    roles: BTreeSet<&'a str>,
+}
+
+impl Caller<'_> {
+    fn is_superadmin(&self) -> bool {
+        self.roles.contains(SUPERADMIN_ROLE_ID)
+    }
+}
+
+/// `None` for a delegated identity, and for one whose principal record is
+/// disabled or of another kind. Group bindings are not consulted.
+fn caller<'a>(
+    document: &'a PermissionDocument,
+    identity: &AuthenticatedIdentity,
+    superadmin: Option<&AdminEmail>,
+) -> Option<Caller<'a>> {
+    if !identity.delegation.is_empty() {
+        return None;
+    }
+    let principal = document.principals.iter().find(|principal| {
+        principal.issuer == identity.principal.issuer
+            && principal.subject == identity.principal.subject
+    });
+    if principal.is_some_and(|principal| {
+        !principal.enabled || !kind_matches(principal.kind, &identity.principal.kind)
+    }) {
+        return None;
+    }
+    let email = (identity.principal.kind == PrincipalKind::User)
+        .then(|| verified_email(&identity.claims))
+        .flatten();
+    let mut roles = BTreeSet::from([RoleKey::EVERYONE]);
+    if let Some(principal) = principal {
+        let grantee = PermissionGrantee::Principal(principal.id.clone());
+        roles.extend(
+            document
+                .bindings
+                .iter()
+                .filter(|binding| binding.grantee == grantee)
+                .map(|binding| binding.role_id.as_ref()),
+        );
+    }
+    if let Some(email) = &email {
+        roles.extend(
+            document
+                .role_rules
+                .iter()
+                .filter(|rule| email_matches(&rule.email, email))
+                .map(|rule| rule.role_id.as_ref()),
+        );
+        if superadmin.is_some_and(|configured| configured.matches_email(email)) {
+            roles.insert(SUPERADMIN_ROLE_ID);
+        }
+    }
+    let key = principal.map_or_else(
+        || {
+            Arc::from(format!(
+                "\0{}\0{}",
+                identity.principal.issuer, identity.principal.subject
+            ))
+        },
+        |principal| Arc::from(principal.id.as_ref()),
+    );
+    Some(Caller {
+        principal,
+        key,
+        roles,
+    })
+}
+
+/// Whether the caller holds the built-in superadmin role.
+pub fn is_superadmin(
+    document: &PermissionDocument,
+    identity: &AuthenticatedIdentity,
+    superadmin: Option<&AdminEmail>,
+) -> bool {
+    caller(document, identity, superadmin).is_some_and(|caller| caller.is_superadmin())
+}
+
+/// The caller's verified email as access compilation reads it, for memo keys.
+pub fn access_email(identity: &AuthenticatedIdentity) -> Option<String> {
+    (identity.principal.kind == PrincipalKind::User)
+        .then(|| verified_email(&identity.claims))
+        .flatten()
+}
+
+/// One caller's row access: the union of the allows of `@everyone` and of
+/// the enabled roles bound to the principal or granted by a matching email
+/// rule, the principal's own allow overrides, and every row grant naming one
+/// of those roles or the principal. Deny rules have no effect.
+///
+/// A superadmin compiles to unrestricted access, unless its token is
+/// down-scoped: under [`CredentialScopeMode::TokenScopes`] it gets exactly the
+/// scopes its token names, at Root.
+///
+/// Group bindings and group overrides are not consulted. A disabled or
+/// kind-mismatched principal, and a delegated identity, compile to an Access
+/// that allows nothing.
+///
+/// Under [`CredentialScopeMode::TokenScopes`] an allow survives only when the
+/// token names that exact scope, as `SnapshotPolicy` checks it at the level
+/// whose rule decided. Inheritance then applies through the surviving allows:
+/// a token and rule both naming `Project:read` still grant `Scene:read`.
+pub fn compile_access(
+    document: &PermissionDocument,
+    identity: &AuthenticatedIdentity,
+    mode: CredentialScopeMode,
+    superadmin: Option<&AdminEmail>,
+) -> Arc<Access> {
+    let Some(caller) = caller(document, identity, superadmin) else {
+        return deny_all();
+    };
+    let token = match mode {
+        CredentialScopeMode::LocalGrants => None,
+        CredentialScopeMode::TokenScopes => Some(identity.scopes.as_slice()),
+    };
+    if caller.is_superadmin() {
+        let who = Who {
+            principal: caller.key,
+            roles: Arc::from([RoleKey(Arc::from(SUPERADMIN_ROLE_ID))]),
+        };
+        return match token {
+            None => Access::unrestricted(who),
+            Some(token) => {
+                let catalog = PermissionCatalog::registered();
+                let scopes = token.iter().filter_map(|name| parse_scope(catalog, name));
+                let root = SubjectRef::Principal(who.principal.clone());
+                Access::compile(who, [(root, Capability::new(scopes.collect()))], [])
+            }
+        };
+    }
+    compile_caller(document, &caller, token)
+}
+
+pub fn deny_all() -> Arc<Access> {
+    Access::compile(
+        Who {
+            principal: Arc::from(""),
+            roles: Arc::from([]),
+        },
+        [],
+        [],
+    )
+}
+
+fn compile_caller(
+    document: &PermissionDocument,
+    caller: &Caller<'_>,
+    token: Option<&[String]>,
+) -> Arc<Access> {
+    let catalog = PermissionCatalog::registered();
+    let enabled = document.roles.iter().filter(|role| role.enabled);
+    let roles = enabled
+        .clone()
+        .filter(|role| caller.roles.contains(role.id.as_ref()))
+        .map(|role| RoleKey(Arc::from(role.id.as_ref())))
+        .collect();
+    let mut root = Vec::new();
+    for role in enabled {
+        let role_rules = role
+            .rules
+            .iter()
+            .filter(|rule| rule.effect == PermissionEffect::Allow)
+            .map(|rule| rule.scope.as_str());
+        root.push((
+            SubjectRef::Role(RoleKey(Arc::from(role.id.as_ref()))),
+            capability(catalog, token, role_rules),
+        ));
+    }
+    let grantee = caller
+        .principal
+        .map(|principal| PermissionGrantee::Principal(principal.id.clone()));
+    let overrides = document
+        .overrides
+        .iter()
+        .filter(|entry| {
+            grantee.as_ref() == Some(&entry.grantee) && entry.rule.effect == PermissionEffect::Allow
+        })
+        .map(|entry| entry.rule.scope.as_str());
+    let principal_key = caller.key.clone();
+    root.push((
+        SubjectRef::Principal(principal_key.clone()),
+        capability(catalog, token, overrides),
+    ));
+    let mut grants = Vec::new();
+    for grant in &document.grants {
+        // A type no catalog entry names cannot be asked about, so dropping it is exact.
+        let Some(resource) = catalog.entity_scope(&grant.resource.entity_type, EntityAction::Read)
+        else {
+            continue;
+        };
+        let subject = match &grant.subject {
+            PermissionGrantSubject::Role(id) => SubjectRef::Role(RoleKey(Arc::from(id.as_ref()))),
+            PermissionGrantSubject::Principal(id) => SubjectRef::Principal(Arc::from(id.as_ref())),
+        };
+        grants.push((
+            ResourceRef {
+                entity_type: resource.entity_type,
+                id: Arc::from(grant.resource.id.as_str()),
+            },
+            subject,
+            capability(catalog, token, grant.allow.iter().map(String::as_str)),
+        ));
+    }
+    Access::compile(
+        Who {
+            principal: principal_key,
+            roles,
+        },
+        root,
+        grants,
+    )
+}
+
+/// Unknown scopes are dropped: no request can name them.
+/// With a `token`, a scope it does not name is dropped.
+fn capability<'a>(
+    catalog: &PermissionCatalog,
+    token: Option<&[String]>,
+    scopes: impl Iterator<Item = &'a str>,
+) -> Capability {
+    Capability::new(
+        scopes
+            .filter(|name| token.is_none_or(|granted| granted.iter().any(|g| g == name)))
+            .filter_map(|name| parse_scope(catalog, name))
+            .collect(),
+    )
+}
+
+fn parse_scope(catalog: &PermissionCatalog, name: &str) -> Option<EntityScope> {
+    let (entity_type, action) = name.rsplit_once(':')?;
+    let action = match action {
+        "read" => EntityAction::Read,
+        "write" => EntityAction::Write,
+        "delete" => EntityAction::Delete,
+        _ => return None,
+    };
+    catalog.entity_scope(entity_type, action)
+}
+
+/// `Allow` when `@everyone`, a role the caller holds, or an override on the
+/// caller's principal allows `scope` itself; `Unset` otherwise, leaving type
+/// inheritance to the caller. Deny rules have no effect.
 fn resolve_explicit(
     document: &PermissionDocument,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
+    superadmin: Option<&AdminEmail>,
     mut sources: Option<&mut Vec<PermissionRuleSource>>,
 ) -> ScopeDecision {
-    let Some(principal) = document.principals.iter().find(|principal| {
-        principal.issuer == identity.principal.issuer
-            && principal.subject == identity.principal.subject
-            && principal.enabled
-            && kind_matches(principal.kind, &identity.principal.kind)
-    }) else {
+    let Some(caller) = caller(document, identity, superadmin) else {
         return ScopeDecision::Deny;
     };
+    if caller.is_superadmin() {
+        return ScopeDecision::Allow;
+    }
     let scope_name = scope.to_string();
-    let principal_grantee = PermissionGrantee::Principal(principal.id.clone());
-    let direct = combine_with_sources(
-        document
-            .overrides
-            .iter()
-            .filter(|entry| entry.grantee == principal_grantee && entry.rule.scope == scope_name)
-            .map(|entry| (entry.rule.effect, entry)),
-        |entry| PermissionRuleSource::PrincipalOverride(entry.id.to_string()),
-        sources.as_deref_mut(),
-    );
-    if direct != ScopeDecision::Unset {
-        return direct;
-    }
-    let groups: BTreeSet<_> = document
-        .groups
-        .iter()
-        .filter(|group| {
-            group.enabled
-                && document.memberships.iter().any(|membership| {
-                    membership.principal_id == principal.id && membership.group_id == group.id
-                })
-        })
-        .map(|group| group.id.clone())
-        .collect();
-    let is_group = |grantee: &PermissionGrantee| matches!(grantee, PermissionGrantee::Group(id) if groups.contains(id));
-    let overrides = combine_with_sources(
-        document
-            .overrides
-            .iter()
-            .filter(|entry| is_group(&entry.grantee) && entry.rule.scope == scope_name)
-            .map(|entry| (entry.rule.effect, entry)),
-        |entry| PermissionRuleSource::GroupOverride(entry.id.to_string()),
-        sources.as_deref_mut(),
-    );
-    if overrides != ScopeDecision::Unset {
-        return overrides;
-    }
-    combine_with_sources(
-        document
-            .roles
-            .iter()
-            .filter(|role| {
-                role.enabled
-                    && document.bindings.iter().any(|binding| {
-                        binding.role_id == role.id
-                            && (binding.grantee == principal_grantee || is_group(&binding.grantee))
-                    })
-            })
-            .flat_map(|role| {
-                role.rules
-                    .iter()
-                    .filter(|rule| rule.scope == scope_name)
-                    .map(move |rule| (rule.effect, role))
-            }),
-        |role| PermissionRuleSource::Role(role.id.to_string()),
-        sources,
-    )
-}
-
-fn combine_with_sources<T>(
-    entries: impl Iterator<Item = (PermissionEffect, T)>,
-    source: impl Fn(T) -> PermissionRuleSource,
-    mut sources: Option<&mut Vec<PermissionRuleSource>>,
-) -> ScopeDecision {
+    let allows =
+        |rule: &PermissionRule| rule.effect == PermissionEffect::Allow && rule.scope == scope_name;
     let mut allowed = false;
-    let mut denied = false;
-    for (effect, entry) in entries {
-        if let Some(sources) = &mut sources {
-            sources.push(source(entry));
-        }
-        match effect {
-            PermissionEffect::Allow => allowed = true,
-            PermissionEffect::Deny => denied = true,
+    if let Some(principal) = caller.principal {
+        let grantee = PermissionGrantee::Principal(principal.id.clone());
+        for entry in &document.overrides {
+            if entry.grantee == grantee && allows(&entry.rule) {
+                allowed = true;
+                if let Some(sources) = sources.as_deref_mut() {
+                    sources.push(PermissionRuleSource::PrincipalOverride(
+                        entry.id.to_string(),
+                    ));
+                }
+            }
         }
     }
-    if denied {
-        ScopeDecision::Deny
-    } else if allowed {
+    for role in &document.roles {
+        if role.enabled && caller.roles.contains(role.id.as_ref()) && role.rules.iter().any(allows)
+        {
+            allowed = true;
+            if let Some(sources) = sources.as_deref_mut() {
+                sources.push(PermissionRuleSource::Role(role.id.to_string()));
+            }
+        }
+    }
+    if allowed {
         ScopeDecision::Allow
     } else {
         ScopeDecision::Unset
     }
 }
 
-pub const fn protected_entities() -> [&'static str; 7] {
+pub const fn protected_entities() -> [&'static str; 9] {
     [
         PermissionAuthority::ENTITY_NAME_STATIC,
         PermissionPrincipal::ENTITY_NAME_STATIC,
@@ -372,58 +773,84 @@ pub const fn protected_entities() -> [&'static str; 7] {
         PermissionRole::ENTITY_NAME_STATIC,
         PermissionRoleBinding::ENTITY_NAME_STATIC,
         PermissionOverride::ENTITY_NAME_STATIC,
+        PermissionGrant::ENTITY_NAME_STATIC,
+        PermissionRoleRule::ENTITY_NAME_STATIC,
     ]
 }
 
+/// At least one enabled principal is bound directly to the superadmin role.
 pub fn has_administrator(document: &PermissionDocument) -> bool {
-    let catalog = PermissionCatalog::registered();
     document
         .principals
         .iter()
         .filter(|principal| principal.enabled)
         .any(|principal| {
-            let identity = AuthenticatedIdentity {
-                user_id: None,
-                principal: Principal {
-                    issuer: principal.issuer.clone(),
-                    subject: principal.subject.clone(),
-                    kind: match principal.kind {
-                        PermissionPrincipalKind::User => PrincipalKind::User,
-                        PermissionPrincipalKind::Service => PrincipalKind::Service,
-                        PermissionPrincipalKind::Agent => PrincipalKind::Agent,
-                    },
-                },
-                client_id: None,
-                scopes: Vec::new(),
-                delegation: Vec::new(),
-                claims: serde_json::Value::Null,
-                expires_at: SystemTime::UNIX_EPOCH
-                    .checked_add(Duration::from_hours(1_139_568))
-                    .unwrap_or(SystemTime::UNIX_EPOCH),
-            };
-            protected_entities().into_iter().all(|entity_type| {
-                [
-                    EntityAction::Read,
-                    EntityAction::Write,
-                    EntityAction::Delete,
-                ]
-                .into_iter()
-                .all(|action| {
-                    catalog
-                        .entity_scope(entity_type, action)
-                        .is_some_and(|scope| {
-                            catalog
-                                .authorize_scope(scope, |candidate| {
-                                    explicit_decision(document, &identity, candidate)
-                                })
-                                .is_ok()
-                        })
-                })
+            let grantee = PermissionGrantee::Principal(principal.id.clone());
+            document.bindings.iter().any(|binding| {
+                binding.role_id.as_ref() == SUPERADMIN_ROLE_ID && binding.grantee == grantee
             })
         })
 }
 
-pub const fn required_scope(change: &PermissionChange) -> EntityScope {
+/// The lockout guard. A configured superadmin email always leaves a way in.
+/// Otherwise a change may not leave the policy without a bound superadmin,
+/// unless the policy it replaces had none either: documents written before
+/// the built-in role existed stay editable until one is bound.
+pub fn locks_out(
+    before: Option<&PermissionDocument>,
+    after: &PermissionDocument,
+    superadmin_configured: bool,
+) -> bool {
+    !superadmin_configured && !has_administrator(after) && before.is_none_or(has_administrator)
+}
+
+/// Whether `before` and `after` grant superadmin through the same bindings
+/// and email rules. Only a superadmin may change that.
+pub fn superadmin_grants_unchanged(
+    before: &PermissionDocument,
+    after: &PermissionDocument,
+) -> bool {
+    fn granting<T: WithId>(rows: &[T], role: impl Fn(&T) -> &str) -> Vec<&T> {
+        let mut rows: Vec<_> = rows
+            .iter()
+            .filter(|row| role(row) == SUPERADMIN_ROLE_ID)
+            .collect();
+        rows.sort_by_key(|row| row.id());
+        rows
+    }
+    fn bindings(document: &PermissionDocument) -> Vec<&PermissionRoleBinding> {
+        granting(&document.bindings, |binding| binding.role_id.as_ref())
+    }
+    fn rules(document: &PermissionDocument) -> Vec<&PermissionRoleRule> {
+        granting(&document.role_rules, |rule| rule.role_id.as_ref())
+    }
+    bindings(before) == bindings(after) && rules(before) == rules(after)
+}
+
+pub const fn required_scope(change: &Change) -> EntityScope {
+    let change = match change {
+        Change::Permission(change) => change,
+        Change::Grant(change) => {
+            let action = match change {
+                PermissionGrantChange::Upsert(_) => EntityAction::Write,
+                PermissionGrantChange::Delete(_) => EntityAction::Delete,
+            };
+            return EntityScope {
+                entity_type: PermissionGrant::ENTITY_NAME_STATIC,
+                action,
+            };
+        }
+        Change::RoleRule(change) => {
+            let action = match change {
+                PermissionRoleRuleChange::Upsert(_) => EntityAction::Write,
+                PermissionRoleRuleChange::Delete(_) => EntityAction::Delete,
+            };
+            return EntityScope {
+                entity_type: PermissionRoleRule::ENTITY_NAME_STATIC,
+                action,
+            };
+        }
+    };
     let (entity_type, action) = match change {
         PermissionChange::UpsertPrincipal(_) => {
             (PermissionPrincipal::ENTITY_NAME_STATIC, EntityAction::Write)
@@ -470,314 +897,5 @@ pub const fn required_scope(change: &PermissionChange) -> EntityScope {
     EntityScope {
         entity_type,
         action,
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::panic_in_result_fn)]
-mod tests {
-    use super::*;
-
-    fn principal(id: &str, subject: &str) -> PermissionPrincipal {
-        PermissionPrincipal {
-            id: id.into(),
-            authority_id: AUTHORITY_ID.into(),
-            issuer: "fixture".into(),
-            subject: subject.into(),
-            kind: PermissionPrincipalKind::User,
-            enabled: true,
-            name: subject.into(),
-        }
-    }
-    fn identity() -> AuthenticatedIdentity {
-        AuthenticatedIdentity {
-            user_id: None,
-            principal: Principal {
-                issuer: "fixture".into(),
-                subject: "admin".into(),
-                kind: PrincipalKind::User,
-            },
-            client_id: None,
-            scopes: Vec::new(),
-            delegation: Vec::new(),
-            claims: serde_json::Value::Null,
-            expires_at: SystemTime::UNIX_EPOCH,
-        }
-    }
-    fn document() -> PermissionDocument {
-        PermissionDocument {
-            principals: vec![principal("admin", "admin")],
-            roles: vec![PermissionRole {
-                id: "admin-role".into(),
-                authority_id: AUTHORITY_ID.into(),
-                name: "Administrators".into(),
-                enabled: true,
-                rules: [
-                    "PermissionAuthority:read",
-                    "PermissionAuthority:write",
-                    "PermissionAuthority:delete",
-                ]
-                .into_iter()
-                .map(|scope| PermissionRule {
-                    scope: scope.into(),
-                    effect: PermissionEffect::Allow,
-                })
-                .collect(),
-            }],
-            bindings: vec![PermissionRoleBinding {
-                id: "admin-binding".into(),
-                authority_id: AUTHORITY_ID.into(),
-                role_id: "admin-role".into(),
-                grantee: PermissionGrantee::Principal("admin".into()),
-            }],
-            ..PermissionDocument::default()
-        }
-    }
-    fn permission_override(
-        id: &str,
-        grantee: PermissionGrantee,
-        effect: PermissionEffect,
-    ) -> PermissionOverride {
-        PermissionOverride {
-            id: id.into(),
-            authority_id: AUTHORITY_ID.into(),
-            grantee,
-            rule: PermissionRule {
-                scope: "PermissionRole:write".into(),
-                effect,
-            },
-        }
-    }
-    fn role_scope() -> EntityScope {
-        EntityScope {
-            entity_type: "PermissionRole",
-            action: EntityAction::Write,
-        }
-    }
-
-    #[test]
-    fn last_administrator_uses_effective_inherited_permissions_and_child_overrides()
-    -> PermissionResult<()> {
-        let mut document = document();
-        validate(&document, true)?;
-        assert!(has_administrator(&document));
-        document.overrides.push(permission_override(
-            "deny-role-write",
-            PermissionGrantee::Principal("admin".into()),
-            PermissionEffect::Deny,
-        ));
-        validate(&document, true)?;
-        assert!(!has_administrator(&document));
-        document.principals.push(principal("second", "second"));
-        document.bindings.push(PermissionRoleBinding {
-            id: "second-binding".into(),
-            authority_id: AUTHORITY_ID.into(),
-            role_id: "admin-role".into(),
-            grantee: PermissionGrantee::Principal("second".into()),
-        });
-        assert!(has_administrator(&document));
-        Ok(())
-    }
-
-    #[test]
-    fn group_rules_disable_cleanly_and_principal_overrides_take_precedence() -> PermissionResult<()>
-    {
-        let mut document = document();
-        document.groups.push(PermissionGroup {
-            id: "operators".into(),
-            authority_id: AUTHORITY_ID.into(),
-            name: "Operators".into(),
-            enabled: true,
-        });
-        document.memberships.push(PermissionMembership {
-            id: "membership".into(),
-            authority_id: AUTHORITY_ID.into(),
-            principal_id: "admin".into(),
-            group_id: "operators".into(),
-        });
-        document
-            .bindings
-            .first_mut()
-            .ok_or_else(|| invalid("fixture binding"))?
-            .grantee = PermissionGrantee::Group("operators".into());
-        assert!(has_administrator(&document));
-        document.overrides.push(permission_override(
-            "group-deny",
-            PermissionGrantee::Group("operators".into()),
-            PermissionEffect::Deny,
-        ));
-        assert_eq!(
-            explicit_decision(&document, &identity(), role_scope()),
-            ScopeDecision::Deny
-        );
-        document.overrides.push(permission_override(
-            "principal-allow",
-            PermissionGrantee::Principal("admin".into()),
-            PermissionEffect::Allow,
-        ));
-        assert_eq!(
-            explicit_decision(&document, &identity(), role_scope()),
-            ScopeDecision::Allow
-        );
-        assert!(has_administrator(&document));
-        document
-            .groups
-            .first_mut()
-            .ok_or_else(|| invalid("fixture group"))?
-            .enabled = false;
-        assert!(!has_administrator(&document));
-        Ok(())
-    }
-
-    #[test]
-    fn denials_win_within_group_and_role_tiers() {
-        let mut document = document();
-        for (id, effect) in [
-            ("allowing", PermissionEffect::Allow),
-            ("denying", PermissionEffect::Deny),
-        ] {
-            document.groups.push(PermissionGroup {
-                id: id.into(),
-                authority_id: AUTHORITY_ID.into(),
-                name: id.into(),
-                enabled: true,
-            });
-            document.memberships.push(PermissionMembership {
-                id: id.into(),
-                authority_id: AUTHORITY_ID.into(),
-                principal_id: "admin".into(),
-                group_id: id.into(),
-            });
-            document.overrides.push(permission_override(
-                id,
-                PermissionGrantee::Group(id.into()),
-                effect,
-            ));
-        }
-        assert_eq!(
-            explicit_decision(&document, &identity(), role_scope()),
-            ScopeDecision::Deny
-        );
-        document.overrides.clear();
-        document.roles.push(PermissionRole {
-            id: "deny-role".into(),
-            authority_id: AUTHORITY_ID.into(),
-            name: "Deny".into(),
-            enabled: true,
-            rules: vec![PermissionRule {
-                scope: "PermissionRole:write".into(),
-                effect: PermissionEffect::Deny,
-            }],
-        });
-        document.bindings.push(PermissionRoleBinding {
-            id: "deny-binding".into(),
-            authority_id: AUTHORITY_ID.into(),
-            role_id: "deny-role".into(),
-            grantee: PermissionGrantee::Principal("admin".into()),
-        });
-        assert_eq!(
-            explicit_decision(&document, &identity(), role_scope()),
-            ScopeDecision::Deny
-        );
-    }
-
-    #[test]
-    fn duplicate_identities_dangling_references_and_unknown_edit_scopes_are_rejected()
-    -> PermissionResult<()> {
-        let mut duplicate = document();
-        duplicate.principals.push(principal("another-id", "admin"));
-        assert!(validate(&duplicate, true).is_err());
-        let mut dangling = document();
-        dangling
-            .bindings
-            .first_mut()
-            .ok_or_else(|| invalid("fixture binding"))?
-            .role_id = "missing".into();
-        assert!(validate(&dangling, true).is_err());
-        let mut obsolete = document();
-        obsolete
-            .roles
-            .first_mut()
-            .ok_or_else(|| invalid("fixture role"))?
-            .rules
-            .push(PermissionRule {
-                scope: "RemovedEntity:read".into(),
-                effect: PermissionEffect::Allow,
-            });
-        assert!(validate(&obsolete, true).is_err());
-        validate(&obsolete, false)?;
-        Ok(())
-    }
-
-    #[test]
-    fn principal_management_does_not_grant_role_assignment() -> PermissionResult<()> {
-        let mut document = document();
-        document
-            .roles
-            .first_mut()
-            .ok_or_else(|| invalid("fixture role"))?
-            .rules = vec![PermissionRule {
-            scope: "PermissionPrincipal:write".into(),
-            effect: PermissionEffect::Allow,
-        }];
-        let identity = identity();
-        let catalog = PermissionCatalog::registered();
-        let permitted = |entity_type| {
-            catalog.authorize_scope(
-                EntityScope {
-                    entity_type,
-                    action: EntityAction::Write,
-                },
-                |scope| explicit_decision(&document, &identity, scope),
-            )
-        };
-        assert!(permitted("PermissionPrincipal").is_ok());
-        assert!(permitted("PermissionRoleBinding").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn mutation_batches_have_no_hidden_cascades_and_unknown_deletes_are_idempotent()
-    -> PermissionResult<()> {
-        let mut document = document();
-        apply_changes(
-            &mut document,
-            &[PermissionChange::DeletePrincipal("admin".into())],
-        )?;
-        assert!(validate(&document, true).is_err());
-        assert_eq!(document.bindings.len(), 1);
-        apply_changes(
-            &mut document,
-            &[PermissionChange::DeleteRoleBinding("admin-binding".into())],
-        )?;
-        validate(&document, true)?;
-        apply_changes(
-            &mut document,
-            &[PermissionChange::DeletePrincipal("admin".into())],
-        )?;
-        assert!(document.principals.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn disabled_or_wrong_kind_principals_cannot_inherit_permissions() -> PermissionResult<()> {
-        let mut document = document();
-        let mut wrong_kind = identity();
-        wrong_kind.principal.kind = PrincipalKind::Service;
-        assert_eq!(
-            explicit_decision(&document, &wrong_kind, role_scope()),
-            ScopeDecision::Deny
-        );
-        document
-            .principals
-            .first_mut()
-            .ok_or_else(|| invalid("fixture principal"))?
-            .enabled = false;
-        assert_eq!(
-            explicit_decision(&document, &identity(), role_scope()),
-            ScopeDecision::Deny
-        );
-        assert!(!has_administrator(&document));
-        Ok(())
     }
 }

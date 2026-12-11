@@ -28,6 +28,8 @@ use super::EntityStore;
 /// ```
 pub struct StoreRegistry {
     pub(crate) transactions: super::transactions::TransactionCoordinator,
+    /// Read through [`Self::access_gate`]: a partition registry uses root's.
+    access: super::transactions::AccessGate,
     /// Set on the registry of one partition. `None` on a root registry.
     partition: Option<PartitionStores>,
     /// Set on a root registry once its server declares partitions: whether an
@@ -130,6 +132,7 @@ impl StoreRegistry {
     pub fn new() -> Self {
         Self {
             transactions: super::transactions::TransactionCoordinator::default(),
+            access: super::transactions::AccessGate::default(),
             partition: None,
             partitioned: std::sync::OnceLock::new(),
             stores: DashMap::with_hasher(ahash::RandomState::new()),
@@ -247,6 +250,20 @@ impl StoreRegistry {
             .iter()
             .filter_map(|entry| Arc::clone(entry.value()).downcast::<T>().ok())
             .collect()
+    }
+
+    /// The server's one access gate, shared by root and every partition.
+    pub(crate) fn access_gate(&self) -> &super::transactions::AccessGate {
+        self.partition
+            .as_ref()
+            .map_or(&self.access, |partition| partition.root.access_gate())
+    }
+
+    /// Hold the access gate and this registry's transaction gate
+    /// exclusively, in that order, as every write takes them.
+    pub(crate) fn coordinate_exclusive<T>(&self, action: impl FnOnce() -> T) -> T {
+        self.access_gate()
+            .hold(true, true, || self.transactions.coordinate(true, action))
     }
 
     /// Coordinate a persistence consumer's store update with checked reversals.

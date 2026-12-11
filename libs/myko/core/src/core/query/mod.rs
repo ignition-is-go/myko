@@ -3,6 +3,8 @@
 pub mod cell;
 mod context;
 mod filter;
+mod readable;
+mod readable_edges;
 mod registration;
 mod request;
 mod source;
@@ -19,6 +21,8 @@ pub use filter::{
     KeyExtractor, KeyFilter, LiveFilterQuery, NumericFilter, QueryRoute, StringFilter,
     Unfilterable, in_matches, serde_index_key,
 };
+pub use readable::{ReadAccess, ReadPartition, readable, readable_row};
+pub use readable_edges::EdgeGate;
 pub use registration::{
     QueryCellFactory, QueryFactory, QueryParseFn, QueryRegistration, QueryRuntimeMetrics,
     QueryRuntimePerIdMetrics, QueryWindowCellFactory, UNION_KEYS_WARN_THRESHOLD,
