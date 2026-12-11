@@ -403,11 +403,12 @@ pub fn row_allows_under(
     let Some(scope) = PermissionCatalog::registered().entity_scope(entity_type, action) else {
         return false;
     };
-    access.allows(scope, content)
-        && AccessTree::registered()
-            .rules(entity_type)
-            .iter()
-            .all(|rule| rule(row.as_any(), action, access.who()))
+    access.is_unrestricted()
+        || (access.allows(scope, content)
+            && AccessTree::registered()
+                .rules(entity_type)
+                .iter()
+                .all(|rule| rule(row.as_any(), action, access.who())))
 }
 
 /// Reactive [`content_of`], shared by every caller of one registry.

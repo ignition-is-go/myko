@@ -229,6 +229,8 @@ pub struct Access {
     nodes: BTreeMap<ResourceRef, Vec<(Subject, Capability)>>,
     /// Index of `@everyone` in the caller's sorted role list.
     everyone: usize,
+    /// Every operation on every row is allowed; nothing else is consulted.
+    unrestricted: bool,
     /// Equal for two callers whose `allows` answers agree on every scope and
     /// content: it covers everything `allows` reads except `who`.
     fingerprint: u128,
@@ -269,8 +271,30 @@ impl Access {
             root,
             nodes,
             everyone,
+            unrestricted: false,
             fingerprint,
         })
+    }
+
+    /// Access that allows every operation on every row, for a caller the
+    /// policy exempts from row decisions entirely. All such callers share
+    /// one fingerprint.
+    #[must_use]
+    pub fn unrestricted(who: Who) -> Arc<Self> {
+        Arc::new(Self {
+            who,
+            root: Vec::new(),
+            nodes: BTreeMap::new(),
+            everyone: 0,
+            unrestricted: true,
+            fingerprint: fingerprint(&"unrestricted"),
+        })
+    }
+
+    /// Whether this access bypasses every row decision, row rules included.
+    #[must_use]
+    pub const fn is_unrestricted(&self) -> bool {
+        self.unrestricted
     }
 
     /// Identifies the decisions this access makes, independent of who holds
@@ -307,7 +331,8 @@ impl Access {
         scope: EntityScope,
         protected: bool,
     ) -> bool {
-        self.path_allows(catalog, scope, &[])
+        self.unrestricted
+            || self.path_allows(catalog, scope, &[])
             || (protected
                 && self
                     .nodes
@@ -322,6 +347,9 @@ impl Access {
     /// an allowed read allowed does so on every path through it.
     #[must_use]
     pub fn reads_every_row(&self, entity_type: &'static str) -> bool {
+        if self.unrestricted {
+            return true;
+        }
         let catalog = PermissionCatalog::registered();
         let scope = EntityScope {
             entity_type,
@@ -346,6 +374,9 @@ impl Access {
         scope: EntityScope,
         content: &Content,
     ) -> bool {
+        if self.unrestricted {
+            return true;
+        }
         let paths = match content {
             Content::Under(paths) if !paths.is_empty() => paths,
             _ => return self.path_allows(catalog, scope, &[]),
