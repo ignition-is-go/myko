@@ -80,7 +80,10 @@ pub use relationship_manager::RelationshipManager;
 
 mod proposed_state;
 mod transaction_history;
+mod write_authority;
 pub use proposed_state::{
     MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
 };
 pub use transaction_history::{TransactionChange, TransactionHistory, UserTransaction};
+pub use write_authority::{WriteAuthority, WriteDenied};
+pub(crate) use write_authority::{WriterScope, affects_access, authorize_rows, current_writer};

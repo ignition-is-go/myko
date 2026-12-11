@@ -14,6 +14,7 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
+use myko::server::WriteAuthority;
 use myko::{
     WS_MAX_FRAME_SIZE_BYTES, WS_MAX_MESSAGE_SIZE_BYTES,
     client::MykoProtocol,
@@ -948,6 +949,7 @@ impl WsHandler {
             &session.client_id,
         );
         let ctx = &state.ctx;
+        let writer = WriteAuthority::of_request(state.auth.as_ref(), "trusted gateway");
         let items = frame
             .events
             .into_iter()
@@ -957,7 +959,7 @@ impl WsHandler {
             })
             .collect();
         Self::apply_client_events(&session.client_id, &Self::message_context(state), || {
-            ctx.apply_item_event_batch(items)
+            ctx.apply_item_event_batch(&writer, items)
         });
         true
     }
@@ -2584,14 +2586,18 @@ impl WsHandler {
                 }
             }
             MykoMessage::Event(event) => {
+                let writer =
+                    WriteAuthority::of_request(message_context.auth.as_ref(), "trusted gateway");
                 Self::apply_client_events(&session.client_id, message_context, || {
-                    ctx.apply_event(event)
+                    ctx.apply_item_event_batch(&writer, ctx.parse_events(vec![event]))
                 });
                 drop(ctx);
             }
             MykoMessage::EventBatch(events) => {
+                let writer =
+                    WriteAuthority::of_request(message_context.auth.as_ref(), "trusted gateway");
                 Self::apply_client_events(&session.client_id, message_context, || {
-                    ctx.apply_event_batch(events)
+                    ctx.apply_item_event_batch(&writer, ctx.parse_events(events))
                 });
                 drop(ctx);
             }

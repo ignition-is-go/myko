@@ -551,6 +551,7 @@ impl PostgresProducerHandle {
             return Err(PersistError {
                 entity_type: record.event.item_type,
                 message,
+                denied: None,
             });
         }
         let event = &mut record.event;
@@ -571,6 +572,7 @@ impl PostgresProducerHandle {
             Err(PersistError {
                 entity_type,
                 message: msg,
+                denied: None,
             })
         }
     }

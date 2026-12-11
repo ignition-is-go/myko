@@ -1626,14 +1626,18 @@ impl RelationshipManager {
             item
         };
 
-        ctx.set_dyn_with_origin(item, super::Origin::Cascade)
+        ctx.set_dyn_with_origin(&super::context::CASCADE, item, super::Origin::Cascade)
     }
 
     fn publish_relationship_fixup_batch(
         ctx: &MykoServerContext,
         items: &[Arc<dyn AnyItem>],
     ) -> Result<(), PersistError> {
-        ctx.batch_set_dyn_with_origin(items, super::Origin::RelationshipFixup)
+        ctx.batch_set_dyn_with_origin(
+            &super::context::CASCADE,
+            items,
+            super::Origin::RelationshipFixup,
+        )
     }
 
     /// Publish a structural DEL and continue enforcing delete cascades.
@@ -1649,7 +1653,7 @@ impl RelationshipManager {
                 "RelationshipManager: publish_del_cascade {} {} - entity found, deleting",
                 entity_type, id
             );
-            ctx.del_dyn_with_origin(item, super::Origin::Cascade)?;
+            ctx.del_dyn_with_origin(&super::context::CASCADE, item, super::Origin::Cascade)?;
         } else {
             trace!(
                 "RelationshipManager: publish_del_cascade {} {} - entity NOT found in store",
@@ -1668,7 +1672,7 @@ impl RelationshipManager {
             return Ok(());
         }
 
-        ctx.batch_del_dyn_with_origin(items, super::Origin::Cascade)
+        ctx.batch_del_dyn_with_origin(&super::context::CASCADE, items, super::Origin::Cascade)
     }
 }
 

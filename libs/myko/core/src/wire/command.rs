@@ -54,6 +54,12 @@ pub struct CommandError {
     pub message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_outcomes: Vec<PartitionCommandOutcome>,
+    /// Set when the row policy refused one of the command's writes. Kept on
+    /// the server: `message` is what the caller may see, and it reports a
+    /// row the caller cannot read as not found.
+    #[serde(skip)]
+    #[ts(skip)]
+    pub denied: Option<Box<myko_auth::RowDenied>>,
 }
 
 impl CommandError {
@@ -67,7 +73,27 @@ impl CommandError {
             command_id: command_id.into(),
             message: message.into(),
             partition_outcomes: Vec::new(),
+            denied: None,
         }
+    }
+
+    /// A write the row policy refused.
+    pub fn forbidden(
+        tx: impl Into<String>,
+        command_id: impl Into<String>,
+        denied: crate::server::WriteDenied,
+    ) -> Self {
+        Self {
+            message: denied.to_string(),
+            denied: Some(Box::new(denied.denied)),
+            ..Self::new(tx, command_id, "")
+        }
+    }
+
+    /// Whether the row policy refused this command's write.
+    #[must_use]
+    pub const fn is_forbidden(&self) -> bool {
+        self.denied.is_some()
     }
 }
 

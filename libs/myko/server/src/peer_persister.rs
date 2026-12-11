@@ -97,6 +97,7 @@ impl Persister for PeerPersister {
             return Err(PersistError {
                 entity_type,
                 message: msg,
+                denied: None,
             });
         }
 

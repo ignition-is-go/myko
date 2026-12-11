@@ -193,6 +193,7 @@ mod tests {
                 command_id: "Ping".into(),
                 message: "denied".into(),
                 partition_outcomes: Vec::new(),
+                denied: None,
             }),
         );
         assert_eq!(

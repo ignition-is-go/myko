@@ -42,6 +42,7 @@ impl Persister for Recording {
                 .map_err(|e| PersistError {
                     entity_type: "Client".into(),
                     message: e.message,
+                    denied: None,
                 })?;
         }
         Ok(())

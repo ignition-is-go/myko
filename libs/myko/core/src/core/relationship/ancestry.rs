@@ -201,6 +201,19 @@ impl AccessTree {
         self.protected.get(entity_type).copied()
     }
 
+    /// Whether writing a row of `entity_type` can change what some row's
+    /// content is or what the policy decides for it: a protected type, or a
+    /// join a `securable_via` reads.
+    #[must_use]
+    pub fn affects_access(&self, entity_type: &str) -> bool {
+        self.is_protected(entity_type)
+            || self
+                .edges
+                .values()
+                .flatten()
+                .any(|edge| matches!(edge, Edge::Via { via_type, .. } if *via_type == entity_type))
+    }
+
     /// Whether any registered type is protected at all.
     #[must_use]
     pub fn protects_anything(&self) -> bool {

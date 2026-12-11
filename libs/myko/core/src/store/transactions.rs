@@ -80,7 +80,18 @@ impl TransactionCoordinator {
     }
 
     pub(crate) fn coordinate<T>(&self, exclusive: bool, action: impl FnOnce() -> T) -> T {
-        if !exclusive && !self.history_enabled.load(Ordering::Acquire) {
+        self.coordinate_guarded(exclusive, false, action)
+    }
+
+    /// [`Self::coordinate`], holding at least the shared gate when `guarded`,
+    /// so the write cannot land inside an exclusive one.
+    pub(crate) fn coordinate_guarded<T>(
+        &self,
+        exclusive: bool,
+        guarded: bool,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        if !exclusive && !guarded && !self.history_enabled.load(Ordering::Acquire) {
             return action();
         }
         let key = std::ptr::from_ref(self).addr();

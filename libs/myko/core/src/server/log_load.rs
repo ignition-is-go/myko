@@ -137,6 +137,7 @@ impl LogLoad {
                 return Err(super::persister::PersistError {
                     entity_type: Arc::from("graph"),
                     message: format!("graph projection rebuild failed: {error}"),
+                    denied: None,
                 });
             }
         }

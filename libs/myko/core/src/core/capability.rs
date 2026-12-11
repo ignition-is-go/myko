@@ -269,13 +269,19 @@ pub trait EventPublishing: ServerScoped {
     #[doc(hidden)]
     fn __command_id(&self) -> &Arc<str>;
 
+    /// Who the emitted writes are made by. Required: a context that can
+    /// write must say for whom, so the row policy can check it at commit.
     #[doc(hidden)]
-    fn __emit_err(&self, message: impl std::fmt::Display) -> CommandError {
-        CommandError::new(
-            self.__request().tx.to_string(),
-            self.__command_id().to_string(),
-            message.to_string(),
-        )
+    fn __write_authority(&self) -> &crate::server::WriteAuthority;
+
+    #[doc(hidden)]
+    fn __emit_err(&self, error: crate::server::PersistError) -> CommandError {
+        let tx = self.__request().tx.to_string();
+        let command_id = self.__command_id().to_string();
+        match error.denied {
+            Some(denied) => CommandError::forbidden(tx, command_id, *denied),
+            None => CommandError::new(tx, command_id, error.to_string()),
+        }
     }
 
     /// Emit a SET event for an item.
@@ -291,7 +297,11 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .set(&*item)
+            .set_with_origin(
+                self.__write_authority(),
+                &*item,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -312,7 +322,11 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .set_transient(&*item)
+            .set_with_origin(
+                self.__write_authority(),
+                &*item,
+                crate::server::Origin::Transient,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -325,14 +339,19 @@ pub trait EventPublishing: ServerScoped {
         &self,
         items: &[T],
     ) -> Result<(), CommandError> {
-        let anys = items
+        let anys: Vec<_> = items
             .iter()
-            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) });
+            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) })
+            .collect();
         let _operation = self
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .set_batch_any(anys)
+            .batch_set_dyn_with_origin(
+                self.__write_authority(),
+                &anys,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -348,8 +367,13 @@ pub trait EventPublishing: ServerScoped {
         let _operation = self
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
+        let items: Vec<_> = items.into_iter().collect();
         self.__server_ctx()
-            .set_batch_any(items)
+            .batch_set_dyn_with_origin(
+                self.__write_authority(),
+                &items,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -366,7 +390,11 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .del(&*item)
+            .del_with_origin(
+                self.__write_authority(),
+                &*item,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -381,14 +409,19 @@ pub trait EventPublishing: ServerScoped {
         I: IntoIterator<Item = &'a T>,
         T: 'a,
     {
-        let anys = items
+        let anys: Vec<_> = items
             .into_iter()
-            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) });
+            .map(|item| -> Arc<dyn crate::item::AnyItem> { Arc::new(item.clone()) })
+            .collect();
         let _operation = self
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .del_batch_any(anys)
+            .batch_del_dyn_with_origin(
+                self.__write_authority(),
+                &anys,
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -413,7 +446,12 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .replace_batch_any(upserts, deletes)
+            .submit_replace_mutation(
+                self.__write_authority(),
+                upserts.into_iter().collect(),
+                deletes.into_iter().collect(),
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -432,7 +470,12 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .replace_batch_any(upserts, deletes)
+            .submit_replace_mutation(
+                self.__write_authority(),
+                upserts.into_iter().collect(),
+                deletes.into_iter().collect(),
+                crate::server::Origin::Local,
+            )
             .map_err(|e| self.__emit_err(e))
     }
 
@@ -450,7 +493,7 @@ pub trait EventPublishing: ServerScoped {
             .__operation_provenance()
             .map(|p| self.__server_ctx().operation_scope(p));
         self.__server_ctx()
-            .apply_events_immediate(events)
+            .apply_events_immediate_as(self.__write_authority(), events)
             .map_err(|e| self.__emit_err(e))
     }
 }
