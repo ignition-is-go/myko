@@ -2480,8 +2480,21 @@ impl MykoServerContext {
         upserts: &[Arc<dyn AnyItem>],
         deletes: &[Arc<dyn AnyItem>],
     ) -> Result<(), PersistError> {
+        self.validate_plan_over(upserts, deletes, None)
+    }
+
+    /// [`Self::validate_plan`], reading each written row as `admitted`
+    /// gives it when set: its latest admitted value, which this context's
+    /// store may not hold yet.
+    fn validate_plan_over(
+        &self,
+        upserts: &[Arc<dyn AnyItem>],
+        deletes: &[Arc<dyn AnyItem>],
+        admitted: Option<&super::AdmittedRow<'_>>,
+    ) -> Result<(), PersistError> {
         super::authorize_rows(
             super::current_writer().as_ref(),
+            admitted,
             &super::ProposedState {
                 server: Some(self),
                 request: None,
@@ -2652,10 +2665,18 @@ impl MykoServerContext {
         mode: EdgeApplyMode,
     ) -> Result<(), PersistError> {
         let _writer = WriterScope::enter(writer);
-        match self.partitions() {
-            Some(partitions) => partitions.submit(self, items, change, origin, mode),
-            None => self.submit_local(items, change, origin, mode),
-        }
+        // Exclusive for a checked write, so its check and its admission are
+        // one step; shared for one that can change what a check reads.
+        // Taken before anything a write locks, so a routed row's lock or a
+        // transaction gate is never held waiting for it.
+        let exclusive = writer.checks(items.iter());
+        let shared = super::affects_access(items.iter());
+        self.registry
+            .access_gate()
+            .hold(exclusive, shared, || match self.partitions() {
+                Some(partitions) => partitions.submit(self, items, change, origin, mode),
+                None => self.submit_local(items, change, origin, mode),
+            })
     }
 
     /// Apply a write to this context's own stores. With partitions, the
@@ -2719,7 +2740,12 @@ impl MykoServerContext {
                     denied: None,
                 });
             }
-            self.validate_mutation(items, change)?;
+            let (upserts, deletes) = if change == MEventType::SET {
+                (items, &[][..])
+            } else {
+                (&[][..], items)
+            };
+            self.validate_plan_over(upserts, deletes, Some(&before))?;
         }
         if origin.should_persist() {
             for item in items {
@@ -2888,6 +2914,27 @@ impl MykoServerContext {
         expected_graph_generation: Option<u64>,
     ) -> Result<bool, PersistError> {
         let _writer = WriterScope::enter(writer);
+        let exclusive = writer.checks(upserts.iter().chain(&deletes));
+        let shared = super::affects_access(upserts.iter().chain(&deletes));
+        self.registry.access_gate().hold(exclusive, shared, || {
+            self.submit_replace_mutation_gated(
+                writer,
+                upserts,
+                deletes,
+                origin,
+                expected_graph_generation,
+            )
+        })
+    }
+
+    fn submit_replace_mutation_gated(
+        &self,
+        writer: &WriteAuthority,
+        upserts: Vec<Arc<dyn AnyItem>>,
+        deletes: Vec<Arc<dyn AnyItem>>,
+        origin: Origin,
+        expected_graph_generation: Option<u64>,
+    ) -> Result<bool, PersistError> {
         if let Some(root) = self.unrouted_owner(
             upserts
                 .iter()

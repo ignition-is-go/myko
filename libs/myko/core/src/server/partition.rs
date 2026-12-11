@@ -870,6 +870,9 @@ struct Write {
     place: bool,
 }
 
+/// A row by its entity type and id.
+type RowKey = (&'static str, Arc<str>);
+
 /// One open partition.
 pub(crate) struct Partition {
     key: PartitionKey,
@@ -880,6 +883,9 @@ pub(crate) struct Partition {
     admitting: RwLock<bool>,
     /// Writes that follow a shared write, until root hands them over.
     waiting: Arc<Mutex<VecDeque<Job>>>,
+    /// Rows such a write admitted and this partition has not applied yet,
+    /// by type and id: the latest admitted write of each.
+    in_transit: Mutex<HashMap<RowKey, (Item, MEventType)>>,
     /// A root cell. Writing it makes root hand the waiting writes to this
     /// partition after every delivery root produced before the write.
     courier: Cell<u64, CellMutable>,
@@ -948,6 +954,7 @@ impl Partition {
             ctx,
             admitting: RwLock::new(true),
             waiting,
+            in_transit: Mutex::new(HashMap::new()),
             courier,
             sent: AtomicU64::new(0),
             applied: AtomicU64::new(0),
@@ -1091,16 +1098,42 @@ impl Partition {
         if let Some(failed) = self.failed(entity_type) {
             return Err(failed);
         }
-        let origin = self.ctx.admit(&items, change, origin, mode, |item| {
-            self.store(item.entity_type()).get_value(&item.id())
-        })?;
+        let origin = self
+            .ctx
+            .admit(&items, change, origin, mode, |item| self.admitted(item))?;
+        {
+            let mut in_transit = self.in_transit.lock();
+            for item in &items {
+                in_transit.insert((item.entity_type(), item.id()), (Arc::clone(item), change));
+            }
+        }
         let partition = Arc::clone(self);
         self.follow(Box::new(move || {
             let _operation = partition.ctx.restore_operation(provenance);
-            partition.apply(items, change, origin, mode);
+            partition.apply(items.clone(), change, origin, mode);
+            let mut in_transit = partition.in_transit.lock();
+            for item in &items {
+                let key = (item.entity_type(), item.id());
+                if in_transit
+                    .get(&key)
+                    .is_some_and(|(latest, _)| Arc::ptr_eq(latest, item))
+                {
+                    in_transit.remove(&key);
+                }
+            }
         }));
         drop(admitting);
         Ok(())
+    }
+
+    /// A row's latest admitted value here: a write still in transit, or
+    /// else the stored row.
+    fn admitted(&self, item: &Item) -> Option<Item> {
+        if let Some((latest, change)) = self.in_transit.lock().get(&(item.entity_type(), item.id()))
+        {
+            return (*change == MEventType::SET).then(|| Arc::clone(latest));
+        }
+        self.store(item.entity_type()).get_value(&item.id())
     }
 
     /// Queue `job` to run on this partition's worker after every delivery

@@ -1,8 +1,11 @@
 //! The write gate: whether the writer of a mutation may make it.
 //!
 //! Every mutation entry point names its writer. The check runs in
-//! `validate_plan`, under the same transaction gate as publication, and reads
-//! the caller's access as of that moment.
+//! `validate_plan`, under the server's access gate, and reads the caller's
+//! access as of that moment. A checked write holds the gate exclusively from
+//! its check to its admission, and a write that can change ancestry holds it
+//! shared, so no check reads ancestry a concurrent write is changing, in
+//! root or in any partition.
 
 use std::{cell::RefCell, marker::PhantomData, sync::Arc};
 
@@ -115,6 +118,11 @@ impl std::fmt::Display for WriteDenied {
     }
 }
 
+/// A written row's latest admitted value, or `None` when it has none.
+/// A write applied after its admission is checked against this rather
+/// than a store that may still lag the writes admitted before it.
+pub type AdmittedRow<'a> = dyn Fn(&Arc<dyn AnyItem>) -> Option<Arc<dyn AnyItem>> + 'a;
+
 /// Checked per protected row:
 ///
 /// - upsert of a stored row: write on its stored content, and write on the
@@ -125,6 +133,7 @@ impl std::fmt::Display for WriteDenied {
 /// A row under several parents needs the action on every one.
 pub fn authorize_rows(
     writer: Option<&WriteAuthority>,
+    admitted: Option<&AdmittedRow<'_>>,
     proposed: &ProposedState<'_>,
 ) -> Result<(), WriteDenied> {
     if matches!(writer, Some(WriteAuthority::System { .. })) {
@@ -171,9 +180,15 @@ pub fn authorize_rows(
         return Ok(());
     };
     let stored_rows = proposed.registry.as_ref();
+    let stored_row = |row: &Arc<dyn AnyItem>| {
+        admitted.map_or_else(
+            || stored_rows.row(row.entity_type(), &row.id()),
+            |admitted| admitted(row),
+        )
+    };
     for row in proposed.upserts.iter().filter(protected) {
         let destination = tree.content_of(row.as_ref(), proposed);
-        if let Some(stored) = stored_rows.row(row.entity_type(), &row.id()) {
+        if let Some(stored) = stored_row(row) {
             let content = tree.content_of(stored.as_ref(), stored_rows);
             check(
                 &access,
@@ -195,9 +210,7 @@ pub fn authorize_rows(
         )?;
     }
     for row in proposed.deletes.iter().filter(protected) {
-        let stored = stored_rows
-            .row(row.entity_type(), &row.id())
-            .unwrap_or_else(|| row.clone());
+        let stored = stored_row(row).unwrap_or_else(|| row.clone());
         let content = tree.content_of(stored.as_ref(), stored_rows);
         check(
             &access,

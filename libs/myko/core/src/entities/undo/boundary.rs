@@ -11,7 +11,7 @@ pub fn begin_undo_history(
     server: &Arc<crate::server::MykoServerContext>,
     id: &str,
 ) -> Result<bool, String> {
-    server.registry.transactions.coordinate(true, || {
+    server.registry.coordinate_exclusive(|| {
         server.flush_history_writes()?;
         let provider = server
             .history_replay()

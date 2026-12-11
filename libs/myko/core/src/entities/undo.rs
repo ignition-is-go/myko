@@ -89,7 +89,7 @@ impl CommandHandler for UndoTransaction {
             return Err(failure(&ctx, "undo transaction ID is invalid"));
         }
         let registry = ctx.__server_ctx().registry.clone();
-        registry.transactions.coordinate(true, || {
+        registry.coordinate_exclusive(|| {
             ctx.__server_ctx()
                 .flush_history_writes()
                 .map_err(|error| failure(&ctx, error))?;
@@ -126,7 +126,7 @@ pub fn undo_latest_matching(
         return Err(failure(&ctx, "undo transaction ID is invalid"));
     }
     let registry = ctx.__server_ctx().registry.clone();
-    registry.transactions.coordinate(true, || {
+    registry.coordinate_exclusive(|| {
         ctx.__server_ctx()
             .flush_history_writes()
             .map_err(|error| failure(&ctx, error))?;

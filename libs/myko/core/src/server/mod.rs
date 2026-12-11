@@ -87,5 +87,7 @@ pub use proposed_state::{
     MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
 };
 pub use transaction_history::{TransactionChange, TransactionHistory, UserTransaction};
+pub(crate) use write_authority::{
+    AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer,
+};
 pub use write_authority::{WriteAuthority, WriteDenied};
-pub(crate) use write_authority::{WriterScope, affects_access, authorize_rows, current_writer};
