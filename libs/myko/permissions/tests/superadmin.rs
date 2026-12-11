@@ -1047,6 +1047,18 @@ fn a_caller_without_grants_reads_nothing_and_may_not_write() -> TestResult {
 }
 
 #[test]
+fn a_token_without_the_read_scope_may_not_read_a_protected_type() -> TestResult {
+    let scoped = fixture_in(None, CredentialScopeMode::TokenScopes)?;
+    let read = project_scope(EntityAction::Read);
+    let mut nobody = person("nobody");
+    assert!(!may(&scoped, &nobody, read));
+    nobody.scopes = vec![read.to_string()];
+    assert!(may(&scoped, &nobody, read));
+    assert!(!scoped.permissions.access(&nobody).allows(read, &under("p")));
+    Ok(())
+}
+
+#[test]
 fn a_superadmin_with_a_down_scoped_token_stays_narrow() -> TestResult {
     let scoped = fixture_in(None, CredentialScopeMode::TokenScopes)?;
     let (read, write) = (

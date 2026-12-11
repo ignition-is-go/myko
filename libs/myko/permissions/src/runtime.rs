@@ -684,8 +684,18 @@ impl ScopePolicy for Permissions {
         // are filtered, so a caller without grants reads an empty result and
         // losing the last grant reads as deletes, not a refusal. A write needs
         // a grant somewhere to be attempted, and is checked row by row at commit.
+        // A token-scoped credential still needs the read scope on its token.
         let admitted = || match scope.action {
-            EntityAction::Read => is_protected(scope.entity_type),
+            EntityAction::Read => {
+                is_protected(scope.entity_type)
+                    && match self.0.mode {
+                        CredentialScopeMode::LocalGrants => true,
+                        CredentialScopeMode::TokenScopes => identity
+                            .scopes
+                            .iter()
+                            .any(|candidate| candidate == &scope.to_string()),
+                    }
+            }
             EntityAction::Write | EntityAction::Delete => {
                 AccessPolicy::access(self, identity).may_attempt(scope)
             }
