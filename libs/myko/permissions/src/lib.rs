@@ -2,7 +2,7 @@
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod admin;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub use admin::{AdminEmail, PermissionAuthenticator};
+pub use admin::{AdminEmail, PermissionAuthenticator, SUPERADMIN_EMAIL_ENV};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod provider;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -35,18 +35,19 @@ pub use commands::{
     RemovePermissionOverrideArgs, RemovePermissionOverwrite, RemovePermissionOverwriteArgs,
     RemovePermissionPrincipal, RemovePermissionPrincipalArgs, RemovePermissionRole,
     RemovePermissionRoleArgs, RemovePermissionRoleBinding, RemovePermissionRoleBindingArgs,
-    SetPermissionOverwrite, SetPermissionOverwriteArgs, UpsertPermissionGroup,
-    UpsertPermissionGroupArgs, UpsertPermissionMembership, UpsertPermissionMembershipArgs,
-    UpsertPermissionOverride, UpsertPermissionOverrideArgs, UpsertPermissionPrincipal,
-    UpsertPermissionPrincipalArgs, UpsertPermissionRole, UpsertPermissionRoleArgs,
-    UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
+    RemovePermissionRoleRule, RemovePermissionRoleRuleArgs, SetPermissionOverwrite,
+    SetPermissionOverwriteArgs, SetPermissionRoleRule, SetPermissionRoleRuleArgs,
+    UpsertPermissionGroup, UpsertPermissionGroupArgs, UpsertPermissionMembership,
+    UpsertPermissionMembershipArgs, UpsertPermissionOverride, UpsertPermissionOverrideArgs,
+    UpsertPermissionPrincipal, UpsertPermissionPrincipalArgs, UpsertPermissionRole,
+    UpsertPermissionRoleArgs, UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
 };
 pub use error::{PermissionError, PermissionResult};
 
 /// The entity types that hold persisted permissions. A host keeps them on a
 /// durable persister, or grants are lost at restart.
 #[allow(deprecated)]
-pub const ENTITY_TYPES: [&str; 8] = [
+pub const ENTITY_TYPES: [&str; 9] = [
     <PermissionAuthority as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionPrincipal as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionGroup as myko::item::Eventable>::ENTITY_NAME_STATIC,
@@ -55,6 +56,7 @@ pub const ENTITY_TYPES: [&str; 8] = [
     <PermissionRoleBinding as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionOverride as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionOverwrite as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionRoleRule as myko::item::Eventable>::ENTITY_NAME_STATIC,
 ];
 pub use model::*;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

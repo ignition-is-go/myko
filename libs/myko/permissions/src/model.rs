@@ -2,6 +2,13 @@
 
 pub const AUTHORITY_ID: &str = "permissions";
 
+/// The built-in role whose holders pass every operation and row check.
+///
+/// It exists implicitly, like `@everyone`: no role record may use this id, so it
+/// cannot be renamed, disabled, deleted, or given rules. Only a holder may bind
+/// or unbind it, directly or through a [`PermissionRoleRule`].
+pub const SUPERADMIN_ROLE_ID: &str = "superadmin";
+
 #[myko::myko_subtype(derive(Copy, Eq, Ord, PartialOrd, Hash))]
 pub enum PermissionPrincipalKind {
     User,
@@ -52,6 +59,9 @@ pub struct PermissionDocument {
     /// Absent in documents written before row-level overwrites existed.
     #[serde(default)]
     pub overwrites: Vec<PermissionOverwrite>,
+    /// Absent in documents written before email-to-role rules existed.
+    #[serde(default)]
+    pub role_rules: Vec<PermissionRoleRule>,
 }
 
 mod authority {
@@ -197,6 +207,37 @@ mod overwrite {
 }
 pub use overwrite::*;
 
+/// Which verified emails a [`PermissionRoleRule`] matches. Domains compare
+/// without regard to ASCII case; local parts compare exactly.
+#[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
+pub enum PermissionEmailMatch {
+    /// One address, such as `ada@example.com`.
+    Exact(String),
+    /// Every address at one domain, such as `example.com`. Subdomains are not included.
+    Domain(String),
+    /// A glob over the whole address: `*` matches any run of characters and
+    /// `?` one character, as in `*@vendor.com`.
+    Pattern(String),
+}
+
+mod role_rule {
+    use super::{
+        PermissionAuthority, PermissionAuthorityId, PermissionEmailMatch, PermissionRoleId,
+    };
+    use myko::prelude::*;
+
+    /// Grants a role to every caller whose token carries a verified email
+    /// that `email` matches.
+    #[myko::myko_item]
+    pub struct PermissionRoleRule {
+        #[belongs_to(PermissionAuthority)]
+        pub authority_id: PermissionAuthorityId,
+        pub role_id: PermissionRoleId,
+        pub email: PermissionEmailMatch,
+    }
+}
+pub use role_rule::*;
+
 #[allow(deprecated)]
 #[myko::myko_subtype]
 pub enum PermissionChange {
@@ -220,6 +261,14 @@ pub enum PermissionChange {
 pub enum PermissionOverwriteChange {
     Upsert(PermissionOverwrite),
     Delete(PermissionOverwriteId),
+}
+
+/// One edit to email-to-role rules, kept apart from [`PermissionChange`] for
+/// the same reason as [`PermissionOverwriteChange`].
+#[myko::myko_subtype]
+pub enum PermissionRoleRuleChange {
+    Upsert(PermissionRoleRule),
+    Delete(PermissionRoleRuleId),
 }
 
 #[myko::myko_subtype(derive(Eq))]

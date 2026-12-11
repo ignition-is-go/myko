@@ -11,7 +11,7 @@ use myko_auth::{
 };
 use myko_permissions::{
     AUTHORITY_ID, CredentialScopeMode, MemoryPermissionStorage, OperatorPrincipal,
-    PermissionAuthority, PermissionPrincipal, PermissionPrincipalKind, PermissionRole,
+    PermissionAuthority, PermissionPrincipal, PermissionPrincipalKind, PermissionRoleBinding,
     PermissionStorage, Permissions, bootstrap,
 };
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
@@ -204,7 +204,7 @@ async fn full_administrators_cannot_bypass_commands_with_client_events_or_genera
             assert_eq!(
                 server
                     .registry
-                    .get_or_create(PermissionRole::ENTITY_NAME_STATIC)
+                    .get_or_create(PermissionRoleBinding::ENTITY_NAME_STATIC)
                     .snapshot()
                     .len(),
                 1
@@ -221,7 +221,7 @@ fn unsafe_messages(before: &PermissionAuthority) -> TestResult<Vec<MykoMessage>>
         .first()
         .ok_or("principal")?
         .clone();
-    let role = before.document.roles.first().ok_or("role")?.clone();
+    let role = before.document.bindings.first().ok_or("binding")?.clone();
     let mut forged = before.clone();
     forged.document.principals.clear();
     Ok(vec![

@@ -5,10 +5,10 @@ use crate::{
     model::{
         AUTHORITY_ID, GetAllPermissionAuthoritys, GetAllPermissionGroups,
         GetAllPermissionMemberships, GetAllPermissionOverrides, GetAllPermissionOverwrites,
-        GetAllPermissionPrincipals, GetAllPermissionRoleBindings, GetAllPermissionRoles,
-        PermissionAuthority, PermissionDocument, PermissionGroup, PermissionMembership,
-        PermissionOverride, PermissionOverwrite, PermissionPrincipal, PermissionRole,
-        PermissionRoleBinding,
+        GetAllPermissionPrincipals, GetAllPermissionRoleBindings, GetAllPermissionRoleRules,
+        GetAllPermissionRoles, PermissionAuthority, PermissionDocument, PermissionGroup,
+        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionPrincipal,
+        PermissionRole, PermissionRoleBinding, PermissionRoleRule,
     },
 };
 use hyphae::{
@@ -34,6 +34,7 @@ struct Queries {
     bindings: Rows<PermissionRoleBinding>,
     overrides: Rows<PermissionOverride>,
     overwrites: Rows<PermissionOverwrite>,
+    role_rules: Rows<PermissionRoleRule>,
     snapshot: Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, CellImmutable>,
     _subscriptions: Vec<SubscriptionGuard>,
 }
@@ -69,6 +70,7 @@ fn accepted(
             && document.bindings.is_empty()
             && document.overrides.is_empty()
             && document.overwrites.is_empty()
+            && document.role_rules.is_empty()
         {
             return Ok(None);
         }
@@ -118,6 +120,7 @@ impl PermissionStorage for EntityPermissionStorage {
         let bindings = query!(GetAllPermissionRoleBindings);
         let overrides = query!(GetAllPermissionOverrides);
         let overwrites = query!(GetAllPermissionOverwrites);
+        let role_rules = query!(GetAllPermissionRoleRules);
         let snapshot = authorities
             .entries()
             .materialize()
@@ -135,13 +138,18 @@ impl PermissionStorage for EntityPermissionStorage {
             .materialize()
             .join(overwrites.entries().materialize())
             .materialize()
+            .join(role_rules.entries().materialize())
+            .materialize()
             .map(
                 |(
                     (
-                        (((((authorities, principals), groups), memberships), roles), bindings),
-                        overrides,
+                        (
+                            (((((authorities, principals), groups), memberships), roles), bindings),
+                            overrides,
+                        ),
+                        overwrites,
                     ),
-                    overwrites,
+                    role_rules,
                 )| {
                     let document = PermissionDocument {
                         principals: rows(principals),
@@ -151,6 +159,7 @@ impl PermissionStorage for EntityPermissionStorage {
                         bindings: rows(bindings),
                         overrides: rows(overrides),
                         overwrites: rows(overwrites),
+                        role_rules: rows(role_rules),
                     };
                     accepted(authorities, document)
                 },
@@ -167,6 +176,7 @@ impl PermissionStorage for EntityPermissionStorage {
             bindings,
             overrides,
             overwrites,
+            role_rules,
             snapshot,
             _subscriptions: subscriptions,
         }));
@@ -235,6 +245,7 @@ impl PermissionStorage for EntityPermissionStorage {
         changes!(bindings);
         changes!(overrides);
         changes!(overwrites);
+        changes!(role_rules);
         // One normal mutation batch keeps reactive observers on the final state and uses the configured persister.
         queries
             .context

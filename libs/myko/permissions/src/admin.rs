@@ -1,173 +1,56 @@
-//! Explicit host configuration for administrator admission and user discovery; no environment reads.
+//! Host configuration for the superadmin email and user discovery.
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use myko_auth::{
-    AuthError, AuthenticatedIdentity, Authenticator, Credentials, PermissionCatalog, PrincipalKind,
-};
+use myko_auth::{AuthError, AuthenticatedIdentity, Authenticator, Credentials};
 
-use crate::{
-    AUTHORITY_ID, PermissionAuthorityId, PermissionChangeMode, PermissionDocument,
-    PermissionEffect, PermissionError, PermissionGrantee, PermissionPrincipal,
-    PermissionPrincipalKind, PermissionResult, PermissionRole, PermissionRoleBinding,
-    PermissionRule, PermissionStorage, Permissions, operator::commit_operator,
-};
+use crate::{PermissionError, PermissionResult, Permissions, engine::normalize_email};
 
-/// A trusted host-selected email. Only the authenticator's `verified_email`
-/// string claim can match it; unverified email claims never qualify.
-#[derive(Clone, Debug)]
+/// The environment variable a host reads its superadmin email from.
+pub const SUPERADMIN_EMAIL_ENV: &str = "MYKO_SUPERADMIN_EMAIL";
+
+/// A trusted host-selected email whose verified holder is superadmin.
+///
+/// It acts as a built-in email rule that is never stored: no command can edit or
+/// remove it, and changing it means changing the host configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminEmail(String);
 impl AdminEmail {
     /// # Errors
     /// Rejects blank, malformed, or oversized configuration.
     pub fn new(email: impl Into<String>) -> PermissionResult<Self> {
-        let email = email.into().trim().to_owned();
-        if email.len() > 4096
-            || email.chars().any(char::is_whitespace)
-            || email.chars().any(char::is_control)
-            || !email.split_once('@').is_some_and(|(local, domain)| {
-                !local.is_empty() && !domain.is_empty() && !domain.contains('@')
-            })
-        {
-            return Err(PermissionError::Invalid(
-                "administrator email must be an email address".into(),
-            ));
+        let email = email.into();
+        if email.len() > 4096 || email.chars().any(char::is_control) {
+            return Err(invalid_email());
         }
-        Ok(Self(email))
+        normalize_email(&email).map(Self).ok_or_else(invalid_email)
     }
 
-    fn matches(&self, identity: &AuthenticatedIdentity) -> bool {
-        identity.principal.kind == PrincipalKind::User
-            && identity.delegation.is_empty()
-            && identity
-                .claims
-                .get("verified_email")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|email| email.eq_ignore_ascii_case(&self.0))
+    /// The email in [`SUPERADMIN_EMAIL_ENV`], if set and nonblank.
+    /// # Errors
+    /// Rejects a value that is not an email address.
+    pub fn from_env() -> PermissionResult<Option<Self>> {
+        match std::env::var(SUPERADMIN_EMAIL_ENV) {
+            Ok(value) if !value.trim().is_empty() => Self::new(value).map(Some),
+            _ => Ok(None),
+        }
     }
 
-    pub(crate) fn ensure(
-        &self,
-        storage: &dyn PermissionStorage,
-        identity: &AuthenticatedIdentity,
-    ) -> PermissionResult<bool> {
-        if !self.matches(identity) {
-            return Ok(false);
-        }
-        for _ in 0..5 {
-            let current = storage.load()?;
-            let mut document = current
-                .as_ref()
-                .map_or_else(PermissionDocument::default, |snapshot| {
-                    snapshot.document.clone()
-                });
-            ensure_document(&mut document, identity, &self.0)?;
-            if current
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.document == document)
-            {
-                return Ok(true);
-            }
-            match commit_operator(
-                storage,
-                current.as_ref().map(|snapshot| snapshot.revision),
-                document,
-                "configured administrator email",
-                "Ensure configured verified user has Admin",
-                if current.is_none() {
-                    PermissionChangeMode::Bootstrap
-                } else {
-                    PermissionChangeMode::Recovery
-                },
-                false,
-            ) {
-                Ok(_) => return Ok(true),
-                Err(PermissionError::Conflict { .. }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(PermissionError::Busy)
+    /// `email` is a verified, normalized address. ASCII case is ignored,
+    /// as configured administrator emails always have.
+    pub(crate) fn matches_email(&self, email: &str) -> bool {
+        email.eq_ignore_ascii_case(&self.0)
     }
 }
 
-fn ensure_document(
-    document: &mut PermissionDocument,
-    identity: &AuthenticatedIdentity,
-    email: &str,
-) -> PermissionResult<()> {
-    let principal_id = if let Some(principal) = document.principals.iter_mut().find(|principal| {
-        principal.issuer == identity.principal.issuer
-            && principal.subject == identity.principal.subject
-    }) {
-        if principal.kind != PermissionPrincipalKind::User {
-            return Err(PermissionError::Invalid(
-                "configured administrator matches a non-user principal".into(),
-            ));
-        }
-        principal.enabled = true;
-        principal.id.clone()
-    } else {
-        let id: crate::PermissionPrincipalId = uuid::Uuid::new_v4().to_string().into();
-        document.principals.push(PermissionPrincipal {
-            id: id.clone(),
-            authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-            issuer: identity.principal.issuer.clone(),
-            subject: identity.principal.subject.clone(),
-            kind: PermissionPrincipalKind::User,
-            enabled: true,
-            name: email.into(),
-        });
-        id
-    };
-    // NOTE(ts): retain legacy role IDs so existing assignments survive adoption.
-    for role in &mut document.roles {
-        if role.name == "Operator recovery administrator" {
-            role.name = "Admin".into();
-        }
-    }
-    let rules: Vec<_> = PermissionCatalog::registered()
-        .scopes()
-        .map(|scope| PermissionRule {
-            scope: scope.to_string(),
-            effect: PermissionEffect::Allow,
-        })
-        .collect();
-    let role_id = if let Some(role) = document.roles.iter_mut().find(|role| role.name == "Admin") {
-        role.enabled = true;
-        role.rules = rules;
-        role.id.clone()
-    } else {
-        let id: crate::PermissionRoleId = uuid::Uuid::new_v4().to_string().into();
-        document.roles.push(PermissionRole {
-            id: id.clone(),
-            authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-            name: "Admin".into(),
-            enabled: true,
-            rules,
-        });
-        id
-    };
-    let grantee = PermissionGrantee::Principal(principal_id);
-    if !document
-        .bindings
-        .iter()
-        .any(|binding| binding.role_id == role_id && binding.grantee == grantee)
-    {
-        document.bindings.push(PermissionRoleBinding {
-            id: uuid::Uuid::new_v4().to_string().into(),
-            authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-            role_id,
-            grantee,
-        });
-    }
-    Ok(())
+fn invalid_email() -> PermissionError {
+    PermissionError::Invalid("superadmin email must be an email address".into())
 }
 
-/// Adds configured administrator reconciliation and optional user discovery to an authenticator.
+/// Adds optional user discovery to an authenticator.
 /// The wrapped authenticator must produce trusted, verified identity claims.
 pub struct PermissionAuthenticator {
     inner: Arc<dyn Authenticator>,
     permissions: Permissions,
-    admin_email: Option<AdminEmail>,
     discover_users: bool,
 }
 impl PermissionAuthenticator {
@@ -175,7 +58,6 @@ impl PermissionAuthenticator {
         Self {
             inner,
             permissions,
-            admin_email: None,
             discover_users: false,
         }
     }
@@ -188,11 +70,10 @@ impl PermissionAuthenticator {
         self
     }
 
-    /// On every matching sign-in, persist an enabled Admin role and assignment.
-    /// Removing this configuration stops reconciliation; persisted grants remain.
+    /// Make the verified holder of `email` superadmin. Nothing is persisted.
     #[must_use]
-    pub fn with_admin_email(mut self, email: AdminEmail) -> Self {
-        self.admin_email = Some(email);
+    pub fn with_admin_email(self, email: AdminEmail) -> Self {
+        self.permissions.set_superadmin_email(Some(email));
         self
     }
 }
@@ -203,11 +84,6 @@ impl PermissionAuthenticator {
             return Err(AuthError::Expired);
         }
         self.inner.validate_identity(&identity)?;
-        if let Some(email) = &self.admin_email {
-            self.permissions
-                .ensure_admin_email(email, &identity)
-                .map_err(|_| AuthError::Unavailable)?;
-        }
         if self.discover_users {
             self.permissions
                 .register_identity(&identity)

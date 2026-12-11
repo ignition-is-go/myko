@@ -3,10 +3,9 @@ use crate::{
     error::{PermissionError, PermissionResult},
     model::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
-        PermissionChangeMode, PermissionChangeResult, PermissionDocument, PermissionEffect,
-        PermissionGrantee, PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind,
-        PermissionRole, PermissionRoleBinding, PermissionRoleBindingId, PermissionRoleId,
-        PermissionRule,
+        PermissionChangeMode, PermissionChangeResult, PermissionDocument, PermissionGrantee,
+        PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionRoleBinding,
+        PermissionRoleBindingId, PermissionRoleId, SUPERADMIN_ROLE_ID,
     },
     storage::PermissionStorage,
 };
@@ -111,7 +110,14 @@ pub fn commit_operator(
         ));
     }
     engine::validate(&document, false)?;
-    if !allow_lockout && !engine::has_administrator(&document) {
+    let before = storage.load()?;
+    if !allow_lockout
+        && engine::locks_out(
+            before.as_ref().map(|current| &current.document),
+            &document,
+            false,
+        )
+    {
         return Err(PermissionError::LockedOut);
     }
     let snapshot = PermissionAuthority {
@@ -168,35 +174,15 @@ fn administrator_document(
         enabled: true,
         name: principal.name,
     });
-    let role_key = format!("myko-permissions/recovery/role/{id}");
-    let role_id = PermissionRoleId::from(
-        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, role_key.as_bytes()).to_string(),
-    );
-    document.roles.retain(|role| role.id != role_id);
     let binding_key = format!("myko-permissions/recovery/binding/{id}");
     let binding_id = PermissionRoleBindingId::from(
         uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, binding_key.as_bytes()).to_string(),
     );
     document.bindings.retain(|binding| binding.id != binding_id);
-    document.roles.push(PermissionRole {
-        id: role_id.clone(),
-        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-        name: "Operator recovery administrator".into(),
-        enabled: true,
-        rules: engine::protected_entities()
-            .iter()
-            .flat_map(|entity_type| {
-                ["read", "write", "delete"].map(|action| PermissionRule {
-                    scope: format!("{entity_type}:{action}"),
-                    effect: PermissionEffect::Allow,
-                })
-            })
-            .collect(),
-    });
     document.bindings.push(PermissionRoleBinding {
         id: binding_id,
         authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-        role_id,
+        role_id: PermissionRoleId::from(SUPERADMIN_ROLE_ID),
         grantee: PermissionGrantee::Principal(id),
     });
     document

@@ -3,7 +3,7 @@ use crate::model::{
     PermissionMembership, PermissionMembershipId, PermissionOverride, PermissionOverrideId,
     PermissionOverwrite, PermissionOverwriteChange, PermissionOverwriteId, PermissionPrincipal,
     PermissionPrincipalId, PermissionRole, PermissionRoleBinding, PermissionRoleBindingId,
-    PermissionRoleId,
+    PermissionRoleId, PermissionRoleRule, PermissionRoleRuleChange, PermissionRoleRuleId,
 };
 use myko::command::CommandHandler;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -133,6 +133,8 @@ permission_command!(RemovePermissionRoleBinding, PermissionRoleBinding, delete, 
 permission_command!(UpsertPermissionOverride, PermissionOverride, write, permission_override: PermissionOverride, PermissionChange::UpsertOverride);
 permission_command!(RemovePermissionOverride, PermissionOverride, delete, id: PermissionOverrideId, PermissionChange::DeleteOverride);
 permission_command!(SetPermissionOverwrite, PermissionOverwrite, write, overwrite: PermissionOverwrite, PermissionOverwriteChange::Upsert);
+permission_command!(SetPermissionRoleRule, PermissionRoleRule, write, rule: PermissionRoleRule, PermissionRoleRuleChange::Upsert);
+permission_command!(RemovePermissionRoleRule, PermissionRoleRule, delete, id: PermissionRoleRuleId, PermissionRoleRuleChange::Delete);
 permission_command!(RemovePermissionOverwrite, PermissionOverwrite, delete, id: PermissionOverwriteId, PermissionOverwriteChange::Delete);
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
