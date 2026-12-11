@@ -33,7 +33,7 @@ server.run().await?;
 ```
 
 Entity-backed authorization reads a materialized reactive value built from normal
-queries over permission principals, groups, memberships, roles, bindings and
+queries over permission principals, groups, memberships, roles, bindings, email rules and
 overrides. Edits use the server's normal mixed mutation batch, so the same
 persister, event log, replay and subscription machinery apply. There is no polling
 thread or separately loaded policy snapshot on this path. Local revision checks
@@ -76,36 +76,33 @@ Custom transports enabling this option must enforce equivalent delivery checks.
 ## Bootstrap and recover
 
 An empty store denies access. It never makes the first client an administrator.
-Applications may opt in to email-based administrator reconciliation by wrapping
-an existing authenticator. The application owns configuration loading; Myko does
-not read environment variables or select a default email.
+A host names its first superadmin by email instead:
 
 ```rust,ignore
 use myko_permissions::AdminEmail;
 
 let provider = permissions.auth_provider(authenticator)
-    .with_admin_email(config.admin_email.map(AdminEmail::new).transpose()?)
+    .with_superadmin_email(AdminEmail::new("owner@example.com")?)
     .with_user_discovery()
     .with_live_permissions()
     .build();
 ```
 
-The wrapped authenticator must supply a trusted `verified_email` string claim.
-Only non-delegated user identities with that verified address qualify. Expiry and
-credential liveness are checked before any grant is written. On each matching
-sign-in, the helper atomically bootstraps or reconciles an enabled principal,
-a normal persisted `Admin` role with allow rules for every registered entity's
-read/write/delete scopes, and that principal's role binding. Password and OTP
-identities with the same trusted verified email can receive the same role.
-Unchanged sign-ins do not write another revision. Other people can receive this
-role through normal administration. Explicit overrides retain their normal
-precedence; this is a role assignment, not an authorization bypass.
+Without `.with_superadmin_email`, `build()` reads `MYKO_SUPERADMIN_EMAIL`. An
+invalid value is logged and ignored. `Permissions::set_superadmin_email` sets or
+clears the email directly.
 
-Removing the configuration stops automatic grants and restoration, but does not
-remove persisted roles or bindings. Legacy bootstrap role IDs and assignments
-are retained when the helper adopts them. Updates are audited and use storage
-compare-and-swap retries. The helper refreshes the attached runtime before
-returning the identity, so its new access is visible on admission.
+The configured email acts as a built-in email rule that grants the
+[superadmin](#superadmin) role. It matches exactly, ignoring ASCII case, and only
+a verified email (see [Email rules](#email-rules)) of a non-delegated user. It is
+never stored, so no command can edit or remove it. To change it, change the
+configuration. It works on an empty store: the configured superadmin signs in,
+adds people, and binds them to `superadmin` through the normal commands. The
+first such edit creates the stored policy.
+
+`with_admin_email` on the builder and on `PermissionAuthenticator` sets the same
+email. Earlier releases persisted an `Admin` role on each matching sign-in. That
+no longer happens, and roles persisted that way stay as ordinary roles.
 
 ### Discover signed-in users
 
@@ -140,9 +137,9 @@ even if the fallback is permissive. Changes to either policy's revision are
 visible to transport authorization checks. Use `ScopedAuthorizer` directly when
 persisted grants should govern all application entity operations.
 
-For host-only initialization without email reconciliation, run the operator CLI
-before first startup, using the exact verified
-issuer, subject, and principal kind.
+For host-only initialization without a configured email, run the operator CLI
+before first startup, using the exact verified issuer, subject, and principal
+kind.
 
 ```sh
 cargo run -p myko-permissions --bin myko-permissions -- bootstrap \
@@ -154,8 +151,7 @@ cargo run -p myko-permissions --bin myko-permissions -- bootstrap \
 Use `recover` with the same options to restore a selected administrator in an
 initialized store. Recovery works without application credentials. It enables the
 selected principal, removes its memberships, direct role bindings, and direct
-overrides, then installs a full permission administration role. Repeated recovery
-reuses that recovery role and binding.
+overrides, then binds it to `superadmin`. Repeated recovery reuses that binding.
 
 Host access to the private journal is the recovery authority. The operator label
 is an audit label supplied by that operator, not a separately authenticated user.
@@ -163,32 +159,90 @@ Keep this path available outside the app's normal authorization configuration.
 
 `show --store PATH` prints the accepted snapshot. `replace` accepts a
 `PermissionDocument` JSON file with `--document PATH --expected-revision N`, plus
-`--operator` and `--reason`. Replacement normally preserves an administrator.
+`--operator` and `--reason`. Replacement normally preserves a superadmin.
 Only host-only replacement accepts `--allow-lockout` for deliberate lockout.
 Bootstrap, recovery, and replacement are library functions too. They are never
 registered as WebSocket or MCP commands.
 
 ## Administer permissions
 
-The canonical model contains principals, groups, memberships, roles, role bindings,
-and overrides. Principals match verified issuer, subject, and user/service/agent
-kind. Bind roles to a principal or group. Permission records belong to their authority;
-role and grantee references do not introduce ownership or permission inheritance.
-Principal management does not implicitly authorize role assignment.
-Rules hold a generated scope such as
+The canonical model contains principals, roles, role bindings, overrides,
+row-level overwrites, and email rules. Principals match verified issuer,
+subject, and user/service/agent kind. Bind roles to a principal. Permission
+records belong to their authority; role and grantee references do not introduce
+ownership or permission inheritance. Rules hold a generated scope such as
 `Project:write` and an `Allow` or `Deny` effect.
 
-For one entity scope, principal overrides take precedence over group overrides,
-which take precedence over role rules. Deny wins ties within a tier. If the scope
-is unset, normal entity relationship inheritance applies. Thus `Project:write`
-can grant `Camera:write`, while an explicit camera rule overrides inheritance.
-These are operation permissions. They decide which operations a caller may
-run, not which project's rows those operations reach. [Row access](#row-access)
-narrows them per row.
+For one entity scope, principal overrides take precedence over role rules. Deny
+wins ties among roles. If the scope is unset, normal entity relationship
+inheritance applies. Thus `Project:write` can grant `Camera:write`, while an
+explicit camera rule overrides inheritance. These are operation permissions.
+They decide which operations a caller may run, not which project's rows those
+operations reach. [Row access](#row-access) narrows them per row.
 
-Use `UpsertPermissionPrincipal`, `UpsertPermissionGroup`,
-`UpsertPermissionMembership`, `UpsertPermissionRole`,
-`UpsertPermissionRoleBinding`, and `UpsertPermissionOverride`. Each has a matching
+Groups and memberships are deprecated and do nothing. A role bound to a group,
+and an override granted to a group, affect no operation and no row. The records
+still validate and persist so that existing data loads.
+
+### Who manages what
+
+| Change | Who may make it |
+| --- | --- |
+| Principals, roles, ordinary bindings, overrides, overwrites, email rules | A caller holding that entity's write or delete grant, or a superadmin |
+| Binding or unbinding `superadmin`, directly or through an email rule | A superadmin only |
+| The configured superadmin email | The host, through configuration |
+| Any change while no superadmin can sign in | The host, through `recover` |
+
+The engine enforces the superadmin row by comparing every edit's result with
+the policy before it, so a batch command cannot bypass it. Principal management
+does not authorize role assignment.
+
+### Superadmin
+
+`superadmin` (`SUPERADMIN_ROLE_ID`) is a built-in role, like `@everyone`. It
+exists implicitly. No role record may use its id, so it cannot be renamed,
+disabled, deleted, or given rules. A caller holds it through a binding, an email
+rule, or the configured superadmin email.
+
+A superadmin passes every operation check and every row check. Overrides,
+`@everyone`, overwrites, `row_rule`, and credential token scopes do not apply to
+them. Their row access is unrestricted, so all superadmins share the unfiltered
+query graphs. Delegated identities get nothing, superadmin included. Direct
+client events on permission entities stay refused for everyone.
+
+Ordinary edits must leave at least one enabled principal bound to `superadmin`,
+unless a superadmin email is configured. A policy written before the built-in
+role existed, with no such binding, stays editable until one is bound; from then
+on the guard holds. The guard cannot prove that the external account still exists
+or can authenticate; host recovery handles that failure.
+
+### Email rules
+
+A `PermissionRoleRule` grants a role to every caller whose verified email it
+matches:
+
+| `email` | Matches |
+| --- | --- |
+| `Exact("ada@example.com")` | That address |
+| `Domain("example.com")` | Every address at that domain, not its subdomains |
+| `Pattern("*@*.vendor.com")` | A glob: `*` is any run of characters, `?` one |
+
+Domains compare without regard to ASCII case; local parts compare exactly. An
+email counts as verified when the token's claims carry `email` with
+`email_verified: true`, or the host-trusted `verified_email` claim. Only user
+principals match, and a caller needs no principal record to be matched. A
+disabled principal matches nothing.
+
+Set and remove rules with `SetPermissionRoleRule` and `RemovePermissionRoleRule`.
+They are protected permission entities like the others. A rule change moves the
+policy revision, so open sessions recompile their access. A rule that grants
+`superadmin` needs a superadmin to set or remove it.
+
+### Commands
+
+Use `UpsertPermissionPrincipal`, `UpsertPermissionRole`,
+`UpsertPermissionRoleBinding`, `UpsertPermissionOverride`,
+`SetPermissionOverwrite`, and `SetPermissionRoleRule`. Each has a matching
 `RemovePermission…` command. Every command takes `expected_revision` and `reason`,
 plus its row or ID. The default Leptos editors supply an audit description
 automatically without asking users to type one. `ApplyPermissionChanges` accepts a
@@ -200,14 +254,8 @@ require authority write and delete, plus every affected entity grant. All edits
 are checked again against the latest policy, even for in-process command calls.
 The app does not maintain a second command-to-scope list.
 
-Ordinary edits must leave at least one enabled principal with effective read,
-write, and delete grants for every permission entity. This includes grants through
-groups, roles, inheritance, and overrides. The guard proves local permission
-reachability. It cannot prove that the corresponding external account still
-exists or can authenticate; host recovery handles that failure.
-
 Direct client SET/DEL events and generated deletion commands cannot mutate
-permission entities, even for administrators. Use the protected commands.
+permission entities, even for superadmins. Use the protected commands.
 Without live permission mode, a successful edit can invalidate the caller's
 session before its response is sent. Reconnect and inspect the revision and change ID before retrying an edit.
 
@@ -286,7 +334,7 @@ The nearest level with a verdict therefore wins, and a user overwrite beats
 every role at its level. Reading a row needs any one path to allow it. Writing
 or deleting it needs every path to allow it, so editing a shared source needs
 edit access to every project that lists it. A `row_rule` then narrows the
-result.
+result. A [superadmin](#superadmin) skips all of this.
 
 ### Reads
 
@@ -342,8 +390,8 @@ the call.
   batch.
 - `#[owns_many]` carries no access. Only `#[belongs_to]` and
   `#[securable_via]` place rows in the tree.
-- Group to role migration is not written. Groups and memberships stay
-  supported but deprecated, and do not take part in row access.
+- Group to role migration is not written. Groups and memberships still load
+  but grant nothing, at the operation level or on rows.
 
 ## Persistence and reactive stores
 
