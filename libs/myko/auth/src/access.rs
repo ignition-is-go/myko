@@ -197,8 +197,8 @@ pub struct Access {
     root: Vec<(Subject, Capability)>,
     /// Only overwrites that name this caller's principal or one of its roles.
     nodes: BTreeMap<ResourceRef, Vec<(Subject, Capability)>>,
-    /// The caller's role list with `@everyone` appended; `Subject::Role` indexes it.
-    role_count: usize,
+    /// Index of `@everyone` in the caller's sorted role list.
+    everyone: usize,
 }
 
 impl Access {
@@ -228,7 +228,9 @@ impl Access {
             }
         }
         Arc::new(Self {
-            role_count: roles.len(),
+            everyone: roles
+                .binary_search(&RoleKey::everyone())
+                .unwrap_or_default(),
             who,
             root,
             nodes,
@@ -242,8 +244,8 @@ impl Access {
 
     /// Is there any content on which this caller could be allowed `scope`?
     ///
-    /// A path's suffix starting at the node that decided an allow decides the
-    /// same way, so checking Root alone and each single overwritten node is exact.
+    /// The nearest level holding any verdict for `scope` decides a path on its
+    /// own, so checking Root alone and each overwritten node alone is exact.
     #[must_use]
     pub fn may_attempt(&self, scope: EntityScope) -> bool {
         let catalog = PermissionCatalog::registered();
@@ -277,42 +279,47 @@ impl Access {
         }
     }
 
-    /// Per path, nearest node first, then Root:
-    ///   1. the first Principal verdict that is not Unset decides the path;
-    ///   2. otherwise each role takes its own nearest non-Unset verdict; any
-    ///      Allow allows the path (allow beats deny across roles, as in Discord);
-    ///   3. otherwise the path denies.
+    /// Discord order. Start denied; walk Root, then the path farthest node
+    /// first. At each level apply the `@everyone` verdict, then the OR of the
+    /// caller's role verdicts (any deny clears, then any allow sets), then the
+    /// user verdict. The nearest level with a verdict therefore wins.
     fn path_allows(
         &self,
         catalog: &PermissionCatalog,
         scope: EntityScope,
         path: &[ResourceRef],
     ) -> bool {
-        let levels = path
-            .iter()
-            .filter_map(|node| self.nodes.get(node))
-            .chain(std::iter::once(&self.root));
-        let mut roles = vec![Verdict::Unset; self.role_count];
-        let mut principal = Verdict::Unset;
+        let levels = std::iter::once(&self.root)
+            .chain(path.iter().rev().filter_map(|node| self.nodes.get(node)));
+        let mut allowed = false;
         for level in levels {
-            for (subject, cap) in level {
-                match subject {
-                    Subject::Principal if principal == Verdict::Unset => {
-                        principal = cap.verdict_in(catalog, scope);
-                    }
-                    Subject::Role(i) => {
-                        if let Some(slot) = roles.get_mut(*i).filter(|v| **v == Verdict::Unset) {
-                            *slot = cap.verdict_in(catalog, scope);
+            let verdict = |want: fn(Subject, usize) -> bool| {
+                let mut seen = (false, false);
+                for (subject, cap) in level {
+                    if want(*subject, self.everyone) {
+                        match cap.verdict_in(catalog, scope) {
+                            Verdict::Allow => seen.1 = true,
+                            Verdict::Deny => seen.0 = true,
+                            Verdict::Unset => {}
                         }
                     }
-                    Subject::Principal => {}
+                }
+                seen
+            };
+            for (deny, allow) in [
+                verdict(|s, everyone| s == Subject::Role(everyone)),
+                verdict(|s, everyone| matches!(s, Subject::Role(i) if i != everyone)),
+                verdict(|s, _| s == Subject::Principal),
+            ] {
+                if deny {
+                    allowed = false;
+                }
+                if allow {
+                    allowed = true;
                 }
             }
-            if principal != Verdict::Unset {
-                return principal == Verdict::Allow;
-            }
         }
-        roles.contains(&Verdict::Allow)
+        allowed
     }
 }
 
