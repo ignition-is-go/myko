@@ -195,6 +195,25 @@ impl AccessTree {
         self.protected.contains(entity_type)
     }
 
+    /// The registered name of a protected type, `None` when it is unprotected.
+    #[must_use]
+    pub fn protected_name(&self, entity_type: &str) -> Option<&'static str> {
+        self.protected.get(entity_type).copied()
+    }
+
+    /// Whether any registered type is protected at all.
+    #[must_use]
+    pub fn protects_anything(&self) -> bool {
+        !self.protected.is_empty()
+    }
+
+    /// Whether a registered [`RowRule`] can make a decision depend on who
+    /// the caller is beyond what [`Access::fingerprint`] covers.
+    #[must_use]
+    pub fn has_row_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
     #[must_use]
     pub fn is_securable(&self, entity_type: &str) -> bool {
         self.securable.contains(entity_type)
@@ -347,13 +366,27 @@ pub fn row_allows(
     row: &dyn AnyItem,
     rows: &dyn RowLookup,
 ) -> bool {
-    let tree = AccessTree::registered();
+    row_allows_under(
+        access,
+        action,
+        row,
+        &AccessTree::registered().content_of(row, rows),
+    )
+}
+
+/// [`row_allows`] for a row whose content is already known.
+pub fn row_allows_under(
+    access: &Access,
+    action: EntityAction,
+    row: &dyn AnyItem,
+    content: &Content,
+) -> bool {
     let entity_type = row.entity_type();
     let Some(scope) = PermissionCatalog::registered().entity_scope(entity_type, action) else {
         return false;
     };
-    access.allows(scope, &tree.content_of(row, rows))
-        && tree
+    access.allows(scope, content)
+        && AccessTree::registered()
             .rules(entity_type)
             .iter()
             .all(|rule| rule(row.as_any(), action, access.who()))

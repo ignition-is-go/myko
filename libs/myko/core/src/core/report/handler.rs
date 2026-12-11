@@ -46,13 +46,20 @@ impl ReportContext {
             self.store_registry.clone(),
             Some(self.server_ctx.clone()),
         );
-        crate::query::registered_entity_source(&context, entity_type, query).unwrap_or_else(|| {
-            self.store_registry
-                .get_or_create(entity_type)
-                .as_ref()
-                .clone()
-                .lock()
-        })
+        let source = crate::query::registered_entity_source(&context, entity_type, query)
+            .unwrap_or_else(|| {
+                self.store_registry
+                    .get_or_create(entity_type)
+                    .as_ref()
+                    .clone()
+                    .lock()
+            });
+        crate::query::readable(
+            source,
+            entity_type,
+            &self.req.read_access(),
+            &self.store_registry,
+        )
     }
     #[must_use]
     pub fn new(req: Arc<RequestContext>, server_ctx: Arc<MykoServerContext>) -> Self {

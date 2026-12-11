@@ -1143,6 +1143,12 @@ impl MykoServerContext {
         scope: RequestCacheScope,
     ) -> String {
         let payload_hash = params.cache_key_hash();
+        // Callers whose row access differs must not share a graph over
+        // protected rows; callers with identical access do.
+        let partition = request
+            .read_access()
+            .partition()
+            .map_or_else(String::new, |partition| format!(":rp:{partition}"));
         // NOTE(ts): Authorization is decided before a graph is built, so a
         // `Shared` graph is the same for every caller and is shared by them.
         // Splitting it per authenticated identity gave every executor its own
@@ -1152,7 +1158,10 @@ impl MykoServerContext {
         // identity, so a client that signs in again never reuses another's.
         match scope {
             RequestCacheScope::Shared => {
-                format!("{}:{kind}:{id}:{payload_hash:016x}", request.host_id)
+                format!(
+                    "{}:{kind}:{id}:{payload_hash:016x}{partition}",
+                    request.host_id
+                )
             }
             RequestCacheScope::PerClient => {
                 let identity = request
@@ -1162,13 +1171,13 @@ impl MykoServerContext {
                 request.client_id.as_deref().map_or_else(
                     || {
                         format!(
-                            "{}:{kind}:{id}:{payload_hash:016x}:request-server{identity}",
+                            "{}:{kind}:{id}:{payload_hash:016x}:request-server{identity}{partition}",
                             request.host_id
                         )
                     },
                     |client_id| {
                         format!(
-                            "{}:{kind}:{id}:{payload_hash:016x}:request-client:{client_id}{identity}",
+                            "{}:{kind}:{id}:{payload_hash:016x}:request-client:{client_id}{identity}{partition}",
                             request.host_id
                         )
                     },
@@ -4117,6 +4126,7 @@ impl MykoServerContext {
         let query_item_type = Q::query_item_type_static();
         let store = self.registry.get_or_create(&query_item_type);
 
+        let read = request.read_access();
         let query_context = Arc::new(QueryContext { req: request });
         let query = Arc::new(query);
 
@@ -4150,6 +4160,7 @@ impl MykoServerContext {
         };
         candidates
             .into_iter()
+            .filter(|item| crate::query::readable_row(item.as_ref(), &read, self.registry.as_ref()))
             .filter_map(|item| {
                 let typed_item =
                     downcast_any_item_arc::<Q::Item>(&item, "MykoServerContext::query_snapshot")?;
