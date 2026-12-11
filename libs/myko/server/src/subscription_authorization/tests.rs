@@ -198,15 +198,11 @@ mod revocation {
             self.0.load(Ordering::Acquire)
         }
         fn row_access(&self, _: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
-            let read = Capability::new(
-                vec![EntityScope {
-                    entity_type: "SaProject",
-                    action: EntityAction::Read,
-                }],
-                vec![],
-            )
-            .ok()?;
-            let overwrites = self.revision().is_multiple_of(2).then(|| {
+            let read = Capability::new(vec![EntityScope {
+                entity_type: "SaProject",
+                action: EntityAction::Read,
+            }]);
+            let grants = self.revision().is_multiple_of(2).then(|| {
                 (
                     ResourceRef {
                         entity_type: "SaProject",
@@ -222,7 +218,7 @@ mod revocation {
                     roles: Arc::from([RoleKey("member".into())]),
                 },
                 [],
-                overwrites,
+                grants,
             ))
         }
     }

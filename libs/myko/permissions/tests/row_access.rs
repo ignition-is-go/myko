@@ -1,4 +1,4 @@
-//! Roles, overwrites and compiled row access, end to end through administration.
+//! Roles, grants and compiled row access, end to end through administration.
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
@@ -18,13 +18,12 @@ use myko_auth::{
     ResourceRef, RoleKey, ScopePolicy, ScopedAuthorizer,
 };
 use myko_permissions::{
-    AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionOverwriteChanges, CredentialScopeMode,
+    AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionGrantChanges, CredentialScopeMode,
     MemoryPermissionStorage, OperatorPrincipal, PermissionAuthority, PermissionAuthorityId,
-    PermissionChange, PermissionChangeResult, PermissionEffect, PermissionGrantee,
-    PermissionOverwrite, PermissionOverwriteChange, PermissionOverwriteSubject,
-    PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionResource,
-    PermissionRole, PermissionRoleBinding, PermissionRoleId, PermissionRule, Permissions,
-    bootstrap,
+    PermissionChange, PermissionChangeResult, PermissionEffect, PermissionGrant,
+    PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionPrincipal,
+    PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, PermissionRole,
+    PermissionRoleBinding, PermissionRule, Permissions, bootstrap,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -156,10 +155,10 @@ fn apply(fixture: &Fixture, changes: Vec<PermissionChange>) -> TestResult {
     })
 }
 
-fn apply_overwrites(fixture: &Fixture, changes: Vec<PermissionOverwriteChange>) -> TestResult {
+fn apply_grants(fixture: &Fixture, changes: Vec<PermissionGrantChange>) -> TestResult {
     let expected_revision = accepted(fixture)?.revision;
-    run(fixture, "ApplyPermissionOverwriteChanges", |context| {
-        ApplyPermissionOverwriteChanges {
+    run(fixture, "ApplyPermissionGrantChanges", |context| {
+        ApplyPermissionGrantChanges {
             expected_revision,
             changes,
             reason: "row access fixture".into(),
@@ -237,28 +236,22 @@ fn project(id: &str) -> PermissionResource {
     }
 }
 
-fn overwrite(
+fn grant(
     resource: PermissionResource,
-    subject: PermissionOverwriteSubject,
+    subject: PermissionGrantSubject,
     allow: &[String],
-    deny: &[String],
-) -> PermissionOverwriteChange {
-    PermissionOverwriteChange::Upsert(PermissionOverwrite {
+) -> PermissionGrantChange {
+    PermissionGrantChange::Upsert(PermissionGrant {
         id: format!("{}/{}/{subject:?}", resource.entity_type, resource.id).into(),
         authority_id: authority(),
         resource,
         subject,
         allow: allow.to_vec(),
-        deny: deny.to_vec(),
     })
 }
 
-fn everyone() -> PermissionOverwriteSubject {
-    PermissionOverwriteSubject::Role(PermissionRoleId::from(RoleKey::EVERYONE))
-}
-
-fn member(principal: &str) -> PermissionOverwriteSubject {
-    PermissionOverwriteSubject::Principal(PermissionPrincipalId::from(principal))
+fn member(principal: &str) -> PermissionGrantSubject {
+    PermissionGrantSubject::Principal(PermissionPrincipalId::from(principal))
 }
 
 const fn source(action: EntityAction) -> EntityScope {
@@ -292,9 +285,9 @@ fn access(fixture: &Fixture, subject: &str) -> TestResult<Arc<Access>> {
     Ok(fixture.permissions.access(&identity(subject)?))
 }
 
-/// Issue #173: alice and bob hold the same role, which grants sources
-/// globally. Projects are private to their members, and one source is shared
-/// by both projects.
+/// Issue #173: alice and bob hold the same role, which grants no source at
+/// the type level. Each is granted sources on their own project, and one
+/// source is shared by both projects.
 fn issue_173(fixture: &Fixture) -> TestResult {
     let scopes = source_scopes();
     apply(
@@ -303,20 +296,17 @@ fn issue_173(fixture: &Fixture) -> TestResult {
             user("alice"),
             user("bob"),
             user("carol"),
-            role(EDITOR, &scopes),
-            role(RoleKey::EVERYONE, &[]),
+            role(EDITOR, &[]),
             assign(EDITOR, "alice"),
             assign(EDITOR, "bob"),
             assign(EDITOR, "carol"),
         ],
     )?;
-    apply_overwrites(
+    apply_grants(
         fixture,
         vec![
-            overwrite(project("a"), everyone(), &[], &scopes),
-            overwrite(project("b"), everyone(), &[], &scopes),
-            overwrite(project("a"), member("alice"), &scopes, &[]),
-            overwrite(project("b"), member("bob"), &scopes, &[]),
+            grant(project("a"), member("alice"), &scopes),
+            grant(project("b"), member("bob"), &scopes),
         ],
     )
 }
@@ -345,10 +335,9 @@ fn same_role_users_see_only_their_projects_and_cannot_write_a_shared_source() ->
     assert!(alice.allows(read, &shared) && bob.allows(read, &shared));
     assert!(!alice.allows(write, &shared) && !bob.allows(write, &shared));
 
-    // The role still grants outside any project, and to a member of neither.
-    assert!(carol.allows(read, &Content::Unprotected));
+    // A member of neither project holds nothing.
     assert!(!carol.allows(read, &shared));
-    assert!(carol.may_attempt(read));
+    assert!(!carol.may_attempt(read));
     Ok(())
 }
 
@@ -373,21 +362,25 @@ fn unknown_and_disabled_principals_compile_to_no_access() -> TestResult {
 }
 
 #[test]
-fn rejects_overwrites_with_missing_subjects_or_contradictions() -> TestResult {
+fn rejects_grants_with_missing_subjects_or_repeated_scopes() -> TestResult {
     let fixture = fixture(false)?;
     issue_173(&fixture)?;
     let scopes = source_scopes();
     assert!(
-        apply_overwrites(
+        apply_grants(
             &fixture,
-            vec![overwrite(project("a"), member("nobody"), &scopes, &[])]
+            vec![grant(project("a"), member("nobody"), &scopes)]
         )
         .is_err()
     );
     assert!(
-        apply_overwrites(
+        apply_grants(
             &fixture,
-            vec![overwrite(project("a"), member("bob"), &scopes, &scopes)]
+            vec![grant(
+                project("a"),
+                member("bob"),
+                &[scopes.clone(), scopes].concat()
+            )]
         )
         .is_err()
     );
@@ -395,7 +388,7 @@ fn rejects_overwrites_with_missing_subjects_or_contradictions() -> TestResult {
 }
 
 #[test]
-fn overwrite_changes_move_the_entity_revision_and_recompile_access() -> TestResult {
+fn grant_changes_move_the_entity_revision_and_recompile_access() -> TestResult {
     let fixture = fixture(true)?;
     issue_173(&fixture)?;
     let write = source(EntityAction::Write);
@@ -405,14 +398,9 @@ fn overwrite_changes_move_the_entity_revision_and_recompile_access() -> TestResu
     assert!(Arc::ptr_eq(&cached, &access(&fixture, "alice")?));
     assert!(!cached.allows(write, &shared));
 
-    apply_overwrites(
+    apply_grants(
         &fixture,
-        vec![overwrite(
-            project("b"),
-            member("alice"),
-            &source_scopes(),
-            &[],
-        )],
+        vec![grant(project("b"), member("alice"), &source_scopes())],
     )?;
     assert_ne!(AccessPolicy::revision(fixture.permissions.as_ref()), before);
     assert!(access(&fixture, "alice")?.allows(write, &shared));

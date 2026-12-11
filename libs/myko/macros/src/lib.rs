@@ -541,7 +541,7 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 /// ```
 ///
 /// ## Row access
-/// `#[myko_item(securable)]` lets overwrites attach to rows of this type; rows
+/// `#[myko_item(securable)]` lets grants attach to rows of this type; rows
 /// reaching it through `#[belongs_to]` inherit them.
 /// `#[securable_via(Join, child_field -> parent_field)]` adds the row named by
 /// each `Join` row's `parent_field` (a `belongs_to`) as a parent of the row its

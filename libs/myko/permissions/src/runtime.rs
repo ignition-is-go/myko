@@ -4,8 +4,8 @@ use crate::{
     error::{PermissionError, PermissionResult},
     model::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
-        PermissionChangeMode, PermissionChangeResult, PermissionGroup, PermissionMembership,
-        PermissionOverride, PermissionOverwrite, PermissionPrincipal, PermissionRole,
+        PermissionChangeMode, PermissionChangeResult, PermissionGrant, PermissionGroup,
+        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
         PermissionRoleBinding, PermissionRoleRule,
     },
     storage::PermissionStorage,
@@ -416,10 +416,7 @@ impl Permissions {
                 &context,
                 document.map_or(&[], |document| &document.overrides),
             );
-            project::<PermissionOverwrite>(
-                &context,
-                document.map_or(&[], |document| &document.overwrites),
-            );
+            project::<PermissionGrant>(&context, document.map_or(&[], |document| &document.grants));
             project::<PermissionRoleRule>(
                 &context,
                 document.map_or(&[], |document| &document.role_rules),
@@ -656,11 +653,10 @@ impl ScopePolicy for SnapshotPolicy {
             _ => {}
         }
         let document = &self.snapshot.document;
-        // A superadmin passes every check, whatever the token's scopes say.
-        if engine::is_superadmin(document, identity, self.superadmin.as_ref()) {
-            return ScopeDecision::Allow;
-        }
-        let decision = engine::explicit_decision(document, identity, scope, None);
+        // A superadmin is allowed everything its token names, so a down-scoped
+        // token stays narrow.
+        let decision =
+            engine::explicit_decision(document, identity, scope, self.superadmin.as_ref());
         if decision == ScopeDecision::Allow
             && matches!(self.mode, CredentialScopeMode::TokenScopes)
             && !identity
@@ -681,9 +677,18 @@ impl ScopePolicy for Permissions {
         scope: EntityScope,
         request: AuthorizationRequest<'_>,
     ) -> ScopeDecision {
-        self.effective().map_or(ScopeDecision::Deny, |snapshot| {
+        let decision = self.effective().map_or(ScopeDecision::Deny, |snapshot| {
             self.policy(snapshot).decision(identity, scope, request)
-        })
+        });
+        // A row grant admits the operation on its type; every read it serves
+        // and every write it makes is then filtered row by row.
+        if decision == ScopeDecision::Unset
+            && AccessPolicy::access(self, identity).may_attempt(scope)
+        {
+            ScopeDecision::Allow
+        } else {
+            decision
+        }
     }
     fn inspects_proposed_events(&self) -> bool {
         false

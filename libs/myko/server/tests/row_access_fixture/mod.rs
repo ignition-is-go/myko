@@ -1,5 +1,5 @@
 //! Two projects, a source both list, and callers whose access differs only
-//! by per-project overwrites. Shared by the row read and write tests.
+//! by per-project grants. Shared by the row read and write tests.
 #![allow(
     dead_code,
     unused_imports,
@@ -147,14 +147,14 @@ const TYPES: [&str; 6] = [
     "RlSceneLink",
 ];
 
-/// What each caller holds, by per-user overwrite on a project. Everyone is
+/// What each caller holds, by per-user grant on a project. Everyone is
 /// an editor with no root grants, so every row decision comes from these.
 ///
 /// - alice, carol: edit `a` (identical access)
 /// - bob: edits `b`
 /// - dana: edits `a`, reads `b`
 /// - erin: edits `a` and `b`
-/// - admin: edits everything at Root, no overwrites
+/// - admin: edits everything at Root, no grants
 fn grants(subject: &str) -> &'static [(&'static str, &'static [EntityAction])] {
     const EDIT: &[EntityAction] = &[
         EntityAction::Read,
@@ -171,7 +171,7 @@ fn grants(subject: &str) -> &'static [(&'static str, &'static [EntityAction])] {
     }
 }
 
-/// Same operation grants for every caller; rows differ only by overwrite.
+/// Same operation grants for every caller; rows differ only by grant.
 pub struct Policy;
 impl Authorizer for Policy {
     fn authorize(
@@ -187,11 +187,11 @@ impl Authorizer for Policy {
     }
     fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
         let subject = &identity?.principal.subject;
-        access(subject, grants(subject).iter().copied())
+        Some(access(subject, grants(subject).iter().copied()))
     }
 }
 
-/// [`Policy`] whose per-user overwrites an admin removes and restores while
+/// [`Policy`] whose per-user grants an admin removes and restores while
 /// sessions stay open. Each edit moves the policy revision.
 #[derive(Default)]
 pub struct LivePolicy {
@@ -228,27 +228,27 @@ impl Authorizer for LivePolicy {
     fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
         let subject = &identity?.principal.subject;
         let removed = self.removed.lock().ok()?;
-        access(
+        Some(access(
             subject,
             grants(subject)
                 .iter()
                 .copied()
                 .filter(|(project, _)| !removed.contains(&(subject.clone(), (*project).into()))),
-        )
+        ))
     }
 }
 
 /// `admin` may do everything everywhere; everyone else nothing at Root.
-fn root(subject: &str) -> Option<Capability> {
+fn root(subject: &str) -> Capability {
     if subject != "admin" {
-        return Some(Capability::default());
+        return Capability::default();
     }
     let actions = [
         EntityAction::Read,
         EntityAction::Write,
         EntityAction::Delete,
     ];
-    let allow = TYPES
+    let allow: Vec<EntityScope> = TYPES
         .iter()
         .flat_map(|entity_type| {
             actions.iter().map(|action| EntityScope {
@@ -257,17 +257,17 @@ fn root(subject: &str) -> Option<Capability> {
             })
         })
         .collect();
-    Capability::new(allow, vec![]).ok()
+    Capability::new(allow)
 }
 
 fn access<'a>(
     subject: &str,
     grants: impl Iterator<Item = (&'a str, &'a [EntityAction])>,
-) -> Option<Arc<Access>> {
+) -> Arc<Access> {
     let editor = RoleKey("editor".into());
-    let mut overwrites = Vec::new();
+    let mut nodes = Vec::new();
     for (project, actions) in grants {
-        let allow = TYPES
+        let allow: Vec<EntityScope> = TYPES
             .iter()
             .flat_map(|entity_type| {
                 actions.iter().map(|action| EntityScope {
@@ -276,23 +276,23 @@ fn access<'a>(
                 })
             })
             .collect();
-        overwrites.push((
+        nodes.push((
             ResourceRef {
                 entity_type: "RlProject",
                 id: project.into(),
             },
             SubjectRef::Principal(subject.to_owned().into()),
-            Capability::new(allow, vec![]).ok()?,
+            Capability::new(allow),
         ));
     }
-    Some(Access::compile(
+    Access::compile(
         Who {
             principal: subject.to_owned().into(),
             roles: Arc::from([editor.clone()]),
         },
-        [(SubjectRef::Role(editor), root(subject)?)],
-        overwrites,
-    ))
+        [(SubjectRef::Role(editor), root(subject))],
+        nodes,
+    )
 }
 
 pub struct Fixture {

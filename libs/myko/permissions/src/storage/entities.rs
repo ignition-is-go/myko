@@ -3,12 +3,12 @@ use super::{PermissionStorage, storage_error, validate_next};
 use crate::{
     PermissionError, PermissionResult,
     model::{
-        AUTHORITY_ID, GetAllPermissionAuthoritys, GetAllPermissionGroups,
-        GetAllPermissionMemberships, GetAllPermissionOverrides, GetAllPermissionOverwrites,
-        GetAllPermissionPrincipals, GetAllPermissionRoleBindings, GetAllPermissionRoleRules,
-        GetAllPermissionRoles, PermissionAuthority, PermissionDocument, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionPrincipal,
-        PermissionRole, PermissionRoleBinding, PermissionRoleRule,
+        AUTHORITY_ID, GetAllPermissionAuthoritys, GetAllPermissionGrants, GetAllPermissionGroups,
+        GetAllPermissionMemberships, GetAllPermissionOverrides, GetAllPermissionPrincipals,
+        GetAllPermissionRoleBindings, GetAllPermissionRoleRules, GetAllPermissionRoles,
+        PermissionAuthority, PermissionDocument, PermissionGrant, PermissionGroup,
+        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
+        PermissionRoleBinding, PermissionRoleRule,
     },
 };
 use hyphae::{
@@ -33,7 +33,7 @@ struct Queries {
     roles: Rows<PermissionRole>,
     bindings: Rows<PermissionRoleBinding>,
     overrides: Rows<PermissionOverride>,
-    overwrites: Rows<PermissionOverwrite>,
+    grants: Rows<PermissionGrant>,
     role_rules: Rows<PermissionRoleRule>,
     snapshot: Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, CellImmutable>,
     _subscriptions: Vec<SubscriptionGuard>,
@@ -69,7 +69,7 @@ fn accepted(
             && document.roles.is_empty()
             && document.bindings.is_empty()
             && document.overrides.is_empty()
-            && document.overwrites.is_empty()
+            && document.grants.is_empty()
             && document.role_rules.is_empty()
         {
             return Ok(None);
@@ -119,7 +119,7 @@ impl PermissionStorage for EntityPermissionStorage {
         let roles = query!(GetAllPermissionRoles);
         let bindings = query!(GetAllPermissionRoleBindings);
         let overrides = query!(GetAllPermissionOverrides);
-        let overwrites = query!(GetAllPermissionOverwrites);
+        let grants = query!(GetAllPermissionGrants);
         let role_rules = query!(GetAllPermissionRoleRules);
         let snapshot = authorities
             .entries()
@@ -136,7 +136,7 @@ impl PermissionStorage for EntityPermissionStorage {
             .materialize()
             .join(overrides.entries().materialize())
             .materialize()
-            .join(overwrites.entries().materialize())
+            .join(grants.entries().materialize())
             .materialize()
             .join(role_rules.entries().materialize())
             .materialize()
@@ -147,7 +147,7 @@ impl PermissionStorage for EntityPermissionStorage {
                             (((((authorities, principals), groups), memberships), roles), bindings),
                             overrides,
                         ),
-                        overwrites,
+                        grants,
                     ),
                     role_rules,
                 )| {
@@ -158,7 +158,7 @@ impl PermissionStorage for EntityPermissionStorage {
                         roles: rows(roles),
                         bindings: rows(bindings),
                         overrides: rows(overrides),
-                        overwrites: rows(overwrites),
+                        grants: rows(grants),
                         role_rules: rows(role_rules),
                     };
                     accepted(authorities, document)
@@ -175,7 +175,7 @@ impl PermissionStorage for EntityPermissionStorage {
             roles,
             bindings,
             overrides,
-            overwrites,
+            grants,
             role_rules,
             snapshot,
             _subscriptions: subscriptions,
@@ -244,7 +244,7 @@ impl PermissionStorage for EntityPermissionStorage {
         changes!(roles);
         changes!(bindings);
         changes!(overrides);
-        changes!(overwrites);
+        changes!(grants);
         changes!(role_rules);
         // One normal mutation batch keeps reactive observers on the final state and uses the configured persister.
         queries

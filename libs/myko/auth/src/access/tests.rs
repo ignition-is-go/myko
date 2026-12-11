@@ -20,16 +20,7 @@ fn write(t: &'static str) -> EntityScope {
     scope(t, EntityAction::Write)
 }
 fn allow(scopes: &[EntityScope]) -> Capability {
-    Capability {
-        allow: scopes.into(),
-        deny: Box::default(),
-    }
-}
-fn deny(scopes: &[EntityScope]) -> Capability {
-    Capability {
-        allow: Box::default(),
-        deny: scopes.into(),
-    }
+    Capability::new(scopes.to_vec())
 }
 fn node(id: &str) -> ResourceRef {
     ResourceRef {
@@ -65,7 +56,7 @@ struct Case {
     name: &'static str,
     roles: &'static [&'static str],
     root: Vec<(SubjectRef, Capability)>,
-    overwrites: Vec<(&'static str, SubjectRef, Capability)>,
+    grants: Vec<(&'static str, SubjectRef, Capability)>,
     scope: EntityScope,
     content: Content,
     allowed: bool,
@@ -78,7 +69,7 @@ fn row_cases() -> Vec<Case> {
             name: "global role allow applies to every row",
             roles: &["editor"],
             root: vec![(role("editor"), allow(&[read(SCENE)]))],
-            overwrites: vec![],
+            grants: vec![],
             scope: read(SCENE),
             content: under(&[&["s1", "p1"]]),
             allowed: true,
@@ -87,7 +78,7 @@ fn row_cases() -> Vec<Case> {
             name: "global allow follows catalog type inheritance",
             roles: &["editor"],
             root: vec![(role("editor"), allow(&[read(PROJECT)]))],
-            overwrites: vec![],
+            grants: vec![],
             scope: read(SCENE),
             content: under(&[&["p1"]]),
             allowed: true,
@@ -96,7 +87,7 @@ fn row_cases() -> Vec<Case> {
             name: "no verdict anywhere denies",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![],
+            grants: vec![],
             scope: read(SCENE),
             content: under(&[&["p1"]]),
             allowed: false,
@@ -105,7 +96,7 @@ fn row_cases() -> Vec<Case> {
             name: "scoped allow is inherited down the tree",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
+            grants: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
             scope: read(SCENE),
             content: under(&[&["s1", "p1"]]),
             allowed: true,
@@ -114,142 +105,52 @@ fn row_cases() -> Vec<Case> {
             name: "scoped allow does not leak to a sibling",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
+            grants: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
             scope: read(SCENE),
             content: under(&[&["s2", "p2"]]),
             allowed: false,
         },
         Case {
-            name: "nearer deny overrides farther allow",
-            roles: &["editor"],
-            root: vec![(role("editor"), allow(&[read(SCENE)]))],
-            overwrites: vec![("p1", role("editor"), deny(&[read(SCENE)]))],
-            scope: read(SCENE),
-            content: under(&[&["s1", "p1"]]),
-            allowed: false,
-        },
-        Case {
-            name: "nearer allow overrides farther deny",
-            roles: &["editor"],
-            root: vec![(role("editor"), deny(&[read(SCENE)]))],
-            overwrites: vec![("s1", role("editor"), allow(&[read(SCENE)]))],
-            scope: read(SCENE),
-            content: under(&[&["s1", "p1"]]),
-            allowed: true,
-        },
-        Case {
-            name: "user overwrite deny beats a role allow at the same node",
-            roles: &["editor"],
-            root: vec![],
-            overwrites: vec![
-                ("p1", role("editor"), allow(&[read(SCENE)])),
-                ("p1", user("alice"), deny(&[read(SCENE)])),
-            ],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
-            allowed: false,
-        },
-        Case {
-            name: "nearer role allow beats a farther user deny",
-            roles: &["editor"],
-            root: vec![(user("alice"), deny(&[read(SCENE)]))],
-            overwrites: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
-            allowed: true,
-        },
-        Case {
-            name: "user overwrite allow beats role denies",
-            roles: &["editor"],
-            root: vec![(role("editor"), deny(&[read(SCENE)]))],
-            overwrites: vec![("p1", user("alice"), allow(&[read(SCENE)]))],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
-            allowed: true,
-        },
-        Case {
-            name: "another user's overwrite is ignored",
+            name: "another user's grant is ignored",
             roles: &[],
             root: vec![],
-            overwrites: vec![("p1", user("bob"), allow(&[read(SCENE)]))],
+            grants: vec![("p1", user("bob"), allow(&[read(SCENE)]))],
             scope: read(SCENE),
             content: under(&[&["p1"]]),
             allowed: false,
         },
         Case {
-            name: "@everyone deny with a role allow at the node allows",
-            roles: &["crew"],
-            root: vec![(everyone(), allow(&[read(SCENE)]))],
-            overwrites: vec![
-                ("p1", everyone(), deny(&[read(SCENE)])),
-                ("p1", role("crew"), allow(&[read(SCENE)])),
-            ],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
-            allowed: true,
-        },
-        Case {
-            name: "@everyone deny without the role denies",
-            roles: &[],
-            root: vec![(everyone(), allow(&[read(SCENE)]))],
-            overwrites: vec![
-                ("p1", everyone(), deny(&[read(SCENE)])),
-                ("p1", role("crew"), allow(&[read(SCENE)])),
-            ],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
-            allowed: false,
-        },
-        Case {
-            name: "@everyone deny at a node overrides a global role allow",
+            name: "a grant on one node adds to a role allow on another",
             roles: &["editor"],
-            root: vec![(role("editor"), allow(&[read(SCENE)]))],
-            overwrites: vec![("p1", everyone(), deny(&[read(SCENE)]))],
-            scope: read(SCENE),
+            root: vec![(role("editor"), allow(&[read(PROJECT)]))],
+            grants: vec![("p1", user("alice"), allow(&[write(SCENE)]))],
+            scope: write(SCENE),
             content: under(&[&["s1", "p1"]]),
-            allowed: false,
-        },
-        Case {
-            name: "role allow at the @everyone-denied node lifts it",
-            roles: &["editor"],
-            root: vec![(role("editor"), allow(&[read(SCENE)]))],
-            overwrites: vec![
-                ("p1", everyone(), deny(&[read(SCENE)])),
-                ("p1", role("editor"), allow(&[read(SCENE)])),
-            ],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
             allowed: true,
         },
         Case {
-            name: "role deny and another role allow at one node allow",
-            roles: &["crew", "guest"],
-            root: vec![],
-            overwrites: vec![
-                ("p1", role("guest"), deny(&[read(SCENE)])),
-                ("p1", role("crew"), allow(&[read(SCENE)])),
-            ],
-            scope: read(SCENE),
-            content: under(&[&["p1"]]),
-            allowed: true,
-        },
-        Case {
-            name: "child @everyone allow reopens after a parent deny",
+            name: "@everyone grant reaches a caller with no roles",
             roles: &[],
             root: vec![],
-            overwrites: vec![
-                ("p1", everyone(), deny(&[read(SCENE)])),
-                ("s1", everyone(), allow(&[read(SCENE)])),
-            ],
+            grants: vec![("p1", everyone(), allow(&[read(SCENE)]))],
             scope: read(SCENE),
             content: under(&[&["s1", "p1"]]),
             allowed: true,
+        },
+        Case {
+            name: "a grant on a child does not reach its parent",
+            roles: &["editor"],
+            root: vec![],
+            grants: vec![("s1", role("editor"), allow(&[read(PROJECT)]))],
+            scope: read(PROJECT),
+            content: under(&[&["p1"]]),
+            allowed: false,
         },
         Case {
             name: "read needs any path",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
+            grants: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
             scope: read(SCENE),
             content: under(&[&["p1"], &["p2"]]),
             allowed: true,
@@ -258,7 +159,7 @@ fn row_cases() -> Vec<Case> {
             name: "write needs every path",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![("p1", role("editor"), allow(&[write(SCENE)]))],
+            grants: vec![("p1", role("editor"), allow(&[write(SCENE)]))],
             scope: write(SCENE),
             content: under(&[&["p1"], &["p2"]]),
             allowed: false,
@@ -267,7 +168,7 @@ fn row_cases() -> Vec<Case> {
             name: "write allowed when every path grants",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![
+            grants: vec![
                 ("p1", role("editor"), allow(&[write(SCENE)])),
                 ("p2", role("editor"), allow(&[write(SCENE)])),
             ],
@@ -276,10 +177,10 @@ fn row_cases() -> Vec<Case> {
             allowed: true,
         },
         Case {
-            name: "orphan row uses only Root and ignores overwrites",
+            name: "orphan row uses only Root and ignores grants",
             roles: &["editor"],
             root: vec![],
-            overwrites: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
+            grants: vec![("p1", role("editor"), allow(&[read(SCENE)]))],
             scope: read(SCENE),
             content: under(&[]),
             allowed: false,
@@ -288,7 +189,7 @@ fn row_cases() -> Vec<Case> {
             name: "unprotected content uses Root",
             roles: &["editor"],
             root: vec![(role("editor"), allow(&[read(SCENE)]))],
-            overwrites: vec![],
+            grants: vec![],
             scope: read(SCENE),
             content: Content::Unprotected,
             allowed: true,
@@ -302,7 +203,7 @@ fn row_decisions() {
         let access = Access::compile(
             who(case.roles),
             case.root,
-            case.overwrites
+            case.grants
                 .into_iter()
                 .map(|(id, subject, cap)| (node(id), subject, cap)),
         );
@@ -338,24 +239,12 @@ fn may_attempt_finds_any_granting_content() {
             true,
         ),
         ("nothing", vec![], vec![], false),
-        (
-            "scoped role allow lifts a user root deny",
-            vec![(user("alice"), deny(&[read(SCENE)]))],
-            vec![("p1", role("editor"), allow(&[read(SCENE)]))],
-            true,
-        ),
-        (
-            "scoped user allow under a user root deny",
-            vec![(user("alice"), deny(&[read(SCENE)]))],
-            vec![("p1", user("alice"), allow(&[read(SCENE)]))],
-            true,
-        ),
     ];
-    for (name, root, overwrites, expected) in cases {
+    for (name, root, grants, expected) in cases {
         let access = Access::compile(
             who(&["editor"]),
             root,
-            overwrites.into_iter().map(|(id, s, c)| (node(id), s, c)),
+            grants.into_iter().map(|(id, s, c)| (node(id), s, c)),
         );
         assert_eq!(access.may_attempt(read(SCENE)), expected, "{name}");
     }
@@ -381,31 +270,35 @@ fn may_attempt_on_an_unprotected_type_consults_only_root() {
 }
 
 #[test]
-fn capability_rejects_contradiction() {
-    assert_eq!(
-        Capability::new(vec![read(SCENE)], vec![read(SCENE)]),
-        Err(CapabilityError::Contradiction(read(SCENE)))
-    );
-}
-
-#[test]
-fn reads_every_row_only_when_no_overwrite_narrows_a_root_read() {
+fn reads_every_row_only_from_root() {
     let admin = || [(role("admin"), allow(&[read(PROJECT)]))];
-    let compile = |overwrites: Vec<(ResourceRef, SubjectRef, Capability)>| {
-        Access::compile(who(&["admin"]), admin(), overwrites)
-    };
-    assert!(compile(vec![]).reads_every_row(SCENE));
+    assert!(Access::compile(who(&["admin"]), admin(), []).reads_every_row(SCENE));
+    // A grant can only add, so a node grant never makes every row readable.
     assert!(
-        compile(vec![(node("p"), role("admin"), allow(&[write(PROJECT)]))]).reads_every_row(SCENE)
-    );
-    assert!(!compile(vec![(node("p"), everyone(), deny(&[read(PROJECT)]))]).reads_every_row(SCENE));
-    // A role deny lifted by the user's own allow at the same node still reads.
-    assert!(
-        compile(vec![
-            (node("p"), role("admin"), deny(&[read(PROJECT)])),
-            (node("p"), user("alice"), allow(&[read(PROJECT)])),
-        ])
+        !Access::compile(
+            who(&["admin"]),
+            [],
+            [(node("p"), role("admin"), allow(&[read(PROJECT)]))]
+        )
         .reads_every_row(SCENE)
     );
     assert!(!Access::compile(who(&["admin"]), [], []).reads_every_row(SCENE));
+}
+
+#[test]
+fn equal_unions_share_a_fingerprint() {
+    let split = Access::compile(
+        who(&["a", "b"]),
+        [
+            (role("a"), allow(&[read(SCENE)])),
+            (role("b"), allow(&[write(SCENE)])),
+        ],
+        [],
+    );
+    let joined = Access::compile(
+        who(&["c"]),
+        [(role("c"), allow(&[read(SCENE), write(SCENE)]))],
+        [],
+    );
+    assert_eq!(split.fingerprint(), joined.fingerprint());
 }

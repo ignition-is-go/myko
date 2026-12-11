@@ -222,6 +222,7 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
         grantee: PermissionGrantee::Principal("auditor".into()),
         rule: PermissionRule {
             scope: "PermissionRole:read".into(),
+            #[allow(deprecated)]
             effect: PermissionEffect::Deny,
         },
     });
@@ -238,9 +239,12 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
         fixture.structure("admin").status,
         PermissionInspectionStatus::Ready
     );
-    let denied = fixture.structure("auditor");
-    assert_eq!(denied.status, PermissionInspectionStatus::Denied);
-    assert!(denied.document.is_none() && denied.commands.is_empty());
+    // Access is allow-only: the stored Deny override no longer narrows the
+    // inherited read.
+    assert_eq!(
+        fixture.structure("auditor").status,
+        PermissionInspectionStatus::Ready
+    );
     Ok(())
 }
 

@@ -19,6 +19,8 @@ pub enum PermissionPrincipalKind {
 #[myko::myko_subtype(derive(Copy, Eq, Ord, PartialOrd, Hash))]
 pub enum PermissionEffect {
     Allow,
+    /// Access is the union of allows; nothing denies.
+    #[deprecated(note = "access is allow-only; a Deny rule or override has no effect")]
     Deny,
 }
 
@@ -56,9 +58,9 @@ pub struct PermissionDocument {
     pub roles: Vec<PermissionRole>,
     pub bindings: Vec<PermissionRoleBinding>,
     pub overrides: Vec<PermissionOverride>,
-    /// Absent in documents written before row-level overwrites existed.
+    /// Absent in documents written before row-level grants existed.
     #[serde(default)]
-    pub overwrites: Vec<PermissionOverwrite>,
+    pub grants: Vec<PermissionGrant>,
     /// Absent in documents written before email-to-role rules existed.
     #[serde(default)]
     pub role_rules: Vec<PermissionRoleRule>,
@@ -174,7 +176,7 @@ mod permission_override {
 }
 pub use permission_override::*;
 
-/// A securable row an overwrite is attached to, as stored.
+/// A securable row a grant is attached to, as stored.
 #[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
 pub struct PermissionResource {
     pub entity_type: String,
@@ -182,30 +184,29 @@ pub struct PermissionResource {
 }
 
 #[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
-pub enum PermissionOverwriteSubject {
+pub enum PermissionGrantSubject {
     Role(PermissionRoleId),
     Principal(PermissionPrincipalId),
 }
 
-mod overwrite {
+mod grant {
     use super::{
-        PermissionAuthority, PermissionAuthorityId, PermissionOverwriteSubject, PermissionResource,
+        PermissionAuthority, PermissionAuthorityId, PermissionGrantSubject, PermissionResource,
     };
     use myko::prelude::*;
 
-    /// Allowed and denied scopes on one securable row for one subject. At
-    /// most one per (resource, subject).
+    /// Scopes allowed to one subject on one securable row and every row
+    /// beneath it. At most one per (resource, subject).
     #[myko::myko_item]
-    pub struct PermissionOverwrite {
+    pub struct PermissionGrant {
         #[belongs_to(PermissionAuthority)]
         pub authority_id: PermissionAuthorityId,
         pub resource: PermissionResource,
-        pub subject: PermissionOverwriteSubject,
+        pub subject: PermissionGrantSubject,
         pub allow: Vec<String>,
-        pub deny: Vec<String>,
     }
 }
-pub use overwrite::*;
+pub use grant::*;
 
 /// Which verified emails a [`PermissionRoleRule`] matches. Domains compare
 /// without regard to ASCII case; local parts compare exactly.
@@ -255,16 +256,16 @@ pub enum PermissionChange {
     DeleteOverride(PermissionOverrideId),
 }
 
-/// One edit to row-level overwrites. Kept apart from [`PermissionChange`],
+/// One edit to row-level grants. Kept apart from [`PermissionChange`],
 /// whose variants existing matches name exhaustively.
 #[myko::myko_subtype]
-pub enum PermissionOverwriteChange {
-    Upsert(PermissionOverwrite),
-    Delete(PermissionOverwriteId),
+pub enum PermissionGrantChange {
+    Upsert(PermissionGrant),
+    Delete(PermissionGrantId),
 }
 
 /// One edit to email-to-role rules, kept apart from [`PermissionChange`] for
-/// the same reason as [`PermissionOverwriteChange`].
+/// the same reason as [`PermissionGrantChange`].
 #[myko::myko_subtype]
 pub enum PermissionRoleRuleChange {
     Upsert(PermissionRoleRule),

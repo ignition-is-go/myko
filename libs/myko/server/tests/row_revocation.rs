@@ -1,5 +1,5 @@
 //! Revocation: an open subscription follows the caller's row access when an
-//! admin removes or restores an overwrite, without the client resubscribing.
+//! admin removes or restores a grant, without the client resubscribing.
 #![allow(clippy::expect_used, clippy::panic, clippy::panic_in_result_fn)]
 
 use futures_util::{SinkExt, StreamExt};
@@ -100,7 +100,7 @@ async fn subscribe_scenes(
 }
 
 #[tokio::test]
-async fn an_open_query_loses_and_regains_rows_with_the_overwrite() -> TestResult {
+async fn an_open_query_loses_and_regains_rows_with_the_grant() -> TestResult {
     let (f, policy) = live_fixture().await?;
     let mut alice = connect(&f, "alice").await?;
     subscribe_scenes(&mut alice, "scenes", None).await?;
@@ -159,7 +159,7 @@ async fn an_open_window_loses_its_page_and_count() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_open_view_follows_the_overwrite() -> TestResult {
+async fn an_open_view_follows_the_grant() -> TestResult {
     let (f, policy) = live_fixture().await?;
     let mut alice = connect(&f, "alice").await?;
     send(

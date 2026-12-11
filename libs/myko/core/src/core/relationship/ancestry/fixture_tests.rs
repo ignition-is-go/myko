@@ -200,7 +200,7 @@ fn a_shared_source_has_one_path_per_owning_project() {
 }
 
 #[test]
-fn an_unprotected_type_has_no_content_and_ignores_overwrites() {
+fn an_unprotected_type_has_no_content_and_ignores_grants() {
     let registry = Arc::new(StoreRegistry::new());
     let machine = put(
         &registry,
@@ -236,14 +236,10 @@ fn an_unprotected_type_has_no_content_and_ignores_overwrites() {
                 id: "a".into(),
             },
             editor,
-            Capability::new(
-                vec![
-                    read(AncMachine::ENTITY_NAME_STATIC),
-                    read(AncScene::ENTITY_NAME_STATIC),
-                ],
-                vec![],
-            )
-            .expect("capability"),
+            Capability::new(vec![
+                read(AncMachine::ENTITY_NAME_STATIC),
+                read(AncScene::ENTITY_NAME_STATIC),
+            ]),
         )],
     );
     assert!(!access.may_attempt(read(AncMachine::ENTITY_NAME_STATIC)));
@@ -274,11 +270,7 @@ fn a_row_rule_narrows_but_never_grants() {
                 id: "a".into(),
             },
             editor(),
-            Capability::new(
-                vec![scope(EntityAction::Read), scope(EntityAction::Write)],
-                vec![],
-            )
-            .expect("capability"),
+            Capability::new(vec![scope(EntityAction::Read), scope(EntityAction::Write)]),
         )],
     );
     assert!(row_allows(

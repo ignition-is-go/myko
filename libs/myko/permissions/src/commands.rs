@@ -1,7 +1,7 @@
 use crate::model::{
-    PermissionChange, PermissionChangeResult, PermissionGroup, PermissionGroupId,
-    PermissionMembership, PermissionMembershipId, PermissionOverride, PermissionOverrideId,
-    PermissionOverwrite, PermissionOverwriteChange, PermissionOverwriteId, PermissionPrincipal,
+    PermissionChange, PermissionChangeResult, PermissionGrant, PermissionGrantChange,
+    PermissionGrantId, PermissionGroup, PermissionGroupId, PermissionMembership,
+    PermissionMembershipId, PermissionOverride, PermissionOverrideId, PermissionPrincipal,
     PermissionPrincipalId, PermissionRole, PermissionRoleBinding, PermissionRoleBindingId,
     PermissionRoleId, PermissionRoleRule, PermissionRoleRuleChange, PermissionRoleRuleId,
 };
@@ -53,16 +53,16 @@ impl CommandHandler for ApplyPermissionChanges {
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 inventory::submit! { PermissionAdminOperation { operation: stringify!(ApplyPermissionChanges) } }
 
-/// [`ApplyPermissionChanges`] for row-level overwrites: one atomic batch.
+/// [`ApplyPermissionChanges`] for row-level grants: one atomic batch.
 #[myko::myko_command(PermissionChangeResult)]
 #[myko_scope(crate::model::PermissionAuthority, write)]
 #[myko_scope(crate::model::PermissionAuthority, delete)]
-pub struct ApplyPermissionOverwriteChanges {
+pub struct ApplyPermissionGrantChanges {
     pub expected_revision: u64,
-    pub changes: Vec<PermissionOverwriteChange>,
+    pub changes: Vec<PermissionGrantChange>,
     pub reason: String,
 }
-impl CommandHandler for ApplyPermissionOverwriteChanges {
+impl CommandHandler for ApplyPermissionGrantChanges {
     #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     fn execute(self, ctx: CommandContext) -> Result<PermissionChangeResult, CommandError> {
         let arguments =
@@ -84,7 +84,7 @@ impl CommandHandler for ApplyPermissionOverwriteChanges {
     }
 }
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-inventory::submit! { PermissionAdminOperation { operation: stringify!(ApplyPermissionOverwriteChanges) } }
+inventory::submit! { PermissionAdminOperation { operation: stringify!(ApplyPermissionGrantChanges) } }
 
 macro_rules! permission_command {
     ($name:ident, $entity:ident, $action:ident, $payload:ident: $ty:ty, $change:path) => {
@@ -132,10 +132,10 @@ permission_command!(UpsertPermissionRoleBinding, PermissionRoleBinding, write, b
 permission_command!(RemovePermissionRoleBinding, PermissionRoleBinding, delete, id: PermissionRoleBindingId, PermissionChange::DeleteRoleBinding);
 permission_command!(UpsertPermissionOverride, PermissionOverride, write, permission_override: PermissionOverride, PermissionChange::UpsertOverride);
 permission_command!(RemovePermissionOverride, PermissionOverride, delete, id: PermissionOverrideId, PermissionChange::DeleteOverride);
-permission_command!(SetPermissionOverwrite, PermissionOverwrite, write, overwrite: PermissionOverwrite, PermissionOverwriteChange::Upsert);
+permission_command!(SetPermissionGrant, PermissionGrant, write, grant: PermissionGrant, PermissionGrantChange::Upsert);
 permission_command!(SetPermissionRoleRule, PermissionRoleRule, write, rule: PermissionRoleRule, PermissionRoleRuleChange::Upsert);
 permission_command!(RemovePermissionRoleRule, PermissionRoleRule, delete, id: PermissionRoleRuleId, PermissionRoleRuleChange::Delete);
-permission_command!(RemovePermissionOverwrite, PermissionOverwrite, delete, id: PermissionOverwriteId, PermissionOverwriteChange::Delete);
+permission_command!(RemovePermissionGrant, PermissionGrant, delete, id: PermissionGrantId, PermissionGrantChange::Delete);
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn command_error(ctx: &CommandContext, error: impl std::fmt::Display) -> CommandError {

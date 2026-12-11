@@ -29,14 +29,14 @@ pub mod storage;
 pub use inspection::*;
 
 pub use commands::{
-    ApplyPermissionChanges, ApplyPermissionChangesArgs, ApplyPermissionOverwriteChanges,
-    ApplyPermissionOverwriteChangesArgs, RemovePermissionGroup, RemovePermissionGroupArgs,
-    RemovePermissionMembership, RemovePermissionMembershipArgs, RemovePermissionOverride,
-    RemovePermissionOverrideArgs, RemovePermissionOverwrite, RemovePermissionOverwriteArgs,
+    ApplyPermissionChanges, ApplyPermissionChangesArgs, ApplyPermissionGrantChanges,
+    ApplyPermissionGrantChangesArgs, RemovePermissionGrant, RemovePermissionGrantArgs,
+    RemovePermissionGroup, RemovePermissionGroupArgs, RemovePermissionMembership,
+    RemovePermissionMembershipArgs, RemovePermissionOverride, RemovePermissionOverrideArgs,
     RemovePermissionPrincipal, RemovePermissionPrincipalArgs, RemovePermissionRole,
     RemovePermissionRoleArgs, RemovePermissionRoleBinding, RemovePermissionRoleBindingArgs,
-    RemovePermissionRoleRule, RemovePermissionRoleRuleArgs, SetPermissionOverwrite,
-    SetPermissionOverwriteArgs, SetPermissionRoleRule, SetPermissionRoleRuleArgs,
+    RemovePermissionRoleRule, RemovePermissionRoleRuleArgs, SetPermissionGrant,
+    SetPermissionGrantArgs, SetPermissionRoleRule, SetPermissionRoleRuleArgs,
     UpsertPermissionGroup, UpsertPermissionGroupArgs, UpsertPermissionMembership,
     UpsertPermissionMembershipArgs, UpsertPermissionOverride, UpsertPermissionOverrideArgs,
     UpsertPermissionPrincipal, UpsertPermissionPrincipalArgs, UpsertPermissionRole,
@@ -55,7 +55,7 @@ pub const ENTITY_TYPES: [&str; 9] = [
     <PermissionRole as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionRoleBinding as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionOverride as myko::item::Eventable>::ENTITY_NAME_STATIC,
-    <PermissionOverwrite as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionGrant as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionRoleRule as myko::item::Eventable>::ENTITY_NAME_STATIC,
 ];
 pub use model::*;

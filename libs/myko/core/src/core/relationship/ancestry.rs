@@ -18,7 +18,7 @@ use myko_auth::{Access, AncestryPath, Content, EntityAction, PermissionCatalog, 
 use super::{FkExtractor, Relation, RelationRegistration};
 use crate::{core::item::AnyItem, store::StoreRegistry};
 
-/// Emitted by `#[myko_item(securable)]`: overwrites may be attached to rows
+/// Emitted by `#[myko_item(securable)]`: grants may be attached to rows
 /// of this type, and rows below it inherit them.
 pub struct SecurableRegistration {
     pub entity_type: &'static str,

@@ -23,13 +23,13 @@ use myko_auth::{
     ScopedAuthorizer,
 };
 use myko_permissions::{
-    AUTHORITY_ID, AdminEmail, ApplyPermissionChanges, ApplyPermissionOverwriteChanges,
+    AUTHORITY_ID, AdminEmail, ApplyPermissionChanges, ApplyPermissionGrantChanges,
     CredentialScopeMode, MemoryPermissionStorage, OperatorPrincipal, PermissionAuthorityId,
     PermissionChange, PermissionChangeResult, PermissionEffect, PermissionEmailMatch,
-    PermissionGrantee, PermissionGroup, PermissionMembership, PermissionOverride,
-    PermissionOverwrite, PermissionOverwriteChange, PermissionOverwriteSubject,
-    PermissionPrincipal, PermissionPrincipalKind, PermissionResource, PermissionRole,
-    PermissionRoleBinding, PermissionRoleRule, PermissionRoleRuleId, PermissionRule, Permissions,
+    PermissionGrant, PermissionGrantChange, PermissionGrantSubject, PermissionGrantee,
+    PermissionGroup, PermissionMembership, PermissionOverride, PermissionPrincipal,
+    PermissionPrincipalKind, PermissionResource, PermissionRole, PermissionRoleBinding,
+    PermissionRoleRule, PermissionRoleRuleId, PermissionRule, Permissions,
     RemovePermissionRoleRule, SUPERADMIN_ROLE_ID, SetPermissionRoleRule, bootstrap,
 };
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
@@ -64,8 +64,38 @@ pub mod scene {
         pub name: String,
     }
 }
+pub mod source {
+    #[allow(clippy::wildcard_imports)]
+    use myko::prelude::*;
+
+    /// Listed by projects through `SaProjectSource`, so one source can sit
+    /// under several projects.
+    #[myko::myko_item]
+    #[securable_via(super::join::SaProjectSource, source_id -> project_id)]
+    pub struct SaSource {
+        pub url: String,
+    }
+}
+pub mod join {
+    #[allow(clippy::wildcard_imports)]
+    use myko::prelude::*;
+
+    use super::{
+        project::{SaProject, SaProjectId},
+        source::{SaSource, SaSourceId},
+    };
+
+    #[myko::myko_item]
+    pub struct SaProjectSource {
+        #[belongs_to(SaProject)]
+        pub project_id: SaProjectId,
+        #[belongs_to(SaSource)]
+        pub source_id: SaSourceId,
+    }
+}
 use project::SaProject;
 use scene::SaScene;
+use source::SaSource;
 
 const VENDOR_EMAIL: &str = "Ada@VENDOR.com";
 const OWNER_EMAIL: &str = "owner@example.com";
@@ -80,6 +110,10 @@ struct Fixture {
 /// `admin` is bootstrapped as superadmin unless `superadmin_email` is given,
 /// in which case the store starts empty.
 fn fixture(superadmin_email: Option<&str>) -> TestResult<Fixture> {
+    fixture_in(superadmin_email, CredentialScopeMode::LocalGrants)
+}
+
+fn fixture_in(superadmin_email: Option<&str>, mode: CredentialScopeMode) -> TestResult<Fixture> {
     let storage = Arc::new(MemoryPermissionStorage::new());
     if superadmin_email.is_none() {
         bootstrap(
@@ -96,7 +130,7 @@ fn fixture(superadmin_email: Option<&str>) -> TestResult<Fixture> {
     }
     let server = Arc::new(MykoServer::builder().build());
     let context = Arc::new(server.ctx());
-    let permissions = Arc::new(Permissions::new(storage, CredentialScopeMode::LocalGrants));
+    let permissions = Arc::new(Permissions::new(storage, mode));
     permissions.attach(context.clone())?;
     permissions.set_superadmin_email(superadmin_email.map(AdminEmail::new).transpose()?);
     let authorizer = Arc::new(ScopedAuthorizer::new(permissions.clone()));
@@ -219,17 +253,17 @@ fn remove_rule(fixture: &Fixture, caller: &AuthenticatedIdentity, id: &str) -> T
     )
 }
 
-fn apply_overwrites(
+fn apply_grants(
     fixture: &Fixture,
     caller: &AuthenticatedIdentity,
-    changes: Vec<PermissionOverwriteChange>,
+    changes: Vec<PermissionGrantChange>,
 ) -> TestResult {
     run(
         fixture,
         caller,
-        "ApplyPermissionOverwriteChanges",
+        "ApplyPermissionGrantChanges",
         |context, revision| {
-            ApplyPermissionOverwriteChanges {
+            ApplyPermissionGrantChanges {
                 expected_revision: revision,
                 changes,
                 reason: "superadmin fixture".into(),
@@ -319,14 +353,12 @@ fn administration() -> Vec<EntityScope> {
     .to_vec()
 }
 
-fn project_overwrite(
+fn project_grant(
     id: &str,
-    subject: PermissionOverwriteSubject,
+    subject: PermissionGrantSubject,
     allow: &[EntityScope],
-    deny: &[EntityScope],
-) -> PermissionOverwriteChange {
-    let names = |scopes: &[EntityScope]| scopes.iter().map(ToString::to_string).collect();
-    PermissionOverwriteChange::Upsert(PermissionOverwrite {
+) -> PermissionGrantChange {
+    PermissionGrantChange::Upsert(PermissionGrant {
         id: format!("{id}/{subject:?}").into(),
         authority_id: authority(),
         resource: PermissionResource {
@@ -334,20 +366,31 @@ fn project_overwrite(
             id: id.into(),
         },
         subject,
-        allow: names(allow),
-        deny: names(deny),
+        allow: allow.iter().map(ToString::to_string).collect(),
     })
 }
 
-fn everyone() -> PermissionOverwriteSubject {
-    PermissionOverwriteSubject::Role(RoleKey::EVERYONE.into())
+fn everyone() -> PermissionGrantSubject {
+    PermissionGrantSubject::Role(RoleKey::EVERYONE.into())
 }
 
 fn under(project: &str) -> Content {
-    Content::Under(Arc::from([Arc::from([ResourceRef {
-        entity_type: SaProject::ENTITY_NAME_STATIC,
-        id: project.into(),
-    }])]))
+    under_each(&[project])
+}
+
+/// One path per project, as for a row several projects list.
+fn under_each(projects: &[&str]) -> Content {
+    Content::Under(
+        projects
+            .iter()
+            .map(|project| {
+                Arc::from([ResourceRef {
+                    entity_type: SaProject::ENTITY_NAME_STATIC,
+                    id: (*project).into(),
+                }])
+            })
+            .collect(),
+    )
 }
 
 /// The operation-level check, as every request reaches it.
@@ -364,7 +407,7 @@ fn may(fixture: &Fixture, caller: &AuthenticatedIdentity, wanted: EntityScope) -
 }
 
 #[test]
-fn a_superadmin_reads_and_writes_a_project_everyone_is_denied() -> TestResult {
+fn a_superadmin_reads_and_writes_a_project_no_one_else_may() -> TestResult {
     let fixture = fixture(None)?;
     let admin = person("admin");
     let (read, write) = (
@@ -374,17 +417,7 @@ fn a_superadmin_reads_and_writes_a_project_everyone_is_denied() -> TestResult {
     apply(
         &fixture,
         &admin,
-        vec![
-            user("bob"),
-            role(RoleKey::EVERYONE, &[]),
-            role("members", &[read, write]),
-            assign("members", "bob"),
-        ],
-    )?;
-    apply_overwrites(
-        &fixture,
-        &admin,
-        vec![project_overwrite("p", everyone(), &[], &[read, write])],
+        vec![user("bob"), role("members", &[]), assign("members", "bob")],
     )?;
     let bob = fixture.permissions.access(&person("bob"));
     assert!(!bob.allows(read, &under("p")) && !bob.allows(write, &under("p")));
@@ -756,23 +789,18 @@ async fn removing_an_email_rule_revokes_rows_on_an_open_subscription() -> TestRe
         &admin,
         vec![
             user("vee"),
-            role(RoleKey::EVERYONE, &[]),
-            role("members", &[read]),
+            role("members", &[]),
             assign("members", "vee"),
             role("vendors", &[]),
         ],
     )?;
-    apply_overwrites(
+    apply_grants(
         &fixture,
         &admin,
         vec![
-            project_overwrite("p", everyone(), &[], &[read]),
-            project_overwrite(
-                "p",
-                PermissionOverwriteSubject::Role("vendors".into()),
-                &[read],
-                &[],
-            ),
+            // Keeps the query admitted once the vendor grant is gone.
+            project_grant("q", PermissionGrantSubject::Role("members".into()), &[read]),
+            project_grant("p", PermissionGrantSubject::Role("vendors".into()), &[read]),
         ],
     )?;
     set_rule(
@@ -818,5 +846,184 @@ async fn removing_an_email_rule_revokes_rows_on_an_open_subscription() -> TestRe
     assert!(upserts.is_empty(), "{upserts:?}");
     assert_eq!(deletes, BTreeSet::from(["s1".to_owned()]));
     task.abort();
+    Ok(())
+}
+
+#[test]
+fn access_is_the_union_of_role_allows_and_row_grants() -> TestResult {
+    let fixture = fixture(None)?;
+    let admin = person("admin");
+    let (read, write) = (
+        project_scope(EntityAction::Read),
+        project_scope(EntityAction::Write),
+    );
+    apply(
+        &fixture,
+        &admin,
+        vec![
+            user("bob"),
+            role("readers", &[read]),
+            assign("readers", "bob"),
+        ],
+    )?;
+    apply_grants(
+        &fixture,
+        &admin,
+        vec![project_grant(
+            "p",
+            PermissionGrantSubject::Principal("bob".into()),
+            &[write],
+        )],
+    )?;
+    let bob = fixture.permissions.access(&person("bob"));
+    // The role reads everywhere; the grant adds writing to `p` alone.
+    assert!(bob.allows(read, &under("p")) && bob.allows(read, &under("q")));
+    assert!(bob.allows(write, &under("p")));
+    assert!(!bob.allows(write, &under("q")));
+    assert!(may(&fixture, &person("bob"), write));
+    Ok(())
+}
+
+#[test]
+fn a_grant_on_a_project_covers_the_rows_beneath_it() -> TestResult {
+    let fixture = fixture(None)?;
+    let admin = person("admin");
+    let scene_read = scope(SaScene::ENTITY_NAME_STATIC, EntityAction::Read);
+    let scene_write = scope(SaScene::ENTITY_NAME_STATIC, EntityAction::Write);
+    apply(&fixture, &admin, vec![user("bob")])?;
+    apply_grants(
+        &fixture,
+        &admin,
+        vec![project_grant(
+            "p",
+            PermissionGrantSubject::Principal("bob".into()),
+            &[project_scope(EntityAction::Read)],
+        )],
+    )?;
+    let bob = fixture.permissions.access(&person("bob"));
+    // `Project:read` on `p` reads `p`'s scenes by type inheritance.
+    assert!(bob.allows(scene_read, &under("p")));
+    assert!(!bob.allows(scene_read, &under("q")));
+    assert!(!bob.allows(scene_write, &under("p")));
+    Ok(())
+}
+
+/// A client firm signs in by email domain. Its role reads no project at the
+/// type level; a grant on project `a` admits it to `a` and what lies beneath
+/// `a`, and to nothing else. Studio staff read every project by role. A
+/// source both projects list needs write on both to be edited.
+#[test]
+fn a_client_firm_sees_only_its_granted_project() -> TestResult {
+    let fixture = fixture(None)?;
+    let admin = person("admin");
+    let project_read = project_scope(EntityAction::Read);
+    let scene_read = scope(SaScene::ENTITY_NAME_STATIC, EntityAction::Read);
+    let (source_read, source_write) = (
+        scope(SaSource::ENTITY_NAME_STATIC, EntityAction::Read),
+        scope(SaSource::ENTITY_NAME_STATIC, EntityAction::Write),
+    );
+    apply(
+        &fixture,
+        &admin,
+        vec![
+            role("acme", &[]),
+            role("staff", &[project_read, source_read]),
+        ],
+    )?;
+    for (id, role_id, domain) in [
+        ("acme", "acme", "acme.example"),
+        ("staff", "staff", "studio.example"),
+    ] {
+        set_rule(
+            &fixture,
+            &admin,
+            rule(id, role_id, PermissionEmailMatch::Domain(domain.into())),
+        )?;
+    }
+    let acme_role = || PermissionGrantSubject::Role("acme".into());
+    apply_grants(
+        &fixture,
+        &admin,
+        vec![project_grant(
+            "a",
+            acme_role(),
+            &[project_read, source_read, source_write],
+        )],
+    )?;
+
+    let client = verified("client", "pat@acme.example");
+    let acme = fixture.permissions.access(&client);
+    assert!(acme.allows(project_read, &under("a")));
+    assert!(acme.allows(scene_read, &under("a")));
+    assert!(!acme.allows(project_read, &under("b")));
+    assert!(!acme.allows(scene_read, &under("b")));
+    assert!(!acme.reads_every_row(SaProject::ENTITY_NAME_STATIC));
+    // The grant alone admits the query; rows are filtered by the access above.
+    assert!(may(&fixture, &client, project_read));
+
+    let staff = fixture
+        .permissions
+        .access(&verified("sam", "sam@studio.example"));
+    assert!(staff.allows(project_read, &under("b")));
+    assert!(staff.reads_every_row(SaProject::ENTITY_NAME_STATIC));
+
+    let shared = under_each(&["a", "b"]);
+    assert!(acme.allows(source_read, &shared));
+    assert!(!acme.allows(source_write, &shared));
+    apply_grants(
+        &fixture,
+        &admin,
+        vec![project_grant("b", acme_role(), &[source_write])],
+    )?;
+    let acme = fixture.permissions.access(&client);
+    assert!(acme.allows(source_write, &shared));
+    assert!(!acme.allows(project_read, &under("b")));
+    Ok(())
+}
+
+#[test]
+fn an_everyone_grant_reaches_a_signed_in_caller_with_no_record() -> TestResult {
+    let fixture = fixture(None)?;
+    let admin = person("admin");
+    let read = project_scope(EntityAction::Read);
+    apply(&fixture, &admin, vec![role(RoleKey::EVERYONE, &[])])?;
+    apply_grants(
+        &fixture,
+        &admin,
+        vec![project_grant("p", everyone(), &[read])],
+    )?;
+    let stranger = person("stranger");
+    let access = fixture.permissions.access(&stranger);
+    assert!(access.allows(read, &under("p")));
+    assert!(!access.allows(read, &under("q")));
+    assert!(may(&fixture, &stranger, read));
+
+    let mut delegated = person("stranger");
+    delegated.delegation = vec![person("agent").principal];
+    assert!(!fixture.permissions.access(&delegated).may_attempt(read));
+    assert!(!may(&fixture, &delegated, read));
+    Ok(())
+}
+
+#[test]
+fn a_superadmin_with_a_down_scoped_token_stays_narrow() -> TestResult {
+    let scoped = fixture_in(None, CredentialScopeMode::TokenScopes)?;
+    let (read, write) = (
+        project_scope(EntityAction::Read),
+        project_scope(EntityAction::Write),
+    );
+    let mut narrow = person("admin");
+    narrow.scopes = vec![read.to_string()];
+    assert!(may(&scoped, &narrow, read));
+    assert!(!may(&scoped, &narrow, write));
+    let access = scoped.permissions.access(&narrow);
+    assert!(!access.is_unrestricted());
+    assert!(access.allows(read, &under("p")));
+    assert!(!access.allows(write, &under("p")));
+
+    // Under local grants the same token is not consulted.
+    let local = fixture(None)?;
+    assert!(may(&local, &narrow, write));
+    assert!(local.permissions.access(&narrow).is_unrestricted());
     Ok(())
 }

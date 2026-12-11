@@ -152,7 +152,7 @@ impl Authorizer for Policy {
                     id: "a".into(),
                 },
                 SubjectRef::Principal(subject.into()),
-                Capability::new(allow, vec![]).ok()?,
+                Capability::new(allow),
             )],
         ))
     }

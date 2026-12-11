@@ -30,9 +30,9 @@ impl Authorizer for AuthenticatedAccess {
 
 // Row-level access: Who x Capability, joined over a row's Content.
 //
-// A row action is allowed iff walking the row's ancestry, nearest first, finds a
-// verdict for one of the caller's subjects that allows it. Pure: no registry
-// lookups beyond the permission catalog, no storage, no async.
+// Allow-only. A row action is allowed iff the caller's subjects hold an allow
+// for it at Root or on any securable ancestor along a path. Nothing denies.
+// Pure: no registry lookups beyond the permission catalog, no storage, no async.
 
 /// Stable id of a role, opaque to this crate.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -64,110 +64,58 @@ pub enum SubjectRef {
     Role(RoleKey),
 }
 
-/// One side of an overwrite as seen by one caller.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Subject {
-    /// A per-user overwrite. Decisive over every role (Discord member overwrite).
-    Principal,
-    /// Index into the caller's role list (`@everyone` included).
-    Role(usize),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Verdict {
-    Allow,
-    Deny,
-    Unset,
-}
-
-/// Actions per entity type: explicit allows and explicit denies. Anything not
-/// mentioned is `Unset` and defers to the next node up the ancestry.
+/// Allowed actions per entity type.
 ///
-/// Lookups follow the catalog's type inheritance: `allow Project:read` answers
-/// `Scene:read` unless `Scene:read` is itself mentioned.
+/// Lookups follow the catalog's type inheritance: allowing `Project:read`
+/// also allows `Scene:read` when `Scene` is a child type of `Project`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Capability {
     allow: Box<[EntityScope]>,
-    deny: Box<[EntityScope]>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CapabilityError {
-    Contradiction(EntityScope),
-}
-
-impl fmt::Display for CapabilityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Contradiction(scope) => write!(f, "scope {scope} is both allowed and denied"),
-        }
-    }
-}
-
-impl std::error::Error for CapabilityError {}
 
 impl Capability {
-    /// # Errors
-    /// Returns [`CapabilityError::Contradiction`] when a scope is both allowed and denied.
-    pub fn new(
-        mut allow: Vec<EntityScope>,
-        mut deny: Vec<EntityScope>,
-    ) -> Result<Self, CapabilityError> {
+    #[must_use]
+    pub fn new(mut allow: Vec<EntityScope>) -> Self {
         allow.sort_unstable();
         allow.dedup();
-        deny.sort_unstable();
-        deny.dedup();
-        if let Some(scope) = allow.iter().find(|s| deny.binary_search(s).is_ok()) {
-            return Err(CapabilityError::Contradiction(*scope));
-        }
-        Ok(Self {
+        Self {
             allow: allow.into(),
-            deny: deny.into(),
-        })
-    }
-
-    #[must_use]
-    pub fn verdict(&self, scope: EntityScope) -> Verdict {
-        self.verdict_in(PermissionCatalog::registered(), scope)
-    }
-
-    /// Breadth-first up the type hierarchy; the nearest level with an explicit
-    /// decision answers, and a deny at that level beats an allow.
-    fn verdict_in(&self, catalog: &PermissionCatalog, scope: EntityScope) -> Verdict {
-        let mut level = vec![scope.entity_type];
-        let mut visited = std::collections::BTreeSet::new();
-        while !level.is_empty() {
-            let mut next = Vec::new();
-            let (mut allowed, mut denied) = (false, false);
-            for entity_type in level {
-                if !visited.insert(entity_type) {
-                    continue;
-                }
-                let candidate = EntityScope {
-                    entity_type,
-                    action: scope.action,
-                };
-                if self.deny.binary_search(&candidate).is_ok() {
-                    denied = true;
-                } else if self.allow.binary_search(&candidate).is_ok() {
-                    allowed = true;
-                } else {
-                    next.extend_from_slice(catalog.parents(entity_type));
-                }
-            }
-            if denied {
-                return Verdict::Deny;
-            }
-            if allowed {
-                return Verdict::Allow;
-            }
-            level = next;
         }
-        Verdict::Unset
+    }
+
+    /// Whether `scope`, or the same action on any ancestor type, is allowed.
+    #[must_use]
+    pub fn allows(&self, scope: EntityScope) -> bool {
+        self.allows_in(PermissionCatalog::registered(), scope)
+    }
+
+    fn allows_in(&self, catalog: &PermissionCatalog, scope: EntityScope) -> bool {
+        let mut pending = vec![scope.entity_type];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(entity_type) = pending.pop() {
+            if !visited.insert(entity_type) {
+                continue;
+            }
+            let candidate = EntityScope {
+                entity_type,
+                action: scope.action,
+            };
+            if self.allow.binary_search(&candidate).is_ok() {
+                return true;
+            }
+            pending.extend_from_slice(catalog.parents(entity_type));
+        }
+        false
+    }
+
+    fn merge(&mut self, other: &Self) {
+        let mut allow = self.allow.to_vec();
+        allow.extend_from_slice(&other.allow);
+        *self = Self::new(allow);
     }
 }
 
-/// A securable row: something an overwrite can be attached to.
+/// A securable row: something a grant can be attached to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceRef {
     pub entity_type: &'static str,
@@ -223,12 +171,10 @@ impl std::error::Error for RowDenied {}
 #[derive(Debug)]
 pub struct Access {
     who: Who,
-    /// Root-level capability per subject.
-    root: Vec<(Subject, Capability)>,
-    /// Only overwrites that name this caller's principal or one of its roles.
-    nodes: BTreeMap<ResourceRef, Vec<(Subject, Capability)>>,
-    /// Index of `@everyone` in the caller's sorted role list.
-    everyone: usize,
+    /// Union of the Root-level capabilities of this caller's subjects.
+    root: Capability,
+    /// Union, per row, of the grants naming this caller's principal or roles.
+    nodes: BTreeMap<ResourceRef, Capability>,
     /// Every operation on every row is allowed; nothing else is consulted.
     unrestricted: bool,
     /// Equal for two callers whose `allows` answers agree on every scope and
@@ -237,40 +183,36 @@ pub struct Access {
 }
 
 impl Access {
-    /// The only constructor for a real caller. `root` and `overwrites` may
+    /// The only constructor for a real caller. `root` and `grants` may
     /// name other subjects; they are dropped here.
     pub fn compile(
         who: Who,
         root: impl IntoIterator<Item = (SubjectRef, Capability)>,
-        overwrites: impl IntoIterator<Item = (ResourceRef, SubjectRef, Capability)>,
+        grants: impl IntoIterator<Item = (ResourceRef, SubjectRef, Capability)>,
     ) -> Arc<Self> {
-        let mut roles: Vec<RoleKey> = who.roles.to_vec();
-        roles.push(RoleKey::everyone());
-        roles.sort_unstable();
-        roles.dedup();
-        let subject = |named: &SubjectRef| match named {
-            SubjectRef::Principal(p) => (*p == who.principal).then_some(Subject::Principal),
-            SubjectRef::Role(r) => roles.binary_search(r).ok().map(Subject::Role),
+        let everyone = RoleKey::everyone();
+        let holds = |named: &SubjectRef| match named {
+            SubjectRef::Principal(p) => *p == who.principal,
+            SubjectRef::Role(r) => *r == everyone || who.roles.contains(r),
         };
-        let root = root
-            .into_iter()
-            .filter_map(|(named, cap)| Some((subject(&named)?, cap)))
-            .collect();
-        let mut nodes = BTreeMap::<_, Vec<_>>::new();
-        for (node, named, cap) in overwrites {
-            if let Some(s) = subject(&named) {
-                nodes.entry(node).or_default().push((s, cap));
+        let mut caller_root = Capability::default();
+        for (named, cap) in root {
+            if holds(&named) {
+                caller_root.merge(&cap);
             }
         }
-        let everyone = roles
-            .binary_search(&RoleKey::everyone())
-            .unwrap_or_default();
-        let fingerprint = fingerprint(&(&root, &nodes, everyone));
+        let mut nodes = BTreeMap::<_, Capability>::new();
+        for (node, named, cap) in grants {
+            if holds(&named) {
+                nodes.entry(node).or_default().merge(&cap);
+            }
+        }
+        nodes.retain(|_, cap| !cap.allow.is_empty());
+        let fingerprint = fingerprint(&(&caller_root, &nodes));
         Arc::new(Self {
             who,
-            root,
+            root: caller_root,
             nodes,
-            everyone,
             unrestricted: false,
             fingerprint,
         })
@@ -283,9 +225,8 @@ impl Access {
     pub fn unrestricted(who: Who) -> Arc<Self> {
         Arc::new(Self {
             who,
-            root: Vec::new(),
+            root: Capability::default(),
             nodes: BTreeMap::new(),
-            everyone: 0,
             unrestricted: true,
             fingerprint: fingerprint(&"unrestricted"),
         })
@@ -312,10 +253,9 @@ impl Access {
 
     /// Is there any content on which this caller could be allowed `scope`?
     ///
-    /// The nearest level holding any verdict for `scope` decides a path on its
-    /// own, so checking Root alone and each overwritten node alone is exact.
-    /// A row of an unprotected type has only Root above it, so overwrites
-    /// cannot grant it.
+    /// Access is a union, so Root or a single granted node decides alone.
+    /// A row of an unprotected type has only Root above it, so grants
+    /// cannot reach it.
     #[must_use]
     pub fn may_attempt(&self, scope: EntityScope) -> bool {
         self.may_attempt_in(
@@ -332,34 +272,19 @@ impl Access {
         protected: bool,
     ) -> bool {
         self.unrestricted
-            || self.path_allows(catalog, scope, &[])
-            || (protected
-                && self
-                    .nodes
-                    .keys()
-                    .any(|node| self.path_allows(catalog, scope, std::slice::from_ref(node))))
+            || self.root.allows_in(catalog, scope)
+            || (protected && self.nodes.values().any(|cap| cap.allows_in(catalog, scope)))
     }
 
     /// Does this caller read every row of `entity_type`, whatever its
-    /// ancestry? True when Root allows the read and no overwrite this caller
-    /// is subject to ends denied: a node level with no verdict keeps the
-    /// state, and one with a verdict ends on its last, so a node that leaves
-    /// an allowed read allowed does so on every path through it.
+    /// ancestry? Grants only add, so Root decides.
     #[must_use]
     pub fn reads_every_row(&self, entity_type: &'static str) -> bool {
-        if self.unrestricted {
-            return true;
-        }
-        let catalog = PermissionCatalog::registered();
-        let scope = EntityScope {
-            entity_type,
-            action: EntityAction::Read,
-        };
-        self.path_allows(catalog, scope, &[])
-            && self
-                .nodes
-                .keys()
-                .all(|node| self.path_allows(catalog, scope, std::slice::from_ref(node)))
+        self.unrestricted
+            || self.root.allows(EntityScope {
+                entity_type,
+                action: EntityAction::Read,
+            })
     }
 
     /// The row decision. Read needs any path to allow; write and delete need every path.
@@ -374,61 +299,24 @@ impl Access {
         scope: EntityScope,
         content: &Content,
     ) -> bool {
-        if self.unrestricted {
+        if self.unrestricted || self.root.allows_in(catalog, scope) {
             return true;
         }
         let paths = match content {
             Content::Under(paths) if !paths.is_empty() => paths,
-            _ => return self.path_allows(catalog, scope, &[]),
+            _ => return false,
         };
-        let mut each = paths.iter().map(|p| self.path_allows(catalog, scope, p));
+        let path_allows = |path: &AncestryPath| {
+            path.iter().any(|node| {
+                self.nodes
+                    .get(node)
+                    .is_some_and(|cap| cap.allows_in(catalog, scope))
+            })
+        };
         match scope.action {
-            EntityAction::Read => each.any(|allowed| allowed),
-            EntityAction::Write | EntityAction::Delete => each.all(|allowed| allowed),
+            EntityAction::Read => paths.iter().any(path_allows),
+            EntityAction::Write | EntityAction::Delete => paths.iter().all(path_allows),
         }
-    }
-
-    /// Discord order. Start denied; walk Root, then the path farthest node
-    /// first. At each level apply the `@everyone` verdict, then the OR of the
-    /// caller's role verdicts (any deny clears, then any allow sets), then the
-    /// user verdict. The nearest level with a verdict therefore wins.
-    fn path_allows(
-        &self,
-        catalog: &PermissionCatalog,
-        scope: EntityScope,
-        path: &[ResourceRef],
-    ) -> bool {
-        let levels = std::iter::once(&self.root)
-            .chain(path.iter().rev().filter_map(|node| self.nodes.get(node)));
-        let mut allowed = false;
-        for level in levels {
-            let verdict = |want: fn(Subject, usize) -> bool| {
-                let mut seen = (false, false);
-                for (subject, cap) in level {
-                    if want(*subject, self.everyone) {
-                        match cap.verdict_in(catalog, scope) {
-                            Verdict::Allow => seen.1 = true,
-                            Verdict::Deny => seen.0 = true,
-                            Verdict::Unset => {}
-                        }
-                    }
-                }
-                seen
-            };
-            for (deny, allow) in [
-                verdict(|s, everyone| s == Subject::Role(everyone)),
-                verdict(|s, everyone| matches!(s, Subject::Role(i) if i != everyone)),
-                verdict(|s, _| s == Subject::Principal),
-            ] {
-                if deny {
-                    allowed = false;
-                }
-                if allow {
-                    allowed = true;
-                }
-            }
-        }
-        allowed
     }
 }
 
@@ -455,8 +343,8 @@ pub struct ProtectionRegistration {
 }
 inventory::collect!(ProtectionRegistration);
 
-/// Without a registered row model every type may sit under an overwrite, so
-/// overwrites are never ignored by mistake.
+/// Without a registered row model every type may sit under a grant, so
+/// grants are never ignored by mistake.
 fn is_protected(entity_type: &str) -> bool {
     inventory::iter::<ProtectionRegistration>
         .into_iter()

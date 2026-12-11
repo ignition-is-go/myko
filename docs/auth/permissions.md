@@ -167,18 +167,18 @@ registered as WebSocket or MCP commands.
 ## Administer permissions
 
 The canonical model contains principals, roles, role bindings, overrides,
-row-level overwrites, and email rules. Principals match verified issuer,
+row-level grants, and email rules. Principals match verified issuer,
 subject, and user/service/agent kind. Bind roles to a principal. Permission
 records belong to their authority; role and grantee references do not introduce
 ownership or permission inheritance. Rules hold a generated scope such as
-`Project:write` and an `Allow` or `Deny` effect.
+`Project:write` and an `Allow` effect.
 
-For one entity scope, principal overrides take precedence over role rules. Deny
-wins ties among roles. If the scope is unset, normal entity relationship
-inheritance applies. Thus `Project:write` can grant `Camera:write`, while an
-explicit camera rule overrides inheritance. These are operation permissions.
-They decide which operations a caller may run, not which project's rows those
-operations reach. [Row access](#row-access) narrows them per row.
+Access is allow-only. A caller may use a scope when `@everyone`, a role they
+hold, or an override on their principal allows it. Normal entity relationship
+inheritance applies, so `Project:write` also grants `Camera:write`. Nothing
+denies: the `Deny` effect is deprecated, and stored `Deny` rules and overrides
+have no effect. These are type-level permissions. They apply to every row of
+the type. [Row access](#row-access) adds grants on single rows.
 
 Groups and memberships are deprecated and do nothing. A role bound to a group,
 and an override granted to a group, affect no operation and no row. The records
@@ -188,7 +188,7 @@ still validate and persist so that existing data loads.
 
 | Change | Who may make it |
 | --- | --- |
-| Principals, roles, ordinary bindings, overrides, overwrites, email rules | A caller holding that entity's write or delete grant, or a superadmin |
+| Principals, roles, ordinary bindings, overrides, grants, email rules | A caller holding that entity's write or delete grant, or a superadmin |
 | Binding or unbinding `superadmin`, directly or through an email rule | A superadmin only |
 | The configured superadmin email | The host, through configuration |
 | Any change while no superadmin can sign in | The host, through `recover` |
@@ -205,9 +205,11 @@ disabled, deleted, or given rules. A caller holds it through a binding, an email
 rule, or the configured superadmin email.
 
 A superadmin passes every operation check and every row check. Overrides,
-`@everyone`, overwrites, `row_rule`, and credential token scopes do not apply to
-them. Their row access is unrestricted, so all superadmins share the unfiltered
-query graphs. Delegated identities get nothing, superadmin included. Direct
+`@everyone`, grants, and `row_rule` do not apply to them. Their row access is
+unrestricted, so all superadmins share the unfiltered query graphs.
+Credential token scopes still apply: under `CredentialScopeMode::TokenScopes`,
+a superadmin's down-scoped token gets only the scopes it names, and its rows
+are then checked like anyone else's. Delegated identities get nothing, superadmin included. Direct
 client events on permission entities stay refused for everyone.
 
 Ordinary edits must leave at least one enabled principal bound to `superadmin`,
@@ -242,7 +244,7 @@ policy revision, so open sessions recompile their access. A rule that grants
 
 Use `UpsertPermissionPrincipal`, `UpsertPermissionRole`,
 `UpsertPermissionRoleBinding`, `UpsertPermissionOverride`,
-`SetPermissionOverwrite`, and `SetPermissionRoleRule`. Each has a matching
+`SetPermissionGrant`, and `SetPermissionRoleRule`. Each has a matching
 `RemovePermission…` command. Every command takes `expected_revision` and `reason`,
 plus its row or ID. The default Leptos editors supply an audit description
 automatically without asking users to type one. `ApplyPermissionChanges` accepts a
@@ -262,18 +264,32 @@ session before its response is sent. Reconnect and inspect the revision and chan
 ## Row access
 
 Operation permissions decide whether a caller may run `GetAllScenes`. Row
-access decides which scene rows that query returns. A protected row needs both:
-the operation grant and a row decision. A caller's query filter never
-establishes access; the server derives every row's position from stored data.
+access decides which scene rows that query returns. A caller's query filter
+never establishes access; the server derives every row's position from stored
+data.
 
 ### The model
 
-Row access follows Discord's channel permissions. Roles carry permissions at
-Root, the top of the tree. An overwrite attaches allows and denies for one
-role, or for one user, to a single row. Every row below that row inherits the
-overwrite. Each caller also holds the built-in `@everyone` role.
+- Type-level grants live on roles. A role that allows `Project:read` reads
+  every project.
+- `securable` types add row-level grants. A grant allows scopes to one role,
+  or to one principal, on one row and every row beneath it.
+- A caller's access is the union of both: the type-level allows of
+  `@everyone` and their roles, plus every grant naming `@everyone`, one of
+  their roles, or them, on the row or any securable row above it.
+- Everything else is denied. There are no deny rules.
+- A [superadmin](#superadmin) bypasses all of this.
 
-Declare which rows can carry overwrites, and how rows reach them, on the item:
+Every signed-in caller holds the built-in `@everyone` role, including one with
+no principal record and no matching email rule. Delegated identities hold
+nothing. A grant to `@everyone` needs a role record with that id.
+
+A grant also admits the operation on its type: a caller whose only access to
+projects is a grant on project `a` may run `GetAllProjects`, and gets project
+`a` back. Every read is filtered and every write is checked row by row, so the
+grant reaches nothing else.
+
+Declare which rows can carry grants, and how rows reach them, on the item:
 
 ```rust
 #[myko_item(securable)]
@@ -299,7 +315,7 @@ pub struct ProjectSource {
 }
 ```
 
-- `#[myko_item(securable)]` lets overwrites attach to rows of the type.
+- `#[myko_item(securable)]` lets grants attach to rows of the type.
 - `#[belongs_to(Parent)]` places a row under its parent. Rows of a type with a
   securable type above it are protected. Rows of other types are checked
   against Root only.
@@ -307,34 +323,37 @@ pub struct ProjectSource {
   a join table. Each `ProjectSource` row puts its source under its project, so
   a source listed by two projects sits on two paths.
 - `#[myko_item(row_rule = f)]`, with `fn f(&Self, EntityAction, &Who) -> bool`,
-  runs after the overwrites. It can only turn an allow into a deny.
+  runs after the grants. It can only narrow: it turns an allow into a deny.
 
-With `myko-permissions`, edit overwrites with `SetPermissionOverwrite`,
-`RemovePermissionOverwrite`, or `ApplyPermissionOverwriteChanges` for an
+With `myko-permissions`, edit grants with `SetPermissionGrant`,
+`RemovePermissionGrant`, or `ApplyPermissionGrantChanges` for an
 atomic batch. They take `expected_revision` and `reason` like the other
 permission commands. A custom `Authorizer` supplies access through
 `Authorizer::row_access`; returning `None` leaves every row readable once the
 operation is authorized.
 
-### Resolution order
+### How one decision is made
 
-For one action on one row, each path from the row up to Root is resolved on
-its own:
+For one action on one row:
 
-1. Start denied.
-2. Apply Root, then each securable row on the path, farthest first.
-3. At each level, apply the `@everyone` verdict, then the caller's role
-   verdicts (any deny clears, then any allow sets), then the caller's own
-   user verdict.
-4. A level with no verdict for the action keeps the state. Type inheritance
-   applies within a level: `Project:read` answers `Scene:read` unless
-   `Scene:read` is named there.
+1. If the caller's type-level allows cover the action, it is allowed.
+   Type inheritance applies: `Project:read` covers `Scene:read`.
+2. Otherwise, each path from the row up through its securable ancestors is
+   checked. A path allows the action when a grant on any row along it does.
+3. Reading needs any one path to allow. Writing or deleting needs every path,
+   so editing a source two projects list needs write on both projects. A
+   write that moves a row needs write on its old and its new place.
+4. A `row_rule` then narrows the result.
 
-The nearest level with a verdict therefore wins, and a user overwrite beats
-every role at its level. Reading a row needs any one path to allow it. Writing
-or deleting it needs every path to allow it, so editing a shared source needs
-edit access to every project that lists it. A `row_rule` then narrows the
-result. A [superadmin](#superadmin) skips all of this.
+#### Example
+
+A studio shares project `a` with a client firm, Acme. An email rule maps
+`@acme.example` to the role `acme`, which has no type-level project access.
+A grant on project `a` allows `acme` to read and write it. Acme's people then
+see project `a` and every scene in it, and no other project. Studio staff hold
+a role with type-level `Project:read` and see every project. A source listed
+by both `a` and another project can be read by Acme, but not edited until Acme
+also has write on the other project.
 
 ### Reads
 
@@ -386,7 +405,7 @@ the call.
   and rely on the upstream server's checks.
 - `AncestryIndex` derives again in O(n) for the rows under a changed
   ancestor.
-- Deleting a resource does not delete its overwrites. Remove them in the same
+- Deleting a resource does not delete its grants. Remove them in the same
   batch.
 - `#[owns_many]` carries no access. Only `#[belongs_to]` and
   `#[securable_via]` place rows in the tree.
