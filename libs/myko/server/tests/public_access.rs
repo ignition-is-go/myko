@@ -346,13 +346,16 @@ async fn send(socket: &mut Socket, value: Value, binary: bool) -> TestResult {
     Ok(())
 }
 async fn receive(socket: &mut Socket) -> TestResult<Value> {
-    let frame = timeout(Duration::from_secs(3), socket.next())
-        .await?
-        .ok_or("closed")??;
-    match frame {
-        Message::Text(text) => Ok(serde_json::from_str(&text)?),
-        Message::Binary(bytes) => Ok(ciborium::de::from_reader(bytes.as_ref())?),
-        _ => Err("expected data response".into()),
+    loop {
+        let frame = timeout(Duration::from_secs(3), socket.next())
+            .await?
+            .ok_or("closed")??;
+        return match frame {
+            Message::Text(text) => Ok(serde_json::from_str(&text)?),
+            Message::Binary(bytes) => Ok(ciborium::de::from_reader(bytes.as_ref())?),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => Err("expected data response".into()),
+        };
     }
 }
 #[tokio::test]
