@@ -189,6 +189,36 @@ pub enum Content {
     Under(Arc<[AncestryPath]>),
 }
 
+/// Which side of a write the policy refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowSide {
+    /// The row as it is stored now.
+    Stored,
+    /// The row as the write would leave it.
+    Destination,
+}
+
+/// A row-level write the caller's access does not allow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowDenied {
+    pub entity_type: &'static str,
+    pub id: Arc<str>,
+    pub action: EntityAction,
+    pub side: RowSide,
+}
+
+impl fmt::Display for RowDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} on {} {} denied ({:?})",
+            self.action, self.entity_type, self.id, self.side
+        )
+    }
+}
+
+impl std::error::Error for RowDenied {}
+
 /// Who x Capability, pre-joined for one caller. Immutable.
 #[derive(Debug)]
 pub struct Access {
