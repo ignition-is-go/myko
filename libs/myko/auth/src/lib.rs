@@ -86,7 +86,7 @@
 mod access;
 pub use access::{
     Access, AccessPolicy, AncestryPath, AuthenticatedAccess, Capability, CapabilityError, Content,
-    ProtectionRegistration, ResourceRef, RoleKey, SubjectRef, Verdict, Who,
+    ProtectionRegistration, ResourceRef, RoleKey, SubjectRef, Verdict, Who, fingerprint,
 };
 pub mod client_events;
 pub mod identity;
@@ -312,6 +312,12 @@ pub trait Authorizer: Send + Sync + 'static {
     /// returning `false` receives `Value::Null` as `proposed`.
     fn inspects_proposed_events(&self) -> bool {
         true
+    }
+    /// Row-level read access for this caller, or `None` when this authorizer
+    /// does not restrict rows. `None` is the default and keeps every row
+    /// readable once the operation is authorized.
+    fn row_access(&self, _identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        None
     }
 }
 
@@ -798,6 +804,14 @@ impl AuthSession {
     #[must_use]
     pub fn inspects_proposed_events(&self) -> bool {
         self.0.authorizer.inspects_proposed_events()
+    }
+
+    /// Row-level access as of the current policy revision; `None` when the
+    /// authorizer does not restrict rows. Read it again after the revision
+    /// moves: a subscription's graph is built from the value read here.
+    #[must_use]
+    pub fn access(&self) -> Option<Arc<Access>> {
+        self.0.authorizer.row_access(self.0.identity.as_ref())
     }
 
     /// Current local authorization policy version, independent of credential validity.

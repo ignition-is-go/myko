@@ -652,6 +652,12 @@ impl ScopePolicy for Permissions {
     fn inspects_proposed_events(&self) -> bool {
         false
     }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        // An anonymous caller holds no role, so it reads no protected row.
+        Some(identity.map_or_else(engine::deny_all, |identity| {
+            AccessPolicy::access(self, identity)
+        }))
+    }
     fn revision(&self) -> u64 {
         self.0
             .storage
@@ -728,6 +734,10 @@ impl Authorizer for AdministrationAuthorizer {
     fn inspects_proposed_events(&self) -> bool {
         // Permission administration decisions never read the proposed item.
         self.application.inspects_proposed_events()
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        // Application rows follow the application's policy.
+        self.application.row_access(identity)
     }
 }
 

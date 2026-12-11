@@ -199,6 +199,9 @@ pub struct Access {
     nodes: BTreeMap<ResourceRef, Vec<(Subject, Capability)>>,
     /// Index of `@everyone` in the caller's sorted role list.
     everyone: usize,
+    /// Equal for two callers whose `allows` answers agree on every scope and
+    /// content: it covers everything `allows` reads except `who`.
+    fingerprint: u128,
 }
 
 impl Access {
@@ -227,14 +230,25 @@ impl Access {
                 nodes.entry(node).or_default().push((s, cap));
             }
         }
+        let everyone = roles
+            .binary_search(&RoleKey::everyone())
+            .unwrap_or_default();
+        let fingerprint = fingerprint(&(&root, &nodes, everyone));
         Arc::new(Self {
-            everyone: roles
-                .binary_search(&RoleKey::everyone())
-                .unwrap_or_default(),
             who,
             root,
             nodes,
+            everyone,
+            fingerprint,
         })
+    }
+
+    /// Identifies the decisions this access makes, independent of who holds
+    /// it. Callers with equal fingerprints may share a row-filtered graph,
+    /// provided nothing else that reads [`Self::who`] is involved.
+    #[must_use]
+    pub const fn fingerprint(&self) -> u128 {
+        self.fingerprint
     }
 
     #[must_use]
@@ -336,6 +350,20 @@ impl Access {
         }
         allowed
     }
+}
+
+/// 128 bits from two independently seeded hashes, so that unrelated access
+/// sharing one graph is not a practical outcome of a collision.
+#[must_use]
+pub fn fingerprint(value: &impl std::hash::Hash) -> u128 {
+    use std::hash::{DefaultHasher, Hasher};
+    let half = |seed: u8| {
+        let mut hasher = DefaultHasher::new();
+        hasher.write_u8(seed);
+        value.hash(&mut hasher);
+        hasher.finish()
+    };
+    (u128::from(half(0)) << 64) | u128::from(half(1))
 }
 
 /// Answers whether an entity type has a securable type at or above it.
