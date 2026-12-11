@@ -182,8 +182,9 @@ For one entity scope, principal overrides take precedence over group overrides,
 which take precedence over role rules. Deny wins ties within a tier. If the scope
 is unset, normal entity relationship inheritance applies. Thus `Project:write`
 can grant `Camera:write`, while an explicit camera rule overrides inheritance.
-These are operation permissions. They do not isolate Project A's rows from
-Project B's rows. A future row policy can use the authorization request context.
+These are operation permissions. They decide which operations a caller may
+run, not which project's rows those operations reach. [Row access](#row-access)
+narrows them per row.
 
 Use `UpsertPermissionPrincipal`, `UpsertPermissionGroup`,
 `UpsertPermissionMembership`, `UpsertPermissionRole`,
@@ -209,6 +210,140 @@ Direct client SET/DEL events and generated deletion commands cannot mutate
 permission entities, even for administrators. Use the protected commands.
 Without live permission mode, a successful edit can invalidate the caller's
 session before its response is sent. Reconnect and inspect the revision and change ID before retrying an edit.
+
+## Row access
+
+Operation permissions decide whether a caller may run `GetAllScenes`. Row
+access decides which scene rows that query returns. A protected row needs both:
+the operation grant and a row decision. A caller's query filter never
+establishes access; the server derives every row's position from stored data.
+
+### The model
+
+Row access follows Discord's channel permissions. Roles carry permissions at
+Root, the top of the tree. An overwrite attaches allows and denies for one
+role, or for one user, to a single row. Every row below that row inherits the
+overwrite. Each caller also holds the built-in `@everyone` role.
+
+Declare which rows can carry overwrites, and how rows reach them, on the item:
+
+```rust
+#[myko_item(securable)]
+pub struct Project { pub name: String }
+
+#[myko_item]
+pub struct Scene {
+    #[belongs_to(Project)]
+    pub project_id: ProjectId,
+    pub name: String,
+}
+
+#[myko_item]
+#[securable_via(ProjectSource, source_id -> project_id)]
+pub struct Source { pub url: String }
+
+#[myko_item]
+pub struct ProjectSource {
+    #[belongs_to(Project)]
+    pub project_id: ProjectId,
+    #[belongs_to(Source)]
+    pub source_id: SourceId,
+}
+```
+
+- `#[myko_item(securable)]` lets overwrites attach to rows of the type.
+- `#[belongs_to(Parent)]` places a row under its parent. Rows of a type with a
+  securable type above it are protected. Rows of other types are checked
+  against Root only.
+- `#[securable_via(Join, child_field -> parent_field)]` adds a parent through
+  a join table. Each `ProjectSource` row puts its source under its project, so
+  a source listed by two projects sits on two paths.
+- `#[myko_item(row_rule = f)]`, with `fn f(&Self, EntityAction, &Who) -> bool`,
+  runs after the overwrites. It can only turn an allow into a deny.
+
+With `myko-permissions`, edit overwrites with `SetPermissionOverwrite`,
+`RemovePermissionOverwrite`, or `ApplyPermissionOverwriteChanges` for an
+atomic batch. They take `expected_revision` and `reason` like the other
+permission commands. A custom `Authorizer` supplies access through
+`Authorizer::row_access`; returning `None` leaves every row readable once the
+operation is authorized.
+
+### Resolution order
+
+For one action on one row, each path from the row up to Root is resolved on
+its own:
+
+1. Start denied.
+2. Apply Root, then each securable row on the path, farthest first.
+3. At each level, apply the `@everyone` verdict, then the caller's role
+   verdicts (any deny clears, then any allow sets), then the caller's own
+   user verdict.
+4. A level with no verdict for the action keeps the state. Type inheritance
+   applies within a level: `Project:read` answers `Scene:read` unless
+   `Scene:read` is named there.
+
+The nearest level with a verdict therefore wins, and a user overwrite beats
+every role at its level. Reading a row needs any one path to allow it. Writing
+or deleting it needs every path to allow it, so editing a shared source needs
+edit access to every project that lists it. A `row_rule` then narrows the
+result.
+
+### Reads
+
+Every request-scoped read is filtered: queries, views, reports, counts,
+windows and their totals, full-text search, and graph reads, over WebSocket
+and MCP. Graph reads see only edges whose row and both endpoints are readable,
+and a traversal does not pass through an unreadable node. Callers whose
+access makes the same decisions share one filtered graph. A caller who can
+read every row of a type shares the unfiltered one.
+
+`ctx.registry()` on a request context is deprecated. The registry holds every
+row, so reads through it bypass row filtering.
+
+### Writes
+
+The write gate checks every write at commit, under the server's access gate:
+custom commands, generated setters and deletes, and client `SET` and `DEL`
+events, including buffered ones, each checked for its own writer. A write
+needs access to the row as stored and to the row as the write leaves it, so
+moving a row into a project the caller cannot edit is refused. A refused write
+persists nothing. A refusal names the reason when the caller can read the
+row. Otherwise it reports the row as not found, so it does not reveal the row.
+
+A command handler that must write on the server's behalf uses
+`ctx.as_system("reason")`. Those writes are not checked. The reason is a
+static string so the call sites are easy to find. Sagas, startup, replication,
+and relationship cascades also write as the system.
+
+### Revocation
+
+With `with_live_permissions()`, a permission edit moves the policy revision.
+Open subscriptions are bound again to the caller's new access without the
+client subscribing again. A query or view sends deletes for rows the caller
+lost and upserts for rows it gained. A window recomputes its page and count,
+and a report recomputes its output. Responses from the earlier binding that
+are still queued are dropped. Each MCP read uses the access at the time of
+the call.
+
+### Known limits
+
+- Worker cascades: a cascade a worker runs on a caller's behalf is not
+  checked by the write gate.
+- Partitioned ancestors can lag: a row whose ancestor lives in another
+  partition is checked against that ancestor as the partition last reported
+  it.
+- Restricted writes to protected types hold the access gate exclusively.
+  They are serialized across the whole server, not per project.
+- Native and gateway paths enforce upstream: their writes enter as trusted
+  and rely on the upstream server's checks.
+- `AncestryIndex` derives again in O(n) for the rows under a changed
+  ancestor.
+- Deleting a resource does not delete its overwrites. Remove them in the same
+  batch.
+- `#[owns_many]` carries no access. Only `#[belongs_to]` and
+  `#[securable_via]` place rows in the tree.
+- Group to role migration is not written. Groups and memberships stay
+  supported but deprecated, and do not take part in row access.
 
 ## Persistence and reactive stores
 
