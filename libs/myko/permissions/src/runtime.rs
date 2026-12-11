@@ -5,8 +5,8 @@ use crate::{
     model::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
         PermissionChange, PermissionChangeMode, PermissionChangeResult, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
-        PermissionRoleBinding,
+        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionPrincipal,
+        PermissionRole, PermissionRoleBinding,
     },
     storage::PermissionStorage,
 };
@@ -18,11 +18,13 @@ use myko::{
     store::StoreRegistry,
 };
 use myko_auth::{
-    AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer, EntityScope, OperationKind,
-    PermissionCatalog, PrincipalKind, ScopeDecision, ScopePolicy, ScopedAuthorizer,
+    Access, AccessPolicy, AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer,
+    EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind, ScopeDecision,
+    ScopePolicy, ScopedAuthorizer,
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -46,6 +48,13 @@ struct Inner {
     state: RwLock<PolicyState>,
     context: Mutex<Option<Arc<MykoServerContext>>>,
     watcher_started: AtomicBool,
+    access: Mutex<AccessMemo>,
+}
+/// Compiled access per principal, valid for one policy revision.
+#[derive(Default)]
+struct AccessMemo {
+    revision: u64,
+    by_principal: HashMap<Principal, Arc<Access>>,
 }
 #[derive(Default)]
 struct PolicyState {
@@ -113,6 +122,7 @@ impl Permissions {
             state: RwLock::new(PolicyState::default()),
             context: Mutex::new(None),
             watcher_started: AtomicBool::new(false),
+            access: Mutex::new(AccessMemo::default()),
         }))
     }
     pub(crate) fn ensure_admin_email(
@@ -367,6 +377,10 @@ impl Permissions {
             project::<PermissionOverride>(
                 &context,
                 document.map_or(&[], |document| &document.overrides),
+            );
+            project::<PermissionOverwrite>(
+                &context,
+                document.map_or(&[], |document| &document.overwrites),
             );
             let authority = context
                 .registry
@@ -641,6 +655,37 @@ impl ScopePolicy for Permissions {
             .storage
             .reactive_revision()
             .unwrap_or_else(|| self.0.state.read().map_or(u64::MAX, |state| state.epoch))
+    }
+}
+
+impl AccessPolicy for Permissions {
+    fn access(&self, identity: &AuthenticatedIdentity) -> Arc<Access> {
+        // Delegated credentials get nothing, as in `SnapshotPolicy`.
+        if !identity.delegation.is_empty() {
+            return engine::deny_all();
+        }
+        // Read the revision before the snapshot so a memo entry is never older than its key.
+        let revision = AccessPolicy::revision(self);
+        let Ok(mut memo) = self.0.access.lock() else {
+            return engine::deny_all();
+        };
+        if memo.revision != revision {
+            memo.revision = revision;
+            memo.by_principal.clear();
+        }
+        if let Some(access) = memo.by_principal.get(&identity.principal) {
+            return access.clone();
+        }
+        let access = match self.snapshot() {
+            Ok(Some(snapshot)) => engine::compile_access(&snapshot.document, identity),
+            Ok(None) | Err(_) => return engine::deny_all(),
+        };
+        memo.by_principal
+            .insert(identity.principal.clone(), access.clone());
+        access
+    }
+    fn revision(&self) -> u64 {
+        ScopePolicy::revision(self)
     }
 }
 

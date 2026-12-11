@@ -40,6 +40,7 @@ pub enum PermissionGrantee {
     Group(PermissionGroupId),
 }
 
+#[allow(deprecated)]
 #[myko::myko_subtype(derive(Default))]
 pub struct PermissionDocument {
     pub principals: Vec<PermissionPrincipal>,
@@ -48,6 +49,9 @@ pub struct PermissionDocument {
     pub roles: Vec<PermissionRole>,
     pub bindings: Vec<PermissionRoleBinding>,
     pub overrides: Vec<PermissionOverride>,
+    /// Absent in documents written before row-level overwrites existed.
+    #[serde(default)]
+    pub overwrites: Vec<PermissionOverwrite>,
 }
 
 mod authority {
@@ -83,10 +87,12 @@ mod principal {
 }
 pub use principal::*;
 
+#[allow(deprecated)]
 mod group {
     use super::{PermissionAuthority, PermissionAuthorityId};
     use myko::prelude::*;
 
+    #[deprecated(note = "roles are the only grouping; bind roles to principals instead")]
     #[myko::myko_item]
     pub struct PermissionGroup {
         #[belongs_to(PermissionAuthority)]
@@ -97,12 +103,14 @@ mod group {
 }
 pub use group::*;
 
+#[allow(deprecated)]
 mod membership {
     use super::{
         PermissionAuthority, PermissionAuthorityId, PermissionGroupId, PermissionPrincipalId,
     };
     use myko::prelude::*;
 
+    #[deprecated(note = "roles are the only grouping; bind roles to principals instead")]
     #[myko::myko_item]
     pub struct PermissionMembership {
         #[belongs_to(PermissionAuthority)]
@@ -156,6 +164,40 @@ mod permission_override {
 }
 pub use permission_override::*;
 
+/// A securable row an overwrite is attached to, as stored.
+#[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
+pub struct PermissionResource {
+    pub entity_type: String,
+    pub id: String,
+}
+
+#[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
+pub enum PermissionOverwriteSubject {
+    Role(PermissionRoleId),
+    Principal(PermissionPrincipalId),
+}
+
+mod overwrite {
+    use super::{
+        PermissionAuthority, PermissionAuthorityId, PermissionOverwriteSubject, PermissionResource,
+    };
+    use myko::prelude::*;
+
+    /// Allowed and denied scopes on one securable row for one subject. At
+    /// most one per (resource, subject).
+    #[myko::myko_item]
+    pub struct PermissionOverwrite {
+        #[belongs_to(PermissionAuthority)]
+        pub authority_id: PermissionAuthorityId,
+        pub resource: PermissionResource,
+        pub subject: PermissionOverwriteSubject,
+        pub allow: Vec<String>,
+        pub deny: Vec<String>,
+    }
+}
+pub use overwrite::*;
+
+#[allow(deprecated)]
 #[myko::myko_subtype]
 pub enum PermissionChange {
     UpsertPrincipal(PermissionPrincipal),
@@ -170,6 +212,8 @@ pub enum PermissionChange {
     DeleteRoleBinding(PermissionRoleBindingId),
     UpsertOverride(PermissionOverride),
     DeleteOverride(PermissionOverrideId),
+    UpsertOverwrite(PermissionOverwrite),
+    DeleteOverwrite(PermissionOverwriteId),
 }
 
 #[myko::myko_subtype(derive(Eq))]

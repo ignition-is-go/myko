@@ -1,12 +1,14 @@
 use std::{
     collections::BTreeSet,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use myko::{common::with_id::WithId, item::Eventable};
 use myko_auth::{
-    AuthenticatedIdentity, EntityAction, EntityScope, PermissionCatalog, Principal, PrincipalKind,
-    ScopeDecision,
+    Access, AuthenticatedIdentity, Capability, CapabilityError, EntityAction, EntityScope,
+    PermissionCatalog, Principal, PrincipalKind, ResourceRef, RoleKey, ScopeDecision, SubjectRef,
+    Who,
 };
 
 use crate::{
@@ -15,8 +17,9 @@ use crate::{
     model::{
         AUTHORITY_ID, PermissionAuthority, PermissionAuthorityId, PermissionChange,
         PermissionDocument, PermissionEffect, PermissionGrantee, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionPrincipalKind,
-        PermissionRole, PermissionRoleBinding, PermissionRule,
+        PermissionMembership, PermissionOverride, PermissionOverwrite, PermissionOverwriteSubject,
+        PermissionPrincipal, PermissionPrincipalKind, PermissionRole, PermissionRoleBinding,
+        PermissionRule,
     },
 };
 
@@ -57,8 +60,12 @@ fn authority(value: &PermissionAuthorityId) -> PermissionResult<()> {
 }
 
 fn rule(value: &PermissionRule, require_known_scopes: bool) -> PermissionResult<()> {
-    text(&value.scope, "permission scope")?;
-    let Some((entity, action)) = value.scope.rsplit_once(':') else {
+    scope_name(&value.scope, require_known_scopes)
+}
+
+fn scope_name(value: &str, require_known_scopes: bool) -> PermissionResult<()> {
+    text(value, "permission scope")?;
+    let Some((entity, action)) = value.rsplit_once(':') else {
         return Err(invalid("scope must have an entity and action"));
     };
     if entity.is_empty()
@@ -70,12 +77,9 @@ fn rule(value: &PermissionRule, require_known_scopes: bool) -> PermissionResult<
     if require_known_scopes
         && !PermissionCatalog::registered()
             .scopes()
-            .any(|scope| scope.to_string() == value.scope)
+            .any(|scope| scope.to_string() == value)
     {
-        return Err(invalid(format!(
-            "unknown permission scope: {}",
-            value.scope
-        )));
+        return Err(invalid(format!("unknown permission scope: {value}")));
     }
     Ok(())
 }
@@ -131,6 +135,7 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
         document.roles.len(),
         document.bindings.len(),
         document.overrides.len(),
+        document.overwrites.len(),
     ]
     .into_iter()
     .chain(document.roles.iter().map(|role| role.rules.len()))
@@ -146,6 +151,7 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
     let roles = ids(&document.roles, "role ID")?;
     ids(&document.bindings, "role binding ID")?;
     ids(&document.overrides, "override ID")?;
+    ids(&document.overwrites, "overwrite ID")?;
 
     validate_named_records(document, require_known_scopes)?;
     let mut memberships = BTreeSet::new();
@@ -186,6 +192,40 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
             &permission_override.rule.scope,
         )) {
             return Err(invalid("duplicate grantee and scope override"));
+        }
+    }
+    validate_overwrites(document, &principals, &roles, require_known_scopes)
+}
+
+fn validate_overwrites(
+    document: &PermissionDocument,
+    principals: &BTreeSet<String>,
+    roles: &BTreeSet<String>,
+    require_known_scopes: bool,
+) -> PermissionResult<()> {
+    let mut keys = BTreeSet::new();
+    for overwrite in &document.overwrites {
+        authority(&overwrite.authority_id)?;
+        text(&overwrite.resource.entity_type, "overwrite resource type")?;
+        text(&overwrite.resource.id, "overwrite resource ID")?;
+        let subject_exists = match &overwrite.subject {
+            PermissionOverwriteSubject::Role(id) => roles.contains(id.as_ref()),
+            PermissionOverwriteSubject::Principal(id) => principals.contains(id.as_ref()),
+        };
+        if !subject_exists {
+            return Err(invalid("permission overwrite references a missing subject"));
+        }
+        if !keys.insert((&overwrite.resource, &overwrite.subject)) {
+            return Err(invalid("duplicate resource and subject overwrite"));
+        }
+        let mut seen = BTreeSet::new();
+        for scope in overwrite.allow.iter().chain(&overwrite.deny) {
+            scope_name(scope, require_known_scopes)?;
+            if !seen.insert(scope) {
+                return Err(invalid(format!(
+                    "overwrite names scope {scope} more than once"
+                )));
+            }
         }
     }
     Ok(())
@@ -232,6 +272,8 @@ pub fn apply_changes(
             PermissionChange::DeleteOverride(id) => {
                 remove(&mut document.overrides, id.as_ref());
             }
+            PermissionChange::UpsertOverwrite(value) => upsert(&mut document.overwrites, value),
+            PermissionChange::DeleteOverwrite(id) => remove(&mut document.overwrites, id.as_ref()),
         }
     }
     Ok(())
@@ -264,18 +306,163 @@ pub fn explicit_decision_sources(
     (decision, sources)
 }
 
+fn find_principal<'a>(
+    document: &'a PermissionDocument,
+    identity: &AuthenticatedIdentity,
+) -> Option<&'a PermissionPrincipal> {
+    document.principals.iter().find(|principal| {
+        principal.issuer == identity.principal.issuer
+            && principal.subject == identity.principal.subject
+            && principal.enabled
+            && kind_matches(principal.kind, &identity.principal.kind)
+    })
+}
+
+/// One caller's row access: enabled roles bound directly to the principal,
+/// role rules and principal overrides at Root, and overwrites on rows.
+///
+/// Group bindings and group overrides are not consulted. An unknown, disabled
+/// or kind-mismatched principal compiles to an Access that allows nothing.
+pub fn compile_access(
+    document: &PermissionDocument,
+    identity: &AuthenticatedIdentity,
+) -> Arc<Access> {
+    let Some(principal) = find_principal(document, identity) else {
+        return deny_all();
+    };
+    compile_principal(document, principal).unwrap_or_else(|_| deny_all())
+}
+
+pub fn deny_all() -> Arc<Access> {
+    Access::compile(
+        Who {
+            principal: Arc::from(""),
+            roles: Arc::from([]),
+        },
+        [],
+        [],
+    )
+}
+
+fn compile_principal(
+    document: &PermissionDocument,
+    principal: &PermissionPrincipal,
+) -> Result<Arc<Access>, CapabilityError> {
+    let catalog = PermissionCatalog::registered();
+    let grantee = PermissionGrantee::Principal(principal.id.clone());
+    let enabled = document.roles.iter().filter(|role| role.enabled);
+    let roles = enabled
+        .clone()
+        .filter(|role| {
+            document
+                .bindings
+                .iter()
+                .any(|binding| binding.role_id == role.id && binding.grantee == grantee)
+        })
+        .map(|role| RoleKey(Arc::from(role.id.as_ref())))
+        .collect();
+    let mut root = Vec::new();
+    for role in enabled {
+        let role_rules = role
+            .rules
+            .iter()
+            .map(|rule| (rule.effect, rule.scope.as_str()));
+        root.push((
+            SubjectRef::Role(RoleKey(Arc::from(role.id.as_ref()))),
+            capability(catalog, role_rules)?,
+        ));
+    }
+    let overrides = document
+        .overrides
+        .iter()
+        .filter(|entry| entry.grantee == grantee)
+        .map(|entry| (entry.rule.effect, entry.rule.scope.as_str()));
+    let principal_key: Arc<str> = Arc::from(principal.id.as_ref());
+    root.push((
+        SubjectRef::Principal(principal_key.clone()),
+        capability(catalog, overrides)?,
+    ));
+    let mut overwrites = Vec::new();
+    for overwrite in &document.overwrites {
+        // A type no catalog entry names cannot be asked about, so dropping it is exact.
+        let Some(resource) =
+            catalog.entity_scope(&overwrite.resource.entity_type, EntityAction::Read)
+        else {
+            continue;
+        };
+        let subject = match &overwrite.subject {
+            PermissionOverwriteSubject::Role(id) => {
+                SubjectRef::Role(RoleKey(Arc::from(id.as_ref())))
+            }
+            PermissionOverwriteSubject::Principal(id) => {
+                SubjectRef::Principal(Arc::from(id.as_ref()))
+            }
+        };
+        let scopes = overwrite
+            .allow
+            .iter()
+            .map(|scope| (PermissionEffect::Allow, scope.as_str()))
+            .chain(
+                overwrite
+                    .deny
+                    .iter()
+                    .map(|scope| (PermissionEffect::Deny, scope.as_str())),
+            );
+        overwrites.push((
+            ResourceRef {
+                entity_type: resource.entity_type,
+                id: Arc::from(overwrite.resource.id.as_str()),
+            },
+            subject,
+            capability(catalog, scopes)?,
+        ));
+    }
+    Ok(Access::compile(
+        Who {
+            principal: principal_key,
+            roles,
+        },
+        root,
+        overwrites,
+    ))
+}
+
+/// Unknown scopes are dropped: no request can name them.
+fn capability<'a>(
+    catalog: &PermissionCatalog,
+    rules: impl Iterator<Item = (PermissionEffect, &'a str)>,
+) -> Result<Capability, CapabilityError> {
+    let (mut allow, mut deny) = (Vec::new(), Vec::new());
+    for (effect, name) in rules {
+        let Some(scope) = parse_scope(catalog, name) else {
+            continue;
+        };
+        match effect {
+            PermissionEffect::Allow => allow.push(scope),
+            PermissionEffect::Deny => deny.push(scope),
+        }
+    }
+    Capability::new(allow, deny)
+}
+
+fn parse_scope(catalog: &PermissionCatalog, name: &str) -> Option<EntityScope> {
+    let (entity_type, action) = name.rsplit_once(':')?;
+    let action = match action {
+        "read" => EntityAction::Read,
+        "write" => EntityAction::Write,
+        "delete" => EntityAction::Delete,
+        _ => return None,
+    };
+    catalog.entity_scope(entity_type, action)
+}
+
 fn resolve_explicit(
     document: &PermissionDocument,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
     mut sources: Option<&mut Vec<PermissionRuleSource>>,
 ) -> ScopeDecision {
-    let Some(principal) = document.principals.iter().find(|principal| {
-        principal.issuer == identity.principal.issuer
-            && principal.subject == identity.principal.subject
-            && principal.enabled
-            && kind_matches(principal.kind, &identity.principal.kind)
-    }) else {
+    let Some(principal) = find_principal(document, identity) else {
         return ScopeDecision::Deny;
     };
     let scope_name = scope.to_string();
@@ -363,7 +550,7 @@ fn combine_with_sources<T>(
     }
 }
 
-pub const fn protected_entities() -> [&'static str; 7] {
+pub const fn protected_entities() -> [&'static str; 8] {
     [
         PermissionAuthority::ENTITY_NAME_STATIC,
         PermissionPrincipal::ENTITY_NAME_STATIC,
@@ -372,6 +559,7 @@ pub const fn protected_entities() -> [&'static str; 7] {
         PermissionRole::ENTITY_NAME_STATIC,
         PermissionRoleBinding::ENTITY_NAME_STATIC,
         PermissionOverride::ENTITY_NAME_STATIC,
+        PermissionOverwrite::ENTITY_NAME_STATIC,
     ]
 }
 
@@ -466,6 +654,13 @@ pub const fn required_scope(change: &PermissionChange) -> EntityScope {
         PermissionChange::DeleteOverride(_) => {
             (PermissionOverride::ENTITY_NAME_STATIC, EntityAction::Delete)
         }
+        PermissionChange::UpsertOverwrite(_) => {
+            (PermissionOverwrite::ENTITY_NAME_STATIC, EntityAction::Write)
+        }
+        PermissionChange::DeleteOverwrite(_) => (
+            PermissionOverwrite::ENTITY_NAME_STATIC,
+            EntityAction::Delete,
+        ),
     };
     EntityScope {
         entity_type,

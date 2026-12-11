@@ -85,8 +85,8 @@
 //! ```
 mod access;
 pub use access::{
-    Access, AncestryPath, AuthenticatedAccess, Capability, CapabilityError, Content, ResourceRef,
-    RoleKey, SubjectRef, Verdict, Who,
+    Access, AccessPolicy, AncestryPath, AuthenticatedAccess, Capability, CapabilityError, Content,
+    ResourceRef, RoleKey, SubjectRef, Verdict, Who,
 };
 pub mod client_events;
 pub mod identity;
@@ -116,7 +116,7 @@ use serde_json::Value;
 pub use service_clients::ServiceClients;
 pub use timeouts::Timeouts;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum PrincipalKind {
     User,
     Service,
@@ -124,7 +124,7 @@ pub enum PrincipalKind {
 }
 
 /// Stable identity is the issuer and subject together, never the socket ID.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct Principal {
     pub issuer: String,
     pub subject: String,

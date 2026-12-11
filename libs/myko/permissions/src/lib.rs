@@ -7,36 +7,45 @@ pub use admin::{AdminEmail, PermissionAuthenticator};
 mod provider;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use provider::PermissionAuthProviderBuilder;
+// Group and Membership stay supported until stored data migrates to roles.
+#[allow(deprecated)]
 mod commands;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[allow(deprecated)]
 mod engine;
 pub mod error;
+#[allow(deprecated)]
 pub mod inspection;
 pub mod model;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[allow(deprecated)]
 mod operator;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[allow(deprecated)]
 mod runtime;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[allow(deprecated)]
 pub mod storage;
 pub use inspection::*;
 
 pub use commands::{
     ApplyPermissionChanges, ApplyPermissionChangesArgs, RemovePermissionGroup,
     RemovePermissionGroupArgs, RemovePermissionMembership, RemovePermissionMembershipArgs,
-    RemovePermissionOverride, RemovePermissionOverrideArgs, RemovePermissionPrincipal,
-    RemovePermissionPrincipalArgs, RemovePermissionRole, RemovePermissionRoleArgs,
-    RemovePermissionRoleBinding, RemovePermissionRoleBindingArgs, UpsertPermissionGroup,
-    UpsertPermissionGroupArgs, UpsertPermissionMembership, UpsertPermissionMembershipArgs,
-    UpsertPermissionOverride, UpsertPermissionOverrideArgs, UpsertPermissionPrincipal,
-    UpsertPermissionPrincipalArgs, UpsertPermissionRole, UpsertPermissionRoleArgs,
-    UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
+    RemovePermissionOverride, RemovePermissionOverrideArgs, RemovePermissionOverwrite,
+    RemovePermissionOverwriteArgs, RemovePermissionPrincipal, RemovePermissionPrincipalArgs,
+    RemovePermissionRole, RemovePermissionRoleArgs, RemovePermissionRoleBinding,
+    RemovePermissionRoleBindingArgs, SetPermissionOverwrite, SetPermissionOverwriteArgs,
+    UpsertPermissionGroup, UpsertPermissionGroupArgs, UpsertPermissionMembership,
+    UpsertPermissionMembershipArgs, UpsertPermissionOverride, UpsertPermissionOverrideArgs,
+    UpsertPermissionPrincipal, UpsertPermissionPrincipalArgs, UpsertPermissionRole,
+    UpsertPermissionRoleArgs, UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
 };
 pub use error::{PermissionError, PermissionResult};
 
 /// The entity types that hold persisted permissions. A host keeps them on a
 /// durable persister, or grants are lost at restart.
-pub const ENTITY_TYPES: [&str; 7] = [
+#[allow(deprecated)]
+pub const ENTITY_TYPES: [&str; 8] = [
     <PermissionAuthority as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionPrincipal as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionGroup as myko::item::Eventable>::ENTITY_NAME_STATIC,
@@ -44,6 +53,7 @@ pub const ENTITY_TYPES: [&str; 7] = [
     <PermissionRole as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionRoleBinding as myko::item::Eventable>::ENTITY_NAME_STATIC,
     <PermissionOverride as myko::item::Eventable>::ENTITY_NAME_STATIC,
+    <PermissionOverwrite as myko::item::Eventable>::ENTITY_NAME_STATIC,
 ];
 pub use model::*;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

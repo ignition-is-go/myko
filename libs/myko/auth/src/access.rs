@@ -323,6 +323,23 @@ impl Access {
     }
 }
 
+/// What an application-owned row policy supplies: one compiled [`Access`]
+/// per caller, and a revision that moves whenever any caller's access may have.
+pub trait AccessPolicy: Send + Sync + 'static {
+    /// Must be cheap while `revision()` is unchanged; implementations cache.
+    fn access(&self, identity: &AuthenticatedIdentity) -> Arc<Access>;
+    fn revision(&self) -> u64;
+    /// # Errors
+    /// Returns [`AuthError::Forbidden`] unless the policy recognises the caller's transaction.
+    fn authorize_command_result(
+        &self,
+        _identity: &AuthenticatedIdentity,
+        _transaction: &str,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::Forbidden)
+    }
+}
+
 #[cfg(test)]
 #[path = "access/tests.rs"]
 mod tests;

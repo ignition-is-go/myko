@@ -1,8 +1,8 @@
 use crate::model::{
     PermissionChange, PermissionChangeResult, PermissionGroup, PermissionGroupId,
     PermissionMembership, PermissionMembershipId, PermissionOverride, PermissionOverrideId,
-    PermissionPrincipal, PermissionPrincipalId, PermissionRole, PermissionRoleBinding,
-    PermissionRoleBindingId, PermissionRoleId,
+    PermissionOverwrite, PermissionOverwriteId, PermissionPrincipal, PermissionPrincipalId,
+    PermissionRole, PermissionRoleBinding, PermissionRoleBindingId, PermissionRoleId,
 };
 use myko::command::CommandHandler;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
@@ -98,6 +98,8 @@ permission_command!(UpsertPermissionRoleBinding, PermissionRoleBinding, write, b
 permission_command!(RemovePermissionRoleBinding, PermissionRoleBinding, delete, id: PermissionRoleBindingId, DeleteRoleBinding);
 permission_command!(UpsertPermissionOverride, PermissionOverride, write, permission_override: PermissionOverride, UpsertOverride);
 permission_command!(RemovePermissionOverride, PermissionOverride, delete, id: PermissionOverrideId, DeleteOverride);
+permission_command!(SetPermissionOverwrite, PermissionOverwrite, write, overwrite: PermissionOverwrite, UpsertOverwrite);
+permission_command!(RemovePermissionOverwrite, PermissionOverwrite, delete, id: PermissionOverwriteId, DeleteOverwrite);
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 fn command_error(ctx: &CommandContext, error: impl std::fmt::Display) -> CommandError {

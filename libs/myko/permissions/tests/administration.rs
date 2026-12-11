@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
