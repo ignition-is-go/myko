@@ -129,6 +129,7 @@ const TYPES: [&str; 5] = [
 /// - bob: edits `b`
 /// - dana: edits `a`, reads `b`
 /// - erin: edits `a` and `b`
+/// - admin: edits everything at Root, no overwrites
 fn grants(subject: &str) -> &'static [(&'static str, &'static [EntityAction])] {
     const EDIT: &[EntityAction] = &[
         EntityAction::Read,
@@ -140,6 +141,7 @@ fn grants(subject: &str) -> &'static [(&'static str, &'static [EntityAction])] {
         "bob" => &[("b", EDIT)],
         "dana" => &[("a", EDIT), ("b", READ)],
         "erin" => &[("a", EDIT), ("b", EDIT)],
+        "admin" => &[],
         _ => &[("a", EDIT)],
     }
 }
@@ -211,6 +213,28 @@ impl Authorizer for LivePolicy {
     }
 }
 
+/// `admin` may do everything everywhere; everyone else nothing at Root.
+fn root(subject: &str) -> Option<Capability> {
+    if subject != "admin" {
+        return Some(Capability::default());
+    }
+    let actions = [
+        EntityAction::Read,
+        EntityAction::Write,
+        EntityAction::Delete,
+    ];
+    let allow = TYPES
+        .iter()
+        .flat_map(|entity_type| {
+            actions.iter().map(|action| EntityScope {
+                entity_type,
+                action: *action,
+            })
+        })
+        .collect();
+    Capability::new(allow, vec![]).ok()
+}
+
 fn access<'a>(
     subject: &str,
     grants: impl Iterator<Item = (&'a str, &'a [EntityAction])>,
@@ -241,7 +265,7 @@ fn access<'a>(
             principal: subject.to_owned().into(),
             roles: Arc::from([editor.clone()]),
         },
-        [(SubjectRef::Role(editor), Capability::default())],
+        [(SubjectRef::Role(editor), root(subject)?)],
         overwrites,
     ))
 }

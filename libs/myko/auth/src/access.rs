@@ -315,6 +315,25 @@ impl Access {
                     .any(|node| self.path_allows(catalog, scope, std::slice::from_ref(node))))
     }
 
+    /// Does this caller read every row of `entity_type`, whatever its
+    /// ancestry? True when Root allows the read and no overwrite this caller
+    /// is subject to ends denied: a node level with no verdict keeps the
+    /// state, and one with a verdict ends on its last, so a node that leaves
+    /// an allowed read allowed does so on every path through it.
+    #[must_use]
+    pub fn reads_every_row(&self, entity_type: &'static str) -> bool {
+        let catalog = PermissionCatalog::registered();
+        let scope = EntityScope {
+            entity_type,
+            action: EntityAction::Read,
+        };
+        self.path_allows(catalog, scope, &[])
+            && self
+                .nodes
+                .keys()
+                .all(|node| self.path_allows(catalog, scope, std::slice::from_ref(node)))
+    }
+
     /// The row decision. Read needs any path to allow; write and delete need every path.
     #[must_use]
     pub fn allows(&self, scope: EntityScope, content: &Content) -> bool {

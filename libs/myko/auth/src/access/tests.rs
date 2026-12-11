@@ -387,3 +387,25 @@ fn capability_rejects_contradiction() {
         Err(CapabilityError::Contradiction(read(SCENE)))
     );
 }
+
+#[test]
+fn reads_every_row_only_when_no_overwrite_narrows_a_root_read() {
+    let admin = || [(role("admin"), allow(&[read(PROJECT)]))];
+    let compile = |overwrites: Vec<(ResourceRef, SubjectRef, Capability)>| {
+        Access::compile(who(&["admin"]), admin(), overwrites)
+    };
+    assert!(compile(vec![]).reads_every_row(SCENE));
+    assert!(
+        compile(vec![(node("p"), role("admin"), allow(&[write(PROJECT)]))]).reads_every_row(SCENE)
+    );
+    assert!(!compile(vec![(node("p"), everyone(), deny(&[read(PROJECT)]))]).reads_every_row(SCENE));
+    // A role deny lifted by the user's own allow at the same node still reads.
+    assert!(
+        compile(vec![
+            (node("p"), role("admin"), deny(&[read(PROJECT)])),
+            (node("p"), user("alice"), allow(&[read(PROJECT)])),
+        ])
+        .reads_every_row(SCENE)
+    );
+    assert!(!Access::compile(who(&["admin"]), [], []).reads_every_row(SCENE));
+}

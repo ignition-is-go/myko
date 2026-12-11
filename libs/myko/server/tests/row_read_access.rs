@@ -253,3 +253,33 @@ async fn callers_with_identical_access_share_one_graph() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_caller_who_reads_every_row_shares_the_unrestricted_graph() -> TestResult {
+    let f = fixture().await?;
+    let ctx: MykoServerContext = f.server.ctx();
+    let unrestricted = ctx.query_map_untyped(
+        GetAllRlScenes {},
+        Arc::new(RequestContext::from_client(
+            "tx-anyone".into(),
+            "anyone".into(),
+            ctx.host_id,
+        )),
+    );
+    let shared = ctx.query_cache_len();
+    let admin = ctx.query_map_untyped(
+        GetAllRlScenes {},
+        Arc::new(
+            RequestContext::from_client("tx-admin".into(), "admin".into(), ctx.host_id)
+                .with_auth(Some(AuthSession::new(identity("admin")?, Arc::new(Policy)))),
+        ),
+    );
+    assert_eq!(
+        ctx.query_cache_len(),
+        shared,
+        "admin reuses the shared graph"
+    );
+    assert_eq!(admin.keys_snapshot().len(), 4);
+    assert_eq!(unrestricted.keys_snapshot().len(), 4);
+    Ok(())
+}

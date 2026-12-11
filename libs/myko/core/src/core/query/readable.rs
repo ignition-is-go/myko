@@ -53,6 +53,16 @@ impl ReadAccess {
         let Some(access) = auth.and_then(AuthSession::access) else {
             return Self::Unrestricted;
         };
+        // A caller that reads every protected row (an admin) filters
+        // nothing, so it keeps the shared unfiltered graphs. Row rules can
+        // narrow any caller, so they rule this out.
+        if !tree.has_row_rules()
+            && tree
+                .protected_types()
+                .all(|entity_type| access.reads_every_row(entity_type))
+        {
+            return Self::Unrestricted;
+        }
         // Row rules see `who`, which the access fingerprint leaves out.
         let partition = ReadPartition(if tree.has_row_rules() {
             myko_auth::fingerprint(&(access.fingerprint(), access.who()))

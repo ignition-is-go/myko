@@ -86,6 +86,11 @@ pub struct AccessTree {
 }
 
 impl AccessTree {
+    /// Every entity type whose rows are row-gated.
+    pub fn protected_types(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.protected.iter().copied()
+    }
+
     #[must_use]
     pub fn registered() -> &'static Self {
         static TREE: OnceLock<AccessTree> = OnceLock::new();
