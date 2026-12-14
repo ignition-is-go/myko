@@ -119,6 +119,40 @@ async fn tokens_for_another_audience_or_issuer_are_rejected() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_token_for_any_accepted_audience_verifies_and_others_are_rejected() -> Result {
+    let server = FakeAs::start().await?;
+    let verifier = JwtAuthenticator::for_provider(
+        &Provider::new(&server.issuer, Timeouts::default())?
+            .with_target(TargetResource::Audience("myko-api".into())),
+    )?;
+    let accepted = [
+        "https://api.group.example".to_owned(),
+        "https://mcp.group.example".to_owned(),
+    ];
+    for audience in &accepted {
+        let identity = verifier
+            .authenticate_for_any(
+                Credentials {
+                    bearer: Some(sign(&server.claims(audience, "user")?)?),
+                },
+                &accepted,
+            )
+            .await?;
+        assert_eq!(identity.principal.subject, "user");
+    }
+    let outsider = verifier
+        .authenticate_for_any(
+            Credentials {
+                bearer: Some(sign(&server.claims("https://api.other.example", "user")?)?),
+            },
+            &accepted,
+        )
+        .await;
+    assert_eq!(outsider.err(), Some(AuthError::Unauthenticated));
+    Ok(())
+}
+
 #[test]
 fn a_verifier_needs_a_target_api() -> Result {
     let provider = Provider::new("https://issuer.example/", Timeouts::default())?;

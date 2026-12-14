@@ -416,3 +416,73 @@ fn live_permissions_reauthorize_without_revoking_credentials() -> Result<(), Aut
     assert_eq!(authenticator.authenticated.load(Ordering::Acquire), 1);
     Ok(())
 }
+
+/// Admits a bearer that names the audience it was issued for.
+struct AudienceBoundAuthenticator;
+impl Authenticator for AudienceBoundAuthenticator {
+    fn authenticate(
+        &self,
+        _credentials: Credentials,
+    ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(async { Err(AuthError::Unauthenticated) })
+    }
+    fn authenticate_for<'a>(
+        &'a self,
+        credentials: Credentials,
+        audience: &'a str,
+    ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(async move {
+            if credentials.bearer.as_deref() != Some(audience) {
+                return Err(AuthError::Unauthenticated);
+            }
+            let expires_at = SystemTime::now()
+                .checked_add(Duration::from_mins(1))
+                .ok_or(AuthError::Unavailable)?;
+            Ok(identity(expires_at))
+        })
+    }
+}
+
+#[test]
+#[allow(clippy::panic_in_result_fn)]
+fn a_group_audience_opens_the_api_and_mcp_endpoint_only_when_accepted() -> Result<(), AuthError> {
+    use futures::executor::block_on;
+    let policy = Arc::new(Policy {
+        revision: AtomicU64::new(0),
+        allow: AtomicBool::new(true),
+    });
+    let api = OAuthResource::new(
+        "https://svc.example",
+        vec!["https://issuer.example/".into()],
+    )?;
+    let own = MykoAuthProvider::new(Arc::new(AudienceBoundAuthenticator), policy).with_oauth(api);
+    let grouped = own
+        .clone()
+        .with_accepted_audiences(["https://api.group.example", "https://mcp.group.example"])?;
+    let bearer = |token: &str| Credentials {
+        bearer: Some(token.into()),
+    };
+
+    block_on(own.authenticate(bearer("https://svc.example")))?;
+    assert_eq!(
+        block_on(own.authenticate(bearer("https://api.group.example"))).err(),
+        Some(AuthError::Unauthenticated),
+    );
+    for token in [
+        "https://svc.example",
+        "https://api.group.example",
+        "https://mcp.group.example",
+    ] {
+        block_on(grouped.authenticate(bearer(token)))?;
+    }
+    block_on(grouped.authenticate_mcp(bearer("https://mcp.group.example")))?;
+    assert_eq!(
+        block_on(grouped.authenticate(bearer("https://api.other.example"))).err(),
+        Some(AuthError::Unauthenticated),
+    );
+    assert_eq!(
+        own.with_accepted_audiences([" "]).err(),
+        Some(AuthError::Unavailable)
+    );
+    Ok(())
+}

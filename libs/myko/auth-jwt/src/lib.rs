@@ -330,6 +330,14 @@ impl JwtAuthenticator {
     /// # Errors
     /// Rejects invalid credentials or unavailable signing-key authority.
     pub async fn verify_claims(&self, token: &str) -> Result<Value, AuthError> {
+        self.verify_claims_for(token, &[self.audience.as_str()])
+            .await
+    }
+
+    async fn verify_claims_for(&self, token: &str, audiences: &[&str]) -> Result<Value, AuthError> {
+        if audiences.is_empty() || audiences.iter().any(|audience| audience.trim().is_empty()) {
+            return Err(AuthError::Unavailable);
+        }
         if token.len() > MAX_TOKEN_BYTES {
             return Err(AuthError::Unauthenticated);
         }
@@ -347,7 +355,7 @@ impl JwtAuthenticator {
         validation.validate_nbf = true;
         validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
         validation.set_issuer(&[self.issuer.as_str()]);
-        validation.set_audience(&[self.audience.as_str()]);
+        validation.set_audience(audiences);
         let claims = decode::<Value>(token, &key, &validation)
             .map_err(|error| {
                 if matches!(
@@ -425,8 +433,17 @@ impl JwtAuthenticator {
     }
 
     async fn verify(&self, credentials: Credentials) -> Result<AuthenticatedIdentity, AuthError> {
+        self.verify_for(credentials, &[self.audience.as_str()])
+            .await
+    }
+
+    async fn verify_for(
+        &self,
+        credentials: Credentials,
+        audiences: &[&str],
+    ) -> Result<AuthenticatedIdentity, AuthError> {
         let token = credentials.bearer.ok_or(AuthError::Unauthenticated)?;
-        let claims = self.verify_claims(&token).await?;
+        let claims = self.verify_claims_for(&token, audiences).await?;
         let subject = claims
             .get("sub")
             .and_then(Value::as_str)
@@ -529,6 +546,17 @@ impl Authenticator for JwtAuthenticator {
                 return self.verify(credentials).await;
             }
             self.for_audience(audience)?.verify(credentials).await
+        })
+    }
+
+    fn authenticate_for_any<'a>(
+        &'a self,
+        credentials: Credentials,
+        audiences: &'a [String],
+    ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(async move {
+            let audiences: Vec<&str> = audiences.iter().map(String::as_str).collect();
+            self.verify_for(credentials, &audiences).await
         })
     }
 }
