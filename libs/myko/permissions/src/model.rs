@@ -211,6 +211,33 @@ mod grant {
 }
 pub use grant::*;
 
+impl PermissionGrant {
+    /// The id of the one grant `subject` has on `resource`, the same on every
+    /// host. Two hosts that each add a grant for the pair before seeing the
+    /// other's then write one row, not two that invalidate the policy.
+    #[must_use]
+    pub fn id_for(
+        resource: &PermissionResource,
+        subject: &PermissionGrantSubject,
+    ) -> PermissionGrantId {
+        let (kind, subject) = match subject {
+            PermissionGrantSubject::Role(id) => ("role", id.to_string()),
+            PermissionGrantSubject::Principal(id) => ("principal", id.to_string()),
+        };
+        // JSON, so no field's content can run into the next.
+        let name = serde_json::json!([
+            "myko-permissions/grant",
+            resource.entity_type,
+            resource.id,
+            kind,
+            subject
+        ]);
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.to_string().as_bytes())
+            .to_string()
+            .into()
+    }
+}
+
 /// Which verified emails a [`PermissionRoleRule`] matches. Domains compare
 /// without regard to ASCII case; local parts compare exactly.
 #[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]

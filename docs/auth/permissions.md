@@ -268,6 +268,13 @@ require authority write and delete, plus every affected entity grant. All edits
 are checked again against the latest policy, even for in-process command calls.
 The app does not maintain a second command-to-scope list.
 
+When hosts share a Postgres log, an edit is inserted there only if the log's
+newest authority row still has `expected_revision`, and the command answers
+after the insert commits. Of two hosts editing at one revision, one succeeds and
+the other gets a revision conflict; it retries once it has read the new
+revision. A grant has one id per row and subject, so editors on different hosts
+that add a grant for the same pair edit one grant.
+
 Direct client SET/DEL events and generated deletion commands cannot mutate
 permission entities, even for superadmins. Use the protected commands.
 Without live permission mode, a successful edit can invalidate the caller's

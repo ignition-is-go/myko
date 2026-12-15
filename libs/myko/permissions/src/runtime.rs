@@ -617,7 +617,11 @@ impl Permissions {
             mode: PermissionChangeMode::Administration,
         };
         if let Err(error) = self.0.storage.compare_and_swap(stored, &next) {
-            self.fail(error.clone());
+            // A lost race leaves the accepted policy untouched; failing the
+            // runtime would deny everyone until restart.
+            if !matches!(error, PermissionError::Conflict { .. }) {
+                self.fail(error.clone());
+            }
             return Err(error);
         }
         let result = PermissionChangeResult {
