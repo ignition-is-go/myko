@@ -680,6 +680,7 @@ async fn entity_policy_structure_drops_a_revoked_superadmin_binding() -> TestRes
         grantee: PermissionGrantee::Principal("second".into()),
     };
     let second = PermissionPrincipal {
+        email: None,
         id: "second".into(),
         authority_id: AUTHORITY_ID.into(),
         issuer: "https://verified.example/".into(),
@@ -765,6 +766,82 @@ async fn entity_policy_structure_drops_a_removed_superadmin_email_rule() -> Test
             .role_rules
             .iter()
             .any(|row| row.id == rule.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_records_only_verified_emails_and_updates_them()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let directory = tempfile::tempdir()?;
+    let storage = Arc::new(FilePermissionStorage::new(
+        directory.path().join("permissions.jsonl"),
+    ));
+    let permissions = Fixture {
+        storage: storage.clone(),
+        policy: Permissions::new(storage.clone(), CredentialScopeMode::LocalGrants),
+    };
+    let server = myko_server::MykoServer::builder().build();
+    permissions.policy.attach(Arc::new(server.ctx()))?;
+    permissions.initialize_owner(&signed_in_identity("owner", INITIAL_OWNER))?;
+    let email_of =
+        |subject: &str| -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(storage
+                .load()?
+                .ok_or("missing authority")?
+                .document
+                .principals
+                .into_iter()
+                .find(|principal| principal.subject == subject)
+                .ok_or("principal missing")?
+                .email)
+        };
+    let with_claims = |subject: &str, claims: serde_json::Value| {
+        let mut identity = signed_in_identity(subject, "");
+        identity.claims = claims;
+        identity
+    };
+
+    permissions
+        .register_signed_in_user(&signed_in_identity("verified", " Ada@EXAMPLE.com "))
+        .await?;
+    assert_eq!(email_of("verified")?.as_deref(), Some("Ada@example.com"));
+
+    for (subject, claims) in [
+        ("unflagged", serde_json::json!({"email": "bob@example.com"})),
+        (
+            "unverified",
+            serde_json::json!({"email": "bob@example.com", "email_verified": false}),
+        ),
+    ] {
+        permissions
+            .register_signed_in_user(&with_claims(subject, claims))
+            .await?;
+        assert_eq!(
+            email_of(subject)?,
+            None,
+            "{subject} must not record an email"
+        );
+    }
+
+    permissions
+        .register_signed_in_user(&with_claims(
+            "unverified",
+            serde_json::json!({"email": "bob@example.com", "email_verified": true}),
+        ))
+        .await?;
+    assert_eq!(email_of("unverified")?.as_deref(), Some("bob@example.com"));
+
+    permissions
+        .register_signed_in_user(&with_claims(
+            "unverified",
+            serde_json::json!({"email": "mallory@example.com"}),
+        ))
+        .await?;
+    assert_eq!(
+        email_of("unverified")?.as_deref(),
+        Some("bob@example.com"),
+        "an unverified email never overwrites a verified one"
     );
     Ok(())
 }

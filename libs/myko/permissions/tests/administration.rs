@@ -288,6 +288,7 @@ fn accepted_role_changes_update_reactive_rows_and_revoke_old_sessions() -> TestR
     });
     assert!(!saw_grant.load(Ordering::SeqCst));
     let reader = PermissionPrincipal {
+        email: None,
         id: "reader".into(),
         authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
         issuer: "fixture".into(),

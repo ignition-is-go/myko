@@ -201,27 +201,30 @@ impl Permissions {
             let Some(snapshot) = self.0.storage.load()? else {
                 return Ok(());
             };
-            if snapshot.document.principals.iter().any(|principal| {
+            let email = crate::engine::verified_email(&identity.claims);
+            let mut document = snapshot.document;
+            if let Some(existing) = document.principals.iter_mut().find(|principal| {
                 principal.issuer == identity.principal.issuer
                     && principal.subject == identity.principal.subject
             }) {
-                return Ok(());
+                if email.is_none() || existing.email == email {
+                    return Ok(());
+                }
+                existing.email = email;
+            } else {
+                document.principals.push(PermissionPrincipal {
+                    id: uuid::Uuid::new_v4().to_string().into(),
+                    authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+                    issuer: identity.principal.issuer.clone(),
+                    subject: identity.principal.subject.clone(),
+                    kind: crate::PermissionPrincipalKind::User,
+                    enabled: true,
+                    name: email
+                        .clone()
+                        .unwrap_or_else(|| identity.principal.subject.clone()),
+                    email,
+                });
             }
-            let mut document = snapshot.document;
-            document.principals.push(PermissionPrincipal {
-                id: uuid::Uuid::new_v4().to_string().into(),
-                authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-                issuer: identity.principal.issuer.clone(),
-                subject: identity.principal.subject.clone(),
-                kind: crate::PermissionPrincipalKind::User,
-                enabled: true,
-                name: identity
-                    .claims
-                    .get("verified_email")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&identity.principal.subject)
-                    .to_owned(),
-            });
             match crate::replace_as_operator(
                 self.0.storage.as_ref(),
                 snapshot.revision,

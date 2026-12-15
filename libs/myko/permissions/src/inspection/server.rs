@@ -8,7 +8,7 @@ use crate::{
     commands::PermissionAdminOperation,
     engine,
     error::PermissionError,
-    model::{PermissionAuthority, PermissionPrincipalKind},
+    model::{PermissionAuthority, PermissionPrincipal, PermissionPrincipalKind},
     runtime::Permissions,
 };
 use hyphae::MapExt;
@@ -163,101 +163,126 @@ impl ReportHandler for InspectPermissionPrincipal {
     ) -> impl hyphae::Materialize<Arc<Self::Output>, hyphae::Definite> {
         let principal_id = self.principal_id.clone();
         Permissions::watch(ctx.__server_ctx()).map(move |_| {
-        let arguments = serde_json::json!({"principalId":principal_id});
-        let result =
-            snapshot(&ctx, "InspectPermissionPrincipal", &arguments).and_then(|snapshot| {
-                let principal = snapshot
-                    .document
-                    .principals
-                    .iter()
-                    .find(|entry| entry.id == principal_id)
-                    .ok_or_else(|| {
-                        (
-                            PermissionInspectionStatus::Unavailable,
-                            "Principal is not in the current policy".into(),
-                        )
-                    })?;
-                let identity = AuthenticatedIdentity {
-                    user_id: None,
-                    principal: Principal {
-                        issuer: principal.issuer.clone(),
-                        subject: principal.subject.clone(),
-                        kind: match principal.kind {
-                            PermissionPrincipalKind::User => PrincipalKind::User,
-                            PermissionPrincipalKind::Service => PrincipalKind::Service,
-                            PermissionPrincipalKind::Agent => PrincipalKind::Agent,
-                        },
-                    },
-                    client_id: None,
-                    scopes: Vec::new(),
-                    delegation: Vec::new(),
-                    // NOTE(ts): sign-in records a user's verified email as its name, so email rules
-                    // and the configured superadmin match here as they do for the live caller.
-                    claims: if principal.kind == PermissionPrincipalKind::User {
-                        serde_json::json!({ "verified_email": principal.name })
-                    } else {
-                        serde_json::Value::Null
-                    },
-                    expires_at: SystemTime::UNIX_EPOCH,
-                };
-                let superadmin = Permissions::for_context(ctx.__server_ctx())
-                    .ok()
-                    .and_then(|runtime| runtime.superadmin_email());
-                let catalog = PermissionCatalog::registered();
-                let scopes = catalog
-                    .scopes()
-                    .map(|scope| {
-                        let mut steps = Vec::new();
-                        let resolution = catalog.explain_scope(scope, |candidate| {
-                            let (decision, sources) = engine::explicit_decision_sources(
-                                &snapshot.document,
-                                &identity,
-                                candidate,
-                                superadmin.as_ref(),
-                            );
-                            steps.push((candidate.to_string(), decision, sources));
-                            decision
-                        });
-                        let steps = resolution
-                            .decisions
-                            .into_iter()
-                            .zip(steps)
-                            .map(
-                                |(step, (scope, decision, sources))| PermissionDecisionStep {
-                                    scope,
-                                    decision: match decision {
-                                        ScopeDecision::Allow => "Allow",
-                                        ScopeDecision::Deny => "Deny",
-                                        ScopeDecision::Unset => "Inherit",
-                                    }
-                                    .into(),
-                                    distance: step.distance,
-                                    sources,
-                                },
+            let arguments = serde_json::json!({"principalId":principal_id});
+            let result =
+                snapshot(&ctx, "InspectPermissionPrincipal", &arguments).and_then(|snapshot| {
+                    let principal = snapshot
+                        .document
+                        .principals
+                        .iter()
+                        .find(|entry| entry.id == principal_id)
+                        .ok_or_else(|| {
+                            (
+                                PermissionInspectionStatus::Unavailable,
+                                "Principal is not in the current policy".into(),
                             )
-                            .collect();
-                        PermissionScopeExplanation {
-                            scope: scope.to_string(),
-                            allowed: resolution.allowed,
-                            steps,
-                        }
-                    })
-                    .collect();
-                Ok((snapshot.revision, scopes))
-            });
-        let (status, message, revision, scopes) = match result {
-            Ok((revision, scopes)) => (PermissionInspectionStatus::Ready,
-                "Local grants only. Token scope ceilings, delegation, external account availability, and row policies are not evaluated".into(), Some(revision), scopes),
-            Err((status, message)) => (status, message, None, Vec::new()),
-        };
-        Arc::new(PermissionPrincipalInspection {
-            version: PERMISSION_STRUCTURE_VERSION,
-            status,
-            message,
-            revision,
-            principal_id: principal_id.clone(),
-            scopes,
-        })
+                        })?;
+                    let (identity, email) = inspected_identity(principal);
+                    let superadmin = Permissions::for_context(ctx.__server_ctx())
+                        .ok()
+                        .and_then(|runtime| runtime.superadmin_email());
+                    let catalog = PermissionCatalog::registered();
+                    let scopes = catalog
+                        .scopes()
+                        .map(|scope| {
+                            let mut steps = Vec::new();
+                            let resolution = catalog.explain_scope(scope, |candidate| {
+                                let (decision, sources) = engine::explicit_decision_sources(
+                                    &snapshot.document,
+                                    &identity,
+                                    candidate,
+                                    superadmin.as_ref(),
+                                );
+                                steps.push((candidate.to_string(), decision, sources));
+                                decision
+                            });
+                            let steps = resolution
+                                .decisions
+                                .into_iter()
+                                .zip(steps)
+                                .map(
+                                    |(step, (scope, decision, sources))| PermissionDecisionStep {
+                                        scope,
+                                        decision: match decision {
+                                            ScopeDecision::Allow => "Allow",
+                                            ScopeDecision::Deny => "Deny",
+                                            ScopeDecision::Unset => "Inherit",
+                                        }
+                                        .into(),
+                                        distance: step.distance,
+                                        sources,
+                                    },
+                                )
+                                .collect();
+                            PermissionScopeExplanation {
+                                scope: scope.to_string(),
+                                allowed: resolution.allowed,
+                                steps,
+                            }
+                        })
+                        .collect();
+                    Ok((snapshot.revision, scopes, email))
+                });
+            let (status, message, revision, scopes, email) = match result {
+                Ok((revision, scopes, email)) => (
+                    PermissionInspectionStatus::Ready,
+                    inspection_message(email.is_some()),
+                    Some(revision),
+                    scopes,
+                    email,
+                ),
+                Err((status, message)) => (status, message, None, Vec::new(), None),
+            };
+            Arc::new(PermissionPrincipalInspection {
+                version: PERMISSION_STRUCTURE_VERSION,
+                status,
+                message,
+                revision,
+                principal_id: principal_id.clone(),
+                email,
+                scopes,
+            })
         })
     }
+}
+
+fn inspection_message(email_known: bool) -> String {
+    let local = "Local grants only. Token scope ceilings, delegation, external account availability, and row policies are not evaluated";
+    if email_known {
+        local.into()
+    } else {
+        format!(
+            "{local}. Email unknown, so email rules and the configured superadmin email are not evaluated"
+        )
+    }
+}
+
+/// The identity a live sign-in by `principal` would present. Only a user's
+/// verified email is a claim; the display name never is.
+fn inspected_identity(principal: &PermissionPrincipal) -> (AuthenticatedIdentity, Option<String>) {
+    let email = principal
+        .email
+        .clone()
+        .filter(|_| principal.kind == PermissionPrincipalKind::User);
+    let identity = AuthenticatedIdentity {
+        user_id: None,
+        principal: Principal {
+            issuer: principal.issuer.clone(),
+            subject: principal.subject.clone(),
+            kind: match principal.kind {
+                PermissionPrincipalKind::User => PrincipalKind::User,
+                PermissionPrincipalKind::Service => PrincipalKind::Service,
+                PermissionPrincipalKind::Agent => PrincipalKind::Agent,
+            },
+        },
+        client_id: None,
+        scopes: Vec::new(),
+        delegation: Vec::new(),
+        claims: email.as_ref().map_or(
+            serde_json::Value::Null,
+            |email| serde_json::json!({ "verified_email": email }),
+        ),
+        expires_at: SystemTime::UNIX_EPOCH,
+    };
+    (identity, email)
 }

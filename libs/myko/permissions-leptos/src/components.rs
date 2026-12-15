@@ -161,6 +161,7 @@ pub fn PrincipalAccessInspector(
         Some(value) => view! {
             <section class="myko-access-inspector"><h2>"Principal local access"</h2>
                 <p>"Local grant evaluation only. Token scope ceilings, delegation, external identity availability, and row policies are not evaluated here."</p>
+                <p>{value.email.map_or_else(|| "Email unknown: email rules are not evaluated".to_owned(), |email| format!("Email: {email}"))}</p>
                 <table><thead><tr><th>"Entity"</th><th>"Read"</th><th>"Write"</th><th>"Delete"</th></tr></thead><tbody>
                     {inspection_matrix(&value.scopes).into_iter().map(|row| view! {
                         <tr><th scope="row">{row.entity_type}</th><td><InspectionCell explanation=row.read/></td><td><InspectionCell explanation=row.write/></td><td><InspectionCell explanation=row.delete/></td></tr>

@@ -698,9 +698,15 @@ fn only_entities_advertise_generated_permission_scopes() {
     }
 }
 
-#[test]
-fn inspection_allows_everything_for_the_configured_superadmin_email() -> TestResult {
-    let fixture = Fixture::new()?;
+/// Records a user principal `owner` with `name` and `email`, plus optional role rules.
+fn record_owner(
+    fixture: &Fixture,
+    name: &str,
+    email: Option<&str>,
+    rules: impl FnOnce(
+        &myko_permissions::PermissionDocument,
+    ) -> Vec<myko_permissions::PermissionRoleRule>,
+) -> Result<myko_permissions::PermissionPrincipalId, Box<dyn std::error::Error + Send + Sync>> {
     let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
     let mut owner = accepted
         .document
@@ -710,9 +716,12 @@ fn inspection_allows_everything_for_the_configured_superadmin_email() -> TestRes
         .clone();
     owner.id = "owner".into();
     owner.subject = "owner".into();
-    owner.name = "owner@example.com".into();
+    owner.name = name.into();
+    owner.email = email.map(Into::into);
     let principal_id = owner.id.clone();
     accepted.document.principals.push(owner);
+    let rules = rules(&accepted.document);
+    accepted.document.role_rules.extend(rules);
     replace_as_operator(
         fixture.storage.as_ref(),
         accepted.revision,
@@ -722,29 +731,104 @@ fn inspection_allows_everything_for_the_configured_superadmin_email() -> TestRes
         false,
     )?;
     fixture.permissions.refresh()?;
-    let inspect = || {
-        InspectPermissionPrincipal {
-            principal_id: principal_id.clone(),
-        }
-        .compute(fixture.report("admin"))
-        .materialize()
-        .get()
-    };
-    assert!(
-        inspect().scopes.iter().all(|entry| !entry.allowed),
-        "an unprivileged user is denied"
-    );
+    Ok(principal_id)
+}
+
+fn inspect(
+    fixture: &Fixture,
+    principal_id: &myko_permissions::PermissionPrincipalId,
+) -> Arc<myko_permissions::PermissionPrincipalInspection> {
+    InspectPermissionPrincipal {
+        principal_id: principal_id.clone(),
+    }
+    .compute(fixture.report("admin"))
+    .materialize()
+    .get()
+}
+
+const ADMIN_EMAIL: &str = "owner@example.com";
+
+fn configure_superadmin(fixture: &Fixture) -> TestResult {
     fixture
         .permissions
-        .set_superadmin_email(Some(myko_permissions::AdminEmail::new(
-            "owner@example.com",
-        )?));
-    let output = inspect();
+        .set_superadmin_email(Some(myko_permissions::AdminEmail::new(ADMIN_EMAIL)?));
+    Ok(())
+}
+
+#[test]
+fn inspection_allows_everything_for_a_verified_superadmin_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    let principal_id = record_owner(&fixture, "Owner", Some(ADMIN_EMAIL), |_| Vec::new())?;
+    assert!(
+        inspect(&fixture, &principal_id)
+            .scopes
+            .iter()
+            .all(|entry| !entry.allowed),
+        "an unprivileged user is denied"
+    );
+    configure_superadmin(&fixture)?;
+    let output = inspect(&fixture, &principal_id);
     assert_eq!(output.status, PermissionInspectionStatus::Ready);
+    assert_eq!(output.email.as_deref(), Some(ADMIN_EMAIL));
     assert!(!output.scopes.is_empty());
     assert!(
         output.scopes.iter().all(|entry| entry.allowed),
         "the configured superadmin email is allowed everything"
+    );
+    Ok(())
+}
+
+#[test]
+fn inspection_without_an_email_reports_it_unknown_and_is_not_superadmin() -> TestResult {
+    let fixture = Fixture::new()?;
+    configure_superadmin(&fixture)?;
+    let principal_id = record_owner(&fixture, "Owner", None, |_| Vec::new())?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.status, PermissionInspectionStatus::Ready);
+    assert_eq!(output.email, None);
+    assert!(
+        output.message.contains("Email unknown"),
+        "{}",
+        output.message
+    );
+    assert!(output.scopes.iter().all(|entry| !entry.allowed));
+    Ok(())
+}
+
+#[test]
+fn inspection_never_reads_the_display_name_as_an_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    configure_superadmin(&fixture)?;
+    let principal_id = record_owner(&fixture, ADMIN_EMAIL, None, |_| Vec::new())?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.email, None);
+    assert!(
+        output.scopes.iter().all(|entry| !entry.allowed),
+        "a name equal to the superadmin email grants nothing"
+    );
+    Ok(())
+}
+
+#[test]
+fn inspection_applies_email_rules_to_the_verified_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    let principal_id = record_owner(&fixture, "Owner", Some("ada@example.com"), |document| {
+        document
+            .bindings
+            .iter()
+            .map(|binding| myko_permissions::PermissionRoleRule {
+                id: format!("rule-{}", binding.role_id).into(),
+                authority_id: binding.authority_id.clone(),
+                role_id: binding.role_id.clone(),
+                email: myko_permissions::PermissionEmailMatch::Domain("example.com".into()),
+            })
+            .collect()
+    })?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.email.as_deref(), Some("ada@example.com"));
+    assert!(
+        output.scopes.iter().any(|entry| entry.allowed),
+        "the bootstrap role reaches the user through its email rule"
     );
     Ok(())
 }

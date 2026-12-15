@@ -194,6 +194,7 @@ fn authority() -> PermissionAuthorityId {
 
 fn user(subject: &str) -> PermissionChange {
     PermissionChange::UpsertPrincipal(PermissionPrincipal {
+        email: None,
         id: subject.into(),
         authority_id: authority(),
         issuer: "fixture".into(),

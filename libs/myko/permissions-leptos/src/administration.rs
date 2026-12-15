@@ -190,6 +190,11 @@ pub fn use_permission_users(
                 query.is_empty()
                     || user.principal.name.to_lowercase().contains(&query)
                     || user
+                        .principal
+                        .email
+                        .as_ref()
+                        .is_some_and(|email| email.contains(&query))
+                    || user
                         .roles
                         .iter()
                         .any(|role| role.name.to_lowercase().contains(&query))

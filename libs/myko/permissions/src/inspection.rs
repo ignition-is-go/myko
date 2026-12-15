@@ -73,6 +73,9 @@ pub struct PermissionPrincipalInspection {
     pub message: String,
     pub revision: Option<u64>,
     pub principal_id: PermissionPrincipalId,
+    /// Verified email used for email rules; `None` when unknown.
+    #[serde(default)]
+    pub email: Option<String>,
     pub scopes: Vec<PermissionScopeExplanation>,
 }
 

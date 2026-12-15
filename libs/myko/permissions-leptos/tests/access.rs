@@ -49,6 +49,7 @@ fn grant(id: &str, subject: PermissionGrantSubject, allow: &[&str]) -> Permissio
 fn document() -> PermissionDocument {
     PermissionDocument {
         principals: vec![PermissionPrincipal {
+            email: None,
             id: "ada".into(),
             authority_id: AUTHORITY_ID.into(),
             issuer: "issuer".into(),
