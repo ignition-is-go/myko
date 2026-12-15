@@ -5317,6 +5317,7 @@ dependencies = [
  "myko",
  "myko-auth",
  "myko-server",
+ "postgres",
  "serde",
  "serde_json",
  "tempfile",
