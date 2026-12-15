@@ -429,9 +429,9 @@ fn h7_the_stored_grant_id_is_stable_and_distinct_per_row_and_subject() -> TestRe
     };
     let host = user("maker");
     let id = stored("HgFolder", "x", &host, &maker)?;
-    // Pinned: the id the administrator edit path derives for the pair, so a
-    // new host grant and a new administrator grant name the same id. That
-    // alone does not make hosts sharing a log converge.
+    // Pinned: the id the host derives. It matches the derivation pending in
+    // myko PR #190; on this base the administrator editor still picks its own
+    // ids, and hosts sharing a log are not made to converge by it.
     assert_eq!(id, "dfc0a9cf-f1b4-598b-a32f-99959a94acd7");
     assert_eq!(id, stored("HgFolder", "x", &host, &maker)?);
     assert_ne!(id, stored("HgFolder", "y", &host, &maker)?);
