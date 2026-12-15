@@ -30,6 +30,20 @@ use crate::store::StoreRegistry;
 /// a `CommandContext`), so this is a read-only context — server identity plus
 /// the store registry to decide which commands to emit. It deliberately carries
 /// no way to emit events or mutate state directly.
+///
+/// # Delivery is at-least-once
+///
+/// A saga can be handed the same change more than once, so its commands must
+/// tolerate repeats. Nothing deduplicates across these cases:
+///
+/// - Events other hosts write to a shared log reach every process that reads
+///   it, so two processes of one service each run their sagas for one write.
+///   [`host_id`](Self::host_id) differs per process and cannot elect one.
+/// - A producer that retries a failed batch can insert a row twice when the
+///   first attempt committed but its acknowledgement was lost.
+///
+/// Make the command idempotent: key the rows it writes on the triggering item
+/// rather than appending, or check the store before acting.
 #[derive(Clone)]
 pub struct SagaContext {
     /// Server host ID

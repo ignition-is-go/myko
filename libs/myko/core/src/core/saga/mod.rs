@@ -9,6 +9,8 @@
 //! - **Stateful**: Sagas can accumulate state across events using `scan`, `pairwise`, etc.
 //! - **Reactive**: Sagas emit commands when state transitions occur
 //! - **Actor-based**: Each saga runs as an isolated actor with its own state
+//! - **At-least-once**: A saga may see the same change more than once; its
+//!   commands must tolerate repeats (see [`SagaContext`])
 //!
 //! # Example
 //!

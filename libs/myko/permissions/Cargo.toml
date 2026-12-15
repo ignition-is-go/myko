@@ -28,6 +28,7 @@ tokio.workspace = true
 futures-util.workspace = true
 tokio-tungstenite.workspace = true
 tempfile = "3"
+postgres = { version = "0.19.13", features = ["with-chrono-0_4"] }
 
 [features]
 default = ["server"]
@@ -61,6 +62,10 @@ required-features = ["server"]
 
 [[test]]
 name = "host_setup"
+required-features = ["server"]
+
+[[test]]
+name = "postgres_tail"
 required-features = ["server"]
 
 [[test]]
