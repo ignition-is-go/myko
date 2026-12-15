@@ -556,7 +556,13 @@ impl Permissions {
         }
         let mut document = current.document.clone();
         engine::apply_changes(&mut document, &edit.changes)?;
-        engine::validate(&document, true)?;
+        engine::validate(&document, false)?;
+        let stale = engine::unknown_scopes(&current.document);
+        if let Some(scope) = engine::unknown_scopes(&document).difference(&stale).next() {
+            return Err(PermissionError::Invalid(format!(
+                "unknown permission scope: {scope}"
+            )));
+        }
         if !engine::superadmin_grants_unchanged(&current.document, &document)
             && !engine::is_superadmin(&current.document, identity, policy.superadmin.as_ref())
         {

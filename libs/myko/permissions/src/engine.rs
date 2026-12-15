@@ -128,6 +128,28 @@ fn validate_named_records(
     Ok(())
 }
 
+/// Scopes the document names that no registered type provides. A type an app
+/// stops registering leaves its stored rules behind; edits keep them but may not
+/// add new ones.
+pub fn unknown_scopes(document: &PermissionDocument) -> BTreeSet<&str> {
+    let catalog = PermissionCatalog::registered();
+    let known: BTreeSet<String> = catalog.scopes().map(|scope| scope.to_string()).collect();
+    let roles = document
+        .roles
+        .iter()
+        .flat_map(|role| role.rules.iter().map(|rule| rule.scope.as_str()));
+    let overrides = document.overrides.iter().map(|o| o.rule.scope.as_str());
+    let grants = document
+        .grants
+        .iter()
+        .flat_map(|grant| grant.allow.iter().map(String::as_str));
+    roles
+        .chain(overrides)
+        .chain(grants)
+        .filter(|scope| !known.contains(*scope))
+        .collect()
+}
+
 pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> PermissionResult<()> {
     let records = [
         document.principals.len(),
