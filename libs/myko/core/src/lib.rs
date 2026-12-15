@@ -141,6 +141,20 @@ pub use ts_rs::{self, TS};
 // Re-export wire types at top level for backwards compatibility
 pub use wire::event; // For #[derive(myko::TS)]
 
+/// Mark this crate as holding types that services share on one event log.
+///
+/// Call once, at the crate root. Server startup then refuses any saga defined
+/// in this crate: every service linking it would run that saga.
+#[macro_export]
+macro_rules! shared_types {
+    () => {
+        #[cfg(not(target_arch = "wasm32"))]
+        $crate::inventory::submit! {
+            $crate::saga::SharedTypesRegistration { crate_name: module_path!() }
+        }
+    };
+}
+
 /// Declare the view `$view` merged across partitions.
 ///
 /// A server builds a client's subscription of it in each partition its

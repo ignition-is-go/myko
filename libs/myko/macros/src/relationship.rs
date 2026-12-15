@@ -655,7 +655,7 @@ fn generate_ensure_for_registration(
                         exclude_from_tree: #exclude_from_tree,
                         make_entity: |dep_ids: &[std::sync::Arc<str>]| {
                             let mut entity = #local_type_ident::default();
-                            entity.id = uuid::Uuid::new_v4().to_string().into();
+                            entity.id = #krate::relationship::ensure_for_id(#local_type, dep_ids).into();
                             #(#fk_field_assignments)*
                             #(#default_assignments)*
                             std::sync::Arc::new(entity) as std::sync::Arc<dyn #krate::item::AnyItem>

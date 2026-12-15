@@ -872,6 +872,7 @@ impl MykoServer {
             .map_err(|reason| format!("Invalid time limit configuration:\n{reason}"))?;
 
         self.validate_endpoint_paths()?;
+        myko::saga::check_no_sagas_in_shared_crates()?;
 
         // Persisters can veto startup via startup healthchecks.
         let entity_types: Vec<&str> = self

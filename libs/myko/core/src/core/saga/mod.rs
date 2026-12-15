@@ -43,5 +43,5 @@ pub use stream::{
 };
 pub use traits::{
     AnySaga, CausedSagaCommand, CommandStream, EventStream, Saga, SagaCommand, SagaHandler,
-    SagaRegistration,
+    SagaRegistration, SharedTypesRegistration, check_no_sagas_in_shared_crates,
 };

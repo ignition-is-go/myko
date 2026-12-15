@@ -89,6 +89,14 @@ pub enum Origin {
     /// An event read back from the persisted log at startup. Its effects are
     /// in the log too, so it neither cascades nor produces.
     Replay,
+    /// An event another host wrote to a shared log, applied as this host tails
+    /// it. The writer validated and recorded it, so it is neither prepared nor
+    /// persisted again. It cascades into the relations this host declares and
+    /// reaches this host's sagas: reactions belong to the host that declares
+    /// them, not the host that wrote the event. Cascade products are this
+    /// host's own writes and persist as usual; cascades are idempotent because
+    /// derived IDs are deterministic.
+    Logged,
 }
 
 impl Origin {
@@ -107,7 +115,7 @@ impl Origin {
     /// a cascade-deleted child cannot resurrect its already-removed parent.
     const fn should_cascade(self, _change: MEventType) -> bool {
         match self {
-            Self::Local | Self::Cascade | Self::Admitted => true,
+            Self::Local | Self::Cascade | Self::Admitted | Self::Logged => true,
             Self::RelationshipFixup | Self::Transient | Self::Replay => false,
         }
     }
@@ -115,13 +123,13 @@ impl Origin {
     /// Whether this origin's mutations are written to the durable persister
     /// when applied. An admitted write was written when it was admitted.
     const fn should_persist(self) -> bool {
-        self.should_produce() && !matches!(self, Self::Admitted)
+        self.should_produce() && !matches!(self, Self::Admitted | Self::Logged)
     }
 
     /// Whether a rewrite or validation still has to run when the mutation is
     /// applied.
     const fn should_prepare(self) -> bool {
-        !matches!(self, Self::Admitted | Self::Replay)
+        !matches!(self, Self::Admitted | Self::Replay | Self::Logged)
     }
 
     /// Whether this origin's mutations should be produced to persisters/sink.
@@ -2447,27 +2455,31 @@ impl MykoServerContext {
             }
             return;
         }
-        let registry = &self.registry;
-        match event.change_type {
-            MEventType::SET => {
-                if let Some(item) = self.parse_logged(event) {
-                    registry.with_mutation(|| {
-                        registry
-                            .get_or_create(item.entity_type())
-                            .insert(item.id(), item);
-                    });
-                } else {
-                    tracing::error!(entity_type = %event.item_type, "a logged event does not parse");
+        match self.parse_logged(event) {
+            Some(item) => {
+                if let Err(error) = self.submit_local(
+                    vec![item],
+                    event.change_type,
+                    Origin::Logged,
+                    EdgeApplyMode::Authoritative,
+                ) {
+                    tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
                 }
             }
-            MEventType::DEL => {
+            // A delete whose row no longer parses into the current shape still
+            // removes it: dropping the delete would resurrect the row here.
+            None if event.change_type == MEventType::DEL => {
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
+                    let registry = &self.registry;
                     registry.with_mutation(|| {
                         registry.get_or_create(&event.item_type).remove(&id.into());
                     });
                 } else {
                     tracing::error!(entity_type = %event.item_type, "a logged delete names no id");
                 }
+            }
+            None => {
+                tracing::error!(entity_type = %event.item_type, "a logged event does not parse");
             }
         }
     }
