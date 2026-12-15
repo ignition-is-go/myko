@@ -280,3 +280,14 @@ pub struct PermissionChangeResult {
     pub revision: u64,
     pub change_id: String,
 }
+
+/// The ID a principal gets when it is first recorded: a UUID v5 over its issuer
+/// and subject, so hosts that record the same identity concurrently write one
+/// row. Principals stored earlier keep the IDs they have.
+#[must_use]
+pub fn principal_id(issuer: &str, subject: &str) -> PermissionPrincipalId {
+    // Issuers and subjects contain no control characters, so NUL separates them unambiguously.
+    let namespace = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"myko-permissions/principal");
+    let name = format!("{issuer}\0{subject}");
+    PermissionPrincipalId::from(uuid::Uuid::new_v5(&namespace, name.as_bytes()).to_string())
+}

@@ -70,3 +70,7 @@ required-features = ["server"]
 [[test]]
 name = "superadmin"
 required-features = ["server"]
+
+[[test]]
+name = "shared_log"
+required-features = ["server"]

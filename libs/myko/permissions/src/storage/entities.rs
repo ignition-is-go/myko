@@ -57,7 +57,7 @@ fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
 /// The accepted snapshot for the current entity rows, or none before bootstrap.
 fn accepted(
     authorities: &[(Arc<str>, Arc<PermissionAuthority>)],
-    document: PermissionDocument,
+    mut document: PermissionDocument,
 ) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
     let Some((_, authority)) = authorities
         .iter()
@@ -78,6 +78,7 @@ fn accepted(
             "permission entities have no authority record".into(),
         ));
     };
+    crate::engine::merge_duplicate_principals(&mut document);
     crate::engine::validate(&document, false)?;
     let mut authority = authority.as_ref().clone();
     authority.document = document;

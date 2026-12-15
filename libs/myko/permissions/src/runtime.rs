@@ -213,7 +213,10 @@ impl Permissions {
                 existing.email = email;
             } else {
                 document.principals.push(PermissionPrincipal {
-                    id: uuid::Uuid::new_v4().to_string().into(),
+                    id: crate::model::principal_id(
+                        &identity.principal.issuer,
+                        &identity.principal.subject,
+                    ),
                     authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
                     issuer: identity.principal.issuer.clone(),
                     subject: identity.principal.subject.clone(),

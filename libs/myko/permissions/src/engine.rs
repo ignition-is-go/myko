@@ -15,9 +15,9 @@ use crate::{
         AUTHORITY_ID, PermissionAuthority, PermissionAuthorityId, PermissionChange,
         PermissionDocument, PermissionEffect, PermissionEmailMatch, PermissionGrant,
         PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionPrincipalKind,
-        PermissionRole, PermissionRoleBinding, PermissionRoleRule, PermissionRoleRuleChange,
-        PermissionRule, SUPERADMIN_ROLE_ID,
+        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionPrincipalId,
+        PermissionPrincipalKind, PermissionRole, PermissionRoleBinding, PermissionRoleRule,
+        PermissionRoleRuleChange, PermissionRule, SUPERADMIN_ROLE_ID,
     },
 };
 
@@ -148,6 +148,90 @@ pub fn unknown_scopes(document: &PermissionDocument) -> BTreeSet<&str> {
         .chain(grants)
         .filter(|scope| !known.contains(*scope))
         .collect()
+}
+
+/// Fold principals that share an issuer and subject into one, as hosts that
+/// raced on a shared log could store before principal IDs were derived. The
+/// row with the derived ID survives, else the lowest ID; references to the
+/// others move to it, and records that then collide keep the first and union
+/// grant scopes. Access is allow-only, so the merge never removes an allow.
+pub fn merge_duplicate_principals(document: &mut PermissionDocument) {
+    use std::collections::BTreeMap;
+    let mut by_identity: BTreeMap<(&str, &str), Vec<&PermissionPrincipal>> = BTreeMap::new();
+    for principal in &document.principals {
+        by_identity
+            .entry((principal.issuer.as_str(), principal.subject.as_str()))
+            .or_default()
+            .push(principal);
+    }
+    let mut renamed = std::collections::BTreeMap::new();
+    for ((issuer, subject), rows) in by_identity {
+        if rows.len() < 2 {
+            continue;
+        }
+        let derived = crate::model::principal_id(issuer, subject);
+        let keep = rows
+            .iter()
+            .find(|row| row.id == derived)
+            .or_else(|| rows.iter().min_by(|a, b| a.id.cmp(&b.id)))
+            .map(|row| row.id.clone());
+        let Some(keep) = keep else { continue };
+        for row in rows {
+            if row.id != keep {
+                renamed.insert(row.id.clone(), keep.clone());
+            }
+        }
+    }
+    if renamed.is_empty() {
+        return;
+    }
+    let canonical = |id: &mut PermissionPrincipalId| {
+        if let Some(keep) = renamed.get(id) {
+            *id = keep.clone();
+        }
+    };
+    let grantee = |grantee: &mut PermissionGrantee| {
+        if let PermissionGrantee::Principal(id) = grantee {
+            canonical(id);
+        }
+    };
+    document
+        .principals
+        .retain(|row| !renamed.contains_key(&row.id));
+    let mut seen = BTreeSet::new();
+    document.memberships.retain_mut(|row| {
+        canonical(&mut row.principal_id);
+        seen.insert((row.principal_id.clone(), row.group_id.clone()))
+    });
+    let mut seen = BTreeSet::new();
+    document.bindings.retain_mut(|row| {
+        grantee(&mut row.grantee);
+        seen.insert((row.role_id.clone(), row.grantee.clone()))
+    });
+    let mut seen = BTreeSet::new();
+    document.overrides.retain_mut(|row| {
+        grantee(&mut row.grantee);
+        seen.insert((row.grantee.clone(), row.rule.scope.clone()))
+    });
+    let mut merged: Vec<PermissionGrant> = Vec::with_capacity(document.grants.len());
+    for mut row in std::mem::take(&mut document.grants) {
+        if let PermissionGrantSubject::Principal(id) = &mut row.subject {
+            canonical(id);
+        }
+        if let Some(first) = merged
+            .iter_mut()
+            .find(|first| first.resource == row.resource && first.subject == row.subject)
+        {
+            for scope in row.allow {
+                if !first.allow.contains(&scope) {
+                    first.allow.push(scope);
+                }
+            }
+        } else {
+            merged.push(row);
+        }
+    }
+    document.grants = merged;
 }
 
 pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> PermissionResult<()> {
