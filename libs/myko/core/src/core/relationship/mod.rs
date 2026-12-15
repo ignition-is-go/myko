@@ -92,29 +92,28 @@ pub type ArrayExtractor = fn(&dyn std::any::Any) -> Option<Vec<Arc<str>>>;
 /// Type alias for a function that removes an ID from a parent's array and returns the updated entity
 pub type ArrayRemover = fn(&dyn std::any::Any, &str) -> Option<Arc<dyn AnyItem>>;
 
-/// Type alias for a function that creates an `EnsureFor` entity with dependency IDs populated
-/// Namespace for the IDs `ensure_for` derives. Fixed forever: changing it
-/// would give every service a different ID for the same ensured entity.
-const ENSURE_FOR_ID_NAMESPACE: uuid::Uuid = uuid::uuid!("0fd98042-e1c9-4fb4-893e-3fc72348939c");
-
 /// The ID of the entity `ensure_for` creates for `local_type` and one
 /// combination of dependency IDs, in the attribute's declared order.
 ///
 /// Derived rather than random, so every service that enforces the relation
 /// creates the same row when their writes race on a shared log: the second
-/// SET overwrites the first instead of adding a duplicate.
+/// SET overwrites the first instead of adding a duplicate. It depends only on
+/// the type and the IDs: the type names a v5 namespace under the nil UUID, and
+/// the dependency IDs are hashed within it.
 #[must_use]
 pub fn ensure_for_id(local_type: &str, dep_ids: &[Arc<str>]) -> Arc<str> {
-    let mut name = String::from(local_type);
+    let namespace = uuid::Uuid::new_v5(&uuid::Uuid::nil(), local_type.as_bytes());
+    let mut name = String::new();
     for dep_id in dep_ids {
         // Length-prefixed so ("a:b", "c") and ("a", "b:c") cannot collide.
-        let _ = write!(name, "\u{1f}{}:{dep_id}", dep_id.len());
+        let _ = write!(name, "{}:{dep_id}", dep_id.len());
     }
-    uuid::Uuid::new_v5(&ENSURE_FOR_ID_NAMESPACE, name.as_bytes())
+    uuid::Uuid::new_v5(&namespace, name.as_bytes())
         .to_string()
         .into()
 }
 
+/// Type alias for a function that creates an `EnsureFor` entity with dependency IDs populated
 pub type EntityFactory = fn(&[Arc<str>]) -> Arc<dyn AnyItem>;
 
 /// Represents the different types of entity relationships
