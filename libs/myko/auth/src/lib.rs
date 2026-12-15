@@ -239,6 +239,31 @@ pub trait Authenticator: Send + Sync + 'static {
         self.authenticate(credentials)
     }
 
+    /// Authenticate a bearer token whose `aud` claim names any one of
+    /// `audiences`. [`MykoAuthProvider::with_accepted_audiences`] calls this so
+    /// a server can accept tokens issued for a shared audience, such as the one
+    /// a gateway in front of a group of servers signs users in for.
+    ///
+    /// The default tries [`authenticate_for`](Self::authenticate_for) with each
+    /// audience in turn and returns the last error. Override it to verify the
+    /// token once against the whole list.
+    fn authenticate_for_any<'a>(
+        &'a self,
+        credentials: Credentials,
+        audiences: &'a [String],
+    ) -> BoxFuture<'a, Result<AuthenticatedIdentity, AuthError>> {
+        Box::pin(async move {
+            let mut last = AuthError::Unauthenticated;
+            for audience in audiences {
+                match self.authenticate_for(credentials.clone(), audience).await {
+                    Ok(identity) => return Ok(identity),
+                    Err(error) => last = error,
+                }
+            }
+            Err(last)
+        })
+    }
+
     /// Recheck local credential authority for an admitted identity.
     ///
     /// Stateless authenticators can rely on the session's expiry checks. Stateful
@@ -331,6 +356,7 @@ pub struct MykoAuthProvider {
     mcp_oauth: Option<OAuthResource>,
     api_oauth: Option<OAuthResource>,
     oauth_server: Option<Arc<oauth::OAuthServer>>,
+    accepted_audiences: Vec<String>,
     public_documents: BTreeMap<String, Value>,
 }
 
@@ -364,6 +390,7 @@ impl MykoAuthProvider {
             mcp_oauth: None,
             api_oauth: None,
             oauth_server: None,
+            accepted_audiences: Vec::new(),
             public_documents: BTreeMap::new(),
         }
     }
@@ -398,6 +425,37 @@ impl MykoAuthProvider {
         }
         self.public_documents.insert(path, body);
         Ok(self)
+    }
+
+    /// Also accept bearer tokens issued for any of `audiences`, on the API and
+    /// the MCP endpoint alike. Use it when this server belongs to a group whose
+    /// gateway signs users in for a shared audience: the group's API audience,
+    /// and the gateway's MCP endpoint for tokens it forwards. Each token is
+    /// still verified here: issuer, signature, expiry, and an `aud` naming this
+    /// server's own resource or one of `audiences`.
+    /// # Errors
+    /// Rejects an empty audience.
+    pub fn with_accepted_audiences<I, A>(mut self, audiences: I) -> Result<Self, AuthError>
+    where
+        I: IntoIterator<Item = A>,
+        A: Into<String>,
+    {
+        for audience in audiences {
+            let audience = audience.into();
+            if audience.trim().is_empty() {
+                return Err(AuthError::Unavailable);
+            }
+            if !self.accepted_audiences.contains(&audience) {
+                self.accepted_audiences.push(audience);
+            }
+        }
+        Ok(self)
+    }
+
+    /// Audiences accepted besides this server's own resources.
+    #[must_use]
+    pub fn accepted_audiences(&self) -> &[String] {
+        &self.accepted_audiences
     }
 
     /// The public document registered at the relative `path`, if any.
@@ -692,13 +750,30 @@ impl MykoAuthProvider {
                 .ok_or(AuthError::Unauthenticated)?
                 .authenticate(token);
         }
-        let identity = match audience {
-            Some(audience) => {
+        let identity = match (audience, self.accepted_audiences.is_empty()) {
+            (Some(audience), true) => {
                 self.authenticator
                     .authenticate_for(credentials, audience)
                     .await?
             }
-            None => self.authenticator.authenticate(credentials).await?,
+            (Some(audience), false) => {
+                let audiences: Vec<String> = std::iter::once(audience.to_owned())
+                    .chain(self.accepted_audiences.iter().cloned())
+                    .collect();
+                self.authenticator
+                    .authenticate_for_any(credentials, &audiences)
+                    .await?
+            }
+            (None, true) => self.authenticator.authenticate(credentials).await?,
+            (None, false) => match self.authenticator.authenticate(credentials.clone()).await {
+                Ok(identity) => identity,
+                Err(AuthError::Unauthenticated) => {
+                    self.authenticator
+                        .authenticate_for_any(credentials, &self.accepted_audiences)
+                        .await?
+                }
+                Err(error) => return Err(error),
+            },
         };
         let session = AuthSession::from_identity(
             identity,

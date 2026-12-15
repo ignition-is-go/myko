@@ -17,6 +17,7 @@ mod outbound_queue;
 mod subscription_authorization;
 mod time_limits;
 mod view_sampling;
+mod ws_liveness;
 
 pub mod mcp;
 mod oauth_http;
