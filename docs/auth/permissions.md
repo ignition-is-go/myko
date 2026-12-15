@@ -357,6 +357,44 @@ permission commands. A custom `Authorizer` supplies access through
 `Authorizer::row_access`; returning `None` leaves every row readable once the
 operation is authorized.
 
+### Grant rows from the host
+
+An application that creates a securable row has to give its creator access
+before the creator's own write is checked, and no caller holds the permission
+to edit grants. The host does it with `Permissions::set_grant_as_host`:
+
+```rust,ignore
+let row = PermissionResource { entity_type: "Project".into(), id: project_id };
+let creator = HostGrantSubject::User(HostGrantUser {
+    issuer, subject, email: Some(email), name: None,
+});
+permissions.set_grant_as_host(&row, &creator, &["Project:read".into(), "Project:write".into()], "create project")?;
+// Then write the row through the normal gate, as the caller.
+```
+
+- The call sets what one subject may do on one row to exactly the given
+  scopes. An empty set removes the grant. A subject is `Everyone`, a `Role` or
+  `Principal` that already has a record, or a `User` named by issuer and subject.
+- The grant's ID is a UUID v5 of the row and the subject (`grant_id`), so hosts
+  sharing one event log that write the same grant write one. A grant an
+  administrator already made keeps its ID.
+- A `User` with no principal record is recorded in the same edit, enabled, under
+  `derived_principal_id`, with no roles. A principal recorded earlier under
+  another ID is reused. `Everyone` creates the `@everyone` role record when it
+  is missing. A removal records neither.
+- The call waits for the permission lock and retries when another writer wins.
+  Setting what is already set writes nothing and returns the current revision,
+  so a retry after a lost response is safe. Write the grant first and the row
+  second: a lost row write leaves a grant on an unused ID, and repeating both
+  steps completes it.
+- The edit passes the checks a caller's edit does: validation, scopes the
+  catalog knows, the 10,000-record cap, and the guard against leaving no
+  administrator. It skips only the check of the caller's own authority. The
+  audit actor is `Operator { identity: "host: <reason>" }`.
+- `Permissions::grants_on(&row)` lists the grants on one row, ordered by ID.
+
+The host decides who may call this. It is not reachable by a client.
+
 ### How one decision is made
 
 For one action on one row:

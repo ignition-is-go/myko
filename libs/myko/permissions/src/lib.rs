@@ -62,6 +62,6 @@ pub use model::*;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use operator::{OperatorPrincipal, bootstrap, recover, replace_as_operator};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub use runtime::{CredentialScopeMode, Permissions};
+pub use runtime::{CredentialScopeMode, HostGrantSubject, HostGrantUser, Permissions, grant_id};
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use storage::{FilePermissionStorage, MemoryPermissionStorage, PermissionStorage};

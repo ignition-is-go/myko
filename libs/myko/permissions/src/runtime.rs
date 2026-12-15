@@ -33,6 +33,9 @@ use std::{
     time::Duration,
 };
 
+mod host_grants;
+pub use host_grants::{HostGrantSubject, HostGrantUser, grant_id};
+
 /// Select explicitly whether OAuth scopes constrain the local role grants.
 #[derive(Clone, Copy, Debug)]
 pub enum CredentialScopeMode {

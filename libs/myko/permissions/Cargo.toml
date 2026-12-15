@@ -87,3 +87,7 @@ required-features = ["server"]
 [[test]]
 name = "shared_postgres"
 required-features = ["server"]
+
+[[test]]
+name = "host_grants"
+required-features = ["server"]
