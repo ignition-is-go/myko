@@ -429,8 +429,9 @@ fn h7_the_stored_grant_id_is_stable_and_distinct_per_row_and_subject() -> TestRe
     };
     let host = user("maker");
     let id = stored("HgFolder", "x", &host, &maker)?;
-    // Pinned: the admin edit path derives this same id for the pair, and a
-    // grant written by either must meet the other's in one row.
+    // Pinned: the id the administrator edit path derives for the pair, so a
+    // new host grant and a new administrator grant name the same id. That
+    // alone does not make hosts sharing a log converge.
     assert_eq!(id, "dfc0a9cf-f1b4-598b-a32f-99959a94acd7");
     assert_eq!(id, stored("HgFolder", "x", &host, &maker)?);
     assert_ne!(id, stored("HgFolder", "y", &host, &maker)?);
@@ -553,9 +554,8 @@ fn a_grant_to_everyone_creates_the_role_record_and_reaches_a_stranger() -> TestR
 }
 
 #[test]
-fn reading_one_row_returns_only_its_grants_in_id_order() -> TestResult {
+fn reading_one_row_returns_only_its_grants() -> TestResult {
     let f = fixture()?;
-    // Derived ids are unordered by subject, so eight subjects expose a missing sort.
     for n in 0..8 {
         grant_host(&f, "r1", &user(&format!("u{n}")), &read_write())?;
     }
@@ -569,10 +569,6 @@ fn reading_one_row_returns_only_its_grants_in_id_order() -> TestResult {
     let grants = f.permissions.grants_on(&row("r1"))?;
     assert_eq!(grants.len(), 9);
     assert!(grants.iter().all(|grant| grant.resource == row("r1")));
-    let ids: Vec<_> = grants.iter().map(|grant| grant.id.to_string()).collect();
-    let mut sorted = ids.clone();
-    sorted.sort();
-    assert_eq!(ids, sorted);
     assert!(f.permissions.grants_on(&row("none"))?.is_empty());
     Ok(())
 }
@@ -680,5 +676,67 @@ fn a_policy_with_no_administrator_and_no_superadmin_refuses_the_first_grant() ->
     assert_eq!(refused, Err(PermissionError::LockedOut));
     assert!(storage.load()?.is_none());
     assert!(permissions.grants_on(&row("l1"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn reading_one_row_sorts_and_filters_what_the_store_holds() -> TestResult {
+    let seed = Arc::new(MemoryPermissionStorage::new());
+    bootstrap(
+        seed.as_ref(),
+        OperatorPrincipal {
+            issuer: ISSUER.into(),
+            subject: "admin".into(),
+            kind: PermissionPrincipalKind::User,
+            name: "admin".into(),
+        },
+        "fixture-operator",
+        "first administrator",
+    )?;
+    let current = seed.load()?.ok_or("no policy")?;
+    let admin = current
+        .document
+        .principals
+        .first()
+        .ok_or("no administrator principal")?
+        .id
+        .clone();
+    let mut document = current.document.clone();
+    document.principals.push(recorded("second", "second"));
+    // Stored in descending id order, with one grant on another row between them.
+    document.grants.push(principal_grant(
+        "zz",
+        "o1",
+        admin.as_ref(),
+        &["HgFolder:read"],
+    ));
+    document.grants.push(principal_grant(
+        "mm",
+        "o2",
+        admin.as_ref(),
+        &["HgFolder:read"],
+    ));
+    document
+        .grants
+        .push(principal_grant("aa", "o1", "second", &["HgFolder:read"]));
+    replace_as_operator(
+        seed.as_ref(),
+        current.revision,
+        document,
+        "fixture",
+        "seed",
+        false,
+    )?;
+    let server = MykoServer::builder().build();
+    let permissions = Permissions::new(seed, CredentialScopeMode::LocalGrants);
+    permissions.attach(Arc::new(server.ctx()))?;
+
+    let ids: Vec<_> = permissions
+        .grants_on(&row("o1"))?
+        .iter()
+        .map(|grant| grant.id.to_string())
+        .collect();
+
+    assert_eq!(ids, ["aa", "zz"]);
     Ok(())
 }

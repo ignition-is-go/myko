@@ -126,8 +126,8 @@ impl Permissions {
     /// set removes the grant. The grant's id derives from the row and subject.
     ///
     /// The call waits for the permission lock and retries when another writer
-    /// wins. A call that changes nothing writes nothing, so a retry after a
-    /// lost response is safe. The edit passes the same validation, unknown-scope,
+    /// wins. A call that changes nothing writes nothing; a repeat after the
+    /// grant was changed or revoked in the meantime sets it again. The edit passes the same validation, unknown-scope,
     /// record-cap and lockout checks as a caller's, and is recorded as
     /// `Operator { identity: "host: <reason>" }`.
     ///

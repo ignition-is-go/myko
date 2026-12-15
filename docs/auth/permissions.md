@@ -376,18 +376,17 @@ permissions.set_grant_as_host(&row, &creator, &["Project:read".into(), "Project:
 - The call sets what one subject may do on one row to exactly the given
   scopes. An empty set removes the grant. A subject is `Everyone`, a `Role` or
   `Principal` that already has a record, or a `User` named by issuer and subject.
-- The grant's ID is a UUID v5 of the row and the subject (`PermissionGrant::id_for`), so hosts
-  sharing one event log that write the same grant write one. A grant an
-  administrator already made keeps its ID.
+- The grant's ID is a UUID v5 of the row and the subject
+  (`PermissionGrant::id_for`). A grant an administrator already made keeps its
+  ID, and stored IDs are never rewritten.
 - A `User` with no principal record is recorded in the same edit, enabled, under
   `derived_principal_id`, with no roles. A principal recorded earlier under
   another ID is reused. `Everyone` creates the `@everyone` role record when it
   is missing. A removal records neither.
 - The call waits for the permission lock and retries when another writer wins.
-  Setting what is already set writes nothing and returns the current revision,
-  so a retry after a lost response is safe. Write the grant first and the row
-  second: a lost row write leaves a grant on an unused ID, and repeating both
-  steps completes it.
+  Setting what is already set writes nothing and returns the current revision.
+  Write the grant first and the row second: a lost row write leaves a grant on
+  an unused ID, and repeating both steps completes it.
 - The edit passes the checks a caller's edit does: validation, scopes the
   catalog knows, the 10,000-record cap, and the guard against leaving no
   administrator. It skips only the check of the caller's own authority. The
@@ -396,14 +395,17 @@ permissions.set_grant_as_host(&row, &creator, &["Project:read".into(), "Project:
 
 Retry limits:
 
-- A repeat is a no-op only while the grant still matches. If another edit has
-  changed or removed the grant since, the repeat sets it again.
+- A repeat writes nothing only while the grant still matches. If another edit
+  has changed or removed the grant since, the repeat sets it again, which can
+  restore a grant that was revoked in the meantime. Repeat a call only when
+  that is what you want.
 - A conflict is retried against the current policy, so a competing edit made in
   between is kept. After eight conflicts the call returns `Busy`.
 - On a shared event log, the storage adapter compares only the revision it has
-  seen locally. Two hosts that write at the same moment can both succeed, and
-  the log's convergence settles them. Grants keep one derived ID per row and
-  subject, so they converge to one grant.
+  seen locally, so two hosts that write at the same moment can both succeed.
+  The call does not make them converge. Using the same ID for a new grant of
+  one subject on one row does not by itself prevent a duplicate, and it does
+  not cover administrator edits that name another ID.
 
 The host decides who may call this. It is not reachable by a client.
 
