@@ -91,9 +91,11 @@ pub enum Origin {
     Replay,
     /// An event another host wrote to a shared log, applied as this host tails
     /// it. The writer validated and recorded it, so it is neither prepared nor
-    /// persisted again. It cascades into the relations this host declares and
-    /// reaches this host's sagas: reactions belong to the host that declares
-    /// them, not the host that wrote the event. Cascade products are this
+    /// persisted again, and it does not produce: `apply_logged` hands sagas
+    /// the event as written, keeping its writer's `source_id` and `tx`. It
+    /// cascades into the relations this host declares and reaches this host's
+    /// sagas: reactions belong to the host that declares them, not the host
+    /// that wrote the event. Cascade products are this
     /// host's own writes and persist as usual; cascades are idempotent because
     /// derived IDs are deterministic.
     Logged,
@@ -123,7 +125,7 @@ impl Origin {
     /// Whether this origin's mutations are written to the durable persister
     /// when applied. An admitted write was written when it was admitted.
     const fn should_persist(self) -> bool {
-        self.should_produce() && !matches!(self, Self::Admitted | Self::Logged)
+        self.should_produce() && !matches!(self, Self::Admitted)
     }
 
     /// Whether a rewrite or validation still has to run when the mutation is
@@ -139,7 +141,7 @@ impl Origin {
     const fn should_produce(self) -> bool {
         !matches!(
             self,
-            Self::RelationshipFixup | Self::Transient | Self::Replay
+            Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Logged
         )
     }
 }
@@ -2464,6 +2466,10 @@ impl MykoServerContext {
                     EdgeApplyMode::Authoritative,
                 ) {
                     tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
+                } else if let Some(sink) =
+                    self.matching_event_sink(&event.item_type, event.change_type)
+                {
+                    self.send_record_to_saga(sink, self.event_record(event.clone()));
                 }
             }
             // A delete whose row no longer parses into the current shape still

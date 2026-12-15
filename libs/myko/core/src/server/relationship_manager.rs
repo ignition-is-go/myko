@@ -2374,17 +2374,24 @@ mod ensure_for_cascade_tests {
         let (reader, reader_rows, sagas, persisted) = service();
         let parent = make_parent("p1");
 
-        reader.apply_logged(&logged_by(&parent, &writer));
+        let logged = logged_by(&parent, &writer);
+        reader.apply_logged(&logged);
 
         assert!(
             reader_rows
                 .get("Parent")
                 .is_some_and(|store| store.get_value(&"p1".into()).is_some())
         );
+        let delivered: Vec<_> = sagas
+            .try_iter()
+            .filter(|event| event.item_type.as_ref() == "Parent")
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        // Sagas see the event as its writer wrote it, not as this host's own.
         assert!(
-            sagas
-                .try_iter()
-                .any(|event| event.item_type.as_ref() == "Parent")
+            delivered
+                .iter()
+                .all(|event| event.source_id == logged.source_id && event.tx == logged.tx)
         );
         assert_eq!(persisted.of_type("Parent"), 0);
         // The cascade it ran is this service's own write.
