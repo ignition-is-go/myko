@@ -121,52 +121,6 @@ fn resolve(
     })
 }
 
-/// The ID of the grant of one subject on one row.
-///
-/// It is a UUID v5 of the row and the subject, so hosts that write the same
-/// grant at the same time, such as hosts sharing one event log, write one
-/// grant rather than two.
-#[must_use]
-pub fn grant_id(resource: &PermissionResource, subject: &PermissionGrantSubject) -> String {
-    const NAMESPACE: uuid::Uuid = uuid::uuid!("6f1d0f3e-5b8a-4c51-9a57-2f9e1c0d7a42");
-    let subject = match subject {
-        PermissionGrantSubject::Role(id) => format!("role\u{1f}{id}"),
-        PermissionGrantSubject::Principal(id) => format!("principal\u{1f}{id}"),
-    };
-    // Lengths prefix the free text, so no row and subject pair can spell the
-    // same name as another.
-    let name = format!(
-        "{}:{}\u{1f}{}:{}\u{1f}{subject}",
-        resource.entity_type.len(),
-        resource.entity_type,
-        resource.id.len(),
-        resource.id
-    );
-    uuid::Uuid::new_v5(&NAMESPACE, name.as_bytes()).to_string()
-}
-
-/// The checks a caller's edit passes, so a host grant cannot leave a policy
-/// that an administrator's edit would be refused for.
-fn accept(
-    before: Option<&crate::PermissionDocument>,
-    after: &crate::PermissionDocument,
-    superadmin_configured: bool,
-) -> PermissionResult<()> {
-    engine::validate(after, false)?;
-    // A scope the catalog does not know is refused only when this edit
-    // introduces it, so a policy that already holds one stays editable.
-    let stale = before.map(engine::unknown_scopes).unwrap_or_default();
-    if let Some(scope) = engine::unknown_scopes(after).difference(&stale).next() {
-        return Err(PermissionError::Invalid(format!(
-            "unknown permission scope: {scope}"
-        )));
-    }
-    if engine::locks_out(before, after, superadmin_configured) {
-        return Err(PermissionError::LockedOut);
-    }
-    Ok(())
-}
-
 impl Permissions {
     /// Set what `subject` is allowed on `resource` to exactly `allow`; an empty
     /// set removes the grant. The grant's id derives from the row and subject.
@@ -232,7 +186,7 @@ impl Permissions {
                     document.principals.extend(resolved.principal);
                     document.roles.extend(resolved.role);
                     document.grants.push(PermissionGrant {
-                        id: grant_id(resource, &resolved.subject).into(),
+                        id: PermissionGrant::id_for(resource, &resolved.subject),
                         authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
                         resource: resource.clone(),
                         subject: resolved.subject,
@@ -246,11 +200,14 @@ impl Permissions {
                     change_id: current.change_id.clone(),
                 });
             }
-            accept(
+            engine::validate_edit(&current.document, &document)?;
+            if engine::locks_out(
                 stored.map(|_| &current.document),
                 &document,
                 self.superadmin_email().is_some(),
-            )?;
+            ) {
+                return Err(PermissionError::LockedOut);
+            }
             let next = PermissionAuthority {
                 id: PermissionAuthorityId::from(AUTHORITY_ID),
                 revision: current.revision.checked_add(1).ok_or_else(|| {
@@ -306,49 +263,5 @@ impl Permissions {
             .unwrap_or_default();
         grants.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(grants)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::model::{PermissionGrantee, PermissionRoleBinding, SUPERADMIN_ROLE_ID};
-
-    fn administered() -> crate::PermissionDocument {
-        let admin = derived_principal_id("issuer", "admin");
-        crate::PermissionDocument {
-            principals: vec![PermissionPrincipal {
-                id: admin.clone(),
-                authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-                issuer: "issuer".into(),
-                subject: "admin".into(),
-                kind: PermissionPrincipalKind::User,
-                enabled: true,
-                name: "admin".into(),
-                email: None,
-            }],
-            bindings: vec![PermissionRoleBinding {
-                id: "bind".into(),
-                authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
-                role_id: SUPERADMIN_ROLE_ID.into(),
-                grantee: PermissionGrantee::Principal(admin),
-            }],
-            ..Default::default()
-        }
-    }
-
-    // A host edit never touches principals or bindings, so the lockout guard
-    // cannot be reached through `set_grant_as_host`; this pins that `accept`
-    // still applies it if an edit ever could.
-    #[test]
-    fn accept_refuses_an_edit_that_removes_the_last_administrator() {
-        let before = administered();
-        let mut after = before.clone();
-        after.bindings.clear();
-        assert_eq!(
-            accept(Some(&before), &after, false),
-            Err(PermissionError::LockedOut)
-        );
-        assert_eq!(accept(Some(&before), &after, true), Ok(()));
     }
 }

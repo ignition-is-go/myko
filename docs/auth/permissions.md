@@ -205,6 +205,7 @@ still validate and persist so that existing data loads.
 | --- | --- |
 | Principals, roles, ordinary bindings, overrides, grants, email rules | A caller holding that entity's write or delete grant, or a superadmin |
 | Binding or unbinding `superadmin`, directly or through an email rule | A superadmin only |
+| One subject's grant on one row, by the application | The host, through `set_grant_as_host` ([Grant rows from the host](#grant-rows-from-the-host)) |
 | The configured superadmin email | The host, through configuration |
 | Any change while no superadmin can sign in | The host, through `recover` |
 
@@ -375,7 +376,7 @@ permissions.set_grant_as_host(&row, &creator, &["Project:read".into(), "Project:
 - The call sets what one subject may do on one row to exactly the given
   scopes. An empty set removes the grant. A subject is `Everyone`, a `Role` or
   `Principal` that already has a record, or a `User` named by issuer and subject.
-- The grant's ID is a UUID v5 of the row and the subject (`grant_id`), so hosts
+- The grant's ID is a UUID v5 of the row and the subject (`PermissionGrant::id_for`), so hosts
   sharing one event log that write the same grant write one. A grant an
   administrator already made keeps its ID.
 - A `User` with no principal record is recorded in the same edit, enabled, under
@@ -392,6 +393,17 @@ permissions.set_grant_as_host(&row, &creator, &["Project:read".into(), "Project:
   administrator. It skips only the check of the caller's own authority. The
   audit actor is `Operator { identity: "host: <reason>" }`.
 - `Permissions::grants_on(&row)` lists the grants on one row, ordered by ID.
+
+Retry limits:
+
+- A repeat is a no-op only while the grant still matches. If another edit has
+  changed or removed the grant since, the repeat sets it again.
+- A conflict is retried against the current policy, so a competing edit made in
+  between is kept. After eight conflicts the call returns `Busy`.
+- On a shared event log, the storage adapter compares only the revision it has
+  seen locally. Two hosts that write at the same moment can both succeed, and
+  the log's convergence settles them. Grants keep one derived ID per row and
+  subject, so they converge to one grant.
 
 The host decides who may call this. It is not reachable by a client.
 

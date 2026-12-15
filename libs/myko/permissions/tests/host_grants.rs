@@ -19,10 +19,10 @@ use myko_auth::{
 use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionGrantChanges, CredentialScopeMode,
     HostGrantSubject, HostGrantUser, MemoryPermissionStorage, OperatorPrincipal,
-    PermissionAuditActor, PermissionAuthorityId, PermissionChange, PermissionError,
-    PermissionGrant, PermissionGrantChange, PermissionGrantSubject, PermissionPrincipal,
-    PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, Permissions, bootstrap,
-    derived_principal_id, grant_id,
+    PermissionAuditActor, PermissionAuthority, PermissionAuthorityId, PermissionChange,
+    PermissionError, PermissionGrant, PermissionGrantChange, PermissionGrantSubject,
+    PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionResource,
+    PermissionStorage, Permissions, bootstrap, derived_principal_id, replace_as_operator,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -405,31 +405,46 @@ fn h6_concurrent_host_grants_all_land() -> TestResult {
 }
 
 #[test]
-fn h7_grant_ids_are_stable_and_distinct_per_row_and_subject() {
-    let maker = PermissionGrantSubject::Principal("maker".into());
-    let id = grant_id(&row("x"), &maker);
-    assert_eq!(id, grant_id(&row("x"), &maker));
-    assert_ne!(id, grant_id(&row("y"), &maker));
+fn h7_the_stored_grant_id_is_stable_and_distinct_per_row_and_subject() -> TestResult {
+    let f = fixture()?;
+    let maker = PermissionGrantSubject::Principal(PermissionPrincipalId::from("maker"));
+    let everyone = PermissionGrantSubject::Role(RoleKey::EVERYONE.into());
+    let stored = |entity: &str,
+                  row_id: &str,
+                  host: &HostGrantSubject,
+                  subject: &PermissionGrantSubject|
+     -> TestResult<String> {
+        let resource = PermissionResource {
+            entity_type: entity.into(),
+            id: row_id.into(),
+        };
+        f.permissions
+            .set_grant_as_host(&resource, host, &read_write(), REASON)?;
+        f.permissions
+            .grants_on(&resource)?
+            .into_iter()
+            .find(|grant| &grant.subject == subject)
+            .map(|grant| grant.id.to_string())
+            .ok_or_else(|| "no grant stored".into())
+    };
+    let host = user("maker");
+    let id = stored("HgFolder", "x", &host, &maker)?;
+    // Pinned: the admin edit path derives this same id for the pair, and a
+    // grant written by either must meet the other's in one row.
+    assert_eq!(id, "dfc0a9cf-f1b4-598b-a32f-99959a94acd7");
+    assert_eq!(id, stored("HgFolder", "x", &host, &maker)?);
+    assert_ne!(id, stored("HgFolder", "y", &host, &maker)?);
+    assert_ne!(id, stored("HgOther", "x", &host, &maker)?);
     assert_ne!(
         id,
-        grant_id(
-            &row("x"),
-            &PermissionGrantSubject::Principal("other".into())
-        )
+        stored("HgFolder", "x", &HostGrantSubject::Everyone, &everyone)?
     );
+    // "ab"+"c" and "a"+"bc" must not collide.
     assert_ne!(
-        id,
-        grant_id(&row("x"), &PermissionGrantSubject::Role("maker".into()))
+        stored("ab", "c", &host, &maker)?,
+        stored("a", "bc", &host, &maker)?
     );
-    let split_a = PermissionResource {
-        entity_type: "ab".into(),
-        id: "c".into(),
-    };
-    let split_b = PermissionResource {
-        entity_type: "a".into(),
-        id: "bc".into(),
-    };
-    assert_ne!(grant_id(&split_a, &maker), grant_id(&split_b, &maker));
+    Ok(())
 }
 
 #[test]
@@ -540,7 +555,10 @@ fn a_grant_to_everyone_creates_the_role_record_and_reaches_a_stranger() -> TestR
 #[test]
 fn reading_one_row_returns_only_its_grants_in_id_order() -> TestResult {
     let f = fixture()?;
-    grant_host(&f, "r1", &user("maker"), &read_write())?;
+    // Derived ids are unordered by subject, so eight subjects expose a missing sort.
+    for n in 0..8 {
+        grant_host(&f, "r1", &user(&format!("u{n}")), &read_write())?;
+    }
     grant_host(
         &f,
         "r1",
@@ -549,12 +567,118 @@ fn reading_one_row_returns_only_its_grants_in_id_order() -> TestResult {
     )?;
     grant_host(&f, "r2", &user("maker"), &read_write())?;
     let grants = f.permissions.grants_on(&row("r1"))?;
-    assert_eq!(grants.len(), 2);
+    assert_eq!(grants.len(), 9);
     assert!(grants.iter().all(|grant| grant.resource == row("r1")));
     let ids: Vec<_> = grants.iter().map(|grant| grant.id.to_string()).collect();
     let mut sorted = ids.clone();
     sorted.sort();
     assert_eq!(ids, sorted);
     assert!(f.permissions.grants_on(&row("none"))?.is_empty());
+    Ok(())
+}
+
+/// Storage that lets one rival edit land between the host's read and its
+/// compare-and-swap, so the host's first attempt is stale.
+struct RivalOnce {
+    inner: Arc<MemoryPermissionStorage>,
+    rival: std::sync::Mutex<Option<PermissionPrincipal>>,
+    swaps: std::sync::atomic::AtomicUsize,
+}
+
+impl PermissionStorage for RivalOnce {
+    fn load(&self) -> myko_permissions::PermissionResult<Option<PermissionAuthority>> {
+        self.inner.load()
+    }
+
+    fn compare_and_swap(
+        &self,
+        expected: Option<u64>,
+        next: &PermissionAuthority,
+    ) -> myko_permissions::PermissionResult<()> {
+        self.swaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rival = self
+            .rival
+            .lock()
+            .map_err(|_| PermissionError::Detached)?
+            .take();
+        if let Some(principal) = rival {
+            let current = self.inner.load()?.ok_or(PermissionError::Detached)?;
+            let mut document = current.document.clone();
+            document.principals.push(principal);
+            replace_as_operator(
+                self.inner.as_ref(),
+                current.revision,
+                document,
+                "rival",
+                "competing edit",
+                false,
+            )?;
+        }
+        self.inner.compare_and_swap(expected, next)
+    }
+}
+
+#[test]
+fn a_stale_swap_is_retried_on_the_reloaded_policy_and_keeps_the_rival_edit() -> TestResult {
+    let seed = Arc::new(MemoryPermissionStorage::new());
+    bootstrap(
+        seed.as_ref(),
+        OperatorPrincipal {
+            issuer: ISSUER.into(),
+            subject: "admin".into(),
+            kind: PermissionPrincipalKind::User,
+            name: "admin".into(),
+        },
+        "fixture-operator",
+        "first administrator",
+    )?;
+    let start = seed.load()?.ok_or("no policy")?.revision;
+    let storage = Arc::new(RivalOnce {
+        inner: seed.clone(),
+        rival: std::sync::Mutex::new(Some(recorded("rival", "rival"))),
+        swaps: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let server = MykoServer::builder().build();
+    let permissions = Permissions::new(storage.clone(), CredentialScopeMode::LocalGrants);
+    permissions.attach(Arc::new(server.ctx()))?;
+
+    let result =
+        permissions.set_grant_as_host(&row("s1"), &user("maker"), &read_write(), REASON)?;
+
+    let stored = seed.load()?.ok_or("no policy")?;
+    assert_eq!(storage.swaps.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(stored.revision, start + 2);
+    assert_eq!(result.revision, stored.revision);
+    assert!(
+        stored
+            .document
+            .principals
+            .iter()
+            .any(|p| p.subject == "rival")
+    );
+    assert!(
+        stored
+            .document
+            .principals
+            .iter()
+            .any(|p| p.subject == "maker")
+    );
+    assert_eq!(stored.document.grants.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_policy_with_no_administrator_and_no_superadmin_refuses_the_first_grant() -> TestResult {
+    let server = MykoServer::builder().build();
+    let storage = Arc::new(MemoryPermissionStorage::new());
+    let permissions = Permissions::new(storage.clone(), CredentialScopeMode::LocalGrants);
+    permissions.attach(Arc::new(server.ctx()))?;
+    assert!(storage.load()?.is_none());
+
+    let refused = permissions.set_grant_as_host(&row("l1"), &user("maker"), &read_write(), REASON);
+
+    assert_eq!(refused, Err(PermissionError::LockedOut));
+    assert!(storage.load()?.is_none());
+    assert!(permissions.grants_on(&row("l1"))?.is_empty());
     Ok(())
 }

@@ -360,6 +360,22 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
     validate_role_rules(document, &roles)
 }
 
+/// The checks every edit of the policy passes, whoever makes it: the document
+/// validates, and no scope the catalog lacks is introduced. A scope that `before`
+/// already held stays editable, so a policy written before a scope was removed
+/// can still be changed.
+pub fn validate_edit(
+    before: &PermissionDocument,
+    after: &PermissionDocument,
+) -> PermissionResult<()> {
+    validate(after, false)?;
+    let stale = unknown_scopes(before);
+    if let Some(scope) = unknown_scopes(after).difference(&stale).next() {
+        return Err(invalid(format!("unknown permission scope: {scope}")));
+    }
+    Ok(())
+}
+
 fn validate_role_rules(
     document: &PermissionDocument,
     roles: &BTreeSet<String>,
