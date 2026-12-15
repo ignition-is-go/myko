@@ -4,7 +4,7 @@ use crate::{
     model::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
         PermissionChangeMode, PermissionChangeResult, PermissionDocument, PermissionGrantee,
-        PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionRoleBinding,
+        PermissionPrincipal, PermissionPrincipalKind, PermissionRoleBinding,
         PermissionRoleBindingId, PermissionRoleId, SUPERADMIN_ROLE_ID,
     },
     storage::PermissionStorage,
@@ -152,7 +152,7 @@ fn administrator_document(
             candidate.issuer == principal.issuer && candidate.subject == principal.subject
         })
         .map_or_else(
-            || PermissionPrincipalId::from(uuid::Uuid::new_v4().to_string()),
+            || crate::model::derived_principal_id(&principal.issuer, &principal.subject),
             |candidate| candidate.id.clone(),
         );
     document.principals.retain(|candidate| candidate.id != id);

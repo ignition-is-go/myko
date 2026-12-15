@@ -110,9 +110,21 @@ Add `.with_user_discovery()` to `PermissionAuthenticator` to record authenticate
 non-delegated users in an initialized authority. Discovery does not bootstrap an
 empty authority, grant roles, or re-enable an existing principal. The trusted
 `verified_email` claim supplies the display name when present; otherwise the
-provider subject is used. Concurrent admission is deduplicated by issuer and
-subject, with storage compare-and-swap retries. The attached runtime publishes
-the committed principal before authentication returns.
+provider subject is used. The attached runtime publishes the committed principal
+before authentication returns.
+
+A new principal's ID is a UUID v5 of its issuer and subject
+(`derived_principal_id`). Discovery, bootstrap and recovery all use it, so
+servers that share one event log and record the same user at the same time
+write one principal, not two. Principals recorded earlier keep their IDs.
+
+A log can still hold two principals for one issuer and subject: servers recorded
+them that way before IDs were derived, and an administrator can record one under
+an ID of their choosing. Such a policy loads as one principal. The one with the
+derived ID is kept, or else the one with the lowest ID, and it stays enabled
+only if every copy was. Bindings, overrides and grants of the others move to it;
+grants on the same row combine their scopes, so no access is lost. The next
+accepted edit stores the combined policy.
 
 ### Enforce administration separately from application policy
 
