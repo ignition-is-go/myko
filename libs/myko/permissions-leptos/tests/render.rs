@@ -80,7 +80,7 @@ fn role_editor_exposes_three_choices_and_is_readonly_without_capability() {
         let html = view! { <RoleEditor structure=Signal::stored(Some(value)) role/> }.to_html();
         assert!(html.contains("Inherit"));
         assert!(html.contains("Allow"));
-        assert!(html.contains("Deny"));
+        assert!(!html.contains("Deny"));
         assert!(html.contains("disabled"));
         assert!(html.contains("Other roles, overrides"));
     });

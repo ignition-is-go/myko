@@ -7,9 +7,18 @@ mod controllers;
 mod editing;
 mod matrix;
 
+mod access;
+pub use access::{
+    EVERYONE_ROLE_ID, EmailMatchKind, ResourceGrantSummary, RoleRuleSummary, SuperadminEntry,
+    SuperadminSource, create_everyone_role, email_match, email_match_text, grant_subject_key,
+    grant_subject_label, grantable_scopes, new_email_role_rule, new_grant, parse_grant_subject,
+    resource_grants, set_grant_scope, superadmins, use_email_role_rules, use_email_rule_changes,
+    use_email_rule_role_options, use_everyone_role_exists, use_grant_changes,
+    use_grant_subject_options, use_grantable_scopes, use_resource_grants, use_superadmins,
+};
 pub use components::{
-    GroupMembershipEditor, PermissionExplorer, PermissionMutationStatus, PrincipalAccessInspector,
-    RoleEditor,
+    EmailRoleRulesEditor, GroupMembershipEditor, PermissionExplorer, PermissionMutationStatus,
+    PrincipalAccessInspector, ResourceGrantsEditor, RoleEditor, SuperadminList,
 };
 pub use connection::{PermissionConnection, PermissionMutationState, use_permissions};
 pub use editing::{MembershipEdit, RoleEdit, RoleRuleChoice, set_role_rule};

@@ -421,13 +421,20 @@ pub fn use_permission_reference(
     })
 }
 
-/// Revision-safe batch mutation action and its advertised edit capability.
-#[must_use]
-pub fn use_permission_changes(
+/// Settles one dispatched permission edit.
+pub type MutationDone = Box<dyn Fn(Result<PermissionChangeResult, String>) + Send + Sync>;
+
+/// Revision-safe mutation: enabled while any of `operations` is advertised as allowed and no
+/// edit is pending. `send` dispatches one command at the current revision and reports through
+/// the supplied completion, which ignores results that arrive after a newer edit or a disconnect.
+pub fn use_permission_mutation<I>(
     permissions: PermissionConnection,
-    reason: impl Into<String>,
-) -> (Signal<bool>, Callback<Vec<PermissionChange>>) {
-    let reason = StoredValue::new(reason.into());
+    operations: &'static [&'static str],
+    send: impl Fn(&myko_leptos::CommandSink, u64, I, MutationDone) + Send + Sync + 'static,
+) -> (Signal<bool>, Callback<I>)
+where
+    I: Send + Sync + 'static,
+{
     let active_request = RwSignal::new(None::<String>);
     Effect::new(move || {
         if permissions.mutation.get() != PermissionMutationState::Pending {
@@ -437,12 +444,13 @@ pub fn use_permission_changes(
     let sink = myko_leptos::use_command_sink();
     let can_edit = Memo::new(move |_| {
         permissions.structure.get().is_some_and(|value| {
-            value.commands.iter().any(|command| {
-                command.operation == stringify!(ApplyPermissionChanges) && command.allowed
-            })
+            value
+                .commands
+                .iter()
+                .any(|command| command.allowed && operations.contains(&command.operation.as_str()))
         }) && permissions.mutation.get() != PermissionMutationState::Pending
     });
-    let apply = Callback::new(move |changes: Vec<PermissionChange>| {
+    let apply = Callback::new(move |input: I| {
         if !can_edit.get_untracked() {
             return;
         }
@@ -456,30 +464,47 @@ pub fn use_permission_changes(
         let request = uuid::Uuid::new_v4().to_string();
         active_request.set(Some(request.clone()));
         permissions.mutation.set(PermissionMutationState::Pending);
-        sink.dispatch::<_, PermissionChangeResult>(
-            ApplyPermissionChanges {
-                expected_revision: revision,
-                changes,
-                reason: reason.get_value(),
-            },
-            move |result| {
-                if active_request.try_get_untracked().flatten().as_ref() != Some(&request)
-                    || permissions.mutation.try_get_untracked()
-                        != Some(PermissionMutationState::Pending)
-                {
-                    return;
-                }
-                let _ = permissions.mutation.try_set(match result {
-                    Ok(result) => PermissionMutationState::Saved {
-                        revision: result.revision,
-                        change_id: result.change_id,
-                    },
-                    Err(error) => PermissionMutationState::Error(error),
-                });
-            },
-        );
+        let done: MutationDone = Box::new(move |result| {
+            if active_request.try_get_untracked().flatten().as_ref() != Some(&request)
+                || permissions.mutation.try_get_untracked()
+                    != Some(PermissionMutationState::Pending)
+            {
+                return;
+            }
+            let _ = permissions.mutation.try_set(match result {
+                Ok(result) => PermissionMutationState::Saved {
+                    revision: result.revision,
+                    change_id: result.change_id,
+                },
+                Err(error) => PermissionMutationState::Error(error),
+            });
+        });
+        send(&sink, revision, input, done);
     });
     (can_edit.into(), apply)
+}
+
+/// Revision-safe batch mutation action and its advertised edit capability.
+#[must_use]
+pub fn use_permission_changes(
+    permissions: PermissionConnection,
+    reason: impl Into<String>,
+) -> (Signal<bool>, Callback<Vec<PermissionChange>>) {
+    let reason = StoredValue::new(reason.into());
+    use_permission_mutation(
+        permissions,
+        &[stringify!(ApplyPermissionChanges)],
+        move |sink, revision, changes, done| {
+            sink.dispatch::<_, PermissionChangeResult>(
+                ApplyPermissionChanges {
+                    expected_revision: revision,
+                    changes,
+                    reason: reason.get_value(),
+                },
+                done,
+            );
+        },
+    )
 }
 
 /// Rule choices indexed once per draft update, rather than scanning the role in every cell.
