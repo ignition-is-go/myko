@@ -110,7 +110,7 @@ pub use source::RlSource;
 pub use take::RlTake;
 
 /// Bearer token = principal.
-struct Tokens;
+pub struct Tokens;
 impl Authenticator for Tokens {
     fn authenticate(
         &self,
@@ -332,7 +332,8 @@ pub async fn live_fixture() -> TestResult<(Fixture, Arc<LivePolicy>)> {
     Ok((fixture_with(provider).await?, policy))
 }
 
-async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
+/// The fixture behind `provider`, which authenticates with [`Tokens`].
+pub async fn fixture_with(provider: MykoAuthProvider) -> TestResult<Fixture> {
     let server = Arc::new(MykoServer::builder().build());
     let ctx = server.ctx();
     for p in ["a", "b"] {
