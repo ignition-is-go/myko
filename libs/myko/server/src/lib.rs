@@ -199,6 +199,11 @@ impl MykoServerBuilder {
     }
 
     /// Set the server host ID (auto-generated if not set).
+    ///
+    /// Events this server writes carry the id, and tailing a shared log skips
+    /// events under it as already applied. A restart may reuse the id: startup
+    /// loads the rows an earlier run wrote under it. Two servers running at
+    /// once under one id skip each other's events.
     #[must_use]
     pub const fn with_host_id(mut self, id: Uuid) -> Self {
         self.host_id = Some(id);

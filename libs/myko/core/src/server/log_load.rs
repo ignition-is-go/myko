@@ -23,7 +23,8 @@ const STORE_BATCH: usize = 512;
 pub struct LoadSummary {
     /// Rows placed in a store.
     pub loaded: usize,
-    /// Rows this host wrote itself, which it already holds.
+    /// Rows this host wrote itself and already holds a copy of, which are
+    /// left as it holds them.
     pub own: usize,
     /// Rows that do not parse into the current shape of their type, or name
     /// a type this server does not know, by type. They stay in the log.
@@ -84,10 +85,6 @@ impl LogLoad {
         if event.change_type != MEventType::SET {
             return;
         }
-        if event.source_id.as_deref() == Some(self.host_id.as_str()) {
-            self.summary.own = self.summary.own.saturating_add(1);
-            return;
-        }
         let Some(item) = self.ctx.parse_logged(event) else {
             let count = self
                 .summary
@@ -97,6 +94,14 @@ impl LogLoad {
             *count = count.saturating_add(1);
             return;
         };
+        // NOTE(ts): A host id can outlive the process that used it: a host
+        // restarted with a fixed id finds its earlier run's rows under its own
+        // id and holds none of them. Only a row this process already holds is
+        // its own write, and its copy is at least as new as the logged one.
+        if event.source_id.as_deref() == Some(self.host_id.as_str()) && self.holds(item.as_ref()) {
+            self.summary.own = self.summary.own.saturating_add(1);
+            return;
+        }
         if self.ctx.places(item.entity_type()) {
             self.placed.push(item);
             return;
@@ -108,6 +113,32 @@ impl LogLoad {
             let full = std::mem::take(entries);
             self.store(&entity_type, full);
         }
+    }
+
+    /// Whether this server already holds a row with `item`'s type and id:
+    /// in root's store for a shared type, in the open partition that holds
+    /// it for a partitioned one.
+    fn holds(&self, item: &dyn AnyItem) -> bool {
+        let entity_type = item.entity_type();
+        let id = item.id();
+        let holder = match self.ctx.partitions() {
+            Some(partitions) if partitions.is_partitioned(entity_type) => {
+                let Some(partition) = partitions
+                    .placement(entity_type, &id)
+                    .or_else(|| partitions.home_of(item))
+                    .and_then(|key| partitions.get(&key))
+                else {
+                    return false;
+                };
+                partition.ctx().clone()
+            }
+            Some(partitions) => partitions.root().clone(),
+            None => self.ctx.clone(),
+        };
+        holder
+            .registry
+            .get(entity_type)
+            .is_some_and(|store| store.get_value(&id).is_some())
     }
 
     fn store(&mut self, entity_type: &str, entries: Vec<Row>) {
