@@ -143,7 +143,7 @@ impl Permissions {
         }
     }
 
-    fn superadmin_email(&self) -> Option<crate::AdminEmail> {
+    pub(crate) fn superadmin_email(&self) -> Option<crate::AdminEmail> {
         self.0
             .superadmin_email
             .read()

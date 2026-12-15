@@ -191,9 +191,18 @@ impl ReportHandler for InspectPermissionPrincipal {
                     client_id: None,
                     scopes: Vec::new(),
                     delegation: Vec::new(),
-                    claims: serde_json::Value::Null,
+                    // NOTE(ts): sign-in records a user's verified email as its name, so email rules
+                    // and the configured superadmin match here as they do for the live caller.
+                    claims: if principal.kind == PermissionPrincipalKind::User {
+                        serde_json::json!({ "verified_email": principal.name })
+                    } else {
+                        serde_json::Value::Null
+                    },
                     expires_at: SystemTime::UNIX_EPOCH,
                 };
+                let superadmin = Permissions::for_context(ctx.__server_ctx())
+                    .ok()
+                    .and_then(|runtime| runtime.superadmin_email());
                 let catalog = PermissionCatalog::registered();
                 let scopes = catalog
                     .scopes()
@@ -204,7 +213,7 @@ impl ReportHandler for InspectPermissionPrincipal {
                                 &snapshot.document,
                                 &identity,
                                 candidate,
-                                None,
+                                superadmin.as_ref(),
                             );
                             steps.push((candidate.to_string(), decision, sources));
                             decision

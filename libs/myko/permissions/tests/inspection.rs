@@ -697,3 +697,54 @@ fn only_entities_advertise_generated_permission_scopes() {
         );
     }
 }
+
+#[test]
+fn inspection_allows_everything_for_the_configured_superadmin_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
+    let mut owner = accepted
+        .document
+        .principals
+        .first()
+        .ok_or("principal")?
+        .clone();
+    owner.id = "owner".into();
+    owner.subject = "owner".into();
+    owner.name = "owner@example.com".into();
+    let principal_id = owner.id.clone();
+    accepted.document.principals.push(owner);
+    replace_as_operator(
+        fixture.storage.as_ref(),
+        accepted.revision,
+        accepted.document,
+        "operator",
+        "record owner",
+        false,
+    )?;
+    fixture.permissions.refresh()?;
+    let inspect = || {
+        InspectPermissionPrincipal {
+            principal_id: principal_id.clone(),
+        }
+        .compute(fixture.report("admin"))
+        .materialize()
+        .get()
+    };
+    assert!(
+        inspect().scopes.iter().all(|entry| !entry.allowed),
+        "an unprivileged user is denied"
+    );
+    fixture
+        .permissions
+        .set_superadmin_email(Some(myko_permissions::AdminEmail::new(
+            "owner@example.com",
+        )?));
+    let output = inspect();
+    assert_eq!(output.status, PermissionInspectionStatus::Ready);
+    assert!(!output.scopes.is_empty());
+    assert!(
+        output.scopes.iter().all(|entry| entry.allowed),
+        "the configured superadmin email is allowed everything"
+    );
+    Ok(())
+}
