@@ -262,6 +262,49 @@ async fn concurrent_bootstrap_on_two_hosts_records_one_administrator() -> TestRe
     })
 }
 
+/// Hosts that recorded a user before principal IDs were derived gave the
+/// record a random ID. Hosts started on that log must keep it: signing in on
+/// each matches the stored record by issuer and subject and writes nothing,
+/// so the user keeps their grants.
+#[tokio::test]
+async fn sign_in_keeps_a_principal_recorded_before_ids_were_derived() -> TestResult {
+    let log = Arc::new(Log::default());
+    let (a, b) = initialized_pair(&log)?;
+    let recorded = PermissionPrincipalId::from(uuid::Uuid::new_v4().to_string());
+    a.administer(
+        OWNER,
+        vec![PermissionChange::UpsertPrincipal(PermissionPrincipal {
+            id: recorded.clone(),
+            authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+            issuer: ISSUER.into(),
+            subject: subject("ada"),
+            kind: PermissionPrincipalKind::User,
+            enabled: true,
+            name: "ada@example.com".into(),
+            email: Some("ada@example.com".into()),
+        })],
+    )?;
+    a.grant_read(OWNER, &recorded, "launch")?;
+    drop((a, b));
+
+    let (a, b) = (Tailing::restart(&log, 2)?, Tailing::restart(&log, 3)?);
+    a.sign_in("ada").await?;
+    b.sign_in("ada").await?;
+    tail_all(&[&a, &b]);
+
+    assert_eq!(one_principal(&[&a, &b], "ada")?, recorded);
+    assert_eq!(
+        log.principal_writes("ada"),
+        1,
+        "signing in writes no second record"
+    );
+    assert!(a.reads("ada", "launch") && b.reads("ada", "launch"));
+    owner_administers(&[&a, &b], || {
+        tail_all(&[&a, &b]);
+        Ok(())
+    })
+}
+
 /// Hosts that recorded a user before principal IDs were derived gave each
 /// record a random ID, so a log can already hold two principals for one
 /// identity, each with its own grants. That log must load, keep every grant,
