@@ -1,5 +1,9 @@
 //! Connection-local permissions for active and queued subscription output.
-use myko::wire::{MykoMessage, QueryError, ReportError, ViewError};
+use myko::{
+    query::{ReadAccess, ReadPartition},
+    server::SubscriptionEpoch,
+    wire::{MykoMessage, QueryError, ReportError, ViewError},
+};
 use myko_auth::{AuthError, AuthSession, AuthorizationRequest, OperationKind};
 use serde_json::Value;
 use std::{
@@ -12,8 +16,15 @@ struct Subscription {
     kind: OperationKind,
     operation: String,
     arguments: Value,
+    /// The request that opened the subscription, to build it again with.
+    request: Option<MykoMessage>,
     active: bool,
     revision: Option<u64>,
+    /// The row access the current binding's graph was built for.
+    bound: Option<ReadPartition>,
+    /// The caller's row access as of `revision`.
+    current: Option<ReadPartition>,
+    epoch: SubscriptionEpoch,
 }
 impl Subscription {
     fn check(&mut self, auth: &AuthSession) -> Result<(), AuthError> {
@@ -27,14 +38,22 @@ impl Subscription {
                 operation: &self.operation,
                 arguments: &self.arguments,
             });
+            let current = ReadAccess::of(Some(auth)).partition();
             if revision != auth.policy_revision() {
                 continue;
             }
             decision?;
             self.revision = Some(revision);
+            self.current = current;
             return Ok(());
         }
         Err(AuthError::Unavailable)
+    }
+    fn tombstone(&mut self) {
+        self.active = false;
+        // Keep only a transaction tombstone, not potentially large arguments.
+        self.arguments = Value::Null;
+        self.request = None;
     }
     fn error(&self, tx: &str, error: AuthError) -> MykoMessage {
         match self.kind {
@@ -62,7 +81,7 @@ impl SubscriptionAuthorization {
     }
     /// Transactions identify one subscription for the life of the connection.
     /// Tombstones prevent queued or late builds from reviving cancelled data.
-    pub fn register(&self, message: &MykoMessage) -> bool {
+    pub fn register(&self, message: &MykoMessage, auth: &AuthSession) -> bool {
         let (kind, operation, arguments) = match message {
             MykoMessage::Query(w) => (OperationKind::Query, w.query_id.as_ref(), &w.query),
             MykoMessage::View(w) => (OperationKind::View, w.view_id.as_ref(), &w.view),
@@ -83,14 +102,19 @@ impl SubscriptionAuthorization {
                 && existing.operation == operation
                 && existing.arguments == *arguments;
         }
+        let bound = ReadAccess::of(Some(auth)).partition();
         subscriptions.insert(
             tx.into(),
             Subscription {
                 kind,
                 operation: operation.into(),
                 arguments: arguments.clone(),
+                request: Some(message.clone()),
                 active: true,
                 revision: None,
+                bound,
+                current: bound,
+                epoch: SubscriptionEpoch::default(),
             },
         );
         true
@@ -102,9 +126,7 @@ impl SubscriptionAuthorization {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(tx)
         {
-            subscription.active = false;
-            // Keep only a transaction tombstone, not potentially large arguments.
-            subscription.arguments = Value::Null;
+            subscription.tombstone();
         }
     }
     pub fn active(&self, tx: &str) -> bool {
@@ -114,40 +136,74 @@ impl SubscriptionAuthorization {
             .get(tx)
             .is_some_and(|subscription| subscription.active)
     }
-    pub fn recheck(&self, auth: &AuthSession) -> Vec<MykoMessage> {
+    /// Re-evaluate every active subscription after the policy revision
+    /// moved. A denied subscription is cancelled and reported in `errors`.
+    /// One whose row access changed starts a new epoch and is listed in
+    /// `rebinds`, to be built again against the caller's new access.
+    pub fn recheck(&self, auth: &AuthSession) -> Rechecked {
         let mut subscriptions = self
             .subscriptions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        subscriptions
-            .iter_mut()
-            .filter_map(|(tx, subscription)| {
-                if !subscription.active {
-                    return None;
-                }
-                let error = subscription.check(auth).err()?;
-                subscription.active = false;
-                subscription.arguments = Value::Null;
+        let mut rechecked = Rechecked::default();
+        for (tx, subscription) in subscriptions.iter_mut() {
+            if !subscription.active {
+                continue;
+            }
+            if let Err(error) = subscription.check(auth) {
+                subscription.tombstone();
                 let _ = self.cancel.send(tx.clone());
-                Some(subscription.error(tx, error))
-            })
-            .collect()
+                rechecked.errors.push(subscription.error(tx, error));
+                continue;
+            }
+            if subscription.current == subscription.bound {
+                continue;
+            }
+            let Some(request) = subscription.request.clone() else {
+                continue;
+            };
+            subscription.bound = subscription.current;
+            subscription.epoch = subscription.epoch.next();
+            rechecked.rebinds.push(Rebind {
+                tx: tx.clone(),
+                epoch: subscription.epoch,
+                request,
+            });
+        }
+        drop(subscriptions);
+        rechecked
     }
     /// Runs immediately before network delivery, including queued/sampled output.
     /// Denials replace the first response with a typed error; later output drops.
-    pub fn delivery(&self, message: &MykoMessage, auth: &AuthSession) -> Delivery {
+    pub fn delivery(
+        &self,
+        message: &MykoMessage,
+        epoch: SubscriptionEpoch,
+        auth: &AuthSession,
+    ) -> Delivery {
         let (tx, kind) = match message {
             MykoMessage::QueryResponse(response) => (response.tx.as_ref(), OperationKind::Query),
             MykoMessage::ViewResponse(response) => (response.tx.as_ref(), OperationKind::View),
             MykoMessage::ReportResponse(response) => (response.tx.as_str(), OperationKind::Report),
             _ => return Delivery::Allow,
         };
-        self.delivery_for(tx, kind, auth)
+        self.delivery_for(tx, kind, epoch, auth)
     }
 
-    /// The delivery decision for one response of subscription `tx`, whatever
-    /// form the response was encoded in.
-    pub fn delivery_for(&self, tx: &str, kind: OperationKind, auth: &AuthSession) -> Delivery {
+    /// The delivery decision for one response of subscription `tx`, produced
+    /// by binding `epoch`, whatever form the response was encoded in.
+    ///
+    /// A response is dropped when a later binding replaced the one that
+    /// produced it, and while the caller's row access differs from the one
+    /// the current binding was built for: until the rebind, its rows may be
+    /// rows the caller can no longer read.
+    pub fn delivery_for(
+        &self,
+        tx: &str,
+        kind: OperationKind,
+        epoch: SubscriptionEpoch,
+        auth: &AuthSession,
+    ) -> Delivery {
         let mut subscriptions = self
             .subscriptions
             .lock()
@@ -158,11 +214,14 @@ impl SubscriptionAuthorization {
         if !subscription.active || subscription.kind != kind {
             return Delivery::Drop;
         }
+        if epoch < subscription.epoch {
+            return Delivery::Drop;
+        }
         let delivery = match subscription.check(auth) {
+            Ok(()) if subscription.current != subscription.bound => Delivery::Drop,
             Ok(()) => Delivery::Allow,
             Err(error) => {
-                subscription.active = false;
-                subscription.arguments = Value::Null;
+                subscription.tombstone();
                 let _ = self.cancel.send(tx.into());
                 Delivery::Error(subscription.error(tx, error))
             }
@@ -171,6 +230,19 @@ impl SubscriptionAuthorization {
         delivery
     }
 }
+#[derive(Default)]
+pub struct Rechecked {
+    pub errors: Vec<MykoMessage>,
+    pub rebinds: Vec<Rebind>,
+}
+
+/// A subscription to build again, as binding `epoch`, from `request`.
+pub struct Rebind {
+    pub tx: Arc<str>,
+    pub epoch: SubscriptionEpoch,
+    pub request: MykoMessage,
+}
+
 pub enum Delivery {
     Allow,
     Drop,

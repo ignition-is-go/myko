@@ -23,6 +23,7 @@ mod query;
 mod relationship;
 mod report;
 mod saga;
+mod securable;
 mod setter;
 mod view;
 
@@ -538,6 +539,14 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 ///     pub internal_id: String,  // not searchable
 /// }
 /// ```
+///
+/// ## Row access
+/// `#[myko_item(securable)]` lets grants attach to rows of this type; rows
+/// reaching it through `#[belongs_to]` inherit them.
+/// `#[securable_via(Join, child_field -> parent_field)]` adds the row named by
+/// each `Join` row's `parent_field` (a `belongs_to`) as a parent of the row its
+/// `child_field` names. `#[myko_item(row_rule = f)]` with
+/// `fn f(&Self, EntityAction, &Who) -> bool` can only narrow an allow.
 ///
 /// ## `#[default_value(expr)]`
 /// Sets a default value for the field when auto-creating via `ensure_for`.

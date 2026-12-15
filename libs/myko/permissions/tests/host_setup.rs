@@ -1,14 +1,32 @@
 #![allow(clippy::panic_in_result_fn)]
 use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest, Authorizer, Credentials,
-    MykoAuthProvider, PermissionCatalog, PrincipalKind,
+    MykoAuthProvider, PrincipalKind,
 };
 use myko_permissions::*;
 use std::sync::Arc;
 struct Fixture {
     storage: Arc<FilePermissionStorage>,
     policy: Permissions,
-    admin_email: Option<AdminEmail>,
+}
+
+/// Persist `identity` as the first superadmin through the host operator tool.
+fn bootstrap_owner(
+    storage: &dyn PermissionStorage,
+    identity: &AuthenticatedIdentity,
+) -> Result<(), PermissionError> {
+    bootstrap(
+        storage,
+        OperatorPrincipal {
+            issuer: identity.principal.issuer.clone(),
+            subject: identity.principal.subject.clone(),
+            kind: PermissionPrincipalKind::User,
+            name: "Owner".into(),
+        },
+        "test operator",
+        "first owner",
+    )
+    .map(|_| ())
 }
 struct AllowApplication;
 impl Authorizer for AllowApplication {
@@ -51,122 +69,10 @@ impl Fixture {
         .await?;
         Ok(())
     }
-    async fn initialize_owner(&self, identity: &AuthenticatedIdentity) -> Result<(), AuthError> {
-        let mut authenticator = PermissionAuthenticator::new(
-            Arc::new(FixedIdentity(identity.clone())),
-            self.policy.clone(),
-        );
-        if let Some(email) = &self.admin_email {
-            authenticator = authenticator.with_admin_email(email.clone());
-        }
-        authenticator.authenticate(Credentials::default()).await?;
-        Ok(())
+    fn initialize_owner(&self, identity: &AuthenticatedIdentity) -> Result<(), PermissionError> {
+        bootstrap_owner(self.storage.as_ref(), identity)?;
+        self.policy.refresh()
     }
-}
-
-#[tokio::test]
-async fn configured_verified_admin_is_reconciled_and_policy_survives_restart()
--> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let directory = tempfile::tempdir()?;
-    let storage = Arc::new(FilePermissionStorage::new(
-        directory.path().join("permissions.jsonl"),
-    ));
-    let policy = Permissions::new(storage.clone(), CredentialScopeMode::LocalGrants);
-    let permissions = Fixture {
-        storage: storage.clone(),
-        policy: policy.clone(),
-        admin_email: Some(AdminEmail::new(INITIAL_OWNER)?),
-    };
-    let server = myko_server::MykoServer::builder().build();
-    permissions.policy.attach(Arc::new(server.ctx()))?;
-    let mut identity = AuthenticatedIdentity {
-        user_id: None,
-        principal: Principal {
-            issuer: "https://verified.example/".into(),
-            subject: "stable-owner".into(),
-            kind: PrincipalKind::User,
-        },
-        client_id: None,
-        scopes: vec![],
-        delegation: vec![],
-        claims: serde_json::Value::Null,
-        expires_at: SystemTime::now() + Duration::from_mins(1),
-    };
-    permissions.initialize_owner(&identity).await?;
-    assert!(storage.load()?.is_none());
-    identity.claims = serde_json::json!({"email": INITIAL_OWNER});
-    permissions.initialize_owner(&identity).await?;
-    assert!(storage.load()?.is_none());
-    identity.claims = serde_json::json!({"verified_email": "somebody@lucid.rocks"});
-    permissions.initialize_owner(&identity).await?;
-    assert!(storage.load()?.is_none());
-    identity.claims = serde_json::json!({"verified_email": INITIAL_OWNER});
-    permissions.initialize_owner(&identity).await?;
-    let first = storage.load()?.ok_or("missing owner")?;
-    assert_eq!(
-        first
-            .document
-            .principals
-            .first()
-            .ok_or("missing owner principal")?
-            .subject,
-        "stable-owner"
-    );
-    let role = first.document.roles.first().ok_or("missing Admin role")?;
-    assert_eq!(role.name, "Admin");
-    for scope in PermissionCatalog::registered().scopes() {
-        assert!(role.rules.iter().any(|rule| rule.scope == scope.to_string()
-            && rule.effect == myko_permissions::PermissionEffect::Allow));
-    }
-    let access = policy.administration_authorizer(Arc::new(AllowApplication));
-    let arguments = serde_json::Value::Null;
-    let request = AuthorizationRequest::Execute {
-        kind: OperationKind::Command,
-        operation: "unmapped-policy-fixture",
-        arguments: &arguments,
-    };
-    access.authorize(&identity, request)?;
-    access
-        .authorize(
-            &identity,
-            AuthorizationRequest::Discover {
-                kind: OperationKind::Report,
-                operation: stringify!(GetPermissionStructure),
-            },
-        )
-        .map_err(|error| format!("owner permission discovery: {error}"))?;
-    assert_eq!(
-        access.authorize(
-            &identity,
-            AuthorizationRequest::ClientEvent {
-                entity_type: stringify!(PermissionRole),
-                change: myko_auth::EventChange::Set,
-                proposed: &arguments
-            }
-        ),
-        Err(AuthError::Forbidden)
-    );
-    identity.principal.subject = "different-subject".into();
-    access.authorize(&identity, request)?;
-    let management = AuthorizationRequest::Discover {
-        kind: OperationKind::Report,
-        operation: stringify!(GetPermissionStructure),
-    };
-    assert_eq!(
-        access.authorize(&identity, management),
-        Err(AuthError::Forbidden)
-    );
-    permissions.initialize_owner(&identity).await?;
-    access.authorize(&identity, management)?;
-    let reconciled = storage.load()?.ok_or("lost authority")?;
-    assert_eq!(reconciled.document.roles, first.document.roles);
-    assert_eq!(reconciled.document.principals.len(), 2);
-    let reopened = FilePermissionStorage::new(storage.path());
-    assert_eq!(
-        reopened.load()?.ok_or("lost persisted authority")?,
-        reconciled
-    );
-    Ok(())
 }
 
 fn signed_in_identity(subject: &str, email: &str) -> AuthenticatedIdentity {
@@ -198,13 +104,10 @@ async fn signed_in_people_are_discovered_without_grants_and_not_reenabled()
     let permissions = Fixture {
         storage: storage.clone(),
         policy,
-        admin_email: Some(AdminEmail::new(INITIAL_OWNER)?),
     };
     let server = myko_server::MykoServer::builder().build();
     permissions.policy.attach(Arc::new(server.ctx()))?;
-    permissions
-        .initialize_owner(&signed_in_identity("owner", INITIAL_OWNER))
-        .await?;
+    permissions.initialize_owner(&signed_in_identity("owner", INITIAL_OWNER))?;
     let before = storage.load()?.ok_or("missing authority")?;
     let person = signed_in_identity("person", "person@lucid.rocks");
     let (first, second) = tokio::join!(
@@ -304,12 +207,11 @@ async fn role_changes_update_existing_sessions_without_disconnects()
     let permissions = Fixture {
         storage: storage.clone(),
         policy: policy.clone(),
-        admin_email: Some(AdminEmail::new(INITIAL_OWNER)?),
     };
     let server = myko_server::MykoServer::builder().build();
     permissions.policy.attach(Arc::new(server.ctx()))?;
     let editor_identity = signed_in_identity("editor", INITIAL_OWNER);
-    permissions.initialize_owner(&editor_identity).await?;
+    permissions.initialize_owner(&editor_identity)?;
     let affected_identity = signed_in_identity("affected", "person@lucid.rocks");
     permissions
         .register_signed_in_user(&affected_identity)
@@ -331,12 +233,7 @@ async fn role_changes_update_existing_sessions_without_disconnects()
         .ok_or("person missing")?
         .id
         .clone();
-    let role_id = document
-        .roles
-        .first()
-        .ok_or("owner role missing")?
-        .id
-        .clone();
+    let role_id = PermissionRoleId::from(SUPERADMIN_ROLE_ID);
     let binding_id: myko_permissions::PermissionRoleBindingId =
         uuid::Uuid::new_v4().to_string().into();
     document.bindings.push(PermissionRoleBinding {
@@ -479,17 +376,15 @@ async fn entity_policy_persists_replays_and_reads_live_entity_queries()
     let policy = Permissions::from_entities(CredentialScopeMode::LocalGrants);
     policy.attach(context.clone())?;
     let owner = signed_in_identity("owner", INITIAL_OWNER);
-    PermissionAuthenticator::new(Arc::new(FixedIdentity(owner.clone())), policy.clone())
-        .with_admin_email(AdminEmail::new(INITIAL_OWNER)?)
-        .with_user_discovery()
-        .authenticate(Credentials::default())
-        .await?;
+    let source = MemoryPermissionStorage::new();
+    bootstrap_owner(&source, &owner)?;
+    assert!(policy.import_from(&source)?);
     let snapshot = policy.snapshot()?.ok_or("missing authority")?;
-    let admin_role = snapshot
+    let owner_principal = snapshot
         .document
-        .roles
+        .principals
         .first()
-        .ok_or("missing role")?
+        .ok_or("missing owner")?
         .clone();
     let request = Arc::new(RequestContext::internal(
         "test".into(),
@@ -498,7 +393,7 @@ async fn entity_policy_persists_replays_and_reads_live_entity_queries()
     ));
     assert_eq!(
         context
-            .query_map_by_str(GetAllPermissionRoles {}, request)
+            .query_map_by_str(GetAllPermissionRoleBindings {}, request)
             .items_snapshot()
             .len(),
         1
@@ -511,7 +406,6 @@ async fn entity_policy_persists_replays_and_reads_live_entity_queries()
     for entity in [
         PermissionAuthority::ENTITY_NAME_STATIC,
         PermissionPrincipal::ENTITY_NAME_STATIC,
-        PermissionRole::ENTITY_NAME_STATIC,
         PermissionRoleBinding::ENTITY_NAME_STATIC,
     ] {
         assert!(
@@ -540,7 +434,7 @@ async fn entity_policy_persists_replays_and_reads_live_entity_queries()
         operation: stringify!(GetPermissionStructure),
     };
     session.authorize(operation)?;
-    let mut changed = admin_role;
+    let mut changed = owner_principal;
     changed.enabled = false;
     context.set(&changed)?;
     session.check()?;
@@ -550,9 +444,9 @@ async fn entity_policy_persists_replays_and_reads_live_entity_queries()
             .snapshot()?
             .ok_or("missing updated policy")?
             .document
-            .roles
+            .principals
             .first()
-            .ok_or("missing updated role")?
+            .ok_or("missing updated owner")?
             .enabled
     );
     Ok(())
@@ -590,18 +484,13 @@ async fn entity_permissions_replay_through_the_normal_postgres_backend()
         let task = tokio::spawn(async move { server.run().await });
         let context = tokio::time::timeout(Duration::from_secs(10), ready).await??;
         if first {
-            PermissionAuthenticator::new(
-                Arc::new(FixedIdentity(signed_in_identity("owner", INITIAL_OWNER))),
-                policy.clone(),
-            )
-            .with_admin_email(AdminEmail::new(INITIAL_OWNER)?)
-            .with_user_discovery()
-            .authenticate(Credentials::default())
-            .await?;
+            let source = MemoryPermissionStorage::new();
+            bootstrap_owner(&source, &signed_in_identity("owner", INITIAL_OWNER))?;
+            assert!(policy.import_from(&source)?);
             expected = policy.snapshot()?.map(|snapshot| snapshot.document.clone());
             let health = context.persist_health();
             tokio::time::timeout(Duration::from_secs(10), async {
-                while health.total_persisted.load(Ordering::Acquire) < 4
+                while health.total_persisted.load(Ordering::Acquire) < 3
                     || health.queued.load(Ordering::Acquire) != 0
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -628,13 +517,7 @@ async fn legacy_import_preserves_ids_and_never_restores_grants_over_entity_state
     let owner = signed_in_identity("owner", INITIAL_OWNER);
     let server = myko_server::MykoServer::builder().build();
     let context = Arc::new(server.ctx());
-    let legacy = Permissions::new(Arc::new(source.clone()), CredentialScopeMode::LocalGrants);
-    let legacy_server = myko_server::MykoServer::builder().build();
-    legacy.attach(Arc::new(legacy_server.ctx()))?;
-    PermissionAuthenticator::new(Arc::new(FixedIdentity(owner)), legacy)
-        .with_admin_email(AdminEmail::new(INITIAL_OWNER)?)
-        .authenticate(Credentials::default())
-        .await?;
+    bootstrap_owner(&source, &owner)?;
     let original = source.load()?.ok_or("missing source")?;
     let policy = Permissions::from_entities(CredentialScopeMode::LocalGrants);
     policy.attach(context.clone())?;
@@ -643,23 +526,23 @@ async fn legacy_import_preserves_ids_and_never_restores_grants_over_entity_state
         policy.snapshot()?.ok_or("missing import")?.document,
         original.document
     );
-    let mut role = original
+    let mut principal = original
         .document
-        .roles
+        .principals
         .first()
-        .ok_or("missing source role")?
+        .ok_or("missing source principal")?
         .clone();
-    role.enabled = false;
-    context.set(&role)?;
+    principal.enabled = false;
+    context.set(&principal)?;
     assert!(!policy.import_from(&source)?);
     assert!(
         !policy
             .snapshot()?
             .ok_or("missing policy")?
             .document
-            .roles
+            .principals
             .first()
-            .ok_or("missing role")?
+            .ok_or("missing principal")?
             .enabled
     );
     assert_eq!(source.load()?, Some(original));
@@ -677,7 +560,7 @@ async fn provider_builder_defaults_to_scoped_access_and_preserves_explicit_fallb
             "owner",
             INITIAL_OWNER,
         ))))
-        .with_admin_email(Some(AdminEmail::new(INITIAL_OWNER)?))
+        .with_superadmin_email(AdminEmail::new(INITIAL_OWNER)?)
         .with_user_discovery()
         .with_live_permissions()
         .build();
@@ -711,14 +594,254 @@ async fn provider_builder_defaults_to_scoped_access_and_preserves_explicit_fallb
         }),
         Err(AuthError::Forbidden)
     );
-    let snapshot = policy.snapshot()?.ok_or("missing authority")?;
-    assert!(
-        snapshot
+    // The configured email is never stored, and discovery records nobody
+    // before a policy exists.
+    assert!(policy.snapshot()?.is_none());
+    Ok(())
+}
+
+/// An entity-backed policy with one owner and a live `GetPermissionStructure`
+/// cell computed for that owner.
+struct LiveStructure {
+    _server: myko_server::MykoServer,
+    context: Arc<myko::server::MykoServerContext>,
+    policy: Permissions,
+    request: Arc<myko::request::RequestContext>,
+    structure: hyphae::Cell<Arc<PermissionStructure>, hyphae::CellImmutable>,
+    _subscription: hyphae::SubscriptionGuard,
+}
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+impl LiveStructure {
+    async fn new() -> TestResult<Self> {
+        use hyphae::{Materialize, Watchable};
+        use myko::report::{ReportContext, ReportHandler};
+        let server = myko_server::MykoServer::builder().build();
+        let context = Arc::new(server.ctx());
+        let policy = Permissions::from_entities(CredentialScopeMode::LocalGrants);
+        policy.attach(context.clone())?;
+        let owner = signed_in_identity("owner", INITIAL_OWNER);
+        let source = MemoryPermissionStorage::new();
+        bootstrap_owner(&source, &owner)?;
+        assert!(policy.import_from(&source)?);
+        let access = policy.administration_authorizer(Arc::new(AllowApplication));
+        let session = live_session(owner, access).await?;
+        let request = Arc::new(
+            myko::request::RequestContext::from_client(
+                "tx".into(),
+                "client".into(),
+                context.host_id,
+            )
+            .with_auth(Some(session)),
+        );
+        let structure = GetPermissionStructure {}
+            .compute(ReportContext::new(request.clone(), context.clone()))
+            .materialize();
+        let subscription = structure.subscribe(|_| {});
+        Ok(Self {
+            _server: server,
+            context,
+            policy,
+            request,
+            structure,
+            _subscription: subscription,
+        })
+    }
+    fn revision(&self) -> TestResult<u64> {
+        Ok(self.policy.snapshot()?.ok_or("missing policy")?.revision)
+    }
+    fn run<C: myko::command::CommandHandler>(&self, name: &str, command: C) -> TestResult {
+        command
+            .execute(myko::command::CommandContext::new(
+                name.into(),
+                self.request.clone(),
+                self.context.clone(),
+            ))
+            .map(|_| ())
+            .map_err(|error| error.message.into())
+    }
+    fn document(&self) -> TestResult<PermissionDocument> {
+        use hyphae::Gettable;
+        Ok(self
+            .structure
+            .get()
             .document
-            .principals
+            .clone()
+            .ok_or("structure has no document")?)
+    }
+}
+
+#[tokio::test]
+async fn entity_policy_structure_drops_a_revoked_superadmin_binding() -> TestResult {
+    let live = LiveStructure::new().await?;
+    let binding = PermissionRoleBinding {
+        id: "second-superadmin".into(),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        grantee: PermissionGrantee::Principal("second".into()),
+    };
+    let second = PermissionPrincipal {
+        email: None,
+        id: "second".into(),
+        authority_id: AUTHORITY_ID.into(),
+        issuer: "https://verified.example/".into(),
+        subject: "second".into(),
+        kind: PermissionPrincipalKind::User,
+        enabled: true,
+        name: "Second".into(),
+    };
+    let changes = vec![
+        PermissionChange::UpsertPrincipal(second),
+        PermissionChange::UpsertRoleBinding(binding.clone()),
+    ];
+    let expected_revision = live.revision()?;
+    live.run(
+        "ApplyPermissionChanges",
+        ApplyPermissionChanges {
+            expected_revision,
+            changes,
+            reason: "add superadmin".into(),
+        },
+    )?;
+    assert!(
+        live.document()?
+            .bindings
             .iter()
-            .any(|principal| principal.subject == "person")
+            .any(|row| row.id == binding.id)
     );
-    assert_eq!(snapshot.document.bindings.len(), 1);
+    let expected_revision = live.revision()?;
+    live.run(
+        "ApplyPermissionChanges",
+        ApplyPermissionChanges {
+            expected_revision,
+            changes: vec![PermissionChange::DeleteRoleBinding(binding.id.clone())],
+            reason: "revoke superadmin".into(),
+        },
+    )?;
+    assert!(
+        !live
+            .document()?
+            .bindings
+            .iter()
+            .any(|row| row.id == binding.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn entity_policy_structure_drops_a_removed_superadmin_email_rule() -> TestResult {
+    let live = LiveStructure::new().await?;
+    let rule = PermissionRoleRule {
+        id: "domain-superadmins".into(),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        email: PermissionEmailMatch::Domain("example.test".into()),
+    };
+    let expected_revision = live.revision()?;
+    live.run(
+        "SetPermissionRoleRule",
+        SetPermissionRoleRule {
+            expected_revision,
+            rule: rule.clone(),
+            reason: "add rule".into(),
+        },
+    )?;
+    assert!(
+        live.document()?
+            .role_rules
+            .iter()
+            .any(|row| row.id == rule.id)
+    );
+    let expected_revision = live.revision()?;
+    live.run(
+        "RemovePermissionRoleRule",
+        RemovePermissionRoleRule {
+            expected_revision,
+            id: rule.id.clone(),
+            reason: "remove rule".into(),
+        },
+    )?;
+    assert!(
+        !live
+            .document()?
+            .role_rules
+            .iter()
+            .any(|row| row.id == rule.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_records_only_verified_emails_and_updates_them()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let directory = tempfile::tempdir()?;
+    let storage = Arc::new(FilePermissionStorage::new(
+        directory.path().join("permissions.jsonl"),
+    ));
+    let permissions = Fixture {
+        storage: storage.clone(),
+        policy: Permissions::new(storage.clone(), CredentialScopeMode::LocalGrants),
+    };
+    let server = myko_server::MykoServer::builder().build();
+    permissions.policy.attach(Arc::new(server.ctx()))?;
+    permissions.initialize_owner(&signed_in_identity("owner", INITIAL_OWNER))?;
+    let email_of =
+        |subject: &str| -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(storage
+                .load()?
+                .ok_or("missing authority")?
+                .document
+                .principals
+                .into_iter()
+                .find(|principal| principal.subject == subject)
+                .ok_or("principal missing")?
+                .email)
+        };
+    let with_claims = |subject: &str, claims: serde_json::Value| {
+        let mut identity = signed_in_identity(subject, "");
+        identity.claims = claims;
+        identity
+    };
+
+    permissions
+        .register_signed_in_user(&signed_in_identity("verified", " Ada@EXAMPLE.com "))
+        .await?;
+    assert_eq!(email_of("verified")?.as_deref(), Some("Ada@example.com"));
+
+    for (subject, claims) in [
+        ("unflagged", serde_json::json!({"email": "bob@example.com"})),
+        (
+            "unverified",
+            serde_json::json!({"email": "bob@example.com", "email_verified": false}),
+        ),
+    ] {
+        permissions
+            .register_signed_in_user(&with_claims(subject, claims))
+            .await?;
+        assert_eq!(
+            email_of(subject)?,
+            None,
+            "{subject} must not record an email"
+        );
+    }
+
+    permissions
+        .register_signed_in_user(&with_claims(
+            "unverified",
+            serde_json::json!({"email": "bob@example.com", "email_verified": true}),
+        ))
+        .await?;
+    assert_eq!(email_of("unverified")?.as_deref(), Some("bob@example.com"));
+
+    permissions
+        .register_signed_in_user(&with_claims(
+            "unverified",
+            serde_json::json!({"email": "mallory@example.com"}),
+        ))
+        .await?;
+    assert_eq!(
+        email_of("unverified")?.as_deref(),
+        Some("bob@example.com"),
+        "an unverified email never overwrites a verified one"
+    );
     Ok(())
 }

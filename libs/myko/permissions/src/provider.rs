@@ -30,6 +30,14 @@ impl Permissions {
     }
 }
 impl PermissionAuthProviderBuilder {
+    /// Make the verified holder of `email` superadmin. Without this,
+    /// [`build`](Self::build) reads [`crate::SUPERADMIN_EMAIL_ENV`].
+    #[must_use]
+    pub fn with_superadmin_email(mut self, email: AdminEmail) -> Self {
+        self.admin_email = Some(email);
+        self
+    }
+    /// [`Self::with_superadmin_email`], or no explicit email for `None`.
     #[must_use]
     pub fn with_admin_email(mut self, email: Option<AdminEmail>) -> Self {
         self.admin_email = email;
@@ -54,11 +62,15 @@ impl PermissionAuthProviderBuilder {
     }
     #[must_use]
     pub fn build(self) -> MykoAuthProvider {
+        let email = self.admin_email.or_else(|| {
+            AdminEmail::from_env().unwrap_or_else(|error| {
+                tracing::error!(%error, "Ignoring {}", crate::SUPERADMIN_EMAIL_ENV);
+                None
+            })
+        });
+        self.permissions.set_superadmin_email(email);
         let mut authenticator =
             PermissionAuthenticator::new(self.authenticator, self.permissions.clone());
-        if let Some(email) = self.admin_email {
-            authenticator = authenticator.with_admin_email(email);
-        }
         if self.discover_users {
             authenticator = authenticator.with_user_discovery();
         }

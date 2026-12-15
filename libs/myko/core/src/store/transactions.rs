@@ -74,13 +74,64 @@ impl Drop for Held {
     }
 }
 
+/// Orders row write checks against every write that can change what they
+/// read, across root and every partition. A partition's own gate excludes
+/// only its own writes, and a check in one domain reads ancestry another
+/// domain writes.
+#[derive(Default)]
+pub struct AccessGate {
+    gate: RwLock<()>,
+}
+
+impl AccessGate {
+    /// Run `action` holding the gate exclusively when `exclusive`, shared
+    /// when `shared`, and not at all otherwise. A thread already holding it
+    /// keeps what it holds.
+    pub(crate) fn hold<T>(&self, exclusive: bool, shared: bool, action: impl FnOnce() -> T) -> T {
+        if !exclusive && !shared {
+            return action();
+        }
+        let key = std::ptr::from_ref(self).addr();
+        if HELD.with(|held| held.borrow().contains(&key)) {
+            return action();
+        }
+        let _write;
+        let _read;
+        if exclusive {
+            _write = self
+                .gate
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        } else {
+            _read = self
+                .gate
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        HELD.with(|held| held.borrow_mut().push(key));
+        let _held = Held(key);
+        action()
+    }
+}
+
 impl TransactionCoordinator {
     pub(crate) fn enable_history(&self) {
         self.history_enabled.store(true, Ordering::Release);
     }
 
     pub(crate) fn coordinate<T>(&self, exclusive: bool, action: impl FnOnce() -> T) -> T {
-        if !exclusive && !self.history_enabled.load(Ordering::Acquire) {
+        self.coordinate_guarded(exclusive, false, action)
+    }
+
+    /// [`Self::coordinate`], holding at least the shared gate when `guarded`,
+    /// so the write cannot land inside an exclusive one.
+    pub(crate) fn coordinate_guarded<T>(
+        &self,
+        exclusive: bool,
+        guarded: bool,
+        action: impl FnOnce() -> T,
+    ) -> T {
+        if !exclusive && !guarded && !self.history_enabled.load(Ordering::Acquire) {
             return action();
         }
         let key = std::ptr::from_ref(self).addr();

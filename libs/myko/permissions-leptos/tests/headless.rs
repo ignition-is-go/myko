@@ -1,4 +1,5 @@
 #![cfg(feature = "ssr")]
+#![allow(deprecated)]
 
 use std::sync::{Arc, Mutex};
 
@@ -69,6 +70,7 @@ fn snapshot() -> PermissionStructure {
             ],
             principals: ["alice", "bob"]
                 .map(|name| PermissionPrincipal {
+                    email: None,
                     id: PermissionPrincipalId::from(name),
                     authority_id: authority_id.clone(),
                     issuer: "fixture".into(),

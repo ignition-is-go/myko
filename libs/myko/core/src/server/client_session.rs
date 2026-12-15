@@ -45,6 +45,21 @@ impl CommandValueKey {
     }
 }
 
+/// Which binding of a subscription produced a frame.
+///
+/// A subscription is rebound onto a new graph when the caller's row access
+/// changes; frames of an earlier binding may still be queued and must not
+/// reach the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubscriptionEpoch(u64);
+
+impl SubscriptionEpoch {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
 /// Trait for sending WebSocket messages.
 ///
 /// Implemented by the actual WebSocket writer to allow abstraction
@@ -117,6 +132,20 @@ pub trait WsWriter: Send + Sync + 'static {
         }));
     }
 
+    /// [`Self::send_report_response`] for a response produced by binding
+    /// `epoch` of its subscription. A writer that rebinds subscriptions when
+    /// row access changes drops a response of an earlier binding. The
+    /// default ignores the epoch.
+    fn send_report_response_at(
+        &self,
+        tx: Arc<str>,
+        epoch: SubscriptionEpoch,
+        output: Arc<dyn AnyOutput>,
+    ) {
+        let _ = epoch;
+        self.send_report_response(tx, output);
+    }
+
     /// Send a query/view response while allowing implementations to defer
     /// expensive item-to-JSON conversion off the reactive callback path.
     fn send_query_response(&self, response: PendingQueryResponse, is_view: bool) {
@@ -126,6 +155,18 @@ pub trait WsWriter: Send + Sync + 'static {
         } else {
             self.send(MykoMessage::QueryResponse(wire));
         }
+    }
+
+    /// [`Self::send_query_response`] for a response produced by binding
+    /// `epoch` of its subscription, as [`Self::send_report_response_at`].
+    fn send_query_response_at(
+        &self,
+        response: PendingQueryResponse,
+        is_view: bool,
+        epoch: SubscriptionEpoch,
+    ) {
+        let _ = epoch;
+        self.send_query_response(response, is_view);
     }
 }
 
@@ -190,6 +231,16 @@ pub struct ClientSession<W: WsWriter> {
     writer: Arc<W>,
     /// Active subscriptions: tx -> entry
     subscriptions: HashMap<Arc<str>, SubscriptionEntry>,
+    /// Current binding of each rebound subscription; absent means the first.
+    epochs: HashMap<Arc<str>, SubscriptionEpoch>,
+    /// Delivery state of subscriptions being rebound, kept so the new
+    /// binding's first frame is computed against what the client holds.
+    rebinding: HashMap<Arc<str>, DeliveryState>,
+}
+
+enum DeliveryState {
+    Materialized(Arc<Mutex<QueryDelivery<QuerySubscriptionState>>>),
+    Pushed(Arc<Mutex<QueryDelivery<PushedQuerySubscriptionState>>>),
 }
 
 enum SubscriptionEntry {
@@ -205,7 +256,10 @@ struct QuerySubscription {
 
 enum QueryWindowControl {
     Materialized(Arc<Mutex<QueryDelivery<QuerySubscriptionState>>>),
-    Pushed(WindowedQuerySource),
+    Pushed {
+        source: WindowedQuerySource,
+        state: Arc<Mutex<QueryDelivery<PushedQuerySubscriptionState>>>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -216,14 +270,18 @@ enum QuerySubscriptionKind {
 
 struct QueryDelivery<S> {
     state: S,
-    pending: VecDeque<PendingQueryResponse>,
+    /// The binding allowed to update `state`. A callback of an earlier
+    /// binding still in flight when it was rebound is ignored.
+    epoch: SubscriptionEpoch,
+    pending: VecDeque<(PendingQueryResponse, SubscriptionEpoch)>,
     draining: bool,
 }
 
 impl<S> QueryDelivery<S> {
-    const fn new(state: S) -> Self {
+    const fn new(state: S, epoch: SubscriptionEpoch) -> Self {
         Self {
             state,
+            epoch,
             pending: VecDeque::new(),
             draining: false,
         }
@@ -234,6 +292,7 @@ impl<S> QueryDelivery<S> {
         writer: &W,
         is_view: bool,
         tx: &str,
+        epoch: Option<SubscriptionEpoch>,
         update: impl FnOnce(&mut S) -> Option<PendingQueryResponse>,
     ) -> bool {
         let mut response = {
@@ -241,9 +300,13 @@ impl<S> QueryDelivery<S> {
                 tracing::error!(tx, "Query subscription state poisoned");
                 return false;
             };
+            if epoch.is_some_and(|epoch| epoch != delivery.epoch) {
+                return false;
+            }
             let Some(response) = update(&mut delivery.state) else {
                 return false;
             };
+            let response = (response, delivery.epoch);
             if delivery.draining {
                 delivery.pending.push_back(response);
                 return true;
@@ -254,7 +317,7 @@ impl<S> QueryDelivery<S> {
 
         loop {
             // NOTE(cx): A writer may reenter this subscription while publishing.
-            writer.send_query_response(response, is_view);
+            writer.send_query_response_at(response.0, is_view, response.1);
             response = {
                 let Ok(mut delivery) = delivery.lock() else {
                     tracing::error!(tx, "Query subscription delivery poisoned");
@@ -294,7 +357,48 @@ impl<W: WsWriter> ClientSession<W> {
             client_id,
             writer: Arc::new(writer),
             subscriptions: HashMap::new(),
+            epochs: HashMap::new(),
+            rebinding: HashMap::new(),
         }
+    }
+
+    fn epoch(&self, tx: &str) -> SubscriptionEpoch {
+        self.epochs.get(tx).copied().unwrap_or_default()
+    }
+
+    /// Prepare `tx` to be subscribed again, as binding `epoch`, on a graph
+    /// built for the caller's new row access. The current binding stops
+    /// producing frames now. The next `subscribe_*` call for `tx` continues
+    /// from what the client was sent: its first frame replaces the client's
+    /// rows, naming the ones it loses as deletes.
+    pub fn rebind(&mut self, tx: &Arc<str>, epoch: SubscriptionEpoch) {
+        self.epochs.insert(tx.clone(), epoch);
+        let Some(SubscriptionEntry::Query(subscription)) = self.subscriptions.remove(tx) else {
+            return;
+        };
+        let state = match subscription.control {
+            QueryWindowControl::Materialized(state) => DeliveryState::Materialized(state),
+            QueryWindowControl::Pushed { state, .. } => DeliveryState::Pushed(state),
+        };
+        self.rebinding.insert(tx.clone(), state);
+    }
+
+    /// The delivery state for a new binding of `tx`: the rebound one when
+    /// there is one, otherwise `fresh`.
+    fn materialized_delivery(
+        &mut self,
+        tx: &Arc<str>,
+        fresh: QuerySubscriptionState,
+    ) -> Arc<Mutex<QueryDelivery<QuerySubscriptionState>>> {
+        let epoch = self.epoch(tx);
+        if let Some(DeliveryState::Materialized(state)) = self.rebinding.remove(tx) {
+            if let Ok(mut delivery) = state.lock() {
+                delivery.epoch = epoch;
+                delivery.pending.clear();
+            }
+            return state;
+        }
+        Arc::new(Mutex::new(QueryDelivery::new(fresh, epoch)))
     }
 
     /// Subscribe to a query's rows: the `CellMap` of a query cell factory, or
@@ -323,10 +427,14 @@ impl<W: WsWriter> ClientSession<W> {
         let tx_clone = tx.clone();
         let tx_for_log = tx_clone.clone();
         let query_id_for_diffs = query_id;
-        let state = Arc::new(Mutex::new(QueryDelivery::new(QuerySubscriptionState {
-            window,
-            ..Default::default()
-        })));
+        let state = self.materialized_delivery(
+            &tx,
+            QuerySubscriptionState {
+                window,
+                ..Default::default()
+            },
+        );
+        let epoch = self.epoch(&tx);
         let state_for_diffs = state.clone();
 
         // subscribe_diffs sends Initial first, then subsequent diffs
@@ -336,6 +444,7 @@ impl<W: WsWriter> ClientSession<W> {
                 writer.as_ref(),
                 false,
                 &tx_clone,
+                Some(epoch),
                 |state| {
                     state
                         .apply_source_diff(diff, tx_clone.clone())
@@ -384,10 +493,24 @@ impl<W: WsWriter> ClientSession<W> {
     ) {
         let writer = self.writer.clone();
         let tx_for_diffs = tx.clone();
-        let state = Arc::new(Mutex::new(QueryDelivery::new(
-            PushedQuerySubscriptionState::default(),
-        )));
-        let state_for_diffs = state;
+        let epoch = self.epoch(&tx);
+        let state = match self.rebinding.remove(&tx) {
+            Some(DeliveryState::Pushed(state)) => {
+                if let Ok(mut delivery) = state.lock() {
+                    delivery.epoch = epoch;
+                    delivery.pending.clear();
+                    // Frames of the earlier binding may have been dropped
+                    // before delivery, so the first frame resends every row.
+                    delivery.state.sequence = 0;
+                }
+                state
+            }
+            _ => Arc::new(Mutex::new(QueryDelivery::new(
+                PushedQuerySubscriptionState::default(),
+                epoch,
+            ))),
+        };
+        let state_for_diffs = state.clone();
         let snapshots = source.snapshots().clone();
         let guard = snapshots.subscribe(move |signal| {
             let Signal::Value(snapshot) = signal else {
@@ -398,6 +521,7 @@ impl<W: WsWriter> ClientSession<W> {
                 writer.as_ref(),
                 false,
                 &tx_for_diffs,
+                Some(epoch),
                 |state| {
                     let response = state.apply_snapshot(snapshot, tx_for_diffs.clone());
                     crate::server::dispatch_metrics::record_query_response(&query_id);
@@ -411,7 +535,7 @@ impl<W: WsWriter> ClientSession<W> {
             tx,
             SubscriptionEntry::Query(QuerySubscription {
                 _guard: guard,
-                control: QueryWindowControl::Pushed(source),
+                control: QueryWindowControl::Pushed { source, state },
                 kind: QuerySubscriptionKind::Query,
             }),
         );
@@ -453,14 +577,18 @@ impl<W: WsWriter> ClientSession<W> {
         let view_id_for_log = view_id.clone();
         let view_id_for_metrics = view_id.clone();
         let subscribed_at = Instant::now();
-        let state = Arc::new(Mutex::new(QueryDelivery::new(QuerySubscriptionState {
-            window,
-            ..Default::default()
-        })));
+        let state = self.materialized_delivery(
+            &tx,
+            QuerySubscriptionState {
+                window,
+                ..Default::default()
+            },
+        );
+        let epoch = self.epoch(&tx);
         let state_for_diffs = state.clone();
 
         let guard = cell.subscribe_diffs(move |diff| {
-            QueryDelivery::update(&state_for_diffs, writer.as_ref(), true, &tx_clone, |state| {
+            QueryDelivery::update(&state_for_diffs, writer.as_ref(), true, &tx_clone, Some(epoch), |state| {
             let response = state.apply_source_diff(diff, tx_clone.clone())?;
             tracing::trace!(
                 "ClientSession {} view tx={} seq={} upserts={} deletes={} changes={} window={:?} total_count={:?}",
@@ -539,6 +667,8 @@ impl<W: WsWriter> ClientSession<W> {
         let tx_for_log = tx_clone.clone();
         let report_id_for_log = report_id.clone();
         let report_id_for_metrics = report_id.clone();
+        let epoch = self.epoch(&tx);
+        self.rebinding.remove(&tx);
 
         // An output equal to the last one sent tells the client nothing, and
         // would be serialized and sent once per subscriber. Outputs that must
@@ -559,7 +689,7 @@ impl<W: WsWriter> ClientSession<W> {
                     *last = Some(Arc::clone(output));
                 }
                 crate::server::dispatch_metrics::record_report_response(&report_id_for_metrics);
-                writer.send_report_response(tx_clone.clone(), Arc::clone(output));
+                writer.send_report_response_at(tx_clone.clone(), epoch, Arc::clone(output));
             }
             Signal::Complete => {}
             Signal::Error(e) => {
@@ -630,9 +760,10 @@ impl<W: WsWriter> ClientSession<W> {
                 self.writer.as_ref(),
                 matches!(sub.kind, QuerySubscriptionKind::View),
                 tx,
+                None,
                 |state| state.apply_window_update(window, tx.clone()),
             ),
-            QueryWindowControl::Pushed(source) => {
+            QueryWindowControl::Pushed { source, .. } => {
                 tracing::trace!(
                     "ClientSession {} pushed query window tx={} (active_subscriptions={})",
                     self.client_id,
@@ -677,13 +808,14 @@ impl<W: WsWriter> ClientSession<W> {
                     self.writer.as_ref(),
                     matches!(sub.kind, QuerySubscriptionKind::View),
                     tx,
+                    None,
                     |state| {
                         state.window = None;
                         state.apply_cursor_window_update(window, tx.clone())
                     },
                 );
             }
-            QueryWindowControl::Pushed(source) => {
+            QueryWindowControl::Pushed { source, .. } => {
                 source.set_cursor_window(window);
             }
         }
@@ -702,6 +834,7 @@ impl<W: WsWriter> ClientSession<W> {
 
     /// Cancel a subscription by transaction ID.
     pub fn cancel(&mut self, tx: &Arc<str>) {
+        self.rebinding.remove(tx);
         let removed = self.subscriptions.remove(tx).is_some();
         tracing::trace!(
             "ClientSession {} cancel tx={} removed={} active_subscriptions={}",
@@ -716,6 +849,7 @@ impl<W: WsWriter> ClientSession<W> {
     pub fn cancel_all(&mut self) {
         let before = self.subscriptions.len();
         self.subscriptions.clear();
+        self.rebinding.clear();
         tracing::trace!(
             "ClientSession {} cancel_all removed_subscriptions={}",
             self.client_id,
@@ -864,11 +998,9 @@ impl QuerySubscriptionState {
             self.sequence = 0;
         }
 
-        let mut response_ids: Vec<_> = if is_initial {
-            self.all_items.keys().cloned().collect()
-        } else {
-            affected_ids.into_iter().collect()
-        };
+        // On a replacing Initial the affected ids include the rows held
+        // before it, so rows it lost go out as deletes in the same frame.
+        let mut response_ids: Vec<_> = affected_ids.into_iter().collect();
         response_ids.sort_unstable();
         let mut upsert_items = Vec::new();
         let mut deletes = Vec::new();
@@ -1712,7 +1844,12 @@ mod tests {
             ids,
             vec![Arc::<str>::from("fresh"), Arc::<str>::from("later")]
         );
-        assert!(response.deletes.is_empty());
+        // Rows held before the Initial and absent after it are named, so a
+        // client that applies the frame as a diff loses them too.
+        assert_eq!(
+            response.deletes,
+            vec![Arc::<str>::from("stale"), Arc::<str>::from("transient")]
+        );
         assert_eq!(response.total_count, 2);
     }
 

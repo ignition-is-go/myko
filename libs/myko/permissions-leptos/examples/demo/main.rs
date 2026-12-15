@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use leptos::prelude::*;
 use myko_permissions_leptos::{
     GroupMembershipEditor, MembershipEdit, PermissionExplorer, PrincipalAccessInspector, RoleEdit,
@@ -6,6 +7,7 @@ use myko_permissions_leptos::{
 
 fn fixture() -> PermissionStructure {
     let principal = PermissionPrincipal {
+        email: None,
         id: PermissionPrincipalId::from("alice"),
         authority_id: PermissionAuthorityId::from("permissions"),
         issuer: "demo".into(),
@@ -126,6 +128,7 @@ fn Demo() -> impl IntoView {
     });
     let inspection = Signal::derive(move || {
         structure.get().map(|value| PermissionPrincipalInspection {
+            email: None,
             version: value.version,
             status: PermissionInspectionStatus::Ready,
             message: "Synthetic local grant illustration".into(),

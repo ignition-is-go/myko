@@ -7,7 +7,14 @@ use std::{
     time::Instant,
 };
 
-use myko::{item::AnyItem, server::PendingQueryResponse, wire::ViewSampleRate};
+use myko::{
+    item::AnyItem,
+    server::{PendingQueryResponse, SubscriptionEpoch},
+    wire::ViewSampleRate,
+};
+
+/// A response and the subscription binding that produced it.
+pub type Stamped = (PendingQueryResponse, SubscriptionEpoch);
 
 pub enum ViewDeliveryControl {
     Subscribe {
@@ -34,15 +41,18 @@ struct Subscription {
 
 struct PendingDelta {
     latest: PendingQueryResponse,
+    /// The binding of `latest`: a frame belongs to the newest binding merged.
+    epoch: SubscriptionEpoch,
     changes: BTreeMap<Arc<str>, Option<Arc<dyn AnyItem>>>,
 }
 
 impl PendingDelta {
-    fn new(mut response: PendingQueryResponse) -> Self {
+    fn new((mut response, epoch): Stamped) -> Self {
         let mut changes = BTreeMap::new();
         Self::take_changes(&mut changes, &mut response);
         Self {
             latest: response,
+            epoch,
             changes,
         }
     }
@@ -59,7 +69,8 @@ impl PendingDelta {
         }
     }
 
-    fn merge(&mut self, mut response: PendingQueryResponse) {
+    fn merge(&mut self, (mut response, epoch): Stamped) {
+        self.epoch = epoch;
         Self::take_changes(&mut self.changes, &mut response);
         // An update without a window change must preserve a previously queued
         // order change in this interval.
@@ -69,7 +80,7 @@ impl PendingDelta {
         self.latest = response;
     }
 
-    fn finish(mut self, sequence: u64) -> PendingQueryResponse {
+    fn finish(mut self, sequence: u64) -> Stamped {
         self.latest.sequence = sequence;
         for (id, item) in self.changes {
             match item {
@@ -77,7 +88,7 @@ impl PendingDelta {
                 None => self.latest.deletes.push(id),
             }
         }
-        self.latest
+        (self.latest, self.epoch)
     }
 }
 
@@ -127,23 +138,24 @@ impl ViewDelivery {
     /// puts one change in the same frame however late its connection wakes.
     pub(crate) fn push(
         &mut self,
-        mut response: PendingQueryResponse,
+        (mut response, epoch): Stamped,
         produced: Instant,
-    ) -> Option<PendingQueryResponse> {
+    ) -> Option<Stamped> {
         let subscription = self.subscriptions.get_mut(&response.tx)?;
         if response.sequence == 0 {
             subscription.pending = None;
             subscription.late = None;
             subscription.next_sequence = 1;
             subscription.last_emit = produced;
-            return Some(response);
+            return Some((response, epoch));
         }
         if subscription.rate.is_none() && subscription.pending.is_none() {
             response.sequence = subscription.next_sequence;
             subscription.next_sequence = subscription.next_sequence.saturating_add(1);
             subscription.last_emit = produced;
-            return Some(response);
+            return Some((response, epoch));
         }
+        let response = (response, epoch);
         let due = next_frame(produced, subscription.rate);
         match &mut subscription.pending {
             Some((pending_due, _)) if produced >= *pending_due && subscription.rate.is_some() => {
@@ -165,7 +177,7 @@ impl ViewDelivery {
             .min()
     }
 
-    pub(crate) fn take_due(&mut self, now: Instant) -> Option<PendingQueryResponse> {
+    pub(crate) fn take_due(&mut self, now: Instant) -> Option<Stamped> {
         let subscription = self.subscriptions.values_mut().find(|subscription| {
             subscription
                 .pending
@@ -251,6 +263,29 @@ mod tests {
         }
     }
 
+    /// The sampler with every response from one binding.
+    trait OneBinding {
+        fn push0(
+            &mut self,
+            response: PendingQueryResponse,
+            produced: Instant,
+        ) -> Option<PendingQueryResponse>;
+        fn due0(&mut self, now: Instant) -> Option<PendingQueryResponse>;
+    }
+    impl OneBinding for ViewDelivery {
+        fn push0(
+            &mut self,
+            response: PendingQueryResponse,
+            produced: Instant,
+        ) -> Option<PendingQueryResponse> {
+            self.push((response, SubscriptionEpoch::default()), produced)
+                .map(|(response, _)| response)
+        }
+        fn due0(&mut self, now: Instant) -> Option<PendingQueryResponse> {
+            self.take_due(now).map(|(response, _)| response)
+        }
+    }
+
     fn rate(fps: f64) -> Option<ViewSampleRate> {
         let rate = ViewSampleRate::try_from(fps).ok();
         assert!(rate.is_some(), "invalid test sample rate");
@@ -274,7 +309,7 @@ mod tests {
         );
         assert_eq!(
             delivery
-                .push(response(0, &[("a", 0)], &[]), now)
+                .push0(response(0, &[("a", 0)], &[]), now)
                 .map(|frame| frame.sequence),
             Some(0)
         );
@@ -287,22 +322,22 @@ mod tests {
         let mut delivery = sampled(now);
         assert!(
             delivery
-                .push(response(1, &[("a", 1), ("b", 1)], &[]), now)
+                .push0(response(1, &[("a", 1), ("b", 1)], &[]), now)
                 .is_none()
         );
         assert!(
             delivery
-                .push(response(2, &[("a", 2)], &["b"]), now)
+                .push0(response(2, &[("a", 2)], &["b"]), now)
                 .is_none()
         );
         assert!(
             delivery
-                .push(response(3, &[("c", 3)], &["a"]), now)
+                .push0(response(3, &[("c", 3)], &["a"]), now)
                 .is_none()
         );
-        assert!(delivery.push(response(4, &[("a", 4)], &[]), now).is_none());
-        assert!(delivery.take_due(now + Duration::from_millis(30)).is_none());
-        let frame = delivery.take_due(now + Duration::from_millis(34));
+        assert!(delivery.push0(response(4, &[("a", 4)], &[]), now).is_none());
+        assert!(delivery.due0(now + Duration::from_millis(30)).is_none());
+        let frame = delivery.due0(now + Duration::from_millis(34));
         assert_eq!(frame.as_ref().map(|frame| frame.sequence), Some(1));
         assert_eq!(
             frame.as_ref().map(|frame| frame.deletes.as_slice()),
@@ -321,13 +356,13 @@ mod tests {
         });
         assert_eq!(values, Some(vec![("a", 4), ("c", 3)]));
         assert!(delivery.next_deadline().is_none());
-        delivery.push(
+        delivery.push0(
             response(5, &[("a", 5)], &[]),
             now + Duration::from_millis(35),
         );
         assert_eq!(
             delivery
-                .take_due(now + Duration::from_millis(68))
+                .due0(now + Duration::from_millis(68))
                 .map(|frame| frame.sequence),
             Some(2)
         );
@@ -337,7 +372,7 @@ mod tests {
     fn rate_change_flushes_pending_without_replacing_subscription() {
         let now = on_grid(60.0);
         let mut delivery = sampled(now);
-        delivery.push(response(1, &[("a", 1)], &[]), now);
+        delivery.push0(response(1, &[("a", 1)], &[]), now);
         delivery.control(
             ViewDeliveryControl::SetRate {
                 tx: "view".into(),
@@ -345,10 +380,10 @@ mod tests {
             },
             now,
         );
-        assert_eq!(delivery.take_due(now).map(|frame| frame.sequence), Some(1));
+        assert_eq!(delivery.due0(now).map(|frame| frame.sequence), Some(1));
         assert_eq!(
             delivery
-                .push(response(2, &[("a", 2)], &[]), now)
+                .push0(response(2, &[("a", 2)], &[]), now)
                 .map(|frame| frame.sequence),
             Some(2)
         );
@@ -359,11 +394,11 @@ mod tests {
             },
             now,
         );
-        delivery.push(response(3, &[("a", 3)], &[]), now);
-        assert!(delivery.take_due(now + Duration::from_millis(16)).is_none());
+        delivery.push0(response(3, &[("a", 3)], &[]), now);
+        assert!(delivery.due0(now + Duration::from_millis(16)).is_none());
         assert_eq!(
             delivery
-                .take_due(now + Duration::from_millis(17))
+                .due0(now + Duration::from_millis(17))
                 .map(|frame| frame.sequence),
             Some(3)
         );
@@ -373,20 +408,20 @@ mod tests {
     fn reset_and_cancel_discard_pending_changes() {
         let now = Instant::now();
         let mut delivery = sampled(now);
-        delivery.push(response(1, &[("old", 1)], &[]), now);
+        delivery.push0(response(1, &[("old", 1)], &[]), now);
         assert_eq!(
             delivery
-                .push(response(0, &[("new", 1)], &[]), now)
+                .push0(response(0, &[("new", 1)], &[]), now)
                 .map(|frame| frame.sequence),
             Some(0)
         );
         assert!(delivery.next_deadline().is_none());
-        delivery.push(response(1, &[("new", 2)], &[]), now);
+        delivery.push0(response(1, &[("new", 2)], &[]), now);
         delivery.control(ViewDeliveryControl::Cancel("view".into()), now);
-        assert!(delivery.take_due(now + Duration::from_secs(1)).is_none());
+        assert!(delivery.due0(now + Duration::from_secs(1)).is_none());
         assert!(
             delivery
-                .push(response(2, &[("late", 1)], &[]), now)
+                .push0(response(2, &[("late", 1)], &[]), now)
                 .is_none()
         );
     }
@@ -397,11 +432,11 @@ mod tests {
         let mut delivery = sampled(now);
         let mut ordered = response(1, &[("a", 1)], &[]);
         ordered.window_order_ids = Some(vec!["a".into(), "b".into()]);
-        delivery.push(ordered, now);
-        delivery.push(response(2, &[("a", 2)], &[]), now);
+        delivery.push0(ordered, now);
+        delivery.push0(response(2, &[("a", 2)], &[]), now);
         assert_eq!(
             delivery
-                .take_due(now + Duration::from_millis(34))
+                .due0(now + Duration::from_millis(34))
                 .and_then(|frame| frame.window_order_ids),
             Some(vec!["a".into(), "b".into()])
         );
@@ -418,17 +453,17 @@ mod tests {
             },
             start,
         );
-        delivery.push(response(0, &[("a", 0)], &[]), start);
+        delivery.push0(response(0, &[("a", 0)], &[]), start);
         let interval = Duration::from_secs_f64(1.0 / 60.0);
         let late = Duration::from_millis(1);
         let mut now = start;
         for frame in 1..=60_u32 {
-            delivery.push(response(u64::from(frame), &[("a", frame)], &[]), now);
+            delivery.push0(response(u64::from(frame), &[("a", frame)], &[]), now);
             let due = delivery.next_deadline();
             assert!(due.is_some(), "frame {frame} is pending");
             let due = due.unwrap_or(now);
             now = due + late;
-            assert!(delivery.take_due(now).is_some(), "frame {frame} is due");
+            assert!(delivery.due0(now).is_some(), "frame {frame} is due");
         }
         // Sixty frames at 60 Hz, each sent 1 ms late: the schedule stays on
         // its grid (about 1 s), instead of drifting by 1 ms per frame.
@@ -457,11 +492,11 @@ mod tests {
         // The second subscribes 7 ms later, out of phase with the first.
         let later = start + Duration::from_millis(7);
         subscribe("view", later, &mut second);
-        first.push(response(0, &[("a", 0)], &[]), start);
-        second.push(response(0, &[("a", 0)], &[]), later);
+        first.push0(response(0, &[("a", 0)], &[]), start);
+        second.push0(response(0, &[("a", 0)], &[]), later);
         let now = later + Duration::from_millis(1);
-        first.push(response(1, &[("a", 1)], &[]), now);
-        second.push(response(1, &[("a", 1)], &[]), now);
+        first.push0(response(1, &[("a", 1)], &[]), now);
+        second.push0(response(1, &[("a", 1)], &[]), now);
         let (a, b) = (first.next_deadline(), second.next_deadline());
         assert!(a.is_some() && b.is_some());
         assert_eq!(a, b, "both send their next frame at the same instant");
@@ -482,25 +517,25 @@ mod tests {
                 },
                 start,
             );
-            delivery.push(response(0, &[("a", 0)], &[]), start);
+            delivery.push0(response(0, &[("a", 0)], &[]), start);
         };
         let (mut prompt, mut late) = (ViewDelivery::default(), ViewDelivery::default());
         subscribe(&mut prompt);
         subscribe(&mut late);
         // One change just before a frame instant, one just after it.
         let before = start + Duration::from_millis(1);
-        prompt.push(response(1, &[("a", 1)], &[]), before);
-        late.push(response(1, &[("a", 1)], &[]), before);
+        prompt.push0(response(1, &[("a", 1)], &[]), before);
+        late.push0(response(1, &[("a", 1)], &[]), before);
         let instant = prompt.next_deadline();
         assert!(instant.is_some() && instant == late.next_deadline());
         let instant = instant.unwrap_or(start);
         let after = instant + Duration::from_micros(200);
         // The prompt connection sends at the instant, before the second change
         // reaches it; the late one wakes 5 ms later with both queued.
-        let first = prompt.take_due(instant);
-        prompt.push(response(2, &[("a", 2)], &[]), after);
-        late.push(response(2, &[("a", 2)], &[]), after);
-        let late_first = late.take_due(instant + Duration::from_millis(5));
+        let first = prompt.due0(instant);
+        prompt.push0(response(2, &[("a", 2)], &[]), after);
+        late.push0(response(2, &[("a", 2)], &[]), after);
+        let late_first = late.due0(instant + Duration::from_millis(5));
         let values =
             |frame: Option<PendingQueryResponse>| frame.map(|frame| frame.upsert_items.len());
         assert_eq!(values(first), Some(1));

@@ -14,6 +14,8 @@ pub struct ItemArgs {
     pub undoable: bool,
     pub ingest_buffer_ms: Option<u64>,
     pub post_deserialize: Option<ExprPath>,
+    pub securable: bool,
+    pub row_rule: Option<ExprPath>,
 }
 
 impl Parse for ItemArgs {
@@ -22,6 +24,13 @@ impl Parse for ItemArgs {
 
         while !input.is_empty() {
             let ident: syn::Ident = input.parse()?;
+            if ident == "securable" {
+                args.securable = true;
+                if !input.is_empty() {
+                    input.parse::<Token![,]>()?;
+                }
+                continue;
+            }
             if ident == "undoable" {
                 args.undoable = if input.peek(Token![=]) {
                     input.parse::<Token![=]>()?;
@@ -38,6 +47,8 @@ impl Parse for ItemArgs {
             if ident == "ingest_buffer_ms" {
                 let value: LitInt = input.parse()?;
                 args.ingest_buffer_ms = Some(value.base10_parse()?);
+            } else if ident == "row_rule" {
+                args.row_rule = Some(input.parse()?);
             } else if ident == "post_deserialize" {
                 let value: ExprPath = input.parse()?;
                 args.post_deserialize = Some(value);
@@ -950,13 +961,26 @@ pub fn myko_item_impl(args: &ItemArgs, mut input_struct: ItemStruct) -> TokenStr
             Ok(queries) => queries,
             Err(error) => return error.to_compile_error(),
         };
+    let krate = DeriveCtx::new().krate;
+    let access = match crate::securable::take_securable_via(&mut input_struct, &krate) {
+        Ok(via) => {
+            let item = crate::securable::item_registrations(
+                &input_struct.ident,
+                args.securable,
+                args.row_rule.as_ref(),
+                &krate,
+            );
+            quote!(#via #item)
+        }
+        Err(error) => return error.to_compile_error(),
+    };
     let expanded = crate::index::take_indexes(&mut input_struct)
         .and_then(|indexes| Ok((prepare_item(args, input_struct)?, indexes)))
         .map_or_else(
             |err| err.to_compile_error(),
             |(prepared, indexes)| expand_prepared_item(prepared, &indexes),
         );
-    quote!(#expanded #registration #queries #external_events)
+    quote!(#expanded #registration #queries #external_events #access)
 }
 
 #[allow(clippy::too_many_lines)]

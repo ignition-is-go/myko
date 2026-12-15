@@ -191,13 +191,38 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
     assert_eq!(result.status, PermissionInspectionStatus::Denied);
     assert!(result.document.is_none() && result.entities.is_empty());
     let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
-    let principal = accepted.document.principals.first().ok_or("principal")?;
+    let mut auditor = accepted
+        .document
+        .principals
+        .first()
+        .ok_or("principal")?
+        .clone();
+    auditor.id = "auditor".into();
+    auditor.subject = "auditor".into();
+    accepted.document.principals.push(auditor);
+    accepted.document.roles.push(PermissionRole {
+        id: PermissionRoleId::from("auditors"),
+        authority_id: AUTHORITY_ID.into(),
+        name: "Auditors".into(),
+        enabled: true,
+        rules: vec![PermissionRule {
+            scope: "PermissionAuthority:read".into(),
+            effect: PermissionEffect::Allow,
+        }],
+    });
+    accepted.document.bindings.push(PermissionRoleBinding {
+        id: PermissionRoleBindingId::from("auditor-binding"),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: "auditors".into(),
+        grantee: PermissionGrantee::Principal("auditor".into()),
+    });
     accepted.document.overrides.push(PermissionOverride {
         id: PermissionOverrideId::from("deny-role-read"),
         authority_id: AUTHORITY_ID.into(),
-        grantee: PermissionGrantee::Principal(principal.id.clone()),
+        grantee: PermissionGrantee::Principal("auditor".into()),
         rule: PermissionRule {
             scope: "PermissionRole:read".into(),
+            #[allow(deprecated)]
             effect: PermissionEffect::Deny,
         },
     });
@@ -210,9 +235,16 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
         true,
     )?;
     fixture.permissions.refresh()?;
-    let denied = fixture.structure("admin");
-    assert_eq!(denied.status, PermissionInspectionStatus::Denied);
-    assert!(denied.document.is_none() && denied.commands.is_empty());
+    assert_eq!(
+        fixture.structure("admin").status,
+        PermissionInspectionStatus::Ready
+    );
+    // Access is allow-only: the stored Deny override no longer narrows the
+    // inherited read.
+    assert_eq!(
+        fixture.structure("auditor").status,
+        PermissionInspectionStatus::Ready
+    );
     Ok(())
 }
 
@@ -220,13 +252,16 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
 fn local_inspection_explains_the_same_inherited_decision_as_authorization() -> TestResult {
     let fixture = Fixture::new()?;
     let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
-    let principal_id = accepted
+    let mut writer = accepted
         .document
         .principals
         .first()
         .ok_or("principal")?
-        .id
         .clone();
+    writer.id = "writer".into();
+    writer.subject = "writer".into();
+    let principal_id = writer.id.clone();
+    accepted.document.principals.push(writer);
     accepted.document.roles.push(PermissionRole {
         id: PermissionRoleId::from("project-writer"),
         authority_id: AUTHORITY_ID.into(),
@@ -283,7 +318,7 @@ fn local_inspection_explains_the_same_inherited_decision_as_authorization() -> T
         PermissionCatalog::registered()
             .authorize_scope(scope, |scope| myko_auth::ScopePolicy::decision(
                 fixture.permissions.as_ref(),
-                &Fixture::identity("admin"),
+                &Fixture::identity("writer"),
                 scope,
                 AuthorizationRequest::ClientEvent {
                     entity_type: "ForeignPermissionCamera",
@@ -582,7 +617,7 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
     assert!(inspection.get().scopes.iter().all(|scope| !scope.allowed));
     let current = fixture.storage.load()?.ok_or("missing policy")?;
     let mut document = current.document;
-    let role_id = document.roles.first().ok_or("missing role")?.id.clone();
+    let role_id = PermissionRoleId::from(myko_permissions::SUPERADMIN_ROLE_ID);
     document.bindings.push(PermissionRoleBinding {
         id: "live-binding".into(),
         authority_id: AUTHORITY_ID.into(),
@@ -661,4 +696,139 @@ fn only_entities_advertise_generated_permission_scopes() {
                 .is_none()
         );
     }
+}
+
+/// Records a user principal `owner` with `name` and `email`, plus optional role rules.
+fn record_owner(
+    fixture: &Fixture,
+    name: &str,
+    email: Option<&str>,
+    rules: impl FnOnce(
+        &myko_permissions::PermissionDocument,
+    ) -> Vec<myko_permissions::PermissionRoleRule>,
+) -> Result<myko_permissions::PermissionPrincipalId, Box<dyn std::error::Error + Send + Sync>> {
+    let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
+    let mut owner = accepted
+        .document
+        .principals
+        .first()
+        .ok_or("principal")?
+        .clone();
+    owner.id = "owner".into();
+    owner.subject = "owner".into();
+    owner.name = name.into();
+    owner.email = email.map(Into::into);
+    let principal_id = owner.id.clone();
+    accepted.document.principals.push(owner);
+    let rules = rules(&accepted.document);
+    accepted.document.role_rules.extend(rules);
+    replace_as_operator(
+        fixture.storage.as_ref(),
+        accepted.revision,
+        accepted.document,
+        "operator",
+        "record owner",
+        false,
+    )?;
+    fixture.permissions.refresh()?;
+    Ok(principal_id)
+}
+
+fn inspect(
+    fixture: &Fixture,
+    principal_id: &myko_permissions::PermissionPrincipalId,
+) -> Arc<myko_permissions::PermissionPrincipalInspection> {
+    InspectPermissionPrincipal {
+        principal_id: principal_id.clone(),
+    }
+    .compute(fixture.report("admin"))
+    .materialize()
+    .get()
+}
+
+const ADMIN_EMAIL: &str = "owner@example.com";
+
+fn configure_superadmin(fixture: &Fixture) -> TestResult {
+    fixture
+        .permissions
+        .set_superadmin_email(Some(myko_permissions::AdminEmail::new(ADMIN_EMAIL)?));
+    Ok(())
+}
+
+#[test]
+fn inspection_allows_everything_for_a_verified_superadmin_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    let principal_id = record_owner(&fixture, "Owner", Some(ADMIN_EMAIL), |_| Vec::new())?;
+    assert!(
+        inspect(&fixture, &principal_id)
+            .scopes
+            .iter()
+            .all(|entry| !entry.allowed),
+        "an unprivileged user is denied"
+    );
+    configure_superadmin(&fixture)?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.status, PermissionInspectionStatus::Ready);
+    assert_eq!(output.email.as_deref(), Some(ADMIN_EMAIL));
+    assert!(!output.scopes.is_empty());
+    assert!(
+        output.scopes.iter().all(|entry| entry.allowed),
+        "the configured superadmin email is allowed everything"
+    );
+    Ok(())
+}
+
+#[test]
+fn inspection_without_an_email_reports_it_unknown_and_is_not_superadmin() -> TestResult {
+    let fixture = Fixture::new()?;
+    configure_superadmin(&fixture)?;
+    let principal_id = record_owner(&fixture, "Owner", None, |_| Vec::new())?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.status, PermissionInspectionStatus::Ready);
+    assert_eq!(output.email, None);
+    assert!(
+        output.message.contains("Email unknown"),
+        "{}",
+        output.message
+    );
+    assert!(output.scopes.iter().all(|entry| !entry.allowed));
+    Ok(())
+}
+
+#[test]
+fn inspection_never_reads_the_display_name_as_an_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    configure_superadmin(&fixture)?;
+    let principal_id = record_owner(&fixture, ADMIN_EMAIL, None, |_| Vec::new())?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.email, None);
+    assert!(
+        output.scopes.iter().all(|entry| !entry.allowed),
+        "a name equal to the superadmin email grants nothing"
+    );
+    Ok(())
+}
+
+#[test]
+fn inspection_applies_email_rules_to_the_verified_email() -> TestResult {
+    let fixture = Fixture::new()?;
+    let principal_id = record_owner(&fixture, "Owner", Some("ada@example.com"), |document| {
+        document
+            .bindings
+            .iter()
+            .map(|binding| myko_permissions::PermissionRoleRule {
+                id: format!("rule-{}", binding.role_id).into(),
+                authority_id: binding.authority_id.clone(),
+                role_id: binding.role_id.clone(),
+                email: myko_permissions::PermissionEmailMatch::Domain("example.com".into()),
+            })
+            .collect()
+    })?;
+    let output = inspect(&fixture, &principal_id);
+    assert_eq!(output.email.as_deref(), Some("ada@example.com"));
+    assert!(
+        output.scopes.iter().any(|entry| entry.allowed),
+        "the bootstrap role reaches the user through its email rule"
+    );
+    Ok(())
 }

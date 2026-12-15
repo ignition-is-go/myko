@@ -309,7 +309,7 @@ fn a_saga_reads_a_partitioned_events_row_in_its_partition() {
     let event = myko::wire::MEvent::from_item(&card, myko::wire::MEventType::SET, "test");
     let held = saga.for_event(&event).expect("b is open");
     assert!(
-        myko::prelude::RegistryScoped::registry(&held)
+        myko::prelude::RegistryScoped::__registry(&held)
             .get(PgCard::ENTITY_NAME_STATIC)
             .and_then(|store| store.get_value(&Arc::from("card-b")))
             .is_some(),
