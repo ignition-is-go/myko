@@ -14,6 +14,10 @@ use crate::{
 
 pub(crate) mod entities;
 
+/// A reactive view of the accepted policy.
+pub type PolicyCell =
+    hyphae::Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, hyphae::CellImmutable>;
+
 const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_HISTORY_RECORDS: usize = 4096;
 
@@ -30,6 +34,11 @@ pub trait PermissionStorage: Send + Sync + 'static {
     }
     /// A reactive source's current change generation; external stores return None.
     fn reactive_revision(&self) -> Option<u64> {
+        None
+    }
+    /// The accepted policy as a cell, for reactive sources. Observers that must
+    /// see a change only after the policy reflects it depend on this.
+    fn watch(&self) -> Option<PolicyCell> {
         None
     }
 

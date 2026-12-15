@@ -10,6 +10,7 @@ use crate::{
     },
     storage::PermissionStorage,
 };
+use hyphae::{MapExt, Materialize};
 use myko::{
     common::with_id::WithId,
     item::{AnyItem, Eventable},
@@ -493,6 +494,25 @@ impl Permissions {
             return Err(error.clone());
         }
         Ok(state.snapshot.clone())
+    }
+    /// A cell that changes once the accepted policy has changed. Reactive
+    /// storage provides its own; otherwise `publish` writes the authority row
+    /// after updating the snapshot, so that store is the signal.
+    pub(crate) fn watch(context: &MykoServerContext) -> crate::storage::PolicyCell {
+        let runtime = Self::for_context(context);
+        if let Some(cell) = runtime
+            .as_ref()
+            .ok()
+            .and_then(|runtime| runtime.0.storage.watch())
+        {
+            return cell;
+        }
+        context
+            .registry
+            .get_or_create(PermissionAuthority::ENTITY_NAME_STATIC)
+            .entries()
+            .map(move |_| runtime.as_ref().map_err(Clone::clone)?.snapshot())
+            .materialize()
     }
     pub(crate) fn for_context(context: &MykoServerContext) -> PermissionResult<Self> {
         runtimes()

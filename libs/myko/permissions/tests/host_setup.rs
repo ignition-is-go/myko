@@ -599,3 +599,172 @@ async fn provider_builder_defaults_to_scoped_access_and_preserves_explicit_fallb
     assert!(policy.snapshot()?.is_none());
     Ok(())
 }
+
+/// An entity-backed policy with one owner and a live `GetPermissionStructure`
+/// cell computed for that owner.
+struct LiveStructure {
+    _server: myko_server::MykoServer,
+    context: Arc<myko::server::MykoServerContext>,
+    policy: Permissions,
+    request: Arc<myko::request::RequestContext>,
+    structure: hyphae::Cell<Arc<PermissionStructure>, hyphae::CellImmutable>,
+    _subscription: hyphae::SubscriptionGuard,
+}
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+impl LiveStructure {
+    async fn new() -> TestResult<Self> {
+        use hyphae::{Materialize, Watchable};
+        use myko::report::{ReportContext, ReportHandler};
+        let server = myko_server::MykoServer::builder().build();
+        let context = Arc::new(server.ctx());
+        let policy = Permissions::from_entities(CredentialScopeMode::LocalGrants);
+        policy.attach(context.clone())?;
+        let owner = signed_in_identity("owner", INITIAL_OWNER);
+        let source = MemoryPermissionStorage::new();
+        bootstrap_owner(&source, &owner)?;
+        assert!(policy.import_from(&source)?);
+        let access = policy.administration_authorizer(Arc::new(AllowApplication));
+        let session = live_session(owner, access).await?;
+        let request = Arc::new(
+            myko::request::RequestContext::from_client(
+                "tx".into(),
+                "client".into(),
+                context.host_id,
+            )
+            .with_auth(Some(session)),
+        );
+        let structure = GetPermissionStructure {}
+            .compute(ReportContext::new(request.clone(), context.clone()))
+            .materialize();
+        let subscription = structure.subscribe(|_| {});
+        Ok(Self {
+            _server: server,
+            context,
+            policy,
+            request,
+            structure,
+            _subscription: subscription,
+        })
+    }
+    fn revision(&self) -> TestResult<u64> {
+        Ok(self.policy.snapshot()?.ok_or("missing policy")?.revision)
+    }
+    fn run<C: myko::command::CommandHandler>(&self, name: &str, command: C) -> TestResult {
+        command
+            .execute(myko::command::CommandContext::new(
+                name.into(),
+                self.request.clone(),
+                self.context.clone(),
+            ))
+            .map(|_| ())
+            .map_err(|error| error.message.into())
+    }
+    fn document(&self) -> TestResult<PermissionDocument> {
+        use hyphae::Gettable;
+        Ok(self
+            .structure
+            .get()
+            .document
+            .clone()
+            .ok_or("structure has no document")?)
+    }
+}
+
+#[tokio::test]
+async fn entity_policy_structure_drops_a_revoked_superadmin_binding() -> TestResult {
+    let live = LiveStructure::new().await?;
+    let binding = PermissionRoleBinding {
+        id: "second-superadmin".into(),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        grantee: PermissionGrantee::Principal("second".into()),
+    };
+    let second = PermissionPrincipal {
+        id: "second".into(),
+        authority_id: AUTHORITY_ID.into(),
+        issuer: "https://verified.example/".into(),
+        subject: "second".into(),
+        kind: PermissionPrincipalKind::User,
+        enabled: true,
+        name: "Second".into(),
+    };
+    let changes = vec![
+        PermissionChange::UpsertPrincipal(second),
+        PermissionChange::UpsertRoleBinding(binding.clone()),
+    ];
+    let expected_revision = live.revision()?;
+    live.run(
+        "ApplyPermissionChanges",
+        ApplyPermissionChanges {
+            expected_revision,
+            changes,
+            reason: "add superadmin".into(),
+        },
+    )?;
+    assert!(
+        live.document()?
+            .bindings
+            .iter()
+            .any(|row| row.id == binding.id)
+    );
+    let expected_revision = live.revision()?;
+    live.run(
+        "ApplyPermissionChanges",
+        ApplyPermissionChanges {
+            expected_revision,
+            changes: vec![PermissionChange::DeleteRoleBinding(binding.id.clone())],
+            reason: "revoke superadmin".into(),
+        },
+    )?;
+    assert!(
+        !live
+            .document()?
+            .bindings
+            .iter()
+            .any(|row| row.id == binding.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn entity_policy_structure_drops_a_removed_superadmin_email_rule() -> TestResult {
+    let live = LiveStructure::new().await?;
+    let rule = PermissionRoleRule {
+        id: "domain-superadmins".into(),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        email: PermissionEmailMatch::Domain("example.test".into()),
+    };
+    let expected_revision = live.revision()?;
+    live.run(
+        "SetPermissionRoleRule",
+        SetPermissionRoleRule {
+            expected_revision,
+            rule: rule.clone(),
+            reason: "add rule".into(),
+        },
+    )?;
+    assert!(
+        live.document()?
+            .role_rules
+            .iter()
+            .any(|row| row.id == rule.id)
+    );
+    let expected_revision = live.revision()?;
+    live.run(
+        "RemovePermissionRoleRule",
+        RemovePermissionRoleRule {
+            expected_revision,
+            id: rule.id.clone(),
+            reason: "remove rule".into(),
+        },
+    )?;
+    assert!(
+        !live
+            .document()?
+            .role_rules
+            .iter()
+            .any(|row| row.id == rule.id)
+    );
+    Ok(())
+}

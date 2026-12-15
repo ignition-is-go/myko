@@ -75,60 +75,55 @@ impl ReportHandler for GetPermissionStructure {
         &self,
         ctx: ReportContext,
     ) -> impl hyphae::Materialize<Arc<Self::Output>, hyphae::Definite> {
-        ctx.__server_ctx()
-            .registry
-            .get_or_create("PermissionAuthority")
-            .entries()
-            .map(move |_| {
-                let output = match snapshot(&ctx, "GetPermissionStructure", &serde_json::json!({}))
-                {
-                    Ok(snapshot) => {
-                        let catalog = PermissionCatalog::registered();
-                        let entities = catalog
-                            .scopes()
-                            .map(|scope| scope.entity_type)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .map(|entity_type| PermissionEntityDescription {
-                                entity_type: entity_type.into(),
-                                parents: catalog
-                                    .parents(entity_type)
-                                    .iter()
-                                    .map(|parent| (*parent).into())
-                                    .collect(),
-                                scopes: catalog
-                                    .scopes()
-                                    .filter(|scope| scope.entity_type == entity_type)
-                                    .map(|scope| scope.to_string())
-                                    .collect(),
-                            })
-                            .collect();
-                        let operations = catalog
-                            .operations()
-                            .map(|(kind, operation, scopes)| PermissionOperationDescription {
-                                kind: format!("{kind:?}"),
-                                operation: operation.into(),
-                                required_scopes: scopes
-                                    .unwrap_or_default()
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect(),
-                                mapped: scopes.is_some(),
-                            })
-                            .collect();
-                        let commands = inventory::iter::<PermissionAdminOperation>
-                            .into_iter()
-                            .map(|entry| entry.operation)
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .map(|operation| PermissionCommandCapability {
-                                operation: operation.into(),
-                                allowed: Permissions::for_context(ctx.__server_ctx()).is_ok_and(
-                                    |runtime| runtime.permits_administration(&ctx.req, operation),
-                                ),
-                            })
-                            .collect();
-                        PermissionStructure {
+        Permissions::watch(ctx.__server_ctx()).map(move |_| {
+            let output = match snapshot(&ctx, "GetPermissionStructure", &serde_json::json!({})) {
+                Ok(snapshot) => {
+                    let catalog = PermissionCatalog::registered();
+                    let entities = catalog
+                        .scopes()
+                        .map(|scope| scope.entity_type)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(|entity_type| PermissionEntityDescription {
+                            entity_type: entity_type.into(),
+                            parents: catalog
+                                .parents(entity_type)
+                                .iter()
+                                .map(|parent| (*parent).into())
+                                .collect(),
+                            scopes: catalog
+                                .scopes()
+                                .filter(|scope| scope.entity_type == entity_type)
+                                .map(|scope| scope.to_string())
+                                .collect(),
+                        })
+                        .collect();
+                    let operations = catalog
+                        .operations()
+                        .map(|(kind, operation, scopes)| PermissionOperationDescription {
+                            kind: format!("{kind:?}"),
+                            operation: operation.into(),
+                            required_scopes: scopes
+                                .unwrap_or_default()
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect(),
+                            mapped: scopes.is_some(),
+                        })
+                        .collect();
+                    let commands = inventory::iter::<PermissionAdminOperation>
+                        .into_iter()
+                        .map(|entry| entry.operation)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(|operation| PermissionCommandCapability {
+                            operation: operation.into(),
+                            allowed: Permissions::for_context(ctx.__server_ctx()).is_ok_and(
+                                |runtime| runtime.permits_administration(&ctx.req, operation),
+                            ),
+                        })
+                        .collect();
+                    PermissionStructure {
                     version: PERMISSION_STRUCTURE_VERSION,
                     status: PermissionInspectionStatus::Ready,
                     message:
@@ -140,20 +135,20 @@ impl ReportHandler for GetPermissionStructure {
                     document: Some(snapshot.document.clone()),
                     commands,
                 }
-                    }
-                    Err((status, message)) => PermissionStructure {
-                        version: PERMISSION_STRUCTURE_VERSION,
-                        status,
-                        message,
-                        revision: None,
-                        entities: Vec::new(),
-                        operations: Vec::new(),
-                        document: None,
-                        commands: Vec::new(),
-                    },
-                };
-                Arc::new(output)
-            })
+                }
+                Err((status, message)) => PermissionStructure {
+                    version: PERMISSION_STRUCTURE_VERSION,
+                    status,
+                    message,
+                    revision: None,
+                    entities: Vec::new(),
+                    operations: Vec::new(),
+                    document: None,
+                    commands: Vec::new(),
+                },
+            };
+            Arc::new(output)
+        })
     }
 }
 
@@ -167,7 +162,7 @@ impl ReportHandler for InspectPermissionPrincipal {
         ctx: ReportContext,
     ) -> impl hyphae::Materialize<Arc<Self::Output>, hyphae::Definite> {
         let principal_id = self.principal_id.clone();
-        ctx.__server_ctx().registry.get_or_create("PermissionAuthority").entries().map(move |_| {
+        Permissions::watch(ctx.__server_ctx()).map(move |_| {
         let arguments = serde_json::json!({"principalId":principal_id});
         let result =
             snapshot(&ctx, "InspectPermissionPrincipal", &arguments).and_then(|snapshot| {
