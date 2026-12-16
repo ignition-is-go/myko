@@ -47,7 +47,18 @@ jobs:
       - name: Install GPUI Linux dependencies
         run: |
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get update
+          # Ubuntu's mirrors can serve a package list that disagrees with the
+          # release file just fetched ("File has unexpected size ... Mirror
+          # sync in progress?"), and apt-get update then exits 100. Servers
+          # disagree for a while after a sync, so a later request usually gets
+          # a matching set: retry with growing pauses before failing the job.
+          attempt=1
+          until sudo apt-get update; do
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            echo "::warning::apt-get update failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
           sudo apt-get install -y build-essential pkg-config libssl-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev postgresql libpq-dev
       - run: bun install --frozen-lockfile
       - name: Set up Cargo Flux and compiler cache
@@ -149,7 +160,18 @@ jobs:
       - name: Install GPUI Linux dependencies
         run: |
           sudo sed -i 's|http://|https://|g' /etc/apt/sources.list.d/ubuntu.sources
-          sudo apt-get update
+          # Ubuntu's mirrors can serve a package list that disagrees with the
+          # release file just fetched ("File has unexpected size ... Mirror
+          # sync in progress?"), and apt-get update then exits 100. Servers
+          # disagree for a while after a sync, so a later request usually gets
+          # a matching set: retry with growing pauses before failing the job.
+          attempt=1
+          until sudo apt-get update; do
+            if [ "$attempt" -ge 5 ]; then exit 1; fi
+            echo "::warning::apt-get update failed (attempt $attempt of 5); retrying in $((attempt * 15)) s"
+            sleep "$((attempt * 15))"
+            attempt=$((attempt + 1))
+          done
           sudo apt-get install -y build-essential pkg-config libssl-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev postgresql libpq-dev
       - run: bun install --frozen-lockfile
       - name: Set up Cargo Flux and compiler cache
