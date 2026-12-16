@@ -15,6 +15,8 @@ pub mod entity_sync;
 mod lifecycle;
 mod map_response;
 mod query_map;
+#[cfg(test)]
+mod ready_order_tests;
 mod view_map;
 
 pub use autosocket::SocketConnectionStatus as ConnectionStatus;
@@ -78,6 +80,7 @@ impl From<MykoProtocol> for u8 {
 ///
 /// `ready` is false until a valid sequence-zero snapshot arrives, resets on
 /// disconnect, and becomes true even when the authoritative result is empty.
+/// By the time `ready` reads true, `items` holds that snapshot or newer rows.
 /// Existing list-only APIs remain available through [`Self::into_items`].
 #[derive(Clone)]
 pub struct ListWatch<T: CellValue> {
@@ -337,6 +340,8 @@ impl<T: CellValue> WindowedQueryWatch<T> {
         &self.items
     }
 
+    /// True once the first page has arrived; by then `items`, `total_count`
+    /// and `window` hold that page or a newer one.
     #[must_use]
     pub const fn ready(&self) -> &Cell<bool, CellImmutable> {
         &self.ready
@@ -785,6 +790,24 @@ fn retain_cell_guard<T: CellValue>(cell: Cell<T, CellImmutable>) -> Subscription
     SubscriptionGuard::from_callback(move || {
         let _ = &cell;
     })
+}
+
+/// Hold a list watch's connection-status subscription on its `ready` cell,
+/// never on its rows.
+///
+/// A cell that owns a subscription sits above that subscription's source in
+/// hyphae's height order. While any thread has a batch open or is draining, a
+/// response handler's writes are queued and run lowest height first. The rows
+/// own no cell subscription, so their write runs before `ready`'s, and a
+/// reader that sees `ready` turn true also reads the snapshot it announces.
+/// Owning this subscription on the rows would put them above `ready`, and
+/// `ready` could turn true while the rows still hold the previous value.
+///
+/// The rows keep `ready` alive, but a caller may keep `ready` after the rows
+/// drop and cancel the server subscription. The status callback must then do
+/// nothing, so it never re-sends a cancelled subscription on reconnect.
+fn hold_status_on_ready(ready: &Cell<bool, CellMutable>, status_guard: SubscriptionGuard) {
+    ready.own(status_guard);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2290,6 +2313,7 @@ impl MykoClient {
 
         // Subscribe to connection status to re-send on reconnect
         let socket = self.inner.socket.clone();
+        let rows_for_status = cell.downgrade();
         let ready_for_status = ready.downgrade();
         let sequences_for_status = sequences;
         let epoch_for_status = epoch;
@@ -2298,6 +2322,9 @@ impl MykoClient {
         let send_query_id = query_id;
         let frame_to_send = frame;
         let status_guard = status_cell.subscribe(move |signal| {
+            if !rows_for_status.is_alive() {
+                return;
+            }
             if let hyphae::Signal::Value(status) = signal {
                 // A status delivery starts a distinct transport attempt even when it
                 // is a disconnect. This runs before either ready or trace callbacks.
@@ -2338,7 +2365,7 @@ impl MykoClient {
             }
         });
 
-        cell.own(status_guard);
+        hold_status_on_ready(&ready, status_guard);
         cell.own(query_cancel_guard(tx.clone(), self.inner.clone()));
         cell.own(retain_cell_guard(ready_read.clone()));
         cell.own(retain_cell_guard(trace_read.clone()));
@@ -2717,12 +2744,16 @@ impl MykoClient {
         }
 
         let socket = self.inner.socket.clone();
+        let rows_for_status = cell.downgrade();
         let ready_for_status = ready.downgrade();
         let sequences_for_status = sequences;
         let status_cell = self.connection_status();
         let send_view_id = view_id;
         let frame_to_send = frame;
         let status_guard = status_cell.subscribe(move |signal| {
+            if !rows_for_status.is_alive() {
+                return;
+            }
             if let hyphae::Signal::Value(status) = signal {
                 sequences_for_status.reset_epoch();
                 if let Some(ready_writer) = ready_for_status.upgrade() {
@@ -2739,7 +2770,7 @@ impl MykoClient {
             }
         });
 
-        cell.own(status_guard);
+        hold_status_on_ready(&ready, status_guard);
         cell.own(view_cancel_guard(tx.clone(), self.inner.clone()));
         cell.own(retain_cell_guard(ready_read.clone()));
         cell.own(list_watch_cache_guard(
@@ -3017,8 +3048,12 @@ impl MykoClient {
         let socket = self.inner.socket.clone();
         let status_cell = self.connection_status();
         let frame_to_send = frame;
+        let rows_for_status = cell.downgrade();
         let ready_for_status = ready.downgrade();
         let status_guard = status_cell.subscribe(move |signal| {
+            if !rows_for_status.is_alive() {
+                return;
+            }
             if let hyphae::Signal::Value(status) = signal {
                 if let Some(ready) = ready_for_status.upgrade() {
                     ready.set(false);
@@ -3029,7 +3064,7 @@ impl MykoClient {
             }
         });
 
-        cell.own(status_guard);
+        hold_status_on_ready(&ready, status_guard);
         cell.own(query_cancel_guard(tx.clone(), self.inner.clone()));
         cell.own(retain_cell_guard(ready.clone().lock()));
 
@@ -3133,8 +3168,12 @@ impl MykoClient {
         let socket = self.inner.socket.clone();
         let status_cell = self.connection_status();
         let frame_to_send = frame;
+        let rows_for_status = cell.downgrade();
         let ready_for_status = ready.downgrade();
         let status_guard = status_cell.subscribe(move |signal| {
+            if !rows_for_status.is_alive() {
+                return;
+            }
             if let hyphae::Signal::Value(status) = signal {
                 if let Some(ready) = ready_for_status.upgrade() {
                     ready.set(false);
@@ -3145,7 +3184,7 @@ impl MykoClient {
             }
         });
 
-        cell.own(status_guard);
+        hold_status_on_ready(&ready, status_guard);
         cell.own(view_cancel_guard(tx.clone(), self.inner.clone()));
         cell.own(retain_cell_guard(ready.clone().lock()));
 
