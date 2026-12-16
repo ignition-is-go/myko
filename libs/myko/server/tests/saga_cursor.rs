@@ -1,7 +1,7 @@
 //! The durable saga cursor (levi lv-058a): a service that keeps one reacts to
 //! writes made to the shared log while it was down, including a row that
-//! commits behind a later id, and a restart runs again a reaction a crash cut
-//! short.
+//! commits behind a later id or under the host id a restart reuses, and a
+//! restart runs again a reaction a crash cut short.
 //!
 //! Each host is a separate process of this test binary, killed to stop it, so
 //! nothing of it keeps reading the log. Run through
@@ -27,7 +27,8 @@ use myko_server::{MykoServer, postgres::PostgresConfig};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// Set in a host process to `<table>:<service>`.
+/// Set in a host process to `<table>:<service>`, or
+/// `<table>:<service>:<host id>` for a fixed host id.
 const HOST_ENV: &str = "MYKO_SAGA_CURSOR_TEST_HOST";
 const URL_ENV: &str = "MYKO_PROVENANCE_TEST_POSTGRES";
 /// A status whose name starts with this leaves its reaction unfinished until
@@ -64,7 +65,7 @@ impl SagaCommand for Record {
         let fail = |error: String| CommandError::new("saga-cursor-test", "Record", error);
         // The synchronous Postgres client cannot run on the saga's runtime thread.
         std::thread::spawn(move || -> Result<(), String> {
-            let (table, _) = host_spec().ok_or("not a host process")?;
+            let (table, _, _) = host_spec().ok_or("not a host process")?;
             let url = std::env::var(URL_ENV).map_err(|error| error.to_string())?;
             let mut client =
                 postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string())?;
@@ -109,17 +110,19 @@ impl SagaCommand for Record {
     }
 }
 
-fn host_spec() -> Option<(String, String)> {
+fn host_spec() -> Option<(String, String, Option<uuid::Uuid>)> {
     let spec = std::env::var(HOST_ENV).ok()?;
-    let (table, service) = spec.split_once(':')?;
-    Some((table.to_owned(), service.to_owned()))
+    let mut parts = spec.splitn(3, ':');
+    let (table, service) = (parts.next()?, parts.next()?);
+    let host_id = parts.next().map(|id| id.parse().expect("host id"));
+    Some((table.to_owned(), service.to_owned(), host_id))
 }
 
 /// The body of a host process; returns at once in the test run itself.
 #[test]
 #[ignore = "runs as a host process of the saga cursor tests"]
 fn host() -> TestResult {
-    let Some((table, service)) = host_spec() else {
+    let Some((table, service, host_id)) = host_spec() else {
         return Ok(());
     };
     let config = PostgresConfig {
@@ -132,10 +135,14 @@ fn host() -> TestResult {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let server = MykoServer::builder()
+        let mut builder = MykoServer::builder()
             .with_bind_addr(([127, 0, 0, 1], 0).into())
             .with_postgres(config)
-            .with_saga_cursor(service)
+            .with_saga_cursor(service);
+        if let Some(id) = host_id {
+            builder = builder.with_host_id(id);
+        }
+        let server = builder
             .after_init(|server| {
                 println!("READY {}", server.host_id);
             })
@@ -186,46 +193,34 @@ impl Fixture {
 
     /// Starts a host process of `service` and waits until it has caught up.
     fn host(&self, service: &str) -> TestResult<Host> {
-        let mut child = Command::new(std::env::current_exe()?)
-            .args([
-                "host",
-                "--exact",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(HOST_ENV, format!("{}:{service}", self.config.table))
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().ok_or("host has no stdout")?;
-        let (ready_tx, ready_rx) = flume::bounded(1);
-        std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                // libtest prints `test host ... ` without a newline before the host's own output.
-                if let Some((_, id)) = line.split_once("READY ") {
-                    let _ = ready_tx.send(id.to_owned());
-                }
-            }
-        });
-        let mut host = Host { child, id: None };
-        host.id = Some(
-            ready_rx
-                .recv_timeout(Duration::from_secs(30))
-                .map_err(|_| "host did not become ready")?,
-        );
-        Ok(host)
+        spawn_host(&format!("{}:{service}", self.config.table))
+    }
+
+    /// Starts a host process of `service` under the fixed `host_id`.
+    fn host_as(&self, service: &str, host_id: uuid::Uuid) -> TestResult<Host> {
+        spawn_host(&format!("{}:{service}:{host_id}", self.config.table))
     }
 
     /// Inserts a status row as another host would, on `client`, which may be
     /// inside an open transaction.
     fn insert(&self, client: &mut impl postgres::GenericClient, name: &str) -> TestResult<i64> {
+        self.insert_as(client, name, &self.source)
+    }
+
+    /// Inserts a status row as the host `source` writes it.
+    fn insert_as(
+        &self,
+        client: &mut impl postgres::GenericClient,
+        name: &str,
+        source: &str,
+    ) -> TestResult<i64> {
         let status = DemoStatus {
             id: DemoStatusId::from(name),
             name: name.into(),
             color: String::new(),
             emoji: String::new(),
         };
-        let event = MEvent::from_item(&status, MEventType::SET, &self.source);
+        let event = MEvent::from_item(&status, MEventType::SET, source);
         let row = client.query_one(
             &format!(
                 "INSERT INTO \"{}\" (item_type, item_id, change_type, tx, source_id, event) \
@@ -236,7 +231,7 @@ impl Fixture {
                 &event.item_type.to_string(),
                 &name,
                 &event.tx.to_string(),
-                &self.source,
+                &source,
                 &serde_json::to_string(&event)?,
             ],
         )?;
@@ -290,6 +285,39 @@ impl Drop for Host {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Starts a host process for `spec`, a value of [`HOST_ENV`], and waits until
+/// it has caught up.
+fn spawn_host(spec: &str) -> TestResult<Host> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "host",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(HOST_ENV, spec)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or("host has no stdout")?;
+    let (ready_tx, ready_rx) = flume::bounded(1);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            // libtest prints `test host ... ` without a newline before the host's own output.
+            if let Some((_, id)) = line.split_once("READY ") {
+                let _ = ready_tx.send(id.to_owned());
+            }
+        }
+    });
+    let mut host = Host { child, id: None };
+    host.id = Some(
+        ready_rx
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| "host did not become ready")?,
+    );
+    Ok(host)
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> TestResult<bool>) -> TestResult {
@@ -417,5 +445,29 @@ fn a_reaction_cut_short_by_a_crash_runs_again_after_a_restart() -> TestResult {
         Ok(!fx.reactions(&second)?.is_empty())
     })?;
     assert_eq!(fx.reactions(&second)?, [CRASH]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_restart_under_the_same_host_id_reacts_to_rows_written_under_it() -> TestResult {
+    let fx = Fixture::new("saga_cursor_same_id")?;
+    let mut writer = fx.client()?;
+    let id = uuid::Uuid::new_v4();
+
+    let first = fx.host_as("svc", id)?;
+    wait_for("the first host's cursor", || {
+        Ok(fx.cursor("svc")?.is_some())
+    })?;
+    first.kill()?;
+
+    // A row the host wrote before it stopped, while its sagas had not reacted.
+    fx.insert_as(&mut writer, "mine", &id.to_string())?;
+    let second = fx.host_as("svc", id)?;
+    wait_for("the second host's reaction", || {
+        Ok(!fx.reactions(&second)?.is_empty())
+    })?;
+    std::thread::sleep(SETTLE);
+    assert_eq!(fx.reactions(&second)?, ["mine"]);
     Ok(())
 }
