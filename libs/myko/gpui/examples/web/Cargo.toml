@@ -13,8 +13,8 @@ path = "main.rs"
 [dependencies]
 myko-gpui = { path = "../.." }
 myko = { path = "../../../core", features = ["demo"] }
-gpui = { package = "gpui-unofficial", version = "=1.16.1" }
-gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "=1.16.1" }
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
 
 [profile.release]
 codegen-units = 1

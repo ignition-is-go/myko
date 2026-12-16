@@ -545,7 +545,24 @@ fn status_crud(cx: &mut App) -> Entity<StatusCrud> {
 }
 
 #[allow(clippy::too_many_lines)]
+/// The web backend cannot read system fonts, and text layout panics without any.
+#[cfg(target_family = "wasm")]
+fn load_fonts(cx: &App) {
+    cx.text_system()
+        .add_fonts(vec![
+            include_bytes!("fonts/IBMPlexSans-Regular.ttf")
+                .as_slice()
+                .into(),
+            include_bytes!("fonts/IBMPlexSans-SemiBold.ttf")
+                .as_slice()
+                .into(),
+        ])
+        .expect("the bundled fonts load");
+}
+
 fn launch(cx: &mut App) {
+    #[cfg(target_family = "wasm")]
+    load_fonts(cx);
     provide_myko(server_address(), cx);
     let bounds = Bounds::centered(None, size(px(1000.), px(820.)), cx);
     let window = cx.open_window(
@@ -626,12 +643,15 @@ fn launch(cx: &mut App) {
             })
         },
     );
-    if let Err(error) = window {
-        myko::tracing::error!(%error, "failed to open Myko GPUI demo window");
-        cx.quit();
-        return;
-    }
-    cx.activate(true);
+    cx.spawn(async move |cx| {
+        if let Err(error) = window.await {
+            myko::tracing::error!(%error, "failed to open Myko GPUI demo window");
+            cx.update(|cx| cx.quit());
+            return;
+        }
+        cx.update(|cx| cx.activate(true));
+    })
+    .detach();
 }
 
 #[cfg(not(target_family = "wasm"))]
