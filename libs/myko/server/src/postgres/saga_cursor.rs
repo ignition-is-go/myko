@@ -21,7 +21,7 @@ use myko::{
 use tracing::{error, info, warn};
 
 use super::{
-    PostgresProducerHandle, qi,
+    LoadedTypes, PostgresProducerHandle, qi,
     schema::{create_saga_cursors, relation_exists, saga_cursors_table},
     tail_gaps::TailGaps,
 };
@@ -94,18 +94,23 @@ pub(super) struct SagaCursor {
     progress: Arc<SagaProgress>,
     producer: Option<PostgresProducerHandle>,
     sql: CursorSql,
+    /// What a replay hands over: the types some saga listens to that the server loads.
+    types: Vec<String>,
     saved: Option<Position>,
     in_flight: Option<(Arc<Checkpoint>, Position)>,
     last_request: Option<Instant>,
 }
 
 impl SagaCursor {
-    pub(super) fn new(setup: SagaCursorSetup, table: &str) -> Self {
+    pub(super) fn new(setup: SagaCursorSetup, table: &str, loaded: &LoadedTypes) -> Self {
+        let mut types = saga_item_types();
+        types.retain(|kind| loaded.admits(kind));
         Self {
             service: setup.service,
             progress: setup.progress,
             producer: setup.producer,
             sql: CursorSql::new(table),
+            types,
             saved: None,
             in_flight: None,
             last_request: None,
@@ -157,9 +162,8 @@ impl SagaCursor {
             let id: i64 = row.get(0);
             gaps.open_range(id, id, now);
         }
-        let types = saga_item_types();
         let params: [&(dyn ::postgres::types::ToSql + Sync); 4] =
-            [&saved.watermark, &high_water, &saved.pending, &types];
+            [&saved.watermark, &high_water, &saved.pending, &self.types];
         let mut rows = snapshot.query_raw(&self.sql.replay, params)?;
         let mut replayed = 0_usize;
         while let Some(row) = rows.next()? {
@@ -250,7 +254,7 @@ impl SagaCursor {
     }
 }
 
-/// Item types some saga listens to: the only rows a replay hands over.
+/// Item types some saga listens to.
 fn saga_item_types() -> Vec<String> {
     let mut types: Vec<String> = inventory::iter::<SagaRegistration>
         .into_iter()

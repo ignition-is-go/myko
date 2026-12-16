@@ -1,5 +1,6 @@
-//! A host tailing the shared Postgres log applies every committed row, including
-//! rows whose transaction commits after a later id was already read.
+//! A host tailing the shared Postgres log applies every committed row of the types
+//! it loads, including rows whose transaction commits after a later id was already
+//! read, and no row of any other type.
 //!
 //! Run through `cargo flux run test-postgres-tail`, which supplies a disposable
 //! database in `MYKO_PROVENANCE_TEST_POSTGRES`.
@@ -11,11 +12,12 @@ use std::{
 };
 
 use myko::{
-    entities::demo::{DemoStatus, DemoStatusId},
+    entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId},
     event::{MEvent, MEventType},
     item::Eventable,
+    store::StoreRegistry,
 };
-use myko_server::{MykoServer, postgres::PostgresConfig};
+use myko_server::{MykoServer, MykoServerBuilder, postgres::PostgresConfig};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -49,11 +51,11 @@ impl Fixture {
     }
 
     fn host(&self) -> TestResult<Arc<MykoServer>> {
-        let server = Arc::new(
-            MykoServer::builder()
-                .with_postgres(self.config.clone())
-                .build(),
-        );
+        self.start(MykoServer::builder())
+    }
+
+    fn start(&self, builder: MykoServerBuilder) -> TestResult<Arc<MykoServer>> {
+        let server = Arc::new(builder.with_postgres(self.config.clone()).build());
         server.init_postgres_and_wait(Duration::from_secs(30))?;
         Ok(server)
     }
@@ -78,6 +80,33 @@ fn insert_status(
     row_id: Option<i64>,
 ) -> TestResult<i64> {
     let event = MEvent::from_item(&status(id, name), MEventType::SET, source);
+    insert_event(client, table, source, id, &event, row_id)
+}
+
+fn insert_task(
+    client: &mut impl postgres::GenericClient,
+    table: &str,
+    source: &str,
+    id: &str,
+) -> TestResult<i64> {
+    let task = DemoTask {
+        id: DemoTaskId::from(id),
+        title: id.into(),
+        completed: false,
+        status_id: DemoStatusId::from(id),
+    };
+    let event = MEvent::from_item(&task, MEventType::SET, source);
+    insert_event(client, table, source, id, &event, None)
+}
+
+fn insert_event(
+    client: &mut impl postgres::GenericClient,
+    table: &str,
+    source: &str,
+    id: &str,
+    event: &MEvent,
+    row_id: Option<i64>,
+) -> TestResult<i64> {
     let row = client.query_one(
         &format!(
             "INSERT INTO \"{table}\" (id, item_type, item_id, change_type, tx, source_id, event) \
@@ -89,7 +118,7 @@ fn insert_status(
             &id,
             &event.tx.to_string(),
             &source,
-            &serde_json::to_string(&event)?,
+            &serde_json::to_string(event)?,
             &row_id,
         ],
     )?;
@@ -243,5 +272,87 @@ fn concurrent_writers_lose_no_rows_on_a_tailing_host() -> TestResult {
             .len()
             == total
     })?;
+    Ok(())
+}
+
+fn holds(registry: &StoreRegistry, kind: &str, id: &str) -> bool {
+    registry
+        .get(kind)
+        .is_some_and(|store| store.get_value(&Arc::from(id)).is_some())
+}
+
+const LOADABLE: [&str; 2] = [DemoStatus::ENTITY_NAME_STATIC, DemoTask::ENTITY_NAME_STATIC];
+
+/// Inserts a row of each of `LOADABLE` with item id `id`.
+fn insert_each(client: &mut impl postgres::GenericClient, fx: &Fixture, id: &str) -> TestResult {
+    let table = &fx.config.table;
+    insert_status(client, table, &fx.source, id, id, None)?;
+    insert_task(client, table, &fx.source, id)?;
+    Ok(())
+}
+
+/// A service sharing a log with other services can load only the records it shares
+/// with them, so their other records never reach its stores. Checked for every list
+/// over two registered types, each with a row in the startup snapshot, one committed
+/// behind a later id and one in the live tail, on the host and in its point-in-time
+/// replay.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_host_loads_only_the_types_it_names() -> TestResult {
+    let ids = ["snapshot", "late", "tail"];
+    for case in 0..1_u8 << LOADABLE.len() {
+        let named: Vec<&str> = LOADABLE
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| case & (1 << bit) != 0)
+            .map(|(_, kind)| *kind)
+            .collect();
+        let fx = Fixture::new(&format!("tail_loaded_types_{case}"))?;
+        myko_server::postgres::migrate(&fx.config)?;
+        let (mut slow, mut fast) = (fx.client()?, fx.client()?);
+
+        insert_each(&mut fast, &fx, "snapshot")?;
+        let mut open = slow.transaction()?;
+        insert_each(&mut open, &fx, "late")?;
+        let host = fx.start(MykoServer::builder().with_postgres_loaded_types(named.clone()))?;
+        let ctx = host.ctx();
+        let registry = &ctx.registry;
+        insert_each(&mut fast, &fx, "tail")?;
+        // The tail passes the open rows' ids before they commit, so they arrive as late rows.
+        match named.first() {
+            Some(kind) => wait_for("the tail", || holds(registry, kind, "tail"))?,
+            None => std::thread::sleep(SETTLE),
+        }
+        open.commit()?;
+
+        for kind in &named {
+            for id in ids {
+                wait_for(&format!("{kind} {id}"), || holds(registry, kind, id))?;
+            }
+        }
+        std::thread::sleep(SETTLE);
+        let replayed = ctx
+            .history_replay()
+            .ok_or("no history replay")?
+            .replay_to_store(
+                &(chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
+                &host.handler_registry,
+            )?;
+        for kind in LOADABLE {
+            let expected = named.contains(&kind);
+            for id in ids {
+                assert_eq!(
+                    holds(registry, kind, id),
+                    expected,
+                    "live {kind} {id} on a host loading {named:?}"
+                );
+                assert_eq!(
+                    holds(&replayed, kind, id),
+                    expected,
+                    "replayed {kind} {id} on a host loading {named:?}"
+                );
+            }
+        }
+    }
     Ok(())
 }

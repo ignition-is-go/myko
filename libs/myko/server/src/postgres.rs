@@ -5,6 +5,7 @@
 //! - Consumer replays table rows (catch-up), then follows new inserts via LISTEN/NOTIFY.
 
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     sync::{
         Arc,
@@ -116,6 +117,42 @@ struct PostgresEnvironment {
     table: String,
     #[config(env = "MYKO_POSTGRES_CHANNEL", default = "myko_events_notify")]
     channel: String,
+}
+
+/// The entity types a server reads back from its log. Unrestricted, it reads
+/// every type it registers; restricted, only the named ones among those.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LoadedTypes(Option<Arc<BTreeSet<String>>>);
+
+impl LoadedTypes {
+    pub(crate) fn only(types: impl IntoIterator<Item = String>) -> Self {
+        Self(Some(Arc::new(types.into_iter().collect())))
+    }
+
+    fn admits(&self, kind: &str) -> bool {
+        self.0.as_ref().is_none_or(|types| types.contains(kind))
+    }
+
+    /// Refuses a named type the server does not register: it would load
+    /// nothing under that name, and a misspelt name would fail no other way.
+    fn check_registered(&self, handler_registry: &HandlerRegistry) -> Result<(), String> {
+        let Some(types) = &self.0 else {
+            return Ok(());
+        };
+        let unknown: Vec<&str> = types
+            .iter()
+            .filter(|kind| !handler_registry.has_item_parser(kind))
+            .map(String::as_str)
+            .collect();
+        if unknown.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "with_postgres_loaded_types names entity types this server does not register: {}",
+                unknown.join(", ")
+            ))
+        }
+    }
 }
 
 pub(crate) fn postgres_catch_up_timeout_from_env() -> Result<Option<Duration>, String> {
@@ -307,16 +344,23 @@ pub struct PostgresHistoryReplayProvider {
     undo_list: Arc<undo_list::Source>,
     config: PostgresConfig,
     committed: Cell<Option<Arc<CommittedHistoryEvent>>, CellMutable>,
+    loaded: LoadedTypes,
 }
 
 impl PostgresHistoryReplayProvider {
     #[must_use]
     pub fn new(config: PostgresConfig) -> Self {
+        Self::loading(config, LoadedTypes::default())
+    }
+
+    /// A provider whose point-in-time replay reads only `loaded`, as its server's consumer does.
+    pub(crate) fn loading(config: PostgresConfig, loaded: LoadedTypes) -> Self {
         let undo_list = undo_list::Source::shared(&config);
         Self {
             undo_list,
             config,
             committed: Cell::new(None),
+            loaded,
         }
     }
 
@@ -467,7 +511,8 @@ impl myko::server::HistoryReplayProvider for PostgresHistoryReplayProvider {
             let event_json: String = row.get(0);
             match MEvent::from_str_trim(&event_json) {
                 Ok(event) => {
-                    if let Some(parse) = handler_registry.item_parser(&event.item_type)
+                    if self.loaded.admits(&event.item_type)
+                        && let Some(parse) = handler_registry.item_parser(&event.item_type)
                         && let Ok(item) = parse(event.item.clone())
                     {
                         let store = registry.get_or_create(&event.item_type);
@@ -1266,30 +1311,41 @@ impl PostgresConsumer {
         ctx: MykoServerContext,
         history_replay: Arc<PostgresHistoryReplayProvider>,
     ) -> Result<Self, String> {
-        Self::start_with_saga_cursor(config, handler_registry, ctx, history_replay, None)
+        Self::start_with_saga_cursor(
+            config,
+            handler_registry,
+            ctx,
+            history_replay,
+            None,
+            LoadedTypes::default(),
+        )
     }
 
-    /// [`start`](Self::start), also keeping a service's saga cursor: rows
-    /// committed after it reach the sagas at startup, and it follows the tail.
+    /// [`start`](Self::start), reading only the `loaded` types and also
+    /// keeping a service's saga cursor: rows committed after it reach the
+    /// sagas at startup, and it follows the tail.
     pub(crate) fn start_with_saga_cursor(
         config: &PostgresConfig,
         handler_registry: Arc<HandlerRegistry>,
         ctx: MykoServerContext,
         history_replay: Arc<PostgresHistoryReplayProvider>,
         saga_cursor: Option<SagaCursorSetup>,
+        loaded: LoadedTypes,
     ) -> Result<Self, String> {
         validate_ident(&config.table)?;
         validate_ident(&config.channel)?;
+        loaded.check_registered(&handler_registry)?;
 
         let catch_up_status = Arc::new(CatchUpStatus::new());
         let status = catch_up_status.clone();
         let cfg = config.clone();
-        let saga_cursor = saga_cursor.map(|setup| SagaCursor::new(setup, &config.table));
+        let saga_cursor = saga_cursor.map(|setup| SagaCursor::new(setup, &config.table, &loaded));
 
         let handle = std::thread::spawn(move || {
             if let Err(err) = run_consumer_loop(
                 &cfg,
                 &handler_registry,
+                &loaded,
                 &ctx,
                 &status,
                 &history_replay,
@@ -1331,6 +1387,7 @@ fn load_consumer_snapshot(
     reader: &mut Client,
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
+    loaded: &LoadedTypes,
     ctx: &MykoServerContext,
     mut saga_cursor: Option<&mut SagaCursor>,
 ) -> Result<(i64, usize, TailGaps), String> {
@@ -1393,7 +1450,7 @@ fn load_consumer_snapshot(
         SnapshotSource::EventsSkipScan
     };
     info!("Postgres snapshot source: {source:?}");
-    let snapshot_types = snapshot_item_types(handler_registry);
+    let snapshot_types = snapshot_item_types(handler_registry, loaded);
     let params: [&(dyn postgres::types::ToSql + Sync); 2] = [&high_water, &snapshot_types];
     let mut rows = snapshot
         .query_raw(&snapshot_sql(&config.table, source), params)
@@ -1432,20 +1489,22 @@ fn load_consumer_snapshot(
     Ok((high_water, count, gaps))
 }
 
-/// Types whose events this server can parse; the snapshot only hydrates those.
-fn snapshot_item_types(handler_registry: &HandlerRegistry) -> Vec<String> {
+/// Types whose events this server can parse and loads; the snapshot only hydrates those.
+fn snapshot_item_types(handler_registry: &HandlerRegistry, loaded: &LoadedTypes) -> Vec<String> {
     let mut types: Vec<String> = handler_registry
         .entity_types()
+        .filter(|kind| loaded.admits(kind))
         .map(ToString::to_string)
         .collect();
     types.sort();
     types
 }
 
-/// Parseable types plus their history storage aliases, which tailing observes for history feeds.
-fn tailed_item_types(handler_registry: &HandlerRegistry) -> Vec<String> {
+/// Loaded types plus their history storage aliases, which tailing observes for history feeds.
+fn tailed_item_types(handler_registry: &HandlerRegistry, loaded: &LoadedTypes) -> Vec<String> {
     let mut types: Vec<String> = handler_registry
         .entity_types()
+        .filter(|kind| loaded.admits(kind))
         .flat_map(|kind| myko::server::history_storage_types(kind))
         .collect();
     types.sort();
@@ -1537,6 +1596,7 @@ impl TailSql {
 fn run_consumer_loop(
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
+    loaded: &LoadedTypes,
     ctx: &MykoServerContext,
     status: &Arc<CatchUpStatus>,
     history_replay: &PostgresHistoryReplayProvider,
@@ -1549,6 +1609,7 @@ fn run_consumer_loop(
         &mut reader,
         config,
         handler_registry,
+        loaded,
         ctx,
         saga_cursor.as_mut(),
     )?;
@@ -1557,7 +1618,7 @@ fn run_consumer_loop(
         fetch: fetch_sql,
         late: gap_sql,
     } = TailSql::new(&config.table);
-    let tailed_types = tailed_item_types(handler_registry);
+    let tailed_types = tailed_item_types(handler_registry, loaded);
     info!(
         "Postgres snapshot loaded latest state rows={} high_water={} open_gaps={}",
         snapshot_count,
