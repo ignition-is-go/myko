@@ -65,9 +65,28 @@ fn tick_reaches_every_report_subscriber() {
     );
 }
 
+// Under churn a tick must lose no row. hyphae's batches are last-write-wins, so
+// when the probe's writes overlap the tick's on a busy machine, one tick can be
+// merged into the next: every row is owed only while writers take turns
+// (`gate=1`), and overlapping writers owe each subscription the latest value.
+const CHURN: &str = "scale=0.05 ticks=20 warmup=2 churn=100";
+
 #[test]
 fn tick_holds_under_subscription_churn() {
-    assert_checks(&run("m5", "scale=0.05 ticks=20 warmup=2 churn=100"), &[]);
+    assert_checks(&run("m5", &format!("{CHURN} gate=1")), &[]);
+}
+
+#[test]
+fn tick_converges_under_subscription_churn_with_overlapping_writers() {
+    let records = run("m5", &format!("{CHURN} track=1"));
+    assert_checks(&records, &["rows_delivered_exact"]);
+    // `assert_checks` passes a check that was never recorded.
+    assert!(
+        records
+            .iter()
+            .all(|record| record.checks.contains_key("converged_to_last_write")),
+        "final values were not checked"
+    );
 }
 
 #[test]
