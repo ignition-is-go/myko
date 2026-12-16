@@ -14,6 +14,7 @@ mod delivery_diagnostics;
 mod gateway_access;
 mod inbound_events;
 mod outbound_queue;
+mod saga_progress;
 mod subscription_authorization;
 mod time_limits;
 mod view_sampling;
@@ -36,7 +37,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -67,7 +68,7 @@ struct SagaChannel {
 
 use crate::postgres::{
     PostgresConfig, PostgresConsumer, PostgresHistoryReplayProvider, PostgresHistoryStore,
-    PostgresProducer, PostgresProducerHandle, postgres_catch_up_timeout_from_env,
+    PostgresProducer, PostgresProducerHandle, SagaCursorSetup, postgres_catch_up_timeout_from_env,
 };
 
 /// Cell-based Myko server configuration.
@@ -122,6 +123,7 @@ pub struct MykoServerBuilder {
     server_info: Option<mcp::dispatch::ServerInfo>,
     history_replay: Option<Arc<dyn myko::server::HistoryReplayProvider>>,
     partitions: Option<myko::server::PartitionSchema>,
+    saga_cursor: Option<String>,
 }
 
 type AfterInitCallback =
@@ -209,6 +211,37 @@ impl MykoServerBuilder {
     #[must_use]
     pub const fn with_host_id(mut self, id: Uuid) -> Self {
         self.host_id = Some(id);
+        self
+    }
+
+    /// Resume this service's sagas where the service left off on the shared
+    /// Postgres log. `service` names the service, not the process: keep it the
+    /// same across restarts, and give every process of one service the same
+    /// name. It is independent of the host ID, which stays unique per process.
+    ///
+    /// The server keeps a durable cursor for `service`: the highest log id
+    /// its sagas have handled, plus the ids below it whose rows had not
+    /// committed yet. It moves only once every saga has handled the events it
+    /// covers and the server's own writes are committed. At startup, every
+    /// row committed after the cursor is handed to the sagas, oldest id first,
+    /// without being applied again, so a service reacts to writes made while
+    /// it was down. The first start of a service begins at the log's current
+    /// end and replays no history.
+    ///
+    /// Delivery stays at-least-once: rows after the last saved cursor reach
+    /// the sagas again after a restart, and every process of the service
+    /// reacts to other processes' writes (see [`myko::saga::SagaContext`]).
+    /// A hand-built saga whose stream keeps an event's work in flight, or
+    /// holds events back, while it waits for more input counts those events
+    /// as handled, so a crash at that moment loses them.
+    ///
+    /// Needs Postgres. The cursors live in `<table>_saga_cursors`, which schema
+    /// migration 11 creates; on a database not migrated that far, the server
+    /// creates it. A server with partitions refuses to run with it: its tail
+    /// does not hand events to sagas.
+    #[must_use]
+    pub fn with_saga_cursor(mut self, service: impl Into<String>) -> Self {
+        self.saga_cursor = Some(service.into());
         self
     }
 
@@ -349,6 +382,7 @@ impl MykoServerBuilder {
         }
         server.partitioned = self.partitions.is_some();
         server.partitions = std::sync::Mutex::new(self.partitions);
+        server.saga_cursor = self.saga_cursor;
         server.start_postgres_consumer();
         server
     }
@@ -420,6 +454,10 @@ pub struct MykoServer {
     partitions: std::sync::Mutex<Option<myko::server::PartitionSchema>>,
     /// Whether the server declared partitions.
     partitioned: bool,
+    /// The service whose durable saga cursor this server resumes and advances.
+    saga_cursor: Option<String>,
+    /// How far the sagas have got, for the saga cursor.
+    saga_progress: Arc<saga_progress::SagaProgress>,
 }
 
 impl MykoServer {
@@ -445,11 +483,12 @@ impl MykoServer {
         else {
             return;
         };
-        match PostgresConsumer::start(
+        match PostgresConsumer::start_with_saga_cursor(
             &postgres_config,
             self.handler_registry.clone(),
             self.ctx(),
             history_replay,
+            self.saga_cursor_setup(),
         ) {
             Ok(consumer) => self.postgres_consumer = Some(consumer),
             Err(e) => tracing::error!("Failed to start Postgres consumer: {}", e),
@@ -457,6 +496,24 @@ impl MykoServer {
         // Without a durable consumer the server is ready at once.
         self.ready
             .store(self.postgres_consumer.is_none(), Ordering::SeqCst);
+    }
+
+    /// What the consumer needs to keep this service's saga cursor, when it
+    /// has one it can keep. `run` refuses the cases left out here.
+    fn saga_cursor_setup(&self) -> Option<SagaCursorSetup> {
+        let service = self.saga_cursor.clone()?;
+        if service.is_empty() || self.partitioned {
+            return None;
+        }
+        if inventory::iter::<SagaRegistration>().next().is_none() {
+            tracing::info!(%service, "No sagas are registered; the saga cursor is not kept");
+            return None;
+        }
+        Some(SagaCursorSetup {
+            service,
+            progress: self.saga_progress.clone(),
+            producer: self.postgres_producer.clone(),
+        })
     }
 
     fn assemble(config: MykoServerConfig) -> Self {
@@ -551,6 +608,8 @@ impl MykoServer {
             ctx_cache: std::sync::OnceLock::new(),
             partitions: std::sync::Mutex::new(None),
             partitioned: false,
+            saga_cursor: None,
+            saga_progress: Arc::new(saga_progress::SagaProgress::new()),
         }
     }
 
@@ -657,6 +716,7 @@ impl MykoServer {
         // NOTE(ts): One unbounded flume channel per saga, with dispatch-side filtering
         // so sagas only receive events matching their entity type and change type.
         let mut saga_channels: Vec<SagaChannel> = Vec::new();
+        let mut handled_counts = Vec::new();
 
         for registration in registrations {
             let saga = (registration.create)();
@@ -667,15 +727,14 @@ impl MykoServer {
                 entity_type: registration.event_entity_type,
                 change_type: registration.event_change_type,
             });
-            let events: myko::saga::EventStream = Box::pin(futures_util::stream::unfold(
+            let pulled = Arc::new(AtomicU64::new(0));
+            let waiting = Arc::new(AtomicBool::new(false));
+            let handled = Arc::new(AtomicU64::new(0));
+            handled_counts.push(handled.clone());
+            let events: myko::saga::EventStream = Box::pin(saga_progress::CountedEvents::new(
                 saga_rx,
-                move |saga_rx| async move {
-                    saga_rx
-                        .recv_async()
-                        .await
-                        .ok()
-                        .map(|event| (event, saga_rx))
-                },
+                pulled.clone(),
+                waiting.clone(),
             ));
 
             let saga_ctx = Arc::new(
@@ -691,7 +750,19 @@ impl MykoServer {
             let server_ctx = Arc::new(self.ctx());
 
             let handle = tokio::spawn(async move {
-                while let Some(command) = command_stream.next().await {
+                loop {
+                    let next = std::future::poll_fn(|cx| {
+                        let next_command = command_stream.poll_next_unpin(cx);
+                        saga_progress::note_if_idle(
+                            next_command.is_pending(),
+                            &pulled,
+                            &waiting,
+                            &handled,
+                        );
+                        next_command
+                    })
+                    .await;
+                    let Some(command) = next else { break };
                     let command_name = command.command_name();
                     tracing::debug!("Saga {} executing command {}", saga_name, command_name);
                     let req = Self::saga_request_context(command.as_ref(), host_id, &saga_name);
@@ -708,6 +779,8 @@ impl MykoServer {
                         );
                     }
                 }
+                // An ended saga takes no more events, so it holds no checkpoint back.
+                handled.store(u64::MAX, Ordering::Release);
             });
 
             self.saga_tasks
@@ -719,14 +792,40 @@ impl MykoServer {
         // NOTE(ts): Dispatcher fans out events to saga channels, filtering by
         // entity type and change type so each saga only receives relevant events.
         let dispatch_context = myko::saga::SagaContext::new(self.host_id, self.registry.clone());
+        self.saga_progress.track(handled_counts);
+        let checkpoints = self.saga_progress.take_requests();
         let dispatcher = tokio::spawn(async move {
-            while let Ok(event) = rx.recv_async().await {
-                for ch in &saga_channels {
-                    if &*event.item_type == ch.entity_type
-                        && event.change_type == ch.change_type
-                        && ch.tx.send(event.clone()).is_err()
-                    {
-                        drop(dispatch_context.begin_event(&event));
+            let mut dispatched = vec![0_u64; saga_channels.len()];
+            let dispatch = |event: &MEvent, dispatched: &mut [u64]| {
+                for (ch, count) in saga_channels.iter().zip(dispatched.iter_mut()) {
+                    if &*event.item_type == ch.entity_type && event.change_type == ch.change_type {
+                        *count = count.saturating_add(1);
+                        if ch.tx.send(event.clone()).is_err() {
+                            drop(dispatch_context.begin_event(event));
+                        }
+                    }
+                }
+            };
+            let Some(checkpoints) = checkpoints else {
+                while let Ok(event) = rx.recv_async().await {
+                    dispatch(&event, &mut dispatched);
+                }
+                return;
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    event = rx.recv_async() => match event {
+                        Ok(event) => dispatch(&event, &mut dispatched),
+                        Err(_) => return,
+                    },
+                    Ok(checkpoint) = checkpoints.recv_async() => {
+                        // The requester's sends returned before it asked, so they are
+                        // all queued by now; pass them on before answering.
+                        while let Ok(event) = rx.try_recv() {
+                            dispatch(&event, &mut dispatched);
+                        }
+                        checkpoint.settle(&dispatched);
                     }
                 }
             }
@@ -868,6 +967,25 @@ impl MykoServer {
         true
     }
 
+    fn validate_saga_cursor(&self) -> Result<(), String> {
+        let Some(service) = &self.saga_cursor else {
+            return Ok(());
+        };
+        if service.is_empty() {
+            return Err("The saga cursor needs a non-empty service name".into());
+        }
+        if self.partitioned {
+            return Err(format!(
+                "Saga cursor `{service}` cannot run on a server with partitions: its tail does not \
+                 hand events to sagas"
+            ));
+        }
+        if self.config.postgres.is_none() {
+            tracing::warn!(%service, "The saga cursor needs Postgres; without it sagas start from nothing");
+        }
+        Ok(())
+    }
+
     /// Run the server with full initialization.
     /// # Errors
     ///
@@ -880,6 +998,7 @@ impl MykoServer {
 
         self.validate_endpoint_paths()?;
         myko::saga::check_no_sagas_in_shared_crates()?;
+        self.validate_saga_cursor()?;
 
         // Persisters can veto startup via startup healthchecks.
         let entity_types: Vec<&str> = self

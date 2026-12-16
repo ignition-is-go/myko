@@ -19,10 +19,10 @@ use tracing::{info, warn};
 use super::{PostgresConfig, connect_pg_client, format_pg_error, qi, validate_ident};
 
 /// Highest migration this binary knows about.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 /// Migrations every connection applies on its own: cheap, idempotent DDL.
 ///
-/// Migrations above this are performance work that can take hours on a large log, so they run
+/// Migrations above this include performance work that can take hours on a large log, so they run
 /// only when asked and servers start while a runner is still applying them. Until migration 6
 /// (the latest-table backfill) is recorded, startup snapshots fall back to scanning the events
 /// table.
@@ -71,6 +71,7 @@ struct Names {
     completions: String,
     migrations: String,
     latest: String,
+    saga_cursors: String,
     channel: String,
     raw_table: String,
 }
@@ -82,6 +83,7 @@ impl Names {
             completions: qi(&format!("{}_transactions", config.table)),
             migrations: qi(&format!("{}_schema_migrations", config.table)),
             latest: qi(&format!("{}_latest", config.table)),
+            saga_cursors: qi(&saga_cursors_table(&config.table)),
             channel: config.channel.clone(),
             raw_table: config.table.clone(),
         }
@@ -252,7 +254,30 @@ fn migrations(n: &Names) -> Vec<Migration> {
             name: "drop item_type,item_id index covered by item_latest_idx",
             steps: vec![Step::DropIndex(n.index("item_type_item_id_idx"))],
         },
+        Migration {
+            version: 11,
+            name: "saga cursors",
+            steps: vec![Step::Sql(create_saga_cursors(&n.saga_cursors))],
+        },
     ]
+}
+
+/// Unquoted name of the table holding each service's saga cursor.
+pub(super) fn saga_cursors_table(table: &str) -> String {
+    format!("{table}_saga_cursors")
+}
+
+/// One row per service that keeps a saga cursor: the highest log id its sagas
+/// have handled, and the ids below it whose rows had not committed yet.
+pub(super) fn create_saga_cursors(quoted: &str) -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS {quoted} (
+            service TEXT PRIMARY KEY,
+            watermark BIGINT NOT NULL,
+            pending BIGINT[] NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )"
+    )
 }
 
 fn create_trigger_if_missing(table: &str, name: &str, function: &str) -> String {
@@ -428,7 +453,10 @@ fn apply_step(client: &mut Client, names: &Names, step: &Step) -> Result<(), ::p
 const IN_CURRENT_SCHEMA: &str =
     "c.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())";
 
-fn relation_exists(client: &mut impl GenericClient, name: &str) -> Result<bool, ::postgres::Error> {
+pub(super) fn relation_exists(
+    client: &mut impl GenericClient,
+    name: &str,
+) -> Result<bool, ::postgres::Error> {
     let sql = format!(
         "SELECT EXISTS (SELECT 1 FROM pg_class c WHERE c.relname = left($1::text, 63) AND {IN_CURRENT_SCHEMA})"
     );

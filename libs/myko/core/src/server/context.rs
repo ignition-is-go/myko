@@ -2771,6 +2771,21 @@ impl MykoServerContext {
         }
     }
 
+    /// Hand one logged event to this host's sagas without applying it, as a
+    /// backend does when it replays a saga cursor: the store already holds the
+    /// event's effect. It skips an event that does not parse into its type's
+    /// current shape. Unlike [`apply_logged`](Self::apply_logged), it keeps
+    /// events under this host's id: a replay holds rows written before this
+    /// process started, and a restart may reuse the id.
+    pub fn react_to_logged(&self, event: &MEvent) {
+        if self.parse_logged(event).is_none() {
+            return;
+        }
+        if let Some(sink) = self.matching_event_sink(&event.item_type, event.change_type) {
+            self.send_record_to_saga(sink, self.event_record(event.clone()));
+        }
+    }
+
     /// The item a logged event holds, or `None` when its type is unknown
     /// here or it does not parse into the type's current shape.
     pub(crate) fn parse_logged(&self, event: &MEvent) -> Option<Arc<dyn AnyItem>> {
