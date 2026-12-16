@@ -2786,6 +2786,71 @@ impl MykoServerContext {
         }
     }
 
+    /// Apply events another host wrote, as a backend tails the log, in log
+    /// order. A run of consecutive events sharing a transaction id is one
+    /// change by its writer, so it is applied together: observers see the
+    /// state before the run or after it, never between its rows. A role
+    /// deleted together with its bindings never leaves a policy that refers to
+    /// a role that is gone.
+    pub fn apply_logged_events(&self, events: &[MEvent]) {
+        let mut rest = events;
+        while let Some(first) = rest.first() {
+            let run = rest.iter().take_while(|event| event.tx == first.tx).count();
+            let (group, tail) = rest.split_at(run);
+            self.apply_logged_group(group);
+            rest = tail;
+        }
+    }
+
+    fn apply_logged_group(&self, group: &[MEvent]) {
+        let own = self.host_id.to_string();
+        let foreign: Vec<&MEvent> = group
+            .iter()
+            .filter(|event| event.source_id.as_deref() != Some(own.as_str()))
+            .collect();
+        // Rows a partition holds go through its replay, which applies one
+        // event at a time; only rows kept in the root's own store batch.
+        let batchable = foreign.len() > 1
+            && foreign
+                .iter()
+                .all(|event| !self.places(&event.item_type) && self.parse_logged(event).is_some());
+        if !batchable {
+            for event in foreign {
+                self.apply_logged(event);
+            }
+            return;
+        }
+        // One batch may name a row once: the last event on it is its state.
+        let mut latest: Vec<(Arc<dyn AnyItem>, &MEvent)> = Vec::with_capacity(foreign.len());
+        for event in foreign {
+            let Some(item) = self.parse_logged(event) else {
+                continue;
+            };
+            if let Some(slot) = latest.iter_mut().find(|(held, _)| {
+                held.entity_type() == item.entity_type() && held.id() == item.id()
+            }) {
+                *slot = (item, event);
+            } else {
+                latest.push((item, event));
+            }
+        }
+        let (upserts, deletes): (Vec<_>, Vec<_>) = latest
+            .iter()
+            .partition(|(_, event)| event.change_type == MEventType::SET);
+        let upserts: Vec<_> = upserts.into_iter().map(|(item, _)| item.clone()).collect();
+        let deletes: Vec<_> = deletes.into_iter().map(|(item, _)| item.clone()).collect();
+        if let Err(error) = self.submit_replace_mutation(&SERVER, upserts, deletes, Origin::Logged)
+        {
+            tracing::error!(%error, "a logged change was refused");
+            return;
+        }
+        for (_, event) in latest {
+            if let Some(sink) = self.matching_event_sink(&event.item_type, event.change_type) {
+                self.send_record_to_saga(sink, self.event_record(event.clone()));
+            }
+        }
+    }
+
     /// The item a logged event holds, or `None` when its type is unknown
     /// here or it does not parse into the type's current shape.
     pub(crate) fn parse_logged(&self, event: &MEvent) -> Option<Arc<dyn AnyItem>> {
@@ -3175,16 +3240,18 @@ impl MykoServerContext {
         expected_graph_generation: Option<u64>,
         mode: EdgeApplyMode,
     ) -> Result<bool, PersistError> {
-        if let Some(plan) = self.rewrite_plan(&upserts, &deletes, origin)? {
-            return self.submit_replace_mutation_inner_coordinated(
-                plan.upserts,
-                plan.deletes,
-                origin,
-                expected_graph_generation,
-                mode,
-            );
+        if origin.should_prepare() {
+            if let Some(plan) = self.rewrite_plan(&upserts, &deletes, origin)? {
+                return self.submit_replace_mutation_inner_coordinated(
+                    plan.upserts,
+                    plan.deletes,
+                    origin,
+                    expected_graph_generation,
+                    mode,
+                );
+            }
+            self.validate_plan(&upserts, &deletes)?;
         }
-        self.validate_plan(&upserts, &deletes)?;
         if upserts.is_empty() && deletes.is_empty() {
             return Ok(true);
         }
@@ -4014,6 +4081,17 @@ impl MykoServerContext {
                 "{entity_type} does not write the configured attributed history"
             ))
         }
+    }
+
+    /// The transaction id of the root mutation being applied on this thread,
+    /// which every event it produces shares when no command supplies one.
+    pub(crate) fn current_root_tx(&self) -> Option<Arc<str>> {
+        CAUSAL_STATES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .find(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))
+                .map(|state| Arc::from(state.root_tx.to_string()))
+        })
     }
 
     pub(crate) fn operation_owner(&self) -> *const () {

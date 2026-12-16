@@ -92,6 +92,10 @@ impl MykoServerContext {
         let provenance = self.current_provenance();
         if let Some(provenance) = &provenance {
             event.tx = provenance.request_tx.clone();
+        } else if let Some(root) = self.current_root_tx() {
+            // The rows of one change apply together on a host that tails the
+            // log only when they share a transaction id.
+            event.tx = root;
         }
         EventRecord { event, provenance }
     }

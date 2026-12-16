@@ -1600,15 +1600,17 @@ fn run_consumer_loop(
         let rows = match fetched {
             Ok((bound, rows)) => {
                 let full = i64::try_from(rows.len()).is_ok_and(|len| len >= PG_FETCH_BATCH);
+                let mut tail: Vec<TailRow> = rows.iter().map(TailRow::from_row).collect();
                 let covered_to = if full {
-                    rows.last().map_or(last_seen_id, |row| row.get(0))
+                    complete_changes_len(&mut tail);
+                    tail.last().map_or(last_seen_id, |row| row.id)
                 } else {
                     bound
                 };
-                let ids: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+                let ids: Vec<i64> = tail.iter().map(|row| row.id).collect();
                 note_skipped_ids(&mut gaps, last_seen_id, covered_to, &ids);
                 last_seen_id = last_seen_id.max(covered_to);
-                rows
+                tail
             }
             Err(err) => {
                 warn!(
@@ -1621,16 +1623,7 @@ fn run_consumer_loop(
             }
         };
         if !rows.is_empty() {
-            for row in rows {
-                apply_tail_row(
-                    ctx,
-                    history_replay,
-                    row.get(0),
-                    row.get(1),
-                    row.get(2),
-                    row.get(3),
-                );
-            }
+            apply_tail_rows(ctx, history_replay, rows);
             continue;
         }
 
@@ -1688,36 +1681,88 @@ fn apply_late_rows(
             return;
         }
     };
+    let mut applied = Vec::with_capacity(late.len());
     for row in late {
-        let id: i64 = row.get(0);
-        gaps.close(id);
+        let tail = TailRow::from_row(&row);
+        gaps.close(tail.id);
         let superseded: bool = row.get(4);
         if !superseded {
-            apply_tail_row(ctx, history_replay, id, row.get(1), row.get(2), row.get(3));
+            applied.push(tail);
+        }
+    }
+    apply_tail_rows(ctx, history_replay, applied);
+}
+
+/// A row the tail fetched: its id, its item, and its event when this server parses the
+/// item's type. Rows of a type this server cannot parse come back without an event.
+struct TailRow {
+    id: i64,
+    key: HistoryEntityKey,
+    event: Option<MEvent>,
+}
+
+impl TailRow {
+    fn from_row(row: &postgres::Row) -> Self {
+        let id: i64 = row.get(0);
+        let item_type: String = row.get(1);
+        let item_id: String = row.get(2);
+        let event_json: Option<String> = row.get(3);
+        let event = event_json.and_then(|json| match MEvent::from_str_trim(&json) {
+            Ok(event) => Some(event),
+            Err(err) => {
+                error!("Invalid postgres event row id={id}: {err}");
+                None
+            }
+        });
+        Self {
+            id,
+            key: HistoryEntityKey::new(item_type, item_id),
+            event,
         }
     }
 }
 
-/// Applies one tailed row; `event_json` is absent for a type this server does not parse.
-fn apply_tail_row(
-    ctx: &MykoServerContext,
-    history_replay: &PostgresHistoryReplayProvider,
-    id: i64,
-    item_type: String,
-    item_id: String,
-    event_json: Option<String>,
-) {
-    let Some(event_json) = event_json else {
+/// Cuts a full page back to the changes it holds whole. A page may end inside a change
+/// (rows sharing one transaction id on the writer); those rows are dropped here and
+/// fetched again with the next page, so the change applies together. A page that is one
+/// change keeps all of it, or it would never advance.
+fn complete_changes_len(rows: &mut Vec<TailRow>) {
+    let Some(last_tx) = rows
+        .iter()
+        .rev()
+        .find_map(|row| row.event.as_ref().map(|event| event.tx.clone()))
+    else {
         return;
     };
-    match MEvent::from_str_trim(&event_json) {
-        Ok(event) => {
-            ctx.apply_logged(&event);
-            history_replay.observe_committed(HistoryEntityKey::new(item_type, item_id), id);
+    let held = rows
+        .iter()
+        .rev()
+        .take_while(|row| row.event.as_ref().is_none_or(|event| event.tx == last_tx))
+        .count();
+    let kept = rows.len().saturating_sub(held);
+    if kept > 0 {
+        rows.truncate(kept);
+    }
+}
+
+/// Applies fetched rows in log order. A run of rows sharing a transaction id is one
+/// change by its writer and applies as one batch, so observers never see part of it.
+fn apply_tail_rows(
+    ctx: &MykoServerContext,
+    history_replay: &PostgresHistoryReplayProvider,
+    rows: Vec<TailRow>,
+) {
+    let mut events = Vec::with_capacity(rows.len());
+    let mut observed = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(event) = row.event {
+            events.push(event);
+            observed.push((row.key, row.id));
         }
-        Err(err) => {
-            error!("Invalid postgres event row id={id}: {err}");
-        }
+    }
+    ctx.apply_logged_events(&events);
+    for (key, id) in observed {
+        history_replay.observe_committed(key, id);
     }
 }
 
