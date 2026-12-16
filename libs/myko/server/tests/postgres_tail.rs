@@ -1,5 +1,6 @@
-//! A host tailing the shared Postgres log applies every committed row, including
-//! rows whose transaction commits after a later id was already read.
+//! A host tailing the shared Postgres log applies every committed row of every type it
+//! registers, including rows whose transaction commits after a later id was already
+//! read, and skips the rows of every other type.
 //!
 //! Run through `cargo flux run test-postgres-tail`, which supplies a disposable
 //! database in `MYKO_PROVENANCE_TEST_POSTGRES`.
@@ -11,9 +12,10 @@ use std::{
 };
 
 use myko::{
-    entities::demo::{DemoStatus, DemoStatusId},
+    entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId},
     event::{MEvent, MEventType},
     item::Eventable,
+    store::StoreRegistry,
 };
 use myko_server::{MykoServer, postgres::PostgresConfig};
 
@@ -78,6 +80,17 @@ fn insert_status(
     row_id: Option<i64>,
 ) -> TestResult<i64> {
     let event = MEvent::from_item(&status(id, name), MEventType::SET, source);
+    insert_event(client, table, source, id, &event, row_id)
+}
+
+fn insert_event(
+    client: &mut impl postgres::GenericClient,
+    table: &str,
+    source: &str,
+    id: &str,
+    event: &MEvent,
+    row_id: Option<i64>,
+) -> TestResult<i64> {
     let row = client.query_one(
         &format!(
             "INSERT INTO \"{table}\" (id, item_type, item_id, change_type, tx, source_id, event) \
@@ -89,7 +102,7 @@ fn insert_status(
             &id,
             &event.tx.to_string(),
             &source,
-            &serde_json::to_string(&event)?,
+            &serde_json::to_string(event)?,
             &row_id,
         ],
     )?;
@@ -243,5 +256,154 @@ fn concurrent_writers_lose_no_rows_on_a_tailing_host() -> TestResult {
             .len()
             == total
     })?;
+    Ok(())
+}
+
+/// A type another service writes to the shared log, which no server here registers.
+const FOREIGN: &str = "AnotherServiceRecord";
+
+/// The registered types the services share, beside the type only the other one has.
+const KINDS: [&str; 3] = [
+    DemoStatus::ENTITY_NAME_STATIC,
+    DemoTask::ENTITY_NAME_STATIC,
+    FOREIGN,
+];
+
+const PHASES: [&str; 3] = ["snapshot", "late", "tail"];
+
+/// Every set of `KINDS` one transaction of the other service can hold.
+fn combinations() -> Vec<Vec<&'static str>> {
+    (1..1_u8 << KINDS.len())
+        .map(|mask| {
+            KINDS
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| mask & (1 << bit) != 0)
+                .map(|(_, kind)| *kind)
+                .collect()
+        })
+        .collect()
+}
+
+fn row_id(phase: &str, combination: usize) -> String {
+    format!("{phase}-{combination}")
+}
+
+/// The event the other service writes for an item of `kind`, in its transaction `tx`.
+fn event_of(kind: &str, id: &str, tx: &str, source: &str) -> MEvent {
+    let mut event = if kind == DemoTask::ENTITY_NAME_STATIC {
+        let task = DemoTask {
+            id: DemoTaskId::from(id),
+            title: id.into(),
+            completed: false,
+            status_id: DemoStatusId::from(id),
+        };
+        MEvent::from_item(&task, MEventType::SET, source)
+    } else {
+        MEvent::from_item(&status(id, id), MEventType::SET, source)
+    };
+    if kind == FOREIGN {
+        event.item_type = FOREIGN.into();
+        event.item = serde_json::json!({ "id": id, "reading": 42 });
+    }
+    event.tx = tx.into();
+    event
+}
+
+/// Writes one transaction of the other service per combination, its rows named for `phase`.
+fn write_phase(client: &mut impl postgres::GenericClient, fx: &Fixture, phase: &str) -> TestResult {
+    for (combination, kinds) in combinations().iter().enumerate() {
+        let id = row_id(phase, combination);
+        let tx = uuid::Uuid::new_v4().to_string();
+        for kind in kinds {
+            let event = event_of(kind, &id, &tx, &fx.source);
+            insert_event(client, &fx.config.table, &fx.source, &id, &event, None)?;
+        }
+    }
+    Ok(())
+}
+
+fn holds(registry: &StoreRegistry, kind: &str, id: &str) -> bool {
+    registry
+        .get(kind)
+        .is_some_and(|store| store.get_value(&Arc::from(id)).is_some())
+}
+
+/// Services sharing one table name nothing about each other: each loads every row of
+/// the types it registers, whoever wrote it, and skips the rest. Checked for every set
+/// of two registered types and one unregistered type that one transaction holds, in the
+/// startup snapshot, committed behind a later id and in the live tail, behind several
+/// full fetch pages of nothing but the other service's rows; on the host and in its
+/// point-in-time replay.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_host_loads_every_registered_type_and_skips_another_services_types() -> TestResult {
+    let fx = Fixture::new("tail_shared_with_another_service")?;
+    myko_server::postgres::migrate(&fx.config)?;
+    let (mut slow, mut fast) = (fx.client()?, fx.client()?);
+
+    write_phase(&mut fast, &fx, "snapshot")?;
+    let mut open = slow.transaction()?;
+    write_phase(&mut open, &fx, "late")?;
+    let host = fx.host()?;
+    let ctx = host.ctx();
+    let registry = &ctx.registry;
+    let mut pages = fast.transaction()?;
+    for n in 0..2_500 {
+        let id = format!("page-{n}");
+        let event = event_of(FOREIGN, &id, &uuid::Uuid::new_v4().to_string(), &fx.source);
+        insert_event(&mut pages, &fx.config.table, &fx.source, &id, &event, None)?;
+    }
+    pages.commit()?;
+    write_phase(&mut fast, &fx, "tail")?;
+    let expected: Vec<(&str, String)> = PHASES
+        .iter()
+        .flat_map(|phase| {
+            combinations()
+                .into_iter()
+                .enumerate()
+                .flat_map(move |(combination, kinds)| {
+                    kinds
+                        .into_iter()
+                        .filter(|kind| *kind != FOREIGN)
+                        .map(move |kind| (kind, row_id(phase, combination)))
+                })
+        })
+        .collect();
+    // The tail passes the open rows' ids before they commit, so they arrive as late rows.
+    wait_for("the tail", || {
+        expected
+            .iter()
+            .filter(|(_, id)| id.starts_with("tail"))
+            .all(|(kind, id)| holds(registry, kind, id))
+    })?;
+    open.commit()?;
+    wait_for("every registered row", || {
+        expected.iter().all(|(kind, id)| holds(registry, kind, id))
+    })?;
+    std::thread::sleep(SETTLE);
+
+    let replayed = ctx
+        .history_replay()
+        .ok_or("no history replay")?
+        .replay_to_store(
+            &(chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339(),
+            &host.handler_registry,
+        )?;
+    for (store, held) in [("live", &*ctx.registry), ("replayed", &*replayed)] {
+        for phase in PHASES {
+            for (combination, kinds) in combinations().iter().enumerate() {
+                let id = row_id(phase, combination);
+                for kind in KINDS {
+                    assert_eq!(
+                        holds(held, kind, &id),
+                        kind != FOREIGN && kinds.contains(&kind),
+                        "{store} {kind} {id}, written with {kinds:?}"
+                    );
+                }
+            }
+        }
+        assert!(held.get(FOREIGN).is_none(), "{store} has a {FOREIGN} store");
+    }
     Ok(())
 }

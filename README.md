@@ -369,6 +369,12 @@ Startup hydrates only the entity types the server registers. It reads
 its backfill migration is recorded; until then it walks the events table with a loose
 index scan.
 
+A server reads back every row of every type it registers, whichever service wrote it,
+and skips the rows of every other type: at startup, in the live tail and in a
+point-in-time replay. Services that share a table need no setting naming each other.
+A permission grant in a shared table holds in every service that registers the
+permission types and the type the grant covers.
+
 Postgres node settings belong to its deployment. At startup the server logs one
 warning when settings are far from these recommendations for an append-only log:
 
