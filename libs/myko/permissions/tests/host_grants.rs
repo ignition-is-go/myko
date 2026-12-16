@@ -85,7 +85,7 @@ fn recorded(subject: &str, id: &str) -> PermissionPrincipal {
     }
 }
 
-fn fixture() -> TestResult<Fixture> {
+fn bootstrapped_seed() -> TestResult<MemoryPermissionStorage> {
     let seed = MemoryPermissionStorage::new();
     bootstrap(
         &seed,
@@ -98,18 +98,26 @@ fn fixture() -> TestResult<Fixture> {
         "fixture-operator",
         "first administrator",
     )?;
+    Ok(seed)
+}
+
+fn fixture_from(seed: &MemoryPermissionStorage) -> TestResult<Fixture> {
     let server = Arc::new(MykoServer::builder().build());
     let context = Arc::new(server.ctx());
     let permissions = Arc::new(Permissions::from_entities(CredentialScopeMode::LocalGrants));
     permissions.attach(context.clone())?;
-    assert!(permissions.import_from(&seed)?);
+    assert!(permissions.import_from(seed)?);
     let authorizer = Arc::new(ScopedAuthorizer::new(permissions.clone()));
-    let f = Fixture {
+    Ok(Fixture {
         _server: server,
         context,
         permissions,
         authorizer,
-    };
+    })
+}
+
+fn fixture() -> TestResult<Fixture> {
+    let f = fixture_from(&bootstrapped_seed()?)?;
     apply(
         &f,
         vec![PermissionChange::UpsertPrincipal(recorded(
@@ -262,16 +270,27 @@ fn h2_a_repeated_call_writes_nothing() -> TestResult {
 
 #[test]
 fn h3_an_existing_grant_keeps_its_id_and_is_set_to_exactly_the_given_scopes() -> TestResult {
-    let f = fixture()?;
-    admin_grants(
-        &f,
-        vec![principal_grant(
-            "admin-chosen",
-            "n3",
-            "maker",
-            &["HgFolder:read"],
-        )],
+    // An operator write stores the grant id it is given, as a policy written
+    // before grant ids were derived from row and subject holds it.
+    let seed = bootstrapped_seed()?;
+    let current = seed.load()?.ok_or("no policy")?;
+    let mut document = current.document.clone();
+    document.principals.push(recorded("maker", "maker"));
+    document.grants.push(principal_grant(
+        "admin-chosen",
+        "n3",
+        "maker",
+        &["HgFolder:read"],
+    ));
+    replace_as_operator(
+        &seed,
+        current.revision,
+        document,
+        "fixture-operator",
+        "grant chosen before derived ids",
+        false,
     )?;
+    let f = fixture_from(&seed)?;
     grant_host(&f, "n3", &user("maker"), &read_write())?;
     let widened = f.permissions.grants_on(&row("n3"))?;
     assert_eq!(widened.len(), 1);
