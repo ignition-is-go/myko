@@ -1734,15 +1734,14 @@ fn complete_changes_len(rows: &mut Vec<TailRow>) {
     else {
         return;
     };
-    let mut start = rows.len();
-    while start > 0 {
-        match &rows[start - 1].event {
-            Some(event) if event.tx != last_tx => break,
-            _ => start -= 1,
-        }
-    }
-    if start > 0 {
-        rows.truncate(start);
+    let held = rows
+        .iter()
+        .rev()
+        .take_while(|row| row.event.as_ref().is_none_or(|event| event.tx == last_tx))
+        .count();
+    let kept = rows.len().saturating_sub(held);
+    if kept > 0 {
+        rows.truncate(kept);
     }
 }
 
