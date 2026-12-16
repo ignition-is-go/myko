@@ -1,8 +1,7 @@
 //! The durable saga cursor (levi lv-058a): a service that keeps one reacts to
 //! writes made to the shared log while it was down, including a row that
 //! commits behind a later id or under the host id a restart reuses, and a
-//! restart runs again a reaction a crash cut short. A service that does not load
-//! a type is handed none of its rows.
+//! restart runs again a reaction a crash cut short.
 //!
 //! Each host is a separate process of this test binary, killed to stop it, so
 //! nothing of it keeps reading the log. Run through
@@ -19,9 +18,8 @@ use std::{
 
 use myko::{
     command::{CommandContext, CommandError},
-    entities::demo::{DemoStatus, DemoStatusId, DemoTask},
+    entities::demo::{DemoStatus, DemoStatusId},
     event::{MEvent, MEventType},
-    item::Eventable as _,
     myko_saga,
     saga::{SagaCommand, SagaContext, SagaHandler},
 };
@@ -33,8 +31,6 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// `<table>:<service>:<host id>` for a fixed host id.
 const HOST_ENV: &str = "MYKO_SAGA_CURSOR_TEST_HOST";
 const URL_ENV: &str = "MYKO_PROVENANCE_TEST_POSTGRES";
-/// Set in a host process to the one entity type it loads from the log.
-const LOADS_ENV: &str = "MYKO_SAGA_CURSOR_TEST_LOADS";
 /// A status whose name starts with this leaves its reaction unfinished until
 /// the test kills the host, the first time any host reacts to it.
 const CRASH: &str = "crash";
@@ -146,9 +142,6 @@ fn host() -> TestResult {
         if let Some(id) = host_id {
             builder = builder.with_host_id(id);
         }
-        if let Ok(kind) = std::env::var(LOADS_ENV) {
-            builder = builder.with_postgres_loaded_types([kind]);
-        }
         let server = builder
             .after_init(|server| {
                 println!("READY {}", server.host_id);
@@ -200,17 +193,12 @@ impl Fixture {
 
     /// Starts a host process of `service` and waits until it has caught up.
     fn host(&self, service: &str) -> TestResult<Host> {
-        spawn_host(&format!("{}:{service}", self.config.table), None)
+        spawn_host(&format!("{}:{service}", self.config.table))
     }
 
     /// Starts a host process of `service` under the fixed `host_id`.
     fn host_as(&self, service: &str, host_id: uuid::Uuid) -> TestResult<Host> {
-        spawn_host(&format!("{}:{service}:{host_id}", self.config.table), None)
-    }
-
-    /// Starts a host process of `service` that loads only `kind` from the log.
-    fn host_loading(&self, service: &str, kind: &str) -> TestResult<Host> {
-        spawn_host(&format!("{}:{service}", self.config.table), Some(kind))
+        spawn_host(&format!("{}:{service}:{host_id}", self.config.table))
     }
 
     /// Inserts a status row as another host would, on `client`, which may be
@@ -299,11 +287,10 @@ impl Drop for Host {
     }
 }
 
-/// Starts a host process for `spec`, a value of [`HOST_ENV`], loading only
-/// `loads` when given, and waits until it has caught up.
-fn spawn_host(spec: &str, loads: Option<&str>) -> TestResult<Host> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command
+/// Starts a host process for `spec`, a value of [`HOST_ENV`], and waits until
+/// it has caught up.
+fn spawn_host(spec: &str) -> TestResult<Host> {
+    let mut child = Command::new(std::env::current_exe()?)
         .args([
             "host",
             "--exact",
@@ -312,11 +299,8 @@ fn spawn_host(spec: &str, loads: Option<&str>) -> TestResult<Host> {
             "--test-threads=1",
         ])
         .env(HOST_ENV, spec)
-        .stdout(Stdio::piped());
-    if let Some(kind) = loads {
-        command.env(LOADS_ENV, kind);
-    }
-    let mut child = command.spawn()?;
+        .stdout(Stdio::piped())
+        .spawn()?;
     let stdout = child.stdout.take().ok_or("host has no stdout")?;
     let (ready_tx, ready_rx) = flume::bounded(1);
     std::thread::spawn(move || {
@@ -485,27 +469,5 @@ fn a_restart_under_the_same_host_id_reacts_to_rows_written_under_it() -> TestRes
     })?;
     std::thread::sleep(SETTLE);
     assert_eq!(fx.reactions(&second)?, ["mine"]);
-    Ok(())
-}
-
-/// A service that leaves its saga's type out of what it loads reacts to none of
-/// its rows: neither those written while it was down nor those it tails.
-#[test]
-#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
-fn a_service_that_does_not_load_a_type_is_handed_none_of_its_rows() -> TestResult {
-    let fx = Fixture::new("saga_cursor_unloaded")?;
-    let mut writer = fx.client()?;
-
-    let first = fx.host_loading("svc", DemoTask::ENTITY_NAME_STATIC)?;
-    wait_for("the first host's cursor", || {
-        Ok(fx.cursor("svc")?.is_some())
-    })?;
-    first.kill()?;
-
-    fx.insert(&mut writer, "while-down")?;
-    let second = fx.host_loading("svc", DemoTask::ENTITY_NAME_STATIC)?;
-    fx.insert(&mut writer, "tailed")?;
-    std::thread::sleep(SETTLE);
-    assert_eq!(fx.reactions(&second)?, Vec::<String>::new());
     Ok(())
 }

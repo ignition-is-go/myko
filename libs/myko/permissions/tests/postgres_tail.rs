@@ -386,3 +386,48 @@ fn a_revoke_committing_behind_a_later_row_reaches_a_tailing_host() -> TestResult
     assert!(!holds_editor(&fresh, "alice"));
     Ok(())
 }
+
+/// A type another service writes to the shared log, which no server here registers.
+const FOREIGN: &str = "AnotherServiceRecord";
+
+/// Intent: grants in a shared log are not per service. A grant another service writes,
+/// in changes that also hold that service's own records, holds on a host already tailing
+/// the log and on one that starts afterwards; neither keeps the other service's records.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_grant_another_service_writes_holds_on_every_host_that_loads_permissions() -> TestResult {
+    let url = pg_url()?;
+    let _serial = SERIAL.lock().unwrap();
+    let (writer, setup, _, _) = writer_phases()?;
+    let table = "permission_shared_service_events";
+    let config = PostgresConfig {
+        url: url.clone(),
+        table: table.into(),
+        channel: table.into(),
+    };
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls)?;
+    admin.batch_execute(&format!(
+        "DROP TABLE IF EXISTS {table} CASCADE; DROP TABLE IF EXISTS {table}_latest CASCADE; \
+         DROP TABLE IF EXISTS {table}_transactions CASCADE; \
+         DROP TABLE IF EXISTS {table}_schema_migrations CASCADE"
+    ))?;
+
+    let tailing = pg_host(&config)?;
+    for (n, event) in setup.iter().enumerate() {
+        let event = from_writer(event, &writer);
+        insert(&mut admin, table, &event)?;
+        let mut own = event.clone();
+        own.item_type = FOREIGN.into();
+        own.item = serde_json::json!({ "id": format!("reading-{n}"), "value": 42 });
+        insert(&mut admin, table, &own)?;
+    }
+    wait_for("the grant on the tailing host", || {
+        holds_editor(&tailing, "alice")
+    })?;
+    let started_after = pg_host(&config)?;
+    assert!(holds_editor(&started_after, "alice"));
+    for host in [&tailing, &started_after] {
+        assert!(host.context.registry.get(FOREIGN).is_none());
+    }
+    Ok(())
+}

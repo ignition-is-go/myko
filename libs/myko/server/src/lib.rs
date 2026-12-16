@@ -67,9 +67,8 @@ struct SagaChannel {
 }
 
 use crate::postgres::{
-    LoadedTypes, PostgresConfig, PostgresConsumer, PostgresHistoryReplayProvider,
-    PostgresHistoryStore, PostgresProducer, PostgresProducerHandle, SagaCursorSetup,
-    postgres_catch_up_timeout_from_env,
+    PostgresConfig, PostgresConsumer, PostgresHistoryReplayProvider, PostgresHistoryStore,
+    PostgresProducer, PostgresProducerHandle, SagaCursorSetup, postgres_catch_up_timeout_from_env,
 };
 
 /// Cell-based Myko server configuration.
@@ -109,7 +108,6 @@ pub struct MykoServerBuilder {
     tcp_nodelay: Option<bool>,
     host_id: Option<Uuid>,
     postgres: Option<PostgresConfig>,
-    loaded_types: LoadedTypes,
     peer_registry: Option<peer_registry::PeerRegistryConfig>,
     default_persister: Option<Arc<dyn Persister>>,
     persister_overrides: HashMap<String, Arc<dyn Persister>>,
@@ -254,33 +252,6 @@ impl MykoServerBuilder {
         self
     }
 
-    /// Read only these entity types back from the Postgres log. The startup
-    /// snapshot, the live tail, a saga cursor's replay and a point-in-time
-    /// replay leave out every other type, even one this server registers, so
-    /// a server that shares a log with other services can take just the
-    /// records it shares with them. Without it, the server reads every type
-    /// it registers.
-    ///
-    /// Writes are not affected: a type left out still goes to whatever
-    /// persister it is routed to, and one this server writes to the log is
-    /// missing from it after a restart, since it is not read back. History reads
-    /// that name an item, a transaction or a user (entity history, transaction
-    /// history, undo) still read the log as it is.
-    ///
-    /// A name this server does not register stops the Postgres consumer, and
-    /// with it [`MykoServer::run`] and [`MykoServer::init_postgres_and_wait`],
-    /// with the name in the error. It has no effect without
-    /// [`with_postgres`](Self::with_postgres).
-    #[must_use]
-    pub fn with_postgres_loaded_types<I, S>(mut self, entity_types: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.loaded_types = LoadedTypes::only(entity_types.into_iter().map(Into::into));
-        self
-    }
-
     /// Configure peer registry for federation.
     #[must_use]
     pub fn with_peer_registry(mut self, config: peer_registry::PeerRegistryConfig) -> Self {
@@ -384,19 +355,16 @@ impl MykoServerBuilder {
 
         let server_info = Arc::new(self.server_info.unwrap_or_default());
 
-        let mut server = MykoServer::assemble(
-            MykoServerConfig {
-                bind_addr,
-                tcp_nodelay: self.tcp_nodelay.unwrap_or(true),
-                postgres: self.postgres,
-                host_id: self.host_id,
-                peer_registry: self.peer_registry,
-                default_persister: self.default_persister,
-                persister_overrides: self.persister_overrides,
-                peer_clients: self.peer_clients,
-            },
-            self.loaded_types,
-        );
+        let mut server = MykoServer::assemble(MykoServerConfig {
+            bind_addr,
+            tcp_nodelay: self.tcp_nodelay.unwrap_or(true),
+            postgres: self.postgres,
+            host_id: self.host_id,
+            peer_registry: self.peer_registry,
+            default_persister: self.default_persister,
+            persister_overrides: self.persister_overrides,
+            peer_clients: self.peer_clients,
+        });
         server.after_init = std::sync::Mutex::new(self.after_init);
         server.auth_start = std::sync::Mutex::new(self.auth_start);
         server.server_info = server_info;
@@ -449,10 +417,6 @@ pub struct MykoServer {
     postgres_consumer: Option<PostgresConsumer>,
     /// The history provider the consumer reports to, until it starts.
     consumer_history: Option<Arc<PostgresHistoryReplayProvider>>,
-    /// The entity types the consumer reads back from Postgres.
-    loaded_types: LoadedTypes,
-    /// Why the Postgres consumer did not start, when it did not.
-    consumer_start_error: Option<String>,
     history_replay: Option<Arc<dyn myko::server::HistoryReplayProvider>>,
     /// Whether the server is ready to accept connections
     ready: Arc<AtomicBool>,
@@ -506,7 +470,7 @@ impl MykoServer {
     /// Create a new cell-based server.
     #[must_use]
     pub fn new(config: MykoServerConfig) -> Self {
-        let mut server = Self::assemble(config, LoadedTypes::default());
+        let mut server = Self::assemble(config);
         server.start_postgres_consumer();
         server
     }
@@ -525,13 +489,9 @@ impl MykoServer {
             self.ctx(),
             history_replay,
             self.saga_cursor_setup(),
-            self.loaded_types.clone(),
         ) {
             Ok(consumer) => self.postgres_consumer = Some(consumer),
-            Err(e) => {
-                tracing::error!("Failed to start Postgres consumer: {}", e);
-                self.consumer_start_error = Some(e);
-            }
+            Err(e) => tracing::error!("Failed to start Postgres consumer: {}", e),
         }
         // Without a durable consumer the server is ready at once.
         self.ready
@@ -556,7 +516,7 @@ impl MykoServer {
         })
     }
 
-    fn assemble(config: MykoServerConfig, loaded_types: LoadedTypes) -> Self {
+    fn assemble(config: MykoServerConfig) -> Self {
         let host_id = config.host_id.unwrap_or_else(Uuid::new_v4);
         let registry = Arc::new(StoreRegistry::new());
         let handler_registry = Arc::new(HandlerRegistry::new());
@@ -570,10 +530,8 @@ impl MykoServer {
             config.postgres.as_ref().map_or_else(
                 || (None, None, None, None),
                 |postgres_config| {
-                    let history_replay = Arc::new(PostgresHistoryReplayProvider::loading(
-                        postgres_config.clone(),
-                        loaded_types.clone(),
-                    ));
+                    let history_replay =
+                        Arc::new(PostgresHistoryReplayProvider::new(postgres_config.clone()));
                     match PostgresProducer::new(postgres_config, host_id) {
                         Ok(producer) => {
                             let handle = producer.handle();
@@ -631,8 +589,6 @@ impl MykoServer {
             _postgres_producer_owner: postgres_producer_owner,
             postgres_consumer: None,
             consumer_history,
-            loaded_types,
-            consumer_start_error: None,
             history_replay: history_replay
                 .map(|provider| -> Arc<dyn myko::server::HistoryReplayProvider> { provider }),
             ready,
@@ -915,18 +871,11 @@ impl MykoServer {
         self.init_postgres_and_wait_configured(Some(timeout))
     }
 
-    fn consumer_start_reason(&self) -> String {
-        self.consumer_start_error
-            .as_ref()
-            .map_or_else(String::new, |reason| format!(": {reason}"))
-    }
-
     fn init_postgres_and_wait_configured(&self, timeout: Option<Duration>) -> Result<(), String> {
         if self.config.postgres.is_some() && self.postgres_consumer.is_none() {
-            return Err(format!(
-                "Postgres is configured but the Postgres consumer is not running{}",
-                self.consumer_start_reason()
-            ));
+            return Err(
+                "Postgres is configured but the Postgres consumer is not running".to_string(),
+            );
         }
 
         if let Some(ref consumer) = self.postgres_consumer {
@@ -1062,11 +1011,7 @@ impl MykoServer {
             .map_err(|reason| format!("Persister startup healthcheck failed: {reason}"))?;
 
         if self.config.postgres.is_some() && self.postgres_consumer.is_none() {
-            return Err(format!(
-                "Postgres is configured but the Postgres consumer failed to start{}",
-                self.consumer_start_reason()
-            )
-            .into());
+            return Err("Postgres is configured but the Postgres consumer failed to start".into());
         }
 
         // Wait for Postgres catch-up if configured
@@ -1354,10 +1299,7 @@ fn saga_event_matches(entity_type: &str, change: MEventType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use myko::{
-        entities::demo::{DemoStatus, DemoStatusId, GetDemoStatuses},
-        item::Eventable as _,
-    };
+    use myko::entities::demo::{DemoStatus, DemoStatusId, GetDemoStatuses};
 
     use super::*;
 
@@ -1496,25 +1438,6 @@ mod tests {
             return Err(format!("transient updates retained {queued} saga events").into());
         }
         Ok(())
-    }
-
-    /// A misspelt type would otherwise load nothing under that name and say nothing.
-    #[test]
-    fn a_loaded_type_the_server_does_not_register_stops_startup() -> Result<(), String> {
-        let server = MykoServer::builder()
-            .with_postgres(PostgresConfig {
-                url: "postgresql://unused".into(),
-                table: "never_opened".into(),
-                channel: "never_opened".into(),
-            })
-            .with_postgres_loaded_types([DemoStatus::ENTITY_NAME_STATIC, "DemoStatuz"])
-            .build();
-        match server.init_postgres_and_wait(Duration::from_secs(1)) {
-            Err(error) if error.ends_with("does not register: DemoStatuz") => Ok(()),
-            other => Err(format!(
-                "startup with an unregistered loaded type: {other:?}"
-            )),
-        }
     }
 
     #[test]
