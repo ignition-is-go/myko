@@ -1053,6 +1053,7 @@ impl MykoClient {
         }
 
         let inner = self.inner.clone();
+        let rows_for_status = items.downgrade();
         let ready_for_status = ready.downgrade();
         let page_state_for_status = page_state.downgrade();
         let window_for_status = window.clone().lock();
@@ -1061,6 +1062,9 @@ impl MykoClient {
         let cursor_for_status = cursor_window.clone();
         let status_cell = self.connection_status();
         let status_guard = status_cell.subscribe(move |signal| {
+            if !rows_for_status.is_alive() {
+                return;
+            }
             let hyphae::Signal::Value(status) = signal else {
                 return;
             };
@@ -1109,7 +1113,7 @@ impl MykoClient {
             }
         });
 
-        items.own(status_guard);
+        super::hold_status_on_ready(&ready, status_guard);
         items.own(super::query_cancel_guard(tx.clone(), self.inner.clone()));
         items.own(super::retain_cell_guard(ready.clone().lock()));
         items.own(super::retain_cell_guard(total_count.clone().lock()));
