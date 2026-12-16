@@ -51,9 +51,9 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libssl-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev postgresql libpq-dev
       - run: bun install --frozen-lockfile
       - name: Set up Cargo Flux and compiler cache
-        uses: ignition-is-go/cargo-flux@ae2ffa5f4420add3ab3c98665a4b5c0374bf2a5b
+        uses: ignition-is-go/cargo-flux@65ef274a4f5e29e6863ac74a2e77c590a11748c0
         with:
-          version: 0.12.0
+          version: 0.16.0
           cache: ${{ env.CI_NATIVE_CACHE_CONFIGURED == 'true' && 's3' || '' }}
           cache-endpoint: ${{ secrets.CI_CACHE_ENDPOINT }}
           cache-bucket: ${{ secrets.CI_CACHE_BUCKET }}
@@ -67,7 +67,7 @@ jobs:
           operation: restore
           scope: ${{ env.CI_NATIVE_CACHE_POLICY }}
           plugin: cargo
-      - name: Verify publication ordering and recovery
+      - name: Verify publication ordering
         run: cargo flux run test-publish
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -153,9 +153,9 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libssl-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev postgresql libpq-dev
       - run: bun install --frozen-lockfile
       - name: Set up Cargo Flux and compiler cache
-        uses: ignition-is-go/cargo-flux@ae2ffa5f4420add3ab3c98665a4b5c0374bf2a5b
+        uses: ignition-is-go/cargo-flux@65ef274a4f5e29e6863ac74a2e77c590a11748c0
         with:
-          version: 0.12.0
+          version: 0.16.0
           cache: ${{ env.CI_NATIVE_CACHE_CONFIGURED == 'true' && 's3' || '' }}
           cache-endpoint: ${{ secrets.CI_CACHE_ENDPOINT }}
           cache-bucket: ${{ secrets.CI_CACHE_BUCKET }}
@@ -217,9 +217,9 @@ jobs:
           cache-save-if: ${{ env.CI_NATIVE_CACHE_CONFIGURED != 'true' }}
           cache-targets: ${{ env.CI_NATIVE_CACHE_CONFIGURED != 'true' }}
       - name: Set up Cargo Flux and compiler cache
-        uses: ignition-is-go/cargo-flux@ae2ffa5f4420add3ab3c98665a4b5c0374bf2a5b
+        uses: ignition-is-go/cargo-flux@65ef274a4f5e29e6863ac74a2e77c590a11748c0
         with:
-          version: 0.12.0
+          version: 0.16.0
           cache: ${{ env.CI_NATIVE_CACHE_CONFIGURED == 'true' && 's3' || '' }}
           cache-endpoint: ${{ secrets.CI_CACHE_ENDPOINT }}
           cache-bucket: ${{ secrets.CI_CACHE_BUCKET }}

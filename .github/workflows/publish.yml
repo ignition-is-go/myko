@@ -54,7 +54,15 @@ jobs:
         with:
           version: "1.21.1"
       - name: Install or update cargo-flux
-        run: cargo binstall cargo-flux --version 0.11.5 --no-confirm --force
+        run: cargo binstall cargo-flux --version 0.16.0 --no-confirm --force
+      - name: Choose the npm dist-tag
+        # npm refuses a prerelease without a tag; canary releases must not become latest.
+        shell: bash
+        run: |
+          case "$(node -p 'require("./package.json").version')" in
+            *-*) echo "npm_config_tag=canary" >> "$GITHUB_ENV" ;;
+            *) echo "npm_config_tag=latest" >> "$GITHUB_ENV" ;;
+          esac
       - run: cargo flux run publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
