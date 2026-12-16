@@ -373,8 +373,8 @@ A server that shares a log with other services can read back fewer types with
 `MykoServerBuilder::with_postgres_loaded_types`. The startup snapshot, the live tail,
 a saga cursor's replay and a point-in-time replay then leave out every type not
 named, so records other services write there never reach its stores. Writes are not
-filtered: route them with `with_persister_override`. A named type the server does not
-register stops startup.
+filtered, so name every type the server writes: one left out is not read back after
+a restart. A named type the server does not register stops startup.
 
 Postgres node settings belong to its deployment. At startup the server logs one
 warning when settings are far from these recommendations for an append-only log:
