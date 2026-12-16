@@ -33,6 +33,8 @@ pub trait PermissionStorage: Send + Sync + 'static {
         Ok(())
     }
     /// A reactive source's current change generation; external stores return None.
+    /// It moves only after `load_shared` returns the changed policy, so a caller
+    /// that sees a new generation reads the policy it stands for.
     fn reactive_revision(&self) -> Option<u64> {
         None
     }

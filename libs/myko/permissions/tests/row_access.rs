@@ -2,8 +2,12 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
-    sync::Arc,
-    time::{Duration, SystemTime},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use myko::{
@@ -406,6 +410,110 @@ fn grant_changes_move_the_entity_revision_and_recompile_access() -> TestResult {
     assert_ne!(AccessPolicy::revision(fixture.permissions.as_ref()), before);
     assert!(access(&fixture, "alice")?.allows(write, &shared));
     assert!(!access(&fixture, "bob")?.allows(write, &shared));
+    Ok(())
+}
+
+/// Once a grant change is accepted, every access read sees it, and so does
+/// every reader that reads access again only when the policy revision moves,
+/// as an open subscription does, while other threads read access during the
+/// change. The revision used to move before the policy was rebuilt, so a
+/// concurrent read kept the old access under the new revision: a revoked
+/// member kept access and a new grant read as none until the next change.
+#[test]
+fn accepted_grant_changes_reach_concurrent_readers() -> TestResult {
+    const READERS: usize = 4;
+    const CHANGES: usize = 200;
+    let fixture = fixture(true)?;
+    issue_173(&fixture)?;
+    let write = source(EntityAction::Write);
+    let shared = under(&["a", "b"]);
+    let PermissionGrantChange::Upsert(row) = grant(project("b"), member("alice"), &source_scopes())
+    else {
+        return Err("the grant fixture is an upsert".into());
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    // The revision each reader last settled on and whether alice could write then.
+    let settled = Arc::new(Mutex::new(vec![None::<(u64, bool)>; READERS]));
+    let readers = (0..READERS)
+        .map(|reader| {
+            let (permissions, stop, settled) =
+                (fixture.permissions.clone(), stop.clone(), settled.clone());
+            let alice = identity("alice")?;
+            Ok(thread::spawn(move || {
+                let shared = under(&["a", "b"]);
+                let mut seen = None;
+                while !stop.load(Ordering::Acquire) {
+                    let revision = AccessPolicy::revision(permissions.as_ref());
+                    if seen == Some(revision) {
+                        thread::yield_now();
+                        continue;
+                    }
+                    let allowed = permissions.access(&alice).allows(write, &shared);
+                    if AccessPolicy::revision(permissions.as_ref()) == revision {
+                        seen = Some(revision);
+                        if let Some(slot) = settled
+                            .lock()
+                            .ok()
+                            .as_mut()
+                            .and_then(|settled| settled.get_mut(reader))
+                        {
+                            *slot = Some((revision, allowed));
+                        }
+                    }
+                }
+            }))
+        })
+        .collect::<TestResult<Vec<_>>>()?;
+
+    let mut stale = Vec::new();
+    for change in 0..CHANGES {
+        let granted = change.is_multiple_of(2);
+        apply_grants(
+            &fixture,
+            vec![if granted {
+                PermissionGrantChange::Upsert(row.clone())
+            } else {
+                PermissionGrantChange::Delete(PermissionGrant::id_for(&row.resource, &row.subject))
+            }],
+        )?;
+        if access(&fixture, "alice")?.allows(write, &shared) != granted {
+            stale.push((change, "read"));
+        }
+        let revision = AccessPolicy::revision(fixture.permissions.as_ref());
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(10))
+            .ok_or("deadline")?;
+        loop {
+            let readers = settled.lock().map_err(|_| "a reader panicked")?.clone();
+            if readers
+                .iter()
+                .all(|reader| reader.is_some_and(|(seen, _)| seen >= revision))
+            {
+                if readers
+                    .iter()
+                    .flatten()
+                    .any(|(_, allowed)| *allowed != granted)
+                {
+                    stale.push((change, "settled reader"));
+                }
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(format!("readers never settled on revision {revision}").into());
+            }
+            thread::yield_now();
+        }
+    }
+    stop.store(true, Ordering::Release);
+    for reader in readers {
+        reader.join().map_err(|_| "a reader panicked")?;
+    }
+    assert!(
+        stale.is_empty(),
+        "{} stale outcomes over {CHANGES} changes, first {:?}",
+        stale.len(),
+        stale.first()
+    );
     Ok(())
 }
 
