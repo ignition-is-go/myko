@@ -33,6 +33,9 @@ use std::{
     time::Duration,
 };
 
+mod host_grants;
+pub use host_grants::{HostGrantSubject, HostGrantUser};
+
 /// Select explicitly whether OAuth scopes constrain the local role grants.
 #[derive(Clone, Copy, Debug)]
 pub enum CredentialScopeMode {
@@ -590,13 +593,7 @@ impl Permissions {
         }
         let mut document = current.document.clone();
         engine::apply_changes(&mut document, &edit.changes)?;
-        engine::validate(&document, false)?;
-        let stale = engine::unknown_scopes(&current.document);
-        if let Some(scope) = engine::unknown_scopes(&document).difference(&stale).next() {
-            return Err(PermissionError::Invalid(format!(
-                "unknown permission scope: {scope}"
-            )));
-        }
+        engine::validate_edit(&current.document, &document)?;
         if !engine::superadmin_grants_unchanged(&current.document, &document)
             && !engine::is_superadmin(&current.document, identity, policy.superadmin.as_ref())
         {
