@@ -91,8 +91,16 @@ jobs:
         run: cargo flux run test-postgres-provenance
       - name: Test authenticated transaction undo
         run: cargo flux run test-transaction-undo
+      - name: Test PostgreSQL tail
+        run: |
+          cargo flux run test-postgres-tail
+          cargo flux run test-postgres-tail-permissions
       - name: Test PostgreSQL history subscriptions
         run: cargo flux run test-history-feed
+      - name: Test permissions over shared PostgreSQL
+        # Starts its own throwaway server (initdb and pg_ctl from the
+        # postgresql package installed above); no CI service container needed.
+        run: cargo flux run test-permissions-postgres
       - name: Test typegen renderer and macro defaults
         run: |
           cargo test -p myko --lib --features codegen-ts codegen::typescript::

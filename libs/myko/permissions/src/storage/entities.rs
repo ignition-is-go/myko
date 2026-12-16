@@ -16,7 +16,10 @@ use hyphae::{
     Watchable,
 };
 use myko::{
-    common::with_id::WithId, item::AnyItem, request::RequestContext, server::MykoServerContext,
+    common::with_id::WithId,
+    item::{AnyItem, Eventable},
+    request::RequestContext,
+    server::{CheckedPersistError, MykoServerContext, RevisionGuard},
 };
 use std::sync::{
     Arc, Mutex,
@@ -57,7 +60,7 @@ fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
 /// The accepted snapshot for the current entity rows, or none before bootstrap.
 fn accepted(
     authorities: &[(Arc<str>, Arc<PermissionAuthority>)],
-    document: PermissionDocument,
+    mut document: PermissionDocument,
 ) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
     let Some((_, authority)) = authorities
         .iter()
@@ -78,6 +81,9 @@ fn accepted(
             "permission entities have no authority record".into(),
         ));
     };
+    // Servers sharing a log can each write a principal for one identity; fold
+    // them before validation, which would otherwise refuse the whole policy.
+    crate::engine::fold_duplicate_principals(&mut document);
     crate::engine::validate(&document, false)?;
     let mut authority = authority.as_ref().clone();
     authority.document = document;
@@ -250,10 +256,25 @@ impl PermissionStorage for EntityPermissionStorage {
         changes!(overrides);
         changes!(grants);
         changes!(role_rules);
-        // One normal mutation batch keeps reactive observers on the final state and uses the configured persister.
+        // One mutation batch keeps reactive observers on the final state. It is written to the
+        // shared log first, and only if the authority row there still has `expected`, so two
+        // hosts editing at one revision cannot both succeed, and success means committed.
         queries
             .context
-            .replace_batch_any(upserts, deletes)
-            .map_err(storage_error)
+            .replace_batch_any_checked(
+                upserts,
+                deletes,
+                &RevisionGuard {
+                    entity_type: PermissionAuthority::ENTITY_NAME_STATIC.into(),
+                    item_id: AUTHORITY_ID.into(),
+                    expected,
+                },
+            )
+            .map_err(|error| match error {
+                CheckedPersistError::Conflict { actual } => {
+                    PermissionError::Conflict { expected, actual }
+                }
+                CheckedPersistError::Failed(error) => storage_error(error),
+            })
     }
 }

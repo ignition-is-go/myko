@@ -2240,10 +2240,9 @@ mod ensure_for_cascade_tests {
     }
 
     /// Every `EnsuredStatus` row currently in the store whose
-    /// `#[ensure_for(Parent)]` field points at `parent_id`. The created
-    /// row's own id is a random UUID (not derivable from `parent_id`), so
-    /// this scans rather than looking up by a known id — same reason
-    /// `RelationshipManager`'s own delete-side handler has to scan.
+    /// `#[ensure_for(Parent)]` field points at `parent_id`. Scans rather than
+    /// deriving the id: rows ensured before ids were derived keep random ids,
+    /// and `RelationshipManager`'s own delete-side handler scans for that.
     fn ensured_statuses_for(registry: &StoreRegistry, parent_id: &str) -> Vec<Arc<str>> {
         let Some(store) = registry.get("EnsuredStatus") else {
             return Vec::new();
@@ -2291,6 +2290,129 @@ mod ensure_for_cascade_tests {
     }
 
     mod startup_tests;
+
+    /// A context on its own store, host and saga sink, as one service on a
+    /// shared log sees it; `persisted` counts what it writes to the log.
+    fn service() -> (
+        MykoServerContext,
+        Arc<StoreRegistry>,
+        flume::Receiver<crate::wire::MEvent>,
+        Arc<CountingPersister>,
+    ) {
+        let registry = Arc::new(StoreRegistry::new());
+        let (sink, sagas) = flume::unbounded();
+        let persisted = Arc::new(CountingPersister::default());
+        let mut persisters = PersisterRouter::default();
+        persisters.set_default(Some(persisted.clone()));
+        let ctx = MykoServerContext::new(
+            Uuid::new_v4(),
+            registry.clone(),
+            Arc::new(HandlerRegistry::new()),
+            Arc::new(RelationshipManager::new()),
+            Arc::new(persisters),
+            Arc::new(SearchIndex::new()),
+            crate::server::MykoServerRuntime {
+                peer_clients: Arc::new(dashmap::DashMap::new()),
+                event_sink: Some(sink),
+                history_replay: None,
+            },
+        );
+        (ctx, registry, sagas, persisted)
+    }
+
+    #[derive(Default)]
+    struct CountingPersister {
+        events: std::sync::Mutex<Vec<crate::wire::MEvent>>,
+    }
+
+    impl CountingPersister {
+        fn of_type(&self, entity_type: &str) -> usize {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|event| event.item_type.as_ref() == entity_type)
+                .count()
+        }
+    }
+
+    impl crate::server::Persister for CountingPersister {
+        fn persist(&self, event: crate::wire::MEvent) -> Result<(), crate::server::PersistError> {
+            self.events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+            Ok(())
+        }
+    }
+
+    fn logged_by(item: &Parent, host: &MykoServerContext) -> crate::wire::MEvent {
+        let mut event = crate::wire::MEvent::from_item(
+            item,
+            crate::wire::MEventType::SET,
+            &host.host_id.to_string(),
+        );
+        event.source_id = Some(host.host_id.to_string().into());
+        event
+    }
+
+    #[test]
+    fn services_on_a_shared_log_ensure_the_same_row() {
+        let _serial = scheduler_test_serial();
+        let (writer, writer_rows, _, _) = service();
+        let (reader, reader_rows, _, _) = service();
+        let parent = make_parent("p1");
+
+        assert!(writer.set(&parent).is_ok());
+        reader.apply_logged(&logged_by(&parent, &writer));
+
+        let written = ensured_statuses_for(&writer_rows, "p1");
+        assert_eq!(written.len(), 1);
+        assert_eq!(ensured_statuses_for(&reader_rows, "p1"), written);
+    }
+
+    #[test]
+    fn a_logged_event_reaches_sagas_and_is_not_written_back() {
+        let _serial = scheduler_test_serial();
+        let (writer, _, _, _) = service();
+        let (reader, reader_rows, sagas, persisted) = service();
+        let parent = make_parent("p1");
+
+        let logged = logged_by(&parent, &writer);
+        reader.apply_logged(&logged);
+
+        assert!(
+            reader_rows
+                .get("Parent")
+                .is_some_and(|store| store.get_value(&"p1".into()).is_some())
+        );
+        let delivered: Vec<_> = sagas
+            .try_iter()
+            .filter(|event| event.item_type.as_ref() == "Parent")
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        // Sagas see the event as its writer wrote it, not as this host's own.
+        assert!(
+            delivered
+                .iter()
+                .all(|event| event.source_id == logged.source_id && event.tx == logged.tx)
+        );
+        assert_eq!(persisted.of_type("Parent"), 0);
+        // The cascade it ran is this service's own write.
+        assert_eq!(persisted.of_type("EnsuredStatus"), 1);
+    }
+
+    #[test]
+    fn a_service_skips_its_own_logged_events() {
+        let _serial = scheduler_test_serial();
+        let (ctx, _, sagas, persisted) = service();
+        let parent = make_parent("p1");
+
+        ctx.apply_logged(&logged_by(&parent, &ctx));
+
+        assert_eq!(sagas.try_iter().count(), 0);
+        assert_eq!(persisted.of_type("EnsuredStatus"), 0);
+    }
 
     #[test]
     fn startup_initialization_enforces_recursive_ensure_chain() {

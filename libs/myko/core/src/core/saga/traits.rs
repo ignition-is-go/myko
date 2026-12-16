@@ -180,6 +180,50 @@ pub struct SagaRegistration {
     pub event_entity_type: &'static str,
     /// Change type this saga listens for (for dispatch filtering).
     pub event_change_type: MEventType,
+    /// `module_path!()` where the saga is defined; its first segment names the crate.
+    pub module_path: &'static str,
 }
 
 inventory::collect!(SagaRegistration);
+
+/// Marks a crate as holding types other services share on one event log.
+/// Submitted by [`shared_types!`](crate::shared_types).
+pub struct SharedTypesRegistration {
+    /// `module_path!()` at the crate root, which is the crate's name.
+    pub crate_name: &'static str,
+}
+
+inventory::collect!(SharedTypesRegistration);
+
+/// Every saga defined in a crate marked with [`shared_types!`](crate::shared_types).
+///
+/// Every service that links a crate registers its sagas, and on a shared log
+/// each of them sees every event, so a saga there would run once per service.
+/// A saga belongs to the one service that owns the behavior.
+///
+/// # Errors
+/// Names each offending saga and its crate.
+pub fn check_no_sagas_in_shared_crates() -> Result<(), String> {
+    let shared: std::collections::HashSet<&str> = inventory::iter::<SharedTypesRegistration>
+        .into_iter()
+        .map(|registration| registration.crate_name)
+        .collect();
+    let offenders: Vec<String> = inventory::iter::<SagaRegistration>
+        .into_iter()
+        .filter_map(|saga| {
+            let krate = saga.module_path.split("::").next()?;
+            shared
+                .contains(krate)
+                .then(|| format!("{} (in shared crate `{krate}`)", saga.saga_id))
+        })
+        .collect();
+    if offenders.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "sagas must not be defined in a shared-types crate, where every service linking it would \
+             run them; move them to the owning service: {}",
+            offenders.join(", ")
+        ))
+    }
+}

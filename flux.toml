@@ -181,6 +181,10 @@ root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "m
 [tasks.test-permissions]
 root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-permissions", "--all-features"]
 
+# Two hosts on one throwaway PostgreSQL server; needs pg_config on PATH.
+[tasks.test-permissions-postgres]
+root = ["sh", "scripts/test-permissions-postgres.sh"]
+
 [tasks.check-permissions]
 root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-permissions", "--all-features", "--all-targets", "--no-deps", "--", "-D", "warnings"]
 
@@ -291,6 +295,12 @@ root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", 
 
 [tasks.test-delivery-websocket-auth]
 root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-server", "--test", "websocket_auth", "--", "--test-threads=1"]
+
+[tasks.test-postgres-tail]
+root = ["sh", "scripts/test-postgres-history.sh", "--test", "postgres_tail"]
+
+[tasks.test-postgres-tail-permissions]
+root = ["sh", "scripts/test-postgres-history.sh", "-p", "myko-permissions", "--test", "postgres_tail"]
 
 [tasks.test-transaction-undo]
 root = ["sh", "scripts/test-postgres-history.sh", "--test", "transaction_undo"]

@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use myko::{common::with_id::WithId, item::Eventable};
 use myko_auth::{
@@ -14,10 +17,11 @@ use crate::{
     model::{
         AUTHORITY_ID, PermissionAuthority, PermissionAuthorityId, PermissionChange,
         PermissionDocument, PermissionEffect, PermissionEmailMatch, PermissionGrant,
-        PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionPrincipalKind,
-        PermissionRole, PermissionRoleBinding, PermissionRoleRule, PermissionRoleRuleChange,
-        PermissionRule, SUPERADMIN_ROLE_ID,
+        PermissionGrantChange, PermissionGrantId, PermissionGrantSubject, PermissionGrantee,
+        PermissionGroup, PermissionMembership, PermissionOverride, PermissionPrincipal,
+        PermissionPrincipalId, PermissionPrincipalKind, PermissionRole, PermissionRoleBinding,
+        PermissionRoleRule, PermissionRoleRuleChange, PermissionRule, SUPERADMIN_ROLE_ID,
+        derived_principal_id,
     },
 };
 
@@ -150,6 +154,138 @@ pub fn unknown_scopes(document: &PermissionDocument) -> BTreeSet<&str> {
         .collect()
 }
 
+/// Fold principals that share an issuer and subject into one.
+///
+/// Servers sharing an event log each check a write against their own view, so
+/// two of them could record one identity under two IDs before IDs were derived
+/// from it, and an administrator can still record one under any ID. Validation
+/// refuses such a policy whole, which would lock everyone out.
+///
+/// The principal with the derived ID survives, or else the lowest ID, so every
+/// server folds the same rows the same way. It stays enabled only if every
+/// folded principal was. References to the others move to it. Records that
+/// then repeat a key keep the lowest ID, and grants on one row combine their
+/// scopes. Access is allow-only, so folding never removes an allow.
+pub fn fold_duplicate_principals(document: &mut PermissionDocument) {
+    let mut by_identity = BTreeMap::<(&str, &str), Vec<&PermissionPrincipal>>::new();
+    for principal in &document.principals {
+        by_identity
+            .entry((&principal.issuer, &principal.subject))
+            .or_default()
+            .push(principal);
+    }
+    let mut folded = BTreeMap::<PermissionPrincipalId, PermissionPrincipalId>::new();
+    let mut disabled = BTreeSet::new();
+    for ((issuer, subject), principals) in by_identity {
+        if principals.len() < 2 {
+            continue;
+        }
+        let derived = derived_principal_id(issuer, subject);
+        let Some(survivor) = principals
+            .iter()
+            .find(|principal| principal.id == derived)
+            .or_else(|| principals.iter().min_by(|a, b| a.id.cmp(&b.id)))
+        else {
+            continue;
+        };
+        if principals.iter().any(|principal| !principal.enabled) {
+            disabled.insert(survivor.id.clone());
+        }
+        for principal in &principals {
+            if principal.id != survivor.id {
+                folded.insert(principal.id.clone(), survivor.id.clone());
+            }
+        }
+    }
+    if folded.is_empty() {
+        return;
+    }
+    let survivor = |id: &mut PermissionPrincipalId| {
+        if let Some(kept) = folded.get(id) {
+            id.clone_from(kept);
+        }
+    };
+    let grantee = |grantee: &mut PermissionGrantee| {
+        if let PermissionGrantee::Principal(id) = grantee {
+            survivor(id);
+        }
+    };
+    document
+        .principals
+        .retain(|principal| !folded.contains_key(&principal.id));
+    for principal in &mut document.principals {
+        if disabled.contains(&principal.id) {
+            principal.enabled = false;
+        }
+    }
+    for membership in &mut document.memberships {
+        survivor(&mut membership.principal_id);
+    }
+    for binding in &mut document.bindings {
+        grantee(&mut binding.grantee);
+    }
+    for permission_override in &mut document.overrides {
+        grantee(&mut permission_override.grantee);
+    }
+    for grant in &mut document.grants {
+        if let PermissionGrantSubject::Principal(id) = &mut grant.subject {
+            survivor(id);
+        }
+    }
+    keep_lowest(
+        &mut document.memberships,
+        |row| (row.principal_id.clone(), row.group_id.clone()),
+        |_, _| {},
+    );
+    keep_lowest(
+        &mut document.bindings,
+        |row| (row.role_id.clone(), row.grantee.clone()),
+        |_, _| {},
+    );
+    keep_lowest(
+        &mut document.overrides,
+        |row| (row.grantee.clone(), row.rule.scope.clone()),
+        |kept, row| {
+            if row.rule.effect == PermissionEffect::Allow {
+                kept.rule.effect = PermissionEffect::Allow;
+            }
+        },
+    );
+    keep_lowest(
+        &mut document.grants,
+        |row| (row.resource.clone(), row.subject.clone()),
+        |kept, row| {
+            for scope in row.allow {
+                if !kept.allow.contains(&scope) {
+                    kept.allow.push(scope);
+                }
+            }
+        },
+    );
+}
+
+/// Keep the lowest-ID row of each key, passing every other row to `join`
+/// with the row kept for its key.
+fn keep_lowest<T: WithId, K: Ord>(
+    rows: &mut Vec<T>,
+    key: impl Fn(&T) -> K,
+    mut join: impl FnMut(&mut T, T),
+) {
+    rows.sort_by_key(WithId::id);
+    let mut kept = Vec::<T>::with_capacity(rows.len());
+    let mut positions = BTreeMap::<K, usize>::new();
+    for row in std::mem::take(rows) {
+        let row_key = key(&row);
+        if let Some(first) = positions.get(&row_key).and_then(|&at| kept.get_mut(at)) {
+            join(first, row);
+        } else {
+            positions.insert(row_key, kept.len());
+            kept.push(row);
+        }
+    }
+    *rows = kept;
+}
+
 pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> PermissionResult<()> {
     let records = [
         document.principals.len(),
@@ -222,6 +358,22 @@ pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> Pe
     }
     validate_grants(document, &principals, &roles, require_known_scopes)?;
     validate_role_rules(document, &roles)
+}
+
+/// The checks every edit of the policy passes, whoever makes it: the document
+/// validates, and no scope the catalog lacks is introduced. A scope that `before`
+/// already held stays editable, so a policy written before a scope was removed
+/// can still be changed.
+pub fn validate_edit(
+    before: &PermissionDocument,
+    after: &PermissionDocument,
+) -> PermissionResult<()> {
+    validate(after, false)?;
+    let stale = unknown_scopes(before);
+    if let Some(scope) = unknown_scopes(after).difference(&stale).next() {
+        return Err(invalid(format!("unknown permission scope: {scope}")));
+    }
+    Ok(())
 }
 
 fn validate_role_rules(
@@ -378,6 +530,21 @@ fn upsert<T: WithId + Clone>(rows: &mut Vec<T>, value: &T) {
     }
 }
 
+/// The id `grant` is stored under: the grant its subject already has on its
+/// row, whatever id the edit names, else the edited grant's own id if it
+/// exists, else the id every host derives for the pair. Edits that add a
+/// grant for one pair therefore meet in one row.
+fn grant_id(grants: &[PermissionGrant], grant: &PermissionGrant) -> PermissionGrantId {
+    grants
+        .iter()
+        .find(|row| row.resource == grant.resource && row.subject == grant.subject)
+        .or_else(|| grants.iter().find(|row| row.id == grant.id))
+        .map_or_else(
+            || PermissionGrant::id_for(&grant.resource, &grant.subject),
+            |row| row.id.clone(),
+        )
+}
+
 fn remove<T: WithId>(rows: &mut Vec<T>, id: &str) {
     rows.retain(|row| row.id().as_ref() != id);
 }
@@ -419,7 +586,9 @@ pub fn apply_changes(
         let change = match change {
             Change::Permission(change) => change,
             Change::Grant(PermissionGrantChange::Upsert(value)) => {
-                upsert(&mut document.grants, value);
+                let mut value = value.clone();
+                value.id = grant_id(&document.grants, &value);
+                upsert(&mut document.grants, &value);
                 continue;
             }
             Change::Grant(PermissionGrantChange::Delete(id)) => {

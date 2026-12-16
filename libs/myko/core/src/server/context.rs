@@ -32,7 +32,7 @@ use super::{
         PartitionError, PartitionKey, PartitionSchema, Partitions, QueryPlacement,
         SubscriptionWatch,
     },
-    persister::{PersistError, PersistHealth, PersisterRouter},
+    persister::{CheckedPersistError, PersistError, PersistHealth, PersisterRouter, RevisionGuard},
 };
 
 /// The writer of the server context's own public write methods: whoever
@@ -100,6 +100,16 @@ pub enum Origin {
     /// An event read back from the persisted log at startup. Its effects are
     /// in the log too, so it neither cascades nor produces.
     Replay,
+    /// An event another host wrote to a shared log, applied as this host tails
+    /// it. The writer validated and recorded it, so it is neither prepared nor
+    /// persisted again, and it does not produce: `apply_logged` hands sagas
+    /// the event as written, keeping its writer's `source_id` and `tx`. It
+    /// cascades into the relations this host declares and reaches this host's
+    /// sagas: reactions belong to the host that declares them, not the host
+    /// that wrote the event. Cascade products are this
+    /// host's own writes and persist as usual; cascades are idempotent because
+    /// derived IDs are deterministic.
+    Logged,
 }
 
 impl Origin {
@@ -118,7 +128,7 @@ impl Origin {
     /// a cascade-deleted child cannot resurrect its already-removed parent.
     const fn should_cascade(self, _change: MEventType) -> bool {
         match self {
-            Self::Local | Self::Cascade | Self::Admitted => true,
+            Self::Local | Self::Cascade | Self::Admitted | Self::Logged => true,
             Self::RelationshipFixup | Self::Transient | Self::Replay => false,
         }
     }
@@ -132,7 +142,7 @@ impl Origin {
     /// Whether a rewrite or validation still has to run when the mutation is
     /// applied.
     const fn should_prepare(self) -> bool {
-        !matches!(self, Self::Admitted | Self::Replay)
+        !matches!(self, Self::Admitted | Self::Replay | Self::Logged)
     }
 
     /// Whether this origin's mutations should be produced to persisters/sink.
@@ -142,7 +152,7 @@ impl Origin {
     const fn should_produce(self) -> bool {
         !matches!(
             self,
-            Self::RelationshipFixup | Self::Transient | Self::Replay
+            Self::RelationshipFixup | Self::Transient | Self::Replay | Self::Logged
         )
     }
 }
@@ -275,7 +285,29 @@ struct CausalState {
 
 thread_local! {
     static CAUSAL_STATES: RefCell<Vec<CausalState>> = const { RefCell::new(Vec::new()) };
+    /// The guard of the checked write this thread is running, and, after it,
+    /// the log revision that refused it.
+    static CHECKED_WRITE: RefCell<CheckedWrite> = const { RefCell::new(CheckedWrite::Idle) };
 }
+
+enum CheckedWrite {
+    Idle,
+    Armed(Arc<CausalCounters>, RevisionGuard),
+    Refused(Option<u64>),
+}
+
+/// Rows this host wrote that its tail has not yet read back, per item.
+///
+/// `crossed` is set when another host's row for the item was applied while
+/// some of these were unread: the log puts that row before this host's, so
+/// this host's must be applied again at its log position.
+#[derive(Default)]
+struct UnseenOwn {
+    count: u32,
+    crossed: bool,
+}
+
+type UnseenOwnRows = Mutex<HashMap<(Arc<str>, Arc<str>), UnseenOwn>>;
 
 /// Weak-ref report cache entry. The cell stays alive as long as someone is
 /// subscribed to it. When all subscribers drop, the weak ref fails to upgrade
@@ -453,6 +485,8 @@ pub struct MykoServerContext {
     partitions: Option<PartitionsHandle>,
     /// Set on the context of one partition.
     home: Option<Arc<PartitionHome>>,
+    /// Own rows written to a log this host tails and not yet read back.
+    unseen_own: Arc<UnseenOwnRows>,
 }
 
 /// How a context names the server's partitions. The root context the
@@ -535,6 +569,7 @@ impl MykoServerContext {
             causal_counters,
             partitions: None,
             home: None,
+            unseen_own: Arc::default(),
         }
     }
 
@@ -1788,6 +1823,56 @@ impl MykoServerContext {
         )
     }
 
+    /// [`replace_batch_any`](Self::replace_batch_any), written to the shared
+    /// log first and only if `guard` still holds there, atomically, and
+    /// applied here only after the rows are committed. When another host's
+    /// newer row for the guarded item is in the log, nothing is written or
+    /// applied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckedPersistError::Conflict`] when the guard does not
+    /// hold, and `Failed` when validation, reduction or persistence fails.
+    pub fn replace_batch_any_checked(
+        &self,
+        upserts: impl IntoIterator<Item = Arc<dyn AnyItem>>,
+        deletes: impl IntoIterator<Item = Arc<dyn AnyItem>>,
+        guard: &RevisionGuard,
+    ) -> Result<(), CheckedPersistError> {
+        let failed = |message: &str| {
+            CheckedPersistError::Failed(PersistError {
+                entity_type: guard.entity_type.clone(),
+                message: message.to_owned(),
+            })
+        };
+        // A write queued behind the mutation already running here would
+        // apply later, after this call had returned without its guard.
+        if CAUSAL_STATES.with(|slot| {
+            slot.borrow()
+                .iter()
+                .any(|state| Arc::ptr_eq(&state.owner, &self.causal_counters))
+        }) {
+            return Err(failed("a checked write cannot run inside another mutation"));
+        }
+        CHECKED_WRITE.with(|slot| {
+            *slot.borrow_mut() =
+                CheckedWrite::Armed(self.operation_identity.clone(), guard.clone());
+        });
+        let result = self.replace_batch_any(upserts, deletes);
+        let outcome = CHECKED_WRITE
+            .with(|slot| std::mem::replace(&mut *slot.borrow_mut(), CheckedWrite::Idle));
+        match (result, outcome) {
+            (_, CheckedWrite::Refused(actual)) => Err(CheckedPersistError::Conflict { actual }),
+            (Err(error), _) => Err(CheckedPersistError::Failed(error)),
+            (Ok(()), CheckedWrite::Armed(..))
+                if self.persisters.resolve(&guard.entity_type).is_some() =>
+            {
+                Err(failed("the checked write was not applied under its guard"))
+            }
+            (Ok(()), _) => Ok(()),
+        }
+    }
+
     /// Apply one mixed replacement only when the graph has not changed since
     /// the caller planned it. A `false` result is a retry signal; no canonical
     /// or projected state was changed.
@@ -2549,39 +2634,139 @@ impl MykoServerContext {
         super::LogLoad::new(self)
     }
 
-    /// Apply one event another host wrote, as a backend tails the log. An
-    /// event this host wrote is skipped: it already holds it.
+    /// Apply one event as a backend tails the log.
+    ///
+    /// An event another host wrote is applied. An event this host wrote is
+    /// already held, and is applied again only when another host's row for
+    /// the same item was applied in between: the log orders that row first,
+    /// so every host must end on this host's.
     pub fn apply_logged(&self, event: &MEvent) {
-        if event.source_id.as_deref() == Some(self.host_id.to_string().as_str()) {
+        let own = event.source_id.as_deref() == Some(self.host_id_str.as_ref());
+        if own && self.partitions().is_some() {
             return;
         }
+        let Some(id) = event.item.get("id").and_then(|id| id.as_str()) else {
+            if !own {
+                self.apply_foreign_logged(event);
+            }
+            return;
+        };
+        let key = (event.item_type.clone(), Arc::<str>::from(id));
+        if own {
+            if self.read_back_own(&key) {
+                self.reapply_own_logged(event);
+            }
+            return;
+        }
+        if let Some(unseen) = self
+            .unseen_own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&key)
+        {
+            unseen.crossed = true;
+        }
+        self.apply_foreign_logged(event);
+    }
+
+    /// Note that this host's own row for `key` was read back, and say whether
+    /// another host's row crossed it.
+    fn read_back_own(&self, key: &(Arc<str>, Arc<str>)) -> bool {
+        let mut unseen = self
+            .unseen_own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = unseen.get_mut(key) else {
+            return false;
+        };
+        entry.count = entry.count.saturating_sub(1);
+        let crossed = entry.crossed;
+        if entry.count == 0 {
+            unseen.remove(key);
+        }
+        crossed
+    }
+
+    fn note_unseen_own(
+        &self,
+        backend: &Arc<dyn crate::server::Persister>,
+        record: &super::EventRecord,
+    ) {
+        if !backend.tails_own_rows() {
+            return;
+        }
+        let Some(id) = record.event.item.get("id").and_then(|id| id.as_str()) else {
+            return;
+        };
+        let mut unseen = self
+            .unseen_own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = unseen
+            .entry((record.event.item_type.clone(), Arc::from(id)))
+            .or_default();
+        entry.count = entry.count.saturating_add(1);
+        drop(unseen);
+    }
+
+    /// Apply this host's own row again at its log position, unless the item
+    /// already holds it. Sagas saw the row when it was written.
+    fn reapply_own_logged(&self, event: &MEvent) {
+        let current = self.parse_logged(event).map(|item| {
+            let held = self.canonical_item(item.as_ref());
+            (item, held)
+        });
+        let unchanged = match (&current, event.change_type) {
+            (Some((item, Some(held))), MEventType::SET) => held.to_value() == item.to_value(),
+            (Some((_, None)), MEventType::DEL) => true,
+            _ => false,
+        };
+        if !unchanged {
+            self.apply_logged_item(event, false);
+        }
+    }
+
+    fn apply_foreign_logged(&self, event: &MEvent) {
         if self.partitions().is_some() {
             if let Err(error) = self.replay([event.clone()]) {
                 tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
             }
             return;
         }
-        let registry = &self.registry;
-        match event.change_type {
-            MEventType::SET => {
-                if let Some(item) = self.parse_logged(event) {
-                    registry.with_mutation(|| {
-                        registry
-                            .get_or_create(item.entity_type())
-                            .insert(item.id(), item);
-                    });
-                } else {
-                    tracing::error!(entity_type = %event.item_type, "a logged event does not parse");
+        self.apply_logged_item(event, true);
+    }
+
+    fn apply_logged_item(&self, event: &MEvent, to_sagas: bool) {
+        match self.parse_logged(event) {
+            Some(item) => {
+                if let Err(error) = self.submit_local(
+                    vec![item],
+                    event.change_type,
+                    Origin::Logged,
+                    EdgeApplyMode::Authoritative,
+                ) {
+                    tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
+                } else if to_sagas
+                    && let Some(sink) =
+                        self.matching_event_sink(&event.item_type, event.change_type)
+                {
+                    self.send_record_to_saga(sink, self.event_record(event.clone()));
                 }
             }
-            MEventType::DEL => {
+            // A delete whose row no longer parses into the current shape still
+            // removes it: dropping the delete would resurrect the row here.
+            None if event.change_type == MEventType::DEL => {
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
+                    let registry = &self.registry;
                     registry.with_mutation(|| {
                         registry.get_or_create(&event.item_type).remove(&id.into());
                     });
                 } else {
                     tracing::error!(entity_type = %event.item_type, "a logged delete names no id");
                 }
+            }
+            None => {
+                tracing::error!(entity_type = %event.item_type, "a logged event does not parse");
             }
         }
     }
@@ -3519,6 +3704,15 @@ impl MykoServerContext {
                 .push(item.clone());
         }
 
+        let prepersisted = if origin.should_persist()
+            && let Some(guard) = self.take_checked_guard()
+        {
+            self.persist_replace_checked(&effective_deletes, upserts, &guard)?;
+            true
+        } else {
+            false
+        };
+
         hyphae::batch(|| -> Result<(), PersistError> {
             for (entity_type, (type_deletes, type_upserts)) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
@@ -3571,7 +3765,7 @@ impl MykoServerContext {
                         .apply(old, None)
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
-                if origin.should_persist() {
+                if origin.should_persist() && !prepersisted {
                     self.persist_mutation(
                         item,
                         MEventType::DEL,
@@ -3590,7 +3784,7 @@ impl MykoServerContext {
                         .apply(old, Some(item.as_ref()))
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
-                if origin.should_persist() {
+                if origin.should_persist() && !prepersisted {
                     self.persist_mutation(
                         item,
                         MEventType::SET,
@@ -3817,6 +4011,7 @@ impl MykoServerContext {
         record: &super::EventRecord,
     ) -> Result<(), PersistError> {
         backend.persist_record(record.clone())?;
+        self.note_unseen_own(&backend, record);
         self.registry.transactions.recorded(record, backend);
         Ok(())
     }
@@ -3854,9 +4049,97 @@ impl MykoServerContext {
             ))
         });
         backend.persist_record_with_preview(record.clone(), preview)?;
+        self.note_unseen_own(&backend, &record);
         self.registry.transactions.recorded(&record, backend);
         self.remember_partition_row(item, change);
         Ok(())
+    }
+
+    /// Write a replacement's rows to the log before any of it is applied
+    /// here, and only if `guard` still holds there. Nothing is applied or
+    /// written when it does not.
+    ///
+    /// Rows bound for another persister than the guarded item's are written
+    /// after, as an ordinary write: no single log could check them.
+    fn persist_replace_checked(
+        &self,
+        deletes: &[Arc<dyn AnyItem>],
+        upserts: &[Arc<dyn AnyItem>],
+        guard: &RevisionGuard,
+    ) -> Result<(), PersistError> {
+        let guarded = self.persisters.resolve(&guard.entity_type);
+        let mut checked = Vec::new();
+        let mut ordinary = Vec::new();
+        let rows = deletes
+            .iter()
+            .map(|item| (item, MEventType::DEL))
+            .chain(upserts.iter().map(|item| (item, MEventType::SET)));
+        for (item, change) in rows {
+            let Some(backend) = self.persisters.resolve(item.entity_type()) else {
+                continue;
+            };
+            let event = match change {
+                MEventType::SET => {
+                    MEvent::set_from_value(item.entity_type(), item.to_value(), &self.host_id_str)
+                }
+                MEventType::DEL => MEvent::del_from_any(item, &self.host_id_str),
+            };
+            let record = self.event_record(event);
+            if guarded
+                .as_ref()
+                .is_some_and(|guarded| Arc::ptr_eq(guarded, &backend))
+            {
+                checked.push((backend, record));
+            } else {
+                ordinary.push((backend, record));
+            }
+        }
+        if let Some((backend, _)) = checked.first().cloned() {
+            let records: Vec<_> = checked.iter().map(|(_, record)| record.clone()).collect();
+            match backend.persist_checked(records, guard) {
+                Ok(()) => {}
+                Err(CheckedPersistError::Conflict { actual }) => {
+                    CHECKED_WRITE.with(|slot| *slot.borrow_mut() = CheckedWrite::Refused(actual));
+                    return Err(PersistError {
+                        entity_type: guard.entity_type.clone(),
+                        message: format!(
+                            "{} {} changed in the shared log: expected revision {:?}, found {actual:?}",
+                            guard.entity_type, guard.item_id, guard.expected
+                        ),
+                    });
+                }
+                Err(CheckedPersistError::Failed(error)) => return Err(error),
+            }
+        }
+        for (backend, record) in checked.into_iter().chain(ordinary) {
+            if guarded
+                .as_ref()
+                .is_none_or(|guarded| !Arc::ptr_eq(guarded, &backend))
+            {
+                backend.persist_record(record.clone())?;
+            }
+            self.note_unseen_own(&backend, &record);
+            self.registry.transactions.recorded(&record, backend);
+        }
+        Ok(())
+    }
+
+    /// Take the guard of the checked write this context's thread is running.
+    fn take_checked_guard(&self) -> Option<RevisionGuard> {
+        CHECKED_WRITE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match std::mem::replace(&mut *slot, CheckedWrite::Idle) {
+                CheckedWrite::Armed(owner, guard)
+                    if Arc::ptr_eq(&owner, &self.operation_identity) =>
+                {
+                    Some(guard)
+                }
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        })
     }
 
     fn send_dyn_to_sink(

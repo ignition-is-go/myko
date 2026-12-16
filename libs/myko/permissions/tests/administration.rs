@@ -23,10 +23,11 @@ use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, CredentialScopeMode, MemoryPermissionStorage,
     OperatorPrincipal, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
     PermissionChange, PermissionChangeMode, PermissionChangeResult, PermissionEffect,
-    PermissionError, PermissionGrantee, PermissionGroup, PermissionGroupId, PermissionMembership,
-    PermissionMembershipId, PermissionPrincipal, PermissionPrincipalKind, PermissionRole,
-    PermissionRoleBinding, PermissionRule, PermissionStorage, Permissions, UpsertPermissionRole,
-    bootstrap, recover, replace_as_operator,
+    PermissionError, PermissionGrant, PermissionGrantSubject, PermissionGrantee, PermissionGroup,
+    PermissionGroupId, PermissionMembership, PermissionMembershipId, PermissionPrincipal,
+    PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, PermissionRole,
+    PermissionRoleBinding, PermissionRule, PermissionStorage, Permissions, SUPERADMIN_ROLE_ID,
+    UpsertPermissionRole, bootstrap, recover, replace_as_operator,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -593,6 +594,77 @@ fn operator_changes_are_observed_without_refresh_and_recovery_reuses_its_role() 
         role_count
     );
     assert_eq!(fixture.authorizer.authorize(&admin, read), Ok(()));
+    Ok(())
+}
+
+/// Principals recorded before IDs were derived from issuer and subject keep
+/// the random ID they were given. Recovering one must reuse that ID, so the
+/// grants that name it still reach the restored administrator.
+#[test]
+fn recovery_keeps_a_principal_recorded_before_ids_were_derived() -> TestResult {
+    let fixture = fixture(true)?;
+    let current = accepted(&fixture)?;
+    let recorded = PermissionPrincipalId::from(uuid::Uuid::new_v4().to_string());
+    let mut document = current.document;
+    document.principals.push(PermissionPrincipal {
+        email: None,
+        id: recorded.clone(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        issuer: "fixture".into(),
+        subject: "admin-b".into(),
+        kind: PermissionPrincipalKind::User,
+        enabled: true,
+        name: "admin-b".into(),
+    });
+    document.grants.push(PermissionGrant {
+        id: "admin-b-reads-thing".into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        resource: PermissionResource {
+            entity_type: "PermissionTestThing".into(),
+            id: "thing".into(),
+        },
+        subject: PermissionGrantSubject::Principal(recorded.clone()),
+        allow: vec!["PermissionTestThing:read".into()],
+    });
+    replace_as_operator(
+        fixture.storage.as_ref(),
+        current.revision,
+        document,
+        "fixture-operator",
+        "record admin b",
+        false,
+    )?;
+
+    recover(
+        fixture.storage.as_ref(),
+        operator_principal("admin-b"),
+        "fixture-operator",
+        "restore admin b",
+    )?;
+
+    let recovered = accepted(&fixture)?.document;
+    let admin_b = recovered
+        .principals
+        .iter()
+        .filter(|principal| principal.subject == "admin-b")
+        .map(|principal| &principal.id)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        admin_b,
+        vec![&recorded],
+        "recovery adds no second principal"
+    );
+    assert!(recovered.bindings.iter().any(|binding| {
+        binding.role_id.as_ref() == SUPERADMIN_ROLE_ID
+            && binding.grantee == PermissionGrantee::Principal(recorded.clone())
+    }));
+    assert!(
+        recovered
+            .grants
+            .iter()
+            .any(|grant| grant.subject == PermissionGrantSubject::Principal(recorded.clone())),
+        "the principal's grant still names it"
+    );
     Ok(())
 }
 

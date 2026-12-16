@@ -246,7 +246,7 @@ pub fn new_grant(
     allow: Vec<String>,
 ) -> PermissionGrantChange {
     PermissionGrantChange::Upsert(PermissionGrant {
-        id: uuid::Uuid::new_v4().to_string().into(),
+        id: PermissionGrant::id_for(&resource, &subject),
         authority_id: AUTHORITY_ID.into(),
         resource,
         subject,

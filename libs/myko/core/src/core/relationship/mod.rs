@@ -76,7 +76,7 @@
 //! - **`BelongsTo`**: Delete children whose FK points to a non-existent parent
 //! - **`OwnsMany`**: Delete children not referenced in any parent's array
 
-use std::sync::Arc;
+use std::{fmt::Write as _, sync::Arc};
 
 use super::item::AnyItem;
 
@@ -91,6 +91,27 @@ pub type ArrayExtractor = fn(&dyn std::any::Any) -> Option<Vec<Arc<str>>>;
 
 /// Type alias for a function that removes an ID from a parent's array and returns the updated entity
 pub type ArrayRemover = fn(&dyn std::any::Any, &str) -> Option<Arc<dyn AnyItem>>;
+
+/// The ID of the entity `ensure_for` creates for `local_type` and one
+/// combination of dependency IDs, in the attribute's declared order.
+///
+/// Derived rather than random, so every service that enforces the relation
+/// creates the same row when their writes race on a shared log: the second
+/// SET overwrites the first instead of adding a duplicate. It depends only on
+/// the type and the IDs: the type names a v5 namespace under the nil UUID, and
+/// the dependency IDs are hashed within it.
+#[must_use]
+pub fn ensure_for_id(local_type: &str, dep_ids: &[Arc<str>]) -> Arc<str> {
+    let namespace = uuid::Uuid::new_v5(&uuid::Uuid::nil(), local_type.as_bytes());
+    let mut name = String::new();
+    for dep_id in dep_ids {
+        // Length-prefixed so ("a:b", "c") and ("a", "b:c") cannot collide.
+        let _ = write!(name, "{}:{dep_id}", dep_id.len());
+    }
+    uuid::Uuid::new_v5(&namespace, name.as_bytes())
+        .to_string()
+        .into()
+}
 
 /// Type alias for a function that creates an `EnsureFor` entity with dependency IDs populated
 pub type EntityFactory = fn(&[Arc<str>]) -> Arc<dyn AnyItem>;
@@ -325,6 +346,24 @@ pub fn iter_fallback_to_id_registrations() -> impl Iterator<Item = &'static Fall
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ensure_for_ids_are_derived_from_type_and_dependencies() {
+        let deps: Vec<Arc<str>> = vec!["a:b".into(), "c".into()];
+        let shifted: Vec<Arc<str>> = vec!["a".into(), "b:c".into()];
+        assert_eq!(
+            super::ensure_for_id("Settings", &deps),
+            super::ensure_for_id("Settings", &deps)
+        );
+        assert_ne!(
+            super::ensure_for_id("Settings", &deps),
+            super::ensure_for_id("Settings", &shifted)
+        );
+        assert_ne!(
+            super::ensure_for_id("Settings", &deps),
+            super::ensure_for_id("Other", &deps)
+        );
+    }
+
     use super::*;
 
     // Dummy extractors for testing

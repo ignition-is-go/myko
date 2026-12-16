@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ::postgres::{Client, Config as PgClientConfig, NoTls};
@@ -20,31 +20,36 @@ use myko::{
     event::{MEvent, MEventType},
     hyphae::{Cell, CellImmutable, CellMutable, Mutable},
     server::{
-        CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey, HistoryEvent,
-        HistoryPage, MykoServerContext, PersistError, PersistHealth, Persister,
+        CheckedPersistError, CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey,
+        HistoryEvent, HistoryPage, MykoServerContext, PersistError, PersistHealth, Persister,
+        RevisionGuard,
     },
     store::StoreRegistry,
     wire::QueryWindow,
 };
 use postgres::fallible_iterator::FallibleIterator;
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
 mod history_feed;
 mod oauth_store;
 mod schema;
+mod tail_gaps;
 mod transactions;
 mod undo_list;
 
 pub use oauth_store::PostgresOAuthStore;
 pub use schema::{REQUIRED_SCHEMA_VERSION, SCHEMA_VERSION, SchemaError, migrate};
 use schema::{check_server_settings, ensure_schema};
+use tail_gaps::{GAP_TTL, SNAPSHOT_GAP_WINDOW, TailGaps};
 
 const PG_KEEPALIVE_IDLE_SECS: u64 = 30;
 const PG_KEEPALIVE_INTERVAL_SECS: u64 = 10;
 const PG_KEEPALIVE_RETRIES: u32 = 3;
 const PG_PRODUCER_MAX_BATCH: usize = 256;
 const PG_FETCH_BATCH: i64 = 1000;
+/// Least time between lookups of ids the tail has passed but not yet seen.
+const PG_GAP_RECHECK: Duration = Duration::from_millis(100);
 
 /// `PostgreSQL` configuration.
 #[derive(Debug, Clone)]
@@ -490,6 +495,13 @@ enum ProducerRequest {
         Option<Arc<myko::entities::undo::UndoPreviewInput>>,
     ),
     Barrier(flume::Sender<()>),
+    /// Records written together, only if the guarded item's newest row in the
+    /// log still has the expected revision.
+    Checked {
+        records: Vec<EventRecord>,
+        guard: RevisionGuard,
+        reply: flume::Sender<Result<(), CheckedPersistError>>,
+    },
     Complete {
         tx: String,
         user: String,
@@ -602,6 +614,68 @@ impl Persister for PostgresProducerHandle {
                 user: user.to_string(),
             })
             .map_err(|_| "Postgres producer stopped".to_owned())
+    }
+
+    fn tails_own_rows(&self) -> bool {
+        true
+    }
+
+    fn persist_checked(
+        &self,
+        mut records: Vec<EventRecord>,
+        guard: &RevisionGuard,
+    ) -> Result<(), CheckedPersistError> {
+        for record in &mut records {
+            if record.provenance.as_ref().is_some_and(|provenance| {
+                provenance.request_tx.contains('\0')
+                    || provenance
+                        .actor_user_id
+                        .as_ref()
+                        .is_some_and(|user| user.as_ref().contains('\0'))
+                    || provenance
+                        .undo_of_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.contains('\0'))
+                    || provenance.command_id.contains('\0')
+                    || provenance
+                        .unverified_client_id
+                        .as_ref()
+                        .is_some_and(|id| id.contains('\0'))
+                    || provenance.lineage.iter().any(|entry| entry.contains('\0'))
+            }) {
+                return Err(CheckedPersistError::Failed(PersistError {
+                    entity_type: record.event.item_type.clone(),
+                    message: "operation provenance contains unsupported null bytes".into(),
+                }));
+            }
+            if record.event.source_id.is_none() {
+                record.event.source_id = Some(Arc::from(self.host_id.to_string()));
+            }
+        }
+        let (reply, answer) = flume::bounded(1);
+        let unavailable = |message: String| {
+            CheckedPersistError::Failed(PersistError {
+                entity_type: guard.entity_type.clone(),
+                message,
+            })
+        };
+        self.sender
+            .send(ProducerRequest::Checked {
+                records,
+                guard: guard.clone(),
+                reply,
+            })
+            .map_err(|_| unavailable("Postgres producer thread not running".into()))?;
+        // Past this wait the producer drops the request unless it already
+        // began, so a timed-out write is normally never inserted late.
+        crate::time_limits::POSTGRES_FLUSH_TIMEOUT
+            .recv(&answer)
+            .map_err(|_| {
+                unavailable(format!(
+                    "timed out waiting for durable PostgreSQL persistence (raise {})",
+                    crate::time_limits::POSTGRES_FLUSH_TIMEOUT.env()
+                ))
+            })?
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -749,8 +823,14 @@ fn run_producer_loop(
                 batch.clear();
                 previews.clear();
                 completes.clear();
-                if let Some(ProducerRequest::Barrier(reply)) = pending.take() {
-                    let _ = reply.send(());
+                match pending.take() {
+                    Some(ProducerRequest::Barrier(reply)) => {
+                        let _ = reply.send(());
+                    }
+                    Some(request @ ProducerRequest::Checked { .. }) => {
+                        pending = run_checked(&mut client, config, &undo_list, health, request);
+                    }
+                    _ => {}
                 }
             }
             Err(error) => {
@@ -763,6 +843,69 @@ fn run_producer_loop(
                 client = None;
                 std::thread::sleep(Duration::from_secs(1));
             }
+        }
+    }
+}
+
+/// Run one checked write and answer its caller. Returns the request when the
+/// database failed, to be tried again, unless its caller has stopped waiting.
+fn run_checked(
+    client: &mut Option<Client>,
+    config: &PostgresConfig,
+    undo_list: &undo_list::Source,
+    health: &Arc<PersistHealth>,
+    request: ProducerRequest,
+) -> Option<ProducerRequest> {
+    let ProducerRequest::Checked {
+        records,
+        guard,
+        reply,
+    } = request
+    else {
+        return None;
+    };
+    // A caller that stopped waiting must not have its write land later.
+    if reply.is_disconnected() {
+        return None;
+    }
+    let mut sequence = undo_list
+        .gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outcome = client.as_mut().map_or_else(
+        || Err(None),
+        |client| insert_checked_batch(client, config, &records, &guard).map_err(Some),
+    );
+    match outcome {
+        Ok(Ok(changes)) => {
+            undo_list.records(&mut sequence, changes);
+            // Checked rows never queued; the batch counter subtracts them.
+            for _ in &records {
+                health.record_enqueue();
+            }
+            health.record_success_batch(u64::try_from(records.len()).unwrap_or(u64::MAX));
+            let _ = reply.send(Ok(()));
+            None
+        }
+        Ok(Err(actual)) => {
+            let _ = reply.send(Err(CheckedPersistError::Conflict { actual }));
+            None
+        }
+        Err(error) => {
+            drop(sequence);
+            if let Some(error) = &error {
+                let message =
+                    format_pg_error("persist checked transaction", Some(&config.url), error);
+                error!("{message}");
+                health.record_error_no_dequeue(message);
+            }
+            *client = None;
+            std::thread::sleep(Duration::from_secs(1));
+            Some(ProducerRequest::Checked {
+                records,
+                guard,
+                reply,
+            })
         }
     }
 }
@@ -838,6 +981,114 @@ fn invalidate_transaction_completions(
     Ok(())
 }
 
+/// The revision, in the log's newest row for an item, or `None` when the
+/// item has no row or its newest is a delete.
+fn latest_revision(
+    client: &mut impl ::postgres::GenericClient,
+    config: &PostgresConfig,
+    entity_type: &str,
+    item_id: &str,
+) -> Result<Option<u64>, ::postgres::Error> {
+    let table = qi(&config.table);
+    let row = client.query_opt(
+        &format!(
+            "SELECT change_type, event->'item'->>'revision' FROM {table} \
+             WHERE item_type = $1 AND item_id = $2 ORDER BY id DESC LIMIT 1"
+        ),
+        &[&entity_type, &item_id],
+    )?;
+    Ok(row.and_then(|row| {
+        let change_type: String = row.get(0);
+        let revision: Option<String> = row.get(1);
+        (change_type == "SET")
+            .then_some(revision)
+            .flatten()
+            .and_then(|revision| revision.parse().ok())
+    }))
+}
+
+/// Insert `records` in one transaction if the log's newest row for the
+/// guarded item still has the guard's revision; otherwise insert nothing and
+/// return the revision found.
+///
+/// Writers of one item take its advisory lock first, so the revision one
+/// reads is the one it commits after.
+fn insert_checked_batch(
+    client: &mut Client,
+    config: &PostgresConfig,
+    records: &[EventRecord],
+    guard: &RevisionGuard,
+) -> Result<Result<Vec<myko::entities::undo::UndoListChange>, Option<u64>>, ::postgres::Error> {
+    let table = qi(&config.table);
+    let completions = qi(&format!("{}_transactions", config.table));
+    let mut txn = client.transaction()?;
+    let lock_key = format!("{}:{}:{}", config.table, guard.entity_type, guard.item_id);
+    txn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        &[&lock_key],
+    )?;
+    let actual = latest_revision(&mut txn, config, &guard.entity_type, &guard.item_id)?;
+    if actual != guard.expected {
+        return Ok(Err(actual));
+    }
+    let transactions: Vec<String> = records
+        .iter()
+        .map(|record| record.event.tx.to_string())
+        .collect();
+    txn.execute(
+        &format!("DELETE FROM {completions} WHERE tx = ANY($1)"),
+        &[&transactions],
+    )?;
+    let mut changes = Vec::with_capacity(records.len());
+    for record in records {
+        let id = insert_one(&mut txn, &table, record)?;
+        changes.push(myko::entities::undo::UndoListChange::from_record(
+            id, record,
+        ));
+    }
+    txn.commit()?;
+    Ok(Ok(changes))
+}
+
+fn insert_one(
+    client: &mut impl ::postgres::GenericClient,
+    table: &str,
+    record: &EventRecord,
+) -> Result<i64, ::postgres::Error> {
+    let event = &record.event;
+    let sql = format!(
+        "INSERT INTO {table} (item_type, item_id, change_type, created_at, tx, source_id, event) VALUES ($1, $2, $3, ($4::text)::timestamptz, $5, ($6::text), ($7::text)::jsonb) RETURNING id"
+    );
+    let item_id = event
+        .item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let event_json = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_string());
+    let change_type = match event.change_type {
+        MEventType::SET => "SET",
+        MEventType::DEL => "DEL",
+    };
+    let item_type: &str = &event.item_type;
+    let created_at: &str = &event.created_at;
+    let tx: &str = &event.tx;
+    let source_id: Option<&str> = event.source_id.as_deref();
+    let row = client.query_one(
+        &sql,
+        &[
+            &item_type,
+            &item_id,
+            &change_type,
+            &created_at,
+            &tx,
+            &source_id,
+            &event_json,
+        ],
+    )?;
+    Ok(row.get(0))
+}
+
 #[allow(clippy::too_many_lines)]
 fn insert_event_batch(
     client: &mut Client,
@@ -856,40 +1107,9 @@ fn insert_event_batch(
         let Some(record) = events.first() else {
             return Ok(Vec::new());
         };
-        let event = &record.event;
-        let sql = format!(
-            "INSERT INTO {table} (item_type, item_id, change_type, created_at, tx, source_id, event) VALUES ($1, $2, $3, ($4::text)::timestamptz, $5, ($6::text), ($7::text)::jsonb) RETURNING id"
-        );
-        let item_id = event
-            .item
-            .get("id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let event_json = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_string());
-        let change_type = match event.change_type {
-            MEventType::SET => "SET",
-            MEventType::DEL => "DEL",
-        };
-        let item_type: &str = &event.item_type;
-        let created_at: &str = &event.created_at;
-        let tx: &str = &event.tx;
-        let source_id: Option<&str> = event.source_id.as_deref();
-        let row = client.query_one(
-            &sql,
-            &[
-                &item_type,
-                &item_id,
-                &change_type,
-                &created_at,
-                &tx,
-                &source_id,
-                &event_json,
-            ],
-        )?;
+        let id = insert_one(client, &table, record)?;
         return Ok(vec![myko::entities::undo::UndoListChange::from_record(
-            row.get(0),
-            record,
+            id, record,
         )]);
     }
 
@@ -1091,7 +1311,7 @@ fn load_consumer_snapshot(
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
     ctx: &MykoServerContext,
-) -> Result<(i64, usize), String> {
+) -> Result<(i64, usize, TailGaps), String> {
     info!(
         "PostgresConsumer started (table={}, channel={})",
         config.table, config.channel
@@ -1116,6 +1336,28 @@ fn load_consumer_snapshot(
         )
         .map_err(pg_error("query(high_water)"))?
         .get(0);
+    // Rows still uncommitted at the snapshot sit below high_water and commit after it:
+    // neither the snapshot nor the tail's `id > high_water` would ever see them.
+    let mut gaps = TailGaps::default();
+    let window_start = high_water
+        .saturating_sub(SNAPSHOT_GAP_WINDOW)
+        .saturating_add(1)
+        .max(1);
+    let now = Instant::now();
+    for row in snapshot
+        .query(
+            &format!(
+                "SELECT s.id FROM generate_series($1::bigint, $2::bigint) AS s(id) \
+                 WHERE NOT EXISTS (SELECT 1 FROM {} e WHERE e.id = s.id)",
+                qi(&config.table)
+            ),
+            &[&window_start, &high_water],
+        )
+        .map_err(pg_error("query(snapshot gaps)"))?
+    {
+        let id: i64 = row.get(0);
+        gaps.open_range(id, id, now);
+    }
     let source = if schema::latest_table_ready(&mut snapshot, &config.table)
         .map_err(pg_error("query(schema version)"))?
     {
@@ -1149,7 +1391,7 @@ fn load_consumer_snapshot(
         .finish()
         .map_err(|error| format!("Failed to load the snapshot: {error}"))?;
     info!("Postgres snapshot: {summary}");
-    Ok((high_water, count))
+    Ok((high_water, count, gaps))
 }
 
 /// Types whose events this server can parse; the snapshot only hydrates those.
@@ -1224,6 +1466,36 @@ fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
     }
 }
 
+struct TailSql {
+    high_water: String,
+    fetch: String,
+    late: String,
+}
+
+impl TailSql {
+    fn new(table: &str) -> Self {
+        let table = qi(table);
+        Self {
+            high_water: format!("SELECT COALESCE(MAX(id), 0) FROM {table}"),
+            // NOTE(ts): Rows of types this server cannot parse come back without their
+            // event, so the tail still sees every id and can tell an absent row from a
+            // foreign one.
+            fetch: format!(
+                "SELECT id, item_type, item_id, CASE WHEN item_type = ANY($3) THEN event::text END \
+                 FROM {table} WHERE id > $1 AND id <= $2 ORDER BY id ASC LIMIT $4"
+            ),
+            // A late row that a newer row of the same item already replaced is dropped:
+            // applying it would put the item back to an older state than the snapshot a
+            // restarted host loads (the latest table keeps the highest id per item).
+            late: format!(
+                "SELECT e.id, e.item_type, e.item_id, CASE WHEN e.item_type = ANY($2) THEN e.event::text END, \
+                 EXISTS (SELECT 1 FROM {table} n WHERE n.item_type = e.item_type AND n.item_id = e.item_id AND n.id > e.id) \
+                 FROM {table} e WHERE e.id = ANY($1) ORDER BY e.id ASC"
+            ),
+        }
+    }
+}
+
 fn run_consumer_loop(
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
@@ -1234,26 +1506,41 @@ fn run_consumer_loop(
     let mut reader = connect_consumer_client("reader", config)?;
     let mut listener = connect_listener_client(config)?;
     check_server_settings(&mut reader);
-    let (high_water, snapshot_count) =
+    let (high_water, snapshot_count, mut gaps) =
         load_consumer_snapshot(&mut reader, config, handler_registry, ctx)?;
-    let table = qi(&config.table);
-    let high_water_sql = format!("SELECT COALESCE(MAX(id), 0) FROM {table}");
-    let fetch_sql = format!(
-        "SELECT id, item_type, item_id, event::text FROM {table} \
-         WHERE id > $1 AND id <= $2 AND item_type = ANY($3) ORDER BY id ASC LIMIT $4"
-    );
+    let TailSql {
+        high_water: high_water_sql,
+        fetch: fetch_sql,
+        late: gap_sql,
+    } = TailSql::new(&config.table);
     let tailed_types = tailed_item_types(handler_registry);
     info!(
-        "Postgres snapshot loaded latest state rows={} high_water={}",
-        snapshot_count, high_water
+        "Postgres snapshot loaded latest state rows={} high_water={} open_gaps={}",
+        snapshot_count,
+        high_water,
+        gaps.ids().len()
     );
 
     let mut last_seen_id: i64 = high_water;
     let mut initial_done = false;
+    let mut last_gap_check = Instant::now();
 
     loop {
-        // NOTE(ts): Bound each pass by the current max id so rows of foreign types advance
-        // last_seen_id too; otherwise every poll would rescan another app's tail.
+        if !gaps.is_empty() && last_gap_check.elapsed() >= PG_GAP_RECHECK {
+            last_gap_check = Instant::now();
+            apply_late_rows(
+                &mut reader,
+                config,
+                &gap_sql,
+                &tailed_types,
+                &mut gaps,
+                ctx,
+                history_replay,
+            );
+        }
+
+        // NOTE(ts): Bound each pass by the current max id so a pass reads a range it can
+        // account for id by id; ids in it that did not come back are still uncommitted.
         let fetched = reader.query_one(&high_water_sql, &[]).and_then(|row| {
             let bound: i64 = row.get(0);
             reader
@@ -1266,9 +1553,14 @@ fn run_consumer_loop(
         let rows = match fetched {
             Ok((bound, rows)) => {
                 let full = i64::try_from(rows.len()).is_ok_and(|len| len >= PG_FETCH_BATCH);
-                if !full {
-                    last_seen_id = last_seen_id.max(bound);
-                }
+                let covered_to = if full {
+                    rows.last().map_or(last_seen_id, |row| row.get(0))
+                } else {
+                    bound
+                };
+                let ids: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
+                note_skipped_ids(&mut gaps, last_seen_id, covered_to, &ids);
+                last_seen_id = last_seen_id.max(covered_to);
                 rows
             }
             Err(err) => {
@@ -1283,22 +1575,14 @@ fn run_consumer_loop(
         };
         if !rows.is_empty() {
             for row in rows {
-                let id: i64 = row.get(0);
-                let item_type: String = row.get(1);
-                let item_id: String = row.get(2);
-                let event_json: String = row.get(3);
-                last_seen_id = last_seen_id.max(id);
-
-                match MEvent::from_str_trim(&event_json) {
-                    Ok(event) => {
-                        ctx.apply_logged(&event);
-                        history_replay
-                            .observe_committed(HistoryEntityKey::new(item_type, item_id), id);
-                    }
-                    Err(err) => {
-                        error!("Invalid postgres event row id={id}: {err}");
-                    }
-                }
+                apply_tail_row(
+                    ctx,
+                    history_replay,
+                    row.get(0),
+                    row.get(1),
+                    row.get(2),
+                    row.get(3),
+                );
             }
             continue;
         }
@@ -1309,33 +1593,117 @@ fn run_consumer_loop(
             info!("Postgres consumer caught up at event_id={last_seen_id}");
         }
 
-        let mut notified = false;
-        let mut reconnect_listener = false;
-        {
-            let mut notifications = listener.notifications();
-            let mut iter = notifications.timeout_iter(Duration::from_millis(500));
-            match iter.next() {
-                Ok(Some(_n)) => {
-                    notified = true;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    warn!("Postgres LISTEN error: {err}; reconnecting listener");
-                    reconnect_listener = true;
-                }
-            }
-        }
-        if reconnect_listener {
-            std::thread::sleep(Duration::from_millis(500));
-            listener = connect_listener_client(config)?;
-            // Listener dropped; run an immediate catch-up query pass before waiting again.
-            continue;
-        }
+        wait_for_notification(&mut listener, config)?;
+    }
+}
 
-        if !notified {
-            trace!("Postgres consumer poll tick (no notification)");
+/// Records every id in `after..=covered_to` that no fetched row accounts for; `ids` is
+/// ascending. Each is a row whose transaction has not committed yet.
+fn note_skipped_ids(gaps: &mut TailGaps, after: i64, covered_to: i64, ids: &[i64]) {
+    let now = Instant::now();
+    let mut next = after.saturating_add(1);
+    let mut dropped = 0_usize;
+    for id in ids {
+        dropped = dropped.saturating_add(gaps.open_range(next, id.saturating_sub(1), now));
+        next = id.saturating_add(1);
+    }
+    dropped = dropped.saturating_add(gaps.open_range(next, covered_to, now));
+    if dropped > 0 {
+        warn!("Postgres tail is tracking too many missing ids; {dropped} dropped");
+    }
+}
+
+/// Looks up the ids the tail passed without seeing a row and applies those that have
+/// committed since. A lookup failure keeps the ids for the next pass.
+fn apply_late_rows(
+    reader: &mut Client,
+    config: &PostgresConfig,
+    gap_sql: &str,
+    tailed_types: &[String],
+    gaps: &mut TailGaps,
+    ctx: &MykoServerContext,
+    history_replay: &PostgresHistoryReplayProvider,
+) {
+    let expired = gaps.expire(Instant::now(), GAP_TTL);
+    if expired > 0 {
+        debug!("Postgres tail gave up on {expired} ids that never committed");
+    }
+    if gaps.is_empty() {
+        return;
+    }
+    let late = match reader.query(gap_sql, &[&gaps.ids(), &tailed_types]) {
+        Ok(late) => late,
+        Err(err) => {
+            warn!(
+                "{}",
+                format_pg_error("query(late events)", Some(&config.url), &err)
+            );
+            return;
+        }
+    };
+    for row in late {
+        let id: i64 = row.get(0);
+        gaps.close(id);
+        let superseded: bool = row.get(4);
+        if !superseded {
+            apply_tail_row(ctx, history_replay, id, row.get(1), row.get(2), row.get(3));
         }
     }
+}
+
+/// Applies one tailed row; `event_json` is absent for a type this server does not parse.
+fn apply_tail_row(
+    ctx: &MykoServerContext,
+    history_replay: &PostgresHistoryReplayProvider,
+    id: i64,
+    item_type: String,
+    item_id: String,
+    event_json: Option<String>,
+) {
+    let Some(event_json) = event_json else {
+        return;
+    };
+    match MEvent::from_str_trim(&event_json) {
+        Ok(event) => {
+            ctx.apply_logged(&event);
+            history_replay.observe_committed(HistoryEntityKey::new(item_type, item_id), id);
+        }
+        Err(err) => {
+            error!("Invalid postgres event row id={id}: {err}");
+        }
+    }
+}
+
+/// Waits up to half a second for the table's NOTIFY; a lost listener is replaced and
+/// the caller polls at once.
+fn wait_for_notification(listener: &mut Client, config: &PostgresConfig) -> Result<(), String> {
+    let mut notified = false;
+    let mut reconnect_listener = false;
+    {
+        let mut notifications = listener.notifications();
+        let mut iter = notifications.timeout_iter(Duration::from_millis(500));
+        match iter.next() {
+            Ok(Some(_n)) => {
+                notified = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("Postgres LISTEN error: {err}; reconnecting listener");
+                reconnect_listener = true;
+            }
+        }
+    }
+    if reconnect_listener {
+        std::thread::sleep(Duration::from_millis(500));
+        *listener = connect_listener_client(config)?;
+        // Listener dropped; the caller runs an immediate catch-up pass before waiting again.
+        return Ok(());
+    }
+
+    if !notified {
+        trace!("Postgres consumer poll tick (no notification)");
+    }
+    Ok(())
 }
 
 fn connect_consumer_client(role: &str, config: &PostgresConfig) -> Result<Client, String> {
@@ -1743,6 +2111,114 @@ mod provenance_tests {
             )?
             .get(0);
         anyhow::ensure!(count == 4, "indexed tx column agrees with envelope");
+        Ok(())
+    }
+
+    fn guarded_record(revision: u64, change_type: &str) -> anyhow::Result<EventRecord> {
+        Ok(EventRecord {
+            event: serde_json::from_value(serde_json::json!({
+                "item": {"id": "authority", "revision": revision},
+                "itemType": "GuardedEntity", "changeType": change_type,
+                "createdAt": "2026-11-05T00:00:00Z", "tx": format!("guarded-tx-{revision}"),
+                "sourceId": null
+            }))?,
+            provenance: None,
+        })
+    }
+
+    /// Two hosts write one item at the revision both last read: the log keeps
+    /// one of them, and the one it keeps is in the table when its call returns.
+    #[test]
+    #[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+    #[allow(clippy::needless_collect)]
+    fn a_checked_write_lands_for_one_of_two_hosts_at_one_revision() -> anyhow::Result<()> {
+        let url = std::env::var("MYKO_PROVENANCE_TEST_POSTGRES")?;
+        let config = PostgresConfig {
+            url: url.clone(),
+            table: "checked_write_test_events".into(),
+            channel: "checked_write_test_events".into(),
+        };
+        let mut client = Client::connect(&url, NoTls)?;
+        ensure_schema(&mut client, &config)?;
+        client.batch_execute("TRUNCATE checked_write_test_events RESTART IDENTITY")?;
+        let hosts: Vec<_> = (0..2)
+            .map(|_| PostgresProducer::new(&config, Uuid::new_v4()).map(|p| p.handle()))
+            .collect::<Result<_, _>>()
+            .map_err(anyhow::Error::msg)?;
+        let [first, second]: [PostgresProducerHandle; 2] =
+            hosts.try_into().map_err(|_| anyhow::anyhow!("two hosts"))?;
+        let hosts = [&first, &second];
+        let guard = |expected| RevisionGuard {
+            entity_type: "GuardedEntity".into(),
+            item_id: "authority".into(),
+            expected,
+        };
+        let count = |client: &mut Client, revision: u64| -> anyhow::Result<i64> {
+            Ok(client
+                .query_one(
+                    "SELECT COUNT(*) FROM checked_write_test_events \
+                     WHERE (event->'item'->>'revision')::bigint = $1",
+                    &[&i64::try_from(revision)?],
+                )?
+                .get(0))
+        };
+
+        first
+            .persist_checked(vec![guarded_record(1, "SET")?], &guard(None))
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        anyhow::ensure!(
+            count(&mut client, 1)? == 1,
+            "committed when the call returned"
+        );
+        anyhow::ensure!(
+            matches!(
+                second.persist_checked(vec![guarded_record(1, "SET")?], &guard(None)),
+                Err(CheckedPersistError::Conflict { actual: Some(1) })
+            ),
+            "a host that read no row is refused once one exists"
+        );
+
+        for revision in 1..=20_u64 {
+            let outcomes: Vec<_> = std::thread::scope(|scope| {
+                let writers: Vec<_> = hosts
+                    .iter()
+                    .map(|host| {
+                        scope.spawn(move || {
+                            host.persist_checked(
+                                vec![
+                                    guarded_record(revision + 1, "SET")?,
+                                    guarded_record(revision + 1, "SET")?,
+                                ],
+                                &guard(Some(revision)),
+                            )
+                            .map_err(|error| anyhow::anyhow!("{error:?}"))
+                        })
+                    })
+                    .collect();
+                writers
+                    .into_iter()
+                    .map(std::thread::ScopedJoinHandle::join)
+                    .collect()
+            });
+            let landed = outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, Ok(Ok(()))))
+                .count();
+            anyhow::ensure!(landed == 1, "revision {revision}: {landed} writers landed");
+            anyhow::ensure!(
+                count(&mut client, revision + 1)? == 2,
+                "revision {revision}: the winner's two rows, and none of the loser's"
+            );
+        }
+
+        first
+            .persist_checked(vec![guarded_record(22, "DEL")?], &guard(Some(21)))
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        second
+            .persist_checked(vec![guarded_record(1, "SET")?], &guard(None))
+            .map_err(|error| {
+                anyhow::anyhow!("a deleted item has no revision to conflict with: {error:?}")
+            })?;
         Ok(())
     }
 }

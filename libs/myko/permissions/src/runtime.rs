@@ -33,6 +33,9 @@ use std::{
     time::Duration,
 };
 
+mod host_grants;
+pub use host_grants::{HostGrantSubject, HostGrantUser};
+
 /// Select explicitly whether OAuth scopes constrain the local role grants.
 #[derive(Clone, Copy, Debug)]
 pub enum CredentialScopeMode {
@@ -91,6 +94,8 @@ impl Permissions {
 
     /// Import an existing policy only while this authority is empty. The source
     /// remains untouched and is never consulted again once entity state exists.
+    /// Returns `false` when the authority already holds a policy, including one
+    /// another host sharing the log wrote first.
     /// # Errors
     /// Rejects invalid source grants, a missing administrator, or persistence failures.
     pub fn import_from(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
@@ -114,7 +119,13 @@ impl Permissions {
         snapshot.reason =
             format!("Import existing grants from permission revision {source_revision}");
         snapshot.mode = PermissionChangeMode::Bootstrap;
-        self.0.storage.compare_and_swap(None, &snapshot)?;
+        // On a shared log another host can import between the emptiness check
+        // above and this write. Its policy then reaches this host through the
+        // log, as if it had been there before the call.
+        match self.0.storage.compare_and_swap(None, &snapshot) {
+            Err(PermissionError::Conflict { expected: None, .. }) => return Ok(false),
+            result => result?,
+        }
         self.publish(Some(snapshot))?;
         Ok(true)
     }
@@ -213,7 +224,10 @@ impl Permissions {
                 existing.email = email;
             } else {
                 document.principals.push(PermissionPrincipal {
-                    id: uuid::Uuid::new_v4().to_string().into(),
+                    id: crate::model::derived_principal_id(
+                        &identity.principal.issuer,
+                        &identity.principal.subject,
+                    ),
                     authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
                     issuer: identity.principal.issuer.clone(),
                     subject: identity.principal.subject.clone(),
@@ -579,13 +593,7 @@ impl Permissions {
         }
         let mut document = current.document.clone();
         engine::apply_changes(&mut document, &edit.changes)?;
-        engine::validate(&document, false)?;
-        let stale = engine::unknown_scopes(&current.document);
-        if let Some(scope) = engine::unknown_scopes(&document).difference(&stale).next() {
-            return Err(PermissionError::Invalid(format!(
-                "unknown permission scope: {scope}"
-            )));
-        }
+        engine::validate_edit(&current.document, &document)?;
         if !engine::superadmin_grants_unchanged(&current.document, &document)
             && !engine::is_superadmin(&current.document, identity, policy.superadmin.as_ref())
         {
@@ -614,7 +622,11 @@ impl Permissions {
             mode: PermissionChangeMode::Administration,
         };
         if let Err(error) = self.0.storage.compare_and_swap(stored, &next) {
-            self.fail(error.clone());
+            // A lost race leaves the accepted policy untouched; failing the
+            // runtime would deny everyone until restart.
+            if !matches!(error, PermissionError::Conflict { .. }) {
+                self.fail(error.clone());
+            }
             return Err(error);
         }
         let result = PermissionChangeResult {
