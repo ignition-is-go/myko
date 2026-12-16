@@ -17,7 +17,7 @@
     "lint": "biome lint .",
     "lint:fix": "biome lint --write ."
   },
-  "version": "7.10.1",
+  "version": "7.10.2",
   "workspaces": [
     "libs/myko/**"
   ]
