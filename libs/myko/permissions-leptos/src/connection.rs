@@ -82,6 +82,7 @@ fn inspected_principal(
         Ok(value) if value.principal_id != principal_id => None,
         Ok(value) => Some(value),
         Err(message) => Some(PermissionPrincipalInspection {
+            email: None,
             version: PERMISSION_STRUCTURE_VERSION,
             status: PermissionInspectionStatus::Unavailable,
             message,

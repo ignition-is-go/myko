@@ -1,5 +1,5 @@
 //! Permission policy backed by ordinary Myko entities, queries, and mutations.
-use super::{PermissionStorage, storage_error, validate_next};
+use super::{PermissionStorage, PolicyCell, storage_error, validate_next};
 use crate::{
     PermissionError, PermissionResult,
     model::{
@@ -185,6 +185,10 @@ impl PermissionStorage for EntityPermissionStorage {
     }
     fn reactive_revision(&self) -> Option<u64> {
         Some(self.revision.load(Ordering::Acquire))
+    }
+    fn watch(&self) -> Option<PolicyCell> {
+        let queries = self.queries.lock().ok()?.clone()?;
+        Some(queries.snapshot.clone())
     }
     fn load(&self) -> PermissionResult<Option<PermissionAuthority>> {
         self.load_shared()

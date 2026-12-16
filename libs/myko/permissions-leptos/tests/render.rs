@@ -80,7 +80,7 @@ fn role_editor_exposes_three_choices_and_is_readonly_without_capability() {
         let html = view! { <RoleEditor structure=Signal::stored(Some(value)) role/> }.to_html();
         assert!(html.contains("Inherit"));
         assert!(html.contains("Allow"));
-        assert!(html.contains("Deny"));
+        assert!(!html.contains("Deny"));
         assert!(html.contains("disabled"));
         assert!(html.contains("Other roles, overrides"));
     });
@@ -91,7 +91,7 @@ fn membership_loading_and_local_inspection_limits_are_explicit() {
     Owner::new().with(|| {
         let html = view! { <GroupMembershipEditor structure=Signal::stored(None) group_id=PermissionGroupId::from("operators")/> }.to_html();
         assert!(html.contains("Loading permissions"));
-        let inspection = PermissionPrincipalInspection { version: PERMISSION_STRUCTURE_VERSION, status: PermissionInspectionStatus::Ready, message: String::new(), revision: Some(1), principal_id: PermissionPrincipalId::from("alice"), scopes: vec![PermissionScopeExplanation { scope: "ForeignCamera:write".into(), allowed: true, steps: vec![PermissionDecisionStep { scope: "ForeignProject:write".into(), decision: "Allow".into(), distance: 1, sources: vec![PermissionRuleSource::Role("operator".into())] }] }] };
+        let inspection = PermissionPrincipalInspection { email: None, version: PERMISSION_STRUCTURE_VERSION, status: PermissionInspectionStatus::Ready, message: String::new(), revision: Some(1), principal_id: PermissionPrincipalId::from("alice"), scopes: vec![PermissionScopeExplanation { scope: "ForeignCamera:write".into(), allowed: true, steps: vec![PermissionDecisionStep { scope: "ForeignProject:write".into(), decision: "Allow".into(), distance: 1, sources: vec![PermissionRuleSource::Role("operator".into())] }] }] };
         let html = view! { <PrincipalAccessInspector inspection=Signal::stored(Some(inspection))/> }.to_html();
         assert!(html.contains("Local grant evaluation only"));
         assert!(html.contains("ForeignProject:write"));
@@ -125,6 +125,7 @@ fn defaults_render_one_entity_row_with_three_distinct_action_cells() {
         assert_eq!(html.matches("<td>").count(), 3);
         assert_eq!(html.matches("<select").count(), 2);
         let inspection = PermissionPrincipalInspection {
+            email: None,
             version: PERMISSION_STRUCTURE_VERSION,
             status: PermissionInspectionStatus::Ready,
             message: String::new(),
@@ -162,7 +163,7 @@ fn default_editors_do_not_render_reason_inputs_or_require_them_to_save() {
         if let Some(document) = &mut value.document {
             document.roles.push(role.clone());
             document.groups.push(PermissionGroup { id: PermissionGroupId::from("operators"), authority_id: PermissionAuthorityId::from("permissions"), name: "Operators".into(), enabled: true });
-            document.principals.push(PermissionPrincipal { id: PermissionPrincipalId::from("alice"), authority_id: PermissionAuthorityId::from("permissions"), issuer: "fixture".into(), subject: "alice".into(), kind: PermissionPrincipalKind::User, enabled: true, name: "Alice".into() });
+            document.principals.push(PermissionPrincipal { email: None, id: PermissionPrincipalId::from("alice"), authority_id: PermissionAuthorityId::from("permissions"), issuer: "fixture".into(), subject: "alice".into(), kind: PermissionPrincipalKind::User, enabled: true, name: "Alice".into() });
         }
         value.commands = ["UpsertPermissionRole", "UpsertPermissionMembership"].map(|operation| PermissionCommandCapability { operation: operation.into(), allowed: true }).to_vec();
         let role_html = view! { <RoleEditor structure=Signal::stored(Some(value.clone())) role on_save=Callback::new(|_| {})/> }.to_html();

@@ -166,6 +166,7 @@ fn administrator_document(
         .overrides
         .retain(|entry| entry.grantee != PermissionGrantee::Principal(id.clone()));
     document.principals.push(PermissionPrincipal {
+        email: None,
         id: id.clone(),
         authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
         issuer: principal.issuer,

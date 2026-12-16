@@ -95,6 +95,9 @@ mod principal {
         pub kind: PermissionPrincipalKind,
         pub enabled: bool,
         pub name: String,
+        /// Normalized verified email; only users carry one.
+        #[serde(default)]
+        pub email: Option<String>,
     }
 }
 pub use principal::*;

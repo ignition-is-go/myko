@@ -599,3 +599,249 @@ async fn provider_builder_defaults_to_scoped_access_and_preserves_explicit_fallb
     assert!(policy.snapshot()?.is_none());
     Ok(())
 }
+
+/// An entity-backed policy with one owner and a live `GetPermissionStructure`
+/// cell computed for that owner.
+struct LiveStructure {
+    _server: myko_server::MykoServer,
+    context: Arc<myko::server::MykoServerContext>,
+    policy: Permissions,
+    request: Arc<myko::request::RequestContext>,
+    structure: hyphae::Cell<Arc<PermissionStructure>, hyphae::CellImmutable>,
+    _subscription: hyphae::SubscriptionGuard,
+}
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+impl LiveStructure {
+    async fn new() -> TestResult<Self> {
+        use hyphae::{Materialize, Watchable};
+        use myko::report::{ReportContext, ReportHandler};
+        let server = myko_server::MykoServer::builder().build();
+        let context = Arc::new(server.ctx());
+        let policy = Permissions::from_entities(CredentialScopeMode::LocalGrants);
+        policy.attach(context.clone())?;
+        let owner = signed_in_identity("owner", INITIAL_OWNER);
+        let source = MemoryPermissionStorage::new();
+        bootstrap_owner(&source, &owner)?;
+        assert!(policy.import_from(&source)?);
+        let access = policy.administration_authorizer(Arc::new(AllowApplication));
+        let session = live_session(owner, access).await?;
+        let request = Arc::new(
+            myko::request::RequestContext::from_client(
+                "tx".into(),
+                "client".into(),
+                context.host_id,
+            )
+            .with_auth(Some(session)),
+        );
+        let structure = GetPermissionStructure {}
+            .compute(ReportContext::new(request.clone(), context.clone()))
+            .materialize();
+        let subscription = structure.subscribe(|_| {});
+        Ok(Self {
+            _server: server,
+            context,
+            policy,
+            request,
+            structure,
+            _subscription: subscription,
+        })
+    }
+    fn revision(&self) -> TestResult<u64> {
+        Ok(self.policy.snapshot()?.ok_or("missing policy")?.revision)
+    }
+    fn run<C: myko::command::CommandHandler>(&self, name: &str, command: C) -> TestResult {
+        command
+            .execute(myko::command::CommandContext::new(
+                name.into(),
+                self.request.clone(),
+                self.context.clone(),
+            ))
+            .map(|_| ())
+            .map_err(|error| error.message.into())
+    }
+    fn document(&self) -> TestResult<PermissionDocument> {
+        use hyphae::Gettable;
+        Ok(self
+            .structure
+            .get()
+            .document
+            .clone()
+            .ok_or("structure has no document")?)
+    }
+}
+
+#[tokio::test]
+async fn entity_policy_structure_drops_a_revoked_superadmin_binding() -> TestResult {
+    let live = LiveStructure::new().await?;
+    let binding = PermissionRoleBinding {
+        id: "second-superadmin".into(),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        grantee: PermissionGrantee::Principal("second".into()),
+    };
+    let second = PermissionPrincipal {
+        email: None,
+        id: "second".into(),
+        authority_id: AUTHORITY_ID.into(),
+        issuer: "https://verified.example/".into(),
+        subject: "second".into(),
+        kind: PermissionPrincipalKind::User,
+        enabled: true,
+        name: "Second".into(),
+    };
+    let changes = vec![
+        PermissionChange::UpsertPrincipal(second),
+        PermissionChange::UpsertRoleBinding(binding.clone()),
+    ];
+    let expected_revision = live.revision()?;
+    live.run(
+        "ApplyPermissionChanges",
+        ApplyPermissionChanges {
+            expected_revision,
+            changes,
+            reason: "add superadmin".into(),
+        },
+    )?;
+    assert!(
+        live.document()?
+            .bindings
+            .iter()
+            .any(|row| row.id == binding.id)
+    );
+    let expected_revision = live.revision()?;
+    live.run(
+        "ApplyPermissionChanges",
+        ApplyPermissionChanges {
+            expected_revision,
+            changes: vec![PermissionChange::DeleteRoleBinding(binding.id.clone())],
+            reason: "revoke superadmin".into(),
+        },
+    )?;
+    assert!(
+        !live
+            .document()?
+            .bindings
+            .iter()
+            .any(|row| row.id == binding.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn entity_policy_structure_drops_a_removed_superadmin_email_rule() -> TestResult {
+    let live = LiveStructure::new().await?;
+    let rule = PermissionRoleRule {
+        id: "domain-superadmins".into(),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        email: PermissionEmailMatch::Domain("example.test".into()),
+    };
+    let expected_revision = live.revision()?;
+    live.run(
+        "SetPermissionRoleRule",
+        SetPermissionRoleRule {
+            expected_revision,
+            rule: rule.clone(),
+            reason: "add rule".into(),
+        },
+    )?;
+    assert!(
+        live.document()?
+            .role_rules
+            .iter()
+            .any(|row| row.id == rule.id)
+    );
+    let expected_revision = live.revision()?;
+    live.run(
+        "RemovePermissionRoleRule",
+        RemovePermissionRoleRule {
+            expected_revision,
+            id: rule.id.clone(),
+            reason: "remove rule".into(),
+        },
+    )?;
+    assert!(
+        !live
+            .document()?
+            .role_rules
+            .iter()
+            .any(|row| row.id == rule.id)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_records_only_verified_emails_and_updates_them()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let directory = tempfile::tempdir()?;
+    let storage = Arc::new(FilePermissionStorage::new(
+        directory.path().join("permissions.jsonl"),
+    ));
+    let permissions = Fixture {
+        storage: storage.clone(),
+        policy: Permissions::new(storage.clone(), CredentialScopeMode::LocalGrants),
+    };
+    let server = myko_server::MykoServer::builder().build();
+    permissions.policy.attach(Arc::new(server.ctx()))?;
+    permissions.initialize_owner(&signed_in_identity("owner", INITIAL_OWNER))?;
+    let email_of =
+        |subject: &str| -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(storage
+                .load()?
+                .ok_or("missing authority")?
+                .document
+                .principals
+                .into_iter()
+                .find(|principal| principal.subject == subject)
+                .ok_or("principal missing")?
+                .email)
+        };
+    let with_claims = |subject: &str, claims: serde_json::Value| {
+        let mut identity = signed_in_identity(subject, "");
+        identity.claims = claims;
+        identity
+    };
+
+    permissions
+        .register_signed_in_user(&signed_in_identity("verified", " Ada@EXAMPLE.com "))
+        .await?;
+    assert_eq!(email_of("verified")?.as_deref(), Some("Ada@example.com"));
+
+    for (subject, claims) in [
+        ("unflagged", serde_json::json!({"email": "bob@example.com"})),
+        (
+            "unverified",
+            serde_json::json!({"email": "bob@example.com", "email_verified": false}),
+        ),
+    ] {
+        permissions
+            .register_signed_in_user(&with_claims(subject, claims))
+            .await?;
+        assert_eq!(
+            email_of(subject)?,
+            None,
+            "{subject} must not record an email"
+        );
+    }
+
+    permissions
+        .register_signed_in_user(&with_claims(
+            "unverified",
+            serde_json::json!({"email": "bob@example.com", "email_verified": true}),
+        ))
+        .await?;
+    assert_eq!(email_of("unverified")?.as_deref(), Some("bob@example.com"));
+
+    permissions
+        .register_signed_in_user(&with_claims(
+            "unverified",
+            serde_json::json!({"email": "mallory@example.com"}),
+        ))
+        .await?;
+    assert_eq!(
+        email_of("unverified")?.as_deref(),
+        Some("bob@example.com"),
+        "an unverified email never overwrites a verified one"
+    );
+    Ok(())
+}

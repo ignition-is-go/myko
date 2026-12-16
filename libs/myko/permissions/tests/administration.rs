@@ -288,6 +288,7 @@ fn accepted_role_changes_update_reactive_rows_and_revoke_old_sessions() -> TestR
     });
     assert!(!saw_grant.load(Ordering::SeqCst));
     let reader = PermissionPrincipal {
+        email: None,
         id: "reader".into(),
         authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
         issuer: "fixture".into(),
@@ -621,4 +622,71 @@ fn await_revision(fixture: &Fixture, revision: u64) -> TestResult {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn role_with(id: &str, scope: &str) -> PermissionRole {
+    PermissionRole {
+        id: id.into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        name: id.into(),
+        enabled: true,
+        rules: vec![PermissionRule {
+            scope: scope.into(),
+            effect: PermissionEffect::Allow,
+        }],
+    }
+}
+
+#[test]
+fn rules_for_a_type_the_app_no_longer_registers_do_not_block_edits() -> TestResult {
+    let fixture = fixture(true)?;
+    let mut document = accepted(&fixture)?.document;
+    document
+        .roles
+        .push(role_with("legacy", "RemovedThing:read"));
+    replace_as_operator(
+        fixture.storage.as_ref(),
+        1,
+        document,
+        "fixture-operator",
+        "policy from an older app",
+        false,
+    )?;
+    fixture.permissions.refresh()?;
+
+    let result = apply(
+        &fixture,
+        "admin-a",
+        2,
+        vec![PermissionChange::UpsertRole(role_with(
+            "readers",
+            "PermissionTestThing:read",
+        ))],
+    )?;
+    assert_eq!(result.revision, 3);
+    assert!(
+        accepted(&fixture)?
+            .document
+            .roles
+            .iter()
+            .any(|role| role.id.as_ref() == "legacy"),
+        "the stale rule is kept"
+    );
+
+    let refused = apply(
+        &fixture,
+        "admin-a",
+        3,
+        vec![PermissionChange::UpsertRole(role_with(
+            "typo",
+            "NoSuchThing:read",
+        ))],
+    );
+    assert!(
+        refused.is_err_and(|error| error
+            .to_string()
+            .contains("unknown permission scope: NoSuchThing:read")),
+        "a new unknown scope is still refused"
+    );
+    Ok(())
 }
