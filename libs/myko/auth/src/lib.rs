@@ -341,7 +341,8 @@ pub trait Authorizer: Send + Sync + 'static {
     }
     /// Row-level read access for this caller, or `None` when this authorizer
     /// does not restrict rows. `None` is the default and keeps every row
-    /// readable once the operation is authorized.
+    /// readable once the operation is authorized, so an authorizer that wraps
+    /// another must forward this or it lifts the inner policy's row limits.
     fn row_access(&self, _identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
         None
     }
@@ -1029,6 +1030,9 @@ impl Authorizer for OAuthFlowAuthorizer {
     }
     fn inspects_proposed_events(&self) -> bool {
         self.0.inspects_proposed_events()
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        self.0.row_access(identity)
     }
 }
 
