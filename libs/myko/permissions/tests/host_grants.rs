@@ -429,9 +429,8 @@ fn h7_the_stored_grant_id_is_stable_and_distinct_per_row_and_subject() -> TestRe
     };
     let host = user("maker");
     let id = stored("HgFolder", "x", &host, &maker)?;
-    // Pinned: the id the host derives. It matches the derivation pending in
-    // myko PR #190; on this base the administrator editor still picks its own
-    // ids, and hosts sharing a log are not made to converge by it.
+    // Pinned so a changed derivation fails here: hosts and administrator edits
+    // both store a new grant for one row and subject under this id.
     assert_eq!(id, "dfc0a9cf-f1b4-598b-a32f-99959a94acd7");
     assert_eq!(id, stored("HgFolder", "x", &host, &maker)?);
     assert_ne!(id, stored("HgFolder", "y", &host, &maker)?);

@@ -401,11 +401,11 @@ Retry limits:
   that is what you want.
 - A conflict is retried against the current policy, so a competing edit made in
   between is kept. After eight conflicts the call returns `Busy`.
-- On a shared event log, the storage adapter compares only the revision it has
-  seen locally, so two hosts that write at the same moment can both succeed.
-  The call does not make them converge. Using the same ID for a new grant of
-  one subject on one row does not by itself prevent a duplicate, and it does
-  not cover administrator edits that name another ID.
+- On a shared PostgreSQL log, the edit is inserted only if the log's newest
+  authority row still has the revision this host read, so of two hosts that
+  write at the same moment one succeeds. The other retries against the policy
+  it holds and does not wait to read the winning edit, so it can use up its
+  attempts and return `Busy` without writing anything. Call it again.
 
 The host decides who may call this. It is not reachable by a client.
 
