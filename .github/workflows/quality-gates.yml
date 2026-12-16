@@ -95,6 +95,8 @@ jobs:
         run: |
           cargo flux run test-postgres-tail
           cargo flux run test-postgres-tail-permissions
+      - name: Test saga cursor
+        run: cargo flux run test-saga-cursor
       - name: Test PostgreSQL history subscriptions
         run: cargo flux run test-history-feed
       - name: Test permissions over shared PostgreSQL

@@ -41,6 +41,9 @@ use crate::store::StoreRegistry;
 ///   [`host_id`](Self::host_id) differs per process and cannot elect one.
 /// - A producer that retries a failed batch can insert a row twice when the
 ///   first attempt committed but its acknowledgement was lost.
+/// - A server that keeps a saga cursor hands its sagas, at startup, every row
+///   committed after the last saved cursor, including rows they had handled
+///   before the process stopped.
 ///
 /// Make the command idempotent: key the rows it writes on the triggering item
 /// rather than appending, or check the store before acting.

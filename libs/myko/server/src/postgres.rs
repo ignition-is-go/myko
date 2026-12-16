@@ -33,12 +33,15 @@ use uuid::Uuid;
 
 mod history_feed;
 mod oauth_store;
+mod saga_cursor;
 mod schema;
 mod tail_gaps;
 mod transactions;
 mod undo_list;
 
 pub use oauth_store::PostgresOAuthStore;
+use saga_cursor::SagaCursor;
+pub(crate) use saga_cursor::SagaCursorSetup;
 pub use schema::{REQUIRED_SCHEMA_VERSION, SCHEMA_VERSION, SchemaError, migrate};
 use schema::{check_server_settings, ensure_schema};
 use tail_gaps::{GAP_TTL, SNAPSHOT_GAP_WINDOW, TailGaps};
@@ -1263,17 +1266,35 @@ impl PostgresConsumer {
         ctx: MykoServerContext,
         history_replay: Arc<PostgresHistoryReplayProvider>,
     ) -> Result<Self, String> {
+        Self::start_with_saga_cursor(config, handler_registry, ctx, history_replay, None)
+    }
+
+    /// [`start`](Self::start), also keeping a service's saga cursor: rows
+    /// committed after it reach the sagas at startup, and it follows the tail.
+    pub(crate) fn start_with_saga_cursor(
+        config: &PostgresConfig,
+        handler_registry: Arc<HandlerRegistry>,
+        ctx: MykoServerContext,
+        history_replay: Arc<PostgresHistoryReplayProvider>,
+        saga_cursor: Option<SagaCursorSetup>,
+    ) -> Result<Self, String> {
         validate_ident(&config.table)?;
         validate_ident(&config.channel)?;
 
         let catch_up_status = Arc::new(CatchUpStatus::new());
         let status = catch_up_status.clone();
         let cfg = config.clone();
+        let saga_cursor = saga_cursor.map(|setup| SagaCursor::new(setup, &config.table));
 
         let handle = std::thread::spawn(move || {
-            if let Err(err) =
-                run_consumer_loop(&cfg, &handler_registry, &ctx, &status, &history_replay)
-            {
+            if let Err(err) = run_consumer_loop(
+                &cfg,
+                &handler_registry,
+                &ctx,
+                &status,
+                &history_replay,
+                saga_cursor,
+            ) {
                 let reason = format!("Postgres consumer failed: {err}");
                 error!("{reason}");
                 status.fail(reason);
@@ -1311,6 +1332,7 @@ fn load_consumer_snapshot(
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
     ctx: &MykoServerContext,
+    mut saga_cursor: Option<&mut SagaCursor>,
 ) -> Result<(i64, usize, TailGaps), String> {
     info!(
         "PostgresConsumer started (table={}, channel={})",
@@ -1321,6 +1343,11 @@ fn load_consumer_snapshot(
         let role = role.to_owned();
         move |error: postgres::Error| format_pg_error(&role, Some(&url), &error)
     };
+    if let Some(cursor) = saga_cursor.as_deref() {
+        cursor
+            .ensure_table(reader)
+            .map_err(pg_error("create(saga cursor table)"))?;
+    }
     // NOTE(ts): One snapshot for the high-water mark and the state read, so the state is
     // exactly the log up to high_water and catch-up resumes after it without a gap.
     let mut snapshot = reader
@@ -1386,7 +1413,18 @@ fn load_consumer_snapshot(
         count = count.saturating_add(1);
     }
     drop(rows);
+    // In the same snapshot, so a row it hands the sagas is one the tail will not apply again.
+    if let Some(cursor) = saga_cursor.as_deref_mut() {
+        cursor
+            .resume(&mut snapshot, high_water, &mut gaps, ctx)
+            .map_err(pg_error("query(saga cursor replay)"))?;
+    }
     snapshot.commit().map_err(pg_error("commit(snapshot)"))?;
+    if let Some(cursor) = saga_cursor {
+        cursor
+            .start(reader, high_water, &gaps)
+            .map_err(pg_error("insert(saga cursor)"))?;
+    }
     let summary = loading
         .finish()
         .map_err(|error| format!("Failed to load the snapshot: {error}"))?;
@@ -1502,12 +1540,18 @@ fn run_consumer_loop(
     ctx: &MykoServerContext,
     status: &Arc<CatchUpStatus>,
     history_replay: &PostgresHistoryReplayProvider,
+    mut saga_cursor: Option<SagaCursor>,
 ) -> Result<(), String> {
     let mut reader = connect_consumer_client("reader", config)?;
     let mut listener = connect_listener_client(config)?;
     check_server_settings(&mut reader);
-    let (high_water, snapshot_count, mut gaps) =
-        load_consumer_snapshot(&mut reader, config, handler_registry, ctx)?;
+    let (high_water, snapshot_count, mut gaps) = load_consumer_snapshot(
+        &mut reader,
+        config,
+        handler_registry,
+        ctx,
+        saga_cursor.as_mut(),
+    )?;
     let TailSql {
         high_water: high_water_sql,
         fetch: fetch_sql,
@@ -1526,6 +1570,9 @@ fn run_consumer_loop(
     let mut last_gap_check = Instant::now();
 
     loop {
+        if let Some(cursor) = saga_cursor.as_mut() {
+            cursor.tick(&mut reader, last_seen_id, &gaps);
+        }
         if !gaps.is_empty() && last_gap_check.elapsed() >= PG_GAP_RECHECK {
             last_gap_check = Instant::now();
             apply_late_rows(
