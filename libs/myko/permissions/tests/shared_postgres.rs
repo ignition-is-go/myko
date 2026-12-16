@@ -91,7 +91,7 @@ fn deliver(hosts: &[&Host]) -> TestResult {
 async fn initialized_pair() -> TestResult<(PostgresConfig, Host, Host)> {
     let database = database()?;
     let (a, b) = (start(0, &database).await?, start(1, &database).await?);
-    a.bootstrap_owner()?;
+    assert!(a.bootstrap_owner()?);
     deliver(&[&a, &b])?;
     assert_eq!(b.revision()?, 1);
     Ok((database, a, b))
@@ -166,8 +166,12 @@ async fn concurrent_bootstrap_on_two_hosts_records_one_administrator() -> TestRe
     let (a, b) = (start(0, &database).await?, start(1, &database).await?);
 
     // Both hosts start on the empty database and import their operator's journal.
-    a.bootstrap_owner()?;
-    b.bootstrap_owner()?;
+    // The log takes the first import; the second finds that policy there.
+    assert_eq!(
+        [a.bootstrap_owner()?, b.bootstrap_owner()?],
+        [true, false],
+        "one host imports"
+    );
     deliver(&[&a, &b])?;
 
     let owner = one_principal(&[&a, &b], OWNER)?;
@@ -175,7 +179,7 @@ async fn concurrent_bootstrap_on_two_hosts_records_one_administrator() -> TestRe
         assert_eq!(
             host.stored_principals(OWNER),
             1,
-            "both hosts wrote one record"
+            "both hosts hold one record"
         );
     }
     assert_eq!(a.superadmin()?, owner);

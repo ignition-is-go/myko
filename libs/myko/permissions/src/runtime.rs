@@ -91,6 +91,8 @@ impl Permissions {
 
     /// Import an existing policy only while this authority is empty. The source
     /// remains untouched and is never consulted again once entity state exists.
+    /// Returns `false` when the authority already holds a policy, including one
+    /// another host sharing the log wrote first.
     /// # Errors
     /// Rejects invalid source grants, a missing administrator, or persistence failures.
     pub fn import_from(&self, source: &dyn PermissionStorage) -> PermissionResult<bool> {
@@ -114,7 +116,13 @@ impl Permissions {
         snapshot.reason =
             format!("Import existing grants from permission revision {source_revision}");
         snapshot.mode = PermissionChangeMode::Bootstrap;
-        self.0.storage.compare_and_swap(None, &snapshot)?;
+        // On a shared log another host can import between the emptiness check
+        // above and this write. Its policy then reaches this host through the
+        // log, as if it had been there before the call.
+        match self.0.storage.compare_and_swap(None, &snapshot) {
+            Err(PermissionError::Conflict { expected: None, .. }) => return Ok(false),
+            result => result?,
+        }
         self.publish(Some(snapshot))?;
         Ok(true)
     }

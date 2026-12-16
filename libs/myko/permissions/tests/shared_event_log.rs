@@ -157,7 +157,7 @@ fn tail_all(hosts: &[&Tailing]) {
 /// Two hosts on one log whose authority the owner already administers.
 fn initialized_pair(log: &Arc<Log>) -> TestResult<(Tailing, Tailing)> {
     let (a, b) = (Tailing::start(log, 0)?, Tailing::start(log, 1)?);
-    a.bootstrap_owner()?;
+    assert!(a.bootstrap_owner()?);
     b.tail();
     assert_eq!(b.revision()?, 1);
     Ok((a, b))
@@ -242,8 +242,8 @@ async fn concurrent_bootstrap_on_two_hosts_records_one_administrator() -> TestRe
     let (a, b) = (Tailing::start(&log, 0)?, Tailing::start(&log, 1)?);
 
     // Both hosts start on the empty database and import their operator's journal.
-    a.bootstrap_owner()?;
-    b.bootstrap_owner()?;
+    assert!(a.bootstrap_owner()?);
+    assert!(b.bootstrap_owner()?);
     tail_all(&[&a, &b]);
 
     let owner = one_principal(&[&a, &b], OWNER)?;
