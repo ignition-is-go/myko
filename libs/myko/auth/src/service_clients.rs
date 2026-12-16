@@ -1,6 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use crate::{AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer, PrincipalKind};
+use crate::{
+    Access, AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer, PrincipalKind,
+};
 
 /// The OAuth clients allowed to call an app as service principals.
 ///
@@ -76,6 +78,10 @@ impl<A: Authorizer> Authorizer for Guard<A> {
 
     fn inspects_proposed_events(&self) -> bool {
         self.inner.inspects_proposed_events()
+    }
+
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        self.inner.row_access(identity)
     }
 }
 

@@ -13,15 +13,15 @@ use myko::{
         query::{QueryChange, QueryWindow, WrappedQuery},
     },
 };
-use myko_auth::AuthSession;
+use myko_auth::{AuthSession, MykoAuthProvider, ServiceClients, oauth::OAuthServer};
 use myko_server::mcp::exec::Executor;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod row_access_fixture;
 use row_access_fixture::{
-    Policy, RlScene, Socket, TestResult, connect, fixture, identity, next_message,
-    scene::GetAllRlScenes, send,
+    Policy, RlScene, Socket, TestResult, Tokens, connect, fixture, fixture_with, identity,
+    next_message, scene::GetAllRlScenes, send,
 };
 
 /// Derived from a query; correct only because the query is gated.
@@ -319,6 +319,44 @@ async fn search_matches_only_readable_rows_within_its_limit() -> TestResult {
             .await?
         ),
         ids(&["b1"])
+    );
+    Ok(())
+}
+
+/// Apps put the service-client guard in front of their own authorizer; the
+/// rows that authorizer limits stay limited behind it.
+#[tokio::test]
+async fn reads_behind_the_service_client_guard_see_only_readable_rows() -> TestResult {
+    let guarded = ServiceClients::none().guard(Policy);
+    let f = fixture_with(MykoAuthProvider::new(Arc::new(Tokens), Arc::new(guarded))).await?;
+    let mut alice = connect(&f, "alice").await?;
+    assert_eq!(
+        query(&mut alice, "GetAllRlScenes", "RlScene", None)
+            .await?
+            .0,
+        ids(&["a1", "a2", "a3"])
+    );
+    Ok(())
+}
+
+/// An OAuth server wraps every session's authorizer to admit its handoff
+/// command; the rows that authorizer limits stay limited behind it.
+#[tokio::test]
+async fn reads_with_an_oauth_server_see_only_readable_rows() -> TestResult {
+    let oauth = OAuthServer::new(
+        "http://localhost:5155/oauth",
+        "http://localhost:5155/myko/mcp",
+        "http://localhost:8081",
+    )?;
+    let provider = MykoAuthProvider::new(Arc::new(Tokens), Arc::new(Policy))
+        .with_oauth_server(Arc::new(oauth));
+    let f = fixture_with(provider).await?;
+    let mut alice = connect(&f, "alice").await?;
+    assert_eq!(
+        query(&mut alice, "GetAllRlScenes", "RlScene", None)
+            .await?
+            .0,
+        ids(&["a1", "a2", "a3"])
     );
     Ok(())
 }
