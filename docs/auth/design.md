@@ -393,7 +393,7 @@ A token is a service principal when its `gty` is `client-credentials`, or when i
 its client ID (RFC 9068) or the client ID followed by `@clients` (Auth0).
 
 `ServiceClients::allow(ids).guard(authorizer)` denies service principals whose client ID is not listed
-before the app's authorizer sees the request.
+before the app's authorizer sees the request, and keeps that authorizer's row access.
 
 `myko-auth0` keeps `Auth0Authenticator`, `JwtVerifier`, and `Auth0ClientCredentials` as deprecated
 wrappers of these types with their released behaviour. Auth0 needs no other configuration:

@@ -1170,6 +1170,8 @@ pub fn query_live_in_context<F>(
 where
     F: LiveFilterQuery,
 {
+    let read = request.read_access();
+    let gate_registry = registry.clone();
     let result: AnyItemMap = AnyItemMap::new();
     let state: Arc<Mutex<LiveQueryState<F>>> = Arc::new(Mutex::new(LiveQueryState::default()));
     let synchronization = Arc::new(LiveQuerySynchronization::default());
@@ -1202,7 +1204,12 @@ where
     });
     drop(filter_cell);
     result.own(guard);
-    result.lock()
+    super::readable(
+        result.lock(),
+        <F::Item as Eventable>::ENTITY_NAME_STATIC,
+        &read,
+        &gate_registry,
+    )
 }
 
 fn reconcile_live_query<F: LiveFilterQuery>(
@@ -1721,6 +1728,8 @@ where
             crate::common::downcast::downcast_request(any_ref, "query payload")?;
         let query: Arc<Q> = Arc::new(request.query);
 
+        let read = request_ctx.read_access();
+        let entity_type = <Q::Item as Eventable>::ENTITY_NAME_STATIC;
         let query_ctx = Arc::new(QueryContext { req: request_ctx });
         let query_cell_ctx =
             QueryBuildContext::new(query_ctx.clone(), registry.clone(), server_ctx);
@@ -1729,23 +1738,24 @@ where
             query: query.clone(),
             query_context: query_cell_ctx,
         }) {
-            return Ok(hyphae::MapQuery::materialize(built));
+            let built = hyphae::MapQuery::materialize(built);
+            return Ok(super::readable(built, entity_type, &read, &registry));
         }
 
         let store: crate::store::EntityStore =
             (*registry.get_or_create(&Q::query_item_type_static())).clone();
-        Ok(hyphae::MapQuery::materialize(store.select(
-            move |item_any: &AnyItemArc| {
-                downcast_any_item_arc::<Q::Item>(item_any, "QueryFactory::cell_factory")
-                    .is_some_and(|item| {
-                        Q::test_entity(QueryTestContext {
-                            item,
-                            query: query.clone(),
-                            query_context: query_ctx.clone(),
-                        })
+        let selected = hyphae::MapQuery::materialize(store.select(move |item_any: &AnyItemArc| {
+            downcast_any_item_arc::<Q::Item>(item_any, "QueryFactory::cell_factory").is_some_and(
+                |item| {
+                    Q::test_entity(QueryTestContext {
+                        item,
+                        query: query.clone(),
+                        query_context: query_ctx.clone(),
                     })
-            },
-        )))
+                },
+            )
+        }));
+        Ok(super::readable(selected, entity_type, &read, &registry))
     }
 
     fn window_cell_factory(
@@ -1758,6 +1768,15 @@ where
         let any_ref: &dyn Any = any_query.as_ref();
         let request: QueryRequest<Q> =
             crate::common::downcast::downcast_request(any_ref, "windowed query payload")?;
+        // A pushed-down window pages rows before any row filter could apply,
+        // so a restricted caller's window is taken over the readable map.
+        if request_ctx
+            .read_access()
+            .filtering(<Q::Item as Eventable>::ENTITY_NAME_STATIC)
+            .is_some()
+        {
+            return Ok(None);
+        }
         let query_context = Arc::new(QueryContext { req: request_ctx });
         Q::build_window(QueryWindowBuildArgs {
             query: Arc::new(request.query),

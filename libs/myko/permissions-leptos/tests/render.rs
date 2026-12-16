@@ -1,4 +1,5 @@
 #![cfg(feature = "ssr")]
+#![allow(deprecated)]
 #![allow(clippy::panic_in_result_fn)]
 
 use leptos::{prelude::*, reactive::owner::Owner};

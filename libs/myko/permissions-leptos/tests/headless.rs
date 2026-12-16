@@ -1,4 +1,5 @@
 #![cfg(feature = "ssr")]
+#![allow(deprecated)]
 
 use std::sync::{Arc, Mutex};
 

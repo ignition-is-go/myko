@@ -606,7 +606,7 @@ fn graph_traversal_tokens(
                 let max_edges = self.max_edges;
                 let include_edges = self.include_edges;
                 let scope = self.scope.clone();
-                ctx.registry()
+                ctx.__registry().clone()
                     .get_or_create(<#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC)
                     .diffs()
                     .map(move |_| {
@@ -667,7 +667,7 @@ fn graph_traversal_tokens(
                 let max_edges = self.max_edges;
                 let include_edges = self.include_edges;
                 let scope = self.scope.clone();
-                ctx.registry()
+                ctx.__registry().clone()
                     .get_or_create(<#edge_type as #krate::item::Eventable>::ENTITY_NAME_STATIC)
                     .diffs()
                     .map(move |_| {

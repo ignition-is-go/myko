@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use leptos::prelude::*;
 use myko_permissions_leptos::{
     GroupMembershipEditor, MembershipEdit, PermissionExplorer, PrincipalAccessInspector, RoleEdit,

@@ -56,7 +56,9 @@ mod relationship_manager;
 pub mod report_cache_stats;
 
 pub use client_registry::{client_registry, init_client_registry, try_client_registry};
-pub use client_session::{ClientSession, CommandValueKey, PendingQueryResponse, WsWriter};
+pub use client_session::{
+    ClientSession, CommandValueKey, PendingQueryResponse, SubscriptionEpoch, WsWriter,
+};
 pub(crate) use context::Origin;
 pub use context::{CausalDiagnostics, CausalLimits, MykoServerContext, MykoServerRuntime};
 pub use handler_registry::HandlerRegistry;
@@ -80,7 +82,12 @@ pub use relationship_manager::RelationshipManager;
 
 mod proposed_state;
 mod transaction_history;
+mod write_authority;
 pub use proposed_state::{
     MutationReplacement, MutationRewriterRegistration, MutationValidatorRegistration, ProposedState,
 };
 pub use transaction_history::{TransactionChange, TransactionHistory, UserTransaction};
+pub(crate) use write_authority::{
+    AdmittedRow, WriterScope, affects_access, authorize_rows, current_writer,
+};
+pub use write_authority::{WriteAuthority, WriteDenied};

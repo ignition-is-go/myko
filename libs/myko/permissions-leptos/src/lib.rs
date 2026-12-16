@@ -1,4 +1,6 @@
 //! Permission components driven by a server's versioned discovery contract.
+// Group editing stays until stored groups migrate to roles.
+#![allow(deprecated)]
 mod components;
 mod connection;
 mod controllers;

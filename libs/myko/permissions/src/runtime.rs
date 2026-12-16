@@ -4,9 +4,9 @@ use crate::{
     error::{PermissionError, PermissionResult},
     model::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
-        PermissionChange, PermissionChangeMode, PermissionChangeResult, PermissionGroup,
+        PermissionChangeMode, PermissionChangeResult, PermissionGrant, PermissionGroup,
         PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
-        PermissionRoleBinding,
+        PermissionRoleBinding, PermissionRoleRule,
     },
     storage::PermissionStorage,
 };
@@ -18,11 +18,13 @@ use myko::{
     store::StoreRegistry,
 };
 use myko_auth::{
-    AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer, EntityScope, OperationKind,
-    PermissionCatalog, PrincipalKind, ScopeDecision, ScopePolicy, ScopedAuthorizer,
+    Access, AccessPolicy, AuthError, AuthenticatedIdentity, AuthorizationRequest, Authorizer,
+    EntityAction, EntityScope, OperationKind, PermissionCatalog, Principal, PrincipalKind,
+    ScopeDecision, ScopePolicy, ScopedAuthorizer, is_protected,
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
@@ -46,6 +48,17 @@ struct Inner {
     state: RwLock<PolicyState>,
     context: Mutex<Option<Arc<MykoServerContext>>>,
     watcher_started: AtomicBool,
+    access: Mutex<AccessMemo>,
+    superadmin_email: RwLock<Option<crate::AdminEmail>>,
+}
+/// Compiled access per caller, valid for one policy revision. Under
+/// `TokenScopes` two sessions of one principal can hold different tokens,
+/// so the token's scopes are part of the key. Email rules read the verified
+/// email, which can differ between two tokens of one principal too.
+#[derive(Default)]
+struct AccessMemo {
+    revision: u64,
+    by_principal: HashMap<(Principal, Vec<String>, Option<String>), Arc<Access>>,
 }
 #[derive(Default)]
 struct PolicyState {
@@ -61,7 +74,7 @@ fn runtimes() -> &'static Mutex<Vec<AttachedRuntime>> {
 
 pub struct PermissionEdit {
     pub expected_revision: u64,
-    pub changes: Vec<PermissionChange>,
+    pub changes: Vec<engine::Change>,
     pub reason: String,
 }
 impl Permissions {
@@ -88,7 +101,7 @@ impl Permissions {
             return Ok(false);
         };
         engine::validate(&snapshot.document, true)?;
-        if !engine::has_administrator(&snapshot.document) {
+        if engine::locks_out(None, &snapshot.document, self.superadmin_email().is_some()) {
             return Err(PermissionError::LockedOut);
         }
         let source_revision = snapshot.revision;
@@ -113,18 +126,53 @@ impl Permissions {
             state: RwLock::new(PolicyState::default()),
             context: Mutex::new(None),
             watcher_started: AtomicBool::new(false),
+            access: Mutex::new(AccessMemo::default()),
+            superadmin_email: RwLock::new(None),
         }))
     }
-    pub(crate) fn ensure_admin_email(
-        &self,
-        email: &crate::AdminEmail,
-        identity: &AuthenticatedIdentity,
-    ) -> PermissionResult<()> {
-        let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
-        if email.ensure(self.0.storage.as_ref(), identity)? {
-            self.refresh_locked()?;
+
+    /// Make the verified holder of `email` superadmin, as a built-in email
+    /// rule that is never stored. `None` removes it.
+    pub fn set_superadmin_email(&self, email: Option<crate::AdminEmail>) {
+        if let Ok(mut configured) = self.0.superadmin_email.write() {
+            *configured = email;
         }
-        Ok(())
+        if let Ok(mut memo) = self.0.access.lock() {
+            memo.by_principal.clear();
+        }
+    }
+
+    fn superadmin_email(&self) -> Option<crate::AdminEmail> {
+        self.0
+            .superadmin_email
+            .read()
+            .map_or(None, |configured| configured.clone())
+    }
+
+    /// The accepted policy, or an empty one at revision 0 before any exists,
+    /// so a configured superadmin can act on an empty store.
+    fn effective(&self) -> PermissionResult<Arc<PermissionAuthority>> {
+        Ok(self.snapshot()?.unwrap_or_else(|| {
+            Arc::new(PermissionAuthority {
+                id: PermissionAuthorityId::from(AUTHORITY_ID),
+                revision: 0,
+                document: crate::PermissionDocument::default(),
+                change_id: String::new(),
+                actor: PermissionAuditActor::Operator {
+                    identity: String::new(),
+                },
+                reason: String::new(),
+                mode: PermissionChangeMode::Bootstrap,
+            })
+        }))
+    }
+
+    fn policy(&self, snapshot: Arc<PermissionAuthority>) -> SnapshotPolicy {
+        SnapshotPolicy {
+            snapshot,
+            mode: self.0.mode,
+            superadmin: self.superadmin_email(),
+        }
     }
 
     /// Apply persisted grants to permission administration while delegating all
@@ -368,6 +416,11 @@ impl Permissions {
                 &context,
                 document.map_or(&[], |document| &document.overrides),
             );
+            project::<PermissionGrant>(&context, document.map_or(&[], |document| &document.grants));
+            project::<PermissionRoleRule>(
+                &context,
+                document.map_or(&[], |document| &document.role_rules),
+            );
             let authority = context
                 .registry
                 .get_or_create(PermissionAuthority::ENTITY_NAME_STATIC);
@@ -397,15 +450,12 @@ impl Permissions {
         if session.authorize(input).is_err() {
             return false;
         }
-        let Ok(Some(snapshot)) = self.snapshot() else {
+        let Ok(snapshot) = self.effective() else {
             return false;
         };
-        ScopedAuthorizer::new(Arc::new(SnapshotPolicy {
-            snapshot,
-            mode: self.0.mode,
-        }))
-        .authorize(identity, input)
-        .is_ok()
+        ScopedAuthorizer::new(Arc::new(self.policy(snapshot)))
+            .authorize(identity, input)
+            .is_ok()
     }
 
     pub(crate) fn authorize_inspection(
@@ -424,13 +474,10 @@ impl Permissions {
         session
             .authorize(input)
             .map_err(|_| PermissionError::Unauthorized)?;
-        let snapshot = self.snapshot()?.ok_or(PermissionError::Unauthorized)?;
-        ScopedAuthorizer::new(Arc::new(SnapshotPolicy {
-            snapshot: snapshot.clone(),
-            mode: self.0.mode,
-        }))
-        .authorize(identity, input)
-        .map_err(|_| PermissionError::Unauthorized)?;
+        let snapshot = self.effective()?;
+        ScopedAuthorizer::new(Arc::new(self.policy(snapshot.clone())))
+            .authorize(identity, input)
+            .map_err(|_| PermissionError::Unauthorized)?;
         Ok(snapshot)
     }
 
@@ -470,7 +517,8 @@ impl Permissions {
     ) -> PermissionResult<PermissionChangeResult> {
         let _gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
         self.refresh_locked()?;
-        let current = self.snapshot()?.ok_or(PermissionError::Unauthorized)?;
+        let current = self.effective()?;
+        let stored = (current.revision != 0).then_some(current.revision);
         if current.revision != edit.expected_revision {
             return Err(PermissionError::Conflict {
                 expected: Some(edit.expected_revision),
@@ -489,10 +537,7 @@ impl Permissions {
         let session = request.auth.as_ref().ok_or(PermissionError::Unauthorized)?;
         let identity = session.identity().ok_or(PermissionError::Unauthorized)?;
         session.check().map_err(|_| PermissionError::Unauthorized)?;
-        let policy = SnapshotPolicy {
-            snapshot: current.clone(),
-            mode: self.0.mode,
-        };
+        let policy = self.policy(current.clone());
         let authorizer = ScopedAuthorizer::new(Arc::new(policy.clone()));
         let input = AuthorizationRequest::Execute {
             kind: OperationKind::Command,
@@ -512,7 +557,16 @@ impl Permissions {
         let mut document = current.document.clone();
         engine::apply_changes(&mut document, &edit.changes)?;
         engine::validate(&document, true)?;
-        if !engine::has_administrator(&document) {
+        if !engine::superadmin_grants_unchanged(&current.document, &document)
+            && !engine::is_superadmin(&current.document, identity, policy.superadmin.as_ref())
+        {
+            return Err(PermissionError::Unauthorized);
+        }
+        if engine::locks_out(
+            stored.map(|_| &current.document),
+            &document,
+            policy.superadmin.is_some(),
+        ) {
             return Err(PermissionError::LockedOut);
         }
         let next = PermissionAuthority {
@@ -530,11 +584,7 @@ impl Permissions {
             reason: edit.reason,
             mode: PermissionChangeMode::Administration,
         };
-        if let Err(error) = self
-            .0
-            .storage
-            .compare_and_swap(Some(current.revision), &next)
-        {
+        if let Err(error) = self.0.storage.compare_and_swap(stored, &next) {
             self.fail(error.clone());
             return Err(error);
         }
@@ -566,6 +616,7 @@ fn project<T: Eventable>(context: &MykoServerContext, items: &[T]) {
 struct SnapshotPolicy {
     snapshot: Arc<PermissionAuthority>,
     mode: CredentialScopeMode,
+    superadmin: Option<crate::AdminEmail>,
 }
 impl ScopePolicy for SnapshotPolicy {
     fn decision(
@@ -601,7 +652,11 @@ impl ScopePolicy for SnapshotPolicy {
             }
             _ => {}
         }
-        let decision = engine::explicit_decision(&self.snapshot.document, identity, scope);
+        let document = &self.snapshot.document;
+        // A superadmin is allowed everything its token names, so a down-scoped
+        // token stays narrow.
+        let decision =
+            engine::explicit_decision(document, identity, scope, self.superadmin.as_ref());
         if decision == ScopeDecision::Allow
             && matches!(self.mode, CredentialScopeMode::TokenScopes)
             && !identity
@@ -622,25 +677,95 @@ impl ScopePolicy for Permissions {
         scope: EntityScope,
         request: AuthorizationRequest<'_>,
     ) -> ScopeDecision {
-        self.snapshot()
-            .ok()
-            .flatten()
-            .map_or(ScopeDecision::Deny, |snapshot| {
-                SnapshotPolicy {
-                    snapshot,
-                    mode: self.0.mode,
-                }
-                .decision(identity, scope, request)
-            })
+        let decision = self.effective().map_or(ScopeDecision::Deny, |snapshot| {
+            self.policy(snapshot).decision(identity, scope, request)
+        });
+        // Reads of a protected type are open to every signed-in caller: rows
+        // are filtered, so a caller without grants reads an empty result and
+        // losing the last grant reads as deletes, not a refusal. A write needs
+        // a grant somewhere to be attempted, and is checked row by row at commit.
+        // A token-scoped credential still needs the read scope on its token.
+        let admitted = || match scope.action {
+            EntityAction::Read => {
+                is_protected(scope.entity_type)
+                    && match self.0.mode {
+                        CredentialScopeMode::LocalGrants => true,
+                        CredentialScopeMode::TokenScopes => identity
+                            .scopes
+                            .iter()
+                            .any(|candidate| candidate == &scope.to_string()),
+                    }
+            }
+            EntityAction::Write | EntityAction::Delete => {
+                AccessPolicy::access(self, identity).may_attempt(scope)
+            }
+        };
+        if decision == ScopeDecision::Unset && identity.delegation.is_empty() && admitted() {
+            ScopeDecision::Allow
+        } else {
+            decision
+        }
     }
     fn inspects_proposed_events(&self) -> bool {
         false
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        // An anonymous caller holds no role, so it reads no protected row.
+        Some(identity.map_or_else(engine::deny_all, |identity| {
+            AccessPolicy::access(self, identity)
+        }))
     }
     fn revision(&self) -> u64 {
         self.0
             .storage
             .reactive_revision()
             .unwrap_or_else(|| self.0.state.read().map_or(u64::MAX, |state| state.epoch))
+    }
+}
+
+impl AccessPolicy for Permissions {
+    fn access(&self, identity: &AuthenticatedIdentity) -> Arc<Access> {
+        // Delegated credentials get nothing, as in `SnapshotPolicy`.
+        if !identity.delegation.is_empty() {
+            return engine::deny_all();
+        }
+        // Read the revision before the snapshot so a memo entry is never older than its key.
+        let revision = AccessPolicy::revision(self);
+        let Ok(mut memo) = self.0.access.lock() else {
+            return engine::deny_all();
+        };
+        if memo.revision != revision {
+            memo.revision = revision;
+            memo.by_principal.clear();
+        }
+        let mut scopes = match self.0.mode {
+            CredentialScopeMode::LocalGrants => Vec::new(),
+            CredentialScopeMode::TokenScopes => identity.scopes.clone(),
+        };
+        scopes.sort_unstable();
+        scopes.dedup();
+        let key = (
+            identity.principal.clone(),
+            scopes,
+            engine::access_email(identity),
+        );
+        if let Some(access) = memo.by_principal.get(&key) {
+            return access.clone();
+        }
+        let access = match self.effective() {
+            Ok(snapshot) => engine::compile_access(
+                &snapshot.document,
+                identity,
+                self.0.mode,
+                self.superadmin_email().as_ref(),
+            ),
+            Err(_) => return engine::deny_all(),
+        };
+        memo.by_principal.insert(key, access.clone());
+        access
+    }
+    fn revision(&self) -> u64 {
+        ScopePolicy::revision(self)
     }
 }
 
@@ -675,6 +800,10 @@ impl Authorizer for AdministrationAuthorizer {
     fn inspects_proposed_events(&self) -> bool {
         // Permission administration decisions never read the proposed item.
         self.application.inspects_proposed_events()
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        // Application rows follow the application's policy.
+        self.application.row_access(identity)
     }
 }
 

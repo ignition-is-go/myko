@@ -1,0 +1,275 @@
+//! A row-checked write to a partitioned row is atomic with the shared writes
+//! that change the row's ancestry: a check and the write's admission are one
+//! step, so a concurrent move cannot slip between them.
+
+#![allow(clippy::expect_used, clippy::panic)]
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+pub use myko::*;
+use myko::{
+    auth::{
+        Access, AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer,
+        Capability, EntityAction, EntityScope, Principal, PrincipalKind, ResourceRef, RoleKey,
+        SubjectRef, Who,
+    },
+    prelude::{AnyItem, Eventable, MEventType},
+    server::{
+        HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
+        PartitionSchema, ProposedState, RelationshipManager, WriteAuthority,
+        persister::PersisterRouter,
+    },
+    store::StoreRegistry,
+};
+use parking_lot::Mutex;
+use uuid::Uuid;
+
+pub mod project {
+    use myko::prelude::*;
+    #[myko_item(securable)]
+    pub struct PrwProject {
+        pub name: String,
+    }
+}
+pub mod folder {
+    use super::project::{PrwProject, PrwProjectId};
+    use myko::prelude::*;
+    /// Shared. Moving a folder moves every scene in it.
+    #[myko_item]
+    pub struct PrwFolder {
+        #[belongs_to(PrwProject)]
+        pub project_id: PrwProjectId,
+    }
+}
+pub mod room {
+    use myko::prelude::*;
+    /// Shared. Setting a room opens the partition named by its id.
+    #[myko_item]
+    pub struct PrwRoom {}
+}
+pub mod scene {
+    use std::sync::Arc;
+
+    use super::folder::{PrwFolder, PrwFolderId};
+    use myko::prelude::*;
+    /// Partitioned by its room, secured through its shared folder.
+    #[myko_item]
+    pub struct PrwScene {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[belongs_to(PrwFolder)]
+        pub folder_id: PrwFolderId,
+        pub name: String,
+    }
+}
+use folder::PrwFolder;
+use project::PrwProject;
+use room::PrwRoom;
+use scene::PrwScene;
+
+/// Holds alice's scene write between its row check and its admission.
+struct Pause {
+    armed: AtomicBool,
+    checked: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<Option<mpsc::Receiver<()>>>,
+}
+
+static PAUSE: Pause = Pause {
+    armed: AtomicBool::new(false),
+    checked: Mutex::new(None),
+    release: Mutex::new(None),
+};
+
+#[allow(clippy::unnecessary_wraps, reason = "the validator signature")]
+fn pause_after_check(_: &ProposedState<'_>, _: bool) -> Result<(), String> {
+    if PAUSE.armed.swap(false, Ordering::SeqCst) {
+        let checked = PAUSE.checked.lock().take();
+        if let Some(checked) = checked {
+            checked.send(()).expect("test waits for the check");
+        }
+        let release = PAUSE.release.lock().take().expect("release channel");
+        release.recv().expect("test releases the write");
+    }
+    Ok(())
+}
+
+myko::inventory::submit! {
+    MutationValidatorRegistration {
+        validate_reversal_deletes: false,
+        entity_types: &[PrwScene::ENTITY_NAME_STATIC],
+        validate: pause_after_check,
+    }
+}
+
+/// alice edits project `a` and nothing else.
+struct Policy;
+impl Authorizer for Policy {
+    fn authorize(
+        &self,
+        _: &AuthenticatedIdentity,
+        _: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
+        let subject = identity?.principal.subject.clone();
+        let editor = RoleKey("editor".into());
+        let allow = [
+            PrwProject::ENTITY_NAME_STATIC,
+            PrwFolder::ENTITY_NAME_STATIC,
+            PrwScene::ENTITY_NAME_STATIC,
+        ]
+        .into_iter()
+        .flat_map(|entity_type| {
+            [
+                EntityAction::Read,
+                EntityAction::Write,
+                EntityAction::Delete,
+            ]
+            .into_iter()
+            .map(move |action| EntityScope {
+                entity_type,
+                action,
+            })
+        })
+        .collect();
+        Some(Access::compile(
+            Who {
+                principal: subject.clone().into(),
+                roles: Arc::from([editor.clone()]),
+            },
+            [(SubjectRef::Role(editor), Capability::default())],
+            [(
+                ResourceRef {
+                    entity_type: PrwProject::ENTITY_NAME_STATIC,
+                    id: "a".into(),
+                },
+                SubjectRef::Principal(subject.into()),
+                Capability::new(allow),
+            )],
+        ))
+    }
+}
+
+fn alice() -> WriteAuthority {
+    WriteAuthority::Caller(AuthSession::new(
+        AuthenticatedIdentity {
+            user_id: None,
+            principal: Principal {
+                issuer: "test".into(),
+                kind: PrincipalKind::User,
+                subject: "alice".into(),
+            },
+            client_id: None,
+            scopes: vec![],
+            delegation: vec![],
+            claims: serde_json::Value::Null,
+            expires_at: SystemTime::now()
+                .checked_add(Duration::from_secs(300))
+                .expect("expiry"),
+        },
+        Arc::new(Policy),
+    ))
+}
+
+fn root() -> MykoServerContext {
+    MykoServerContext::new(
+        Uuid::new_v4(),
+        Arc::new(StoreRegistry::new()),
+        Arc::new(HandlerRegistry::new()),
+        Arc::new(RelationshipManager::new()),
+        Arc::new(PersisterRouter::default()),
+        Arc::new(myko::search::SearchIndex::new()),
+        MykoServerRuntime {
+            peer_clients: Arc::new(dashmap::DashMap::new()),
+            event_sink: None,
+            history_replay: None,
+        },
+    )
+    .with_partitions(PartitionSchema::new().lifecycle::<PrwRoom>())
+}
+
+fn scene(name: &str) -> Arc<dyn AnyItem> {
+    Arc::new(PrwScene {
+        id: "s".into(),
+        room: "r".into(),
+        folder_id: "f".into(),
+        name: name.into(),
+    })
+}
+
+#[test]
+fn a_shared_move_never_lands_between_a_partitioned_rows_check_and_its_write() {
+    let root = Arc::new(root());
+    for id in ["a", "b"] {
+        root.set(&PrwProject {
+            id: id.into(),
+            name: id.into(),
+        })
+        .expect("project");
+    }
+    root.set(&PrwRoom { id: "r".into() }).expect("room");
+    root.set(&PrwFolder {
+        id: "f".into(),
+        project_id: "a".into(),
+    })
+    .expect("folder in a");
+    root.apply_item_event_batch_as(&alice(), vec![(MEventType::SET, scene("first"))])
+        .expect("alice writes her scene in a");
+    root.settle();
+
+    let (checked_tx, checked) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    *PAUSE.checked.lock() = Some(checked_tx);
+    *PAUSE.release.lock() = Some(release_rx);
+    PAUSE.armed.store(true, Ordering::SeqCst);
+
+    let written = Arc::new(AtomicBool::new(false));
+    let writer = {
+        let root = Arc::clone(&root);
+        let written = Arc::clone(&written);
+        std::thread::spawn(move || {
+            let result =
+                root.apply_item_event_batch_as(&alice(), vec![(MEventType::SET, scene("second"))]);
+            written.store(true, Ordering::SeqCst);
+            result
+        })
+    };
+    checked
+        .recv_timeout(Duration::from_secs(10))
+        .expect("alice's write passed its row check");
+
+    let mover = {
+        let root = Arc::clone(&root);
+        let written = Arc::clone(&written);
+        std::thread::spawn(move || {
+            root.set(&PrwFolder {
+                id: "f".into(),
+                project_id: "b".into(),
+            })
+            .expect("system moves the folder to b");
+            written.load(Ordering::SeqCst)
+        })
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while !mover.is_finished() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    release.send(()).expect("release alice's write");
+
+    writer
+        .join()
+        .expect("writer thread")
+        .expect("alice's write was checked in a");
+    assert!(
+        mover.join().expect("mover thread"),
+        "the move to b waited for alice's checked write, so it never landed in b"
+    );
+}

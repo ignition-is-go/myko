@@ -3,11 +3,12 @@ use super::{PermissionStorage, storage_error, validate_next};
 use crate::{
     PermissionError, PermissionResult,
     model::{
-        AUTHORITY_ID, GetAllPermissionAuthoritys, GetAllPermissionGroups,
+        AUTHORITY_ID, GetAllPermissionAuthoritys, GetAllPermissionGrants, GetAllPermissionGroups,
         GetAllPermissionMemberships, GetAllPermissionOverrides, GetAllPermissionPrincipals,
-        GetAllPermissionRoleBindings, GetAllPermissionRoles, PermissionAuthority,
-        PermissionDocument, PermissionGroup, PermissionMembership, PermissionOverride,
-        PermissionPrincipal, PermissionRole, PermissionRoleBinding,
+        GetAllPermissionRoleBindings, GetAllPermissionRoleRules, GetAllPermissionRoles,
+        PermissionAuthority, PermissionDocument, PermissionGrant, PermissionGroup,
+        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
+        PermissionRoleBinding, PermissionRoleRule,
     },
 };
 use hyphae::{
@@ -32,6 +33,8 @@ struct Queries {
     roles: Rows<PermissionRole>,
     bindings: Rows<PermissionRoleBinding>,
     overrides: Rows<PermissionOverride>,
+    grants: Rows<PermissionGrant>,
+    role_rules: Rows<PermissionRoleRule>,
     snapshot: Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, CellImmutable>,
     _subscriptions: Vec<SubscriptionGuard>,
 }
@@ -49,6 +52,36 @@ fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
         .collect::<Vec<_>>();
     values.sort_by_key(WithId::id);
     values
+}
+
+/// The accepted snapshot for the current entity rows, or none before bootstrap.
+fn accepted(
+    authorities: &[(Arc<str>, Arc<PermissionAuthority>)],
+    document: PermissionDocument,
+) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
+    let Some((_, authority)) = authorities
+        .iter()
+        .find(|(id, _)| id.as_ref() == AUTHORITY_ID)
+    else {
+        if document.principals.is_empty()
+            && document.groups.is_empty()
+            && document.memberships.is_empty()
+            && document.roles.is_empty()
+            && document.bindings.is_empty()
+            && document.overrides.is_empty()
+            && document.grants.is_empty()
+            && document.role_rules.is_empty()
+        {
+            return Ok(None);
+        }
+        return Err(PermissionError::Invalid(
+            "permission entities have no authority record".into(),
+        ));
+    };
+    crate::engine::validate(&document, false)?;
+    let mut authority = authority.as_ref().clone();
+    authority.document = document;
+    Ok(Some(Arc::new(authority)))
 }
 
 impl PermissionStorage for EntityPermissionStorage {
@@ -86,6 +119,8 @@ impl PermissionStorage for EntityPermissionStorage {
         let roles = query!(GetAllPermissionRoles);
         let bindings = query!(GetAllPermissionRoleBindings);
         let overrides = query!(GetAllPermissionOverrides);
+        let grants = query!(GetAllPermissionGrants);
+        let role_rules = query!(GetAllPermissionRoleRules);
         let snapshot = authorities
             .entries()
             .materialize()
@@ -101,10 +136,20 @@ impl PermissionStorage for EntityPermissionStorage {
             .materialize()
             .join(overrides.entries().materialize())
             .materialize()
+            .join(grants.entries().materialize())
+            .materialize()
+            .join(role_rules.entries().materialize())
+            .materialize()
             .map(
                 |(
-                    (((((authorities, principals), groups), memberships), roles), bindings),
-                    overrides,
+                    (
+                        (
+                            (((((authorities, principals), groups), memberships), roles), bindings),
+                            overrides,
+                        ),
+                        grants,
+                    ),
+                    role_rules,
                 )| {
                     let document = PermissionDocument {
                         principals: rows(principals),
@@ -113,28 +158,10 @@ impl PermissionStorage for EntityPermissionStorage {
                         roles: rows(roles),
                         bindings: rows(bindings),
                         overrides: rows(overrides),
+                        grants: rows(grants),
+                        role_rules: rows(role_rules),
                     };
-                    let Some((_, authority)) = authorities
-                        .iter()
-                        .find(|(id, _)| id.as_ref() == AUTHORITY_ID)
-                    else {
-                        if document.principals.is_empty()
-                            && document.groups.is_empty()
-                            && document.memberships.is_empty()
-                            && document.roles.is_empty()
-                            && document.bindings.is_empty()
-                            && document.overrides.is_empty()
-                        {
-                            return Ok(None);
-                        }
-                        return Err(PermissionError::Invalid(
-                            "permission entities have no authority record".into(),
-                        ));
-                    };
-                    crate::engine::validate(&document, false)?;
-                    let mut authority = authority.as_ref().clone();
-                    authority.document = document;
-                    Ok(Some(Arc::new(authority)))
+                    accepted(authorities, document)
                 },
             )
             .materialize();
@@ -148,6 +175,8 @@ impl PermissionStorage for EntityPermissionStorage {
             roles,
             bindings,
             overrides,
+            grants,
+            role_rules,
             snapshot,
             _subscriptions: subscriptions,
         }));
@@ -215,6 +244,8 @@ impl PermissionStorage for EntityPermissionStorage {
         changes!(roles);
         changes!(bindings);
         changes!(overrides);
+        changes!(grants);
+        changes!(role_rules);
         // One normal mutation batch keeps reactive observers on the final state and uses the configured persister.
         queries
             .context

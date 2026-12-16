@@ -254,7 +254,7 @@ pub fn undo_log_matching(
 ) -> Result<UndoLogPage, CommandError> {
     ctx.undo_actor()?;
     let registry = ctx.__server_ctx().registry.clone();
-    registry.transactions.coordinate(true, || {
+    registry.coordinate_exclusive(|| {
         ctx.__server_ctx()
             .flush_history_writes()
             .map_err(|e| failure(ctx, e))?;
@@ -296,7 +296,7 @@ pub fn undo_range_matching(
 ) -> Result<UndoBatchResult, CommandError> {
     let user = ctx.user_id()?.clone();
     let registry = ctx.__server_ctx().registry.clone();
-    registry.transactions.coordinate(true, || {
+    registry.coordinate_exclusive(|| {
         ctx.__server_ctx()
             .flush_history_writes()
             .map_err(|e| failure(ctx, e))?;

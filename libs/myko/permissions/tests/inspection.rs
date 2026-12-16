@@ -191,13 +191,38 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
     assert_eq!(result.status, PermissionInspectionStatus::Denied);
     assert!(result.document.is_none() && result.entities.is_empty());
     let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
-    let principal = accepted.document.principals.first().ok_or("principal")?;
+    let mut auditor = accepted
+        .document
+        .principals
+        .first()
+        .ok_or("principal")?
+        .clone();
+    auditor.id = "auditor".into();
+    auditor.subject = "auditor".into();
+    accepted.document.principals.push(auditor);
+    accepted.document.roles.push(PermissionRole {
+        id: PermissionRoleId::from("auditors"),
+        authority_id: AUTHORITY_ID.into(),
+        name: "Auditors".into(),
+        enabled: true,
+        rules: vec![PermissionRule {
+            scope: "PermissionAuthority:read".into(),
+            effect: PermissionEffect::Allow,
+        }],
+    });
+    accepted.document.bindings.push(PermissionRoleBinding {
+        id: PermissionRoleBindingId::from("auditor-binding"),
+        authority_id: AUTHORITY_ID.into(),
+        role_id: "auditors".into(),
+        grantee: PermissionGrantee::Principal("auditor".into()),
+    });
     accepted.document.overrides.push(PermissionOverride {
         id: PermissionOverrideId::from("deny-role-read"),
         authority_id: AUTHORITY_ID.into(),
-        grantee: PermissionGrantee::Principal(principal.id.clone()),
+        grantee: PermissionGrantee::Principal("auditor".into()),
         rule: PermissionRule {
             scope: "PermissionRole:read".into(),
+            #[allow(deprecated)]
             effect: PermissionEffect::Deny,
         },
     });
@@ -210,9 +235,16 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
         true,
     )?;
     fixture.permissions.refresh()?;
-    let denied = fixture.structure("admin");
-    assert_eq!(denied.status, PermissionInspectionStatus::Denied);
-    assert!(denied.document.is_none() && denied.commands.is_empty());
+    assert_eq!(
+        fixture.structure("admin").status,
+        PermissionInspectionStatus::Ready
+    );
+    // Access is allow-only: the stored Deny override no longer narrows the
+    // inherited read.
+    assert_eq!(
+        fixture.structure("auditor").status,
+        PermissionInspectionStatus::Ready
+    );
     Ok(())
 }
 
@@ -220,13 +252,16 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
 fn local_inspection_explains_the_same_inherited_decision_as_authorization() -> TestResult {
     let fixture = Fixture::new()?;
     let mut accepted = fixture.storage.load()?.ok_or("snapshot")?;
-    let principal_id = accepted
+    let mut writer = accepted
         .document
         .principals
         .first()
         .ok_or("principal")?
-        .id
         .clone();
+    writer.id = "writer".into();
+    writer.subject = "writer".into();
+    let principal_id = writer.id.clone();
+    accepted.document.principals.push(writer);
     accepted.document.roles.push(PermissionRole {
         id: PermissionRoleId::from("project-writer"),
         authority_id: AUTHORITY_ID.into(),
@@ -283,7 +318,7 @@ fn local_inspection_explains_the_same_inherited_decision_as_authorization() -> T
         PermissionCatalog::registered()
             .authorize_scope(scope, |scope| myko_auth::ScopePolicy::decision(
                 fixture.permissions.as_ref(),
-                &Fixture::identity("admin"),
+                &Fixture::identity("writer"),
                 scope,
                 AuthorizationRequest::ClientEvent {
                     entity_type: "ForeignPermissionCamera",
@@ -582,7 +617,7 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
     assert!(inspection.get().scopes.iter().all(|scope| !scope.allowed));
     let current = fixture.storage.load()?.ok_or("missing policy")?;
     let mut document = current.document;
-    let role_id = document.roles.first().ok_or("missing role")?.id.clone();
+    let role_id = PermissionRoleId::from(myko_permissions::SUPERADMIN_ROLE_ID);
     document.bindings.push(PermissionRoleBinding {
         id: "live-binding".into(),
         authority_id: AUTHORITY_ID.into(),

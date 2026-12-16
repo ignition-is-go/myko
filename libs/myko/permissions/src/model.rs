@@ -2,6 +2,13 @@
 
 pub const AUTHORITY_ID: &str = "permissions";
 
+/// The built-in role whose holders pass every operation and row check.
+///
+/// It exists implicitly, like `@everyone`: no role record may use this id, so it
+/// cannot be renamed, disabled, deleted, or given rules. Only a holder may bind
+/// or unbind it, directly or through a [`PermissionRoleRule`].
+pub const SUPERADMIN_ROLE_ID: &str = "superadmin";
+
 #[myko::myko_subtype(derive(Copy, Eq, Ord, PartialOrd, Hash))]
 pub enum PermissionPrincipalKind {
     User,
@@ -12,6 +19,8 @@ pub enum PermissionPrincipalKind {
 #[myko::myko_subtype(derive(Copy, Eq, Ord, PartialOrd, Hash))]
 pub enum PermissionEffect {
     Allow,
+    /// Access is the union of allows; nothing denies.
+    #[deprecated(note = "access is allow-only; a Deny rule or override has no effect")]
     Deny,
 }
 
@@ -40,6 +49,7 @@ pub enum PermissionGrantee {
     Group(PermissionGroupId),
 }
 
+#[allow(deprecated)]
 #[myko::myko_subtype(derive(Default))]
 pub struct PermissionDocument {
     pub principals: Vec<PermissionPrincipal>,
@@ -48,6 +58,12 @@ pub struct PermissionDocument {
     pub roles: Vec<PermissionRole>,
     pub bindings: Vec<PermissionRoleBinding>,
     pub overrides: Vec<PermissionOverride>,
+    /// Absent in documents written before row-level grants existed.
+    #[serde(default)]
+    pub grants: Vec<PermissionGrant>,
+    /// Absent in documents written before email-to-role rules existed.
+    #[serde(default)]
+    pub role_rules: Vec<PermissionRoleRule>,
 }
 
 mod authority {
@@ -83,10 +99,12 @@ mod principal {
 }
 pub use principal::*;
 
+#[allow(deprecated)]
 mod group {
     use super::{PermissionAuthority, PermissionAuthorityId};
     use myko::prelude::*;
 
+    #[deprecated(note = "roles are the only grouping; bind roles to principals instead")]
     #[myko::myko_item]
     pub struct PermissionGroup {
         #[belongs_to(PermissionAuthority)]
@@ -97,12 +115,14 @@ mod group {
 }
 pub use group::*;
 
+#[allow(deprecated)]
 mod membership {
     use super::{
         PermissionAuthority, PermissionAuthorityId, PermissionGroupId, PermissionPrincipalId,
     };
     use myko::prelude::*;
 
+    #[deprecated(note = "roles are the only grouping; bind roles to principals instead")]
     #[myko::myko_item]
     pub struct PermissionMembership {
         #[belongs_to(PermissionAuthority)]
@@ -156,6 +176,70 @@ mod permission_override {
 }
 pub use permission_override::*;
 
+/// A securable row a grant is attached to, as stored.
+#[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
+pub struct PermissionResource {
+    pub entity_type: String,
+    pub id: String,
+}
+
+#[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
+pub enum PermissionGrantSubject {
+    Role(PermissionRoleId),
+    Principal(PermissionPrincipalId),
+}
+
+mod grant {
+    use super::{
+        PermissionAuthority, PermissionAuthorityId, PermissionGrantSubject, PermissionResource,
+    };
+    use myko::prelude::*;
+
+    /// Scopes allowed to one subject on one securable row and every row
+    /// beneath it. At most one per (resource, subject).
+    #[myko::myko_item]
+    pub struct PermissionGrant {
+        #[belongs_to(PermissionAuthority)]
+        pub authority_id: PermissionAuthorityId,
+        pub resource: PermissionResource,
+        pub subject: PermissionGrantSubject,
+        pub allow: Vec<String>,
+    }
+}
+pub use grant::*;
+
+/// Which verified emails a [`PermissionRoleRule`] matches. Domains compare
+/// without regard to ASCII case; local parts compare exactly.
+#[myko::myko_subtype(derive(Eq, Ord, PartialOrd, Hash))]
+pub enum PermissionEmailMatch {
+    /// One address, such as `ada@example.com`.
+    Exact(String),
+    /// Every address at one domain, such as `example.com`. Subdomains are not included.
+    Domain(String),
+    /// A glob over the whole address: `*` matches any run of characters and
+    /// `?` one character, as in `*@vendor.com`.
+    Pattern(String),
+}
+
+mod role_rule {
+    use super::{
+        PermissionAuthority, PermissionAuthorityId, PermissionEmailMatch, PermissionRoleId,
+    };
+    use myko::prelude::*;
+
+    /// Grants a role to every caller whose token carries a verified email
+    /// that `email` matches.
+    #[myko::myko_item]
+    pub struct PermissionRoleRule {
+        #[belongs_to(PermissionAuthority)]
+        pub authority_id: PermissionAuthorityId,
+        pub role_id: PermissionRoleId,
+        pub email: PermissionEmailMatch,
+    }
+}
+pub use role_rule::*;
+
+#[allow(deprecated)]
 #[myko::myko_subtype]
 pub enum PermissionChange {
     UpsertPrincipal(PermissionPrincipal),
@@ -170,6 +254,22 @@ pub enum PermissionChange {
     DeleteRoleBinding(PermissionRoleBindingId),
     UpsertOverride(PermissionOverride),
     DeleteOverride(PermissionOverrideId),
+}
+
+/// One edit to row-level grants. Kept apart from [`PermissionChange`],
+/// whose variants existing matches name exhaustively.
+#[myko::myko_subtype]
+pub enum PermissionGrantChange {
+    Upsert(PermissionGrant),
+    Delete(PermissionGrantId),
+}
+
+/// One edit to email-to-role rules, kept apart from [`PermissionChange`] for
+/// the same reason as [`PermissionGrantChange`].
+#[myko::myko_subtype]
+pub enum PermissionRoleRuleChange {
+    Upsert(PermissionRoleRule),
+    Delete(PermissionRoleRuleId),
 }
 
 #[myko::myko_subtype(derive(Eq))]
