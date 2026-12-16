@@ -35,6 +35,8 @@ use std::{
 
 mod host_grants;
 pub use host_grants::{HostGrantSubject, HostGrantUser};
+#[cfg(test)]
+mod tests;
 
 /// Select explicitly whether OAuth scopes constrain the local role grants.
 #[derive(Clone, Copy, Debug)]
@@ -55,13 +57,18 @@ struct Inner {
     access: Mutex<AccessMemo>,
     superadmin_email: RwLock<Option<crate::AdminEmail>>,
 }
-/// Compiled access per caller, valid for one policy revision. Under
+/// Compiled access per caller, valid for one accepted policy. Under
 /// `TokenScopes` two sessions of one principal can hold different tokens,
 /// so the token's scopes are part of the key. Email rules read the verified
 /// email, which can differ between two tokens of one principal too.
 #[derive(Default)]
 struct AccessMemo {
-    revision: u64,
+    /// The policy every entry was compiled from. Entries follow the policy
+    /// itself rather than the revision: observers of the policy cell are told
+    /// in no fixed order, so one of them can read access before the revision
+    /// moves, and an entry kept under the old revision would then answer with
+    /// the old grants.
+    policy: Option<Arc<PermissionAuthority>>,
     by_principal: HashMap<(Principal, Vec<String>, Option<String>), Arc<Access>>,
 }
 #[derive(Default)]
@@ -770,13 +777,15 @@ impl AccessPolicy for Permissions {
         if !identity.delegation.is_empty() {
             return engine::deny_all();
         }
-        // Read the revision before the snapshot so a memo entry is never older than its key.
-        let revision = AccessPolicy::revision(self);
+        let Ok(policy) = self.snapshot() else {
+            return engine::deny_all();
+        };
         let Ok(mut memo) = self.0.access.lock() else {
             return engine::deny_all();
         };
-        if memo.revision != revision {
-            memo.revision = revision;
+        // The memo holds its policy, so that address is not reused while it is compared.
+        if memo.policy.as_ref().map(Arc::as_ptr) != policy.as_ref().map(Arc::as_ptr) {
+            memo.policy.clone_from(&policy);
             memo.by_principal.clear();
         }
         let mut scopes = match self.0.mode {
@@ -793,15 +802,19 @@ impl AccessPolicy for Permissions {
         if let Some(access) = memo.by_principal.get(&key) {
             return access.clone();
         }
-        let access = match self.effective() {
-            Ok(snapshot) => engine::compile_access(
-                &snapshot.document,
+        let compile = |document: &crate::PermissionDocument| {
+            engine::compile_access(
+                document,
                 identity,
                 self.0.mode,
                 self.superadmin_email().as_ref(),
-            ),
-            Err(_) => return engine::deny_all(),
+            )
         };
+        // No policy yet compiles as an empty one, as `effective` reads it.
+        let access = policy.as_ref().map_or_else(
+            || compile(&crate::PermissionDocument::default()),
+            |policy| compile(&policy.document),
+        );
         memo.by_principal.insert(key, access.clone());
         access
     }

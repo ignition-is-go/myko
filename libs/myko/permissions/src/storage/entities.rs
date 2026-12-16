@@ -107,16 +107,10 @@ impl PermissionStorage for EntityPermissionStorage {
             context.host_id,
             "permissions",
         ));
-        let mut subscriptions = Vec::new();
         macro_rules! query {
-            ($query:ident) => {{
-                let rows = context.query_map_by_str($query {}, request.clone());
-                let revision = self.revision.clone();
-                subscriptions.push(rows.subscribe_diffs(move |_| {
-                    revision.fetch_add(1, Ordering::AcqRel);
-                }));
-                rows
-            }};
+            ($query:ident) => {
+                context.query_map_by_str($query {}, request.clone())
+            };
         }
         let authorities = query!(GetAllPermissionAuthoritys);
         let principals = query!(GetAllPermissionPrincipals);
@@ -171,7 +165,15 @@ impl PermissionStorage for EntityPermissionStorage {
                 },
             )
             .materialize();
-        subscriptions.push(snapshot.subscribe(|_| {}));
+        // The revision moves only once `snapshot` holds the changed policy. A
+        // caller that reads the new revision and then the policy must read the
+        // new policy, or it keeps the old answer under the new revision until
+        // the next change. The row maps' diffs arrive before the joined policy
+        // is rebuilt, so they cannot move it.
+        let revision = self.revision.clone();
+        let subscriptions = vec![snapshot.subscribe(move |_| {
+            revision.fetch_add(1, Ordering::AcqRel);
+        })];
         *queries = Some(Arc::new(Queries {
             context,
             _authorities: authorities,
