@@ -14,7 +14,8 @@ use myko::{
     prelude::Eventable,
     server::{
         HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
-        RelationshipManager, persister::PersisterRouter,
+        PersistError, RelationshipManager,
+        persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
     wire::{MEvent, MEventType},
@@ -57,9 +58,54 @@ pub mod note {
     }
 }
 
+pub mod authority {
+    use myko::prelude::*;
+
+    /// Shared. Parent of grants.
+    #[myko_item]
+    pub struct LlAuthority {}
+}
+
+pub mod grant {
+    use myko::prelude::*;
+
+    use super::authority::{LlAuthority, LlAuthorityId};
+
+    /// Shared. Startup deletes a grant whose authority is missing.
+    #[myko_item]
+    pub struct LlGrant {
+        #[belongs_to(LlAuthority)]
+        pub authority_id: LlAuthorityId,
+    }
+}
+
+use authority::LlAuthority;
+use grant::LlGrant;
 use note::LlNote;
 use row::LlRow;
 use space::LlSpace;
+
+/// A persister that keeps every event it is given, in order.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<MEvent>>>);
+
+impl Persister for Log {
+    fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        self.0.lock().push(event);
+        Ok(())
+    }
+}
+
+impl Log {
+    fn deletes(&self) -> Vec<MEvent> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| event.change_type == MEventType::DEL)
+            .cloned()
+            .collect()
+    }
+}
 
 fn context(host: Uuid) -> MykoServerContext {
     MykoServerContext::new(
@@ -89,6 +135,13 @@ fn event(item: &impl Eventable) -> MEvent {
     MEvent::from_item(item, MEventType::SET, "log")
 }
 
+/// `item` as the host `host` wrote it to the log.
+fn written_by(item: &impl Eventable, host: Uuid) -> MEvent {
+    let mut logged = event(item);
+    logged.source_id = Some(host.to_string().into());
+    logged
+}
+
 fn note(index: usize) -> LlNote {
     LlNote {
         id: format!("note-{index}").into(),
@@ -111,25 +164,145 @@ fn store_len(ctx: &MykoServerContext, entity_type: &str) -> usize {
 #[test]
 fn with_no_partitions_every_row_lands_in_root_across_batches() {
     let _serial = SERIAL.lock();
-    let host = Uuid::new_v4();
-    let ctx = context(host);
+    let ctx = context(Uuid::new_v4());
     let mut load = ctx.load_log();
     let rows = 512 * 2 + 3;
     for index in 0..rows {
-        let logged = event(&note(index));
-        load.push(&logged);
-        let mut own = logged;
-        own.source_id = Some(host.to_string().into());
-        load.push(&own);
+        load.push(&event(&note(index)));
     }
     let summary = load.finish().expect("load");
     assert_eq!(
         summary.loaded, rows,
         "every row is loaded, the tail batch too"
     );
-    assert_eq!(summary.own, rows, "this host's own rows are skipped");
     assert!(summary.held.is_empty() && summary.unreadable.is_empty());
     assert_eq!(store_len(&ctx, LlNote::ENTITY_NAME_STATIC), rows);
+}
+
+/// A host restarted under the host id it ran with before holds none of the
+/// rows its earlier run wrote, so loading the log brings them back like any
+/// other host's rows.
+#[test]
+fn a_restart_under_the_same_host_id_loads_the_rows_its_earlier_run_wrote() {
+    let _serial = SERIAL.lock();
+    let host = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    for ctx in [context(host), partitioned(host)] {
+        let mut load = ctx.load_log();
+        load.push(&written_by(&note(1), host));
+        load.push(&written_by(&note(2), other));
+        load.push(&written_by(&LlSpace { id: "a".into() }, host));
+        load.push(&written_by(&row("a", "r-a"), host));
+        let summary = load.finish().expect("load");
+        assert_eq!(summary.own, 0, "{summary}");
+        assert_eq!(summary.loaded, 4, "{summary}");
+        let notes = ctx.registry.get_or_create(LlNote::ENTITY_NAME_STATIC);
+        assert!(notes.get_value(&Arc::from("note-1")).is_some());
+        assert!(notes.get_value(&Arc::from("note-2")).is_some());
+        let rows_at = ctx
+            .partition(&PartitionKey::new("a"))
+            .unwrap_or_else(|| ctx.clone());
+        rows_at.domain().flush();
+        assert_eq!(store_len(&rows_at, LlRow::ENTITY_NAME_STATIC), 1);
+    }
+}
+
+/// A row this host wrote after it started is newer in its store than any
+/// copy of the row the log held when the load read it, so that copy is
+/// skipped.
+#[test]
+fn a_row_this_host_already_holds_keeps_the_copy_it_holds() {
+    let _serial = SERIAL.lock();
+    let host = Uuid::new_v4();
+    for ctx in [context(host), partitioned(host)] {
+        ctx.set(&LlNote {
+            id: "note-5".into(),
+            value: 50,
+        })
+        .expect("note");
+        ctx.set(&LlSpace { id: "a".into() }).expect("space");
+        let rows_at = ctx
+            .partition(&PartitionKey::new("a"))
+            .unwrap_or_else(|| ctx.clone());
+        rows_at
+            .set(&LlRow {
+                id: "r-a".into(),
+                space: "a".into(),
+                value: 2,
+            })
+            .expect("row");
+        rows_at.domain().flush();
+
+        let mut load = ctx.load_log();
+        load.push(&written_by(&note(5), host));
+        load.push(&written_by(&row("a", "r-a"), host));
+        let summary = load.finish().expect("load");
+        assert_eq!(summary.own, 2, "{summary}");
+        assert_eq!(summary.loaded, 0, "{summary}");
+
+        let note = ctx
+            .registry
+            .get_or_create(LlNote::ENTITY_NAME_STATIC)
+            .get_value(&Arc::from("note-5"))
+            .expect("note held");
+        let note = note.as_any().downcast_ref::<LlNote>().expect("a note");
+        assert_eq!(note.value, 50);
+        rows_at.domain().flush();
+        let row = rows_at
+            .registry
+            .get_or_create(LlRow::ENTITY_NAME_STATIC)
+            .get_value(&Arc::from("r-a"))
+            .expect("row held");
+        let row = row.as_any().downcast_ref::<LlRow>().expect("a row");
+        assert_eq!(row.value, 2);
+    }
+}
+
+/// Startup removes a row whose parent is missing. A host restarted under its
+/// earlier host id must find the parents its earlier run wrote, or it writes
+/// deletes for other hosts' rows into the shared log.
+#[test]
+fn a_restart_under_the_same_host_id_deletes_no_row_another_host_wrote() {
+    let _serial = SERIAL.lock();
+    let host = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let log = Log::default();
+    let mut persisters = PersisterRouter::default();
+    persisters.set_default(Some(Arc::new(log.clone())));
+    let relations = Arc::new(RelationshipManager::new());
+    let ctx = MykoServerContext::new(
+        host,
+        Arc::new(StoreRegistry::new()),
+        Arc::new(HandlerRegistry::new()),
+        Arc::clone(&relations),
+        Arc::new(persisters),
+        Arc::new(myko::search::SearchIndex::new()),
+        MykoServerRuntime {
+            peer_clients: Arc::new(dashmap::DashMap::new()),
+            event_sink: None,
+            history_replay: None,
+        },
+    );
+    let mut load = ctx.load_log();
+    load.push(&written_by(&LlAuthority { id: "auth".into() }, host));
+    load.push(&written_by(
+        &LlGrant {
+            id: "g1".into(),
+            authority_id: "auth".into(),
+        },
+        other,
+    ));
+    load.finish().expect("load");
+
+    relations.establish_relations(&ctx).expect("relations");
+
+    assert!(log.deletes().is_empty(), "{:?}", log.deletes());
+    assert!(
+        ctx.registry
+            .get_or_create(LlGrant::ENTITY_NAME_STATIC)
+            .get_value(&Arc::from("g1"))
+            .is_some()
+    );
 }
 
 #[test]
