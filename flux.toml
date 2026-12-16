@@ -79,15 +79,21 @@ include_dev_dependencies = true
 cascade = "all"
 autoapply = "inherit"
 depends_on = ["build"]
-cargo = 'bun "$(git rev-parse --show-toplevel)/scripts/publish-package.ts" cargo'
+# Flux's cargo plugin skips a crate version crates.io already has and waits out
+# its per-account rate limit, so a release that stopped part way can run again.
+# The npm publish runs in a shell string, which no plugin reads, so the task
+# names npm's refusal of a version it already has.
+done_when = ['You cannot publish over the previously published versions']
+cargo = ["cargo", "publish", "--locked"]
 bun = """cp package.json package.json.bak \
   && bun "$(git rev-parse --show-toplevel)/scripts/apply-publish-config.ts" \
-  && bun "$(git rev-parse --show-toplevel)/scripts/publish-package.ts" npm; status=$?; mv package.json.bak package.json; exit $status"""
+  && npm publish --provenance=false --access public; status=$?; mv package.json.bak package.json; exit $status"""
 # `--provenance=false`: npm rejects provenance from self-hosted runners (E422),
 # and the old `; mv` made that failure the exit status of `mv`, so every npm
 # publish since the runner move silently failed while the workflow stayed green
 # (@myko/core sat at 6.5.4 through v6.5.12). Trusted publishing still
 # authenticates the job. Same fix as marshal#111.
+# The npm dist-tag comes from `npm_config_tag`, which the Publish workflow sets.
 
 [tasks.check-telemetry]
 root = ["cargo", "clippy", "-p", "myko-telemetry", "--all-targets", "--", "-D", "warnings"]
@@ -237,7 +243,7 @@ root = ["cargo", "check", "--jobs", "4", "--target-dir", "target/agent", "-p", "
 root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko", "--lib", "identity::tests"]
 
 [tasks.test-publish]
-root = ["bun", "test", "scripts/publish-package.test.ts"]
+root = ["bun", "test", "scripts/publish-order.test.ts"]
 
 [tasks.test-history-feed]
 root = ["sh", "scripts/test-postgres-history.sh", "postgres::history_feed::tests"]
