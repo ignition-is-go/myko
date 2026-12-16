@@ -27,6 +27,13 @@ a correctness check inside the scenario fails: a row not delivered, a
 sequence gap, a value out of its writer's order, a wrong value, a cascade
 that is not exact, a live cache entry left behind. Timings are not asserted.
 
+Under subscription churn the tick is checked twice, because hyphae merges
+overlapping writes to one value (last write wins):
+
+- With writers taking turns (`gate=1`), every row of every tick must arrive.
+- With writers overlapping, a tick may be merged into the next one, but each
+  subscription must end on the last value written.
+
 One gap on this branch is recorded in the tests, not hidden:
 
 - `a_multi_type_mutation_is_never_seen_in_part` is `#[ignore]`. A three-way
