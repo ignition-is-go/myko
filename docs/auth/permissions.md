@@ -36,14 +36,17 @@ Entity-backed authorization reads a materialized reactive value built from norma
 queries over permission principals, groups, memberships, roles, bindings, email rules and
 overrides. Edits use the server's normal mixed mutation batch, so the same
 persister, event log, replay and subscription machinery apply. There is no polling
-thread or separately loaded policy snapshot on this path. Local revision checks
-serialize administration; multi-server write concurrency follows Myko's ordinary
-semantics and is not strengthened by this package.
+thread or separately loaded policy snapshot on this path. Revision checks
+serialize administration, across hosts too when they share a PostgreSQL log (see
+[Commands](#commands)). Other writes between servers follow Myko's ordinary
+semantics.
 
 For an existing standalone policy, call `permissions.import_from(&legacy_storage)`
 after attaching and before accepting connections. It imports grants only into an
 empty authority, preserves entity IDs and assignments, and leaves the source
-untouched. Once entity state exists, the old store is never consulted. File and
+untouched. Of two hosts that import into one shared PostgreSQL log at once, one
+writes its policy; the other's call returns `false` and it reads that policy from
+the log. Once entity state exists, the old store is never consulted. File and
 memory storage adapters remain available for standalone/operator workflows and
 legacy consumers; they are not needed by an entity-backed application.
 
@@ -267,6 +270,13 @@ Each command requires its generated entity write or delete grant. Batch edits
 require authority write and delete, plus every affected entity grant. All edits
 are checked again against the latest policy, even for in-process command calls.
 The app does not maintain a second command-to-scope list.
+
+When hosts share a Postgres log, an edit is inserted there only if the log's
+newest authority row still has `expected_revision`, and the command answers
+after the insert commits. Of two hosts editing at one revision, one succeeds and
+the other gets a revision conflict; it retries once it has read the new
+revision. A grant has one id per row and subject, so editors on different hosts
+that add a grant for the same pair edit one grant.
 
 Direct client SET/DEL events and generated deletion commands cannot mutate
 permission entities, even for superadmins. Use the protected commands.

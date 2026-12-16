@@ -16,7 +16,10 @@ use hyphae::{
     Watchable,
 };
 use myko::{
-    common::with_id::WithId, item::AnyItem, request::RequestContext, server::MykoServerContext,
+    common::with_id::WithId,
+    item::{AnyItem, Eventable},
+    request::RequestContext,
+    server::{CheckedPersistError, MykoServerContext, RevisionGuard},
 };
 use std::sync::{
     Arc, Mutex,
@@ -253,10 +256,25 @@ impl PermissionStorage for EntityPermissionStorage {
         changes!(overrides);
         changes!(grants);
         changes!(role_rules);
-        // One normal mutation batch keeps reactive observers on the final state and uses the configured persister.
+        // One mutation batch keeps reactive observers on the final state. It is written to the
+        // shared log first, and only if the authority row there still has `expected`, so two
+        // hosts editing at one revision cannot both succeed, and success means committed.
         queries
             .context
-            .replace_batch_any(upserts, deletes)
-            .map_err(storage_error)
+            .replace_batch_any_checked(
+                upserts,
+                deletes,
+                &RevisionGuard {
+                    entity_type: PermissionAuthority::ENTITY_NAME_STATIC.into(),
+                    item_id: AUTHORITY_ID.into(),
+                    expected,
+                },
+            )
+            .map_err(|error| match error {
+                CheckedPersistError::Conflict { actual } => {
+                    PermissionError::Conflict { expected, actual }
+                }
+                CheckedPersistError::Failed(error) => storage_error(error),
+            })
     }
 }

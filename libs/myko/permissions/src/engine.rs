@@ -17,10 +17,11 @@ use crate::{
     model::{
         AUTHORITY_ID, PermissionAuthority, PermissionAuthorityId, PermissionChange,
         PermissionDocument, PermissionEffect, PermissionEmailMatch, PermissionGrant,
-        PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionGroup,
-        PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionPrincipalId,
-        PermissionPrincipalKind, PermissionRole, PermissionRoleBinding, PermissionRoleRule,
-        PermissionRoleRuleChange, PermissionRule, SUPERADMIN_ROLE_ID, derived_principal_id,
+        PermissionGrantChange, PermissionGrantId, PermissionGrantSubject, PermissionGrantee,
+        PermissionGroup, PermissionMembership, PermissionOverride, PermissionPrincipal,
+        PermissionPrincipalId, PermissionPrincipalKind, PermissionRole, PermissionRoleBinding,
+        PermissionRoleRule, PermissionRoleRuleChange, PermissionRule, SUPERADMIN_ROLE_ID,
+        derived_principal_id,
     },
 };
 
@@ -513,6 +514,21 @@ fn upsert<T: WithId + Clone>(rows: &mut Vec<T>, value: &T) {
     }
 }
 
+/// The id `grant` is stored under: the grant its subject already has on its
+/// row, whatever id the edit names, else the edited grant's own id if it
+/// exists, else the id every host derives for the pair. Edits that add a
+/// grant for one pair therefore meet in one row.
+fn grant_id(grants: &[PermissionGrant], grant: &PermissionGrant) -> PermissionGrantId {
+    grants
+        .iter()
+        .find(|row| row.resource == grant.resource && row.subject == grant.subject)
+        .or_else(|| grants.iter().find(|row| row.id == grant.id))
+        .map_or_else(
+            || PermissionGrant::id_for(&grant.resource, &grant.subject),
+            |row| row.id.clone(),
+        )
+}
+
 fn remove<T: WithId>(rows: &mut Vec<T>, id: &str) {
     rows.retain(|row| row.id().as_ref() != id);
 }
@@ -554,7 +570,9 @@ pub fn apply_changes(
         let change = match change {
             Change::Permission(change) => change,
             Change::Grant(PermissionGrantChange::Upsert(value)) => {
-                upsert(&mut document.grants, value);
+                let mut value = value.clone();
+                value.id = grant_id(&document.grants, &value);
+                upsert(&mut document.grants, &value);
                 continue;
             }
             Change::Grant(PermissionGrantChange::Delete(id)) => {

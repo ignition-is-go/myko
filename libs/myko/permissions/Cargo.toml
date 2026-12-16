@@ -41,6 +41,10 @@ path = "src/bin/myko-permissions.rs"
 required-features = ["server"]
 
 [[test]]
+name = "shared_log"
+required-features = ["server"]
+
+[[test]]
 name = "administration"
 required-features = ["server"]
 

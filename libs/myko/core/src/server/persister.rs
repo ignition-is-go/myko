@@ -163,6 +163,28 @@ impl PersistHealth {
     }
 }
 
+/// A precondition on a shared log: the newest event of one item must carry
+/// this `revision` for the write guarded by it to land.
+///
+/// `expected` is `None` when the item must have no event yet, or when its
+/// newest event is a delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevisionGuard {
+    pub entity_type: Arc<str>,
+    pub item_id: Arc<str>,
+    pub expected: Option<u64>,
+}
+
+/// Why a [`Persister::persist_checked`] write did not land.
+#[derive(Clone, Debug)]
+pub enum CheckedPersistError {
+    /// Another writer's newer event is in the log. `actual` is the revision
+    /// of the item's newest event there, or `None` if it has none.
+    Conflict { actual: Option<u64> },
+    /// The log could not be written.
+    Failed(PersistError),
+}
+
 /// Trait for persisting events to a durable store.
 pub trait Persister: Send + Sync + 'static {
     /// Persist a single event.
@@ -229,6 +251,36 @@ pub trait Persister: Send + Sync + 'static {
     /// Returns an error when durable acknowledgement is unavailable or fails.
     fn flush(&self) -> Result<(), String> {
         Err("durable persistence acknowledgement is unsupported".into())
+    }
+
+    /// Write `records` together, durably, only if `guard` still holds in the
+    /// shared log, and return once they are committed.
+    ///
+    /// A backend with a log other hosts also write must check the guard and
+    /// insert in one atomic step. The default has no such log, so nothing
+    /// can have raced it: it queues the records and returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CheckedPersistError::Conflict`] when the guard no longer
+    /// holds, and nothing is written.
+    fn persist_checked(
+        &self,
+        records: Vec<super::EventRecord>,
+        _guard: &RevisionGuard,
+    ) -> Result<(), CheckedPersistError> {
+        for record in records {
+            self.persist_record(record)
+                .map_err(CheckedPersistError::Failed)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the host later reads back, as logged events, the rows it
+    /// writes here. The host then tracks its own unseen rows so a row written
+    /// out of order by another host cannot leave the two hosts disagreeing.
+    fn tails_own_rows(&self) -> bool {
+        false
     }
 
     /// Whether events written here survive a restart. Hosts use it to refuse

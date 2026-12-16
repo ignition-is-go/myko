@@ -224,7 +224,8 @@ impl Host {
 
     /// Bootstrap this host's empty authority the way a host does at first
     /// start: its operator bootstraps a journal, which the host imports.
-    pub fn bootstrap_owner(&self) -> TestResult {
+    /// `false` when the log already held a policy, so nothing was imported.
+    pub fn bootstrap_owner(&self) -> TestResult<bool> {
         let journal = MemoryPermissionStorage::new();
         bootstrap(
             &journal,
@@ -237,8 +238,7 @@ impl Host {
             "deployment-admin",
             "first administrator",
         )?;
-        assert!(self.permissions.import_from(&journal)?);
-        Ok(())
+        Ok(self.permissions.import_from(&journal)?)
     }
 
     /// The one principal this host binds to superadmin.
