@@ -1374,6 +1374,7 @@ impl MykoClient {
         transport: &Arc<dyn SocketTransport>,
         options: MykoClientOptions,
     ) -> Self {
+        crate::item::assert_unique_items();
         let protocol = Arc::new(AtomicU8::new(MykoProtocol::JSON.into()));
         let last_message = Cell::new(None);
         let ping_ms = Cell::new(None);

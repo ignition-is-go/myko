@@ -383,6 +383,11 @@ pub fn myko_non_hash_cache_key(_attr: TokenStream, input: TokenStream) -> TokenS
 
 /// Marks a struct as a Myko entity, generating queries, reports, commands, and supporting types.
 ///
+/// Entity names are unqualified wire identifiers. Define each once per linked
+/// application, including transitive dependencies. Share a type by importing
+/// or re-exporting it. Duplicate definitions can fail at final link, and
+/// the client and server also validate registrations at startup.
+///
 /// # Struct Modifications
 ///
 /// Adds two required fields automatically:

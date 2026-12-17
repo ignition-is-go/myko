@@ -19,7 +19,7 @@ use crate::core::capability::{RegistryScoped, Replaying};
 // the store registry); their imports are gated alongside them below.
 use crate::{
     common::to_value::ToValue,
-    item::{AnyItem, ItemRegistration, lookup_item_registration},
+    item::{AnyItem, lookup_item_registration, validate_item_registrations},
     query::{ReadAccess, readable_row},
     relationship::{Relation, iter_relations},
     request::RequestCacheScope,
@@ -223,6 +223,7 @@ pub fn export_tree_checked(
     read: &ReadAccess,
     required_types: &[&str],
 ) -> anyhow::Result<Vec<ExportedEntity>> {
+    validate_item_registrations()?;
     let adjacency = build_adjacency_map();
     let mut reachable = HashSet::new();
     let mut pending = vec![root_type];
@@ -240,16 +241,6 @@ pub fn export_tree_checked(
                 pending.extend(children.iter().map(|child| child.child_type));
             }
         }
-    }
-    // The wire format has only a type name. Two parsers for that name
-    // make restoration depend on link order, even for an empty store.
-    let mut registered = HashSet::new();
-    for registration in inventory::iter::<ItemRegistration> {
-        let name = registration.entity_type;
-        ensure!(
-            !reachable.contains(name) || registered.insert(name),
-            "ambiguous tree type {name}"
-        );
     }
     for name in required_types {
         ensure!(

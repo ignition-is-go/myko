@@ -328,3 +328,6 @@ root = ["cargo", "clippy", "--jobs", "4", "--target-dir", "target/agent", "-p", 
 
 [tasks.test-partition-server]
 root = ["cargo", "test", "--jobs", "4", "--target-dir", "target/agent", "-p", "myko-server", "--lib", "partition_tests", "--", "--test-threads=1"]
+
+[tasks.test-entity-name-link]
+root = ["sh", "scripts/test-entity-name-link.sh"]
