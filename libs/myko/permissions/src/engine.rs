@@ -665,7 +665,7 @@ struct Caller<'a> {
     /// The principal's id, or for an unrecorded caller a key no id can equal.
     key: Arc<str>,
     /// Role ids held through a binding, an email rule, or the configured
-    /// superadmin email, plus `@everyone`. Enabled state is not yet applied.
+    /// superadmin email, plus `@anonymous` and `@everyone`. Enabled state is not yet applied.
     roles: BTreeSet<&'a str>,
 }
 
@@ -697,7 +697,7 @@ fn caller<'a>(
     let email = (identity.principal.kind == PrincipalKind::User)
         .then(|| verified_email(&identity.claims))
         .flatten();
-    let mut roles = BTreeSet::from([RoleKey::EVERYONE]);
+    let mut roles = BTreeSet::from([RoleKey::ANONYMOUS, RoleKey::EVERYONE]);
     if let Some(principal) = principal {
         let grantee = PermissionGrantee::Principal(principal.id.clone());
         roles.extend(
@@ -752,7 +752,7 @@ pub fn access_email(identity: &AuthenticatedIdentity) -> Option<String> {
         .flatten()
 }
 
-/// One caller's row access: the union of the allows of `@everyone` and of
+/// One caller's row access: the union of the allows of `@anonymous`, `@everyone` and of
 /// the enabled roles bound to the principal or granted by a matching email
 /// rule, the principal's own allow overrides, and every row grant naming one
 /// of those roles or the principal. Deny rules have no effect.
@@ -798,6 +798,40 @@ pub fn compile_access(
         };
     }
     compile_caller(document, &caller, token)
+}
+
+/// Anonymous sessions have no principal, bindings, email rules or token.
+/// Filter before compiling because `Access::compile` implicitly includes @everyone.
+pub fn anonymous_access(document: &PermissionDocument) -> Arc<Access> {
+    let Some(role) = document
+        .roles
+        .iter()
+        .find(|role| role.enabled && role.id.as_ref() == RoleKey::ANONYMOUS)
+    else {
+        return deny_all();
+    };
+    let catalog = PermissionCatalog::registered();
+    let key = RoleKey(Arc::from(RoleKey::ANONYMOUS));
+    let subject = SubjectRef::Role(key.clone());
+    let rules = role
+        .rules
+        .iter()
+        .filter(|rule| rule.effect == PermissionEffect::Allow)
+        .map(|rule| rule.scope.as_str());
+    let grants = document.grants.iter().filter_map(|grant| {
+        if !matches!(&grant.subject, PermissionGrantSubject::Role(id) if id == &role.id) {
+            return None;
+        }
+        grant_capability(catalog, None, grant, subject.clone())
+    });
+    Access::compile(
+        Who {
+            principal: Arc::from(""),
+            roles: Arc::from([key]),
+        },
+        [(subject.clone(), capability(catalog, None, rules))],
+        grants,
+    )
 }
 
 pub fn deny_all() -> Arc<Access> {
@@ -852,23 +886,11 @@ fn compile_caller(
     ));
     let mut grants = Vec::new();
     for grant in &document.grants {
-        // A type no catalog entry names cannot be asked about, so dropping it is exact.
-        let Some(resource) = catalog.entity_scope(&grant.resource.entity_type, EntityAction::Read)
-        else {
-            continue;
-        };
         let subject = match &grant.subject {
             PermissionGrantSubject::Role(id) => SubjectRef::Role(RoleKey(Arc::from(id.as_ref()))),
             PermissionGrantSubject::Principal(id) => SubjectRef::Principal(Arc::from(id.as_ref())),
         };
-        grants.push((
-            ResourceRef {
-                entity_type: resource.entity_type,
-                id: Arc::from(grant.resource.id.as_str()),
-            },
-            subject,
-            capability(catalog, token, grant.allow.iter().map(String::as_str)),
-        ));
+        grants.extend(grant_capability(catalog, token, grant, subject));
     }
     Access::compile(
         Who {
@@ -878,6 +900,23 @@ fn compile_caller(
         root,
         grants,
     )
+}
+
+fn grant_capability(
+    catalog: &PermissionCatalog,
+    token: Option<&[String]>,
+    grant: &PermissionGrant,
+    subject: SubjectRef,
+) -> Option<(ResourceRef, SubjectRef, Capability)> {
+    let resource = catalog.entity_scope(&grant.resource.entity_type, EntityAction::Read)?;
+    Some((
+        ResourceRef {
+            entity_type: resource.entity_type,
+            id: Arc::from(grant.resource.id.as_str()),
+        },
+        subject,
+        capability(catalog, token, grant.allow.iter().map(String::as_str)),
+    ))
 }
 
 /// Unknown scopes are dropped: no request can name them.

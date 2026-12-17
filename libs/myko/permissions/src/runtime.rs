@@ -69,7 +69,18 @@ struct AccessMemo {
     /// moves, and an entry kept under the old revision would then answer with
     /// the old grants.
     policy: Option<Arc<PermissionAuthority>>,
+    anonymous: Option<Arc<Access>>,
     by_principal: HashMap<(Principal, Vec<String>, Option<String>), Arc<Access>>,
+}
+impl AccessMemo {
+    fn refresh(&mut self, policy: Option<&Arc<PermissionAuthority>>) {
+        // The memo holds its policy, so that address is not reused while it is compared.
+        if self.policy.as_ref().map(Arc::as_ptr) != policy.map(Arc::as_ptr) {
+            self.policy = policy.cloned();
+            self.by_principal.clear();
+            self.anonymous = None;
+        }
+    }
 }
 #[derive(Default)]
 struct PolicyState {
@@ -758,10 +769,25 @@ impl ScopePolicy for Permissions {
         false
     }
     fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
-        // An anonymous caller holds no role, so it reads no protected row.
-        Some(identity.map_or_else(engine::deny_all, |identity| {
-            AccessPolicy::access(self, identity)
-        }))
+        if let Some(identity) = identity {
+            return Some(AccessPolicy::access(self, identity));
+        }
+        // A missing credential cannot supply any required token scopes.
+        if matches!(self.0.mode, CredentialScopeMode::TokenScopes) {
+            return Some(engine::deny_all());
+        }
+        let Ok(Some(policy)) = self.snapshot() else {
+            return Some(engine::deny_all());
+        };
+        let Ok(mut memo) = self.0.access.lock() else {
+            return Some(engine::deny_all());
+        };
+        memo.refresh(Some(&policy));
+        Some(
+            memo.anonymous
+                .get_or_insert_with(|| engine::anonymous_access(&policy.document))
+                .clone(),
+        )
     }
     fn revision(&self) -> u64 {
         self.0
@@ -783,11 +809,7 @@ impl AccessPolicy for Permissions {
         let Ok(mut memo) = self.0.access.lock() else {
             return engine::deny_all();
         };
-        // The memo holds its policy, so that address is not reused while it is compared.
-        if memo.policy.as_ref().map(Arc::as_ptr) != policy.as_ref().map(Arc::as_ptr) {
-            memo.policy.clone_from(&policy);
-            memo.by_principal.clear();
-        }
+        memo.refresh(policy.as_ref());
         let mut scopes = match self.0.mode {
             CredentialScopeMode::LocalGrants => Vec::new(),
             CredentialScopeMode::TokenScopes => identity.scopes.clone(),

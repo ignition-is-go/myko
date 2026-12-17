@@ -39,7 +39,10 @@ impl Authorizer for AuthenticatedAccess {
 pub struct RoleKey(pub Arc<str>);
 
 impl RoleKey {
-    /// The built-in role every caller holds without it being listed in [`Who::roles`].
+    /// The broadest audience, including callers without an identity.
+    pub const ANONYMOUS: &'static str = "@anonymous";
+
+    /// The built-in role implicit for signed-in callers in [`Access::compile`].
     pub const EVERYONE: &'static str = "@everyone";
 
     #[must_use]
