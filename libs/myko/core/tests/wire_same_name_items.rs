@@ -49,3 +49,24 @@ fn wire_serialization_uses_the_concrete_item_when_names_collide() -> anyhow::Res
     }
     Ok(())
 }
+
+#[test]
+fn tree_export_refuses_ambiguous_restore_types() -> anyhow::Result<()> {
+    let registry = myko::store::StoreRegistry::new();
+    let entity = media::SameNameStream {
+        id: "media".into(),
+        encoder: "h264".into(),
+    };
+    registry
+        .get_or_create("SameNameStream")
+        .insert("media".into(), Arc::new(entity));
+    let result = myko::report::export_tree::export_tree_checked(
+        "SameNameStream",
+        "media",
+        &registry,
+        &myko::query::ReadAccess::Unrestricted,
+        &[],
+    );
+    anyhow::ensure!(result.is_err_and(|e| e.to_string().contains("ambiguous tree type")));
+    Ok(())
+}

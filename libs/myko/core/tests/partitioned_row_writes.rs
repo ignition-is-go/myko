@@ -179,7 +179,7 @@ fn alice() -> WriteAuthority {
     ))
 }
 
-fn root() -> MykoServerContext {
+fn unpartitioned() -> MykoServerContext {
     MykoServerContext::new(
         Uuid::new_v4(),
         Arc::new(StoreRegistry::new()),
@@ -193,7 +193,10 @@ fn root() -> MykoServerContext {
             history_replay: None,
         },
     )
-    .with_partitions(PartitionSchema::new().lifecycle::<PrwRoom>())
+}
+
+fn root() -> MykoServerContext {
+    unpartitioned().with_partitions(PartitionSchema::new().lifecycle::<PrwRoom>())
 }
 
 fn scene(name: &str) -> Arc<dyn AnyItem> {
@@ -272,4 +275,90 @@ fn a_shared_move_never_lands_between_a_partitioned_rows_check_and_its_write() {
         mover.join().expect("mover thread"),
         "the move to b waited for alice's checked write, so it never landed in b"
     );
+}
+
+#[test]
+fn exports_check_the_caller_and_refuse_a_root_only_view_of_partition_data() {
+    use myko::{
+        hyphae::{Gettable, Materialize},
+        report::{ExportEntityTree, ReportContext, ReportHandler},
+        request::{RequestCacheScope, RequestContext},
+    };
+    let server = Arc::new(root());
+    for id in ["a", "b"] {
+        server
+            .set(&PrwProject {
+                id: id.into(),
+                name: id.into(),
+            })
+            .expect("project");
+    }
+    let WriteAuthority::Caller(session) = alice() else {
+        panic!("external authority")
+    };
+    let request = RequestContext::from_client("export".into(), "client".into(), server.host_id)
+        .with_auth(Some(session));
+    let context = ReportContext::new(Arc::new(request), server);
+    let export = |id: &str| ExportEntityTree {
+        root_type: PrwProject::ENTITY_NAME_STATIC.into(),
+        root_id: id.into(),
+        as_of: None,
+    };
+    assert_eq!(
+        ExportEntityTree::request_cache_scope(),
+        RequestCacheScope::PerClient
+    );
+    let refused = export("a")
+        .try_export(&context, &[])
+        .expect_err("partition data unavailable");
+    assert!(
+        refused.to_string().contains("requires a partition"),
+        "{refused}"
+    );
+
+    let plain = Arc::new(unpartitioned());
+    for id in ["a", "b"] {
+        plain
+            .set(&PrwProject {
+                id: id.into(),
+                name: id.into(),
+            })
+            .expect("project");
+    }
+    plain
+        .set(&PrwFolder {
+            id: "f".into(),
+            project_id: "a".into(),
+        })
+        .expect("folder");
+    let context = ReportContext::new(context.req, plain.clone());
+    assert_eq!(
+        export("a")
+            .try_export(&context, &[])
+            .expect("readable tree")
+            .len(),
+        2
+    );
+    let error = |id: &str| {
+        export(id)
+            .try_export(&context, &[])
+            .expect_err("unavailable")
+            .to_string()
+    };
+    assert_eq!(error("b"), error("absent"));
+    let denied = export("b").compute(context).materialize().get();
+    assert!(denied.entities.is_empty());
+    let internal = ReportContext::new(plain.new_server_transaction(), plain);
+    assert_eq!(
+        export("b")
+            .try_export(&internal, &[])
+            .expect("internal")
+            .len(),
+        1
+    );
+    let historical = ExportEntityTree {
+        as_of: Some("2024-01-01T00:00:00Z".into()),
+        ..export("a")
+    };
+    assert!(historical.try_export(&internal, &[]).is_err());
 }
