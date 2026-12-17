@@ -605,3 +605,54 @@ fn token_scopes_grant_no_more_than_the_operation_policy() -> TestResult {
     assert!(granted > 0);
     Ok(())
 }
+
+#[test]
+fn anonymous_grant_is_additive_and_revocable_without_exposing_everyone() -> TestResult {
+    let f = fixture(true)?;
+    let read = source(EntityAction::Read);
+    let write = source(EntityAction::Write);
+    let guest = || {
+        f.permissions
+            .row_access(None)
+            .ok_or("missing anonymous policy")
+    };
+    apply(
+        &f,
+        vec![
+            role(RoleKey::ANONYMOUS, &[]),
+            role(RoleKey::EVERYONE, &[write.to_string()]),
+        ],
+    )?;
+    let public = grant(
+        project("a"),
+        PermissionGrantSubject::Role(RoleKey::ANONYMOUS.into()),
+        &[read.to_string()],
+    );
+    let PermissionGrantChange::Upsert(row) = &public else {
+        return Err("expected an upsert".into());
+    };
+    let id = PermissionGrant::id_for(&row.resource, &row.subject);
+    assert!(!guest()?.allows(read, &under(&["a"])));
+    apply_grants(
+        &f,
+        vec![
+            public,
+            grant(
+                project("b"),
+                PermissionGrantSubject::Role(RoleKey::EVERYONE.into()),
+                &[read.to_string()],
+            ),
+        ],
+    )?;
+    let access_before = guest()?;
+    assert!(access_before.allows(read, &under(&["a"])));
+    assert!(!access_before.allows(write, &under(&["a"])));
+    assert!(!access_before.allows(read, &under(&["b"])));
+    let signed = access(&f, "alice")?;
+    assert!(signed.allows(read, &under(&["a"])));
+    assert!(signed.allows(read, &under(&["b"])));
+    apply_grants(&f, vec![PermissionGrantChange::Delete(id)])?;
+    assert!(!guest()?.allows(read, &under(&["a"])));
+    assert!(!access(&f, "alice")?.allows(read, &under(&["a"])));
+    Ok(())
+}
