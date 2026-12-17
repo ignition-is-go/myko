@@ -306,6 +306,13 @@ impl StoreRegistry {
             .clone()
     }
 
+    /// An absent store for this type cannot be interpreted as an empty table.
+    pub(crate) fn requires_partition(&self, entity_type: &str) -> bool {
+        self.partitioned
+            .get()
+            .is_some_and(|check| check(entity_type))
+    }
+
     /// Get an entity store if it exists.
     #[must_use]
     pub fn get(&self, entity_type: &str) -> Option<Arc<EntityStore>> {

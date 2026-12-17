@@ -90,7 +90,12 @@ pub struct HandlerRegistry {
 
 impl HandlerRegistry {
     /// Create a new handler registry by collecting all registrations from inventory.
+    ///
+    /// # Panics
+    /// Panics on duplicate wire entity names. Use [`crate::item::validate_item_registrations`]
+    /// to diagnose a misconfigured binary before construction.
     pub fn new() -> Self {
+        crate::item::assert_unique_items();
         let mut item_parsers = AMap::default();
         let mut item_bytes_parsers = AMap::default();
         let mut item_buffer_policies = AMap::default();

@@ -98,6 +98,8 @@ jobs:
         run: cargo flux run test
         env:
           RUST_TEST_THREADS: "1"
+      - name: Reject duplicate Myko entity names at link time
+        run: cargo flux run test-entity-name-link
       - name: Test PostgreSQL history persistence
         run: cargo flux run test-postgres-provenance
       - name: Test authenticated transaction undo

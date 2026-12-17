@@ -863,6 +863,14 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
         #partial_eq_impl
         #post_deserialize
         #krate::register_typegen_type!(#id_type_ident, #name);
+        const _: () = {
+            // Reserve the wire name at final link. The marker is an immutable
+            // byte, never addressed or read. Runtime validation also covers
+            // discarded sections and registrations from older macros.
+            #[used]
+            #[unsafe(export_name = concat!("__myko_entity_", #name_str))]
+            static ENTITY_NAME_MARKER: u8 = 0;
+        };
         #krate::submit! { #item_registration }
         #[cfg(not(target_arch = "wasm32"))]
         #krate::submit! { #krate::auth::EntityScopeRegistration { entity_type: #name_str } }

@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::{Context, ensure};
 use chrono::Utc;
 use hyphae::{Cell, Definite, Materialize};
 use myko_macros::{myko_report, myko_report_output};
@@ -18,7 +19,10 @@ use crate::core::capability::{RegistryScoped, Replaying};
 // the store registry); their imports are gated alongside them below.
 use crate::{
     common::to_value::ToValue,
+    item::{AnyItem, lookup_item_registration, validate_item_registrations},
+    query::{ReadAccess, readable_row},
     relationship::{Relation, iter_relations},
+    request::RequestCacheScope,
     store::StoreRegistry,
 };
 
@@ -61,7 +65,9 @@ pub struct EntityTreeExport {
 /// Performs a BFS walk over the relationship graph, collecting every
 /// reachable descendant. Respects `exclude_from_tree` on `BelongsTo`
 /// relations and follows `EnsureFor` on a single-axis basis to prevent
-/// Cartesian explosion.
+/// Cartesian explosion. The v1 wire format returns zero rows on failure,
+/// including refusal of any reachable row. A valid export includes its root.
+/// Use [`ExportEntityTree::try_export`] for diagnostics and required types.
 #[myko_report(EntityTreeExport)]
 pub struct ExportEntityTree {
     /// Entity type of the root (e.g., "Project").
@@ -181,7 +187,8 @@ pub fn build_adjacency_map() -> HashMap<&'static str, Vec<ChildRelation>> {
 
 /// Walk the entity tree via BFS starting from `(root_type, root_id)`.
 ///
-/// Returns all reachable entities (including the root) as `ExportedEntity` values.
+/// Best-effort, unfiltered traversal for trusted callers. Missing rows are
+/// skipped. Use [`export_tree_checked`] for an importable snapshot.
 #[must_use]
 pub fn walk_tree<S>(
     root_type: &str,
@@ -192,6 +199,92 @@ pub fn walk_tree<S>(
 where
     S: std::hash::BuildHasher,
 {
+    traverse(root_type, root_id, registry, adjacency, None).unwrap_or_default()
+}
+
+/// Export the locally registered ownership tree, including the root.
+///
+/// `required_types` lets the application declare the expected domain types
+/// independently of this binary's inventory. A type must have a registered
+/// ownership path from the root even when it has no rows. An empty list
+/// checks the local graph only. This cannot discover unknown remote schemas
+/// or infer references from arbitrary string fields. For point-in-time
+/// consistency, pass an immutable replay registry. A live walk can overlap
+/// concurrent writes.
+///
+/// # Errors
+/// Rejects a missing domain, partition-only data at the root, unavailable
+/// rows and rows that cannot round-trip through their registered codec.
+/// Keep diagnostics server-side. Never return partial rows on failure.
+pub fn export_tree_checked(
+    root_type: &str,
+    root_id: &str,
+    registry: &StoreRegistry,
+    read: &ReadAccess,
+    required_types: &[&str],
+) -> anyhow::Result<Vec<ExportedEntity>> {
+    validate_item_registrations()?;
+    let adjacency = build_adjacency_map();
+    let mut reachable = HashSet::new();
+    let mut pending = vec![root_type];
+    while let Some(name) = pending.pop() {
+        if reachable.insert(name) {
+            ensure!(
+                lookup_item_registration(name).is_some(),
+                "unregistered tree type {name}"
+            );
+            ensure!(
+                !registry.requires_partition(name),
+                "tree type {name} requires a partition"
+            );
+            if let Some(children) = adjacency.get(name) {
+                pending.extend(children.iter().map(|child| child.child_type));
+            }
+        }
+    }
+    for name in required_types {
+        ensure!(
+            reachable.contains(name),
+            "no export path from {root_type} to {name}"
+        );
+    }
+    traverse(root_type, root_id, registry, &adjacency, Some(read))
+}
+
+fn checked_data(
+    entity: &dyn AnyItem,
+    name: &str,
+    id: &str,
+    registry: &StoreRegistry,
+    read: &ReadAccess,
+) -> anyhow::Result<Value> {
+    ensure!(
+        entity.entity_type() == name && entity.id().as_ref() == id,
+        "tree row identity mismatch for {name}"
+    );
+    ensure!(readable_row(entity, read, registry), "tree row unavailable");
+    let registration = lookup_item_registration(name).context("missing tree codec")?;
+    let value = serde_json::to_value(entity).with_context(|| format!("cannot serialize {name}"))?;
+    ensure!(
+        value.get("id").and_then(Value::as_str) == Some(id),
+        "missing or invalid exported {name} ID"
+    );
+    let restored =
+        (registration.parse)(value.clone()).with_context(|| format!("cannot restore {name}"))?;
+    ensure!(
+        entity.equals(restored.as_ref()),
+        "lossy tree export for {name}"
+    );
+    Ok(value)
+}
+
+fn traverse<S: std::hash::BuildHasher>(
+    root_type: &str,
+    root_id: &str,
+    registry: &StoreRegistry,
+    adjacency: &HashMap<&'static str, Vec<ChildRelation>, S>,
+    read: Option<&ReadAccess>,
+) -> anyhow::Result<Vec<ExportedEntity>> {
     let mut result = Vec::new();
     let mut visited: HashSet<(Arc<str>, Arc<str>)> = HashSet::new();
     let mut queue: VecDeque<(Arc<str>, Arc<str>)> = VecDeque::new();
@@ -206,18 +299,22 @@ where
     visited.insert((root_type, root_id));
 
     while let Some((entity_type, entity_id)) = queue.pop_front() {
-        // Fetch entity from store
-        let Some(store) = registry.get(&entity_type) else {
+        let Some(entity) = registry
+            .get(&entity_type)
+            .and_then(|store| store.get_value(&entity_id))
+        else {
+            ensure!(read.is_none(), "tree row unavailable");
             continue;
         };
-        let Some(entity) = store.get_value(&entity_id) else {
-            continue;
+        let data = match read {
+            Some(access) => {
+                checked_data(entity.as_ref(), &entity_type, &entity_id, registry, access)?
+            }
+            None => entity.to_value(),
         };
-
-        // Serialize entity
         result.push(ExportedEntity {
             entity_type: entity_type.clone(),
-            data: entity.to_value(),
+            data,
         });
 
         // Find children via adjacency map
@@ -252,7 +349,12 @@ where
                 }
                 ChildKind::OwnsMany { extract_ids } => {
                     // Extract child IDs directly from the parent entity
-                    if let Some(ids) = extract_ids(entity.as_any()) {
+                    let ids = extract_ids(entity.as_any());
+                    ensure!(
+                        read.is_none() || ids.is_some(),
+                        "invalid ownership extractor for {entity_type}"
+                    );
+                    if let Some(ids) = ids {
                         for child_id in ids {
                             let key = (Arc::<str>::from(child_rel.child_type), child_id);
                             if visited.insert(key.clone()) {
@@ -265,7 +367,7 @@ where
         }
     }
 
-    result
+    Ok(result)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -277,42 +379,20 @@ where
 impl crate::report::ReportHandler for ExportEntityTree {
     type Output = EntityTreeExport;
 
+    fn request_cache_scope() -> RequestCacheScope {
+        RequestCacheScope::PerClient
+    }
+
     fn compute(
         &self,
         ctx: crate::report::ReportContext,
     ) -> impl Materialize<Arc<Self::Output>, Definite> {
-        let registry = if let Some(as_of) = &self.as_of {
-            match ctx.replay_store(as_of) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("[ExportEntityTree] replay_store FAILED: as_of={as_of} err={err}");
-                    return Cell::new(Arc::new(EntityTreeExport {
-                        version: 1,
-                        root_type: self.root_type.clone(),
-                        root_id: self.root_id.clone(),
-                        exported_at: Utc::now().to_rfc3339(),
-                        entities: vec![],
-                    }))
-                    .lock();
-                }
-            }
-        } else {
-            ctx.__registry().clone()
-        };
-
-        eprintln!(
-            "[ExportEntityTree] registry has {} entity types, walking root_type={} root_id={}",
-            registry.entity_types().len(),
-            self.root_type,
-            self.root_id,
-        );
-        let adjacency = build_adjacency_map();
-        let entities = walk_tree(&self.root_type, &self.root_id, &registry, &adjacency);
-        eprintln!(
-            "[ExportEntityTree] walk_tree found {} entities",
-            entities.len()
-        );
-
+        // The v1 report has no error field. An empty tree is the only failure
+        // sentinel: a successful export always contains at least its root.
+        let entities = self.try_export(&ctx, &[]).unwrap_or_else(|error| {
+            tracing::warn!(%error, "entity tree export refused");
+            Vec::new()
+        });
         Cell::new(Arc::new(EntityTreeExport {
             version: 1,
             root_type: self.root_type.clone(),
@@ -321,5 +401,29 @@ impl crate::report::ReportHandler for ExportEntityTree {
             entities,
         }))
         .lock()
+    }
+}
+
+impl ExportEntityTree {
+    /// Run an export with caller permissions and explicit domain requirements.
+    ///
+    /// # Errors
+    /// Returns replay errors and [`export_tree_checked`] failures.
+    pub fn try_export(
+        &self,
+        ctx: &crate::report::ReportContext,
+        required_types: &[&str],
+    ) -> anyhow::Result<Vec<ExportedEntity>> {
+        let registry = match &self.as_of {
+            Some(until) => ctx.replay_store(until).map_err(anyhow::Error::msg)?,
+            None => ctx.__registry().clone(),
+        };
+        export_tree_checked(
+            &self.root_type,
+            &self.root_id,
+            &registry,
+            &ctx.req.read_access(),
+            required_types,
+        )
     }
 }
