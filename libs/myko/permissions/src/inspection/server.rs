@@ -86,6 +86,8 @@ impl ReportHandler for GetPermissionStructure {
                         .into_iter()
                         .map(|entity_type| PermissionEntityDescription {
                             entity_type: entity_type.into(),
+                            securable: myko::relationship::ancestry::AccessTree::registered()
+                                .is_securable(entity_type),
                             parents: catalog
                                 .parents(entity_type)
                                 .iter()
@@ -286,3 +288,5 @@ fn inspected_identity(principal: &PermissionPrincipal) -> (AuthenticatedIdentity
     };
     (identity, email)
 }
+
+mod resources;

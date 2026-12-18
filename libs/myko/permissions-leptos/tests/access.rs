@@ -17,6 +17,7 @@ fn project() -> PermissionResource {
 
 fn entity(entity_type: &str, parents: &[&str]) -> PermissionEntityDescription {
     PermissionEntityDescription {
+        securable: false,
         entity_type: entity_type.into(),
         parents: parents.iter().map(|parent| (*parent).into()).collect(),
         scopes: ["read", "write"]

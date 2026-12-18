@@ -42,6 +42,7 @@ fn structure() -> PermissionStructure {
         entities: hierarchy()
             .into_iter()
             .map(|row| PermissionEntityDescription {
+                securable: false,
                 entity_type: row.entity_type,
                 parents: row.parents,
                 scopes: [row.read, row.write, row.delete]

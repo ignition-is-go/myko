@@ -15,6 +15,7 @@ fn fixture() -> PermissionStructure {
         message: String::new(),
         revision: Some(7),
         entities: vec![PermissionEntityDescription {
+            securable: false,
             entity_type: "ForeignCamera".into(),
             parents: vec!["ForeignProject".into(), "ForeignCamera".into()],
             scopes: vec![

@@ -28,7 +28,7 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 mod application {
     #[allow(clippy::wildcard_imports)]
     use myko::prelude::*;
-    #[myko::myko_item]
+    #[myko::myko_item(securable)]
     pub struct ForeignPermissionProject {
         pub name: String,
     }
@@ -830,5 +830,60 @@ fn inspection_applies_email_rules_to_the_verified_email() -> TestResult {
         output.scopes.iter().any(|entry| entry.allowed),
         "the bootstrap role reaches the user through its email rule"
     );
+    Ok(())
+}
+
+#[test]
+fn only_explicit_securable_types_offer_readable_grant_targets() -> TestResult {
+    use myko_permissions::GetPermissionResources;
+    let fixture = Fixture::new()?;
+    let structure = fixture.structure("admin");
+    let project = "ForeignPermissionProject";
+    let child = "ForeignPermissionCamera";
+    assert!(
+        structure
+            .entities
+            .iter()
+            .any(|e| e.entity_type == project && e.securable)
+    );
+    assert!(
+        structure
+            .entities
+            .iter()
+            .any(|e| e.entity_type == child && !e.securable)
+    );
+    let lookup = |entity: &str, subject: &str| {
+        GetPermissionResources {
+            entity_type: entity.to_owned(),
+            search: "Studio".into(),
+        }
+        .compute(fixture.report(subject))
+        .materialize()
+    };
+    let live = lookup(project, "admin");
+    assert!(live.get().rows.is_empty());
+    let store = fixture.context.registry.get_or_create(project);
+    store.insert(
+        "abc".into(),
+        Arc::new(application::ForeignPermissionProject {
+            id: "abc".into(),
+            name: "Main studio".into(),
+        }),
+    );
+    fixture.context.settle();
+    assert_eq!(live.get().status, PermissionInspectionStatus::Ready);
+    assert_eq!(live.get().rows.len(), 1);
+    assert_eq!(live.get().rows[0].label, "Main studio");
+    for entity in [child, "Unknown"] {
+        let result = lookup(entity, "admin").get();
+        assert_eq!(result.status, PermissionInspectionStatus::Unsupported);
+        assert!(result.rows.is_empty());
+    }
+    let denied = lookup(project, "unknown").get();
+    assert_eq!(denied.status, PermissionInspectionStatus::Denied);
+    assert!(denied.rows.is_empty());
+    store.remove(&Arc::from("abc"));
+    fixture.context.settle();
+    assert!(live.get().rows.is_empty());
     Ok(())
 }
