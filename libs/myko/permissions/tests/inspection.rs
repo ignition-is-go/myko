@@ -540,6 +540,21 @@ fn edit_capabilities_intersect_custom_authorizer_and_current_local_grants() -> T
     Ok(())
 }
 
+// The shared scheduler may still be propagating a change in another test thread.
+async fn wait_for_report(fixture: &Fixture, ready: impl Fn() -> bool + Send + Sync) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            fixture.context.settle();
+            if ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 async fn refresh_to(fixture: &Fixture, revision: u64) -> TestResult {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -633,7 +648,11 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
         false,
     )?;
     refresh_to(&fixture, assigned.revision).await?;
-    assert_eq!(structure.get().revision, Some(assigned.revision));
+    wait_for_report(&fixture, || {
+        structure.get().revision == Some(assigned.revision)
+            && inspection.get().revision == Some(assigned.revision)
+    })
+    .await?;
     assert!(structure.get().document.as_ref().is_some_and(|document| {
         document
             .bindings
@@ -661,8 +680,11 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
         false,
     )?;
     refresh_to(&fixture, removed.revision).await?;
-    assert_eq!(structure.get().revision, Some(removed.revision));
-    assert_eq!(inspection.get().revision, Some(removed.revision));
+    wait_for_report(&fixture, || {
+        structure.get().revision == Some(removed.revision)
+            && inspection.get().revision == Some(removed.revision)
+    })
+    .await?;
     assert!(inspection.get().scopes.iter().all(|scope| !scope.allowed));
     session.check()?;
     Ok(())
@@ -833,8 +855,8 @@ fn inspection_applies_email_rules_to_the_verified_email() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn only_explicit_securable_types_offer_readable_grant_targets() -> TestResult {
+#[tokio::test]
+async fn only_explicit_securable_types_offer_readable_grant_targets() -> TestResult {
     use myko_permissions::GetPermissionResources;
     let fixture = Fixture::new()?;
     let structure = fixture.structure("admin");
@@ -870,10 +892,13 @@ fn only_explicit_securable_types_offer_readable_grant_targets() -> TestResult {
             name: "Main studio".into(),
         }),
     );
-    fixture.context.settle();
+    wait_for_report(&fixture, || live.get().rows.len() == 1).await?;
     assert_eq!(live.get().status, PermissionInspectionStatus::Ready);
     assert_eq!(live.get().rows.len(), 1);
-    assert_eq!(live.get().rows[0].label, "Main studio");
+    assert_eq!(
+        live.get().rows.first().map(|row| row.label.as_str()),
+        Some("Main studio")
+    );
     for entity in [child, "Unknown"] {
         let result = lookup(entity, "admin").get();
         assert_eq!(result.status, PermissionInspectionStatus::Unsupported);
@@ -883,7 +908,7 @@ fn only_explicit_securable_types_offer_readable_grant_targets() -> TestResult {
     assert_eq!(denied.status, PermissionInspectionStatus::Denied);
     assert!(denied.rows.is_empty());
     store.remove(&Arc::from("abc"));
-    fixture.context.settle();
+    wait_for_report(&fixture, || live.get().rows.is_empty()).await?;
     assert!(live.get().rows.is_empty());
     Ok(())
 }
