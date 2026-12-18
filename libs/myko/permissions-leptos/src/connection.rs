@@ -190,25 +190,6 @@ pub fn use_permissions() -> PermissionConnection {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{PermissionMutationState, completed};
-    use leptos::prelude::*;
-    use std::sync::atomic::AtomicU64;
-
-    #[test]
-    fn late_completion_cannot_replace_newer_state_or_write_to_a_disposed_owner() {
-        let owner = Owner::new();
-        let mutation = owner.with(|| RwSignal::new(PermissionMutationState::Pending));
-        let epoch = AtomicU64::new(2);
-        completed(mutation, &epoch, 1, Err("old request".into()));
-        assert_eq!(mutation.get_untracked(), PermissionMutationState::Pending);
-        owner.cleanup();
-        completed(mutation, &epoch, 2, Err("late request".into()));
-        assert!(mutation.try_get_untracked().is_none());
-    }
-}
-
 /// Search the current server for readable grant targets. Drop stale responses
 /// while switching type or changing the search.
 #[must_use]
@@ -230,4 +211,23 @@ pub fn use_permission_resources(
             })
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PermissionMutationState, completed};
+    use leptos::prelude::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn late_completion_cannot_replace_newer_state_or_write_to_a_disposed_owner() {
+        let owner = Owner::new();
+        let mutation = owner.with(|| RwSignal::new(PermissionMutationState::Pending));
+        let epoch = AtomicU64::new(2);
+        completed(mutation, &epoch, 1, Err("old request".into()));
+        assert_eq!(mutation.get_untracked(), PermissionMutationState::Pending);
+        owner.cleanup();
+        completed(mutation, &epoch, 2, Err("late request".into()));
+        assert!(mutation.try_get_untracked().is_none());
+    }
 }
