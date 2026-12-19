@@ -39,6 +39,7 @@ fn fixture() -> PermissionStructure {
         revision: Some(1),
         entities: vec![
             PermissionEntityDescription {
+                securable: false,
                 entity_type: "StudioProject".into(),
                 parents: vec![],
                 scopes: vec![
@@ -48,6 +49,7 @@ fn fixture() -> PermissionStructure {
                 ],
             },
             PermissionEntityDescription {
+                securable: false,
                 entity_type: "RemoteCamera".into(),
                 parents: vec!["StudioProject".into()],
                 scopes: vec![

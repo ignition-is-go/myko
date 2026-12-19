@@ -20,7 +20,9 @@ pub use components::{
     EmailRoleRulesEditor, GroupMembershipEditor, PermissionExplorer, PermissionMutationStatus,
     PrincipalAccessInspector, ResourceGrantsEditor, RoleEditor, SuperadminList,
 };
-pub use connection::{PermissionConnection, PermissionMutationState, use_permissions};
+pub use connection::{
+    PermissionConnection, PermissionMutationState, use_permission_resources, use_permissions,
+};
 pub use editing::{MembershipEdit, RoleEdit, RoleRuleChoice, set_role_rule};
 pub use myko_permissions;
 

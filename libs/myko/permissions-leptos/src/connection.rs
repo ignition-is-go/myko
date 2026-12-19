@@ -190,6 +190,29 @@ pub fn use_permissions() -> PermissionConnection {
     }
 }
 
+/// Search the current server for readable grant targets. Drop stale responses
+/// while switching type or changing the search.
+#[must_use]
+pub fn use_permission_resources(
+    entity_type: Signal<String>,
+    search: Signal<String>,
+) -> Signal<Option<Result<myko_permissions::PermissionResourceList, String>>> {
+    use myko_permissions::{GetPermissionResources, PermissionResourceList};
+    let response = myko_leptos::live_report_result::<_, PermissionResourceList>(move || {
+        GetPermissionResources {
+            entity_type: entity_type.get(),
+            search: search.get(),
+        }
+    });
+    Signal::derive(move || {
+        response.get().filter(|result| {
+            result.as_ref().map_or(true, |rows| {
+                rows.entity_type == entity_type.get() && rows.search == search.get()
+            })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PermissionMutationState, completed};

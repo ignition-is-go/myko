@@ -25,6 +25,7 @@ fn snapshot() -> PermissionStructure {
         message: String::new(),
         revision: Some(5),
         entities: vec![PermissionEntityDescription {
+            securable: false,
             entity_type: "ForeignCamera".into(),
             parents: vec!["Project".into(), "ForeignCamera".into()],
             scopes: vec![
