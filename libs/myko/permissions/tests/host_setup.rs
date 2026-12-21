@@ -127,8 +127,8 @@ async fn signed_in_people_are_discovered_without_grants_and_not_reenabled()
     assert_eq!(after.document.memberships, before.document.memberships);
     permissions.register_signed_in_user(&person).await?;
     assert_eq!(
-        storage.load()?.ok_or("lost authority")?.revision,
-        after.revision
+        storage.load()?.ok_or("lost authority")?.authority.revision,
+        after.authority.revision
     );
     let mut document = after.document;
     document
@@ -139,7 +139,7 @@ async fn signed_in_people_are_discovered_without_grants_and_not_reenabled()
         .enabled = false;
     let disabled = myko_permissions::replace_as_operator(
         storage.as_ref(),
-        after.revision,
+        after.authority.revision,
         document,
         "test operator",
         "Disable discovered identity",
@@ -147,7 +147,7 @@ async fn signed_in_people_are_discovered_without_grants_and_not_reenabled()
     )?;
     permissions.register_signed_in_user(&person).await?;
     let final_state = storage.load()?.ok_or("missing authority")?;
-    assert_eq!(final_state.revision, disabled.revision);
+    assert_eq!(final_state.authority.revision, disabled.revision);
     assert!(
         !final_state
             .document
@@ -167,6 +167,7 @@ async fn wait_for_policy(
         .storage
         .load()?
         .ok_or("missing policy")?
+        .authority
         .revision;
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
@@ -174,7 +175,7 @@ async fn wait_for_policy(
             if permissions
                 .policy
                 .snapshot()?
-                .is_some_and(|snapshot| snapshot.revision >= revision)
+                .is_some_and(|snapshot| snapshot.authority.revision >= revision)
             {
                 return Ok::<_, PermissionError>(());
             }
@@ -244,7 +245,7 @@ async fn role_changes_update_existing_sessions_without_disconnects()
     });
     myko_permissions::replace_as_operator(
         storage.as_ref(),
-        before.revision,
+        before.authority.revision,
         document,
         "test operator",
         "Assign role to another person",
@@ -260,7 +261,7 @@ async fn role_changes_update_existing_sessions_without_disconnects()
     document.bindings.retain(|binding| binding.id != binding_id);
     myko_permissions::replace_as_operator(
         storage.as_ref(),
-        assigned.revision,
+        assigned.authority.revision,
         document,
         "test operator",
         "Remove assigned role",
@@ -647,7 +648,12 @@ impl LiveStructure {
         })
     }
     fn revision(&self) -> TestResult<u64> {
-        Ok(self.policy.snapshot()?.ok_or("missing policy")?.revision)
+        Ok(self
+            .policy
+            .snapshot()?
+            .ok_or("missing policy")?
+            .authority
+            .revision)
     }
     fn run<C: myko::command::CommandHandler>(&self, name: &str, command: C) -> TestResult {
         command

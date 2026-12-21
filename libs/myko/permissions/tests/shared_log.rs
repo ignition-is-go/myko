@@ -27,8 +27,9 @@ use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionGrantChanges, CredentialScopeMode,
     MemoryPermissionStorage, OperatorPrincipal, PermissionAuthority, PermissionAuthorityId,
     PermissionChange, PermissionChangeResult, PermissionEffect, PermissionGrant,
-    PermissionGrantChange, PermissionGrantSubject, PermissionPrincipal, PermissionPrincipalId,
-    PermissionPrincipalKind, PermissionResource, PermissionRole, PermissionRule, Permissions,
+    PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionPrincipal,
+    PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, PermissionRole,
+    PermissionRoleBinding, PermissionRule, PermissionSnapshot, Permissions, SUPERADMIN_ROLE_ID,
     bootstrap,
 };
 use myko_server::MykoServer;
@@ -202,7 +203,7 @@ fn two_hosts(log: &Arc<Log>) -> TestResult<(Host, Host)> {
     Ok((first, second))
 }
 
-fn accepted(host: &Host) -> TestResult<Arc<PermissionAuthority>> {
+fn accepted(host: &Host) -> TestResult<Arc<PermissionSnapshot>> {
     host.permissions
         .snapshot()?
         .ok_or_else(|| "snapshot missing".into())
@@ -271,8 +272,8 @@ fn apply_at(
 fn two_hosts_editing_at_one_revision_cannot_both_succeed() -> TestResult {
     let log = Arc::new(Log::default());
     let (mut a, mut b) = two_hosts(&log)?;
-    let start = accepted(&a)?.revision;
-    assert_eq!(accepted(&b)?.revision, start);
+    let start = accepted(&a)?.authority.revision;
+    assert_eq!(accepted(&b)?.authority.revision, start);
 
     let won = apply_at(&a, start, vec![role("from-a")])?;
     let lost = apply_at(&b, start, vec![role("from-b")]);
@@ -287,7 +288,7 @@ fn two_hosts_editing_at_one_revision_cannot_both_succeed() -> TestResult {
         "only the accepted edit is in the log"
     );
     assert_eq!(
-        accepted(&b)?.revision,
+        accepted(&b)?.authority.revision,
         start,
         "the refused edit was not applied on the host that made it"
     );
@@ -324,7 +325,7 @@ fn two_hosts_editing_at_one_revision_cannot_both_succeed() -> TestResult {
 fn an_acknowledged_edit_is_in_the_log_when_the_command_returns() -> TestResult {
     let log = Arc::new(Log::default());
     let (a, _) = two_hosts(&log)?;
-    let start = accepted(&a)?.revision;
+    let start = accepted(&a)?.authority.revision;
     apply_at(&a, start, vec![role("durable")])?;
     assert_eq!(
         log.newest_revision(PermissionAuthority::ENTITY_NAME_STATIC, AUTHORITY_ID),
@@ -340,6 +341,155 @@ fn an_acknowledged_edit_is_in_the_log_when_the_command_returns() -> TestResult {
         logged_role,
         "the changed row is in the log with its authority row"
     );
+    Ok(())
+}
+
+/// The rows every host has written, as `(entity type, change)`.
+fn logged(log: &Log) -> Vec<(String, MEventType)> {
+    log.rows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|row| (row.event.item_type.to_string(), row.event.change_type))
+        .collect()
+}
+
+#[test]
+fn an_edit_logs_the_changed_rows_and_an_authority_row_without_the_policy() -> TestResult {
+    let log = Arc::new(Log::default());
+    let (a, _) = two_hosts(&log)?;
+    let start = accepted(&a)?.authority.revision;
+    let before = logged(&log).len();
+    apply_at(&a, start, vec![role("one-row")])?;
+
+    let rows = log
+        .rows
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .skip(before)
+        .map(|row| row.event.clone())
+        .collect::<Vec<_>>();
+    let [first, second] = rows.as_slice() else {
+        return Err(format!("one edit of one role wrote {} rows", rows.len()).into());
+    };
+    let (authority_row, role_row) =
+        if first.item_type.as_ref() == PermissionAuthority::ENTITY_NAME_STATIC {
+            (first, second)
+        } else {
+            (second, first)
+        };
+    assert_eq!(
+        role_row.item_type.as_ref(),
+        PermissionRole::ENTITY_NAME_STATIC
+    );
+    assert_eq!(
+        first.tx, second.tx,
+        "the edit and its revision are one transaction"
+    );
+    let mut fields = authority_row
+        .item
+        .as_object()
+        .ok_or("the authority row is an object")?
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        ["actor", "changeId", "id", "mode", "reason", "revision"],
+        "the authority row holds what the policy has one of, and no record"
+    );
+    Ok(())
+}
+
+/// Two administrators, each removed on another host at one revision. Each
+/// host's own check finds the other administrator still bound.
+#[test]
+fn two_hosts_cannot_remove_the_last_two_administrators_between_them() -> TestResult {
+    let log = Arc::new(Log::default());
+    let (mut a, mut b) = two_hosts(&log)?;
+    let start = accepted(&a)?.authority.revision;
+    apply_at(
+        &a,
+        start,
+        vec![
+            PermissionChange::UpsertPrincipal(PermissionPrincipal {
+                id: "second".into(),
+                authority_id: authority(),
+                issuer: "fixture".into(),
+                subject: "second".into(),
+                kind: PermissionPrincipalKind::User,
+                enabled: true,
+                name: "second".into(),
+                email: None,
+            }),
+            PermissionChange::UpsertRoleBinding(PermissionRoleBinding {
+                id: "second-administers".into(),
+                authority_id: authority(),
+                role_id: SUPERADMIN_ROLE_ID.into(),
+                grantee: PermissionGrantee::Principal("second".into()),
+            }),
+        ],
+    )?;
+    tail(&mut a, &log);
+    tail(&mut b, &log);
+    let both = start + 1;
+    let first_binding = accepted(&a)?
+        .document
+        .bindings
+        .iter()
+        .find(|binding| binding.id.as_ref() != "second-administers")
+        .map(|binding| binding.id.clone())
+        .ok_or("the bootstrap administrator is bound")?;
+
+    apply_at(
+        &a,
+        both,
+        vec![PermissionChange::DeleteRoleBinding(
+            "second-administers".into(),
+        )],
+    )?;
+    let written = logged(&log);
+    let lost = apply_at(
+        &b,
+        both,
+        vec![PermissionChange::DeleteRoleBinding(first_binding.clone())],
+    );
+    let message = lost.err().ok_or("the second removal is refused")?;
+    assert!(message.contains("revision conflict"), "{message}");
+    assert_eq!(
+        logged(&log),
+        written,
+        "the refused edit wrote no row, not even its binding's delete"
+    );
+
+    tail(&mut a, &log);
+    tail(&mut b, &log);
+    let retried = apply_at(
+        &b,
+        both + 1,
+        vec![PermissionChange::DeleteRoleBinding(first_binding)],
+    );
+    let message = retried
+        .err()
+        .ok_or("removing the last administrator is refused")?;
+    assert!(message.contains("administrator"), "{message}");
+    assert_eq!(logged(&log), written, "the refused retry wrote no row");
+    for host in [&a, &b] {
+        let policy = accepted(host)?;
+        assert_eq!(policy.authority.revision, both + 1);
+        assert_eq!(
+            policy
+                .document
+                .bindings
+                .iter()
+                .filter(|binding| binding.role_id.as_ref() == SUPERADMIN_ROLE_ID)
+                .count(),
+            1,
+            "one administrator is still bound on every host"
+        );
+    }
     Ok(())
 }
 
@@ -396,11 +546,11 @@ fn grants_two_hosts_add_for_one_row_and_subject_are_one_row() -> TestResult {
         enabled: true,
         name: "alice".into(),
     });
-    let start = accepted(&a)?.revision;
+    let start = accepted(&a)?.authority.revision;
     apply_at(&a, start, vec![alice])?;
     tail(&mut b, &log);
     tail(&mut a, &log);
-    let revision = accepted(&a)?.revision;
+    let revision = accepted(&a)?.authority.revision;
 
     // Each host's client names its own random id, as an editor would.
     grants_at(

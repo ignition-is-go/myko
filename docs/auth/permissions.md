@@ -493,12 +493,59 @@ the call.
 
 ## Persistence and reactive stores
 
-One `PermissionAuthority` snapshot is authoritative. The ordinary Myko entity
-stores are reactive read projections of its typed rows. A whole snapshot makes
-an administration edit and its last-administrator check one conditional commit.
-The snapshot records revision, change ID, actor, reason, mode, and full document.
+With `Permissions::from_entities`, permission records are ordinary Myko rows and
+nothing else stores them. Each principal, role, binding, override, grant and
+email rule is its own row. The one `PermissionAuthority` row holds what the
+policy has one of: its revision, and the change ID, actor, reason and mode of
+the latest edit. It holds no record.
 
-`PermissionStorage` requires an atomic, durable compare-and-swap. The supplied
+An edit writes the rows it changed and the authority row at the next revision,
+in one transaction. What an edit writes does not grow with the policy. The
+write is conditional: it lands only if the log's newest authority row still has
+the revision the edit was checked against. Every edit moves the authority row,
+so that revision stands for every record the checks read, the
+last-administrator check included. Of two edits made at one revision, one lands
+and the other is refused whole with a revision conflict. That holds on one host
+and on hosts that share a PostgreSQL log, where the comparison and the insert
+are one database transaction.
+
+Each host keeps the accepted policy in memory as a `PermissionSnapshot`: the
+authority row and a `PermissionDocument` built from the rows. After an edit a
+host rebuilds and validates that document, and compiles each caller's access
+again on their next request. Both take time in proportion to the number of
+records. `tests/scale.rs` measures them.
+
+### History
+
+The event log is the history of the policy. Each edit is one transaction. Its
+authority event carries the revision, the actor and the reason, and the record
+events with the same transaction ID are what the edit changed. A delete event
+carries the record as it was. From the log an operator can:
+
+- list every edit in order, with who made it and why;
+- see what each edit set or deleted;
+- rebuild the policy as of any revision, by applying record events up to that
+  revision's transaction.
+
+The log holds no whole-policy copy per revision, so a past policy is rebuilt,
+not read. History reaches back as far as the log is kept. One reason covers a
+whole edit, not each record in it. An edit made after two hosts recorded one
+identity twice also rewrites the duplicate rows, and those rewrites appear in
+that edit's transaction.
+
+### Rows written by 7.12 and earlier
+
+Through 7.12 the authority row also carried the whole policy in a `document`
+field, beside the same per-record rows. Such a log loads unchanged. The field
+is not read: the rows are the policy, also where the embedded copy differs. The
+next edit writes an authority row without it. Hosts that share a log must all
+run a later release, because a 7.12 host cannot read an authority row that
+has no `document`.
+
+### Other storage
+
+A `PermissionStorage` that is not the entity store keeps whole snapshots. It
+requires an atomic, durable compare-and-swap. The supplied
 `FilePermissionStorage` uses a private append-only journal and operating-system
 file locks. Accepted writes synchronize the file and, on Unix, its directory.
 Use a local filesystem with working locks. Existing files must be private;
@@ -512,8 +559,8 @@ has a size cap.
 Plan a storage adapter or an operational retention strategy for large deployments.
 `MemoryPermissionStorage` is explicitly ephemeral and suits tests.
 
-This storage does not automatically use Myko's ordinary event persister or
-PostgreSQL configuration. A database adapter must implement a real atomic durable
+Such a storage does not use Myko's ordinary event persister or PostgreSQL
+configuration. A database adapter must implement a real atomic durable
 conditional commit. Merely enqueueing Myko events does not satisfy the contract.
 Storage failures deny authorization until a valid snapshot can be loaded again.
 

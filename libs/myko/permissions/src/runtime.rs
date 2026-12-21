@@ -6,7 +6,7 @@ use crate::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
         PermissionChangeMode, PermissionChangeResult, PermissionGrant, PermissionGroup,
         PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
-        PermissionRoleBinding, PermissionRoleRule,
+        PermissionRoleBinding, PermissionRoleRule, PermissionSnapshot,
     },
     storage::PermissionStorage,
 };
@@ -68,12 +68,12 @@ struct AccessMemo {
     /// in no fixed order, so one of them can read access before the revision
     /// moves, and an entry kept under the old revision would then answer with
     /// the old grants.
-    policy: Option<Arc<PermissionAuthority>>,
+    policy: Option<Arc<PermissionSnapshot>>,
     anonymous: Option<Arc<Access>>,
     by_principal: HashMap<(Principal, Vec<String>, Option<String>), Arc<Access>>,
 }
 impl AccessMemo {
-    fn refresh(&mut self, policy: Option<&Arc<PermissionAuthority>>) {
+    fn refresh(&mut self, policy: Option<&Arc<PermissionSnapshot>>) {
         // The memo holds its policy, so that address is not reused while it is compared.
         if self.policy.as_ref().map(Arc::as_ptr) != policy.map(Arc::as_ptr) {
             self.policy = policy.cloned();
@@ -84,7 +84,7 @@ impl AccessMemo {
 }
 #[derive(Default)]
 struct PolicyState {
-    snapshot: Option<Arc<PermissionAuthority>>,
+    snapshot: Option<Arc<PermissionSnapshot>>,
     error: Option<PermissionError>,
     epoch: u64,
 }
@@ -128,15 +128,16 @@ impl Permissions {
         if engine::locks_out(None, &snapshot.document, self.superadmin_email().is_some()) {
             return Err(PermissionError::LockedOut);
         }
-        let source_revision = snapshot.revision;
-        snapshot.revision = 1;
-        snapshot.change_id = uuid::Uuid::new_v4().to_string();
-        snapshot.actor = PermissionAuditActor::Operator {
+        let authority = &mut snapshot.authority;
+        let source_revision = authority.revision;
+        authority.revision = 1;
+        authority.change_id = uuid::Uuid::new_v4().to_string();
+        authority.actor = PermissionAuditActor::Operator {
             identity: "permission storage migration".into(),
         };
-        snapshot.reason =
+        authority.reason =
             format!("Import existing grants from permission revision {source_revision}");
-        snapshot.mode = PermissionChangeMode::Bootstrap;
+        authority.mode = PermissionChangeMode::Bootstrap;
         // On a shared log another host can import between the emptiness check
         // above and this write. Its policy then reaches this host through the
         // log, as if it had been there before the call.
@@ -181,23 +182,25 @@ impl Permissions {
 
     /// The accepted policy, or an empty one at revision 0 before any exists,
     /// so a configured superadmin can act on an empty store.
-    fn effective(&self) -> PermissionResult<Arc<PermissionAuthority>> {
+    fn effective(&self) -> PermissionResult<Arc<PermissionSnapshot>> {
         Ok(self.snapshot()?.unwrap_or_else(|| {
-            Arc::new(PermissionAuthority {
-                id: PermissionAuthorityId::from(AUTHORITY_ID),
-                revision: 0,
-                document: crate::PermissionDocument::default(),
-                change_id: String::new(),
-                actor: PermissionAuditActor::Operator {
-                    identity: String::new(),
+            Arc::new(PermissionSnapshot {
+                authority: PermissionAuthority {
+                    id: PermissionAuthorityId::from(AUTHORITY_ID),
+                    revision: 0,
+                    change_id: String::new(),
+                    actor: PermissionAuditActor::Operator {
+                        identity: String::new(),
+                    },
+                    reason: String::new(),
+                    mode: PermissionChangeMode::Bootstrap,
                 },
-                reason: String::new(),
-                mode: PermissionChangeMode::Bootstrap,
+                document: crate::PermissionDocument::default(),
             })
         }))
     }
 
-    fn policy(&self, snapshot: Arc<PermissionAuthority>) -> SnapshotPolicy {
+    fn policy(&self, snapshot: Arc<PermissionSnapshot>) -> SnapshotPolicy {
         SnapshotPolicy {
             snapshot,
             mode: self.0.mode,
@@ -228,18 +231,22 @@ impl Permissions {
         let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
         // Each conflict means another writer committed, so retrying always makes progress.
         loop {
-            let Some(snapshot) = self.0.storage.load()? else {
+            let Some(snapshot) = self.0.storage.load_shared()? else {
                 return Ok(());
             };
             let email = crate::engine::verified_email(&identity.claims);
-            let mut document = snapshot.document;
-            if let Some(existing) = document.principals.iter_mut().find(|principal| {
+            let recorded = snapshot.document.principals.iter().position(|principal| {
                 principal.issuer == identity.principal.issuer
                     && principal.subject == identity.principal.subject
-            }) {
-                if email.is_none() || existing.email == email {
-                    return Ok(());
-                }
+            });
+            // A sign-in that records nothing new, which is most of them, copies nothing.
+            if let Some(existing) = recorded.and_then(|at| snapshot.document.principals.get(at))
+                && (email.is_none() || existing.email == email)
+            {
+                return Ok(());
+            }
+            let mut document = snapshot.document.clone();
+            if let Some(existing) = recorded.and_then(|at| document.principals.get_mut(at)) {
                 existing.email = email;
             } else {
                 document.principals.push(PermissionPrincipal {
@@ -260,7 +267,7 @@ impl Permissions {
             }
             match crate::replace_as_operator(
                 self.0.storage.as_ref(),
-                snapshot.revision,
+                snapshot.authority.revision,
                 document,
                 "authenticated identity discovery",
                 "Record signed-in user without granting permissions",
@@ -355,7 +362,7 @@ impl Permissions {
     }
     fn refresh_locked(&self) -> PermissionResult<()> {
         if self.0.storage.reactive_revision().is_some() {
-            self.0.storage.load()?;
+            self.0.storage.load_shared()?;
             return Ok(());
         }
         let result = self.0.storage.load().and_then(|snapshot| {
@@ -369,8 +376,9 @@ impl Permissions {
                 let changed = {
                     let state = self.0.state.read().map_err(|_| PermissionError::Detached)?;
                     if let (Some(old), Some(new)) = (&state.snapshot, &snapshot) {
-                        if new.revision < old.revision
-                            || (new.revision == old.revision && old.as_ref() != new)
+                        if new.authority.revision < old.authority.revision
+                            || (new.authority.revision == old.authority.revision
+                                && old.as_ref() != new)
                         {
                             drop(state);
                             let error = PermissionError::Invalid("permission history moved backwards or changed an accepted revision".into());
@@ -410,7 +418,7 @@ impl Permissions {
             state.epoch = state.epoch.wrapping_add(1);
         }
     }
-    fn publish(&self, snapshot: Option<PermissionAuthority>) -> PermissionResult<()> {
+    fn publish(&self, snapshot: Option<PermissionSnapshot>) -> PermissionResult<()> {
         if self.0.storage.reactive_revision().is_some() {
             return Ok(());
         }
@@ -463,9 +471,9 @@ impl Permissions {
             authority.replace_all(
                 snapshot
                     .iter()
-                    .map(|item| {
-                        let erased: Arc<dyn AnyItem> = item.clone();
-                        (item.id(), erased)
+                    .map(|snapshot| {
+                        let erased: Arc<dyn AnyItem> = Arc::new(snapshot.authority.clone());
+                        (snapshot.authority.id(), erased)
                     })
                     .collect(),
             );
@@ -499,7 +507,7 @@ impl Permissions {
         request: &RequestContext,
         operation: &str,
         arguments: &Value,
-    ) -> PermissionResult<Arc<PermissionAuthority>> {
+    ) -> PermissionResult<Arc<PermissionSnapshot>> {
         let session = request.auth.as_ref().ok_or(PermissionError::Unauthorized)?;
         let identity = session.identity().ok_or(PermissionError::Unauthorized)?;
         let input = AuthorizationRequest::Execute {
@@ -520,7 +528,7 @@ impl Permissions {
     /// The effective policy from live entity queries or the configured external storage.
     /// # Errors
     /// Returns an error while storage is unavailable or invalid.
-    pub fn snapshot(&self) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
+    pub fn snapshot(&self) -> PermissionResult<Option<Arc<PermissionSnapshot>>> {
         if self.0.storage.reactive_revision().is_some() {
             return self.0.storage.load_shared();
         }
@@ -573,11 +581,12 @@ impl Permissions {
         let _gate = self.0.gate.try_lock().map_err(|_| PermissionError::Busy)?;
         self.refresh_locked()?;
         let current = self.effective()?;
-        let stored = (current.revision != 0).then_some(current.revision);
-        if current.revision != edit.expected_revision {
+        let revision = current.authority.revision;
+        let stored = (revision != 0).then_some(revision);
+        if revision != edit.expected_revision {
             return Err(PermissionError::Conflict {
                 expected: Some(edit.expected_revision),
-                actual: Some(current.revision),
+                actual: Some(revision),
             });
         }
         if edit.changes.is_empty() || edit.reason.trim().is_empty() {
@@ -620,20 +629,21 @@ impl Permissions {
         ) {
             return Err(PermissionError::LockedOut);
         }
-        let next = PermissionAuthority {
-            id: PermissionAuthorityId::from(AUTHORITY_ID),
-            revision: current
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| PermissionError::Invalid("permission revision exhausted".into()))?,
-            document,
-            change_id: uuid::Uuid::new_v4().to_string(),
-            actor: PermissionAuditActor::Principal {
-                issuer: identity.principal.issuer.clone(),
-                subject: identity.principal.subject.clone(),
+        let next = PermissionSnapshot {
+            authority: PermissionAuthority {
+                id: PermissionAuthorityId::from(AUTHORITY_ID),
+                revision: revision.checked_add(1).ok_or_else(|| {
+                    PermissionError::Invalid("permission revision exhausted".into())
+                })?,
+                change_id: uuid::Uuid::new_v4().to_string(),
+                actor: PermissionAuditActor::Principal {
+                    issuer: identity.principal.issuer.clone(),
+                    subject: identity.principal.subject.clone(),
+                },
+                reason: edit.reason,
+                mode: PermissionChangeMode::Administration,
             },
-            reason: edit.reason,
-            mode: PermissionChangeMode::Administration,
+            document,
         };
         if let Err(error) = self.0.storage.compare_and_swap(stored, &next) {
             // A lost race leaves the accepted policy untouched; failing the
@@ -644,8 +654,8 @@ impl Permissions {
             return Err(error);
         }
         let result = PermissionChangeResult {
-            revision: next.revision,
-            change_id: next.change_id.clone(),
+            revision: next.authority.revision,
+            change_id: next.authority.change_id.clone(),
         };
         self.publish(Some(next))?;
         Ok(result)
@@ -669,7 +679,7 @@ fn project<T: Eventable>(context: &MykoServerContext, items: &[T]) {
 
 #[derive(Clone)]
 struct SnapshotPolicy {
-    snapshot: Arc<PermissionAuthority>,
+    snapshot: Arc<PermissionSnapshot>,
     mode: CredentialScopeMode,
     superadmin: Option<crate::AdminEmail>,
 }

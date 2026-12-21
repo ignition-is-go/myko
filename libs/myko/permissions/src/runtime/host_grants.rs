@@ -13,7 +13,7 @@ use crate::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
         PermissionChangeMode, PermissionChangeResult, PermissionGrant, PermissionGrantSubject,
         PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionResource,
-        PermissionRole, PermissionRoleId, derived_principal_id,
+        PermissionRole, PermissionRoleId, PermissionSnapshot, derived_principal_id,
     },
 };
 use myko_auth::RoleKey;
@@ -122,8 +122,9 @@ impl Permissions {
     ///
     /// The call waits for the permission lock and retries when another writer
     /// wins. A call that changes nothing writes nothing; a repeat after the
-    /// grant was changed or revoked in the meantime sets it again. The edit passes the same validation, unknown-scope,
-    /// record-cap and lockout checks as a caller's, and is recorded as
+    /// grant was changed or revoked in the meantime sets it again. The edit
+    /// passes the same validation, unknown-scope and lockout checks as a
+    /// caller's, and is recorded as
     /// `Operator { identity: "host: <reason>" }`.
     ///
     /// A [`HostGrantSubject::User`] with no principal record is recorded in the
@@ -155,7 +156,8 @@ impl Permissions {
         loop {
             self.refresh_locked()?;
             let current = self.effective()?;
-            let stored = (current.revision != 0).then_some(current.revision);
+            let revision = current.authority.revision;
+            let stored = (revision != 0).then_some(revision);
             let mut document = current.document.clone();
             let resolved = resolve(&document, subject)?;
             let existing = document
@@ -189,8 +191,8 @@ impl Permissions {
             }
             if document == current.document {
                 return Ok(PermissionChangeResult {
-                    revision: current.revision,
-                    change_id: current.change_id.clone(),
+                    revision,
+                    change_id: current.authority.change_id.clone(),
                 });
             }
             engine::validate_edit(&current.document, &document)?;
@@ -201,24 +203,26 @@ impl Permissions {
             ) {
                 return Err(PermissionError::LockedOut);
             }
-            let next = PermissionAuthority {
-                id: PermissionAuthorityId::from(AUTHORITY_ID),
-                revision: current.revision.checked_add(1).ok_or_else(|| {
-                    PermissionError::Invalid("permission revision exhausted".into())
-                })?,
-                document,
-                change_id: uuid::Uuid::new_v4().to_string(),
-                actor: PermissionAuditActor::Operator {
-                    identity: format!("host: {reason}"),
+            let next = PermissionSnapshot {
+                authority: PermissionAuthority {
+                    id: PermissionAuthorityId::from(AUTHORITY_ID),
+                    revision: revision.checked_add(1).ok_or_else(|| {
+                        PermissionError::Invalid("permission revision exhausted".into())
+                    })?,
+                    change_id: uuid::Uuid::new_v4().to_string(),
+                    actor: PermissionAuditActor::Operator {
+                        identity: format!("host: {reason}"),
+                    },
+                    reason: reason.into(),
+                    mode: PermissionChangeMode::Administration,
                 },
-                reason: reason.into(),
-                mode: PermissionChangeMode::Administration,
+                document,
             };
             match self.0.storage.compare_and_swap(stored, &next) {
                 Ok(()) => {
                     let result = PermissionChangeResult {
-                        revision: next.revision,
-                        change_id: next.change_id.clone(),
+                        revision: next.authority.revision,
+                        change_id: next.authority.change_id.clone(),
                     };
                     self.publish(Some(next))?;
                     return Ok(result);

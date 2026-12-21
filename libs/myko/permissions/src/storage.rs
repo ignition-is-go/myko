@@ -9,14 +9,14 @@ use std::{
 
 use crate::{
     error::{PermissionError, PermissionResult},
-    model::{AUTHORITY_ID, PermissionAuthority},
+    model::{AUTHORITY_ID, PermissionSnapshot},
 };
 
 pub(crate) mod entities;
 
 /// A reactive view of the accepted policy.
 pub type PolicyCell =
-    hyphae::Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, hyphae::CellImmutable>;
+    hyphae::Cell<PermissionResult<Option<Arc<PermissionSnapshot>>>, hyphae::CellImmutable>;
 
 /// Stores each whole policy revision with an atomic conditional commit.
 ///
@@ -43,12 +43,12 @@ pub trait PermissionStorage: Send + Sync + 'static {
 
     /// # Errors
     /// Returns an error when the accepted snapshot cannot be read or validated.
-    fn load(&self) -> PermissionResult<Option<PermissionAuthority>>;
+    fn load(&self) -> PermissionResult<Option<PermissionSnapshot>>;
 
     /// Read a shared reactive value without cloning the complete policy on every check.
     /// # Errors
     /// Returns the same storage and validation errors as load.
-    fn load_shared(&self) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
+    fn load_shared(&self) -> PermissionResult<Option<Arc<PermissionSnapshot>>> {
         self.load().map(|snapshot| snapshot.map(Arc::new))
     }
 
@@ -57,7 +57,7 @@ pub trait PermissionStorage: Send + Sync + 'static {
     fn compare_and_swap(
         &self,
         expected: Option<u64>,
-        next: &PermissionAuthority,
+        next: &PermissionSnapshot,
     ) -> PermissionResult<()>;
 }
 
@@ -86,7 +86,7 @@ impl FilePermissionStorage {
     ///
     /// # Errors
     /// Returns an error for invalid records.
-    pub fn history(&self) -> PermissionResult<Vec<PermissionAuthority>> {
+    pub fn history(&self) -> PermissionResult<Vec<PermissionSnapshot>> {
         let mut history = Vec::new();
         self.visit_history(|record| {
             history.push(record.clone());
@@ -102,7 +102,7 @@ impl FilePermissionStorage {
     /// Returns an error for invalid records or the first error `visit` returns.
     pub fn visit_history(
         &self,
-        visit: impl FnMut(&PermissionAuthority) -> PermissionResult<()>,
+        visit: impl FnMut(&PermissionSnapshot) -> PermissionResult<()>,
     ) -> PermissionResult<()> {
         self.with_lock(|path| {
             if let Some(file) = open_existing(path)? {
@@ -179,7 +179,7 @@ impl FilePermissionStorage {
 }
 
 impl PermissionStorage for FilePermissionStorage {
-    fn load(&self) -> PermissionResult<Option<PermissionAuthority>> {
+    fn load(&self) -> PermissionResult<Option<PermissionSnapshot>> {
         self.with_lock(|path| match open_existing(path)? {
             Some(file) => Ok(scan(file, |_| Ok(()))?.latest),
             None => Ok(None),
@@ -189,7 +189,7 @@ impl PermissionStorage for FilePermissionStorage {
     fn compare_and_swap(
         &self,
         expected: Option<u64>,
-        next: &PermissionAuthority,
+        next: &PermissionSnapshot,
     ) -> PermissionResult<()> {
         self.with_lock(|path| {
             reject_unsafe_file(path)?;
@@ -222,13 +222,13 @@ impl PermissionStorage for FilePermissionStorage {
 
 #[derive(Default)]
 struct JournalState {
-    latest: Option<PermissionAuthority>,
+    latest: Option<PermissionSnapshot>,
     committed_bytes: u64,
 }
 
 fn scan(
     file: File,
-    mut record: impl FnMut(&PermissionAuthority) -> PermissionResult<()>,
+    mut record: impl FnMut(&PermissionSnapshot) -> PermissionResult<()>,
 ) -> PermissionResult<JournalState> {
     let mut input = BufReader::new(file);
     let mut result = JournalState::default();
@@ -241,10 +241,10 @@ fn scan(
         if line.last() != Some(&b'\n') {
             return Ok(result);
         }
-        let snapshot: PermissionAuthority = serde_json::from_slice(&line).map_err(|error| {
+        let snapshot: PermissionSnapshot = serde_json::from_slice(&line).map_err(|error| {
             PermissionError::Storage(format!("invalid committed permission record: {error}"))
         })?;
-        let expected = result.latest.as_ref().map(|state| state.revision);
+        let expected = result.latest.as_ref().map(|state| state.authority.revision);
         validate_next(expected, result.latest.as_ref(), &snapshot).map_err(|error| {
             PermissionError::Storage(format!("invalid permission journal sequence: {error}"))
         })?;
@@ -259,10 +259,10 @@ fn scan(
 
 fn validate_next(
     expected: Option<u64>,
-    current: Option<&PermissionAuthority>,
-    next: &PermissionAuthority,
+    current: Option<&PermissionSnapshot>,
+    next: &PermissionSnapshot,
 ) -> PermissionResult<()> {
-    let actual = current.map(|state| state.revision);
+    let actual = current.map(|state| state.authority.revision);
     if actual != expected {
         return Err(PermissionError::Conflict { expected, actual });
     }
@@ -270,9 +270,9 @@ fn validate_next(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| PermissionError::Invalid("permission revision exhausted".into()))?;
-    if next.revision != revision
-        || next.id.to_string() != AUTHORITY_ID
-        || next.change_id.trim().is_empty()
+    if next.authority.revision != revision
+        || next.authority.id.to_string() != AUTHORITY_ID
+        || next.authority.change_id.trim().is_empty()
     {
         return Err(PermissionError::Invalid(
             "permission snapshot requires the canonical ID, next revision, and a change ID".into(),
@@ -354,7 +354,7 @@ fn storage_error(error: impl std::fmt::Display) -> PermissionError {
 /// This implementation is not durable.
 #[derive(Clone, Default)]
 pub struct MemoryPermissionStorage {
-    state: Arc<Mutex<Option<PermissionAuthority>>>,
+    state: Arc<Mutex<Option<PermissionSnapshot>>>,
 }
 impl MemoryPermissionStorage {
     #[must_use]
@@ -363,13 +363,13 @@ impl MemoryPermissionStorage {
     }
 }
 impl PermissionStorage for MemoryPermissionStorage {
-    fn load(&self) -> PermissionResult<Option<PermissionAuthority>> {
+    fn load(&self) -> PermissionResult<Option<PermissionSnapshot>> {
         Ok(self.state.lock().map_err(storage_error)?.clone())
     }
     fn compare_and_swap(
         &self,
         expected: Option<u64>,
-        next: &PermissionAuthority,
+        next: &PermissionSnapshot,
     ) -> PermissionResult<()> {
         let mut current = self.state.lock().map_err(storage_error)?;
         if current.as_ref() == Some(next) {

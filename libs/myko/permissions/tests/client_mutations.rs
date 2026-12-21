@@ -12,7 +12,7 @@ use myko_auth::{
 use myko_permissions::{
     AUTHORITY_ID, CredentialScopeMode, MemoryPermissionStorage, OperatorPrincipal,
     PermissionAuthority, PermissionPrincipal, PermissionPrincipalKind, PermissionRoleBinding,
-    PermissionStorage, Permissions, bootstrap,
+    PermissionSnapshot, PermissionStorage, Permissions, bootstrap,
 };
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
 use std::{
@@ -191,7 +191,7 @@ async fn full_administrators_cannot_bypass_commands_with_client_events_or_genera
                 projected
                     .first()
                     .and_then(|(_, item)| item.as_any().downcast_ref::<PermissionAuthority>()),
-                Some(&before)
+                Some(&before.authority)
             );
             assert_eq!(
                 server
@@ -214,7 +214,7 @@ async fn full_administrators_cannot_bypass_commands_with_client_events_or_genera
     Ok(())
 }
 
-fn unsafe_messages(before: &PermissionAuthority) -> TestResult<Vec<MykoMessage>> {
+fn unsafe_messages(before: &PermissionSnapshot) -> TestResult<Vec<MykoMessage>> {
     let principal = before
         .document
         .principals
@@ -222,8 +222,8 @@ fn unsafe_messages(before: &PermissionAuthority) -> TestResult<Vec<MykoMessage>>
         .ok_or("principal")?
         .clone();
     let role = before.document.bindings.first().ok_or("binding")?.clone();
-    let mut forged = before.clone();
-    forged.document.principals.clear();
+    let mut forged = before.authority.clone();
+    forged.revision = forged.revision.saturating_add(1);
     Ok(vec![
         MykoMessage::Event(MEvent::from_item(
             &forged,

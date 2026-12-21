@@ -14,15 +14,15 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 /// policy and moving its revision. Observers of the entity store's policy cell
 /// are told in no fixed order, so one of them can read access there.
 #[derive(Default)]
-struct RevisionLags(Mutex<Option<Arc<PermissionAuthority>>>);
+struct RevisionLags(Mutex<Option<Arc<PermissionSnapshot>>>);
 impl PermissionStorage for RevisionLags {
     fn reactive_revision(&self) -> Option<u64> {
         Some(1)
     }
-    fn load(&self) -> PermissionResult<Option<PermissionAuthority>> {
+    fn load(&self) -> PermissionResult<Option<PermissionSnapshot>> {
         Ok(self.load_shared()?.map(|policy| policy.as_ref().clone()))
     }
-    fn load_shared(&self) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
+    fn load_shared(&self) -> PermissionResult<Option<Arc<PermissionSnapshot>>> {
         Ok(self
             .0
             .lock()
@@ -32,7 +32,7 @@ impl PermissionStorage for RevisionLags {
     fn compare_and_swap(
         &self,
         _expected: Option<u64>,
-        next: &PermissionAuthority,
+        next: &PermissionSnapshot,
     ) -> PermissionResult<()> {
         *self.0.lock().map_err(|_| PermissionError::Detached)? = Some(Arc::new(next.clone()));
         Ok(())
@@ -66,10 +66,14 @@ fn commit(
     let current = storage.load_shared()?.ok_or("no accepted policy")?;
     let mut next = current.as_ref().clone();
     edit(&mut next.document);
-    next.revision = current.revision.checked_add(1).ok_or("revision")?;
-    next.change_id = uuid::Uuid::new_v4().to_string();
-    next.mode = PermissionChangeMode::Administration;
-    storage.compare_and_swap(Some(current.revision), &next)?;
+    next.authority.revision = current
+        .authority
+        .revision
+        .checked_add(1)
+        .ok_or("revision")?;
+    next.authority.change_id = uuid::Uuid::new_v4().to_string();
+    next.authority.mode = PermissionChangeMode::Administration;
+    storage.compare_and_swap(Some(current.authority.revision), &next)?;
     Ok(())
 }
 

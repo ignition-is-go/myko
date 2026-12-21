@@ -172,7 +172,7 @@ fn revision(fixture: &Fixture) -> TestResult<u64> {
     Ok(fixture
         .permissions
         .snapshot()?
-        .map_or(0, |snapshot| snapshot.revision))
+        .map_or(0, |snapshot| snapshot.authority.revision))
 }
 
 fn run(
