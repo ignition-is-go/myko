@@ -375,6 +375,7 @@ fn measure_edit_and_check_cost_by_policy_size() -> TestResult {
         let paths: [(&str, Edit); 2] = [("host", Host::host_grant), ("admin", Host::admin_grant)];
         for (path, edit) in paths {
             let (mut edit_times, mut check_times, mut decide_times) = (vec![], vec![], vec![]);
+            let mut next_times = vec![];
             let (mut events, mut authority_bytes, mut row_bytes) = (0, 0, 0);
             for index in 0..edits {
                 let started = Instant::now();
@@ -385,22 +386,29 @@ fn measure_edit_and_check_cost_by_policy_size() -> TestResult {
                 let authority = bytes(&written, PermissionAuthority::ENTITY_NAME_STATIC);
                 authority_bytes += authority;
                 row_bytes += written.iter().map(|(_, size)| size).sum::<usize>() - authority;
-                // Another member than the one edited: every session recompiles.
+                // Other members than the one edited: an edit makes every
+                // session compile its access again, and the first to ask also
+                // waits for whatever is prepared once per policy.
                 let started = Instant::now();
                 assert!(host.check(&member(1), "doc-1"));
                 check_times.push(started.elapsed());
+                let started = Instant::now();
+                assert!(host.check(&member(2), "doc-2"));
+                next_times.push(started.elapsed());
                 let started = Instant::now();
                 host.decide(&member(1));
                 decide_times.push(started.elapsed());
             }
             println!(
                 "records={records} path={path} edits={edits} edit={} events/edit={} \
-                 authority-bytes/edit={} row-bytes/edit={} first-check-after-edit={} decision={}",
+                 authority-bytes/edit={} row-bytes/edit={} first-check-after-edit={} \
+                 next-caller-check={} decision={}",
                 spread(&mut edit_times),
                 events / edits,
                 authority_bytes / edits,
                 row_bytes / edits,
                 spread(&mut check_times),
+                spread(&mut next_times),
                 spread(&mut decide_times),
             );
         }

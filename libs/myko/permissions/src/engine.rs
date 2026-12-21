@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -20,8 +20,8 @@ use crate::{
         PermissionGrantChange, PermissionGrantId, PermissionGrantSubject, PermissionGrantee,
         PermissionGroup, PermissionMembership, PermissionOverride, PermissionPrincipal,
         PermissionPrincipalId, PermissionPrincipalKind, PermissionRole, PermissionRoleBinding,
-        PermissionRoleRule, PermissionRoleRuleChange, PermissionRule, SUPERADMIN_ROLE_ID,
-        derived_principal_id,
+        PermissionRoleRule, PermissionRoleRuleChange, PermissionRule, PermissionSnapshot,
+        SUPERADMIN_ROLE_ID, derived_principal_id,
     },
 };
 
@@ -608,23 +608,110 @@ const fn kind_matches(stored: PermissionPrincipalKind, verified: &PrincipalKind)
     )
 }
 
+/// One accepted policy with each caller's records located in it, so a check
+/// reads the caller's own records and not every record of the policy.
+pub struct IndexedPolicy {
+    snapshot: Arc<PermissionSnapshot>,
+    /// Issuer, then subject, to the principal's position.
+    principals: HashMap<String, HashMap<String, usize>>,
+    bindings: Positions,
+    overrides: Positions,
+    principal_grants: Positions,
+    role_grants: Vec<usize>,
+}
+
+/// Positions in one of the document's lists, by the principal they name.
+type Positions = HashMap<PermissionPrincipalId, Vec<usize>>;
+
+impl IndexedPolicy {
+    pub fn new(snapshot: Arc<PermissionSnapshot>) -> Self {
+        let document = &snapshot.document;
+        let mut principals = HashMap::<String, HashMap<String, usize>>::new();
+        for (at, principal) in document.principals.iter().enumerate() {
+            principals
+                .entry(principal.issuer.clone())
+                .or_default()
+                .entry(principal.subject.clone())
+                .or_insert(at);
+        }
+        let by_grantee = |grantees: &mut dyn Iterator<Item = &PermissionGrantee>| {
+            let mut positions = Positions::new();
+            for (at, grantee) in grantees.enumerate() {
+                if let PermissionGrantee::Principal(id) = grantee {
+                    positions.entry(id.clone()).or_default().push(at);
+                }
+            }
+            positions
+        };
+        let bindings = by_grantee(&mut document.bindings.iter().map(|row| &row.grantee));
+        let overrides = by_grantee(&mut document.overrides.iter().map(|row| &row.grantee));
+        let mut principal_grants = Positions::new();
+        let mut role_grants = Vec::new();
+        for (at, grant) in document.grants.iter().enumerate() {
+            match &grant.subject {
+                PermissionGrantSubject::Principal(id) => {
+                    principal_grants.entry(id.clone()).or_default().push(at);
+                }
+                PermissionGrantSubject::Role(_) => role_grants.push(at),
+            }
+        }
+        Self {
+            snapshot,
+            principals,
+            bindings,
+            overrides,
+            principal_grants,
+            role_grants,
+        }
+    }
+
+    pub const fn snapshot(&self) -> &Arc<PermissionSnapshot> {
+        &self.snapshot
+    }
+
+    fn principal(&self, issuer: &str, subject: &str) -> Option<&PermissionPrincipal> {
+        let at = self.principals.get(issuer)?.get(subject)?;
+        self.snapshot.document.principals.get(*at)
+    }
+}
+
+impl std::ops::Deref for IndexedPolicy {
+    type Target = PermissionSnapshot;
+    fn deref(&self) -> &PermissionSnapshot {
+        &self.snapshot
+    }
+}
+
+/// The rows of `list` at the positions recorded for `principal`.
+fn located<'a, T>(
+    list: &'a [T],
+    positions: &'a Positions,
+    principal: &PermissionPrincipalId,
+) -> impl Iterator<Item = &'a T> {
+    positions
+        .get(principal)
+        .into_iter()
+        .flatten()
+        .filter_map(|at| list.get(*at))
+}
+
 pub fn explicit_decision(
-    document: &PermissionDocument,
+    policy: &IndexedPolicy,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
     superadmin: Option<&AdminEmail>,
 ) -> ScopeDecision {
-    resolve_explicit(document, identity, scope, superadmin, None)
+    resolve_explicit(policy, identity, scope, superadmin, None)
 }
 
 pub fn explicit_decision_sources(
-    document: &PermissionDocument,
+    policy: &IndexedPolicy,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
     superadmin: Option<&AdminEmail>,
 ) -> (ScopeDecision, Vec<PermissionRuleSource>) {
     let mut sources = Vec::new();
-    let decision = resolve_explicit(document, identity, scope, superadmin, Some(&mut sources));
+    let decision = resolve_explicit(policy, identity, scope, superadmin, Some(&mut sources));
     (decision, sources)
 }
 
@@ -647,17 +734,15 @@ impl Caller<'_> {
 /// `None` for a delegated identity, and for one whose principal record is
 /// disabled or of another kind. Group bindings are not consulted.
 fn caller<'a>(
-    document: &'a PermissionDocument,
+    policy: &'a IndexedPolicy,
     identity: &AuthenticatedIdentity,
     superadmin: Option<&AdminEmail>,
 ) -> Option<Caller<'a>> {
     if !identity.delegation.is_empty() {
         return None;
     }
-    let principal = document.principals.iter().find(|principal| {
-        principal.issuer == identity.principal.issuer
-            && principal.subject == identity.principal.subject
-    });
+    let document = &policy.snapshot.document;
+    let principal = policy.principal(&identity.principal.issuer, &identity.principal.subject);
     if principal.is_some_and(|principal| {
         !principal.enabled || !kind_matches(principal.kind, &identity.principal.kind)
     }) {
@@ -668,12 +753,8 @@ fn caller<'a>(
         .flatten();
     let mut roles = BTreeSet::from([RoleKey::ANONYMOUS, RoleKey::EVERYONE]);
     if let Some(principal) = principal {
-        let grantee = PermissionGrantee::Principal(principal.id.clone());
         roles.extend(
-            document
-                .bindings
-                .iter()
-                .filter(|binding| binding.grantee == grantee)
+            located(&document.bindings, &policy.bindings, &principal.id)
                 .map(|binding| binding.role_id.as_ref()),
         );
     }
@@ -707,11 +788,11 @@ fn caller<'a>(
 
 /// Whether the caller holds the built-in superadmin role.
 pub fn is_superadmin(
-    document: &PermissionDocument,
+    policy: &IndexedPolicy,
     identity: &AuthenticatedIdentity,
     superadmin: Option<&AdminEmail>,
 ) -> bool {
-    caller(document, identity, superadmin).is_some_and(|caller| caller.is_superadmin())
+    caller(policy, identity, superadmin).is_some_and(|caller| caller.is_superadmin())
 }
 
 /// The caller's verified email as access compilation reads it, for memo keys.
@@ -739,12 +820,12 @@ pub fn access_email(identity: &AuthenticatedIdentity) -> Option<String> {
 /// whose rule decided. Inheritance then applies through the surviving allows:
 /// a token and rule both naming `Project:read` still grant `Scene:read`.
 pub fn compile_access(
-    document: &PermissionDocument,
+    policy: &IndexedPolicy,
     identity: &AuthenticatedIdentity,
     mode: CredentialScopeMode,
     superadmin: Option<&AdminEmail>,
 ) -> Arc<Access> {
-    let Some(caller) = caller(document, identity, superadmin) else {
+    let Some(caller) = caller(policy, identity, superadmin) else {
         return deny_all();
     };
     let token = match mode {
@@ -766,12 +847,13 @@ pub fn compile_access(
             }
         };
     }
-    compile_caller(document, &caller, token)
+    compile_caller(policy, &caller, token)
 }
 
 /// Anonymous sessions have no principal, bindings, email rules or token.
 /// Filter before compiling because `Access::compile` implicitly includes @everyone.
-pub fn anonymous_access(document: &PermissionDocument) -> Arc<Access> {
+pub fn anonymous_access(policy: &IndexedPolicy) -> Arc<Access> {
+    let document = &policy.snapshot.document;
     let Some(role) = document
         .roles
         .iter()
@@ -787,7 +869,11 @@ pub fn anonymous_access(document: &PermissionDocument) -> Arc<Access> {
         .iter()
         .filter(|rule| rule.effect == PermissionEffect::Allow)
         .map(|rule| rule.scope.as_str());
-    let grants = document.grants.iter().filter_map(|grant| {
+    let role_grants = policy
+        .role_grants
+        .iter()
+        .filter_map(|at| document.grants.get(*at));
+    let grants = role_grants.filter_map(|grant| {
         if !matches!(&grant.subject, PermissionGrantSubject::Role(id) if id == &role.id) {
             return None;
         }
@@ -815,10 +901,11 @@ pub fn deny_all() -> Arc<Access> {
 }
 
 fn compile_caller(
-    document: &PermissionDocument,
+    policy: &IndexedPolicy,
     caller: &Caller<'_>,
     token: Option<&[String]>,
 ) -> Arc<Access> {
+    let document = &policy.snapshot.document;
     let catalog = PermissionCatalog::registered();
     let enabled = document.roles.iter().filter(|role| role.enabled);
     let roles = enabled
@@ -838,23 +925,29 @@ fn compile_caller(
             capability(catalog, token, role_rules),
         ));
     }
-    let grantee = caller
+    let overrides = caller
         .principal
-        .map(|principal| PermissionGrantee::Principal(principal.id.clone()));
-    let overrides = document
-        .overrides
-        .iter()
-        .filter(|entry| {
-            grantee.as_ref() == Some(&entry.grantee) && entry.rule.effect == PermissionEffect::Allow
-        })
+        .into_iter()
+        .flat_map(|principal| located(&document.overrides, &policy.overrides, &principal.id))
+        .filter(|entry| entry.rule.effect == PermissionEffect::Allow)
         .map(|entry| entry.rule.scope.as_str());
     let principal_key = caller.key.clone();
     root.push((
         SubjectRef::Principal(principal_key.clone()),
         capability(catalog, token, overrides),
     ));
+    // `Access::compile` keeps a grant only for a subject the caller is, so
+    // other principals' grants are never read.
+    let own = caller
+        .principal
+        .into_iter()
+        .flat_map(|principal| located(&document.grants, &policy.principal_grants, &principal.id));
+    let role_grants = policy
+        .role_grants
+        .iter()
+        .filter_map(|at| document.grants.get(*at));
     let mut grants = Vec::new();
-    for grant in &document.grants {
+    for grant in own.chain(role_grants) {
         let subject = match &grant.subject {
             PermissionGrantSubject::Role(id) => SubjectRef::Role(RoleKey(Arc::from(id.as_ref()))),
             PermissionGrantSubject::Principal(id) => SubjectRef::Principal(Arc::from(id.as_ref())),
@@ -918,13 +1011,14 @@ fn parse_scope(catalog: &PermissionCatalog, name: &str) -> Option<EntityScope> {
 /// caller's principal allows `scope` itself; `Unset` otherwise, leaving type
 /// inheritance to the caller. Deny rules have no effect.
 fn resolve_explicit(
-    document: &PermissionDocument,
+    policy: &IndexedPolicy,
     identity: &AuthenticatedIdentity,
     scope: EntityScope,
     superadmin: Option<&AdminEmail>,
     mut sources: Option<&mut Vec<PermissionRuleSource>>,
 ) -> ScopeDecision {
-    let Some(caller) = caller(document, identity, superadmin) else {
+    let document = &policy.snapshot.document;
+    let Some(caller) = caller(policy, identity, superadmin) else {
         return ScopeDecision::Deny;
     };
     if caller.is_superadmin() {
@@ -935,9 +1029,8 @@ fn resolve_explicit(
         |rule: &PermissionRule| rule.effect == PermissionEffect::Allow && rule.scope == scope_name;
     let mut allowed = false;
     if let Some(principal) = caller.principal {
-        let grantee = PermissionGrantee::Principal(principal.id.clone());
-        for entry in &document.overrides {
-            if entry.grantee == grantee && allows(&entry.rule) {
+        for entry in located(&document.overrides, &policy.overrides, &principal.id) {
+            if allows(&entry.rule) {
                 allowed = true;
                 if let Some(sources) = sources.as_deref_mut() {
                     sources.push(PermissionRuleSource::PrincipalOverride(

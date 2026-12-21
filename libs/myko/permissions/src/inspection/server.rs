@@ -8,7 +8,7 @@ use crate::{
     commands::PermissionAdminOperation,
     engine,
     error::PermissionError,
-    model::{PermissionPrincipal, PermissionPrincipalKind, PermissionSnapshot},
+    model::{PermissionPrincipal, PermissionPrincipalKind},
     runtime::Permissions,
 };
 use hyphae::MapExt;
@@ -27,7 +27,7 @@ fn snapshot(
     ctx: &ReportContext,
     operation: &str,
     arguments: &serde_json::Value,
-) -> Result<Arc<PermissionSnapshot>, (PermissionInspectionStatus, String)> {
+) -> Result<Arc<crate::engine::IndexedPolicy>, (PermissionInspectionStatus, String)> {
     let session = ctx.req.auth.as_ref().ok_or_else(|| {
         (
             PermissionInspectionStatus::Denied,
@@ -190,7 +190,7 @@ impl ReportHandler for InspectPermissionPrincipal {
                             let mut steps = Vec::new();
                             let resolution = catalog.explain_scope(scope, |candidate| {
                                 let (decision, sources) = engine::explicit_decision_sources(
-                                    &snapshot.document,
+                                    &snapshot,
                                     &identity,
                                     candidate,
                                     superadmin.as_ref(),

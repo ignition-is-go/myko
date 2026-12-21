@@ -68,18 +68,25 @@ struct AccessMemo {
     /// in no fixed order, so one of them can read access before the revision
     /// moves, and an entry kept under the old revision would then answer with
     /// the old grants.
-    policy: Option<Arc<PermissionSnapshot>>,
+    policy: Option<Arc<engine::IndexedPolicy>>,
     anonymous: Option<Arc<Access>>,
     by_principal: HashMap<(Principal, Vec<String>, Option<String>), Arc<Access>>,
 }
 impl AccessMemo {
-    fn refresh(&mut self, policy: Option<&Arc<PermissionSnapshot>>) {
+    /// Follow `policy`, and return it with its records located. The index is
+    /// built here once per accepted policy, not once per caller.
+    fn refresh(&mut self, policy: Option<&Arc<PermissionSnapshot>>) -> Arc<engine::IndexedPolicy> {
         // The memo holds its policy, so that address is not reused while it is compared.
-        if self.policy.as_ref().map(Arc::as_ptr) != policy.map(Arc::as_ptr) {
-            self.policy = policy.cloned();
+        let held = self
+            .policy
+            .as_ref()
+            .map(|held| Arc::as_ptr(held.snapshot()));
+        if held != policy.map(Arc::as_ptr) {
+            self.policy = policy.map(|policy| Arc::new(engine::IndexedPolicy::new(policy.clone())));
             self.by_principal.clear();
             self.anonymous = None;
         }
+        self.policy.clone().unwrap_or_else(no_policy)
     }
 }
 #[derive(Default)]
@@ -87,6 +94,23 @@ struct PolicyState {
     snapshot: Option<Arc<PermissionSnapshot>>,
     error: Option<PermissionError>,
     epoch: u64,
+}
+/// An empty policy at revision 0, read where none is stored yet so a configured
+/// superadmin can act on an empty store.
+fn no_policy() -> Arc<engine::IndexedPolicy> {
+    Arc::new(engine::IndexedPolicy::new(Arc::new(PermissionSnapshot {
+        authority: PermissionAuthority {
+            id: PermissionAuthorityId::from(AUTHORITY_ID),
+            revision: 0,
+            change_id: String::new(),
+            actor: PermissionAuditActor::Operator {
+                identity: String::new(),
+            },
+            reason: String::new(),
+            mode: PermissionChangeMode::Bootstrap,
+        },
+        document: crate::PermissionDocument::default(),
+    })))
 }
 type AttachedRuntime = (Weak<StoreRegistry>, Weak<Inner>);
 fn runtimes() -> &'static Mutex<Vec<AttachedRuntime>> {
@@ -180,29 +204,21 @@ impl Permissions {
             .map_or(None, |configured| configured.clone())
     }
 
-    /// The accepted policy, or an empty one at revision 0 before any exists,
-    /// so a configured superadmin can act on an empty store.
-    fn effective(&self) -> PermissionResult<Arc<PermissionSnapshot>> {
-        Ok(self.snapshot()?.unwrap_or_else(|| {
-            Arc::new(PermissionSnapshot {
-                authority: PermissionAuthority {
-                    id: PermissionAuthorityId::from(AUTHORITY_ID),
-                    revision: 0,
-                    change_id: String::new(),
-                    actor: PermissionAuditActor::Operator {
-                        identity: String::new(),
-                    },
-                    reason: String::new(),
-                    mode: PermissionChangeMode::Bootstrap,
-                },
-                document: crate::PermissionDocument::default(),
-            })
-        }))
+    /// The accepted policy with its records located, or an empty one at
+    /// revision 0 before any exists.
+    fn effective(&self) -> PermissionResult<Arc<engine::IndexedPolicy>> {
+        let snapshot = self.snapshot()?;
+        let mut memo = self
+            .0
+            .access
+            .lock()
+            .map_err(|_| PermissionError::Detached)?;
+        Ok(memo.refresh(snapshot.as_ref()))
     }
 
-    fn policy(&self, snapshot: Arc<PermissionSnapshot>) -> SnapshotPolicy {
+    fn policy(&self, policy: Arc<engine::IndexedPolicy>) -> SnapshotPolicy {
         SnapshotPolicy {
-            snapshot,
+            policy,
             mode: self.0.mode,
             superadmin: self.superadmin_email(),
         }
@@ -507,7 +523,7 @@ impl Permissions {
         request: &RequestContext,
         operation: &str,
         arguments: &Value,
-    ) -> PermissionResult<Arc<PermissionSnapshot>> {
+    ) -> PermissionResult<Arc<engine::IndexedPolicy>> {
         let session = request.auth.as_ref().ok_or(PermissionError::Unauthorized)?;
         let identity = session.identity().ok_or(PermissionError::Unauthorized)?;
         let input = AuthorizationRequest::Execute {
@@ -518,11 +534,11 @@ impl Permissions {
         session
             .authorize(input)
             .map_err(|_| PermissionError::Unauthorized)?;
-        let snapshot = self.effective()?;
-        ScopedAuthorizer::new(Arc::new(self.policy(snapshot.clone())))
+        let policy = self.effective()?;
+        ScopedAuthorizer::new(Arc::new(self.policy(policy.clone())))
             .authorize(identity, input)
             .map_err(|_| PermissionError::Unauthorized)?;
-        Ok(snapshot)
+        Ok(policy)
     }
 
     /// The effective policy from live entity queries or the configured external storage.
@@ -618,7 +634,7 @@ impl Permissions {
         engine::apply_changes(&mut document, &edit.changes);
         engine::validate_edit(&current.document, &document)?;
         if !engine::superadmin_grants_unchanged(&current.document, &document)
-            && !engine::is_superadmin(&current.document, identity, policy.superadmin.as_ref())
+            && !engine::is_superadmin(&current, identity, policy.superadmin.as_ref())
         {
             return Err(PermissionError::Unauthorized);
         }
@@ -679,7 +695,7 @@ fn project<T: Eventable>(context: &MykoServerContext, items: &[T]) {
 
 #[derive(Clone)]
 struct SnapshotPolicy {
-    snapshot: Arc<PermissionSnapshot>,
+    policy: Arc<engine::IndexedPolicy>,
     mode: CredentialScopeMode,
     superadmin: Option<crate::AdminEmail>,
 }
@@ -717,11 +733,10 @@ impl ScopePolicy for SnapshotPolicy {
             }
             _ => {}
         }
-        let document = &self.snapshot.document;
         // A superadmin is allowed everything its token names, so a down-scoped
         // token stays narrow.
         let decision =
-            engine::explicit_decision(document, identity, scope, self.superadmin.as_ref());
+            engine::explicit_decision(&self.policy, identity, scope, self.superadmin.as_ref());
         if decision == ScopeDecision::Allow
             && matches!(self.mode, CredentialScopeMode::TokenScopes)
             && !identity
@@ -788,10 +803,10 @@ impl ScopePolicy for Permissions {
         let Ok(mut memo) = self.0.access.lock() else {
             return Some(engine::deny_all());
         };
-        memo.refresh(Some(&policy));
+        let policy = memo.refresh(Some(&policy));
         Some(
             memo.anonymous
-                .get_or_insert_with(|| engine::anonymous_access(&policy.document))
+                .get_or_insert_with(|| engine::anonymous_access(&policy))
                 .clone(),
         )
     }
@@ -815,7 +830,8 @@ impl AccessPolicy for Permissions {
         let Ok(mut memo) = self.0.access.lock() else {
             return engine::deny_all();
         };
-        memo.refresh(policy.as_ref());
+        // No policy yet compiles as an empty one, as `effective` reads it.
+        let policy = memo.refresh(policy.as_ref());
         let mut scopes = match self.0.mode {
             CredentialScopeMode::LocalGrants => Vec::new(),
             CredentialScopeMode::TokenScopes => identity.scopes.clone(),
@@ -830,18 +846,11 @@ impl AccessPolicy for Permissions {
         if let Some(access) = memo.by_principal.get(&key) {
             return access.clone();
         }
-        let compile = |document: &crate::PermissionDocument| {
-            engine::compile_access(
-                document,
-                identity,
-                self.0.mode,
-                self.superadmin_email().as_ref(),
-            )
-        };
-        // No policy yet compiles as an empty one, as `effective` reads it.
-        let access = policy.as_ref().map_or_else(
-            || compile(&crate::PermissionDocument::default()),
-            |policy| compile(&policy.document),
+        let access = engine::compile_access(
+            &policy,
+            identity,
+            self.0.mode,
+            self.superadmin_email().as_ref(),
         );
         memo.by_principal.insert(key, access.clone());
         access

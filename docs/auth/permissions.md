@@ -511,9 +511,10 @@ are one database transaction.
 
 Each host keeps the accepted policy in memory as a `PermissionSnapshot`: the
 authority row and a `PermissionDocument` built from the rows. After an edit a
-host rebuilds and validates that document, and compiles each caller's access
-again on their next request. Both take time in proportion to the number of
-records. `tests/scale.rs` measures them.
+host rebuilds and validates that document, and the first request indexes it by
+caller. Those steps take time in proportion to the number of records. Each
+caller's access is then compiled again on their next request from that
+caller's own records and the role grants. `tests/scale.rs` measures each.
 
 ### History
 
