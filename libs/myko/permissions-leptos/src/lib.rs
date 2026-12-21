@@ -1,5 +1,5 @@
 //! Permission components driven by a server's versioned discovery contract.
-// Group editing stays until stored groups migrate to roles.
+// Stored groups and memberships stay readable until they migrate to roles.
 #![allow(deprecated)]
 mod components;
 mod connection;
@@ -17,18 +17,17 @@ pub use access::{
     use_grant_subject_options, use_grantable_scopes, use_resource_grants, use_superadmins,
 };
 pub use components::{
-    EmailRoleRulesEditor, GroupMembershipEditor, PermissionExplorer, PermissionMutationStatus,
-    PrincipalAccessInspector, ResourceGrantsEditor, RoleEditor, SuperadminList,
+    EmailRoleRulesEditor, PermissionExplorer, PermissionMutationStatus, PrincipalAccessInspector,
+    ResourceGrantsEditor, RoleEditor, SuperadminList,
 };
 pub use connection::{
     PermissionConnection, PermissionMutationState, use_permission_resources, use_permissions,
 };
-pub use editing::{MembershipEdit, RoleEdit, RoleRuleChoice, set_role_rule};
+pub use editing::{RoleEdit, RoleRuleChoice, set_role_rule};
 pub use myko_permissions;
 
 pub use controllers::{
-    GroupMembershipController, MembershipEditorRow, PermissionEditError, PermissionEditorStatus,
-    RoleEditorController, use_group_membership_editor, use_role_editor,
+    PermissionEditError, PermissionEditorStatus, RoleEditorController, use_role_editor,
 };
 pub use matrix::{
     PermissionMatrixRow, PermissionTreeRow, inspection_matrix, permission_matrix, permission_tree,

@@ -1,4 +1,4 @@
-use myko_permissions::{PermissionEffect, PermissionMembership, PermissionRole, PermissionRule};
+use myko_permissions::{PermissionEffect, PermissionRole, PermissionRule};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoleRuleChoice {
@@ -37,13 +37,6 @@ pub fn set_role_rule(role: &mut PermissionRole, scope: &str, choice: RoleRuleCho
 pub struct RoleEdit {
     pub expected_revision: u64,
     pub role: PermissionRole,
-    pub reason: String,
-}
-#[derive(Clone, Debug)]
-pub struct MembershipEdit {
-    pub expected_revision: u64,
-    pub membership: PermissionMembership,
-    pub member: bool,
     pub reason: String,
 }
 

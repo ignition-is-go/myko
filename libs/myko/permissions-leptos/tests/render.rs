@@ -4,8 +4,7 @@
 
 use leptos::{prelude::*, reactive::owner::Owner};
 use myko_permissions_leptos::{
-    GroupMembershipEditor, PermissionExplorer, PrincipalAccessInspector, RoleEditor,
-    myko_permissions::*,
+    PermissionExplorer, PrincipalAccessInspector, RoleEditor, myko_permissions::*,
 };
 
 fn fixture() -> PermissionStructure {
@@ -88,12 +87,29 @@ fn role_editor_exposes_three_choices_and_is_readonly_without_capability() {
 }
 
 #[test]
-fn membership_loading_and_local_inspection_limits_are_explicit() {
+fn local_inspection_limits_are_explicit() {
     Owner::new().with(|| {
-        let html = view! { <GroupMembershipEditor structure=Signal::stored(None) group_id=PermissionGroupId::from("operators")/> }.to_html();
-        assert!(html.contains("Loading permissions"));
-        let inspection = PermissionPrincipalInspection { email: None, version: PERMISSION_STRUCTURE_VERSION, status: PermissionInspectionStatus::Ready, message: String::new(), revision: Some(1), principal_id: PermissionPrincipalId::from("alice"), scopes: vec![PermissionScopeExplanation { scope: "ForeignCamera:write".into(), allowed: true, steps: vec![PermissionDecisionStep { scope: "ForeignProject:write".into(), decision: "Allow".into(), distance: 1, sources: vec![PermissionRuleSource::Role("operator".into())] }] }] };
-        let html = view! { <PrincipalAccessInspector inspection=Signal::stored(Some(inspection))/> }.to_html();
+        let inspection = PermissionPrincipalInspection {
+            email: None,
+            version: PERMISSION_STRUCTURE_VERSION,
+            status: PermissionInspectionStatus::Ready,
+            message: String::new(),
+            revision: Some(1),
+            principal_id: PermissionPrincipalId::from("alice"),
+            scopes: vec![PermissionScopeExplanation {
+                scope: "ForeignCamera:write".into(),
+                allowed: true,
+                steps: vec![PermissionDecisionStep {
+                    scope: "ForeignProject:write".into(),
+                    decision: "Allow".into(),
+                    distance: 1,
+                    sources: vec![PermissionRuleSource::Role("operator".into())],
+                }],
+            }],
+        };
+        let html =
+            view! { <PrincipalAccessInspector inspection=Signal::stored(Some(inspection))/> }
+                .to_html();
         assert!(html.contains("Local grant evaluation only"));
         assert!(html.contains("ForeignProject:write"));
         assert!(html.contains("Role operator"));
@@ -163,18 +179,12 @@ fn default_editors_do_not_render_reason_inputs_or_require_them_to_save() {
         let role = PermissionRole { id: PermissionRoleId::from("operator"), authority_id: PermissionAuthorityId::from("permissions"), name: "Operators".into(), enabled: true, rules: vec![] };
         if let Some(document) = &mut value.document {
             document.roles.push(role.clone());
-            document.groups.push(PermissionGroup { id: PermissionGroupId::from("operators"), authority_id: PermissionAuthorityId::from("permissions"), name: "Operators".into(), enabled: true });
             document.principals.push(PermissionPrincipal { email: None, id: PermissionPrincipalId::from("alice"), authority_id: PermissionAuthorityId::from("permissions"), issuer: "fixture".into(), subject: "alice".into(), kind: PermissionPrincipalKind::User, enabled: true, name: "Alice".into() });
         }
-        value.commands = ["UpsertPermissionRole", "UpsertPermissionMembership"].map(|operation| PermissionCommandCapability { operation: operation.into(), allowed: true }).to_vec();
+        value.commands = ["UpsertPermissionRole"].map(|operation| PermissionCommandCapability { operation: operation.into(), allowed: true }).to_vec();
         let role_html = view! { <RoleEditor structure=Signal::stored(Some(value.clone())) role on_save=Callback::new(|_| {})/> }.to_html();
         assert!(!role_html.contains("Reason for"));
         assert!(!role_html.contains("<input"));
         assert!(role_html.contains("<button type=\"button\">Save role</button>"));
-        let membership_html = view! { <GroupMembershipEditor structure=Signal::stored(Some(value)) group_id=PermissionGroupId::from("operators") on_save=Callback::new(|_| {})/> }.to_html();
-        assert!(!membership_html.contains("Reason for"));
-        assert!(!membership_html.contains("<input"));
-        assert!(!membership_html.contains("disabled"));
-        assert!(membership_html.contains("Add member"));
     });
 }

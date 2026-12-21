@@ -1,8 +1,6 @@
-#![allow(deprecated)]
 use leptos::prelude::*;
 use myko_permissions_leptos::{
-    GroupMembershipEditor, MembershipEdit, PermissionExplorer, PrincipalAccessInspector, RoleEdit,
-    RoleEditor, myko_permissions::*,
+    PermissionExplorer, PrincipalAccessInspector, RoleEdit, RoleEditor, myko_permissions::*,
 };
 
 fn fixture() -> PermissionStructure {
@@ -15,12 +13,6 @@ fn fixture() -> PermissionStructure {
         kind: PermissionPrincipalKind::User,
         enabled: true,
         name: "Alice".into(),
-    };
-    let group = PermissionGroup {
-        id: PermissionGroupId::from("operators"),
-        authority_id: PermissionAuthorityId::from("permissions"),
-        name: "Operators".into(),
-        enabled: true,
     };
     let role = PermissionRole {
         id: PermissionRoleId::from("camera-operator"),
@@ -67,20 +59,15 @@ fn fixture() -> PermissionStructure {
         }],
         document: Some(PermissionDocument {
             principals: vec![principal],
-            groups: vec![group],
             roles: vec![role],
             ..PermissionDocument::default()
         }),
-        commands: [
-            "UpsertPermissionRole",
-            "UpsertPermissionMembership",
-            "RemovePermissionMembership",
-        ]
-        .map(|operation| PermissionCommandCapability {
-            operation: operation.into(),
-            allowed: true,
-        })
-        .to_vec(),
+        commands: ["UpsertPermissionRole"]
+            .map(|operation| PermissionCommandCapability {
+                operation: operation.into(),
+                allowed: true,
+            })
+            .to_vec(),
     }
 }
 
@@ -100,28 +87,6 @@ fn Demo() -> impl IntoView {
                 value.revision = value.revision.map(|revision| revision.saturating_add(1));
                 message.set(format!(
                     "Role saved in disposable memory. Revision {}. {}",
-                    value.revision.unwrap_or(0),
-                    edit.reason
-                ));
-            }
-        });
-    });
-    let membership_save = Callback::new(move |edit: MembershipEdit| {
-        structure.update(|value| {
-            if let Some(value) = value
-                && value.revision == Some(edit.expected_revision)
-            {
-                if let Some(document) = &mut value.document {
-                    document
-                        .memberships
-                        .retain(|entry| entry.id != edit.membership.id);
-                    if edit.member {
-                        document.memberships.push(edit.membership);
-                    }
-                }
-                value.revision = value.revision.map(|revision| revision.saturating_add(1));
-                message.set(format!(
-                    "Membership saved in disposable memory. Revision {}. {}",
                     value.revision.unwrap_or(0),
                     edit.reason
                 ));
@@ -165,7 +130,6 @@ fn Demo() -> impl IntoView {
         <p id="save-status" role="status">{move || message.get()}</p>
         {move || structure.get().and_then(|value| value.document).map(|document| view! {
             {document.roles.into_iter().map(|role| view! { <RoleEditor structure=Signal::from(structure) role on_save=role_save/> }).collect_view()}
-            <GroupMembershipEditor structure=Signal::from(structure) group_id=PermissionGroupId::from("operators") on_save=membership_save/>
         })}
         <PrincipalAccessInspector inspection/>
     }

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use leptos::prelude::*;
 use myko_permissions_leptos::{
-    MembershipEdit, PermissionEditorStatus, RoleEdit, RoleRuleChoice, inspection_matrix,
+    PermissionEditorStatus, RoleEdit, RoleRuleChoice, inspection_matrix,
     myko_permissions::{
         PERMISSION_STRUCTURE_VERSION, PermissionAuthorityId, PermissionCommandCapability,
         PermissionDocument, PermissionEffect, PermissionEntityDescription, PermissionGroup,
@@ -14,7 +14,7 @@ use myko_permissions_leptos::{
         PermissionPrincipalKind, PermissionRole, PermissionRoleId, PermissionRule,
         PermissionScopeExplanation, PermissionStructure,
     },
-    permission_matrix, use_group_membership_editor, use_role_editor,
+    permission_matrix, use_role_editor,
 };
 
 fn snapshot() -> PermissionStructure {
@@ -255,64 +255,6 @@ fn hidden_policy_and_changed_selection_cannot_expose_or_submit_previous_role() {
 }
 
 #[test]
-fn headless_membership_checks_each_operation_and_current_target() {
-    Owner::new().with(|| {
-        let source = RwSignal::new(Some(snapshot()));
-        let selected = RwSignal::new(PermissionGroupId::from("group-a"));
-        let edits = Arc::new(Mutex::new(Vec::<MembershipEdit>::new()));
-        let captured = edits.clone();
-        let editor = use_group_membership_editor(
-            source.into(),
-            selected.into(),
-            Some(Callback::new(move |edit| {
-                captured
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(edit);
-            })),
-        );
-        assert_eq!(editor.status(), PermissionEditorStatus::Ready);
-        editor.reason.set("Membership update".into());
-        assert!(
-            editor
-                .set_member(&PermissionPrincipalId::from("alice"), false)
-                .is_err()
-        );
-        assert_eq!(
-            editor.set_member(&PermissionPrincipalId::from("bob"), true),
-            Ok(())
-        );
-        let saved = edits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(saved.len(), 1);
-        assert_eq!(
-            saved
-                .first()
-                .map(|edit| edit.membership.principal_id.clone()),
-            Some(PermissionPrincipalId::from("bob"))
-        );
-        drop(saved);
-        selected.set(PermissionGroupId::from("group-b"));
-        assert_eq!(editor.group_name().as_deref(), Some("Readers"));
-        assert!(editor.reason.get_untracked().is_empty());
-        source.update(|value| {
-            if let Some(value) = value {
-                value.revision = Some(6);
-            }
-        });
-        assert_eq!(editor.status(), PermissionEditorStatus::Stale);
-        assert!(
-            editor
-                .set_member(&PermissionPrincipalId::from("bob"), true)
-                .is_err()
-        );
-        source.set(None);
-        assert!(editor.rows().is_empty());
-    });
-}
-
-#[test]
 fn an_app_can_render_and_submit_with_its_own_markup_only() {
     Owner::new().with(|| {
         let saved = Arc::new(Mutex::new(None::<RoleEdit>));
@@ -340,26 +282,16 @@ fn reload_invalidates_derived_status_without_another_server_update() {
             Signal::stored(PermissionRoleId::from("role-a")),
             Some(Callback::new(|_| {})),
         );
-        let group = use_group_membership_editor(
-            source.into(),
-            Signal::stored(PermissionGroupId::from("group-a")),
-            Some(Callback::new(|_| {})),
-        );
         let role_status = Memo::new(move |_| role.status());
-        let group_status = Memo::new(move |_| group.status());
         assert_eq!(role_status.get(), PermissionEditorStatus::Ready);
-        assert_eq!(group_status.get(), PermissionEditorStatus::Ready);
         source.update(|value| {
             if let Some(value) = value {
                 value.revision = Some(6);
             }
         });
         assert_eq!(role_status.get(), PermissionEditorStatus::Stale);
-        assert_eq!(group_status.get(), PermissionEditorStatus::Stale);
         role.reload();
-        group.reload();
         assert_eq!(role_status.get(), PermissionEditorStatus::Ready);
-        assert_eq!(group_status.get(), PermissionEditorStatus::Ready);
     });
 }
 
@@ -404,63 +336,6 @@ fn role_submission_generates_audit_context_when_optional_context_is_blank() {
     });
 }
 
-#[test]
-fn membership_submission_generates_action_specific_audit_context() {
-    Owner::new().with(|| {
-        let mut value = snapshot();
-        for command in &mut value.commands {
-            if command.operation == "RemovePermissionMembership" {
-                command.allowed = true;
-            }
-        }
-        let edits = Arc::new(Mutex::new(Vec::<MembershipEdit>::new()));
-        let captured = edits.clone();
-        let editor = use_group_membership_editor(
-            Signal::stored(Some(value)),
-            Signal::stored(PermissionGroupId::from("group-a")),
-            Some(Callback::new(move |edit| {
-                captured
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(edit);
-            })),
-        );
-        assert_eq!(
-            editor.set_member(&PermissionPrincipalId::from("bob"), true),
-            Ok(())
-        );
-        editor.reason.set(" \t ".into());
-        assert_eq!(
-            editor.set_member(&PermissionPrincipalId::from("alice"), false),
-            Ok(())
-        );
-        editor.reason.set("Application onboarding".into());
-        assert_eq!(
-            editor.set_member(&PermissionPrincipalId::from("bob"), true),
-            Ok(())
-        );
-        let edits = edits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(
-            edits
-                .iter()
-                .map(|edit| edit.reason.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "Add group membership",
-                "Remove group membership",
-                "Application onboarding"
-            ]
-        );
-        assert_eq!(
-            edits.iter().map(|edit| edit.member).collect::<Vec<_>>(),
-            [true, false, true]
-        );
-        drop(edits);
-    });
-}
-
 fn administration_connection(
     structure: RwSignal<Option<PermissionStructure>>,
 ) -> myko_permissions_leptos::PermissionConnection {
@@ -470,7 +345,6 @@ fn administration_connection(
         inspection: Signal::stored(None),
         mutation: RwSignal::new(myko_permissions_leptos::PermissionMutationState::Idle),
         save_role: Callback::new(|_: RoleEdit| {}),
-        save_membership: Callback::new(|_: MembershipEdit| {}),
     }
 }
 

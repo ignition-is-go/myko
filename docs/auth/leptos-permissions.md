@@ -44,9 +44,7 @@ Set `permissions.selected_principal` to a selected ID from the discovered
 permission document to request its local access explanation.
 
 For each discovered role, render a `RoleEditor` with `structure`, `role`, and
-`on_save=permissions.save_role`. Render `GroupMembershipEditor` with `structure`,
-a discovered `group_id`, and `on_save=permissions.save_membership`. Omit `on_save`
-for read-only editors. Display `permissions.mutation` alongside those controls to
+`on_save=permissions.save_role`. Omit `on_save` for read-only editors. Display `permissions.mutation` alongside those controls to
 show pending, saved, error, and uncertain outcomes.
 
 The native server links `myko-permissions` with its `server` feature and attaches
@@ -66,8 +64,7 @@ insert elements, require CSS classes, or choose your app's controls.
 groups the server's access explanations into the same layout. A missing cell means
 the server did not describe that action. It does not mean Deny or Inherit.
 
-Use `use_role_editor` and `use_group_membership_editor` to keep the default editing
-behavior while rendering your own forms. For example, connect a headless role
+Use `use_role_editor` to keep the default editing behavior while rendering your own forms. For example, connect a headless role
 editor to the existing mutation callback.
 
 ```rust,ignore
@@ -195,8 +192,7 @@ Role rules have three settings. **Allow** grants the scope, **Deny** rejects it,
 and **Inherit** removes that role's explicit rule. Other roles and overrides still
 participate in the effective result.
 
-Membership edits change which groups contribute rules to a principal. Both role
-and membership edits use the existing protected administration commands with an
+Role edits use the existing protected administration commands with an
 expected policy revision and an automatically supplied audit description. Users
 do not need to explain each edit. The server rechecks authorization,
 references, and the last effective administrator before committing.

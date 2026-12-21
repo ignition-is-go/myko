@@ -7,11 +7,10 @@ use leptos::prelude::*;
 use myko_permissions::{
     GetPermissionStructure, InspectPermissionPrincipal, PERMISSION_STRUCTURE_VERSION,
     PermissionChangeResult, PermissionInspectionStatus, PermissionPrincipalId,
-    PermissionPrincipalInspection, PermissionStructure, RemovePermissionMembership,
-    UpsertPermissionMembership, UpsertPermissionRole,
+    PermissionPrincipalInspection, PermissionStructure, UpsertPermissionRole,
 };
 
-use crate::{MembershipEdit, RoleEdit};
+use crate::RoleEdit;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionMutationState {
@@ -30,7 +29,6 @@ pub struct PermissionConnection {
     pub inspection: Signal<Option<PermissionPrincipalInspection>>,
     pub mutation: RwSignal<PermissionMutationState>,
     pub save_role: Callback<RoleEdit>,
-    pub save_membership: Callback<MembershipEdit>,
 }
 
 fn unavailable(message: String) -> PermissionStructure {
@@ -135,14 +133,13 @@ pub fn use_permissions() -> PermissionConnection {
         }
     });
     let role_sink = myko_leptos::use_command_sink();
-    let role_epoch = epoch.clone();
     let save_role = Callback::new(move |edit: RoleEdit| {
         if mutation.get_untracked() == PermissionMutationState::Pending {
             return;
         }
         mutation.set(PermissionMutationState::Pending);
-        let request = role_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let completion_epoch = role_epoch.clone();
+        let request = epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let completion_epoch = epoch.clone();
         role_sink.dispatch::<_, PermissionChangeResult>(
             UpsertPermissionRole {
                 expected_revision: edit.expected_revision,
@@ -152,41 +149,12 @@ pub fn use_permissions() -> PermissionConnection {
             move |result| completed(mutation, &completion_epoch, request, result),
         );
     });
-    let membership_sink = myko_leptos::use_command_sink();
-    let save_membership = Callback::new(move |edit: MembershipEdit| {
-        if mutation.get_untracked() == PermissionMutationState::Pending {
-            return;
-        }
-        mutation.set(PermissionMutationState::Pending);
-        let request = epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let completion_epoch = epoch.clone();
-        if edit.member {
-            membership_sink.dispatch::<_, PermissionChangeResult>(
-                UpsertPermissionMembership {
-                    expected_revision: edit.expected_revision,
-                    membership: edit.membership,
-                    reason: edit.reason,
-                },
-                move |result| completed(mutation, &completion_epoch, request, result),
-            );
-        } else {
-            membership_sink.dispatch::<_, PermissionChangeResult>(
-                RemovePermissionMembership {
-                    expected_revision: edit.expected_revision,
-                    id: edit.membership.id,
-                    reason: edit.reason,
-                },
-                move |result| completed(mutation, &completion_epoch, request, result),
-            );
-        }
-    });
     PermissionConnection {
         structure,
         selected_principal,
         inspection,
         mutation,
         save_role,
-        save_membership,
     }
 }
 
