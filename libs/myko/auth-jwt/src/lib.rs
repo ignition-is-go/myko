@@ -217,16 +217,6 @@ impl JwtAuthenticator {
         self
     }
 
-    /// Classify principals as `myko-auth0` 7.1 did: a service is any token with
-    /// `gty: client-credentials` or a subject ending in `@clients`. Kept for
-    /// the deprecated `myko-auth0` types; new code uses the default rule.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_legacy_auth0_service_rule(mut self) -> Self {
-        self.is_service = is_legacy_auth0_service;
-        self
-    }
-
     /// Fetch signing keys with the caller's HTTP trust roots and policy.
     #[must_use]
     pub fn with_http_client(mut self, http: reqwest::Client) -> Self {
@@ -506,11 +496,6 @@ impl JwtAuthenticator {
 fn is_service(claims: &Value, subject: &str, client_id: Option<&str>) -> bool {
     claims.get("gty").and_then(Value::as_str) == Some("client-credentials")
         || client_id.is_some_and(|id| subject == id || subject.strip_suffix("@clients") == Some(id))
-}
-
-fn is_legacy_auth0_service(claims: &Value, subject: &str, _client_id: Option<&str>) -> bool {
-    claims.get("gty").and_then(Value::as_str) == Some("client-credentials")
-        || subject.ends_with("@clients")
 }
 
 fn decoding_key(jwk: &jsonwebtoken::jwk::Jwk) -> Result<DecodingKey, AuthError> {
