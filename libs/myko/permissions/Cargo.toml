@@ -97,5 +97,9 @@ name = "embedded_document"
 required-features = ["server"]
 
 [[test]]
+name = "scale"
+required-features = ["server"]
+
+[[test]]
 name = "tailed_changes"
 required-features = ["server"]
