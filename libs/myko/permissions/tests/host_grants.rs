@@ -357,41 +357,65 @@ fn h5_input_a_caller_edit_would_refuse_is_refused_and_changes_nothing() -> TestR
     Ok(())
 }
 
+const PAST_OLD_CAP: usize = 12_000;
+
+fn many_grants(count: usize) -> Vec<PermissionGrant> {
+    (0..count)
+        .map(|n| {
+            principal_grant(
+                &format!("g{n}"),
+                &format!("f{n}"),
+                "maker",
+                &["HgFolder:read", "HgFolder:write"],
+            )
+        })
+        .collect()
+}
+
 #[test]
-fn h5_a_grant_past_the_ten_thousand_record_cap_is_refused() -> TestResult {
+fn h5_a_batch_past_ten_thousand_grants_applies_and_authorizes() -> TestResult {
     let f = fixture()?;
-    let doc = document(&f)?;
-    let used = doc.principals.len() + doc.bindings.len() + doc.roles.len() + doc.grants.len();
-    let mut next = 0usize;
-    let mut left = 10_000 - used;
-    while left > 0 {
-        let take = left.min(1000);
-        let batch = (0..take)
-            .map(|_| {
-                next += 1;
-                principal_grant(
-                    &format!("g{next}"),
-                    &format!("f{next}"),
-                    "maker",
-                    &["HgFolder:read"],
-                )
-            })
-            .collect();
-        admin_grants(&f, batch)?;
-        left -= take;
-    }
     let before = revision(&f);
-    let refused = grant_host(&f, "one-too-many", &user("maker"), &read_write());
-    assert_eq!(
-        refused,
-        Err(PermissionError::Invalid(
-            "permission document exceeds 10000 records and rules".into()
-        ))
+    let started = std::time::Instant::now();
+    let applied = admin_grants(&f, many_grants(PAST_OLD_CAP))?;
+    eprintln!(
+        "h5: {PAST_OLD_CAP}-grant batch applied in {:?}",
+        started.elapsed()
     );
-    assert_eq!(revision(&f), before);
-    // Removing under the cap still works, so a full policy can be pruned.
-    grant_host(&f, "f1", &user("maker"), &[])?;
-    assert_eq!(revision(&f), before + 1);
+    assert_eq!(applied, before + 1);
+    assert!(document(&f)?.grants.len() >= PAST_OLD_CAP);
+    let started = std::time::Instant::now();
+    grant_host(&f, "one-more", &user("maker"), &read_write())?;
+    eprintln!(
+        "h5: host grant on a {PAST_OLD_CAP}-grant policy in {:?}",
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    assert!(can_create(&f, "maker", &format!("f{}", PAST_OLD_CAP - 1)));
+    assert!(can_create(&f, "maker", "one-more"));
+    assert!(!can_create(&f, "maker", "ungranted"));
+    eprintln!("h5: three access checks in {:?}", started.elapsed());
+    Ok(())
+}
+
+#[test]
+fn h5b_a_stored_policy_past_ten_thousand_records_loads_from_entities() -> TestResult {
+    let seed = bootstrapped_seed()?;
+    let mut next = seed.load()?.ok_or("no seed policy")?;
+    let stored = next.revision;
+    next.document.principals.push(recorded("maker", "maker"));
+    next.document.grants.extend(many_grants(PAST_OLD_CAP));
+    next.revision += 1;
+    seed.compare_and_swap(Some(stored), &next)?;
+    let started = std::time::Instant::now();
+    let f = fixture_from(&seed)?;
+    eprintln!(
+        "h5b: {PAST_OLD_CAP}-grant policy imported and loaded in {:?}",
+        started.elapsed()
+    );
+    assert!(document(&f)?.grants.len() >= PAST_OLD_CAP);
+    assert!(can_create(&f, "maker", "f0"));
+    assert!(!can_create(&f, "maker", "ungranted"));
     Ok(())
 }
 

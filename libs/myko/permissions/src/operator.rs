@@ -100,13 +100,9 @@ pub fn commit_operator(
     mode: PermissionChangeMode,
     allow_lockout: bool,
 ) -> PermissionResult<PermissionChangeResult> {
-    if operator.trim().is_empty()
-        || reason.trim().is_empty()
-        || operator.len() > 4096
-        || reason.len() > 4096
-    {
+    if operator.trim().is_empty() || reason.trim().is_empty() {
         return Err(PermissionError::Invalid(
-            "operator identity and reason must be nonempty and at most 4096 bytes".into(),
+            "operator identity and reason must be nonempty".into(),
         ));
     }
     engine::validate(&document, false)?;

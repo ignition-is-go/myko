@@ -25,18 +25,12 @@ use crate::{
     },
 };
 
-const MAX_RECORDS: usize = 10_000;
-const MAX_TEXT_BYTES: usize = 4096;
-
 fn invalid(message: impl Into<String>) -> PermissionError {
     PermissionError::Invalid(message.into())
 }
 
 fn text(value: &str, label: &str) -> PermissionResult<()> {
-    if value.trim().is_empty()
-        || value.len() > MAX_TEXT_BYTES
-        || value.chars().any(char::is_control)
-    {
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
         return Err(invalid(format!("invalid {label}")));
     }
     Ok(())
@@ -287,24 +281,6 @@ fn keep_lowest<T: WithId, K: Ord>(
 }
 
 pub fn validate(document: &PermissionDocument, require_known_scopes: bool) -> PermissionResult<()> {
-    let records = [
-        document.principals.len(),
-        document.groups.len(),
-        document.memberships.len(),
-        document.roles.len(),
-        document.bindings.len(),
-        document.overrides.len(),
-        document.grants.len(),
-        document.role_rules.len(),
-    ]
-    .into_iter()
-    .chain(document.roles.iter().map(|role| role.rules.len()))
-    .fold(0usize, usize::saturating_add);
-    if records > MAX_RECORDS {
-        return Err(invalid(
-            "permission document exceeds 10000 records and rules",
-        ));
-    }
     let principals = ids(&document.principals, "principal ID")?;
     let groups = ids(&document.groups, "group ID")?;
     ids(&document.memberships, "membership ID")?;
@@ -575,13 +551,7 @@ impl From<PermissionGrantChange> for Change {
     }
 }
 
-pub fn apply_changes(
-    document: &mut PermissionDocument,
-    changes: &[Change],
-) -> PermissionResult<()> {
-    if changes.len() > MAX_RECORDS {
-        return Err(invalid("permission batch exceeds 10000 changes"));
-    }
+pub fn apply_changes(document: &mut PermissionDocument, changes: &[Change]) {
     for change in changes {
         let change = match change {
             Change::Permission(change) => change,
@@ -627,7 +597,6 @@ pub fn apply_changes(
             }
         }
     }
-    Ok(())
 }
 
 const fn kind_matches(stored: PermissionPrincipalKind, verified: &PrincipalKind) -> bool {

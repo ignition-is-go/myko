@@ -19,11 +19,6 @@ use crate::{
 use myko_auth::RoleKey;
 use std::collections::BTreeSet;
 
-/// How many times a call re-reads the policy after another writer wins the
-/// compare-and-swap before it gives up with [`PermissionError::Busy`].
-const ATTEMPTS: usize = 8;
-const MAX_REASON_BYTES: usize = 4096;
-
 /// Who a host grant is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostGrantSubject {
@@ -136,9 +131,9 @@ impl Permissions {
     /// Neither is recorded for a removal.
     ///
     /// # Errors
-    /// Invalid input, a missing role or principal, the record cap, a change that
-    /// would leave no administrator, storage failure, or [`PermissionError::Busy`]
-    /// after repeated conflicts.
+    /// Invalid input, a missing role or principal, a change that would leave no
+    /// administrator, or storage failure. A conflicting writer causes a retry,
+    /// never an error.
     pub fn set_grant_as_host(
         &self,
         resource: &PermissionResource,
@@ -146,10 +141,7 @@ impl Permissions {
         allow: &[String],
         reason: &str,
     ) -> PermissionResult<PermissionChangeResult> {
-        if reason.trim().is_empty()
-            || reason.len() > MAX_REASON_BYTES
-            || reason.chars().any(char::is_control)
-        {
+        if reason.trim().is_empty() || reason.chars().any(char::is_control) {
             return Err(PermissionError::Invalid("invalid host grant reason".into()));
         }
         let mut wanted = Vec::with_capacity(allow.len());
@@ -159,7 +151,8 @@ impl Permissions {
             }
         }
         let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
-        for _ in 0..ATTEMPTS {
+        // Each conflict means another writer committed, so retrying always makes progress.
+        loop {
             self.refresh_locked()?;
             let current = self.effective()?;
             let stored = (current.revision != 0).then_some(current.revision);
@@ -230,14 +223,14 @@ impl Permissions {
                     self.publish(Some(next))?;
                     return Ok(result);
                 }
-                Err(PermissionError::Conflict { .. }) => {}
+                // On a shared log the winning edit may not have reached this host yet.
+                Err(PermissionError::Conflict { .. }) => std::thread::yield_now(),
                 Err(error) => {
                     self.fail(error.clone());
                     return Err(error);
                 }
             }
         }
-        Err(PermissionError::Busy)
     }
 
     /// Every grant on `resource`, ordered by ID. Grants on rows above or below

@@ -11,8 +11,6 @@ use myko::{
 use myko_auth::EntityAction;
 use std::sync::Arc;
 
-const LIMIT: usize = 100;
-
 fn label(row: &dyn AnyItem, id: &str) -> String {
     let value = serde_json::to_value(row).unwrap_or_default();
     ["name", "title", "label", "displayName"]
@@ -78,10 +76,6 @@ impl ReportHandler for GetPermissionResources {
                             && !id.to_lowercase().contains(&needle)
                         {
                             continue;
-                        }
-                        if result.rows.len() == LIMIT {
-                            result.more = true;
-                            break;
                         }
                         result.rows.push(PermissionResourceOption {
                             id: id.to_string(),

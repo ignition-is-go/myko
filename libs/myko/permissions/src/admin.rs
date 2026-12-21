@@ -19,7 +19,7 @@ impl AdminEmail {
     /// Rejects blank, malformed, or oversized configuration.
     pub fn new(email: impl Into<String>) -> PermissionResult<Self> {
         let email = email.into();
-        if email.len() > 4096 || email.chars().any(char::is_control) {
+        if email.chars().any(char::is_control) {
             return Err(invalid_email());
         }
         normalize_email(&email).map(Self).ok_or_else(invalid_email)
