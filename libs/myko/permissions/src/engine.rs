@@ -979,16 +979,20 @@ pub const fn protected_entities() -> [&'static str; 9] {
 
 /// At least one enabled principal is bound directly to the superadmin role.
 pub fn has_administrator(document: &PermissionDocument) -> bool {
-    document
-        .principals
+    let bound: BTreeSet<&PermissionPrincipalId> = document
+        .bindings
         .iter()
-        .filter(|principal| principal.enabled)
-        .any(|principal| {
-            let grantee = PermissionGrantee::Principal(principal.id.clone());
-            document.bindings.iter().any(|binding| {
-                binding.role_id.as_ref() == SUPERADMIN_ROLE_ID && binding.grantee == grantee
-            })
+        .filter(|binding| binding.role_id.as_ref() == SUPERADMIN_ROLE_ID)
+        .filter_map(|binding| match &binding.grantee {
+            PermissionGrantee::Principal(id) => Some(id),
+            PermissionGrantee::Group(_) => None,
         })
+        .collect();
+    !bound.is_empty()
+        && document
+            .principals
+            .iter()
+            .any(|principal| principal.enabled && bound.contains(&principal.id))
 }
 
 /// The lockout guard. A configured superadmin email always leaves a way in.
