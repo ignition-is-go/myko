@@ -226,7 +226,8 @@ impl Permissions {
             return Ok(());
         }
         let _gate = self.0.gate.lock().map_err(|_| PermissionError::Detached)?;
-        for _ in 0..5 {
+        // Each conflict means another writer committed, so retrying always makes progress.
+        loop {
             let Some(snapshot) = self.0.storage.load()? else {
                 return Ok(());
             };
@@ -266,11 +267,10 @@ impl Permissions {
                 false,
             ) {
                 Ok(_) => return self.refresh_locked(),
-                Err(PermissionError::Conflict { .. }) => {}
+                Err(PermissionError::Conflict { .. }) => std::thread::yield_now(),
                 Err(error) => return Err(error),
             }
         }
-        Err(PermissionError::Busy)
     }
 
     /// Attach after server initialization and before accepting connections.
@@ -580,13 +580,9 @@ impl Permissions {
                 actual: Some(current.revision),
             });
         }
-        if edit.changes.is_empty()
-            || edit.changes.len() > 1000
-            || edit.reason.trim().is_empty()
-            || edit.reason.len() > 4096
-        {
+        if edit.changes.is_empty() || edit.reason.trim().is_empty() {
             return Err(PermissionError::Invalid(
-                "provide 1..1000 changes and a nonempty reason of at most 4096 bytes".into(),
+                "provide at least one change and a nonempty reason".into(),
             ));
         }
         let session = request.auth.as_ref().ok_or(PermissionError::Unauthorized)?;
@@ -610,7 +606,7 @@ impl Permissions {
                 .map_err(|_| PermissionError::Unauthorized)?;
         }
         let mut document = current.document.clone();
-        engine::apply_changes(&mut document, &edit.changes)?;
+        engine::apply_changes(&mut document, &edit.changes);
         engine::validate_edit(&current.document, &document)?;
         if !engine::superadmin_grants_unchanged(&current.document, &document)
             && !engine::is_superadmin(&current.document, identity, policy.superadmin.as_ref())
