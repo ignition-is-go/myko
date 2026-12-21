@@ -8,7 +8,7 @@ use crate::{
     commands::PermissionAdminOperation,
     engine,
     error::PermissionError,
-    model::{PermissionAuthority, PermissionPrincipal, PermissionPrincipalKind},
+    model::{PermissionPrincipal, PermissionPrincipalKind},
     runtime::Permissions,
 };
 use hyphae::MapExt;
@@ -27,7 +27,7 @@ fn snapshot(
     ctx: &ReportContext,
     operation: &str,
     arguments: &serde_json::Value,
-) -> Result<Arc<PermissionAuthority>, (PermissionInspectionStatus, String)> {
+) -> Result<Arc<crate::engine::IndexedPolicy>, (PermissionInspectionStatus, String)> {
     let session = ctx.req.auth.as_ref().ok_or_else(|| {
         (
             PermissionInspectionStatus::Denied,
@@ -131,7 +131,7 @@ impl ReportHandler for GetPermissionStructure {
                     message:
                         "Entity operation permissions; individual row policies are not described"
                             .into(),
-                    revision: Some(snapshot.revision),
+                    revision: Some(snapshot.authority.revision),
                     entities,
                     operations,
                     document: Some(snapshot.document.clone()),
@@ -190,7 +190,7 @@ impl ReportHandler for InspectPermissionPrincipal {
                             let mut steps = Vec::new();
                             let resolution = catalog.explain_scope(scope, |candidate| {
                                 let (decision, sources) = engine::explicit_decision_sources(
-                                    &snapshot.document,
+                                    &snapshot,
                                     &identity,
                                     candidate,
                                     superadmin.as_ref(),
@@ -223,7 +223,7 @@ impl ReportHandler for InspectPermissionPrincipal {
                             }
                         })
                         .collect();
-                    Ok((snapshot.revision, scopes, email))
+                    Ok((snapshot.authority.revision, scopes, email))
                 });
             let (status, message, revision, scopes, email) = match result {
                 Ok((revision, scopes, email)) => (

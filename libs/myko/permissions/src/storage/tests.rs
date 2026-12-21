@@ -1,17 +1,17 @@
 #![allow(clippy::panic_in_result_fn)]
 use super::*;
 use crate::model::{
-    PermissionAuditActor, PermissionAuthorityId, PermissionChangeMode, PermissionDocument,
+    PermissionAuditActor, PermissionAuthority, PermissionAuthorityId, PermissionChangeMode,
+    PermissionDocument, PermissionSnapshot,
 };
 use std::{sync::Barrier, thread};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-fn snapshot(revision: u64, change_id: &str) -> PermissionAuthority {
-    PermissionAuthority {
+fn snapshot(revision: u64, change_id: &str) -> PermissionSnapshot {
+    let authority = PermissionAuthority {
         id: PermissionAuthorityId::from(AUTHORITY_ID),
         revision,
-        document: PermissionDocument::default(),
         change_id: change_id.into(),
         actor: PermissionAuditActor::Operator {
             identity: "fixture-operator".into(),
@@ -22,6 +22,10 @@ fn snapshot(revision: u64, change_id: &str) -> PermissionAuthority {
         } else {
             PermissionChangeMode::Administration
         },
+    };
+    PermissionSnapshot {
+        authority,
+        document: PermissionDocument::default(),
     }
 }
 
@@ -42,7 +46,7 @@ fn durable_snapshots_reopen_with_audit_history_and_identical_retries_do_not_appe
         reopened
             .history()?
             .iter()
-            .map(|state| state.change_id.as_str())
+            .map(|state| state.authority.change_id.as_str())
             .collect::<Vec<_>>(),
         vec!["first", "second"]
     );
@@ -85,7 +89,10 @@ fn independent_writers_cannot_both_commit_the_same_revision() -> TestResult {
         1
     );
     assert_eq!(storage.history()?.len(), 2);
-    assert_eq!(storage.load()?.map(|state| state.revision), Some(2));
+    assert_eq!(
+        storage.load()?.map(|state| state.authority.revision),
+        Some(2)
+    );
     Ok(())
 }
 
@@ -107,7 +114,7 @@ fn stale_revisions_and_invalid_next_snapshots_leave_accepted_state_unchanged() -
         Err(PermissionError::Invalid(_))
     ));
     let mut invalid = snapshot(2, "wrong-id");
-    invalid.id = PermissionAuthorityId::from("other-authority");
+    invalid.authority.id = PermissionAuthorityId::from("other-authority");
     assert!(matches!(
         storage.compare_and_swap(Some(1), &invalid),
         Err(PermissionError::Invalid(_))
@@ -198,7 +205,7 @@ fn memory_store_shares_conditional_state_between_clones() -> TestResult {
     let storage = MemoryPermissionStorage::new();
     let clone = storage.clone();
     storage.compare_and_swap(None, &snapshot(1, "first"))?;
-    assert_eq!(clone.load()?.map(|state| state.revision), Some(1));
+    assert_eq!(clone.load()?.map(|state| state.authority.revision), Some(1));
     assert_eq!(
         clone.compare_and_swap(None, &snapshot(1, "different")),
         Err(PermissionError::Conflict {
@@ -206,5 +213,46 @@ fn memory_store_shares_conditional_state_between_clones() -> TestResult {
             actual: Some(1)
         })
     );
+    Ok(())
+}
+
+/// A journal line as 7.12 wrote it, when the authority row had a `document` field.
+const LINE_WRITTEN_BY_7_12: &str = concat!(
+    r#"{"revision":1,"document":{"principals":[],"groups":[],"memberships":[],"roles":"#,
+    r#"[{"authorityId":"permissions","name":"viewer","enabled":true,"rules":[],"id":"viewer"}],"#,
+    r#""bindings":[],"overrides":[],"grants":[],"roleRules":[]},"changeId":"first","#,
+    r#""actor":{"Operator":{"identity":"fixture-operator"}},"reason":"storage behavior fixture","#,
+    r#""mode":"Bootstrap","id":"permissions"}"#,
+    "\n"
+);
+
+#[cfg(unix)]
+#[test]
+fn a_journal_written_before_the_authority_row_lost_its_document_still_loads() -> TestResult {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("permissions.jsonl");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(LINE_WRITTEN_BY_7_12.as_bytes())?;
+    let storage = FilePermissionStorage::new(&path);
+
+    let loaded = storage.load()?.ok_or("the journal holds one snapshot")?;
+    assert_eq!(loaded.authority, snapshot(1, "first").authority);
+    assert_eq!(
+        loaded
+            .document
+            .roles
+            .iter()
+            .map(|role| role.name.as_str())
+            .collect::<Vec<_>>(),
+        ["viewer"]
+    );
+
+    storage.compare_and_swap(Some(1), &snapshot(2, "second"))?;
+    assert_eq!(storage.history()?.len(), 2);
     Ok(())
 }

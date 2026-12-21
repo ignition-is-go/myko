@@ -161,7 +161,7 @@ impl Host {
         Ok(self
             .permissions
             .snapshot()?
-            .map_or(0, |snapshot| snapshot.revision))
+            .map_or(0, |snapshot| snapshot.authority.revision))
     }
 
     /// Whether `name` may read rows of `project`.

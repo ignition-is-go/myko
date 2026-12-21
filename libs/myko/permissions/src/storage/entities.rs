@@ -8,12 +8,11 @@ use crate::{
         GetAllPermissionRoleBindings, GetAllPermissionRoleRules, GetAllPermissionRoles,
         PermissionAuthority, PermissionDocument, PermissionGrant, PermissionGroup,
         PermissionMembership, PermissionOverride, PermissionPrincipal, PermissionRole,
-        PermissionRoleBinding, PermissionRoleRule,
+        PermissionRoleBinding, PermissionRoleRule, PermissionSnapshot,
     },
 };
 use hyphae::{
-    Cell, CellImmutable, CellMap, Gettable, JoinExt, MapExt, Materialize, SubscriptionGuard,
-    Watchable,
+    CellImmutable, CellMap, Gettable, JoinExt, MapExt, Materialize, SubscriptionGuard, Watchable,
 };
 use myko::{
     common::with_id::WithId,
@@ -21,9 +20,12 @@ use myko::{
     request::RequestContext,
     server::{CheckedPersistError, MykoServerContext, RevisionGuard},
 };
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 type Rows<T> = CellMap<Arc<str>, Arc<T>, CellImmutable>;
@@ -38,7 +40,7 @@ struct Queries {
     overrides: Rows<PermissionOverride>,
     grants: Rows<PermissionGrant>,
     role_rules: Rows<PermissionRoleRule>,
-    snapshot: Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, CellImmutable>,
+    snapshot: PolicyCell,
     _subscriptions: Vec<SubscriptionGuard>,
 }
 
@@ -61,7 +63,7 @@ fn rows<T: Clone + WithId>(entries: &[(Arc<str>, Arc<T>)]) -> Vec<T> {
 fn accepted(
     authorities: &[(Arc<str>, Arc<PermissionAuthority>)],
     mut document: PermissionDocument,
-) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
+) -> PermissionResult<Option<Arc<PermissionSnapshot>>> {
     let Some((_, authority)) = authorities
         .iter()
         .find(|(id, _)| id.as_ref() == AUTHORITY_ID)
@@ -85,9 +87,10 @@ fn accepted(
     // them before validation, which would otherwise refuse the whole policy.
     crate::engine::fold_duplicate_principals(&mut document);
     crate::engine::validate(&document, false)?;
-    let mut authority = authority.as_ref().clone();
-    authority.document = document;
-    Ok(Some(Arc::new(authority)))
+    Ok(Some(Arc::new(PermissionSnapshot {
+        authority: authority.as_ref().clone(),
+        document,
+    })))
 }
 
 impl PermissionStorage for EntityPermissionStorage {
@@ -198,11 +201,11 @@ impl PermissionStorage for EntityPermissionStorage {
         let queries = self.queries.lock().ok()?.clone()?;
         Some(queries.snapshot.clone())
     }
-    fn load(&self) -> PermissionResult<Option<PermissionAuthority>> {
+    fn load(&self) -> PermissionResult<Option<PermissionSnapshot>> {
         self.load_shared()
             .map(|snapshot| snapshot.map(|value| value.as_ref().clone()))
     }
-    fn load_shared(&self) -> PermissionResult<Option<Arc<PermissionAuthority>>> {
+    fn load_shared(&self) -> PermissionResult<Option<Arc<PermissionSnapshot>>> {
         let queries = self
             .queries
             .lock()
@@ -214,7 +217,7 @@ impl PermissionStorage for EntityPermissionStorage {
     fn compare_and_swap(
         &self,
         expected: Option<u64>,
-        next: &PermissionAuthority,
+        next: &PermissionSnapshot,
     ) -> PermissionResult<()> {
         let _commit = self.commit.lock().map_err(storage_error)?;
         let queries = self
@@ -228,23 +231,22 @@ impl PermissionStorage for EntityPermissionStorage {
             return Ok(());
         }
         validate_next(expected, current.as_deref(), next)?;
-        let mut upserts: Vec<Arc<dyn AnyItem>> = vec![Arc::new(next.clone())];
+        // The authority row carries no record: each one is written as its own
+        // row, and only when this edit changed it.
+        let mut upserts: Vec<Arc<dyn AnyItem>> = vec![Arc::new(next.authority.clone())];
         let mut deletes: Vec<Arc<dyn AnyItem>> = Vec::new();
         macro_rules! changes {
             ($field:ident) => {
+                let mut kept = HashSet::with_capacity(next.document.$field.len());
                 for row in &next.document.$field {
-                    let current = queries.$field.get_value(&row.id());
-                    if current.as_deref() != Some(row) {
+                    let id = row.id();
+                    if queries.$field.get_value(&id).as_deref() != Some(row) {
                         upserts.push(Arc::new(row.clone()));
                     }
+                    kept.insert(id);
                 }
                 for row in queries.$field.items_snapshot() {
-                    if !next
-                        .document
-                        .$field
-                        .iter()
-                        .any(|next| next.id() == row.id())
-                    {
+                    if !kept.contains(&row.id()) {
                         deletes.push(row);
                     }
                 }
@@ -261,6 +263,8 @@ impl PermissionStorage for EntityPermissionStorage {
         // One mutation batch keeps reactive observers on the final state. It is written to the
         // shared log first, and only if the authority row there still has `expected`, so two
         // hosts editing at one revision cannot both succeed, and success means committed.
+        // Every edit moves the authority row, so the revision an edit was checked against
+        // stands for every record the check read.
         queries
             .context
             .replace_batch_any_checked(

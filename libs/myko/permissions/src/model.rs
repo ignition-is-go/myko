@@ -1,4 +1,4 @@
-//! Permission records and the authoritative policy document.
+//! Permission records, and the document that carries a whole policy at once.
 
 pub const AUTHORITY_ID: &str = "permissions";
 
@@ -67,13 +67,15 @@ pub struct PermissionDocument {
 }
 
 mod authority {
-    use super::{PermissionAuditActor, PermissionChangeMode, PermissionDocument};
+    use super::{PermissionAuditActor, PermissionChangeMode};
     use myko::prelude::*;
 
+    /// The one row per policy: its revision, and who made the latest edit and
+    /// why. Every record is its own row. A row stored by 7.12 or earlier also
+    /// carries a `document` field, which is not read.
     #[myko::myko_item]
     pub struct PermissionAuthority {
         pub revision: u64,
-        pub document: PermissionDocument,
         pub change_id: String,
         pub actor: PermissionAuditActor,
         pub reason: String,
@@ -81,6 +83,16 @@ mod authority {
     }
 }
 pub use authority::*;
+
+/// One accepted revision of the policy: the authority row and every record
+/// stored beside it. It serializes as the authority row with a `document`
+/// field, the form a journal line has.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PermissionSnapshot {
+    #[serde(flatten)]
+    pub authority: PermissionAuthority,
+    pub document: PermissionDocument,
+}
 
 mod principal {
     use super::{PermissionAuthority, PermissionAuthorityId, PermissionPrincipalKind};

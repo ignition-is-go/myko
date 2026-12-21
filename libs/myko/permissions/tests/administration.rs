@@ -26,8 +26,8 @@ use myko_permissions::{
     PermissionError, PermissionGrant, PermissionGrantSubject, PermissionGrantee, PermissionGroup,
     PermissionGroupId, PermissionMembership, PermissionMembershipId, PermissionPrincipal,
     PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, PermissionRole,
-    PermissionRoleBinding, PermissionRule, PermissionStorage, Permissions, SUPERADMIN_ROLE_ID,
-    UpsertPermissionRole, bootstrap, recover, replace_as_operator,
+    PermissionRoleBinding, PermissionRule, PermissionSnapshot, PermissionStorage, Permissions,
+    SUPERADMIN_ROLE_ID, UpsertPermissionRole, bootstrap, recover, replace_as_operator,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -141,7 +141,7 @@ fn apply(
     .map_err(|error| std::io::Error::other(error.message))?)
 }
 
-fn accepted(fixture: &Fixture) -> TestResult<PermissionAuthority> {
+fn accepted(fixture: &Fixture) -> TestResult<PermissionSnapshot> {
     fixture
         .storage
         .load()?
@@ -330,7 +330,7 @@ fn accepted_role_changes_update_reactive_rows_and_revoke_old_sessions() -> TestR
     let new_session = AuthSession::new(identity("reader")?, fixture.authorizer.clone());
     assert_eq!(new_session.authorize(read), Ok(()));
     assert_eq!(
-        accepted(&fixture)?.actor,
+        accepted(&fixture)?.authority.actor,
         PermissionAuditActor::Principal {
             issuer: "fixture".into(),
             subject: "admin-a".into()
@@ -429,7 +429,7 @@ fn concurrent_administrators_cannot_both_disable_themselves() -> TestResult {
         1
     );
     let state = accepted(&fixture)?;
-    assert_eq!(state.revision, 3);
+    assert_eq!(state.authority.revision, 3);
     assert_eq!(
         state
             .document
@@ -491,10 +491,13 @@ fn operator_recovery_restores_access_after_deliberate_lockout_without_applicatio
             .authorize(&identity("replacement-admin")?, read),
         Ok(())
     );
-    assert_eq!(accepted(&fixture)?.revision, 3);
-    assert_eq!(accepted(&fixture)?.mode, PermissionChangeMode::Recovery);
+    assert_eq!(accepted(&fixture)?.authority.revision, 3);
     assert_eq!(
-        accepted(&fixture)?.actor,
+        accepted(&fixture)?.authority.mode,
+        PermissionChangeMode::Recovery
+    );
+    assert_eq!(
+        accepted(&fixture)?.authority.actor,
         PermissionAuditActor::Operator {
             identity: "fixture-operator".into()
         }
@@ -508,7 +511,7 @@ fn operator_recovery_restores_access_after_deliberate_lockout_without_applicatio
         )
         .is_err()
     );
-    assert_eq!(accepted(&fixture)?.revision, 3);
+    assert_eq!(accepted(&fixture)?.authority.revision, 3);
     Ok(())
 }
 
@@ -628,7 +631,7 @@ fn recovery_keeps_a_principal_recorded_before_ids_were_derived() -> TestResult {
     });
     replace_as_operator(
         fixture.storage.as_ref(),
-        current.revision,
+        current.authority.revision,
         document,
         "fixture-operator",
         "record admin b",
@@ -684,7 +687,7 @@ fn await_revision(fixture: &Fixture, revision: u64) -> TestResult {
         if fixture
             .permissions
             .snapshot()?
-            .is_some_and(|snapshot| snapshot.revision == revision)
+            .is_some_and(|snapshot| snapshot.authority.revision == revision)
             && projected_revision
         {
             return Ok(());

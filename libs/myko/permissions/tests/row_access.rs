@@ -23,11 +23,11 @@ use myko_auth::{
 };
 use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionGrantChanges, CredentialScopeMode,
-    MemoryPermissionStorage, OperatorPrincipal, PermissionAuthority, PermissionAuthorityId,
-    PermissionChange, PermissionChangeResult, PermissionEffect, PermissionGrant,
-    PermissionGrantChange, PermissionGrantSubject, PermissionGrantee, PermissionPrincipal,
-    PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, PermissionRole,
-    PermissionRoleBinding, PermissionRule, Permissions, bootstrap,
+    MemoryPermissionStorage, OperatorPrincipal, PermissionAuthorityId, PermissionChange,
+    PermissionChangeResult, PermissionEffect, PermissionGrant, PermissionGrantChange,
+    PermissionGrantSubject, PermissionGrantee, PermissionPrincipal, PermissionPrincipalId,
+    PermissionPrincipalKind, PermissionResource, PermissionRole, PermissionRoleBinding,
+    PermissionRule, PermissionSnapshot, Permissions, bootstrap,
 };
 use myko_server::MykoServer;
 use serde_json::Value;
@@ -140,7 +140,7 @@ fn fixture_in(entities: bool, mode: CredentialScopeMode) -> TestResult<Fixture> 
     })
 }
 
-fn accepted(fixture: &Fixture) -> TestResult<Arc<PermissionAuthority>> {
+fn accepted(fixture: &Fixture) -> TestResult<Arc<PermissionSnapshot>> {
     fixture
         .permissions
         .snapshot()?
@@ -148,7 +148,7 @@ fn accepted(fixture: &Fixture) -> TestResult<Arc<PermissionAuthority>> {
 }
 
 fn apply(fixture: &Fixture, changes: Vec<PermissionChange>) -> TestResult {
-    let expected_revision = accepted(fixture)?.revision;
+    let expected_revision = accepted(fixture)?.authority.revision;
     run(fixture, "ApplyPermissionChanges", |context| {
         ApplyPermissionChanges {
             expected_revision,
@@ -160,7 +160,7 @@ fn apply(fixture: &Fixture, changes: Vec<PermissionChange>) -> TestResult {
 }
 
 fn apply_grants(fixture: &Fixture, changes: Vec<PermissionGrantChange>) -> TestResult {
-    let expected_revision = accepted(fixture)?.revision;
+    let expected_revision = accepted(fixture)?.authority.revision;
     run(fixture, "ApplyPermissionGrantChanges", |context| {
         ApplyPermissionGrantChanges {
             expected_revision,

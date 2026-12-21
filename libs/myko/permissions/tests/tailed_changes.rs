@@ -189,6 +189,7 @@ fn apply(writer: &Host, changes: Vec<PermissionChange>) -> TestResult {
         .permissions
         .snapshot()?
         .ok_or("snapshot missing")?
+        .authority
         .revision;
     let admin = Arc::new(ScopedAuthorizer::new(writer.permissions.clone()));
     let session = AuthSession::new(identity("admin")?, admin);

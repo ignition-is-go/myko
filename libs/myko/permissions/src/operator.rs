@@ -5,7 +5,7 @@ use crate::{
         AUTHORITY_ID, PermissionAuditActor, PermissionAuthority, PermissionAuthorityId,
         PermissionChangeMode, PermissionChangeResult, PermissionDocument, PermissionGrantee,
         PermissionPrincipal, PermissionPrincipalKind, PermissionRoleBinding,
-        PermissionRoleBindingId, PermissionRoleId, SUPERADMIN_ROLE_ID,
+        PermissionRoleBindingId, PermissionRoleId, PermissionSnapshot, SUPERADMIN_ROLE_ID,
     },
     storage::PermissionStorage,
 };
@@ -30,7 +30,7 @@ pub fn bootstrap(
     if let Some(current) = storage.load()? {
         return Err(PermissionError::Conflict {
             expected: None,
-            actual: Some(current.revision),
+            actual: Some(current.authority.revision),
         });
     }
     let document = administrator_document(PermissionDocument::default(), principal);
@@ -60,7 +60,7 @@ pub fn recover(
     let document = administrator_document(current.document, principal);
     commit_operator(
         storage,
-        Some(current.revision),
+        Some(current.authority.revision),
         document,
         operator,
         reason,
@@ -116,24 +116,26 @@ pub fn commit_operator(
     {
         return Err(PermissionError::LockedOut);
     }
-    let snapshot = PermissionAuthority {
-        id: PermissionAuthorityId::from(AUTHORITY_ID),
-        revision: expected
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| PermissionError::Invalid("permission revision exhausted".into()))?,
-        document,
-        change_id: uuid::Uuid::new_v4().to_string(),
-        actor: PermissionAuditActor::Operator {
-            identity: operator.to_owned(),
+    let snapshot = PermissionSnapshot {
+        authority: PermissionAuthority {
+            id: PermissionAuthorityId::from(AUTHORITY_ID),
+            revision: expected
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| PermissionError::Invalid("permission revision exhausted".into()))?,
+            change_id: uuid::Uuid::new_v4().to_string(),
+            actor: PermissionAuditActor::Operator {
+                identity: operator.to_owned(),
+            },
+            reason: reason.to_owned(),
+            mode,
         },
-        reason: reason.to_owned(),
-        mode,
+        document,
     };
     storage.compare_and_swap(expected, &snapshot)?;
     Ok(PermissionChangeResult {
-        revision: snapshot.revision,
-        change_id: snapshot.change_id,
+        revision: snapshot.authority.revision,
+        change_id: snapshot.authority.change_id,
     })
 }
 

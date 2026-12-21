@@ -19,9 +19,9 @@ use myko_auth::{
 use myko_permissions::{
     AUTHORITY_ID, ApplyPermissionChanges, ApplyPermissionGrantChanges, CredentialScopeMode,
     HostGrantSubject, HostGrantUser, MemoryPermissionStorage, OperatorPrincipal,
-    PermissionAuditActor, PermissionAuthority, PermissionAuthorityId, PermissionChange,
-    PermissionError, PermissionGrant, PermissionGrantChange, PermissionGrantSubject,
-    PermissionPrincipal, PermissionPrincipalId, PermissionPrincipalKind, PermissionResource,
+    PermissionAuditActor, PermissionAuthorityId, PermissionChange, PermissionError,
+    PermissionGrant, PermissionGrantChange, PermissionGrantSubject, PermissionPrincipal,
+    PermissionPrincipalId, PermissionPrincipalKind, PermissionResource, PermissionSnapshot,
     PermissionStorage, Permissions, bootstrap, derived_principal_id, replace_as_operator,
 };
 use myko_server::MykoServer;
@@ -140,7 +140,7 @@ fn revision(f: &Fixture) -> u64 {
         .snapshot()
         .ok()
         .flatten()
-        .map_or(0, |snapshot| snapshot.revision)
+        .map_or(0, |snapshot| snapshot.authority.revision)
 }
 
 fn document(f: &Fixture) -> TestResult<myko_permissions::PermissionDocument> {
@@ -241,12 +241,12 @@ fn h1_a_host_grant_lets_its_user_create_that_row_and_no_other() -> TestResult {
     assert!(!can_create(&f, "maker", "n2"));
     let snapshot = f.permissions.snapshot()?.ok_or("no policy")?;
     assert_eq!(
-        snapshot.actor,
+        snapshot.authority.actor,
         PermissionAuditActor::Operator {
             identity: "host: creator grant".into()
         }
     );
-    assert_eq!(snapshot.reason, REASON);
+    assert_eq!(snapshot.authority.reason, REASON);
     Ok(())
 }
 
@@ -284,7 +284,7 @@ fn h3_an_existing_grant_keeps_its_id_and_is_set_to_exactly_the_given_scopes() ->
     ));
     replace_as_operator(
         &seed,
-        current.revision,
+        current.authority.revision,
         document,
         "fixture-operator",
         "grant chosen before derived ids",
@@ -402,10 +402,10 @@ fn h5_a_batch_past_ten_thousand_grants_applies_and_authorizes() -> TestResult {
 fn h5b_a_stored_policy_past_ten_thousand_records_loads_from_entities() -> TestResult {
     let seed = bootstrapped_seed()?;
     let mut next = seed.load()?.ok_or("no seed policy")?;
-    let stored = next.revision;
+    let stored = next.authority.revision;
     next.document.principals.push(recorded("maker", "maker"));
     next.document.grants.extend(many_grants(PAST_OLD_CAP));
-    next.revision += 1;
+    next.authority.revision += 1;
     seed.compare_and_swap(Some(stored), &next)?;
     let started = std::time::Instant::now();
     let f = fixture_from(&seed)?;
@@ -624,14 +624,14 @@ struct RivalOnce {
 }
 
 impl PermissionStorage for RivalOnce {
-    fn load(&self) -> myko_permissions::PermissionResult<Option<PermissionAuthority>> {
+    fn load(&self) -> myko_permissions::PermissionResult<Option<PermissionSnapshot>> {
         self.inner.load()
     }
 
     fn compare_and_swap(
         &self,
         expected: Option<u64>,
-        next: &PermissionAuthority,
+        next: &PermissionSnapshot,
     ) -> myko_permissions::PermissionResult<()> {
         self.swaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let rival = self
@@ -645,7 +645,7 @@ impl PermissionStorage for RivalOnce {
             document.principals.push(principal);
             replace_as_operator(
                 self.inner.as_ref(),
-                current.revision,
+                current.authority.revision,
                 document,
                 "rival",
                 "competing edit",
@@ -670,7 +670,7 @@ fn a_stale_swap_is_retried_on_the_reloaded_policy_and_keeps_the_rival_edit() -> 
         "fixture-operator",
         "first administrator",
     )?;
-    let start = seed.load()?.ok_or("no policy")?.revision;
+    let start = seed.load()?.ok_or("no policy")?.authority.revision;
     let storage = Arc::new(RivalOnce {
         inner: seed.clone(),
         rival: std::sync::Mutex::new(Some(recorded("rival", "rival"))),
@@ -685,8 +685,8 @@ fn a_stale_swap_is_retried_on_the_reloaded_policy_and_keeps_the_rival_edit() -> 
 
     let stored = seed.load()?.ok_or("no policy")?;
     assert_eq!(storage.swaps.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(stored.revision, start + 2);
-    assert_eq!(result.revision, stored.revision);
+    assert_eq!(stored.authority.revision, start + 2);
+    assert_eq!(result.revision, stored.authority.revision);
     assert!(
         stored
             .document
@@ -763,7 +763,7 @@ fn reading_one_row_sorts_and_filters_what_the_store_holds() -> TestResult {
         .push(principal_grant("aa", "o1", "second", &["HgFolder:read"]));
     replace_as_operator(
         seed.as_ref(),
-        current.revision,
+        current.authority.revision,
         document,
         "fixture",
         "seed",

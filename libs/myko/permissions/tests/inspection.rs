@@ -228,7 +228,7 @@ fn direct_inspection_denies_missing_unknown_and_child_read_denied_callers() -> T
     });
     replace_as_operator(
         fixture.storage.as_ref(),
-        accepted.revision,
+        accepted.authority.revision,
         accepted.document,
         "operator",
         "child read denial",
@@ -280,7 +280,7 @@ fn local_inspection_explains_the_same_inherited_decision_as_authorization() -> T
     });
     replace_as_operator(
         fixture.storage.as_ref(),
-        accepted.revision,
+        accepted.authority.revision,
         accepted.document,
         "operator",
         "grant project writer",
@@ -516,7 +516,7 @@ fn edit_capabilities_intersect_custom_authorizer_and_current_local_grants() -> T
     });
     replace_as_operator(
         fixture.storage.as_ref(),
-        accepted.revision,
+        accepted.authority.revision,
         accepted.document,
         "operator",
         "add readonly viewer",
@@ -562,7 +562,7 @@ async fn refresh_to(fixture: &Fixture, revision: u64) -> TestResult {
             if fixture
                 .permissions
                 .snapshot()?
-                .is_some_and(|snapshot| snapshot.revision >= revision)
+                .is_some_and(|snapshot| snapshot.authority.revision >= revision)
             {
                 return Ok::<_, myko_permissions::PermissionError>(());
             }
@@ -602,7 +602,7 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
     document.principals.push(person);
     let result = replace_as_operator(
         fixture.storage.as_ref(),
-        initial.revision,
+        initial.authority.revision,
         document,
         "operator",
         "Discover user",
@@ -641,7 +641,7 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
     });
     let assigned = replace_as_operator(
         fixture.storage.as_ref(),
-        current.revision,
+        current.authority.revision,
         document,
         "operator",
         "Assign role",
@@ -673,7 +673,7 @@ async fn existing_inspection_cells_follow_role_assignment_and_removal() -> TestR
         .retain(|binding| binding.id.as_ref() != "live-binding");
     let removed = replace_as_operator(
         fixture.storage.as_ref(),
-        current.revision,
+        current.authority.revision,
         document,
         "operator",
         "Remove role",
@@ -746,7 +746,7 @@ fn record_owner(
     accepted.document.role_rules.extend(rules);
     replace_as_operator(
         fixture.storage.as_ref(),
-        accepted.revision,
+        accepted.authority.revision,
         accepted.document,
         "operator",
         "record owner",

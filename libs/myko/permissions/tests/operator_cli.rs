@@ -1,8 +1,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_permissions::{
-    FilePermissionStorage, PermissionAuditActor, PermissionAuthority, PermissionChangeMode,
-    PermissionChangeResult, PermissionStorage,
+    FilePermissionStorage, PermissionAuditActor, PermissionChangeMode, PermissionChangeResult,
+    PermissionSnapshot, PermissionStorage,
 };
 use std::process::{Command, Output};
 
@@ -75,10 +75,10 @@ fn real_operator_cli_bootstraps_prevents_implicit_lockout_and_recovers_a_locked_
     );
     let storage = FilePermissionStorage::new(path.clone());
     let current = storage.load()?.ok_or("recovered snapshot missing")?;
-    assert_eq!(current.revision, 3);
-    assert_eq!(current.mode, PermissionChangeMode::Recovery);
+    assert_eq!(current.authority.revision, 3);
+    assert_eq!(current.authority.mode, PermissionChangeMode::Recovery);
     assert_eq!(
-        current.actor,
+        current.authority.actor,
         PermissionAuditActor::Operator {
             identity: "host-operator".into()
         }
@@ -106,11 +106,14 @@ fn real_operator_cli_bootstraps_prevents_implicit_lockout_and_recovers_a_locked_
         ],
     )?;
     assert!(!duplicate.status.success());
-    assert_eq!(storage.load()?.map(|snapshot| snapshot.revision), Some(3));
+    assert_eq!(
+        storage.load()?.map(|snapshot| snapshot.authority.revision),
+        Some(3)
+    );
     Ok(())
 }
 
-fn bootstrap_and_show(path: &std::path::Path) -> TestResult<PermissionAuthority> {
+fn bootstrap_and_show(path: &std::path::Path) -> TestResult<PermissionSnapshot> {
     let bootstrap = cli(
         "bootstrap",
         path,
@@ -134,9 +137,9 @@ fn bootstrap_and_show(path: &std::path::Path) -> TestResult<PermissionAuthority>
     assert_eq!(result.revision, 1);
     let show = cli("show", path, &[])?;
     assert!(show.status.success());
-    let first: Option<PermissionAuthority> = serde_json::from_slice(&show.stdout)?;
+    let first: Option<PermissionSnapshot> = serde_json::from_slice(&show.stdout)?;
     let first = first.ok_or("missing initial policy")?;
-    assert_eq!(first.mode, PermissionChangeMode::Bootstrap);
+    assert_eq!(first.authority.mode, PermissionChangeMode::Bootstrap);
     assert_eq!(
         first
             .document

@@ -12,6 +12,10 @@ use std::{
 };
 
 use myko::item::Eventable;
+use myko_permissions::{
+    AUTHORITY_ID, PermissionAuthorityId, PermissionChange, PermissionGrantee,
+    PermissionPrincipalId, PermissionRoleBinding, SUPERADMIN_ROLE_ID,
+};
 use myko_server::{MykoServer, postgres::PostgresConfig};
 use support::{Host, OWNER, TestResult, one_principal, owner_administers};
 
@@ -185,4 +189,103 @@ async fn concurrent_bootstrap_on_two_hosts_records_one_administrator() -> TestRe
     assert_eq!(a.superadmin()?, owner);
     assert_eq!(b.superadmin()?, owner);
     owner_administers(&[&a, &b], || deliver(&[&a, &b]))
+}
+
+fn binding(id: &str, principal: &PermissionPrincipalId) -> PermissionChange {
+    PermissionChange::UpsertRoleBinding(PermissionRoleBinding {
+        id: id.into(),
+        authority_id: PermissionAuthorityId::from(AUTHORITY_ID),
+        role_id: SUPERADMIN_ROLE_ID.into(),
+        grantee: PermissionGrantee::Principal(principal.clone()),
+    })
+}
+
+fn administrators(host: &Host) -> TestResult<usize> {
+    Ok(host
+        .permissions
+        .snapshot()?
+        .ok_or("no policy")?
+        .document
+        .bindings
+        .iter()
+        .filter(|binding| binding.role_id.as_ref() == SUPERADMIN_ROLE_ID)
+        .count())
+}
+
+/// Each host removes another of the last two administrators at the same
+/// moment. Each host's own check finds the other one still bound, so only the
+/// log can refuse the second removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs MYKO_PERMISSIONS_TEST_POSTGRES"]
+async fn two_hosts_removing_the_last_two_administrators_at_once_leave_one() -> TestResult {
+    let (_, a, b) = initialized_pair().await?;
+    a.sign_in("ada").await?;
+    deliver(&[&a, &b])?;
+    let (owner, ada) = (
+        one_principal(&[&a, &b], OWNER)?,
+        one_principal(&[&a, &b], "ada")?,
+    );
+
+    for round in 0..8 {
+        // The bootstrap binding goes in the first round, so the two named here are the last.
+        let bound = a.permissions.snapshot()?.ok_or("no policy")?;
+        let bound = &bound.document.bindings;
+        // Whoever the last round left administers this one.
+        let survivor = if bound
+            .iter()
+            .any(|binding| binding.id.as_ref() == "ada-administers")
+        {
+            "ada"
+        } else {
+            OWNER
+        };
+        let mut changes = bound
+            .iter()
+            .filter(|binding| !binding.id.ends_with("-administers"))
+            .map(|binding| PermissionChange::DeleteRoleBinding(binding.id.clone()))
+            .collect::<Vec<_>>();
+        changes.extend([
+            binding("owner-administers", &owner),
+            binding("ada-administers", &ada),
+        ]);
+        a.administer(survivor, changes)?;
+        deliver(&[&a, &b])?;
+        assert_eq!((administrators(&a)?, administrators(&b)?), (2, 2));
+
+        let start = std::sync::Barrier::new(2);
+        let remove = |host: &Host, id: &str| {
+            start.wait();
+            host.administer(OWNER, vec![PermissionChange::DeleteRoleBinding(id.into())])
+                .map_err(|error| error.to_string())
+        };
+        let (from_a, from_b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| remove(&a, "ada-administers"));
+            let second = scope.spawn(|| remove(&b, "owner-administers"));
+            (first.join(), second.join())
+        });
+        let outcomes = [
+            from_a.map_err(|_| "host a panicked")?,
+            from_b.map_err(|_| "host b panicked")?,
+        ];
+        deliver(&[&a, &b])?;
+
+        let refused = outcomes
+            .iter()
+            .filter_map(|outcome| outcome.as_ref().err())
+            .collect::<Vec<_>>();
+        let [refusal] = refused.as_slice() else {
+            return Err(format!("round {round}: one removal lands, got {outcomes:?}").into());
+        };
+        assert!(
+            refusal.contains("revision conflict") || refusal.contains("administrator"),
+            "round {round}: {refusal}"
+        );
+        assert_eq!(
+            (administrators(&a)?, administrators(&b)?),
+            (1, 1),
+            "round {round}: one administrator is left on every host"
+        );
+        assert_eq!(a.revision()?, b.revision()?);
+    }
+    Ok(())
 }
