@@ -29,6 +29,9 @@ pub struct CommandContext {
     /// Who this command's writes are made by: the request's caller, or the
     /// system for an internal request, or after [`Self::as_system`].
     writer: crate::server::WriteAuthority,
+    /// Set by [`Self::as_system`]: the server's own request, which no row
+    /// access filters.
+    system_reader: Option<Arc<RequestContext>>,
     _activity: Arc<crate::store::transactions::CommandActivity>,
     inherited_provenance: Option<crate::server::OperationProvenance>,
     undo_of_tx: Option<Arc<str>>,
@@ -92,6 +95,7 @@ impl CommandContext {
                 req.auth.as_ref(),
                 "internal request",
             ),
+            system_reader: None,
             req,
             command_id,
             server_ctx,
@@ -122,15 +126,30 @@ impl CommandContext {
         })
     }
 
-    /// This command, writing as the server rather than its caller. The row
-    /// policy does not check these writes; `reason` names why the handler
-    /// may make them, and is greppable.
+    /// This command, acting as the server rather than its caller. The row
+    /// policy does not check its writes or filter its one-shot reads
+    /// ([`Self::exec_query`], [`Self::exec_query_first`] and
+    /// [`Self::exec_report`]); `reason` names why the handler may make them,
+    /// and is greppable. `req` still names the caller.
     #[must_use]
     pub fn as_system(&self, reason: &'static str) -> Self {
         Self {
             writer: crate::server::WriteAuthority::System { reason },
+            system_reader: Some(Arc::new(RequestContext::internal(
+                self.req.tx.clone(),
+                self.req.host_id,
+                reason,
+            ))),
             ..self.clone()
         }
+    }
+
+    /// The request one-shot reads are made for: the caller's, or the
+    /// server's own after [`Self::as_system`].
+    fn reader(&self) -> Arc<RequestContext> {
+        self.system_reader
+            .clone()
+            .unwrap_or_else(|| self.req.clone())
     }
 
     /// The partition this command runs in. `None` on the root context.
@@ -190,7 +209,7 @@ impl CommandContext {
         Q: QueryParams,
         Q::Item: DeserializeOwned + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
-        self.read(|| self.server_ctx.query_snapshot(query, self.req.clone()))
+        self.read(|| self.server_ctx.query_snapshot(query, self.reader()))
     }
 
     /// Execute a report and return the current value.
@@ -211,7 +230,7 @@ impl CommandContext {
         use hyphae::Gettable;
         self.read(|| {
             self.server_ctx
-                .report(report, self.req.clone())
+                .report(report, self.reader())
                 .get()
                 .as_ref()
                 .clone()
