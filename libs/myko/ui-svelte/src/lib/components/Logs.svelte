@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { startWith } from 'rxjs';
 	import { myko as client } from '../services/svelte-client.svelte.js';
 	import { Loggers, type ID } from '@myko/core';
 
@@ -9,10 +8,10 @@
 
 	const { serverId }: Props = $props();
 
-	const logs = client.watchReport(new Loggers({})).pipe(startWith([]));
+	const logs = client.liveReport(() => new Loggers({}));
 </script>
 
-{#each $logs as log}
+{#each logs.value ?? [] as log}
 	<div class="log">
 		<input type="checkbox" />
 		<span>

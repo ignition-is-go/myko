@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { myko as client } from '../../services/svelte-client.svelte.js';
 	import { ChildEntitiesAllTime, EventsForEntity, type EventContainer, type ID } from '@myko/core';
-	import { startWith } from 'rxjs';
 	import { getContext } from 'svelte';
 	import {
 		fromISOMemo,
@@ -32,27 +31,32 @@
 
 	const isRoot = $derived(level == 0);
 
-	const history = client.watchQuery(new EventsForEntity(id)).pipe(startWith([]));
+	const historyQuery = client.liveQuery(() => new EventsForEntity(id));
+	const history = $derived(
+		[...historyQuery.items.values()].sort((a, b) =>
+			a.event.createdAt.localeCompare(b.event.createdAt)
+		)
+	);
 
 	const name = $derived(
-		$history.length > 0 && $history[0].event.item && typeof $history[0].event.item === 'object' && 'name' in $history[0].event.item
-			? $history[0].event.item['name']
+		history.length > 0 && history[0].event.item && typeof history[0].event.item === 'object' && 'name' in history[0].event.item
+			? history[0].event.item['name']
 			: `Unknown ${itemType}`
 	);
 
 	$effect(() => {
-		const firstEvent = $history && $history.length > 0 ? $history[0] : undefined;
+		const firstEvent = history && history.length > 0 ? history[0] : undefined;
 		if (isRoot && firstEvent) {
 			viewState.timeZero = fromISOMemo(firstEvent.event.createdAt);
 		}
 	});
 
 	$effect(() => {
-		viewState.registerEvents($history.map((x: EventContainer) => x.event.createdAt));
+		viewState.registerEvents(history.map((x: EventContainer) => x.event.createdAt));
 	});
 
 	const visibleEvents = $derived(
-		$history.filter(
+		history.filter(
 			(x: EventContainer) => (start ? x.event.createdAt >= start : true) && (end ? x.event.createdAt <= end : true)
 		)
 	);
@@ -100,21 +104,19 @@
 		}, [] as EventRenderGroup[])
 	);
 
-	const children = $derived(
-		client
-			.watchReport(
-				new ChildEntitiesAllTime({
-					parentType: itemType,
-					parentId: id
-				})
-			)
-			.pipe(startWith([]))
+	const childrenReport = client.liveReport(
+		() =>
+			new ChildEntitiesAllTime({
+				parentType: itemType,
+				parentId: id
+			})
 	);
+	const children = $derived(childrenReport.value ?? []);
 
 	let isInView = $state(false);
 </script>
 
-<div class="entity-history" style="min-height:{($children.length + 1) * 10}px;">
+<div class="entity-history" style="min-height:{(children.length + 1) * 10}px;">
 	<div
 		class="self"
 		use:inview={{}}
@@ -123,7 +125,7 @@
 	>
 		<h2 style="margin-left: {level * 1}rem;">
 			{name}
-			{$children.length}
+			{children.length}
 		</h2>
 		<div class="events">
 			{#if isInView}
@@ -142,7 +144,7 @@
 		</div>
 	</div>
 
-	{#each $children as child (child.id)}
+	{#each children as child (child.id)}
 		<EntityHistory id={child.id} itemType={child.itemType} level={level + 1} />
 	{/each}
 </div>
