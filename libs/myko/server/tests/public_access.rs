@@ -124,15 +124,13 @@ async fn fixture_with(
     let runtime = server.clone();
     let mut provider = configure(MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy)))?;
     if oauth {
-        #[allow(deprecated)]
-        let legacy = provider.with_mcp_oauth(
+        provider = provider.with_oauth(
             myko_auth::OAuthResource::new(
-                format!("http://{addr}/myko/mcp"),
+                format!("http://{addr}"),
                 vec!["https://login.example/".into()],
             )?
             .with_scopes(vec!["mcp:use".into()])?,
         );
-        provider = legacy;
     }
     let provider = Arc::new(provider);
     let task = tokio::spawn(async move {
@@ -209,9 +207,12 @@ async fn oauth_mcp_static_discovery_is_public_while_tool_calls_require_login() -
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
         Some(format!("Bearer resource_metadata=\"http://{}/.well-known/oauth-protected-resource/myko/mcp\", scope=\"mcp:use\"",f.addr).as_str()));
-    for path in [
-        "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/myko/mcp",
+    for (path, resource) in [
+        ("/.well-known/oauth-protected-resource", ""),
+        (
+            "/.well-known/oauth-protected-resource/myko/mcp",
+            "/myko/mcp",
+        ),
     ] {
         let response = client
             .get(format!("http://{}{path}", f.addr))
@@ -221,7 +222,7 @@ async fn oauth_mcp_static_discovery_is_public_while_tool_calls_require_login() -
         let metadata: Value = response.json().await?;
         assert_eq!(
             metadata.get("resource"),
-            Some(&json!(format!("http://{}/myko/mcp", f.addr)))
+            Some(&json!(format!("http://{}{resource}", f.addr)))
         );
         assert_eq!(
             metadata.get("authorization_servers"),

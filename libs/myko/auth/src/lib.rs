@@ -469,19 +469,6 @@ impl MykoAuthProvider {
     pub fn public_document_paths(&self) -> impl Iterator<Item = &str> {
         self.public_documents.keys().map(String::as_str)
     }
-    /// Require authenticated MCP admission and advertise its OAuth resource.
-    /// Anonymous Myko WebSocket operations retain their configured policy.
-    #[deprecated(
-        note = "use with_oauth: it serves the API and the MCP endpoint as separate protected resources and \
-                checks each token's audience against the endpoint it was presented to"
-    )]
-    #[must_use]
-    pub fn with_mcp_oauth(mut self, resource: OAuthResource) -> Self {
-        self.mcp_oauth = Some(resource);
-        self.oauth_server = None;
-        self
-    }
-
     #[must_use]
     pub const fn mcp_oauth(&self) -> Option<&OAuthResource> {
         self.mcp_oauth.as_ref()

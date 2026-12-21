@@ -21,7 +21,7 @@ Each crate pulls in only the dependencies its job needs.
 | A server verifies access tokens | `myko-auth-jwt` | `JwtAuthenticator::for_provider` |
 | A server admits people by email domain | `myko-auth-jwt` | `JwtAuthenticator::with_email_domains` with `EmailDomains` |
 | A server decides what a caller may do | `myko-auth`, optionally `myko-permissions` | `Authorizer`, `ScopedAuthorizer`, `ServiceClients::guard` |
-| An MCP endpoint tells agents where to sign in | `myko-auth` | `OAuthResource`, `MykoAuthProvider::with_mcp_oauth` |
+| An MCP endpoint tells agents where to sign in | `myko-auth` | `OAuthResource`, `MykoAuthProvider::with_oauth` |
 | A browser app uses Auth0's hosted login | `myko-auth0` | `login::LoginProvider` |
 
 Each crate's rustdoc opens with a compiling example of its main entry point.
@@ -527,18 +527,20 @@ same data/readiness/error separation; their original data-only methods are retai
 ## MCP OAuth resource discovery
 
 An HTTP MCP host can advertise an external OAuth authorization server through
-`OAuthResource` and `MykoAuthProvider::with_mcp_oauth`. The resource is the
-public canonical MCP endpoint URI, not a socket address inferred from a request.
-The host supplies configuration explicitly; Myko never reads an issuer or
-resource from environment variables or untrusted forwarding headers.
+`OAuthResource` and `MykoAuthProvider::with_oauth`. The resource is the server's
+public URL, not a socket address inferred from a request. `with_oauth` derives
+the MCP endpoint's own resource, `<public URL>/myko/mcp`, and checks each token's
+audience against the resource it was presented to. The host supplies
+configuration explicitly; Myko never reads an issuer or resource from
+environment variables or untrusted forwarding headers.
 
 ```rust,ignore
-let resource = myko_auth::OAuthResource::new(
-    "https://api.example.com/myko/mcp",
+let api = myko_auth::OAuthResource::new(
+    "https://api.example.com",
     vec!["https://login.example.com/".into()],
 )?.with_scopes(vec!["mcp:use".into()])?;
 let provider = MykoAuthProvider::new(authentication, authorization)
-    .with_mcp_oauth(resource);
+    .with_oauth(api);
 ```
 
 MCP HTTP initialization, initialized notifications and the static code-mode tool
