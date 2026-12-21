@@ -2,7 +2,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -17,9 +17,6 @@ pub(crate) mod entities;
 /// A reactive view of the accepted policy.
 pub type PolicyCell =
     hyphae::Cell<PermissionResult<Option<Arc<PermissionAuthority>>>, hyphae::CellImmutable>;
-
-const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_HISTORY_RECORDS: usize = 4096;
 
 /// Stores each whole policy revision with an atomic conditional commit.
 ///
@@ -88,23 +85,30 @@ impl FilePermissionStorage {
     /// Read the recorded administration and operator history.
     ///
     /// # Errors
-    /// Returns an error for invalid records or more than 4096 history entries.
+    /// Returns an error for invalid records.
     pub fn history(&self) -> PermissionResult<Vec<PermissionAuthority>> {
+        let mut history = Vec::new();
+        self.visit_history(|record| {
+            history.push(record.clone());
+            Ok(())
+        })?;
+        Ok(history)
+    }
+
+    /// Visit each recorded snapshot in order without holding the whole history
+    /// in memory.
+    ///
+    /// # Errors
+    /// Returns an error for invalid records or the first error `visit` returns.
+    pub fn visit_history(
+        &self,
+        visit: impl FnMut(&PermissionAuthority) -> PermissionResult<()>,
+    ) -> PermissionResult<()> {
         self.with_lock(|path| {
-            let Some(file) = open_existing(path)? else {
-                return Ok(Vec::new());
-            };
-            let mut history = Vec::new();
-            scan(file, |record| {
-                if history.len() >= MAX_HISTORY_RECORDS {
-                    return Err(PermissionError::Storage(
-                        "permission history exceeds the bounded history result".into(),
-                    ));
-                }
-                history.push(record.clone());
-                Ok(())
-            })?;
-            Ok(history)
+            if let Some(file) = open_existing(path)? {
+                scan(file, visit)?;
+            }
+            Ok(())
         })
     }
 
@@ -198,12 +202,6 @@ impl PermissionStorage for FilePermissionStorage {
             }
             validate_next(expected, journal.latest.as_ref(), next)?;
             let mut encoded = serde_json::to_vec(next).map_err(storage_error)?;
-            let length = u64::try_from(encoded.len()).map_err(storage_error)?;
-            if length.saturating_add(1) > MAX_RECORD_BYTES {
-                return Err(PermissionError::Invalid(
-                    "permission snapshot exceeds 16 MiB".into(),
-                ));
-            }
             encoded.push(b'\n');
             let mut file = private_options()
                 .read(true)
@@ -236,16 +234,9 @@ fn scan(
     let mut result = JournalState::default();
     loop {
         let mut line = Vec::new();
-        let count = Read::take(&mut input, MAX_RECORD_BYTES.saturating_add(1))
-            .read_until(b'\n', &mut line)
-            .map_err(storage_error)?;
+        let count = input.read_until(b'\n', &mut line).map_err(storage_error)?;
         if count == 0 {
             return Ok(result);
-        }
-        if u64::try_from(count).map_err(storage_error)? > MAX_RECORD_BYTES {
-            return Err(PermissionError::Storage(
-                "permission journal record exceeds 16 MiB".into(),
-            ));
         }
         if line.last() != Some(&b'\n') {
             return Ok(result);

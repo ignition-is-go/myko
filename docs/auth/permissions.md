@@ -389,24 +389,24 @@ permissions.set_grant_as_host(&row, &creator, &["Project:read".into(), "Project:
   Write the grant first and the row second: a lost row write leaves a grant on
   an unused ID, and repeating both steps completes it.
 - The edit passes the checks a caller's edit does: validation, scopes the
-  catalog knows, the 10,000-record cap, and the guard against leaving no
+  catalog knows, and the guard against leaving no
   administrator. It skips only the check of the caller's own authority. The
   audit actor is `Operator { identity: "host: <reason>" }`.
 - `Permissions::grants_on(&row)` lists the grants on one row, ordered by ID.
 
-Retry limits:
+Retries:
 
 - A repeat writes nothing only while the grant still matches. If another edit
   has changed or removed the grant since, the repeat sets it again, which can
   restore a grant that was revoked in the meantime. Repeat a call only when
   that is what you want.
 - A conflict is retried against the current policy, so a competing edit made in
-  between is kept. After eight conflicts the call returns `Busy`.
+  between is kept. The call retries until it commits; each conflict means
+  another writer committed.
 - On a shared PostgreSQL log, the edit is inserted only if the log's newest
   authority row still has the revision this host read, so of two hosts that
-  write at the same moment one succeeds. The other retries against the policy
-  it holds and does not wait to read the winning edit, so it can use up its
-  attempts and return `Busy` without writing anything. Call it again.
+  write at the same moment one succeeds. The other retries until the winning
+  edit reaches it through the log, then commits against the newer policy.
 
 The host decides who may call this. It is not reachable by a client.
 
@@ -506,8 +506,9 @@ symlinks, shared permissions, and hardlinks are rejected. Interrupted trailing
 records are discarded; corruption in committed records fails closed.
 
 The journal retains complete historical snapshots, so protect old permission
-information too. Loading scans its history. `history()` rejects more than 4096
-records; this limit does not cap journal growth. Each record is limited to 16 MiB.
+information too. Loading scans its history. `history()` collects every record;
+`visit_history()` streams them one at a time. Neither the journal nor a record
+has a size cap.
 Plan a storage adapter or an operational retention strategy for large deployments.
 `MemoryPermissionStorage` is explicitly ephemeral and suits tests.
 
