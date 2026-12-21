@@ -14,8 +14,8 @@ use std::{sync::Arc, time::Duration};
 mod row_access_fixture;
 use row_access_fixture::{
     Fixture, Policy, RlProjectSource, RlScene, RlSource, RlTake, Socket, TestResult, connect,
-    fixture, identity, next_message, project::RlProjectId, scene::GetRlSceneById, scene::RlSceneId,
-    send, send_binary, source::RlSourceId,
+    fixture, identity, next_message, project::RlProjectId, scene::GetAllRlScenes,
+    scene::GetRlSceneById, scene::RlSceneId, send, send_binary, source::RlSourceId,
 };
 
 /// A custom command: no access code, the write gate decides.
@@ -48,6 +48,36 @@ impl CommandHandler for AdoptRlScene {
                 project_id: self.to,
                 ..(*scene).clone()
             })
+    }
+}
+
+/// How many scenes the caller reads and how many the server holds, and
+/// whether each reads the scene `id`.
+#[myko_command(SceneReads)]
+pub struct ReadRlScenes {
+    pub id: RlSceneId,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneReads {
+    pub caller: (usize, bool),
+    pub server: (usize, bool),
+}
+impl CommandHandler for ReadRlScenes {
+    fn execute(self, ctx: CommandContext) -> Result<SceneReads, CommandError> {
+        let reads = |ctx: &CommandContext| -> Result<(usize, bool), CommandError> {
+            Ok((
+                ctx.exec_query(GetAllRlScenes {})?.len(),
+                ctx.exec_report(GetRlSceneById {
+                    id: self.id.clone(),
+                })?
+                .is_some(),
+            ))
+        };
+        Ok(SceneReads {
+            caller: reads(&ctx)?,
+            server: reads(&ctx.as_system("fixture: the server counts every scene"))?,
+        })
     }
 }
 
@@ -209,6 +239,22 @@ async fn a_system_write_is_not_checked() -> TestResult {
         .await?
         .expect("as_system writes as the server");
     assert_eq!(project_of(&f, "a1"), Some(json!("b")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_system_read_is_not_filtered() -> TestResult {
+    let f = fixture().await?;
+    // alice reads the three scenes of `a` and not `b1`.
+    let mut alice = connect(&f, "alice").await?;
+    let reads = command(&mut alice, "ReadRlScenes", json!({ "id": "b1" }))
+        .await?
+        .expect("the command runs");
+    assert_eq!(
+        reads,
+        json!({ "caller": [3, false], "server": [4, true] }),
+        "as_system reads as the server; the caller's own reads stay filtered"
+    );
     Ok(())
 }
 

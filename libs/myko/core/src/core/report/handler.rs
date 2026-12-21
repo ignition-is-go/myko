@@ -29,6 +29,8 @@ pub struct ReportContext {
     /// from [`RegistryScoped`].
     pub(crate) store_registry: Arc<StoreRegistry>,
     server_ctx: Arc<MykoServerContext>,
+    /// The request reads are made for after [`ReportContext::as_system`].
+    system_reader: Option<Arc<RequestContext>>,
 }
 
 impl ReportContext {
@@ -41,7 +43,7 @@ impl ReportContext {
     ) -> crate::query::FilteredCellMap {
         let context = crate::query::QueryBuildContext::new(
             Arc::new(crate::query::QueryContext {
-                req: self.req.clone(),
+                req: self.__request().clone(),
             }),
             self.store_registry.clone(),
             Some(self.server_ctx.clone()),
@@ -57,7 +59,7 @@ impl ReportContext {
         crate::query::readable(
             source,
             entity_type,
-            &self.req.read_access(),
+            &self.__request().read_access(),
             &self.store_registry,
         )
     }
@@ -68,6 +70,27 @@ impl ReportContext {
             req,
             store_registry,
             server_ctx,
+            system_reader: None,
+        }
+    }
+
+    /// This report, reading as the server rather than its caller. The row
+    /// policy does not filter the queries, reports, views, graph reads or
+    /// searches made through the returned context; `reason` names why the
+    /// handler may make them, and is greppable. `req` still names the
+    /// caller.
+    ///
+    /// The handler decides what of such a read it returns, so it must gate
+    /// the output itself, for example on a secret its arguments carry.
+    #[must_use]
+    pub fn as_system(&self, reason: &'static str) -> Self {
+        Self {
+            system_reader: Some(Arc::new(RequestContext::internal(
+                self.req.tx.clone(),
+                self.req.host_id,
+                reason,
+            ))),
+            ..self.clone()
         }
     }
 }
@@ -80,7 +103,7 @@ impl ReportContext {
 impl crate::core::capability::sealed::Sealed for ReportContext {}
 impl RequestScoped for ReportContext {
     fn __request(&self) -> &Arc<RequestContext> {
-        &self.req
+        self.system_reader.as_ref().unwrap_or(&self.req)
     }
 }
 impl RegistryScoped for ReportContext {
