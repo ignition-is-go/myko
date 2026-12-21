@@ -460,9 +460,11 @@ A command handler that must act on the server's behalf uses
 its one-shot reads (`exec_query`, `exec_query_first`, `exec_report`) are not
 filtered by the caller's row access, so a handler can find a row its caller
 cannot read, such as one a claim code names. The handler decides what of such
-a read it returns. The reason is a static string so the call sites are easy
-to find. Sagas, startup, replication,
-and relationship cascades also write as the system.
+a read it returns. A report handler has the same call:
+every read through `ctx.as_system("reason")` in a report is unfiltered, which
+suits a public report that answers from a secret in its arguments. The reason
+is a static string so the call sites are easy to find. Sagas, startup,
+replication, and relationship cascades also write as the system.
 
 ### Revocation
 
