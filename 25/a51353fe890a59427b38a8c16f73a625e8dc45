@@ -1,0 +1,10 @@
+¶ditem©dbodyy
+Read on origin/main 3a8b76e8, not yet reproduced.
+
+apply_tail_rows (libs/myko/server/src/postgres.rs:1763) calls apply_logged_events. apply_logged_group (libs/myko/core/src/server/context.rs, added by #188) keeps only rows whose source_id differs from this host, then calls apply_logged on those. apply_logged's own-row branch (read_back_own, reapply_own_logged, added by #185) is therefore unreachable from Postgres.
+
+Expected failure: hosts A and B write the same item at once. The log orders B's row first, then A's. A applies B's row and skips its own, so A holds B's value. B holds A's value, and so does the latest table. A disagrees until restart.
+
+Second effect: note_unseen_own adds a count for every own write because PostgresPersister::tails_own_rows is true, and nothing reads it back, so unseen_own grows by one key per distinct item this host writes.
+
+Existing tests call apply_logged directly (core/tests/log_order.rs), so they pass. A test should drive apply_logged_events with a group that mixes own and foreign rows.gcreatedx2026-12-22T21:36:13.431871ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx e904a7f6ca314b95bcdec3c45a03c51dflabelsÅcbughprioritybP1iprojectIdx de9416570df4447d8687b0103b13ae27etitlexUPostgres tail drops this host's own rows, so the own-row reorder from #185 never runsjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-22T21:36:13.431892Zbtxx$4cb5b8e7-c9c7-477b-997c-1efe823553aehsourceIdgmalcolm
