@@ -313,7 +313,7 @@ fn offline_writer_across_a_checkpoint() -> Outcome {
 /// sends it back. The children on the full node are intact, and no sweep ran
 /// on the partial copy
 #[test]
-#[ignore = "needs statements: a grant; then walks: a partial copy; then merge"]
+#[ignore = "needs statements: a grant; then walks: a partial copy"]
 fn partial_copy_with_local_children() -> Outcome {
     let (mut w, [full, granter]) = World::pair()?;
     let partial = w.mesh.start("partial")?;
