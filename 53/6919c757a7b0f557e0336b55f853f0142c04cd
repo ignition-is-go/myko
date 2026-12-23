@@ -1,0 +1,16 @@
+¦ditem©dbodyyO`ClientRegistry::send_command_request_to` (libs/myko/core/src/server/client_registry.rs:137-142) returns only whether the command was queued. When the client answers, `handle_command_result` (libs/myko/server/src/ws_handler.rs:2765-2809) matches the tx, emits a trace, and drops the result. Server code cannot learn a command's outcome. Client-to-server requests already return real results; the gap is only server-to-client.
+
+Add an awaitable sibling that resolves with the client's response or error. Keep the current send as it is.
+
+Requirements:
+- CommandResponse and CommandError both resolve the waiter.
+- The waiter also resolves with an error if the client disconnects, the send fails, or the command never leaves the queue. Correlation is recorded at transmit today (`track_outbound_command`), so queued commands are not covered.
+- Value commands that can be coalesced (`send_value_command_request_to`) are either not awaitable, or resolve as superseded.
+- The caller's deadline is separate from the correlation entry's lifetime (see lv-92a4). Any default limit comes from an env var, and 0 disables it.
+- The registry is in core and the correlation map is in the server crate. Decide where the waiter lives.
+
+Build this when a real caller needs it. Possible first caller (inferred, not confirmed): pulse-cluster `InstallPulseNodeOnHost`, which reports Dispatched from the queued flag while the node does send a real result back.
+
+Optional, only if a profile shows response decoding matters: skip parsing payloads with no waiter, as inbound_events.rs does for events, or add a response batch frame. A batch must carry errors and authorize each tx. Unreal acks are `{"ok":true}`, so measure first.
+
+Background: closed PR #32 (design doc from 2026-07, none of it implemented; its line references and parts of the design no longer fit main). Replaces rship lv-567a.gcreatedx2026-12-23T00:08:11.322475ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx cbe1dabc459c4fa69732e1060a7fec41flabels€hprioritybP3iprojectIdx de9416570df4447d8687b0103b13ae27etitlex?Let a server await the result of a command it sends to a clientjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-23T00:08:11.322647Zbtxx$c47b77ed-b32b-456f-98a6-a1d8a32ad8fahsourceIdgmalcolm
