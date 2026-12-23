@@ -4,7 +4,7 @@
 //! went into the hash. A node can store and pass on content of a kind it does
 //! not read.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
@@ -44,8 +44,8 @@ pub struct Group(pub [u8; 16]);
 /// Content as written: the salt and the bytes the header's hash covers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sealed {
-    salt: Salt,
-    bytes: Arc<[u8]>,
+    pub(crate) salt: Salt,
+    pub(crate) bytes: Arc<[u8]>,
 }
 
 /// What a node finds when it opens content.
@@ -167,11 +167,19 @@ pub struct FoundPrincipal {
 
 impl FoundPrincipal {
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let nodes = NodeList::read(reader)?;
+        let recovery = reader.list("the recovery keys", |reader| {
+            PublicKey::parse(reader.text("a recovery key")?)
+        })?;
+        // NOTE(ts): the keys are ranked, so they are not sorted. A key named
+        // twice would hold two ranks.
+        let distinct: BTreeSet<_> = recovery.iter().collect();
+        if distinct.len() != recovery.len() {
+            return Err(Malformed::Invalid("a recovery key is named once"));
+        }
         Ok(Self {
-            nodes: NodeList::read(reader)?,
-            recovery: reader.list("the recovery keys", |reader| {
-                PublicKey::parse(reader.text("a recovery key")?)
-            })?,
+            nodes,
+            recovery,
             undo_window: Millis(reader.u64("the undo window")?),
         })
     }
