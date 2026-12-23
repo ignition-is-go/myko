@@ -14,7 +14,8 @@ use std::{
 use myko::{
     entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId},
     event::{MEvent, MEventType},
-    item::Eventable,
+    item::{AnyItem, Eventable},
+    server::RevisionGuard,
     store::StoreRegistry,
 };
 use myko_server::{MykoServer, postgres::PostgresConfig};
@@ -257,6 +258,231 @@ fn concurrent_writers_lose_no_rows_on_a_tailing_host() -> TestResult {
             == total
     })?;
     Ok(())
+}
+
+/// Both hosts write one item before either row is in the log, so whichever row the log
+/// orders last, its writer reads the other host's row after its own local write.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn hosts_writing_one_item_at_once_both_end_on_the_logs_last_row() -> TestResult {
+    let fx = Fixture::new("tail_same_item_events")?;
+    let hosts = [fx.host()?, fx.host()?];
+    let (mut blocker, mut client) = (fx.client()?, fx.client()?);
+    let table = &fx.config.table;
+
+    let mut held = blocker.transaction()?;
+    held.batch_execute(&format!("LOCK TABLE \"{table}\" IN EXCLUSIVE MODE"))?;
+    for (host, name) in hosts.iter().zip(["from-a", "from-b"]) {
+        host.ctx().set(&status("same", name))?;
+    }
+    held.commit()?;
+
+    let rows = format!("SELECT event->'item'->>'name' FROM \"{table}\" ORDER BY id");
+    wait_for("both rows in the log", || {
+        client.query(&rows, &[]).is_ok_and(|rows| rows.len() == 2)
+    })?;
+    let last: String = client
+        .query(&rows, &[])?
+        .last()
+        .ok_or("the log is empty")?
+        .get(0);
+    fx.insert(&mut client, "marker", "marker")?;
+    for host in &hosts {
+        wait_for("the marker", || name_of(host, "marker").is_some())?;
+    }
+
+    let held = hosts.each_ref().map(|host| name_of(host, "same"));
+    assert_eq!(held, [Some(last.clone()), Some(last)]);
+    Ok(())
+}
+
+/// A checked write waits behind an ordinary write of the same item until its caller gives
+/// up, so the producer drops it. The log has the other host's row first, then the ordinary one.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn hosts_agree_after_a_checked_write_of_the_item_times_out() -> TestResult {
+    let fx = Fixture::new("tail_timed_out_events")?;
+    let hosts = [fx.host()?, fx.host()?];
+    let [ours, theirs] = &hosts;
+    let (mut blocker, mut client) = (fx.client()?, fx.client()?);
+    let table = &fx.config.table;
+
+    let mut held = blocker.transaction()?;
+    held.batch_execute(&format!("LOCK TABLE \"{table}\" IN EXCLUSIVE MODE"))?;
+    theirs.ctx().set(&status("same", "theirs"))?;
+    // Producers in one process take turns, so this host's rows go after it.
+    wait_for("the insert to wait for the lock", || {
+        client
+            .query_one(
+                "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND relation = $1::text::regclass",
+                &[table],
+            )
+            .is_ok_and(|row| row.get::<_, i64>(0) == 1)
+    })?;
+    ours.ctx().set(&status("same", "ours"))?;
+    let guard = RevisionGuard {
+        entity_type: DemoStatus::ENTITY_NAME_STATIC.into(),
+        item_id: "same".into(),
+        expected: None,
+    };
+    let item: Arc<dyn AnyItem> = Arc::new(status("same", "timed-out"));
+    assert!(
+        ours.ctx()
+            .replace_batch_any_checked([item], [], &guard)
+            .is_err()
+    );
+    held.commit()?;
+
+    let rows = format!("SELECT event->'item'->>'name' FROM \"{table}\" ORDER BY id");
+    wait_for("both rows in the log", || {
+        client.query(&rows, &[]).is_ok_and(|rows| rows.len() == 2)
+    })?;
+    fx.insert(&mut client, "marker", "marker")?;
+    for host in &hosts {
+        wait_for("the marker", || name_of(host, "marker").is_some())?;
+    }
+    let logged: Vec<String> = client
+        .query(&rows, &[])?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(logged, ["theirs", "ours", "marker"]);
+    for host in &hosts {
+        assert_eq!(name_of(host, "same").as_deref(), Some("ours"));
+    }
+    Ok(())
+}
+
+/// Both hosts keep writing the same few items, plainly and under a revision check, while
+/// their tails read.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn hosts_writing_the_same_items_while_they_tail_end_on_the_logs_last_rows() -> TestResult {
+    const ITEMS: usize = 8;
+    const WRITES: usize = 400;
+    let fx = Fixture::new("tail_contended_events")?;
+    let hosts = [fx.host()?, fx.host()?];
+    std::thread::scope(|scope| {
+        for (h, host) in hosts.iter().enumerate() {
+            for writer in 0..2 {
+                scope.spawn(move || {
+                    for n in 0..WRITES {
+                        let id = (n % ITEMS).to_string();
+                        let item = status(&id, &format!("host{h}-writer{writer}-{n}"));
+                        if n % 10 == 0 {
+                            // A status has no revision, so the check always holds.
+                            let guard = RevisionGuard {
+                                entity_type: DemoStatus::ENTITY_NAME_STATIC.into(),
+                                item_id: id.into(),
+                                expected: None,
+                            };
+                            let item: Arc<dyn AnyItem> = Arc::new(item);
+                            host.ctx()
+                                .replace_batch_any_checked([item], [], &guard)
+                                .expect("checked write");
+                        } else {
+                            host.ctx().set(&item).expect("write");
+                        }
+                        if n % 50 == 0 {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let mut client = fx.client()?;
+    let table = &fx.config.table;
+    wait_for("every row in the log", || {
+        client
+            .query_one(&format!("SELECT COUNT(*) FROM \"{table}\""), &[])
+            .is_ok_and(|row| usize::try_from(row.get::<_, i64>(0)).ok() == Some(4 * WRITES))
+    })?;
+    fx.insert(&mut client, "marker", "marker")?;
+    for host in &hosts {
+        wait_for("the marker", || name_of(host, "marker").is_some())?;
+    }
+    let last = client.query(
+        &format!(
+            "SELECT DISTINCT ON (item_id) item_id, event->'item'->>'name' FROM \"{table}\" \
+             ORDER BY item_id, id DESC"
+        ),
+        &[],
+    )?;
+    assert_eq!(last.len(), ITEMS + 1);
+    for (h, host) in hosts.iter().enumerate() {
+        for row in &last {
+            let (id, name): (String, String) = (row.get(0), row.get(1));
+            assert_eq!(name_of(host, &id), Some(name), "host {h}, item {id}");
+        }
+    }
+    Ok(())
+}
+
+/// The database refuses this host's inserts while it still answers reads, as it does when
+/// a right is lost or the disk is full. The host's rows stay queued and are tried again.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn another_hosts_rows_apply_while_the_log_refuses_this_hosts() -> TestResult {
+    let fx = Fixture::new("tail_refused_events")?;
+    let host = fx.host()?;
+    let mut client = fx.client()?;
+    let table = &fx.config.table;
+    client.batch_execute(&format!(
+        "SET myko_test.may_insert = 'yes'; \
+         CREATE OR REPLACE FUNCTION {table}_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           IF current_setting('myko_test.may_insert', true) IS DISTINCT FROM 'yes' THEN \
+             RAISE EXCEPTION 'inserts are refused'; \
+           END IF; RETURN NULL; END $$; \
+         CREATE TRIGGER refuse BEFORE INSERT ON \"{table}\" \
+           FOR EACH STATEMENT EXECUTE FUNCTION {table}_refuse()"
+    ))?;
+
+    host.ctx().set(&status("same", "ours"))?;
+    for theirs in ["theirs-1", "theirs-2"] {
+        fx.insert(&mut client, "same", theirs)?;
+        wait_for(theirs, || name_of(&host, "same").as_deref() == Some(theirs))?;
+    }
+
+    host.ctx().set(&status("same", "ours-last"))?;
+    client.batch_execute(&format!("DROP TRIGGER refuse ON \"{table}\""))?;
+    wait_for("this host's rows in the log", || {
+        client
+            .query_one(&format!("SELECT COUNT(*) FROM \"{table}\""), &[])
+            .is_ok_and(|row| row.get::<_, i64>(0) == 4)
+    })?;
+    fx.insert(&mut client, "marker", "marker")?;
+    wait_for("the marker", || name_of(&host, "marker").is_some())?;
+    assert_eq!(name_of(&host, "same").as_deref(), Some("ours-last"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn another_hosts_row_applies_after_an_own_row_the_tail_cannot_read() -> TestResult {
+    let fx = Fixture::new("tail_unreadable_events")?;
+    let host = fx.host()?;
+    let mut client = fx.client()?;
+    let table = &fx.config.table;
+    client.batch_execute(&format!(
+        "CREATE OR REPLACE FUNCTION {table}_spoil() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           NEW.event = '{{}}'::jsonb; RETURN NEW; END $$; \
+         CREATE TRIGGER spoil BEFORE INSERT ON \"{table}\" \
+           FOR EACH ROW EXECUTE FUNCTION {table}_spoil()"
+    ))?;
+    host.ctx().set(&status("same", "ours"))?;
+    wait_for("this host's row in the log", || {
+        client
+            .query_one(&format!("SELECT COUNT(*) FROM \"{table}\""), &[])
+            .is_ok_and(|row| row.get::<_, i64>(0) == 1)
+    })?;
+    client.batch_execute(&format!("DROP TRIGGER spoil ON \"{table}\""))?;
+
+    fx.insert(&mut client, "same", "theirs")?;
+    wait_for("the other host's row", || {
+        name_of(&host, "same").as_deref() == Some("theirs")
+    })
 }
 
 /// A type another service writes to the shared log, which no server here registers.

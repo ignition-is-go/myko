@@ -118,25 +118,47 @@ fn host() -> (MykoServerContext, Arc<SharedLog>) {
 }
 
 fn entry(revision: u64, value: &str) -> LoEntry {
+    entry_at("e", revision, value)
+}
+
+fn entry_at(id: &str, revision: u64, value: &str) -> LoEntry {
     LoEntry {
-        id: "e".into(),
+        id: id.into(),
         revision,
         value: value.into(),
     }
 }
 
-fn logged_by(ctx: &MykoServerContext, item: &LoEntry) -> MEvent {
-    MEvent::from_item(item, MEventType::SET, &ctx.host_id.to_string())
+/// The row the log took when this host wrote `item`.
+fn logged(log: &SharedLog, item: &LoEntry) -> MEvent {
+    let records = log.records.lock().expect("records");
+    records
+        .iter()
+        .map(|record| &record.event)
+        .find(|event| event.item == item.to_value())
+        .expect("this host wrote the item")
+        .clone()
 }
 
 fn logged_by_other(item: &LoEntry) -> MEvent {
     MEvent::from_item(item, MEventType::SET, &Uuid::new_v4().to_string())
 }
 
+fn in_change(tx: &Arc<str>, mut events: Vec<MEvent>) -> Vec<MEvent> {
+    for event in &mut events {
+        event.tx = tx.clone();
+    }
+    events
+}
+
 fn value(ctx: &MykoServerContext) -> Option<String> {
+    value_at(ctx, "e")
+}
+
+fn value_at(ctx: &MykoServerContext, id: &str) -> Option<String> {
     ctx.registry
         .get_or_create(LoEntry::ENTITY_NAME_STATIC)
-        .get_value(&Arc::from("e"))
+        .get_value(&Arc::from(id))
         .and_then(|item| {
             item.to_value()
                 .get("value")
@@ -150,10 +172,10 @@ fn value(ctx: &MykoServerContext) -> Option<String> {
 #[test]
 fn a_host_whose_write_the_log_orders_last_ends_on_it_after_applying_the_other_hosts() {
     let _serial = SERIAL.lock();
-    let (b, _) = host();
+    let (b, log) = host();
     b.set(&entry(1, "from-b")).expect("local write");
     let a_row = logged_by_other(&entry(1, "from-a"));
-    let b_row = logged_by(&b, &entry(1, "from-b"));
+    let b_row = logged(&log, &entry(1, "from-b"));
 
     b.apply_logged(&a_row);
     assert_eq!(value(&b).as_deref(), Some("from-a"), "A's row is applied");
@@ -168,9 +190,9 @@ fn a_host_whose_write_the_log_orders_last_ends_on_it_after_applying_the_other_ho
 #[test]
 fn a_host_whose_write_the_log_orders_first_ends_on_the_other_hosts() {
     let _serial = SERIAL.lock();
-    let (a, _) = host();
+    let (a, log) = host();
     a.set(&entry(1, "from-a")).expect("local write");
-    a.apply_logged(&logged_by(&a, &entry(1, "from-a")));
+    a.apply_logged(&logged(&log, &entry(1, "from-a")));
     a.apply_logged(&logged_by_other(&entry(1, "from-b")));
     assert_eq!(value(&a).as_deref(), Some("from-b"));
 }
@@ -180,21 +202,21 @@ fn a_host_whose_write_the_log_orders_first_ends_on_the_other_hosts() {
 #[test]
 fn an_own_row_read_back_behind_newer_own_writes_leaves_the_row_alone() {
     let _serial = SERIAL.lock();
-    let (ctx, _) = host();
+    let (ctx, log) = host();
     ctx.set(&entry(1, "first")).expect("write");
     ctx.set(&entry(2, "second")).expect("write");
-    ctx.apply_logged(&logged_by(&ctx, &entry(1, "first")));
+    ctx.apply_logged(&logged(&log, &entry(1, "first")));
     assert_eq!(value(&ctx).as_deref(), Some("second"));
-    ctx.apply_logged(&logged_by(&ctx, &entry(2, "second")));
+    ctx.apply_logged(&logged(&log, &entry(2, "second")));
     assert_eq!(value(&ctx).as_deref(), Some("second"));
 }
 
 #[test]
 fn a_delete_the_log_orders_after_another_hosts_write_removes_the_row() {
     let _serial = SERIAL.lock();
-    let (b, _) = host();
+    let (b, log) = host();
     b.set(&entry(1, "seed")).expect("seed");
-    b.apply_logged(&logged_by(&b, &entry(1, "seed")));
+    b.apply_logged(&logged(&log, &entry(1, "seed")));
     b.del(&entry(1, "seed")).expect("local delete");
     b.apply_logged(&logged_by_other(&entry(2, "from-a")));
     assert_eq!(value(&b).as_deref(), Some("from-a"));
@@ -204,6 +226,46 @@ fn a_delete_the_log_orders_after_another_hosts_write_removes_the_row() {
         &b.host_id.to_string(),
     ));
     assert_eq!(value(&b), None, "the delete is last in the log");
+}
+
+/// The Postgres tail hands a page of rows over at once, own and foreign mixed.
+#[test]
+fn a_tailed_page_leaves_a_host_on_its_own_row_when_the_log_orders_it_last() {
+    let _serial = SERIAL.lock();
+    let (a, log) = host();
+    a.set(&entry(1, "from-a")).expect("local write");
+    a.apply_logged_events(&[
+        logged_by_other(&entry(1, "from-b")),
+        logged(&log, &entry(1, "from-a")),
+    ]);
+    assert_eq!(value(&a).as_deref(), Some("from-a"));
+
+    a.set(&entry(2, "from-a-again")).expect("local write");
+    a.apply_logged_events(&[
+        logged(&log, &entry(2, "from-a-again")),
+        logged_by_other(&entry(2, "from-b-again")),
+    ]);
+    assert_eq!(value(&a).as_deref(), Some("from-b-again"));
+}
+
+#[test]
+fn own_and_foreign_rows_in_one_change_end_on_the_changes_last_row() {
+    let _serial = SERIAL.lock();
+    for own_last in [true, false] {
+        let (a, log) = host();
+        a.set(&entry(1, "from-a")).expect("local write");
+        let ours = logged(&log, &entry(1, "from-a"));
+        let tx = ours.tx.clone();
+        let mut change = vec![logged_by_other(&entry(1, "from-b")), ours];
+        if !own_last {
+            change.reverse();
+        }
+        change.push(logged_by_other(&entry_at("f", 1, "from-b")));
+        a.apply_logged_events(&in_change(&tx, change));
+        let last = if own_last { "from-a" } else { "from-b" };
+        assert_eq!(value(&a).as_deref(), Some(last), "own_last={own_last}");
+        assert_eq!(value_at(&a, "f").as_deref(), Some("from-b"));
+    }
 }
 
 #[test]
