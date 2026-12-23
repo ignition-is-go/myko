@@ -1,6 +1,6 @@
 use myko_entry::Delivery;
 use myko_journal::{Journal as _, Shelf};
-use myko_node::{Awaiting, HeadReading, Verdict};
+use myko_node::{Awaiting, HeadReading, Refusal, Verdict};
 use myko_proof_slice::{Outcome, Shown, World, head_of, relaxed};
 
 /// One writer emits visible entry A1, private B2, visible A3. A peer granted
@@ -17,14 +17,20 @@ fn filtered_replay() -> Outcome {
     let grant = w.mesh.grant(writer, w.project, peer, "a")?;
     assert_eq!(w.mesh.deliver(peer, &grant)?, Verdict::Accepted);
 
+    // The walk is interrupted after A1 and resumed from its cursor. The
+    // resumed walk starts after A1 and sends nothing twice.
+    let through = head_of(&a1)?.number;
+    let (first, cursor) = w.mesh.serve_through(writer, peer, &chain, through)?;
+    assert_eq!(first, [Verdict::Duplicate, Verdict::Accepted]);
+    assert_eq!(cursor.chain, chain);
+    assert_eq!(cursor.after, through);
     assert_eq!(
-        w.mesh.serve(writer, peer, &chain)?,
-        [
-            Verdict::Duplicate,
-            Verdict::Accepted,
-            Verdict::Withheld,
-            Verdict::Accepted
-        ]
+        w.mesh.node(peer)?.head(&chain)?,
+        HeadReading::Current(head_of(&a1)?)
+    );
+    assert_eq!(
+        w.mesh.resume(writer, peer, &cursor)?,
+        [Verdict::Withheld, Verdict::Accepted]
     );
     let node = w.mesh.node(peer)?;
     assert_eq!(node.head(&chain)?, HeadReading::Current(head_of(&a3)?));
@@ -56,11 +62,22 @@ fn widening() -> Outcome {
     let (mut w, [writer, peer]) = World::pair()?;
     let a1 = w.mesh.write(writer, w.project, "a", "title", b"one")?;
     let b2 = w.mesh.write(writer, w.project, "b", "title", b"two")?;
-    w.mesh.write(writer, w.project, "a", "title", b"three")?;
+    let a3 = w.mesh.write(writer, w.project, "a", "title", b"three")?;
     let chain = a1.header().chain();
     let narrow = w.mesh.grant(writer, w.project, peer, "a")?;
     assert_eq!(w.mesh.deliver(peer, &narrow)?, Verdict::Accepted);
     w.mesh.serve(writer, peer, &chain)?;
+    let narrow_copy = w
+        .mesh
+        .node(peer)?
+        .journal()
+        .entry(&b2.header().id())?
+        .ok_or("the peer holds nothing of the private entry")?;
+    assert!(matches!(narrow_copy.delivery(), Delivery::Withheld(_)));
+    assert_eq!(
+        w.mesh.node(peer)?.head(&chain)?,
+        HeadReading::Current(head_of(&a3)?)
+    );
 
     let wider = w.mesh.grant(writer, w.project, peer, "b")?;
     assert_eq!(w.mesh.deliver(peer, &wider)?, Verdict::Accepted);
@@ -90,18 +107,32 @@ fn removal_and_replay_order() -> Outcome {
         w.project,
         &relaxed("note", "title", b"hello")?,
     )?;
+    // NOTE(ts): the granter's receipt fixes the moment of the removal in the
+    // guest's chain. The write it covers was made under the grant. The guest
+    // writes again after the removal, not having received it, and no receipt
+    // from before the removal covers that write.
+    for entry in [&grant, &write] {
+        assert_eq!(w.mesh.deliver(granter, entry)?, Verdict::Accepted);
+    }
+    let receipt = w.mesh.receipt(granter, w.project)?;
     let removal = w.mesh.remove(granter, w.project, &grant)?;
+    let late = w.mesh.write_under(
+        guest,
+        &grant,
+        w.project,
+        &relaxed("note", "title", b"after the removal")?,
+    )?;
 
-    for entry in [&grant, &write, &removal] {
+    for entry in [&grant, &write, &receipt, &late, &removal] {
         w.mesh.deliver(before, entry)?;
     }
-    for entry in [&grant, &removal, &write] {
+    for entry in [&grant, &removal, &receipt, &late, &write] {
         w.mesh.deliver(after, entry)?;
     }
-    assert_eq!(
-        w.mesh.visible(before, w.project, &write)?,
-        w.mesh.visible(after, w.project, &write)?
-    );
+    for node in [before, after] {
+        assert!(w.mesh.visible(node, w.project, &write)?);
+        assert!(!w.mesh.visible(node, w.project, &late)?);
+    }
     Ok(())
 }
 
@@ -120,8 +151,16 @@ fn reverse_replay() -> Outcome {
     for entry in [&title_one, &body, &title_two] {
         assert_eq!(w.mesh.deliver(forward, entry)?, Verdict::Accepted);
     }
-    for entry in [&title_two, &title_one, &body] {
-        assert_eq!(w.mesh.deliver(backward, entry)?, Verdict::Accepted);
+    // In the exact reverse order the body arrives before the entry that
+    // precedes it in its chain. It waits, and stands once that arrives.
+    assert_eq!(w.mesh.deliver(backward, &title_two)?, Verdict::Accepted);
+    assert!(matches!(
+        w.mesh.deliver(backward, &body)?,
+        Verdict::Pending(Awaiting::Predecessor { .. })
+    ));
+    assert_eq!(w.mesh.deliver(backward, &title_one)?, Verdict::Accepted);
+    for entry in [&title_one, &body, &title_two] {
+        assert_eq!(w.mesh.shelf(backward, entry)?, Some(Shelf::Accepted));
     }
     for field in ["title", "body"] {
         assert_eq!(
@@ -129,10 +168,15 @@ fn reverse_replay() -> Outcome {
             w.mesh.shown(backward, w.project, "note", field)?
         );
     }
-    assert!(matches!(
-        w.mesh.shown(forward, w.project, "note", "title")?,
-        Shown::Collision(values) if values.len() == 2
-    ));
+    assert_eq!(
+        w.mesh.shown(forward, w.project, "note", "body")?,
+        Shown::Value(b"text".to_vec())
+    );
+    let Shown::Collision(mut values) = w.mesh.shown(forward, w.project, "note", "title")? else {
+        return Err("the concurrent titles did not show as a collision".into());
+    };
+    values.sort();
+    assert_eq!(values, [b"from one".to_vec(), b"from two".to_vec()]);
     Ok(())
 }
 
@@ -232,10 +276,10 @@ fn offline_writer_across_a_checkpoint() -> Outcome {
     let stray = w.mesh.write(offline, w.project, "note", "tag", b"stray")?;
     w.mesh.roll_back(offline, now)?;
     assert_eq!(head_of(&stray)?.number, head_of(&early)?.number);
-    assert!(matches!(
+    assert_eq!(
         w.mesh.deliver(first, &stray)?,
-        Verdict::Refused(_)
-    ));
+        Verdict::Refused(Refusal::BeforeCheckpoint)
+    );
     assert!(w.mesh.kept_as_evidence(first, &stray)?);
     assert!(!w.mesh.node(first)?.is_frozen(&w.mesh.node(offline)?.key()));
     Ok(())
@@ -251,11 +295,23 @@ fn partial_copy_with_local_children() -> Outcome {
     let partial = w.mesh.start("partial")?;
     w.join(partial)?;
     let parent = w.mesh.write(full, w.project, "parent", "title", b"old")?;
-    w.mesh
+    let child = w
+        .mesh
         .write(full, w.project, "parent/child", "title", b"kept")?;
     let grant = w.mesh.grant(full, w.project, partial, "parent")?;
     assert_eq!(w.mesh.deliver(partial, &grant)?, Verdict::Accepted);
     w.mesh.serve(full, partial, &parent.header().chain())?;
+    // The grant names the parent alone, so the copy holds the child's header
+    // at most, never its content.
+    let held = w
+        .mesh
+        .node(partial)?
+        .journal()
+        .entry(&child.header().id())?;
+    assert!(
+        held.is_none_or(|record| matches!(record.delivery(), Delivery::Withheld(_))),
+        "the partial copy holds the child"
+    );
 
     let edit = w.mesh.write_under(
         partial,
