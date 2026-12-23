@@ -528,8 +528,8 @@ same data/readiness/error separation; their original data-only methods are retai
 An HTTP MCP host can advertise an external OAuth authorization server through
 `OAuthResource` and `MykoAuthProvider::with_oauth`. The resource is the server's
 public URL, not a socket address inferred from a request. `with_oauth` derives
-the MCP endpoint's own resource, `<public URL>/myko/mcp`, and checks each token's
-audience against the resource it was presented to. The host supplies
+the MCP endpoint's own resource, `<public URL>/myko/mcp`. A server given the MCP
+endpoint's URL instead refuses to start. The host supplies
 configuration explicitly; Myko never reads an issuer or resource from
 environment variables or untrusted forwarding headers.
 
@@ -541,6 +541,14 @@ let api = myko_auth::OAuthResource::new(
 let provider = MykoAuthProvider::new(authentication, authorization)
     .with_oauth(api);
 ```
+
+Each token must be issued for the resource it is presented to: the public URL for
+the WebSocket, and `<public URL>/myko/mcp` for the MCP endpoint. The server passes
+that audience to `Authenticator::authenticate_for`. `JwtAuthenticator` checks it.
+A custom authenticator must override `authenticate_for` to check it, because the
+default ignores the audience and calls `authenticate`. To keep accepting tokens
+issued for an audience that clients already share, name it with
+`MykoAuthProvider::with_accepted_audiences`; it then opens both resources.
 
 MCP HTTP initialization, initialized notifications and the static code-mode tool
 list are public. Application requests still require authentication and return an

@@ -2,7 +2,7 @@
 
 `myko-permissions` supplies permission entities, protected administration commands,
 and a local `ScopePolicy`. Apps can use it with any `Authenticator`, including
-`myko-auth0`, or keep their own policy implementation.
+`JwtAuthenticator` from `myko-auth-jwt`, or keep their own policy implementation.
 
 ## Connect an app
 

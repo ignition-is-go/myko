@@ -188,9 +188,10 @@ the operation. Row-level policies remain outside this operation-permission model
 
 ## Edit permissions
 
-Role rules have three settings. **Allow** grants the scope, **Deny** rejects it,
-and **Inherit** removes that role's explicit rule. Other roles and overrides still
-participate in the effective result.
+Role rules have two settings. **Allow** grants the scope, and **Inherit** removes
+that role's explicit rule. Other roles and overrides still participate in the
+effective result. A stored **Deny** rule has no effect; `RoleEditor` shows it as
+"Deny (no effect)" so that you can replace it.
 
 Role edits use the existing protected administration commands with an
 expected policy revision and an automatically supplied audit description. Users
