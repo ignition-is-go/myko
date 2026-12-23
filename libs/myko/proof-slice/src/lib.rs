@@ -14,5 +14,6 @@ mod unbuilt;
 
 pub use mesh::{EVERY_ROLE, Mesh, Outcome, TestNode, Who, World, draft, head_of, note, relaxed};
 pub use unbuilt::{
-    Claim, Client, EdgeAttempt, EffectRun, Job, JobResult, LevelReading, Migration, Session, Shown,
+    Claim, Client, Commit, Cursor, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,
+    Migration, Replacement, Session, Shown, StartCheck,
 };

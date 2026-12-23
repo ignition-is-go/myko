@@ -8,7 +8,7 @@ use myko_entry::{
     Unsigned, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
-use myko_node::{Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Verdict};
+use myko_node::{Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Verdict, WriteError};
 
 /// What a case returns. A case that reaches a part of the model this build
 /// does not have fails with the `Missing` unit as its error.
@@ -208,6 +208,20 @@ impl Mesh {
             .write(root, relaxed(entity, field, value)?)?)
     }
 
+    /// A relaxed write of one field on `by`, answering the node's refusal
+    /// instead of failing the case.
+    pub fn try_write(
+        &mut self,
+        by: Who,
+        root: Root,
+        entity: &str,
+        field: &str,
+        value: &[u8],
+    ) -> Outcome<Result<Entry, WriteError>> {
+        let draft = relaxed(entity, field, value)?;
+        Ok(self.node_mut(by)?.write(root, draft))
+    }
+
     pub fn receipt(&mut self, by: Who, root: Root) -> Outcome<Entry> {
         Ok(self.node_mut(by)?.sign_receipt(root)?)
     }
@@ -304,6 +318,20 @@ impl Mesh {
         })
     }
 
+    /// As `forge`, claiming designation on the node list at `list`.
+    pub fn forge_on_list(
+        &self,
+        by: Who,
+        owner: PrincipalId,
+        root: Root,
+        draft: Draft,
+        list: ListVersion,
+    ) -> Outcome<Entry> {
+        let mut change = self.change(by, owner, draft)?;
+        change.by = ActsBy::Designation(list);
+        self.forge_content(by, root, &Content::Change(Box::new(change)))
+    }
+
     /// Any content signed with `by`'s key at `place`, without `by`'s own
     /// checks.
     pub fn forge_at(&self, by: Who, place: Place, content: &Content) -> Outcome<Entry> {
@@ -315,6 +343,26 @@ impl Mesh {
             Salt([9; 32]),
         )
         .sign(&self.key(by)?))
+    }
+
+    /// Any content signed with `key` at `place` as a run of `by`, without
+    /// `by`'s own checks. It is how a case signs with a key `by` held
+    /// before it took a new one.
+    pub fn forge_with_key(
+        &self,
+        key: &Keypair,
+        by: Who,
+        place: Place,
+        content: &Content,
+    ) -> Outcome<Entry> {
+        Ok(Unsigned::new(
+            RuleSet::CURRENT,
+            self.node(by)?.starts(),
+            place,
+            content,
+            Salt([9; 32]),
+        )
+        .sign(key))
     }
 
     /// Any content signed with `by`'s key, placed after the head of `by`'s
