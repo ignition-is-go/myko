@@ -240,6 +240,53 @@ fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcom
 }
 
 #[test]
+fn a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read() -> Outcome {
+    let (mut w, [granter, old, next]) = World::trio()?;
+    let guest = w.mesh.start("guest")?;
+    w.join(guest)?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    // A build from before grants reads the kind text and nothing after it.
+    // A kind text this build does not read stands in for that.
+    let key = w.mesh.key(granter)?;
+    let rename = |content: &mut Vec<u8>| {
+        if let Some(at) = content
+            .windows(12)
+            .position(|window| window == b"myko/grant/1")
+        {
+            content.splice(at..at.saturating_add(12), b"myko/grant/9".iter().copied());
+        }
+    };
+    let unread = tamper(&grant, &key, |_| {}, rename)?;
+    let id = Unverified::decode(&unread)?.header().id();
+    let waits = Verdict::Pending(Awaiting::Reader("myko/grant/9".to_owned()));
+    assert_eq!(w.mesh.deliver_bytes(old, &unread)?, waits);
+
+    // The node checked the signature and the link, stored the entry as it
+    // was written, and hands on the same bytes. It never shows it.
+    let stored = w
+        .mesh
+        .node(old)?
+        .journal()
+        .entry(&id)?
+        .ok_or("the node did not store the entry")?;
+    assert_eq!(stored.shelf, Shelf::Quarantined);
+    assert_eq!(stored.delivery().encode(), unread);
+    assert_eq!(
+        w.mesh.deliver_bytes(next, &stored.delivery().encode())?,
+        waits
+    );
+
+    // It still refuses what does not verify, whatever the kind.
+    let other_key = w.mesh.key(guest)?;
+    let forged = tamper(&grant, &other_key, |_| {}, rename)?;
+    assert!(matches!(
+        w.mesh.deliver_bytes(old, &forged)?,
+        Verdict::Refused(Refusal::Unsound(_))
+    ));
+    Ok(())
+}
+
+#[test]
 fn a_change_for_another_principal_is_not_judged_as_designation() -> Outcome {
     let (mut w, [writer, peer]) = World::pair()?;
     let (other, _) = w.mesh.found_principal(writer, &[(writer, EVERY_ROLE)])?;

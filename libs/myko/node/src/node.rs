@@ -118,7 +118,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Finds again the entries that were accepted by this node's clock
-    /// alone. They lie past the last receipt of their chain.
+    /// alone. They lie past the last receipt of their chain, since a
+    /// receipt makes the ones it covers final or holds them.
     fn recall(&mut self) -> Result<(), JournalError> {
         for chain in self.journal.chains()? {
             let Some((_, root)) = self.opening(&chain)? else {
@@ -133,13 +134,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             while let Some(number) = at.filter(|number| receipted.is_none_or(|last| *number > last))
             {
                 for record in self.journal.at(&chain, number)? {
-                    if record.shelf == Shelf::Accepted
-                        && let Weighed {
-                            verdict: Verdict::Accepted,
-                            until: Some(until),
-                        } = self.weigh(record.durable())?
-                    {
-                        self.provisional.insert(record.header().id(), until);
+                    // NOTE(ts): judging it again lists it as provisional, or
+                    // holds it when its statement expired while the node
+                    // was stopped.
+                    if record.shelf == Shelf::Accepted {
+                        self.rejudge(&record)?;
                     }
                 }
                 at = number.previous();
@@ -186,6 +185,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn is_provisional(&self, entry: &EntryId) -> bool {
         self.provisional.contains_key(entry)
+    }
+
+    /// What this node's checks answer for an entry it holds, judged now. It
+    /// says why a quarantined or a held entry is where it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn verdict_of(&self, entry: &EntryId) -> Result<Option<Verdict>, JournalError> {
+        Ok(match self.journal.entry(entry)? {
+            Some(record) => Some(self.weigh(record.durable())?.verdict),
+            None => None,
+        })
     }
 
     /// The owner of `root`, when this node holds its founding.
