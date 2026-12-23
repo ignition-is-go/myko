@@ -51,13 +51,17 @@ repair. A batch is in the file whole when `commit` returns, or none of it is.
 
 The journal does not try to detect arbitrary damage to its file. Entries
 verify themselves by id, standing is cross-checked, and the rest belongs to the
-storage layer. In 3,000 random single-bit flips of a closed journal, the
-reviewer measured 1,702 refusals, 392 wrong answers and 13 panics, before the
-standing check and the panic guard were added.
+storage layer. In 3,000 random single-bit flips of a closed journal of 301
+entries (measured), 2,280 made some calls refuse, 6 made `open` refuse (2 of
+them panics inside redb), 77 made redb panic in a later call, 246 made `entry`
+answer `None` for a stored entry, 262 gave a wrong index or start answer, and
+129 had no effect. No flip served an entry with other content or another
+standing, and no panic left the journal.
 
-- **A node needs a writable data folder.** The lock file is made in the
-  journal's folder, and a new journal is made there. A read-only folder
-  refuses `open`, even for an existing journal.
+- **A node needs a writable data folder.** `open` makes the lock file, the
+  temporary file and a new journal there, and removes a stale temporary file.
+  In a read-only folder it refuses unless the lock file is already there and
+  nothing needs to be removed.
 - **redb can panic on a damaged file.** `open` catches a panic and refuses
   with `OpenError::Unreadable`. Every journal call catches one too and returns
   an error; after that the journal refuses every later call, because redb's
@@ -65,9 +69,12 @@ standing check and the panic guard were added.
   still reaches the process's panic hook, which prints it by default.
   `damage_that_makes_redb_panic_comes_back_as_an_error` flips bytes that made
   redb panic and requires that no panic leaves the journal.
+  This needs a build that unwinds. With `panic = "abort"`, and on wasm32, a
+  panic inside redb still ends the process.
 - **A damaged key makes `entry` answer `None`.** The record is still in the
   file under a key that no longer matches, so a lookup by id misses it
-  (measured by the reviewer).
+  (measured). Damage to the place index can also hide a chain's top, and the
+  node above takes its next entry number from that top (read from code).
 - **A damaged start count repeats a start.** A flip that lowers the stored
   count makes `start` return a count already used. A start count only marks
   the run that wrote an entry: an entry's number comes from the top of its
