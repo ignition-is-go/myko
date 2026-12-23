@@ -5027,12 +5027,10 @@ dependencies = [
 name = "myko-auth"
 version = "8.0.0"
 dependencies = [
- "base64 0.22.1",
  "futures",
  "inventory",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "ts-rs",
  "url",
  "uuid",
@@ -5203,6 +5201,7 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",

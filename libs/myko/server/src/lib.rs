@@ -21,7 +21,6 @@ mod view_sampling;
 mod ws_liveness;
 
 pub mod mcp;
-mod oauth_http;
 pub mod peer_persister;
 pub mod peer_registry;
 pub mod postgres;
@@ -889,31 +888,6 @@ impl MykoServer {
         Ok(())
     }
 
-    /// Bring the built-in OAuth authority's clients and grants back from
-    /// Postgres and persist its later changes there. Without Postgres or an
-    /// OAuth server, grants stay in memory.
-    async fn restore_oauth(&self) -> Result<(), String> {
-        let (Some(provider), Some(postgres)) = (&self.auth_provider, &self.config.postgres) else {
-            return Ok(());
-        };
-        let Some(oauth) = provider.oauth_server() else {
-            return Ok(());
-        };
-        let store = postgres::PostgresOAuthStore::new(postgres, oauth.issuer())?;
-        let restored = provider
-            .restore_oauth(Arc::new(store))
-            .await
-            .map_err(|error| format!("OAuth grant restore failed: {error}"))?;
-        tracing::info!(
-            clients = restored.clients,
-            restored = restored.restored,
-            dropped = restored.dropped,
-            deferred = restored.deferred,
-            "Restored OAuth grants"
-        );
-        Ok(())
-    }
-
     /// Load a snapshot the way startup loads one from Postgres.
     ///
     /// Each SET event's item goes straight into its store. The mutation
@@ -1113,11 +1087,6 @@ impl MykoServer {
         // page retention apart from real memory retention in deployments.
         crate::telemetry::start_malloc_trim_probe();
 
-        // NOTE(ts): after `after_init`, so a host that prepares its session state
-        // there can answer `restore_identity`; before the bind, so no grant is
-        // issued ahead of the store.
-        self.restore_oauth().await?;
-
         // Bind WebSocket listener last, once all synchronous startup work
         // (including after_init) is done, so peer publication only happens
         // once the gateway is actually available to serve requests, not just
@@ -1204,7 +1173,7 @@ impl MykoServer {
             let prefix = self.websocket_path.trim_end_matches('/');
             for name in provider.public_document_paths() {
                 let path = format!("{prefix}/{name}");
-                if path == self.mcp_path || crate::oauth_http::handles(provider, &path) {
+                if path == self.mcp_path {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!("public document {path:?} collides with an endpoint Myko serves"),

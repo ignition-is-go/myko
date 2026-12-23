@@ -128,8 +128,6 @@ pub static HTTP_AUTH_TIMEOUT: TimeLimit =
     TimeLimit::new("MYKO_HTTP_AUTH_TIMEOUT_SECS", Unit::Secs, 10);
 pub static HTTP_SHUTDOWN_DRAIN_TIMEOUT: TimeLimit =
     TimeLimit::new("MYKO_HTTP_SHUTDOWN_DRAIN_TIMEOUT_MS", Unit::Millis, 250);
-pub static OAUTH_BODY_TIMEOUT: TimeLimit =
-    TimeLimit::new("MYKO_OAUTH_BODY_TIMEOUT_SECS", Unit::Secs, 10);
 pub static WS_OUTBOUND_COMMAND_TTL: TimeLimit =
     TimeLimit::new("MYKO_WS_OUTBOUND_COMMAND_TTL_SECS", Unit::Secs, 10);
 pub static MCP_EXECUTE_TIMEOUT: TimeLimit =
@@ -145,7 +143,7 @@ pub static MCP_COMMAND_TIMEOUT: TimeLimit =
 pub static MCP_CONNECT_TIMEOUT: TimeLimit =
     TimeLimit::new("MYKO_MCP_CONNECT_TIMEOUT_SECS", Unit::Secs, 5);
 
-const ALL: [&TimeLimit; 15] = [
+const ALL: [&TimeLimit; 14] = [
     &POSTGRES_CATCH_UP_TIMEOUT,
     &POSTGRES_FLUSH_TIMEOUT,
     &POSTGRES_CONNECT_TIMEOUT,
@@ -153,7 +151,6 @@ const ALL: [&TimeLimit; 15] = [
     &HTTP_HEAD_TIMEOUT,
     &HTTP_AUTH_TIMEOUT,
     &HTTP_SHUTDOWN_DRAIN_TIMEOUT,
-    &OAUTH_BODY_TIMEOUT,
     &WS_OUTBOUND_COMMAND_TTL,
     &MCP_EXECUTE_TIMEOUT,
     &MCP_SCRIPT_DEADLINE,

@@ -357,7 +357,7 @@ atomic batch. They take `expected_revision` and `reason` like the other
 permission commands. A custom `Authorizer` supplies access through
 `Authorizer::row_access`; returning `None` leaves every row readable once the
 operation is authorized. An authorizer that wraps another must forward
-`row_access`, as `ServiceClients::guard` and the OAuth server's wrapper do.
+`row_access`, as `ServiceClients::guard` does.
 
 ### Grant rows from the host
 

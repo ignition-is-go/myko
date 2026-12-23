@@ -278,25 +278,6 @@ pub trait Authenticator: Send + Sync + 'static {
     fn validate_identity(&self, _identity: &AuthenticatedIdentity) -> Result<(), AuthError> {
         Ok(())
     }
-
-    /// Revive the credential authority behind an identity that an earlier
-    /// process admitted, so that later [`validate_identity`](Self::validate_identity)
-    /// checks on it pass.
-    ///
-    /// Runs once per stored OAuth grant at startup and may do I/O. The default
-    /// defers to `validate_identity`, which suits authenticators whose check
-    /// needs no per-process state. An authenticator that keeps sessions in
-    /// durable storage overrides this to load the identity's session again.
-    ///
-    /// # Errors
-    /// `Unavailable` leaves the grant stored for the next start. Any other
-    /// error means the login ended, and the grant is deleted.
-    fn restore_identity<'a>(
-        &'a self,
-        identity: &'a AuthenticatedIdentity,
-    ) -> BoxFuture<'a, Result<(), AuthError>> {
-        Box::pin(async move { self.validate_identity(identity) })
-    }
 }
 
 /// Decisions read current app state locally. Implementations must enforce credential
@@ -356,7 +337,6 @@ pub struct MykoAuthProvider {
     live_permissions: bool,
     mcp_oauth: Option<OAuthResource>,
     api_oauth: Option<OAuthResource>,
-    oauth_server: Option<Arc<oauth::OAuthServer>>,
     accepted_audiences: Vec<String>,
     public_documents: BTreeMap<String, Value>,
 }
@@ -390,7 +370,6 @@ impl MykoAuthProvider {
             live_permissions: false,
             mcp_oauth: None,
             api_oauth: None,
-            oauth_server: None,
             accepted_audiences: Vec::new(),
             public_documents: BTreeMap::new(),
         }
@@ -405,8 +384,7 @@ impl MykoAuthProvider {
     /// # Errors
     /// Rejects a path that is absolute, empty, has empty, `.` or `..`
     /// segments, carries a query or fragment, or is already registered. The
-    /// server refuses to start when a document resolves to its MCP endpoint
-    /// or an OAuth endpoint.
+    /// server refuses to start when a document resolves to its MCP endpoint.
     pub fn with_public_document(
         mut self,
         path: impl Into<String>,
@@ -477,7 +455,7 @@ impl MykoAuthProvider {
     /// Whether the MCP endpoint requires a bearer token.
     #[must_use]
     pub const fn protects_mcp(&self) -> bool {
-        self.mcp_oauth.is_some() || self.api_oauth.is_some()
+        self.api_oauth.is_some()
     }
 
     /// The preferred way to accept OAuth bearer tokens. `api` describes the
@@ -498,7 +476,6 @@ impl MykoAuthProvider {
     pub fn with_oauth(mut self, api: OAuthResource) -> Self {
         self.mcp_oauth = api.at_path(oauth::DEFAULT_MCP_PATH).ok();
         self.api_oauth = Some(api);
-        self.oauth_server = None;
         self
     }
 
@@ -528,141 +505,6 @@ impl MykoAuthProvider {
             .as_ref()
             .filter(at)
             .or_else(|| self.api_oauth.as_ref().filter(at))
-            .or_else(|| {
-                (self.api_oauth.is_none() && path == oauth::ROOT_METADATA_PATH)
-                    .then_some(self.mcp_oauth.as_ref())
-                    .flatten()
-            })
-    }
-
-    /// Enable the framework OAuth handoff to a host-owned login/consent UI.
-    #[must_use]
-    pub fn with_oauth_server(mut self, server: Arc<oauth::OAuthServer>) -> Self {
-        self.mcp_oauth = Some(server.resource().clone());
-        self.oauth_server = Some(server);
-        self
-    }
-
-    #[must_use]
-    pub const fn oauth_server(&self) -> Option<&Arc<oauth::OAuthServer>> {
-        self.oauth_server.as_ref()
-    }
-
-    /// Restore the built-in OAuth authority's clients and grants from `store`,
-    /// then write every later change through to it. Call once at startup,
-    /// before serving. Does nothing without an OAuth server.
-    ///
-    /// A grant returns only if [`Authenticator::restore_identity`] accepts the
-    /// login that approved it, and it stays bound to that login afterwards.
-    /// # Errors
-    /// Returns an error when the store cannot be read or one is already attached.
-    pub async fn restore_oauth(
-        &self,
-        store: Arc<dyn oauth::OAuthStore>,
-    ) -> Result<oauth::OAuthRestore, oauth::OAuthStoreError> {
-        let Some(server) = &self.oauth_server else {
-            return Ok(oauth::OAuthRestore::default());
-        };
-        let records = store.load().await?;
-        let mut summary = oauth::OAuthRestore::default();
-        let mut authorities = std::collections::HashMap::new();
-        let mut dropped = Vec::new();
-        for record in &records {
-            let oauth::OAuthRecord::Grant {
-                family, identity, ..
-            } = record
-            else {
-                continue;
-            };
-            match self.restore_authority(identity).await {
-                Ok(authority) => {
-                    authorities.insert(family.clone(), authority);
-                }
-                Err(AuthError::Unavailable) => {
-                    summary.deferred = summary.deferred.saturating_add(1);
-                }
-                Err(_) => dropped.push(family.clone()),
-            }
-        }
-        summary.restored = authorities.len();
-        summary.dropped = dropped.len();
-        summary.clients = server.restore(store, records, &authorities, dropped)?;
-        Ok(summary)
-    }
-
-    async fn restore_authority(
-        &self,
-        identity: &AuthenticatedIdentity,
-    ) -> Result<AuthSession, AuthError> {
-        if SystemTime::now() >= identity.expires_at {
-            return Err(AuthError::Expired);
-        }
-        self.authenticator.restore_identity(identity).await?;
-        let session = AuthSession::from_identity(
-            identity.clone(),
-            self.session_authorizer(),
-            Some(self.authenticator.clone()),
-            self.live_permissions,
-        );
-        session.check()?;
-        Ok(session)
-    }
-
-    fn session_authorizer(&self) -> Arc<dyn Authorizer> {
-        if self.oauth_server.is_some() {
-            Arc::new(OAuthFlowAuthorizer(self.authorizer.clone()))
-        } else {
-            self.authorizer.clone()
-        }
-    }
-
-    /// Inspect or complete a browser authorization handoff. Approval always
-    /// authenticates the submitted session credential before issuing a code.
-    /// # Errors
-    /// Rejects invalid login state or authority; no anonymous approval is possible.
-    pub async fn oauth_flow(
-        &self,
-        operation: oauth::OAuthFlowOperation,
-    ) -> Result<oauth::OAuthFlowReply, String> {
-        use oauth::{OAuthFlowOperation, OAuthFlowReply};
-        let server = self
-            .oauth_server
-            .as_ref()
-            .ok_or("OAuth authorization is not configured")?;
-        match operation {
-            OAuthFlowOperation::Inspect { request } => Ok(OAuthFlowReply {
-                info: Some(server.inspect(&request).map_err(|e| e.to_string())?),
-                redirect: None,
-            }),
-            OAuthFlowOperation::Complete {
-                request,
-                credential,
-                approve,
-            } => {
-                let authority = if approve {
-                    let credential = credential
-                        .filter(|v| !v.is_empty())
-                        .ok_or("Sign in before approving access")?;
-                    Some(
-                        self.authenticate(Credentials {
-                            bearer: Some(credential),
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                Ok(OAuthFlowReply {
-                    info: None,
-                    redirect: Some(
-                        server
-                            .complete(&request, authority)
-                            .map_err(|e| e.to_string())?,
-                    ),
-                })
-            }
-        }
     }
 
     /// Keep authenticated transports alive across permission edits.
@@ -688,12 +530,10 @@ impl MykoAuthProvider {
     /// Returns an error if admission or credential verification fails.
     pub async fn admit(&self, credentials: Credentials) -> Result<AuthSession, AuthError> {
         if credentials.bearer.is_none()
-            && (self.anonymous_access
-                || public_access::has_registrations()
-                || self.oauth_server.is_some())
+            && (self.anonymous_access || public_access::has_registrations())
         {
             return Ok(AuthSession::anonymous(
-                self.session_authorizer(),
+                self.authorizer.clone(),
                 self.live_permissions,
             ));
         }
@@ -729,17 +569,6 @@ impl MykoAuthProvider {
         audience: Option<&str>,
         credentials: Credentials,
     ) -> Result<AuthSession, AuthError> {
-        if let Some(token) = credentials
-            .bearer
-            .as_deref()
-            .filter(|token| token.starts_with("myko_access_"))
-        {
-            return self
-                .oauth_server
-                .as_ref()
-                .ok_or(AuthError::Unauthenticated)?
-                .authenticate(token);
-        }
         let identity = match (audience, self.accepted_audiences.is_empty()) {
             (Some(audience), true) => {
                 self.authenticator
@@ -767,7 +596,7 @@ impl MykoAuthProvider {
         };
         let session = AuthSession::from_identity(
             identity,
-            self.session_authorizer(),
+            self.authorizer.clone(),
             Some(self.authenticator.clone()),
             self.live_permissions,
         );
@@ -800,17 +629,6 @@ impl fmt::Debug for AuthSession {
     }
 }
 impl AuthSession {
-    pub(crate) fn with_deadline(&self, deadline: SystemTime) -> Result<Self, AuthError> {
-        self.check()?;
-        let mut identity = self.identity().cloned().ok_or(AuthError::Unauthenticated)?;
-        identity.expires_at = identity.expires_at.min(deadline);
-        Ok(Self::from_identity(
-            identity,
-            self.0.authorizer.clone(),
-            Some(Arc::new(ParentAuthority(self.clone()))),
-            self.0.live_permissions,
-        ))
-    }
     /// Creates a session from a trusted identity without authenticator liveness checks.
     /// Use `MykoAuthProvider::authenticate` to retain the credential authority.
     pub fn new(identity: AuthenticatedIdentity, authorizer: Arc<dyn Authorizer>) -> Self {
@@ -962,66 +780,6 @@ impl AuthSession {
             return decision;
         }
         Err(AuthError::Unavailable)
-    }
-}
-
-struct ParentAuthority(AuthSession);
-impl Authenticator for ParentAuthority {
-    fn authenticate(
-        &self,
-        _credentials: Credentials,
-    ) -> BoxFuture<'_, Result<AuthenticatedIdentity, AuthError>> {
-        Box::pin(async { Err(AuthError::Unauthenticated) })
-    }
-    fn validate_identity(&self, _identity: &AuthenticatedIdentity) -> Result<(), AuthError> {
-        self.0.check()
-    }
-}
-
-struct OAuthFlowAuthorizer(Arc<dyn Authorizer>);
-fn is_oauth_flow(request: AuthorizationRequest<'_>) -> bool {
-    matches!(
-        request,
-        AuthorizationRequest::Execute {
-            kind: OperationKind::Command,
-            operation: "MykoOAuthRequest",
-            ..
-        } | AuthorizationRequest::Discover {
-            kind: OperationKind::Command,
-            operation: "MykoOAuthRequest"
-        }
-    )
-}
-impl Authorizer for OAuthFlowAuthorizer {
-    fn authorize(
-        &self,
-        identity: &AuthenticatedIdentity,
-        request: AuthorizationRequest<'_>,
-    ) -> Result<(), AuthError> {
-        if is_oauth_flow(request) {
-            Ok(())
-        } else {
-            self.0.authorize(identity, request)
-        }
-    }
-    fn authorize_anonymous(&self, request: AuthorizationRequest<'_>) -> Result<(), AuthError> {
-        if is_oauth_flow(request) {
-            Ok(())
-        } else {
-            self.0.authorize_anonymous(request)
-        }
-    }
-    fn revision(&self) -> u64 {
-        self.0.revision()
-    }
-    fn session_revision(&self, identity: Option<&AuthenticatedIdentity>) -> u64 {
-        self.0.session_revision(identity)
-    }
-    fn inspects_proposed_events(&self) -> bool {
-        self.0.inspects_proposed_events()
-    }
-    fn row_access(&self, identity: Option<&AuthenticatedIdentity>) -> Option<Arc<Access>> {
-        self.0.row_access(identity)
     }
 }
 

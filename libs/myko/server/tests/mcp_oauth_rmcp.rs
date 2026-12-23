@@ -12,11 +12,12 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::BoxFuture;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use myko_auth::{
     AuthError, AuthenticatedIdentity, Authenticator, AuthorizationRequest as MykoRequest,
-    Authorizer, Credentials, MykoAuthProvider, OAuthResource, Timeouts, oauth::pkce_challenge,
+    Authorizer, Credentials, MykoAuthProvider, OAuthResource, Timeouts,
 };
 use myko_auth_jwt::JwtAuthenticator;
 use myko_server::{GatewayAccess, MykoServer, router::route_connection_with_auth};
@@ -30,6 +31,7 @@ use rmcp::{
     },
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -273,7 +275,8 @@ impl FakeAs {
             || params.get("client_id") != grant.client_id
             || params.get("redirect_uri") != grant.redirect_uri
             || params.get("resource") != grant.resource
-            || pkce_challenge(&params.get("code_verifier")).ok() != Some(grant.challenge)
+            || URL_SAFE_NO_PAD.encode(Sha256::digest(params.get("code_verifier")))
+                != grant.challenge
         {
             return Ok(Reply::error("invalid_grant"));
         }
@@ -851,5 +854,61 @@ async fn with_oauth_makes_the_mcp_endpoint_its_own_protected_resource() -> TestR
         reqwest::StatusCode::UNAUTHORIZED,
         "a token issued for the API does not open the MCP endpoint"
     );
+    Ok(())
+}
+
+/// An authenticated MCP request, whose status is the server's verdict on `token`.
+async fn list_tools(mcp_url: &str, token: &str) -> TestResult<reqwest::Response> {
+    Ok(reqwest::Client::new()
+        .post(mcp_url)
+        .bearer_auth(token)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await?)
+}
+
+#[tokio::test]
+async fn only_tokens_from_the_advertised_provider_for_this_endpoint_are_admitted() -> TestResult {
+    let provider = FakeAs::start(Registration::Dynamic).await?;
+    let stranger = FakeAs::start(Registration::Dynamic).await?;
+    let served = serve_myko(&provider, Ok).await?;
+    let resource_metadata = format!(
+        "{}/.well-known/oauth-protected-resource/myko/mcp",
+        served.origin
+    );
+    assert_eq!(
+        metadata(&resource_metadata)
+            .await?
+            .get("authorization_servers"),
+        Some(&json!([provider.issuer])),
+        "clients are sent to the external provider and nowhere else"
+    );
+
+    let admitted = list_tools(&served.mcp_url, &token_for(&provider, &served.mcp_url)?).await?;
+    assert_eq!(admitted.status(), reqwest::StatusCode::OK);
+
+    for (token, why) in [
+        (
+            token_for(&provider, "https://other.example/myko/mcp")?,
+            "issued for another server",
+        ),
+        (
+            token_for(&stranger, &served.mcp_url)?,
+            "issued by a provider the server does not name",
+        ),
+        ("myko_access_opaque".to_owned(), "not a provider's token"),
+    ] {
+        let refused = list_tools(&served.mcp_url, &token).await?;
+        assert_eq!(refused.status(), reqwest::StatusCode::UNAUTHORIZED, "{why}");
+        assert_eq!(
+            refused
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("Bearer resource_metadata=\"{resource_metadata}\"").as_str()),
+            "{why}: the refusal leads back to the provider"
+        );
+    }
     Ok(())
 }
