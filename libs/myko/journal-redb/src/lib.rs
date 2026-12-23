@@ -10,21 +10,29 @@
 //! | Table | Key | Value |
 //! | --- | --- | --- |
 //! | `meta` | name | the format name, the layout version, the start count |
-//! | `records` | entry id | shelf byte, then the delivery's one byte form |
+//! | `records` | entry id | shelf byte, then [`Durable::stored_bytes`] |
 //! | `places` | chain id, number | entry ids, a sorted set |
 //! | `forks` | chain id, number | nothing; a place with two or more ids |
 //! | `set_aside` | entry id | nothing; a record off the accepted shelf |
-//! | `chain_keys` | chain id | the key the chain's first header names |
+//! | `chains` | chain id | nothing; a chain with a stored entry |
 //!
 //! Ids are stored in their text form. Its prefix is fixed and its hash is
 //! lowercase hexadecimal, so text order is id order.
 
 #![forbid(unsafe_code)]
 
-use std::{fs::OpenOptions, path::Path};
+mod probe;
 
-use myko_entry::{ChainId, Delivery, EntryId, PublicKey, Sequence, Starts, Unverified};
+use std::{
+    fs::{File, OpenOptions},
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
 use myko_journal::{Journal, JournalError, Record, Shelf};
+use probe::{Probe, Shared};
 use redb::{
     Builder, Database, DatabaseError, Durability, MultimapTableDefinition, ReadableDatabase,
     ReadableMultimapTable, ReadableTable, TableDefinition, WriteTransaction,
@@ -37,7 +45,7 @@ const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records");
 const PLACES: MultimapTableDefinition<(&str, u64), &str> = MultimapTableDefinition::new("places");
 const FORKS: TableDefinition<(&str, u64), ()> = TableDefinition::new("forks");
 const SET_ASIDE: TableDefinition<&str, ()> = TableDefinition::new("set_aside");
-const CHAIN_KEYS: TableDefinition<&str, &str> = TableDefinition::new("chain_keys");
+const CHAINS: TableDefinition<&str, ()> = TableDefinition::new("chains");
 
 const FORMAT_KEY: &str = "format";
 const LAYOUT_KEY: &str = "layout";
@@ -45,8 +53,9 @@ const STARTS_KEY: &str = "starts";
 
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
-/// The table layout this build reads and writes.
-pub const LAYOUT: u32 = 1;
+/// The table layout this build reads and writes. Layout 1 kept each chain's
+/// key in its own table and is not read.
+pub const LAYOUT: u32 = 2;
 
 /// How to open a journal. Anything left `None` takes redb's default.
 #[derive(Debug, Clone, Copy, Default)]
@@ -55,13 +64,15 @@ pub struct Options {
     pub cache_size: Option<usize>,
 }
 
-/// Why a journal did not open.
+/// Why a journal did not open. A refused file is left exactly as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     #[error("the journal is already open in another process or handle")]
     Locked,
     #[error("the file is not a readable redb database: {0}")]
     Unreadable(String),
+    #[error("the file is empty; a journal file is never empty, so this one was not made here")]
+    Empty,
     #[error("the file is a redb database that this crate did not write")]
     Foreign,
     #[error("the journal has layout version {found}, and this build knows only {LAYOUT}")]
@@ -105,82 +116,134 @@ fn shelf_of(byte: u8) -> Result<Shelf, JournalError> {
     }
 }
 
+/// What a probe found in storage.
+enum Found {
+    Journal,
+    Empty,
+}
+
+/// The name a new journal file is made under before it is renamed into place.
+fn creating_path(path: &Path) -> Result<PathBuf, OpenError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| open_failed("the journal path names no file"))?;
+    let mut creating = std::ffi::OsString::from(".");
+    creating.push(name);
+    creating.push(".creating");
+    Ok(path.with_file_name(creating))
+}
+
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 impl RedbJournal {
-    /// Opens the journal in the file at `path`, making it if the file is
-    /// missing or empty. The file stays locked until the journal is dropped.
+    /// Opens the journal in the file at `path`, making it if no file is there.
+    /// The file stays locked until the journal is dropped.
+    ///
+    /// A new journal is made whole under a temporary name in the same folder
+    /// and then linked into place, so a file at `path` is always a complete
+    /// journal. A temporary file a killed creation left is removed here.
     ///
     /// # Errors
     ///
-    /// Refuses a file that another handle holds, a file that is not redb, a
-    /// redb file this crate did not write, and a layout this build does not
-    /// know.
+    /// Refuses a file that another handle holds, an empty file, a file that is
+    /// not redb, a redb file this crate did not write, and a layout this build
+    /// does not know. A refused file is not changed.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self, OpenError> {
+        let path = path.as_ref();
+        let creating = creating_path(path)?;
+        match std::fs::remove_file(&creating) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(open_failed(error)),
+            _ => {}
+        }
+        if !path.try_exists().map_err(open_failed)? {
+            Self::create(path, &creating, options)?;
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
             .open(path)
             .map_err(open_failed)?;
         let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
-        Self::open_backend(backend, options)
+        Self::open_shared(Arc::new(backend), options, false)?.ok_or(OpenError::Empty)
     }
 
-    /// Opens the journal kept in `backend`, making it if the storage is
-    /// empty. The backend locks the storage.
+    /// Makes an empty journal at `creating`, flushes it, links it in at
+    /// `path`, and flushes the folder.
+    fn create(path: &Path, creating: &Path, options: Options) -> Result<(), OpenError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(creating)
+            .map_err(open_failed)?;
+        let backend = redb::backends::FileBackend::new(file.try_clone().map_err(open_failed)?)
+            .map_err(database_error)?;
+        let db = builder(options)
+            .create_with_backend(backend)
+            .map_err(database_error)?;
+        Self { db }.initialize().map_err(open_failed)?;
+        file.sync_all().map_err(open_failed)?;
+        drop(file);
+        // A link fails if something appeared at `path` meanwhile, where a
+        // rename would replace it.
+        let linked = std::fs::hard_link(creating, path);
+        std::fs::remove_file(creating).map_err(open_failed)?;
+        match linked {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(open_failed(error)),
+        }
+        File::open(folder_of(path))
+            .and_then(|folder| folder.sync_all())
+            .map_err(open_failed)
+    }
+
+    /// Opens the journal kept in `backend`, making it in place if the storage
+    /// is empty. The backend locks the storage. Unlike [`Self::open`], a kill
+    /// while the empty journal is being made can leave storage that does not
+    /// open; a backend that needs this guarantee makes its storage whole first.
     ///
     /// # Errors
     ///
-    /// As [`Self::open`].
+    /// As [`Self::open`], except that empty storage is made a journal.
     pub fn open_backend(backend: impl StorageBackend, options: Options) -> Result<Self, OpenError> {
-        let mut builder = Builder::new();
-        if let Some(bytes) = options.cache_size {
-            builder.set_cache_size(bytes);
-        }
-        let db = builder
-            .create_with_backend(backend)
-            .map_err(database_error)?;
-        let journal = Self { db };
-        journal.check_or_initialize()?;
-        Ok(journal)
+        Self::open_shared(Arc::new(backend), options, true)?
+            .ok_or_else(|| open_failed("empty storage was not made a journal"))
     }
 
-    fn check_or_initialize(&self) -> Result<(), OpenError> {
-        let read = self.db.begin_read().map_err(open_failed)?;
-        let fresh = read.list_tables().map_err(open_failed)?.next().is_none()
-            && read
-                .list_multimap_tables()
-                .map_err(open_failed)?
-                .next()
-                .is_none();
-        if fresh {
-            drop(read);
-            return self.initialize().map_err(open_failed);
+    /// Checks the storage through a probe, which changes nothing, and opens it
+    /// for real only if it holds this crate's journal, or is empty and
+    /// `make_if_empty` is set. Returns `None` for empty storage otherwise.
+    fn open_shared<B: StorageBackend>(
+        backend: Arc<B>,
+        options: Options,
+        make_if_empty: bool,
+    ) -> Result<Option<Self>, OpenError> {
+        if backend.len().map_err(open_failed)? == 0 && !make_if_empty {
+            return Ok(None);
         }
-        let meta = match read.open_table(META) {
-            Ok(meta) => meta,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Err(OpenError::Foreign),
-            Err(error) => return Err(open_failed(error)),
-        };
-        let format = meta.get(FORMAT_KEY).map_err(open_failed)?;
-        if format.as_ref().map(redb::AccessGuard::value) != Some(FORMAT.as_bytes()) {
-            return Err(OpenError::Foreign);
+        {
+            let probe = Probe::new(Arc::clone(&backend)).map_err(open_failed)?;
+            let db = builder(options)
+                .create_with_backend(probe)
+                .map_err(database_error)?;
+            if matches!(identify(&db)?, Found::Empty) && !make_if_empty {
+                return Ok(None);
+            }
         }
-        let layout = meta
-            .get(LAYOUT_KEY)
-            .map_err(open_failed)?
-            .ok_or(OpenError::BadMeta("no layout version"))?;
-        let found = u32::from_be_bytes(
-            layout
-                .value()
-                .try_into()
-                .map_err(|_| OpenError::BadMeta("the layout version is not four bytes"))?,
-        );
-        if found == LAYOUT {
-            Ok(())
-        } else {
-            Err(OpenError::UnknownLayout { found })
+        let db = builder(options)
+            .create_with_backend(Shared(backend))
+            .map_err(database_error)?;
+        let journal = Self { db };
+        if matches!(identify(&journal.db)?, Found::Empty) {
+            journal.initialize().map_err(open_failed)?;
         }
+        Ok(Some(journal))
     }
 
     fn initialize(&self) -> Result<(), redb::Error> {
@@ -194,7 +257,7 @@ impl RedbJournal {
             txn.open_multimap_table(PLACES)?;
             txn.open_table(FORKS)?;
             txn.open_table(SET_ASIDE)?;
-            txn.open_table(CHAIN_KEYS)?;
+            txn.open_table(CHAINS)?;
         }
         txn.commit()?;
         Ok(())
@@ -213,51 +276,78 @@ impl RedbJournal {
 
     fn read_record(
         records: &impl ReadableTable<&'static str, &'static [u8]>,
-        keys: &impl ReadableTable<&'static str, &'static str>,
         id: &str,
     ) -> Result<Option<Record>, JournalError> {
         let Some(stored) = records.get(id).map_err(storage)? else {
             return Ok(None);
         };
-        let stored = stored.value();
-        let (&shelf, bytes) = stored
-            .split_first()
-            .ok_or_else(|| JournalError(format!("the record {id} is empty")))?;
-        let shelf = shelf_of(shelf)?;
-        let unverified = Unverified::decode(bytes)
-            .map_err(|error| JournalError(format!("the record {id} is malformed: {error}")))?;
-        let header = unverified.header();
-        let key = if let Some((key, _)) = header.opening() {
-            key
-        } else {
-            let chain = header.chain().to_string();
-            let text = keys
-                .get(chain.as_str())
-                .map_err(storage)?
-                .ok_or_else(|| JournalError(format!("the chain {chain} has no key")))?;
-            PublicKey::parse(text.value()).map_err(|error| {
-                JournalError(format!("the key of chain {chain} is malformed: {error}"))
-            })?
-        };
-        // The entry crate turns bytes into a delivery only through a check,
-        // so a read checks the signature and content hash again. It also
-        // catches a record that changed on disk.
-        let delivery = unverified
-            .verify(&key)
-            .map_err(|error| JournalError(format!("the record {id} fails its check: {error}")))?;
-        if header_id(&delivery) != id {
-            return Err(JournalError(format!(
-                "the record {id} is stored under another id"
-            )));
-        }
-        Record::new(delivery, shelf)
-            .map(Some)
-            .ok_or_else(|| JournalError(format!("the record {id} is transient")))
+        let (shelf, durable) = decode_stored(id, stored.value())?;
+        Ok(Some(Record::new(durable, shelf)))
     }
 }
 
-fn header_id(delivery: &Delivery) -> String {
-    delivery.header().id().to_string()
+fn builder(options: Options) -> Builder {
+    let mut builder = Builder::new();
+    if let Some(bytes) = options.cache_size {
+        builder.set_cache_size(bytes);
+    }
+    builder
+}
+
+/// Whether `db` is empty, this crate's journal, or something to refuse.
+fn identify(db: &Database) -> Result<Found, OpenError> {
+    let read = db.begin_read().map_err(open_failed)?;
+    let empty = read.list_tables().map_err(open_failed)?.next().is_none()
+        && read
+            .list_multimap_tables()
+            .map_err(open_failed)?
+            .next()
+            .is_none();
+    if empty {
+        return Ok(Found::Empty);
+    }
+    let meta = match read.open_table(META) {
+        Ok(meta) => meta,
+        Err(
+            redb::TableError::TableDoesNotExist(_) | redb::TableError::TableTypeMismatch { .. },
+        ) => {
+            return Err(OpenError::Foreign);
+        }
+        Err(error) => return Err(open_failed(error)),
+    };
+    let format = meta.get(FORMAT_KEY).map_err(open_failed)?;
+    if format.as_ref().map(redb::AccessGuard::value) != Some(FORMAT.as_bytes()) {
+        return Err(OpenError::Foreign);
+    }
+    let layout = meta
+        .get(LAYOUT_KEY)
+        .map_err(open_failed)?
+        .ok_or(OpenError::BadMeta("no layout version"))?;
+    let found = u32::from_be_bytes(
+        layout
+            .value()
+            .try_into()
+            .map_err(|_| OpenError::BadMeta("the layout version is not four bytes"))?,
+    );
+    if found == LAYOUT {
+        Ok(Found::Journal)
+    } else {
+        Err(OpenError::UnknownLayout { found })
+    }
+}
+
+/// Reads back a record this journal stored under `id`. Bytes that are not
+/// the entry with that id are damage on disk, and are refused rather than
+/// served.
+fn decode_stored(id: &str, value: &[u8]) -> Result<(Shelf, Durable), JournalError> {
+    let damaged = |why: &dyn std::fmt::Display| {
+        JournalError(format!("the record {id} is damaged on disk: {why}"))
+    };
+    let (&shelf, bytes) = value.split_first().ok_or_else(|| damaged(&"it is empty"))?;
+    let shelf = shelf_of(shelf)?;
+    let expected = EntryId::parse(id).map_err(|error| damaged(&error))?;
+    let durable = stored::read_own_committed(&expected, bytes).map_err(|why| damaged(&why))?;
+    Ok((shelf, durable))
 }
 
 fn database_error(error: DatabaseError) -> OpenError {
@@ -307,31 +397,31 @@ impl Journal for RedbJournal {
             let mut places = txn.open_multimap_table(PLACES).map_err(storage)?;
             let mut forks = txn.open_table(FORKS).map_err(storage)?;
             let mut set_aside = txn.open_table(SET_ASIDE).map_err(storage)?;
-            let mut keys = txn.open_table(CHAIN_KEYS).map_err(storage)?;
+            let mut chains = txn.open_table(CHAINS).map_err(storage)?;
             for record in &batch {
                 let header = record.header();
                 let id = header.id().to_string();
                 let chain = header.chain().to_string();
                 let place = (chain.as_str(), record.number().get());
-                match header.opening() {
-                    Some((key, _)) => {
-                        keys.insert(chain.as_str(), key.to_string().as_str())
-                            .map_err(storage)?;
-                    }
-                    // A record is read back through its chain's key, so a
-                    // chain's later entries wait for its first.
-                    None if keys.get(chain.as_str()).map_err(storage)?.is_none() => {
-                        return Err(JournalError(format!(
-                            "the record {id} comes before the first entry of chain {chain}"
-                        )));
-                    }
-                    None => {}
-                }
+                // A header alone never replaces the whole entry: the content
+                // stays, and only the shelf changes.
+                let kept = match record.delivery() {
+                    Delivery::Withheld(_) => records
+                        .get(id.as_str())
+                        .map_err(storage)?
+                        .map(|stored| decode_stored(&id, stored.value()))
+                        .transpose()?
+                        .map(|(_, durable)| durable)
+                        .filter(|durable| matches!(durable.delivery(), Delivery::Full(_))),
+                    Delivery::Full(_) => None,
+                };
+                let durable = kept.as_ref().unwrap_or_else(|| record.durable());
                 let mut stored = vec![shelf_byte(record.shelf)];
-                stored.extend(record.delivery().encode());
+                stored.extend(durable.stored_bytes());
                 records
                     .insert(id.as_str(), stored.as_slice())
                     .map_err(storage)?;
+                chains.insert(chain.as_str(), ()).map_err(storage)?;
                 places.insert(place, id.as_str()).map_err(storage)?;
                 if places.get(place).map_err(storage)?.len() > 1 {
                     forks.insert(place, ()).map_err(storage)?;
@@ -350,14 +440,12 @@ impl Journal for RedbJournal {
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
-        let keys = read.open_table(CHAIN_KEYS).map_err(storage)?;
-        Self::read_record(&records, &keys, &id.to_string())
+        Self::read_record(&records, &id.to_string())
     }
 
     fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
-        let keys = read.open_table(CHAIN_KEYS).map_err(storage)?;
         let places = read.open_multimap_table(PLACES).map_err(storage)?;
         let chain = chain.to_string();
         let mut found = Vec::new();
@@ -366,7 +454,7 @@ impl Journal for RedbJournal {
             .map_err(storage)?
         {
             let id = id.map_err(storage)?;
-            let record = Self::read_record(&records, &keys, id.value())?.ok_or_else(|| {
+            let record = Self::read_record(&records, id.value())?.ok_or_else(|| {
                 JournalError(format!(
                     "the place index names a missing record {}",
                     id.value()
@@ -393,8 +481,9 @@ impl Journal for RedbJournal {
 
     fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
-        let keys = read.open_table(CHAIN_KEYS).map_err(storage)?;
-        keys.iter()
+        let chains = read.open_table(CHAINS).map_err(storage)?;
+        chains
+            .iter()
             .map_err(storage)?
             .map(|item| parse_chain(item.map_err(storage)?.0.value()))
             .collect()
@@ -417,14 +506,13 @@ impl Journal for RedbJournal {
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
-        let keys = read.open_table(CHAIN_KEYS).map_err(storage)?;
         let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
         set_aside
             .iter()
             .map_err(storage)?
             .map(|item| {
                 let id = item.map_err(storage)?.0;
-                Self::read_record(&records, &keys, id.value())?.ok_or_else(|| {
+                Self::read_record(&records, id.value())?.ok_or_else(|| {
                     JournalError(format!(
                         "the set-aside index names a missing record {}",
                         id.value()
