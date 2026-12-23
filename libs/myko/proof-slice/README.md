@@ -314,41 +314,45 @@ An entry id covers the header bytes only through the signature, which covers the
 
 ## The cases
 
-| Case | Status | Needs next |
-| --- | --- | --- |
-| Filtered replay | ignored | Statements for the grant, then walks for the serving gate. Telling withheld from lost already passes in `tests/mechanics.rs`. |
-| Widening | ignored | Statements, then walks. |
-| Removal and replay order | ignored | Statements for a grant and its removal. |
-| Reverse replay | ignored | Merge. |
-| Concurrent offline edits | ignored | Merge. Writes must name what they had seen. |
-| Unwilling borrower | ignored | Statements for the two halves of lending. |
-| Competing workers | ignored | Work. |
-| Crash after effect | ignored | Work. |
-| Stale completion | ignored | Work, then leases for expiry. |
-| Mixed versions | ignored | Levels. Passing on an unknown field already passes inside the case. |
-| Keyless client | ignored | Keyless clients. `KeylessId` exists. |
-| Partial copy with local children | ignored | Statements, walks, then merge. |
-| Late old-shape write | ignored | Levels, then merge. |
-| Hostile edge | ignored | Sessions, then statements for the standing grant. |
-| Three-voter handover | ignored | Strict commit, then node list change. |
-| Two separate groups | ignored | Strict commit. The receiver's majority check already passes in Minority strict write. |
-| Crash mid-migration | ignored | Levels. |
-| Header privacy | passing | |
-| New holder | ignored | Leases. |
-| Forked chain | ignored | Key replacement for the removal, then merge. Reporting the fork, freezing the key and keeping both branches already pass inside the case. |
-| Restore then write | ignored | Key replacement. Learning that a peer is ahead already passes inside the case. |
-| Cloned machine | ignored | Key replacement. Freezing the key and keeping both copies' work already pass inside the case. |
-| Second founding | passing | |
-| Recovery inside the undo window | ignored | Recovery. |
-| Designated-node change | ignored | Node list change. Refusing a change that one list alone signed already passes inside the case. |
-| Relay hiding newest entries | passing | |
-| Edge session beyond its rights | ignored | Sessions. |
-| Late write | ignored | Statements, with expiry judged by receipts. |
-| Minority strict write | passing | |
-| Dead writer | ignored | Transient entries, then work. |
-| Offline writer across a checkpoint | ignored | Merge, then checkpoints. |
+The last column is what each body asserts of its roadmap text.
 
-Passing 4, ignored 27, failing 0 (measured). Run with `--ignored`, each of the 27 fails with the `Missing` unit its reason names first (measured).
+| Case | Status | Needs next | Asserts |
+| --- | --- | --- | --- |
+| Filtered replay | ignored | Statements for the grant, then walks with a cursor. | Validates and resumes after an interruption from a cursor without B's content. Tells withheld from lost. |
+| Widening | ignored | Statements, then walks. | After the narrow walk B2 is a header and the head is A3. After widening B2 arrives in full. |
+| Removal and replay order | ignored | Statements for a grant and its removal. | Both replicas show the write made under the grant and hide the write after the removal, in either order. |
+| Reverse replay | ignored | Merge. | The exact reverse order gives the same state. The body is its value and the titles collide. |
+| Concurrent offline edits | ignored | Merge. Writes must name what they had seen. | A collision of the two latest values, the same on both nodes. |
+| Unwilling borrower | ignored | Statements for the two halves of lending. | Refused for no acceptance. The same entry stands once the borrower accepts. |
+| Competing workers | ignored | Work. | In both orders exactly one completion is accepted, the other is refused for the record, and every node shows the winner. |
+| Crash after effect | ignored | Work. | The job reads open before the effect. A retry on another worker either reaches the destination no second time, or the result reads unknown. |
+| Stale completion | ignored | Work, then leases for expiry. | Refused for a stale generation. The current claim's result stands. |
+| Mixed versions | ignored | Levels, with a node built for an older level. | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
+| Keyless client | ignored | Keyless clients, then merge. | The client's entry matches the node's own write of the same change in chain and content, and reads the same value. |
+| Partial copy with local children | ignored | Statements, walks, then merge. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
+| Late old-shape write | ignored | Levels, then merge. | The migrated and the old-shape values collide on the migrator and on the writer. |
+| Hostile edge | ignored | Sessions with fresh proofs, then statements for the standing grant. | All seven attempts are refused for no fresh proof. Five are accepted with a proof made on a designated node's page. A proof for one change does not carry to another. A strict role write inside the grant stands and one beyond it is refused as outside the grant. |
+| Three-voter handover | ignored | Strict commit, node list change, then merge. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
+| Two separate groups | ignored | Strict commit, then merge. | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
+| Crash mid-migration | ignored | Levels, then merge. | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
+| Header privacy | passing |  | No subject, type, type hash, reader or writer in the header. No guess confirmed with a derived salt. The salt is in no header and differs between two seals. |
+| New holder | ignored | Leases. | Unknown before the last state, then that state. |
+| Forked chain | ignored | Key replacement for the removal, then merge. | Both report the fork. After the removal the writer has a new key and its old id, and all three nodes show the same. |
+| Restore then write | ignored | Key replacement: the start check, the second record of chain heads and the handover. | The peer is ahead and the old key is refused. The new key's first entry carries the handover. The second record catches a journal restore. Alone, the node forks and both branches are held. A crash causes no fork. |
+| Cloned machine | ignored | Key replacement. | The key is frozen and both copies held. The handover does not rebind it until the owner's removal. Two handovers from one key freeze it. |
+| Second founding | passing |  | Distinct ids, and the original list stands on a receiver in all 720 orders. |
+| Recovery inside the undo window | ignored | Recovery. | A void inside the window restores the list and holds what relied on the theft. A void after a receipt from the earlier list's signer plus the window is refused. A receipt from the new list starts no window. A second run with the old voter gone. |
+| Designated-node change | ignored | Node list change. | Old-only and new-only entries are refused with their reason. A new voter refuses to sign when old signers leave out their votes. The list version rises, a missed version is walked, the old strict entry verifies, and a signer votes nothing under the old list. |
+| Relay hiding newest entries | passing |  | Behind, not current, once the receipt arrives. |
+| Edge session beyond its rights | ignored | Sessions, then statements for the person's grants. | Another project and another type are refused as outside the session's rights, though the person holds grants for both. The edge's own key is refused as not the session key. Inside the list is accepted. |
+| Late write | ignored | Statements, with expiry judged by receipts. | The early entry stands and the late one is held, on a receiver and a new holder long afterward. |
+| Minority strict write | passing |  | Refused for a minority, and accepted with a majority. |
+| Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused as stale. |
+| Offline writer across a checkpoint | ignored | Merge, then checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
+
+Passing 4, ignored 27, failing 0 (measured). Run with `--ignored`, each of the 27 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+
+A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
 ## The work that remains
 
