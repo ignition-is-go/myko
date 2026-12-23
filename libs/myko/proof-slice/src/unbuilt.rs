@@ -11,20 +11,10 @@ use myko_entry::{
     Root, Sequence, TypeName, Vote,
 };
 use myko_journal::MemoryJournal;
+pub use myko_node::Shown;
 use myko_node::{Draft, Fork, Missing, Verdict};
 
 use crate::mesh::{Mesh, Who};
-
-/// What a node shows for one field.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Shown {
-    /// The node holds nothing it may show as current.
-    Unknown,
-    Absent,
-    Value(Vec<u8>),
-    /// Concurrent values, ordered by height and then entry id.
-    Collision(Vec<Vec<u8>>),
-}
 
 /// An offered job, named by the entry that offered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,10 +177,6 @@ unbuilt! {
     Walks: fn resume(from: Who, to: Who, cursor: &Cursor) -> Vec<Verdict>;
     /// How many times `at` swept for children that lost their parent.
     Walks: fn sweeps(at: Who) -> usize;
-
-    Merge: fn shown(at: Who, root: Root, entity: &str, field: &str) -> Shown;
-    /// A write that names what `by` had seen of the field.
-    Merge: fn write_seen(by: Who, root: Root, draft: &Draft) -> Entry;
 
     /// `proposer` gathers votes from the nodes it can reach and writes the
     /// strict entry if a majority agreed. Each voter keeps its promise

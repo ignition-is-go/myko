@@ -14,8 +14,6 @@ use myko_journal::Shelf;
 pub enum Missing {
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
-    #[error("merge: state by field from the entries each change had seen, and collisions")]
-    Merge,
     #[error("strict commit: gathering votes between nodes, and one line of versions per record")]
     StrictCommit,
     #[error("node list change: applying a change, and walking through list versions")]

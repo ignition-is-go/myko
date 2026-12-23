@@ -4,7 +4,7 @@
 //! went into the hash. A node can store and pass on content of a kind it does
 //! not read.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
@@ -208,29 +208,92 @@ pub enum ActsBy {
     Statement(EntryId),
 }
 
-/// The entries a writer had seen for what it changes. A change that names
-/// another replaces it. Two changes that do not name each other are
-/// concurrent.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Seen(Vec<EntryId>);
+/// How far a change sits above the changes it names: one more than the
+/// greatest height among them, and 1 when it names none.
+///
+/// The writer states it and readers use the stated number. It orders the
+/// members of a collision for display. It never decides whether two changes
+/// collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Height(NonZeroU64);
+
+impl Height {
+    pub const FIRST: Self = Self(NonZeroU64::MIN);
+
+    #[must_use]
+    pub const fn new(height: u64) -> Option<Self> {
+        match NonZeroU64::new(height) {
+            Some(height) => Some(Self(height)),
+            None => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// The height of a change that names changes of these heights. Any writer
+    /// can state the maximum, so a change above it stays at the maximum.
+    #[must_use]
+    pub fn above(named: impl IntoIterator<Item = Self>) -> Self {
+        named
+            .into_iter()
+            .max()
+            .map_or(Self::FIRST, |greatest| Self(greatest.0.saturating_add(1)))
+    }
+}
+
+/// The entries a writer had seen for what it changes, and the height that
+/// gives the change. A change that names another replaces it. Two changes
+/// that do not name each other are concurrent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    entries: Vec<EntryId>,
+    height: Height,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
 
 impl Seen {
+    /// Names `entries` at the first height. Only a holder of the named
+    /// entries knows their heights, so a node states the height when it
+    /// writes, with [`Seen::at`].
     #[must_use]
     pub fn new(mut entries: Vec<EntryId>) -> Self {
         entries.sort();
         entries.dedup();
-        Self(entries)
+        Self {
+            entries,
+            height: Height::FIRST,
+        }
+    }
+
+    #[must_use]
+    pub fn at(self, height: Height) -> Self {
+        Self { height, ..self }
     }
 
     #[must_use]
     pub fn entries(&self) -> &[EntryId] {
-        &self.0
+        &self.entries
+    }
+
+    #[must_use]
+    pub const fn height(&self) -> Height {
+        self.height
     }
 
     fn write(&self, writer: &mut Writer) {
-        writer.list(&self.0, |writer, entry| {
-            writer.text(&entry.to_string());
-        });
+        writer
+            .list(&self.entries, |writer, entry| {
+                writer.text(&entry.to_string());
+            })
+            .u64(self.height.get());
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -238,7 +301,11 @@ impl Seen {
             EntryId::parse(reader.text("an entry seen")?)
         })?;
         strictly_ascending(&entries, |entry| *entry, "entries seen are ordered by id")?;
-        Ok(Self(entries))
+        Ok(Self {
+            entries,
+            height: Height::new(reader.u64("the height")?)
+                .ok_or(Malformed::Invalid("heights start at 1"))?,
+        })
     }
 }
 
@@ -278,6 +345,21 @@ pub enum Edit {
 }
 
 impl Edit {
+    /// This edit with what `seen` gives for each field, or for the removal,
+    /// which has no field.
+    #[must_use]
+    pub fn map_seen(mut self, mut seen: impl FnMut(Option<&str>, &Seen) -> Seen) -> Self {
+        match &mut self {
+            Self::Fields(fields) => {
+                for edit in &mut fields.0 {
+                    edit.seen = seen(Some(&edit.field), &edit.seen);
+                }
+            }
+            Self::Remove(named) => *named = seen(None, named),
+        }
+        self
+    }
+
     fn write(&self, writer: &mut Writer) {
         match self {
             Self::Fields(fields) => {

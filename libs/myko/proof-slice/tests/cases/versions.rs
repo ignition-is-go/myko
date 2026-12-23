@@ -156,7 +156,7 @@ fn shout(value: &[u8]) -> Vec<u8> {
 /// rises, then the write arrives. It shows as a collision, and neither side
 /// is lost
 #[test]
-#[ignore = "needs merge: writes that name what they had seen; then levels: migration"]
+#[ignore = "needs levels: migration"]
 fn late_old_shape_write() -> Outcome {
     let (mut w, [migrator, offline]) = World::pair()?;
     let base = w

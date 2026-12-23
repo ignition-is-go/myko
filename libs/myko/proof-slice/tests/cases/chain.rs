@@ -192,7 +192,7 @@ fn salt_of(entry: &Entry) -> Outcome<Salt> {
 /// the last accepted entry of each branch and a new key. Every node then
 /// shows the same entries, and the node writes again under the same node id
 #[test]
-#[ignore = "needs key replacement: the removal that closes a fork; then merge, to compare what nodes show"]
+#[ignore = "needs key replacement: the removal that closes a fork"]
 fn forked_chain() -> Outcome {
     let (mut w, [writer, left_node, right_node]) = World::trio()?;
     let disk = w.mesh.snapshot(writer)?;

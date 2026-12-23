@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
     EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
-    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer,
+    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
     Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
@@ -11,6 +11,7 @@ use myko_journal::{Journal, JournalError, Record, Shelf};
 use crate::{
     checks::{Owner, Weighed},
     env::Env,
+    state::{Shown, State},
     verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
@@ -84,6 +85,8 @@ pub struct Node<J, S> {
     /// moves are judged as if it were held, so that it and they are stored
     /// in one commit.
     pub(crate) arriving: Option<Record>,
+    /// State by field, rebuilt from the journal at open.
+    state: State,
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -112,12 +115,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
             reached: BTreeMap::new(),
             provisional: BTreeMap::new(),
             arriving: None,
+            state: State::default(),
         };
         for chain in node.journal.chains()? {
             // NOTE(ts): an entry leaves quarantine only after the one before
-            // it, so nothing past the first empty number was ever judged.
+            // it, so nothing past the first empty number is in the state.
             // The journal's top is no bound: a quarantined entry can claim
-            // any number.
+            // any number. Checkpoints (unit 8) let a chain start later than
+            // 1, and then this walk starts at the cut the chain links to.
             let mut at = Some(Sequence::FIRST);
             while let Some(number) = at {
                 let records = node.journal.at(&chain, number)?;
@@ -125,7 +130,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     break;
                 }
                 for record in records {
-                    node.reindex(&record);
+                    node.reindex(&record)?;
                 }
                 at = number.next();
             }
@@ -289,6 +294,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes one change under `root`, acting for the root's owner as one of
     /// its designated nodes. The entry is durable before this returns.
     ///
+    /// The node states the height of each field, or of the removal, from the
+    /// entries the draft names there. A height in the draft is replaced. The
+    /// votes of a strict draft cover the edit with its heights.
+    ///
     /// # Errors
     ///
     /// Returns an error if this node would not accept the entry from another,
@@ -358,6 +367,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         by: ActsBy,
         draft: Draft,
     ) -> Result<Entry, WriteError> {
+        let edit = draft.edit.map_seen(|field, seen| {
+            let height = self
+                .state
+                .height_above(root, &draft.ty, &draft.subject, field, seen);
+            seen.clone().at(height)
+        });
         let content = Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for,
@@ -365,12 +380,43 @@ impl<J: Journal, S: Signer> Node<J, S> {
             group: self.group(),
             ty: draft.ty,
             subject: draft.subject,
-            edit: draft.edit,
+            edit,
             authority: draft.authority,
             fresh_proof: None,
             time: self.env.clock.now(),
         }));
         self.append(&Target::Under(root), &content)
+    }
+
+    /// As [`Node::write`], with each field, or the removal, naming every
+    /// entry this node shows as current for it. So the change replaces what
+    /// its writer saw, and settles a collision it saw.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+        let Draft {
+            ty, subject, edit, ..
+        } = &draft;
+        draft.edit = edit.clone().map_seen(|field, _| match field {
+            Some(field) => Seen::new(
+                self.state
+                    .current(root, ty, subject, field)
+                    .into_iter()
+                    .flatten()
+                    .map(|alternate| alternate.entry)
+                    .collect(),
+            ),
+            None => self.state.seen_by_removal(root, ty, subject),
+        });
+        self.write(root, draft)
+    }
+
+    /// What this node shows for one field of one subject under `root`.
+    #[must_use]
+    pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
+        self.state.shown(root, ty, subject, field)
     }
 
     /// Signs a receipt for every chain head this node holds under `root`.
@@ -642,6 +688,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
+    /// Brings the indexes in memory in line with what `record` now is.
+    fn reindex(&mut self, record: &Record) -> Result<(), JournalError> {
+        if record.shelf != Shelf::Quarantined {
+            let number = record.number();
+            self.reached
+                .entry(record.header().chain())
+                .and_modify(|reached| *reached = number.max(*reached))
+                .or_insert(number);
+        }
+        if let Some((_, root)) = self.opening(&record.header().chain())? {
+            self.state.index(root, record);
+        }
+        Ok(())
+    }
+
     fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
         // NOTE(ts): an entry that was kept is never dropped by a later
         // judgment. It stays where it was for the owner to see.
@@ -687,7 +748,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         batch.extend(moved.iter().map(|(touched, _)| touched.clone()));
         self.journal.commit(batch.clone())?;
         for stored in &batch {
-            self.reindex(stored);
+            self.reindex(stored)?;
         }
         self.note(header.id(), onto, until);
         for (touched, until) in moved {
@@ -697,17 +758,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.roots.insert(root, header.id());
         }
         Ok(())
-    }
-
-    /// Brings the indexes in memory in line with what `record` now is.
-    fn reindex(&mut self, record: &Record) {
-        if record.shelf != Shelf::Quarantined {
-            let number = record.number();
-            self.reached
-                .entry(record.header().chain())
-                .and_modify(|reached| *reached = number.max(*reached))
-                .or_insert(number);
-        }
     }
 
     /// Keeps the list of provisional entries in step with the journal.

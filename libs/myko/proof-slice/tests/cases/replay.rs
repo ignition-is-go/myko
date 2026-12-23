@@ -1,7 +1,7 @@
 use myko_entry::{Authority, Delivery, Edit, Seen, Subject};
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Draft, HeadReading, Refusal, Verdict};
-use myko_proof_slice::{Outcome, Shown, World, head_of, note, relaxed};
+use myko_proof_slice::{Outcome, Shown, World, head_of, named, note, relaxed};
 
 /// One writer emits visible entry A1, private B2, visible A3. A peer granted
 /// only A validates and resumes without B’s content, and can tell a withheld
@@ -167,7 +167,6 @@ fn removal_and_replay_order() -> Outcome {
 /// The same entries applied in opposite orders on two nodes give the same
 /// state and the same collisions
 #[test]
-#[ignore = "needs merge: state by field, and collisions"]
 fn reverse_replay() -> Outcome {
     let (mut w, [one, two, forward]) = World::trio()?;
     let backward = w.mesh.start("backward")?;
@@ -222,7 +221,6 @@ fn sorted(shown: Shown) -> Shown {
 /// One node writes a field twice and another writes it once from the same
 /// base. The result is a collision, not a silent win
 #[test]
-#[ignore = "needs merge: writes that name what they had seen, and collisions"]
 fn concurrent_offline_edits() -> Outcome {
     let (mut w, [twice, once]) = World::pair()?;
     let base = w.mesh.write(twice, w.project, "note", "title", b"base")?;
@@ -262,7 +260,7 @@ fn concurrent_offline_edits() -> Outcome {
 /// collision. Nothing is lost, and a holder that trimmed refuses a stray fork
 /// from before the cut and keeps it as evidence
 #[test]
-#[ignore = "needs merge: writes that name what they had seen; then checkpoints: a cut, trimming, and links to a cut"]
+#[ignore = "needs checkpoints: a cut, trimming, and links to a cut"]
 fn offline_writer_across_a_checkpoint() -> Outcome {
     let (mut w, [offline, first, second]) = World::trio()?;
     let before_any_write = w.mesh.snapshot(offline)?;
@@ -328,7 +326,7 @@ fn offline_writer_across_a_checkpoint() -> Outcome {
 /// sends it back. The children on the full node are intact, and no sweep ran
 /// on the partial copy
 #[test]
-#[ignore = "needs walks: a partial copy; then merge"]
+#[ignore = "needs walks: a partial copy"]
 fn partial_copy_with_local_children() -> Outcome {
     let (mut w, [full, granter]) = World::pair()?;
     let partial = w.mesh.start("partial")?;
@@ -359,7 +357,7 @@ fn partial_copy_with_local_children() -> Outcome {
         partial,
         &grant,
         w.project,
-        &relaxed("parent", "title", b"new")?,
+        &named("parent", "title", Some(b"new"), &[&parent])?,
     )?;
     assert_eq!(w.mesh.deliver(full, &edit)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(full, &edit)?, Some(Shelf::Accepted));
@@ -385,7 +383,7 @@ fn partial_copy_with_local_children() -> Outcome {
         Draft {
             ty: note(),
             subject: Subject::Entity("other".into()),
-            edit: Edit::Remove(Seen::default()),
+            edit: Edit::Remove(Seen::new(vec![other.header().id()])),
             authority: Authority::Relaxed,
         },
     )?;
