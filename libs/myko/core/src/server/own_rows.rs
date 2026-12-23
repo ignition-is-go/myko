@@ -517,3 +517,7 @@ mod tests {
         assert!(rows.write("Item", "e".into()).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "own_rows_model.rs"]
+mod model;

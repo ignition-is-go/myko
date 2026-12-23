@@ -6,7 +6,10 @@
 
 #![allow(clippy::expect_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    thread,
+};
 
 pub use myko::*;
 use myko::{
@@ -14,8 +17,9 @@ use myko::{
     item::AnyItem,
     prelude::Eventable,
     server::{
-        CheckedPersistError, EventRecord, HandlerRegistry, MykoServerContext, MykoServerRuntime,
-        PersistError, Persister, RelationshipManager, RevisionGuard, persister::PersisterRouter,
+        CheckedPersistError, EventRecord, HandlerRegistry, LogId, LogRow, LogTail,
+        MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema, PersistError,
+        Persister, RelationshipManager, RevisionGuard, persister::PersisterRouter,
     },
     store::StoreRegistry,
     wire::{MEvent, MEventType},
@@ -35,11 +39,26 @@ pub mod entry {
     }
 }
 
+pub mod space {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct LoSpace {
+        pub value: String,
+    }
+}
+
 use entry::LoEntry;
+use space::LoSpace;
+
+type Meanwhile = Box<dyn FnOnce() + Send>;
 
 /// A log this host also tails. What a write does is the test's to decide.
 struct SharedLog {
     guarded: Mutex<Option<Result<(), CheckedPersistError>>>,
+    /// Happens once the log has taken the next guarded write, before the
+    /// host applies it.
+    then: Mutex<Option<Meanwhile>>,
     seen_before_commit: Mutex<Vec<Option<String>>>,
     store: Mutex<Option<Arc<StoreRegistry>>>,
     records: Mutex<Vec<EventRecord>>,
@@ -49,6 +68,7 @@ impl SharedLog {
     fn new(registry: &Arc<StoreRegistry>) -> Arc<Self> {
         Arc::new(Self {
             guarded: Mutex::new(None),
+            then: Mutex::new(None),
             seen_before_commit: Mutex::new(Vec::new()),
             store: Mutex::new(Some(registry.clone())),
             records: Mutex::new(Vec::new()),
@@ -91,6 +111,10 @@ impl Persister for SharedLog {
             .unwrap_or(Ok(()));
         if outcome.is_ok() {
             self.records.lock().expect("records").extend(records);
+            let then = self.then.lock().expect("then").take();
+            if let Some(then) = then {
+                then();
+            }
         }
         outcome
     }
@@ -142,6 +166,47 @@ fn logged(log: &SharedLog, item: &LoEntry) -> MEvent {
 
 fn logged_by_other(item: &LoEntry) -> MEvent {
     MEvent::from_item(item, MEventType::SET, &Uuid::new_v4().to_string())
+}
+
+fn deleted_by_other(item: &LoEntry) -> MEvent {
+    MEvent::from_item(item, MEventType::DEL, &Uuid::new_v4().to_string())
+}
+
+fn row(id: u64, event: &MEvent) -> LogRow {
+    LogRow {
+        id: LogId(id),
+        event: event.clone(),
+    }
+}
+
+/// Every row this host wrote, numbered from `first` in the order the log
+/// took them.
+fn own_rows(log: &SharedLog, first: u64) -> Vec<LogRow> {
+    let records = log.records.lock().expect("records");
+    (first..)
+        .zip(records.iter())
+        .map(|(id, record)| row(id, &record.event))
+        .collect()
+}
+
+/// Write `value` guarded on the log, which takes it.
+fn guarded_write(ctx: &MykoServerContext, value: &str) {
+    let guard = RevisionGuard {
+        entity_type: LoEntry::ENTITY_NAME_STATIC.into(),
+        item_id: "e".into(),
+        expected: None,
+    };
+    let item: Arc<dyn AnyItem> = Arc::new(entry(1, value));
+    ctx.replace_batch_any_checked([item], [], &guard)
+        .expect("guard holds");
+}
+
+/// Run `task` on another thread and wait for it, as a second caller of the
+/// host or its reader does.
+fn elsewhere(task: impl FnOnce() + Send) {
+    thread::scope(|scope| {
+        scope.spawn(task);
+    });
 }
 
 fn in_change(tx: &Arc<str>, mut events: Vec<MEvent>) -> Vec<MEvent> {
@@ -310,4 +375,141 @@ fn a_guarded_write_the_log_refuses_is_neither_applied_nor_logged() {
     );
     assert_eq!(value(&ctx), None);
     assert!(log.records.lock().expect("records").is_empty());
+}
+
+fn partitioned_host() -> (MykoServerContext, Arc<SharedLog>) {
+    let (ctx, log) = host();
+    let schema = PartitionSchema::new()
+        .partition_by::<LoSpace>(|space| PartitionKey::new(space.id.0.to_string()));
+    (ctx.with_partitions(schema), log)
+}
+
+/// Another host's row took id 2 and commits after this host's row 3 was
+/// read. A restarted host loads row 3.
+#[test]
+fn a_partitioned_host_keeps_its_row_when_an_older_row_commits_behind_it() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = partitioned_host();
+    let mut tail = ctx.log_tail();
+    ctx.set(&entry(1, "ours")).expect("write");
+
+    tail.read(&own_rows(&log, 3), Some(LogId(2)));
+    tail.read(&[row(2, &logged_by_other(&entry(1, "older")))], None);
+    assert_eq!(value(&ctx).as_deref(), Some("ours"));
+}
+
+#[test]
+fn a_partitioned_host_does_not_bring_back_an_item_it_deleted_when_an_older_row_commits() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = partitioned_host();
+    let mut tail = ctx.log_tail();
+    ctx.set(&entry(1, "ours")).expect("write");
+    ctx.del(&entry(1, "ours")).expect("delete");
+
+    tail.read(&own_rows(&log, 3), Some(LogId(2)));
+    tail.read(&[row(2, &logged_by_other(&entry(1, "older")))], None);
+    assert_eq!(value(&ctx), None);
+}
+
+/// A host that started on a log another host wrote to before. That host
+/// writes nothing more.
+fn after_a_snapshot_of_another_hosts_row() -> (MykoServerContext, Arc<SharedLog>, LogTail) {
+    let (ctx, log) = host();
+    let mut tail = ctx.log_tail();
+    let mut load = tail.load(None);
+    load.push_at(LogId(1), &logged_by_other(&entry_at("f", 1, "theirs")));
+    load.finish().expect("load");
+    (ctx, log, tail)
+}
+
+/// Two callers write one item at once: the log takes the guarded write
+/// first, and the host applies it last.
+#[test]
+fn a_host_that_loaded_another_hosts_row_ends_on_the_last_of_its_overlapping_writes() {
+    let _serial = SERIAL.lock();
+    let (ctx, log, mut tail) = after_a_snapshot_of_another_hosts_row();
+    let second = ctx.clone();
+    *log.then.lock().expect("then") = Some(Box::new(move || {
+        elsewhere(|| second.set(&entry(2, "plain")).expect("plain write"));
+    }));
+    guarded_write(&ctx, "guarded");
+    assert_eq!(value(&ctx).as_deref(), Some("guarded"));
+
+    tail.read(&own_rows(&log, 2), None);
+    assert_eq!(value(&ctx).as_deref(), Some("plain"), "the log's last row");
+}
+
+/// The snapshot's row for an item lands in the store after this host wrote
+/// the item.
+#[test]
+fn a_write_made_while_the_snapshot_loads_outlasts_the_snapshots_row() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let mut tail = ctx.log_tail();
+    let mut load = tail.load(None);
+    load.push_at(LogId(1), &logged_by_other(&entry(1, "theirs")));
+    ctx.set(&entry(2, "ours")).expect("write");
+    load.finish().expect("load");
+    assert_eq!(value(&ctx).as_deref(), Some("theirs"));
+
+    tail.read(&own_rows(&log, 2), None);
+    assert_eq!(value(&ctx).as_deref(), Some("ours"), "the log's last row");
+}
+
+/// The log holds this host's row, 1, and then another host's delete, 2.
+#[test]
+fn an_item_written_before_the_snapshot_goes_when_the_snapshot_holds_its_delete() {
+    let _serial = SERIAL.lock();
+    let (ctx, _log) = host();
+    let mut tail = ctx.log_tail();
+    ctx.set(&entry(1, "early")).expect("write");
+
+    let mut load = tail.load(None);
+    load.push_at(LogId(2), &deleted_by_other(&entry(1, "early")));
+    load.finish().expect("load");
+    assert_eq!(value(&ctx), None);
+}
+
+/// The log takes a guarded write as row 1, another host deletes the item as
+/// row 2, and the snapshot is loaded before the host applies its write.
+#[test]
+fn a_guarded_write_running_across_the_snapshot_does_not_outlast_a_delete_in_it() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let tail = Arc::new(Mutex::new(ctx.log_tail()));
+    let loading = tail.clone();
+    *log.then.lock().expect("then") = Some(Box::new(move || {
+        elsewhere(|| {
+            let mut load = loading.lock().expect("tail").load(None);
+            load.push_at(LogId(2), &deleted_by_other(&entry(1, "early")));
+            load.finish().expect("load");
+        });
+    }));
+    guarded_write(&ctx, "early");
+
+    tail.lock().expect("tail").read(&[], None);
+    assert_eq!(value(&ctx), None, "the log's last row is the delete");
+}
+
+/// A guarded write is running when the host starts to follow the log. A
+/// second write of the item runs whole inside it, so the host applies the
+/// first one last, and the log orders it first.
+#[test]
+fn a_write_begun_before_the_log_was_followed_does_not_hide_a_later_one() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let tail = Arc::new(Mutex::new(None));
+    let (following, second) = (tail.clone(), ctx.clone());
+    *log.then.lock().expect("then") = Some(Box::new(move || {
+        *following.lock().expect("tail") = Some(second.log_tail());
+        elsewhere(|| second.set(&entry(2, "later")).expect("later write"));
+    }));
+    guarded_write(&ctx, "earlier");
+    assert_eq!(value(&ctx).as_deref(), Some("earlier"));
+
+    let mut rows = own_rows(&log, 1);
+    rows.push(row(3, &logged_by_other(&entry_at("f", 1, "theirs"))));
+    let mut tail = tail.lock().expect("tail").take().expect("a tail");
+    tail.read(&rows, None);
+    assert_eq!(value(&ctx).as_deref(), Some("later"), "the log's last row");
 }

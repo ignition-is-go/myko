@@ -15,10 +15,17 @@ use myko::{
     entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId},
     event::{MEvent, MEventType},
     item::{AnyItem, Eventable},
-    server::RevisionGuard,
+    search::SearchIndex,
+    server::{
+        HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
+        RelationshipManager, RevisionGuard, persister::PersisterRouter,
+    },
     store::StoreRegistry,
 };
-use myko_server::{MykoServer, postgres::PostgresConfig};
+use myko_server::{
+    MykoServer,
+    postgres::{PostgresConfig, PostgresConsumer, PostgresHistoryReplayProvider, PostgresProducer},
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -61,6 +68,25 @@ impl Fixture {
         Ok(server)
     }
 
+    /// A host that partitions its tasks, and so never applies its own rows again.
+    fn partitioned_host(&self) -> TestResult<Arc<MykoServer>> {
+        let schema = PartitionSchema::new()
+            .partition_by::<DemoTask>(|task| PartitionKey::new(task.id.0.to_string()));
+        let server = Arc::new(
+            MykoServer::builder()
+                .with_postgres(self.config.clone())
+                .with_partitions(schema)
+                .build(),
+        );
+        server.init_postgres_and_wait(Duration::from_secs(30))?;
+        Ok(server)
+    }
+
+    fn rows(&self, client: &mut postgres::Client) -> TestResult<i64> {
+        let count = format!("SELECT COUNT(*) FROM \"{}\"", self.config.table);
+        Ok(client.query_one(&count, &[])?.get(0))
+    }
+
     /// Inserts a status row on `client`, which may be inside an open transaction.
     fn insert(
         &self,
@@ -96,7 +122,7 @@ fn insert_event(
         &format!(
             "INSERT INTO \"{table}\" (id, item_type, item_id, change_type, tx, source_id, event) \
              VALUES (COALESCE($6::bigint, nextval(pg_get_serial_sequence('\"{table}\"', 'id'))), \
-             $1, $2, 'SET', $3, $4, ($5::text)::jsonb) RETURNING id"
+             $1, $2, $7, $3, $4, ($5::text)::jsonb) RETURNING id"
         ),
         &[
             &event.item_type.to_string(),
@@ -105,6 +131,10 @@ fn insert_event(
             &source,
             &serde_json::to_string(event)?,
             &row_id,
+            &match event.change_type {
+                MEventType::SET => "SET",
+                MEventType::DEL => "DEL",
+            },
         ],
     )?;
     Ok(row.get(0))
@@ -195,6 +225,115 @@ fn a_late_row_replaced_by_a_newer_row_does_not_roll_the_item_back() -> TestResul
 
     std::thread::sleep(SETTLE);
     assert_eq!(name_of(&host, "same").as_deref(), Some("new"));
+    Ok(())
+}
+
+/// Another host's insert takes an id and commits last. Meanwhile this host, which never
+/// applies its own rows again, writes the item, and deletes it if `deletes`: its rows have
+/// the higher ids, so a restarted host loads them. Returns what this host ends on.
+fn an_older_row_commits_behind_this_hosts(
+    fx: &Fixture,
+    host: &MykoServer,
+    deletes: bool,
+) -> TestResult<Option<String>> {
+    let (mut slow, mut client) = (fx.client()?, fx.client()?);
+    let table = &fx.config.table;
+    let next_id = format!("SELECT nextval(pg_get_serial_sequence('\"{table}\"', 'id'))");
+    let late: i64 = slow.query_one(&next_id, &[])?.get(0);
+    host.ctx().set(&status("same", "ours"))?;
+    if deletes {
+        host.ctx().del(&status("same", "ours"))?;
+    }
+    let own_rows = if deletes { 2 } else { 1 };
+    wait_for("this host's rows", || {
+        fx.rows(&mut client).is_ok_and(|rows| rows == own_rows)
+    })?;
+    // The tail reads this host's rows before it gets here, and passes over the open id.
+    let marker = fx.insert(&mut client, "marker", "marker")?;
+    assert!(late < marker);
+    wait_for("the marker", || name_of(host, "marker").is_some())?;
+
+    insert_status(&mut slow, table, &fx.source, "same", "older", Some(late))?;
+    std::thread::sleep(SETTLE);
+    Ok(name_of(host, "same"))
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_partitioned_host_keeps_its_row_when_an_older_row_commits_behind_it() -> TestResult {
+    let fx = Fixture::new("tail_partitioned_late_set")?;
+    let host = fx.partitioned_host()?;
+    let held = an_older_row_commits_behind_this_hosts(&fx, &host, false)?;
+    assert_eq!(held.as_deref(), Some("ours"));
+    let restarted = fx.partitioned_host()?;
+    assert_eq!(name_of(&restarted, "same").as_deref(), Some("ours"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_partitioned_host_does_not_bring_back_an_item_it_deleted_when_an_older_row_commits()
+-> TestResult {
+    let fx = Fixture::new("tail_partitioned_late_del")?;
+    let host = fx.partitioned_host()?;
+    let held = an_older_row_commits_behind_this_hosts(&fx, &host, true)?;
+    assert_eq!(held, None);
+    let restarted = fx.partitioned_host()?;
+    assert_eq!(name_of(&restarted, "same"), None);
+    Ok(())
+}
+
+/// A host follows its log before it writes, as a server does before it hands out its
+/// context. It writes an item, another host deletes it, and only then is the snapshot
+/// read, which leaves deleted items out.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn an_item_written_before_the_snapshot_goes_when_another_host_deleted_it_since() -> TestResult {
+    let fx = Fixture::new("tail_early_write_deleted")?;
+    myko_server::postgres::migrate(&fx.config)?;
+    let mut client = fx.client()?;
+    let host_id = uuid::Uuid::new_v4();
+    let producer = PostgresProducer::new(&fx.config, host_id)?;
+    let mut router = PersisterRouter::default();
+    router.set_default(Some(Arc::new(producer.handle())));
+    let handlers = Arc::new(HandlerRegistry::new());
+    let ctx = MykoServerContext::new(
+        host_id,
+        Arc::new(StoreRegistry::new()),
+        handlers.clone(),
+        Arc::new(RelationshipManager::new()),
+        Arc::new(router),
+        Arc::new(SearchIndex::new()),
+        MykoServerRuntime {
+            peer_clients: Arc::new(dashmap::DashMap::new()),
+            event_sink: None,
+            history_replay: None,
+        },
+    );
+    let following = ctx.log_tail();
+
+    ctx.set(&status("early", "ours"))?;
+    wait_for("the early row", || {
+        fx.rows(&mut client).is_ok_and(|rows| rows == 1)
+    })?;
+    let delete = MEvent::from_item(&status("early", "ours"), MEventType::DEL, &fx.source);
+    insert_event(
+        &mut client,
+        &fx.config.table,
+        &fx.source,
+        "early",
+        &delete,
+        None,
+    )?;
+
+    let history = Arc::new(PostgresHistoryReplayProvider::new(fx.config.clone()));
+    let consumer = PostgresConsumer::start(&fx.config, handlers, ctx.clone(), history)?;
+    consumer.wait_until_caught_up(Duration::from_secs(30))?;
+    drop(following);
+    assert!(
+        !holds(&ctx.registry, DemoStatus::ENTITY_NAME_STATIC, "early"),
+        "the log's last row is the delete"
+    );
     Ok(())
 }
 
@@ -350,6 +489,67 @@ fn hosts_agree_after_a_checked_write_of_the_item_times_out() -> TestResult {
     for host in &hosts {
         assert_eq!(name_of(host, "same").as_deref(), Some("ours"));
     }
+    Ok(())
+}
+
+/// One host wrote every item and then goes silent. A second host starts on those rows and
+/// writes each item from two threads at once, plainly and under a revision check, so that
+/// it applies them in another order than the log takes them.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_host_started_on_another_hosts_rows_ends_on_the_logs_last_rows_while_that_host_is_silent()
+-> TestResult {
+    const ITEMS: usize = 300;
+    let fx = Fixture::new("tail_silent_peer")?;
+    let silent = fx.host()?;
+    for item in 0..ITEMS {
+        silent.ctx().set(&status(&item.to_string(), "silent"))?;
+    }
+    let mut client = fx.client()?;
+    wait_for("the silent host's rows", || {
+        fx.rows(&mut client)
+            .is_ok_and(|rows| usize::try_from(rows) == Ok(ITEMS))
+    })?;
+
+    let writer = fx.host()?;
+    let together = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let (writer, together) = (&writer, &together);
+        scope.spawn(move || {
+            for item in 0..ITEMS {
+                let id = item.to_string();
+                let guard = RevisionGuard {
+                    entity_type: DemoStatus::ENTITY_NAME_STATIC.into(),
+                    item_id: id.as_str().into(),
+                    expected: None,
+                };
+                let checked: Arc<dyn AnyItem> = Arc::new(status(&id, "checked"));
+                together.wait();
+                writer
+                    .ctx()
+                    .replace_batch_any_checked([checked], [], &guard)
+                    .expect("checked write");
+            }
+        });
+        scope.spawn(move || {
+            for item in 0..ITEMS {
+                together.wait();
+                writer
+                    .ctx()
+                    .set(&status(&item.to_string(), "plain"))
+                    .expect("plain write");
+            }
+        });
+    });
+    writer.ctx().set(&status("marker", "marker"))?;
+    wait_for("the marker", || name_of(&silent, "marker").is_some())?;
+    std::thread::sleep(SETTLE);
+
+    let differing: Vec<_> = (0..ITEMS)
+        .map(|item| item.to_string())
+        .filter(|id| name_of(&writer, id) != name_of(&silent, id))
+        .collect();
+    assert_eq!(differing, Vec::<String>::new(), "items the hosts differ on");
     Ok(())
 }
 
