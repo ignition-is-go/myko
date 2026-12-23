@@ -60,7 +60,9 @@ The entry id covers the signature, so a signature is checked strictly. One that 
 
 Each signed value has one byte form. It starts with its kind as text, such as `myko/entry/1`. Fields follow in a fixed order, each with a length or a fixed width. Sets are sorted, and a reader refuses a set that is not. A reader refuses any trailing byte.
 
-Bytes off the wire become an `Unverified`. Only `Unverified::verify`, with the chain's key, gives a `Delivery`. A journal stores a `Delivery`, so nothing unverified can be stored.
+Bytes off the wire become an `Unverified`. Only `Unverified::verify`, with the chain's key, gives a `Verified`. A node's own write passes through `verify` too. `Verified::placed` splits it into a `Durable`, which has a number in its chain, and a `Transient`. A journal `Record` holds a `Durable` and nothing else, so nothing unverified and nothing transient can be stored. A `compile_fail` doc test on `Record` shows that a `Record` cannot be built from a `Delivery` (read from code). `Unsigned::signed` checks the signature it attaches.
+
+A journal that stores bytes writes `Durable::stored_bytes` and reads them back with `myko_entry::stored::read_own_committed`, which does not check the signature again. It is for a journal reading back its own committed bytes and for no other bytes. A node trusts its own disk, which also holds its key.
 
 A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refused the content still gets the header, so its chain continues.
 
@@ -118,7 +120,7 @@ forks()              every place that holds more than one entry
 set_aside()          every record that is not on the accepted shelf
 ```
 
-A `Record` is a `Delivery` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
+A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
 
 ### Node
 
@@ -130,6 +132,7 @@ A `Record` is a `Delivery` and a `Shelf`. The shelves are accepted, quarantined 
 | `Withheld` | The header continues its chain. The node does not hold the content. | accepted |
 | `Pending(Awaiting)` | Its evidence has not arrived. It is never displayed. | quarantined |
 | `Unjudged(Missing)` | This build cannot judge it. | quarantined |
+| `Unjudged(Missing::Transient)` | A transient entry. It is held in memory for its lifetime by unit 7, which is not built. | not kept, never journaled |
 | `Held` | Its key is frozen and receipts do not cover it. | held |
 | `Forked(Fork)` | It shares its number with another entry. | held |
 | `Duplicate` | Already held. | no change |
@@ -155,7 +158,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 
 | Seam | Where | What plugs in |
 | --- | --- | --- |
-| What one signature covers | `Unsigned::signing_bytes` and `Unsigned::signed` | Today one signature covers one header. A signature over one grouped commit would sign other bytes here. `Journal::commit` already takes a batch, so one flush can cover many entries. A running benchmark informs this. |
+| What one signature covers | `Unsigned::signing_bytes` and `Unsigned::signed`, which checks the signature | Today one signature covers one header. A signature over one grouped commit would sign other bytes here. `Journal::commit` already takes a batch, so one flush can cover many entries. A running benchmark informs this. |
 | A key outside the process | `Signer`, or `signing_bytes` then `signed` | A key store that signs elsewhere or asynchronously. |
 | A second algorithm | `PublicKey`, `Signature` and the hash name in each id | Each is an enum with one variant, and its text names the algorithm. |
 | A durable journal | `Journal` and `conformance` | A journal on disk, or one for a browser. |
@@ -165,7 +168,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | Acting evidence | `ActsBy::Statement` | An acts-for or session statement. Today only designation is judged. |
 | Node list versions | `ListVersion` | Today every check is against version 1. |
 | Fresh proof | `FreshProof` | The provider's token, as opaque bytes. |
-| Transient entries | `Place::Transient` and `Lifetime` | A node does not keep them yet. |
+| Transient entries | `Placed::Transient`, `Transient` and `Lifetime` | A node answers `Unjudged(Missing::Transient)` and keeps nothing. Unit 7 holds them in memory. |
 | Key replacement | `Identity` | It holds the node id apart from the key. The handover that a new key's first entry carries has no shape yet. |
 | Checkpoints | `Place` and the fork rule | No place links to a cut yet. A checkpoint is final, so the fork rule must stop at the newest cut. It does not yet. |
 | Clock and random bytes | `Env` | A node reads neither any other way. |
@@ -180,6 +183,9 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A quarantined entry that is later refused stays quarantined.** The journal has no removal.
 - **The journal trait is synchronous.** Whether that fits a browser store is not determined.
 - **Reading a head scans the signers' chains backward** for their latest receipt. A journal index replaces the scan later.
+- **`last_named`, `copy_head` and `reaches` walk a chain one step at a time.** The unit that touches each replaces the walk.
+- **The node list comes only from the founding entry.** Node list change (unit 6) adds later versions.
+- **`chains`, `forks` and `set_aside` return whole lists with no limit.** The unit that needs paging adds it.
 
 ## Carried from the prior art, and left
 
@@ -204,6 +210,104 @@ Read from the code of `archive/federation-prior-art`.
 | The stored height | It follows from what a change had seen. |
 | The ballot and promise code of the control quorum | Only its verification rule is carried. Voting between nodes is a later unit. |
 | Tests on real sockets with a polling helper | A case must choose each delivery and its order. |
+
+## The rules and the tests that hold them
+
+Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entries is listed here with one test that fails when the rule is broken. A rule was broken by changing its code in a scratch copy, and the full test suite of the four crates was run. 86 of the 87 rows failed their named test (measured). Bad bytes in these tests are made the way an attacker makes them, by encoding a valid value and editing its bytes, or by signing edited bytes with the writer's key.
+
+| # | Crate | Rule | Test that fails when it is broken | Broken and seen to fail |
+| --- | --- | --- | --- | --- |
+| 1 | myko-entry | Trailing byte refused | `a_delivery_is_refused_unless_it_is_the_bytes_that_were_signed` (entry `tests/format.rs`) | yes |
+| 2 | myko-entry | Wrong kind refused | `a_reader_refuses_another_kind_a_short_value_and_a_long_one` (entry `src/bytes.rs`) | yes |
+| 3 | myko-entry | Hex lowercase only | `hexadecimal_is_lowercase_and_exact_length` (entry `src/bytes.rs`) | yes |
+| 4 | myko-entry | Unknown format refused | `an_unknown_entry_format_is_refused` (entry `src/rules.rs`) | yes |
+| 5 | myko-entry | Rule sets start at 1 | `rule_sets_start_at_1` (entry `src/rules.rs`) | yes |
+| 6 | myko-entry | Linked number >= 2 | `a_linked_entry_is_numbered_2_or_more` (entry `src/rules.rs`) | yes |
+| 7 | myko-entry | Unknown place refused | `an_unknown_place_is_refused` (entry `src/rules.rs`) | yes |
+| 8 | myko-entry | Salt is 32 bytes | `a_salt_is_32_bytes` (entry `src/rules.rs`) | yes |
+| 9 | myko-entry | Group is 16 bytes | `a_group_is_16_bytes` (entry `src/rules.rs`) | yes |
+| 10 | myko-entry | Node list read in node order | `a_node_list_is_read_in_node_order` (entry `src/rules.rs`) | yes |
+| 11 | myko-entry | Node list: no node twice | `a_node_list_names_each_node_and_each_key_once_and_has_a_voter` (entry `src/rules.rs`) | yes |
+| 12 | myko-entry | Node list: no key twice | `a_node_list_names_each_node_and_each_key_once_and_has_a_voter` (entry `src/rules.rs`) | yes |
+| 13 | myko-entry | Node list: a voter | `a_node_list_names_each_node_and_each_key_once_and_has_a_voter` (entry `src/rules.rs`) | yes |
+| 14 | myko-entry | Recovery key once | `a_recovery_key_is_named_once` (entry `src/rules.rs`) | yes |
+| 15 | myko-entry | Sets strictly ascending (shared reader) | `entries_seen_are_named_once_in_order` (entry `src/rules.rs`) | yes |
+| 16 | myko-entry | Entries seen once, in order | `entries_seen_are_named_once_in_order` (entry `src/rules.rs`) | yes |
+| 17 | myko-entry | Fields once, in order | `fields_are_named_once_in_order` (entry `src/rules.rs`) | yes |
+| 18 | myko-entry | Votes once, in voter order | `votes_are_named_once_in_voter_order` (entry `src/rules.rs`) | yes |
+| 19 | myko-entry | Receipt heads once, in chain order | `receipt_heads_are_named_once_in_chain_order` (entry `src/rules.rs`) | yes |
+| 20 | myko-entry | Old signers once, in order | `old_signers_and_their_votes_are_named_once_in_order` (entry `src/rules.rs`) | yes |
+| 21 | myko-entry | An old signer's votes once, in order | `old_signers_and_their_votes_are_named_once_in_order` (entry `src/rules.rs`) | yes |
+| 22 | myko-entry | An edit names a field | `an_edit_names_at_least_one_field` (entry `src/rules.rs`) | yes |
+| 23 | myko-entry | A receipt: one head per chain (build) | `a_receipt_names_one_head_for_each_chain_and_numbers_from_1` (entry `src/rules.rs`) | yes |
+| 24 | myko-entry | A receipt head numbers from 1 | `a_receipt_names_one_head_for_each_chain_and_numbers_from_1` (entry `src/rules.rs`) | yes |
+| 25 | myko-entry | Founding content only at a founding place | `a_founding_is_the_content_of_a_founding_place_and_of_no_other` (entry `tests/format.rs`) | yes |
+| 26 | myko-entry | Signature matches the chain key | `a_delivery_is_refused_unless_it_is_the_bytes_that_were_signed` (entry `tests/format.rs`) | yes |
+| 27 | myko-entry | Signature checked strictly | `a_signature_is_checked_strictly` (entry `src/rules.rs`) | yes |
+| 28 | myko-entry | Weak key refused | `a_weak_key_is_refused` (entry `src/key.rs`) | no, see below |
+| 29 | myko-entry | Weak key refused (both checks) | `a_weak_key_is_refused` (entry `src/key.rs`) | yes |
+| 30 | myko-entry | Content matches header hash | `bytes_that_were_changed_on_the_way_are_refused_and_not_kept` (`tests/mechanics.rs`) | yes |
+| 31 | myko-entry | Content hash covers the salt | `a_content_hash_covers_the_salt_and_the_content` (entry `src/rules.rs`) | yes |
+| 32 | myko-entry | Entry id covers the signature | `an_entry_id_covers_the_signature_and_a_founded_id_does_not` (entry `src/rules.rs`) | yes |
+| 33 | myko-entry | Founded id leaves the signature out | `an_entry_id_covers_the_signature_and_a_founded_id_does_not` (entry `src/rules.rs`) | yes |
+| 34 | myko-entry | Chain id covers the root | `a_chain_is_one_key_under_one_root` (entry `src/id.rs`) | yes |
+| 35 | myko-entry | Chain id covers the key | `a_chain_is_one_key_under_one_root` (entry `src/id.rs`) | yes |
+| 36 | myko-entry | Node id is the published rule | `ids_reproduce_the_published_vectors` (entry `tests/format.rs`) | yes |
+| 37 | myko-entry | Ballot covers the owner | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 38 | myko-entry | Ballot covers the root | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 39 | myko-entry | Ballot covers the type | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 40 | myko-entry | Ballot covers the subject | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 41 | myko-entry | Ballot covers the record version | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 42 | myko-entry | Ballot covers the list version | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 43 | myko-entry | Ballot covers the change hash | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 44 | myko-entry | Change hash covers the edit | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 45 | myko-entry | A vote from a non-voter refused | `only_a_voter_on_the_list_votes` (entry `src/rules.rs`) | yes |
+| 46 | myko-entry | A voter votes once | `a_voter_votes_once_and_with_its_own_key` (entry `src/rules.rs`) | yes |
+| 47 | myko-entry | A vote matches its voter's key | `a_voter_votes_once_and_with_its_own_key` (entry `src/rules.rs`) | yes |
+| 48 | myko-entry | A majority counts voters only | `a_majority_is_more_than_half_of_the_voters` (entry `src/rules.rs`) | yes |
+| 49 | myko-entry | A majority is more than half | `a_majority_is_more_than_half_of_the_voters` (entry `src/rules.rs`) | yes |
+| 50 | myko-entry | A list change needs the old majority | `a_node_list_changes_only_when_both_lists_agree` (entry `tests/format.rs`) | yes |
+| 51 | myko-entry | A list change needs the new majority | `a_node_list_changes_only_when_both_lists_agree` (entry `tests/format.rs`) | yes |
+| 52 | myko-entry | A new voter's signature covers the old signers | `a_node_list_changes_only_when_both_lists_agree` (entry `tests/format.rs`) | yes |
+| 53 | myko-entry | An old voter's signature covers its votes | `an_old_voters_signature_covers_its_votes` (entry `src/rules.rs`) | yes |
+| 54 | myko-entry | Every voter signs receipts | `every_voter_signs_receipts` (entry `src/rules.rs`) | yes |
+| 55 | myko-entry | Only verify makes a Verified | `compile_fail` doc test on `Verified` | yes |
+| 56 | myko-journal | A Record holds only a Durable | `compile_fail` doc test on `Record` | yes |
+| 57 | myko-node | A transient entry is answered and not kept | `a_transient_entry_is_answered_and_never_journaled` (`tests/rules.rs`) | yes |
+| 58 | myko-node | A node keeps no own write it would not accept | `a_nodes_own_write_that_it_would_not_accept_is_not_kept` (`tests/rules.rs`) | yes |
+| 59 | myko-node | An unknown rule set waits | `an_entry_under_rules_this_build_does_not_apply_waits` (`tests/rules.rs`) | yes |
+| 60 | myko-node | A missing predecessor waits | `a_withheld_entry_is_told_from_a_lost_one` (`tests/mechanics.rs`) | yes |
+| 61 | myko-node | A quarantined predecessor waits | `an_entry_after_a_quarantined_one_waits_for_it` (`tests/rules.rs`) | yes |
+| 62 | myko-node | A broken link is refused | `a_link_to_an_entry_that_is_not_the_one_before_is_refused` (`tests/rules.rs`) | yes |
+| 63 | myko-node | An unknown chain is refused | `an_entry_of_a_chain_whose_first_entry_is_not_held_is_refused` (`tests/rules.rs`) | yes |
+| 64 | myko-node | A fork not covered is held | `a_forked_entry_stands_only_with_receipts_from_a_majority` (`tests/mechanics.rs`) | yes |
+| 65 | myko-node | A frozen key's later entry is held | `a_later_entry_of_a_frozen_key_is_held` (`tests/rules.rs`) | yes |
+| 66 | myko-node | Coverage counts voters' receipts only | `a_receipt_from_a_signer_with_no_vote_never_counts_toward_a_fork` (`tests/mechanics.rs`) | yes |
+| 67 | myko-node | Coverage is a majority of voters, not members | `a_majority_of_the_voters_covers_a_fork_whatever_the_other_members_sign` (`tests/rules.rs`) | yes |
+| 68 | myko-node | A header alone is withheld | `a_withheld_entry_is_told_from_a_lost_one` (`tests/mechanics.rs`) | yes |
+| 69 | myko-node | An unknown content kind waits | `content_of_an_unknown_kind_waits_and_malformed_content_is_refused` (`tests/rules.rs`) | yes |
+| 70 | myko-node | Malformed content is refused | `content_of_an_unknown_kind_waits_and_malformed_content_is_refused` (`tests/rules.rs`) | yes |
+| 71 | myko-node | A founding by an undesignated key is not judged | `a_nodes_own_write_that_it_would_not_accept_is_not_kept` (`tests/rules.rs`) | yes |
+| 72 | myko-node | A receipt under a later list is not judged | `evidence_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
+| 73 | myko-node | A receipt signer signs receipts | `a_receipt_from_a_member_that_signs_none_is_refused` (`tests/rules.rs`) | yes |
+| 74 | myko-node | A receipt names the root's owner | `a_receipt_for_another_owner_is_refused` (`tests/rules.rs`) | yes |
+| 75 | myko-node | A change is made for the owner | `a_change_for_another_principal_is_not_judged_as_designation` (`tests/rules.rs`) | yes |
+| 76 | myko-node | A designation under a later list is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
+| 77 | myko-node | A writer is on the list under its key | `a_writer_off_the_owners_list_is_refused` (`tests/rules.rs`) | yes |
+| 78 | myko-node | A decision under a later list is not judged | `a_decision_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
+| 79 | myko-node | A strict change proves a majority | `minority_strict_write` (`tests/cases`) | yes |
+| 80 | myko-node | A delivery already held is a duplicate | `an_entry_after_a_quarantined_one_waits_for_it` (`tests/rules.rs`) | yes |
+| 81 | myko-node | A fork freezes the key | `a_forked_entry_stands_only_with_receipts_from_a_majority` (`tests/mechanics.rs`) | yes |
+| 82 | myko-node | A fork stays frozen across a restart | `a_majority_of_the_voters_covers_a_fork_whatever_the_other_members_sign` (`tests/rules.rs`) | yes |
+| 83 | myko-node | Entries before a fork are judged again | `a_forked_entry_stands_only_with_receipts_from_a_majority` (`tests/mechanics.rs`) | yes |
+| 84 | myko-node | Set-aside entries are judged again | `an_entry_after_a_quarantined_one_waits_for_it` (`tests/rules.rs`) | yes |
+| 85 | myko-node | A copy behind a receipt reads Behind | `relay_hiding_newest_entries` (`tests/cases`) | yes |
+| 86 | myko-node | Heads compare by entry id | `a_rolled_back_node_can_learn_it_is_behind_and_forks_if_it_writes` (`tests/mechanics.rs`) | yes |
+| 87 | myko-node | A signer names one entry at one number | `a_receipt_on_a_forked_chain_repeats_the_head_named_before` (`tests/rules.rs`) | yes |
+
+Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
+
+An entry id covers the header bytes only through the signature, which covers them. There is no separate row for that (inferred).
 
 ## The cases
 
@@ -271,6 +375,6 @@ Two more units turn no case green. A journal on disk goes behind `Journal` and r
 ## Running
 
 ```sh
-cargo test -p myko-proof-slice --features ci
+cargo test -p myko-entry -p myko-journal -p myko-node -p myko-proof-slice --features ci
 cargo test -p myko-proof-slice --features ci --test cases -- --ignored
 ```
