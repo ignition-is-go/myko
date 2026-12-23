@@ -287,16 +287,6 @@ pub(crate) async fn route_connection_with_paths_and_auth(
     tracing::trace!("router accept from {}", addr);
 
     let path = head.path.split('?').next().unwrap_or(&head.path);
-    let _oauth_flow = provider
-        .as_ref()
-        .map(|provider| crate::oauth_http::install(&ctx, provider))
-        .transpose()?;
-    if let Some(provider) = &provider
-        && crate::oauth_http::handles(provider, path)
-    {
-        return crate::oauth_http::handle(stream, head, provider.clone()).await;
-    }
-
     if head.method == "GET"
         && let Some(resource) = provider
             .as_ref()
@@ -386,15 +376,7 @@ pub(crate) async fn route_connection_with_paths_and_auth(
             let result = match credentials_from_head(&head) {
                 Ok(credentials) => crate::time_limits::HTTP_AUTH_TIMEOUT
                     .run(async {
-                        if path == mcp_path
-                            && let Some(server) = provider.oauth_server()
-                        {
-                            credentials
-                                .bearer
-                                .as_deref()
-                                .ok_or(AuthError::Unauthenticated)
-                                .and_then(|token| server.authenticate(token))
-                        } else if path == mcp_path && provider.protects_mcp() {
+                        if path == mcp_path && provider.protects_mcp() {
                             provider.authenticate_mcp(credentials).await
                         } else {
                             provider.admit(credentials).await

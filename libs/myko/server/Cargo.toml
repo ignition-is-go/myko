@@ -13,7 +13,6 @@ tasks = ["check", "build", "test", "lint", "publish"]
 
 [dependencies]
 myko-auth.workspace = true
-url = "2"
 base64 = "0.22"
 num-traits.workspace = true
 # Internal
@@ -69,6 +68,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rmcp = { version = "=3.12.0", default-features = false, features = ["client", "auth", "transport-streamable-http-client-reqwest"] }
 # rmcp's AuthClient wraps a client from its own reqwest major.
 rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false }
+# The fake authorization server in tests/mcp_oauth_rmcp.rs checks PKCE and parses forms.
+sha2 = "0.10"
+url = "2"
 myko-auth-jwt.workspace = true
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }
 

@@ -339,7 +339,6 @@ value that is not a non-negative integer fails startup with the variable named.
 | `MYKO_HTTP_HEAD_TIMEOUT_SECS` | 10 | reading an incoming HTTP request head |
 | `MYKO_HTTP_AUTH_TIMEOUT_SECS` | 10 | authenticating a WebSocket or MCP request |
 | `MYKO_HTTP_SHUTDOWN_DRAIN_TIMEOUT_MS` | 250 | draining a socket before close |
-| `MYKO_OAUTH_BODY_TIMEOUT_SECS` | 10 | reading an OAuth endpoint request body |
 | `MYKO_WS_OUTBOUND_COMMAND_TTL_SECS` | 10 | age before an unanswered outbound command is dropped |
 | `MYKO_MCP_EXECUTE_TIMEOUT_SECS` | 30 | one MCP Code Mode script call, including async hops |
 | `MYKO_MCP_SCRIPT_DEADLINE_SECS` | 10 | synchronous JavaScript compute inside one script |
@@ -407,6 +406,42 @@ Client delivery diagnostics are opt-in: see the
 For view sampling behavior, see [view sampling](docs/view-sampling.md); graph
 benchmarks are recorded in the graph architecture reference linked above.
 
+## Migrating to Myko 9.0
+
+The release notes list every removed item. The change below needs more than a
+rename.
+
+### Replace the built-in OAuth server
+
+Myko no longer issues tokens. `OAuthServer`, `with_oauth_server`, the
+`MykoOAuthRequest` command, and the grant store are gone, with no replacement in
+Myko. MCP clients sign in to your OAuth 2.0 / OpenID Connect provider, and Myko
+checks the tokens it issues.
+
+1. Register an API with your provider whose identifier is the MCP endpoint's URL,
+   `<public URL>/myko/mcp`. If you cannot, choose an audience the provider can
+   issue and pass it to `with_accepted_audiences`.
+2. Give MCP clients a way to register there: dynamic client registration, client
+   ID metadata documents, or a client ID that you create for them.
+3. Verify the tokens with `myko_auth_jwt::JwtAuthenticator`. If you write your own
+   `Authenticator`, override `authenticate_for` to check the audience.
+4. Replace `with_oauth_server(server)` with `with_oauth(api)`, where `api` is an
+   `OAuthResource` that names the server's public URL and the provider's issuer.
+   See [MCP OAuth resource discovery](docs/auth/design.md#mcp-oauth-resource-discovery).
+5. Delete the consent page that handled the `myko_oauth` query parameter, and any
+   proxy route for the `authorize`, `token`, `register` and `revoke` endpoints.
+6. If your login page used the Myko WebSocket before sign-in, call
+   `with_anonymous_access`. `with_oauth_server` admitted anonymous connections as
+   a side effect; `with_oauth` does not.
+7. Delete `Authenticator::restore_identity` overrides, and remove
+   `MYKO_OAUTH_BODY_TIMEOUT_SECS` from your configuration. Nothing reads them.
+8. Drop the `{events table}_oauth_records` table if you ran with Postgres. Myko no
+   longer reads it, and it holds the identities behind old grants.
+
+Tokens that the built-in server issued stop working at the upgrade. The `401`
+that follows names the external provider, so clients that follow the MCP
+authorization specification sign in again there.
+
 ## Migrating to Myko 7.0
 
 Myko 7.0 builds on Hyphae 4.0, changes two maintenance functions, and raises the
@@ -464,7 +499,8 @@ writes.
 - **Persisted OAuth grants.** The built-in OAuth authority can keep grants in
   Postgres through `PostgresOAuthStore`, an `OAuthStore`, and restore them after a
   restart with `restore_oauth`. The store creates its table on first use; no
-  migration run is needed.
+  migration run is needed. Myko 9.0 removes the authority and its store; see
+  [Replace the built-in OAuth server](#replace-the-built-in-oauth-server).
 - **Views.** `ViewHandler::subscribe` has a default that returns `None` and
   materializes `build_cell`, so existing views compile unchanged. Override it to
   serve live subscriptions from a switched shared map, typically

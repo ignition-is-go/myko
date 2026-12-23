@@ -32,14 +32,12 @@ use tracing::{debug, error, info, trace, warn};
 use uuid::Uuid;
 
 mod history_feed;
-mod oauth_store;
 mod saga_cursor;
 mod schema;
 mod tail_gaps;
 mod transactions;
 mod undo_list;
 
-pub use oauth_store::PostgresOAuthStore;
 use saga_cursor::SagaCursor;
 pub(crate) use saga_cursor::SagaCursorSetup;
 pub use schema::{REQUIRED_SCHEMA_VERSION, SCHEMA_VERSION, SchemaError, migrate};
