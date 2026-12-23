@@ -1,5 +1,12 @@
 //! The redb journal keeps the same contract as the memory journal.
 
+// A test fails by panicking.
+#![allow(
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::arithmetic_side_effects
+)]
+
 mod common;
 
 use myko_journal_redb::{Options, RedbJournal};

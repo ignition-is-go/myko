@@ -1,5 +1,12 @@
 //! A journal refuses what it cannot trust, with an error and never a panic.
 
+// A test fails by panicking.
+#![allow(
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    clippy::arithmetic_side_effects
+)]
+
 mod common;
 
 use std::fs;
