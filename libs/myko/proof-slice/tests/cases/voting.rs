@@ -404,26 +404,23 @@ fn recovery_inside_the_undo_window() -> Outcome {
     assert_eq!(mesh.deliver(witness, &void)?, Verdict::Accepted);
     assert_eq!(mesh.node(witness)?.designated(&owner)?, original);
 
-    // Rank: a void signed by a lower or an equal key is refused.
-    let (mut mesh, [voter, keeper, thief, witness]) = fresh_four()?;
-    let (owner, founding, [higher, lower], _) = founded(&mut mesh, voter, keeper)?;
-    for node in [keeper, thief, witness] {
-        assert_eq!(mesh.deliver(node, &founding)?, Verdict::Accepted);
-    }
-    let stolen_list = [(thief, EVERY_ROLE), (keeper, RECEIPTS_ONLY)];
-    let by_lower = mesh.recover(&lower, owner, &stolen_list)?;
-    let by_higher = mesh.recover(&higher, owner, &stolen_list)?;
-    let refused = [
-        (&by_lower, mesh.void(&lower, &by_lower)?),
-        (&by_higher, mesh.void(&higher, &by_higher)?),
-        (&by_higher, mesh.void(&lower, &by_higher)?),
-    ];
-    for (recovery, void) in &refused {
+    // Rank: a void signed by a lower or an equal key is refused. Each pair
+    // runs on a mesh of its own, so the recovery and the void are the first
+    // entries their keys sign and the receiver holds all that comes before.
+    // The pairs are (recovery key, void key): lower by lower, higher by
+    // higher, higher by lower.
+    for (recovers_higher, voids_higher) in [(false, false), (true, true), (true, false)] {
+        let (mut mesh, [voter, keeper, thief, _]) = fresh_four()?;
+        let (owner, founding, [higher, lower], _) = founded(&mut mesh, voter, keeper)?;
+        let stolen_list = [(thief, EVERY_ROLE), (keeper, RECEIPTS_ONLY)];
+        let pick = |higher_key: bool| if higher_key { &higher } else { &lower };
+        let recovery = mesh.recover(pick(recovers_higher), owner, &stolen_list)?;
+        let void = mesh.void(pick(voids_higher), &recovery)?;
         let receiver = mesh.start("rank receiver")?;
         assert_eq!(mesh.deliver(receiver, &founding)?, Verdict::Accepted);
-        assert_eq!(mesh.deliver(receiver, recovery)?, Verdict::Accepted);
+        assert_eq!(mesh.deliver(receiver, &recovery)?, Verdict::Accepted);
         assert_eq!(
-            mesh.deliver(receiver, void)?,
+            mesh.deliver(receiver, &void)?,
             Verdict::Refused(Refusal::NotOutranked)
         );
     }
@@ -650,6 +647,10 @@ fn designated_node_change() -> Outcome {
     )?;
     let next_entry = w.mesh.change_nodes(c, &next_change)?;
     let third = second.next().ok_or("no third list version")?;
+    // The new node holds the second list before the third arrives. The
+    // walker below holds neither, so the two show one entry accepted and
+    // one waiting.
+    assert_eq!(w.mesh.deliver(extra, &entry)?, Verdict::Accepted);
     for node in [c, joiner, absent, extra] {
         assert_eq!(w.mesh.deliver(node, &next_entry)?, Verdict::Accepted);
     }
@@ -669,6 +670,9 @@ fn designated_node_change() -> Outcome {
     assert_eq!(w.mesh.deliver(walker, &entry)?, Verdict::Accepted);
     assert_eq!(w.mesh.list_version(walker, w.owner)?, third);
     assert_eq!(w.mesh.shelf(walker, &next_entry)?, Some(Shelf::Accepted));
+    // `later` comes before `newest` in its chain, so `newest` stands once it
+    // arrives.
+    assert_eq!(w.mesh.deliver(walker, &later)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(walker, &newest)?, Some(Shelf::Accepted));
     Ok(())
 }

@@ -1,4 +1,3 @@
-use crate::every_order;
 use myko_entry::{
     Content, Delivery, Entry, Link, ListVersion, Opened, Place, Receipt, Root, Salt, Sealed,
     WallTime,
@@ -8,6 +7,8 @@ use myko_node::{Fork, HeadReading, Refusal, Verdict, WriteError};
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Shown, StartCheck, World, head_of, note, relaxed,
 };
+
+use crate::every_order;
 
 fn contains(bytes: &[u8], text: &str) -> bool {
     bytes
@@ -123,27 +124,43 @@ fn header_privacy() -> Outcome {
     );
     assert_ne!(twin.header().fields().content, header.fields().content);
 
-    // The same content written again at the identical place gives another
-    // hash, so the salt is not a function of where the entry sits.
-    w.mesh.roll_back(writer, before_secret)?;
-    let again = w
-        .mesh
-        .write(writer, w.project, "launch-plan", "budget", b"moon")?;
+    // The same draft written twice from one restored disk lands with the
+    // same rules, the same start count and the same place, so the header
+    // around the content is identical. The salts still differ, so the salt
+    // is not a function of the place or the start count.
+    // NOTE(ts): this is the interim form. The observable form fixes the
+    // command's group so the content bytes match too and compares the
+    // content hashes, which would also stop a salt made from the content.
+    // `Node::write` draws the group from its entropy and `Draft` carries
+    // none, so a case cannot fix it yet. The unit that gives a write its
+    // group from the command should move this check to that form.
+    let mut rewrites = Vec::new();
+    for _ in 0..2 {
+        w.mesh.roll_back(writer, before_secret.clone())?;
+        rewrites.push(
+            w.mesh
+                .write(writer, w.project, "launch-plan", "budget", b"moon")?,
+        );
+    }
+    let [one, other] = rewrites.as_slice() else {
+        return Err("two rewrites were not made".into());
+    };
+    let (first, second) = (one.header().fields(), other.header().fields());
+    assert_eq!(first.rules, second.rules, "the rewrites differ in rules");
+    assert_eq!(first.starts, second.starts, "the rewrites differ in starts");
+    assert_eq!(first.place, second.place, "the rewrites differ in place");
     assert_eq!(
-        again.header().fields().place,
+        first.place,
         header.fields().place,
         "the rewrite did not land at the same place"
     );
-    // NOTE(ts): the change carries a random group, so the hashes would
-    // differ with any salt. The salts are compared too.
     assert_ne!(
-        salt_of(&again)?,
-        salt,
-        "one place gave one salt, so the salt follows the place"
+        salt_of(one)?,
+        salt_of(other)?,
+        "one place and one start count gave one salt"
     );
     assert_ne!(
-        again.header().fields().content,
-        header.fields().content,
+        first.content, second.content,
         "one content at one place gives one hash"
     );
     Ok(())
@@ -213,8 +230,12 @@ fn forked_chain() -> Outcome {
     let branches = [left.header().id(), right.header().id()];
     let removal = w.mesh.remove_key(left_node, fork, &branches, writer)?;
     assert!(matches!(w.mesh.deliver(writer, &left)?, Verdict::Forked(_)));
-    for node in [writer, left_node, right_node] {
+    // The removal's maker holds it already.
+    assert_eq!(w.mesh.deliver(left_node, &removal)?, Verdict::Duplicate);
+    for node in [writer, right_node] {
         assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);
+    }
+    for node in [writer, left_node, right_node] {
         w.mesh.deliver(node, &past_left)?;
     }
     for node in [writer, left_node, right_node] {
@@ -413,9 +434,9 @@ fn cloned_machine() -> Outcome {
     assert_eq!(w.mesh.deliver(peer, &continued)?, Verdict::Held);
     let branches = [first.header().id(), second.header().id()];
     let removal = w.mesh.remove_key(peer, fork, &branches, node)?;
-    for receiver in [peer, node] {
-        assert_eq!(w.mesh.deliver(receiver, &removal)?, Verdict::Accepted);
-    }
+    // The removal's maker holds it already.
+    assert_eq!(w.mesh.deliver(peer, &removal)?, Verdict::Duplicate);
+    assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(peer, &continued)?, Some(Shelf::Accepted));
     for named in [&first, &second] {
         assert_eq!(w.mesh.shelf(peer, named)?, Some(Shelf::Accepted));

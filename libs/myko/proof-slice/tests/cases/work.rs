@@ -1,7 +1,8 @@
+use std::num::NonZeroU64;
+
 use myko_entry::{Authority, Lifetime};
 use myko_node::{Refusal, Verdict};
 use myko_proof_slice::{EffectRun, JobResult, Outcome, World, draft};
-use std::num::NonZeroU64;
 
 /// Two workers claim one retryable job. One result stands
 #[test]
@@ -93,7 +94,7 @@ fn crash_after_effect() -> Outcome {
 
 /// A worker whose claim expired delivers a late result. It is refused
 #[test]
-#[ignore = "needs work: claim generations; then leases: expiry"]
+#[ignore = "needs work: claim generations, and a claim's expiry"]
 fn stale_completion() -> Outcome {
     let (mut w, [offerer, slow, next]) = World::trio()?;
     let job = w.mesh.offer(offerer, w.project, "render")?;
@@ -102,9 +103,19 @@ fn stale_completion() -> Outcome {
     let current = w.mesh.claim(next, &job)?;
     assert!(current.generation > expired.generation);
 
+    // A newer claim committed, so the stale holder is refused by its number.
     assert_eq!(
         w.mesh.complete(slow, &expired, b"late")?,
-        Verdict::Refused(Refusal::StaleRecordVersion)
+        Verdict::Refused(Refusal::StaleGeneration)
+    );
+    // The stale holder learns of the newer claim, so it proposes at the
+    // record version after it. It is refused by its number all the same. A
+    // build that fences by record version alone accepts this.
+    w.mesh.hand_claim(next, slow, &current)?;
+    assert_eq!(
+        w.mesh
+            .complete(slow, &expired, b"late, seen the newer claim")?,
+        Verdict::Refused(Refusal::StaleGeneration)
     );
     assert_eq!(
         w.mesh.complete(next, &current, b"in time")?,
@@ -174,7 +185,7 @@ fn dead_writer() -> Outcome {
     assert_eq!(taken.generation, held.generation.saturating_add(1));
     assert_eq!(
         w.mesh.complete(dying, &held, b"from the dead")?,
-        Verdict::Refused(Refusal::StaleRecordVersion)
+        Verdict::Refused(Refusal::StaleGeneration)
     );
     assert_eq!(
         w.mesh.complete(one, &taken, b"from the living")?,

@@ -98,9 +98,6 @@ pub enum EdgeAttempt {
     ChangeGrant,
     ChangeRole,
     ChangeOwner,
-    /// A sign-in with no person present. A proof made for it is what a
-    /// silent sign-in obtains, and names no change.
-    SilentSignIn,
 }
 
 /// Where a resumed walk starts: after this number of the chain.
@@ -172,6 +169,13 @@ macro_rules! unbuilt {
     };
 }
 
+// NOTE(ts): where a verb's entry is stored. A verb that makes an entry on a
+// node through that node's own checks stores it there, as `Node::write`,
+// `Node::sign_receipt` and the foundings do. Handing it back to its maker
+// answers `Duplicate`. A verb whose line says it signs without `by`'s own
+// checks stores nothing on `by`, as `Mesh::forge` does, so `by` accepts it
+// like any receiver. A verb signed by a key that is no node's (`recover`,
+// `void`) stores it nowhere. Every case body follows this rule.
 unbuilt! {
     /// `by`, for the root's owner, grants the principal of `to` the notes
     /// named by `scope`. A scope names one entity, not the ones under it.
@@ -258,6 +262,9 @@ unbuilt! {
 
     Work: fn offer(by: Who, root: Root, name: &str) -> Job;
     Work: fn claim(worker: Who, job: &Job) -> Claim;
+    /// `from` hands `to` the entries that carry `claim`, so `to` knows the
+    /// claim and the record version it committed at.
+    Work: fn hand_claim(from: Who, to: Who, claim: &Claim) -> ();
     /// The claim's effect at `destination`, which counts what reaches it.
     Work: fn effect(worker: Who, claim: &Claim, destination: &str) -> EffectRun;
     /// How many effects reached `destination`.
@@ -299,6 +306,9 @@ unbuilt! {
     /// A fresh proof from the session's person, made on `page`'s proof page,
     /// bound to `attempt`.
     Sessions: fn fresh_proof(page: Who, session: &Session, attempt: EdgeAttempt) -> FreshProof;
+    /// The proof a silent sign-in obtains on `page`'s proof page, with no
+    /// person present. It names no change.
+    Sessions: fn silent_proof(page: Who, session: &Session) -> FreshProof;
     /// The entry for `attempt`, signed with the session key. It carries
     /// `proof` when one is given.
     Sessions: fn edge_attempt(session: &Session, attempt: EdgeAttempt, proof: Option<&FreshProof>) -> Entry;

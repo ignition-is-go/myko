@@ -1,8 +1,9 @@
-use crate::every_order;
 use myko_entry::{ChainId, Change, Content, Delivery, Entry, Opened, TypeName};
 use myko_journal::Journal as _;
 use myko_node::Verdict;
 use myko_proof_slice::{LevelReading, Outcome, Shown, World, note, relaxed};
+
+use crate::every_order;
 
 /// An old node passes on a field it does not know without losing it. It
 /// holds, and says so, when the root’s level rises above what it reads. Two
@@ -76,7 +77,11 @@ fn mixed_versions() -> Outcome {
         w.mesh.level(old, w.project, &note())?,
         LevelReading::Held { reads: 1, root: 2 }
     );
-    w.mesh.deliver(reader, &upgrade)?;
+    // The reader takes the writer's entries in order, so the upgrade and the
+    // statement below never wait on an entry it lacks.
+    for entry in [&added, &upgrade] {
+        w.mesh.deliver(reader, entry)?;
+    }
     assert_eq!(
         w.mesh.level(reader, w.project, &note())?,
         LevelReading::At(2)
@@ -90,7 +95,9 @@ fn mixed_versions() -> Outcome {
         .mesh
         .require_statement(newer, w.project, "retention-policy")?;
     w.mesh.deliver(old, &required)?;
-    w.mesh.deliver(reader, &required)?;
+    for entry in [&task_write, &note_write, &required] {
+        w.mesh.deliver(reader, entry)?;
+    }
     assert!(!w.mesh.serving(old, w.project)?);
     assert!(w.mesh.serving(reader, w.project)?);
     Ok(())

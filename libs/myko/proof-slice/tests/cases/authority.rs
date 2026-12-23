@@ -47,9 +47,15 @@ fn unwilling_borrower() -> Outcome {
 
     // The control: once the borrower accepts, the very same entry stands. So
     // the refusal above was for the missing acceptance and nothing else.
+    // The borrower's node made the acceptance through its own checks, so it
+    // holds it already.
     let acceptance = w.mesh.accept_lending(borrower_node, &offer)?;
+    assert_eq!(w.mesh.deliver(other, &acceptance)?, Verdict::Accepted);
+    assert_eq!(
+        w.mesh.deliver(borrower_node, &acceptance)?,
+        Verdict::Duplicate
+    );
     for node in [other, borrower_node] {
-        assert_eq!(w.mesh.deliver(node, &acceptance)?, Verdict::Accepted);
         assert_eq!(w.mesh.deliver(node, &attempt)?, Verdict::Accepted);
     }
     Ok(())
@@ -112,9 +118,7 @@ fn hostile_edge() -> Outcome {
     // A proof that a silent sign-in obtained on the designated page, and a
     // proof made on the edge's own copy of the page, each attached to a
     // change of a grant. Both are refused with the proof attached.
-    let silent = w
-        .mesh
-        .fresh_proof(page, &session, EdgeAttempt::SilentSignIn)?;
+    let silent = w.mesh.silent_proof(page, &session)?;
     let own_page = w.mesh.fresh_proof(edge, &session, grant)?;
     for proof in [&silent, &own_page] {
         let entry = w.mesh.edge_attempt(&session, grant, Some(proof))?;
@@ -164,7 +168,13 @@ fn hostile_edge() -> Outcome {
         &strict(&w, "roles/administrator")?,
     )?;
     for node in deciders {
-        assert_eq!(w.mesh.deliver(node, &standing)?, Verdict::Accepted);
+        // The granter made the grant through its own checks, so it holds it.
+        let held = if node == granter {
+            Verdict::Duplicate
+        } else {
+            Verdict::Accepted
+        };
+        assert_eq!(w.mesh.deliver(node, &standing)?, held);
         assert_eq!(w.mesh.deliver(node, &inside)?, Verdict::Accepted);
         assert_eq!(
             w.mesh.deliver(node, &beyond)?,

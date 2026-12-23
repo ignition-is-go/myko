@@ -9,12 +9,14 @@ use myko_proof_slice::{Outcome, Shown, World, head_of, note, relaxed};
 #[test]
 #[ignore = "needs statements: a grant; then walks: the serving gate"]
 fn filtered_replay() -> Outcome {
-    let (mut w, [writer, peer]) = World::pair()?;
+    // NOTE(ts): the grant is signed by a third node, whose chain holds nothing
+    // before it, so the peer can accept it without the writer's entries.
+    let (mut w, [writer, peer, granter]) = World::trio()?;
     let a1 = w.mesh.write(writer, w.project, "a", "title", b"one")?;
     let b2 = w.mesh.write(writer, w.project, "b", "title", b"two")?;
     let a3 = w.mesh.write(writer, w.project, "a", "title", b"three")?;
     let chain = a1.header().chain();
-    let grant = w.mesh.grant(writer, w.project, peer, "a")?;
+    let grant = w.mesh.grant(granter, w.project, peer, "a")?;
     assert_eq!(w.mesh.deliver(peer, &grant)?, Verdict::Accepted);
 
     // The walk is interrupted after A1 and resumed from its cursor. The
@@ -59,12 +61,14 @@ fn filtered_replay() -> Outcome {
 #[test]
 #[ignore = "needs statements: a grant; then walks: widening"]
 fn widening() -> Outcome {
-    let (mut w, [writer, peer]) = World::pair()?;
+    // NOTE(ts): a third node signs both grants, so the peer holds every entry
+    // before each one when it arrives.
+    let (mut w, [writer, peer, granter]) = World::trio()?;
     let a1 = w.mesh.write(writer, w.project, "a", "title", b"one")?;
     let b2 = w.mesh.write(writer, w.project, "b", "title", b"two")?;
     let a3 = w.mesh.write(writer, w.project, "a", "title", b"three")?;
     let chain = a1.header().chain();
-    let narrow = w.mesh.grant(writer, w.project, peer, "a")?;
+    let narrow = w.mesh.grant(granter, w.project, peer, "a")?;
     assert_eq!(w.mesh.deliver(peer, &narrow)?, Verdict::Accepted);
     w.mesh.serve(writer, peer, &chain)?;
     let narrow_copy = w
@@ -79,7 +83,7 @@ fn widening() -> Outcome {
         HeadReading::Current(head_of(&a3)?)
     );
 
-    let wider = w.mesh.grant(writer, w.project, peer, "b")?;
+    let wider = w.mesh.grant(granter, w.project, peer, "b")?;
     assert_eq!(w.mesh.deliver(peer, &wider)?, Verdict::Accepted);
     w.mesh.serve(writer, peer, &chain)?;
     let held = w
@@ -97,7 +101,9 @@ fn widening() -> Outcome {
 #[test]
 #[ignore = "needs statements: a grant and its removal"]
 fn removal_and_replay_order() -> Outcome {
-    let (mut w, [granter, before, after]) = World::trio()?;
+    // NOTE(ts): the receipt is signed on a fourth designated node. Signed on
+    // the granter, the removal would link to it and wait for it.
+    let (mut w, [granter, before, after, signer]) = World::of(["a", "b", "c", "d"])?;
     let guest = w.mesh.start("guest")?;
     w.join(guest)?;
     let grant = w.mesh.grant(granter, w.project, guest, "note")?;
@@ -116,10 +122,13 @@ fn removal_and_replay_order() -> Outcome {
     // NOTE(ts): the removal names `write` as the last accepted entry on the
     // guest's chain. That alone decides. `late` is past it, so it does not
     // stand, and no receipt is needed for `write` to stand.
-    for entry in [&grant, &write, &late] {
+    for entry in [&write, &late] {
         w.mesh.deliver(granter, entry)?;
     }
-    let receipt = w.mesh.receipt(granter, w.project)?;
+    for entry in [&grant, &write, &late] {
+        w.mesh.deliver(signer, entry)?;
+    }
+    let receipt = w.mesh.receipt(signer, w.project)?;
     let removal = w.mesh.remove(granter, w.project, &grant, &write)?;
     for entry in [&grant, &write, &late, &removal] {
         w.mesh.deliver(before, entry)?;
@@ -308,15 +317,18 @@ fn offline_writer_across_a_checkpoint() -> Outcome {
 #[test]
 #[ignore = "needs statements: a grant; then walks: a partial copy; then merge"]
 fn partial_copy_with_local_children() -> Outcome {
-    let (mut w, [full, _]) = World::pair()?;
+    let (mut w, [full, granter]) = World::pair()?;
     let partial = w.mesh.start("partial")?;
     w.join(partial)?;
     let parent = w.mesh.write(full, w.project, "parent", "title", b"old")?;
     let child = w
         .mesh
         .write(full, w.project, "parent/child", "title", b"kept")?;
-    let grant = w.mesh.grant(full, w.project, partial, "parent")?;
+    // NOTE(ts): the other designated node signs the grant, so the partial
+    // copy holds every entry before it without holding the child.
+    let grant = w.mesh.grant(granter, w.project, partial, "parent")?;
     assert_eq!(w.mesh.deliver(partial, &grant)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(full, &grant)?, Verdict::Accepted);
     w.mesh.serve(full, partial, &parent.header().chain())?;
     // The grant names the parent alone, so the copy holds the child's header
     // at most, never its content.
