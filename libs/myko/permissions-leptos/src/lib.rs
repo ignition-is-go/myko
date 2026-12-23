@@ -1,6 +1,4 @@
 //! Permission components driven by a server's versioned discovery contract.
-// Stored groups and memberships stay readable until they migrate to roles.
-#![allow(deprecated)]
 mod components;
 mod connection;
 mod controllers;
@@ -37,15 +35,13 @@ pub use matrix::{
 mod administration;
 pub use administration::{
     PermissionReferenceEntry, PermissionUserSummary, PrincipalRoleSummary, RoleAssignmentSummary,
-    RoleMemberSummary, assign_role, groups_options, roles_options, use_assignable_roles,
-    use_assignable_users, use_grantee_roles, use_permission_changes, use_permission_reference,
-    use_permission_roles, use_permission_users, use_role_users, user_roles,
+    RoleMemberSummary, assign_role, roles_options, use_assignable_roles, use_assignable_users,
+    use_grantee_roles, use_permission_changes, use_permission_reference, use_permission_roles,
+    use_permission_users, use_role_users, user_roles,
 };
 
 pub use administration::{use_role_permission_rows, use_role_rule_values};
 
-pub use administration::{create_group, create_role, permission_explanation_text};
-
-pub use administration::use_permission_groups;
+pub use administration::{create_role, permission_explanation_text};
 
 pub use administration::use_permission_list_search;

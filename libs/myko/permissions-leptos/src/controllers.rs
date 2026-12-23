@@ -214,6 +214,7 @@ impl RoleEditorController {
         if let Some(rule) = role.rules.iter().find(|rule| rule.scope == scope) {
             return Some(match rule.effect {
                 myko_permissions::PermissionEffect::Allow => RoleRuleChoice::Allow,
+                #[allow(deprecated, reason = "a stored rule can still hold it")]
                 myko_permissions::PermissionEffect::Deny => RoleRuleChoice::Deny,
             });
         }

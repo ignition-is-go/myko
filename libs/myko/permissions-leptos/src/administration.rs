@@ -28,25 +28,6 @@ pub fn roles_options(permissions: PermissionConnection) -> Signal<Vec<(String, S
     .into()
 }
 
-/// Group identifiers and display names from the live document.
-#[must_use]
-pub fn groups_options(permissions: PermissionConnection) -> Signal<Vec<(String, String)>> {
-    Memo::new(move |_| {
-        permissions
-            .structure
-            .get()
-            .and_then(|value| value.document)
-            .map_or_else(Vec::new, |document| {
-                document
-                    .groups
-                    .into_iter()
-                    .map(|group| (group.id.to_string(), group.name))
-                    .collect()
-            })
-    })
-    .into()
-}
-
 /// Roles bound to `principal`, retaining disabled ones for explanation. A role
 /// bound to a stored group is not listed: groups grant nothing.
 #[must_use]
@@ -564,33 +545,6 @@ pub fn create_role(name: String) -> PermissionChange {
         name,
         enabled: true,
         rules: vec![],
-    })
-}
-/// Create an enabled group with no members or role bindings.
-#[must_use]
-pub fn create_group(name: String) -> PermissionChange {
-    PermissionChange::UpsertGroup(myko_permissions::PermissionGroup {
-        id: uuid::Uuid::new_v4().to_string().into(),
-        authority_id: AUTHORITY_ID.into(),
-        name,
-        enabled: true,
-    })
-}
-
-/// Alphabetically sorted groups, independent of assignment-only revisions.
-#[must_use]
-pub fn use_permission_groups(
-    permissions: PermissionConnection,
-) -> Memo<Vec<myko_permissions::PermissionGroup>> {
-    Memo::new(move |_| {
-        let mut groups = permissions
-            .structure
-            .get()
-            .and_then(|s| s.document)
-            .map(|document| document.groups)
-            .unwrap_or_default();
-        groups.sort_by(|a, b| a.name.cmp(&b.name));
-        groups
     })
 }
 

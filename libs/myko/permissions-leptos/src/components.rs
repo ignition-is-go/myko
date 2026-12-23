@@ -10,6 +10,7 @@ use crate::{
     permission_matrix, permission_tree, use_role_editor,
 };
 
+#[allow(deprecated, reason = "shows stored groups and memberships")]
 #[component]
 pub fn PermissionExplorer(structure: Signal<Option<PermissionStructure>>) -> impl IntoView {
     move || {
