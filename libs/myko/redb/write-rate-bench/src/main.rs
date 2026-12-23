@@ -2,7 +2,9 @@
 //! space it uses, and how long it takes to open and replay. See README.md.
 
 mod pg;
+mod cost;
 mod probe;
+mod signing;
 mod store;
 mod workload;
 
@@ -26,12 +28,12 @@ use myko_redb::RedbJournal;
 use redb::{Database, ReadableDatabase, ReadableTable};
 use serde_json::{Value, json};
 
-use store::{CommitMode, EVENTS, LATEST, Phases, Store};
+use store::{CommitMode, EVENTS, LATEST, Phases, Signing, Store};
 use workload::{Event, Generator, Mix, envelope};
 
 pub type BenchError = Box<dyn std::error::Error + Send + Sync>;
 
-struct Args(HashMap<String, String>);
+pub struct Args(pub HashMap<String, String>);
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Self, BenchError> {
@@ -48,14 +50,14 @@ impl Args {
         Ok(Self(values))
     }
 
-    fn text(&self, name: &str) -> Result<&str, BenchError> {
+    pub fn text(&self, name: &str) -> Result<&str, BenchError> {
         Ok(self
             .0
             .get(name)
             .ok_or_else(|| format!("--{name} is required"))?)
     }
 
-    fn or<T: FromStr>(&self, name: &str, default: T) -> Result<T, BenchError> {
+    pub fn or<T: FromStr>(&self, name: &str, default: T) -> Result<T, BenchError> {
         self.0.get(name).map_or(Ok(default), |text| {
             text.parse()
                 .map_err(|_| format!("--{name} cannot be {text}").into())
@@ -156,6 +158,7 @@ fn measured(
         "ack": (!tally.acks.is_empty()).then(|| percentiles("ack", tally.acks)),
         "share_of_wall": {
             "encode": share(tally.phases.encode),
+            "sign": share(tally.phases.sign),
             "insert": share(tally.phases.insert),
             "commit": share(tally.phases.commit),
         },
@@ -281,7 +284,8 @@ fn write_grouped(store: &Store, args: &Args, last: &mut u64) -> Result<Tally, Be
 
 fn run(args: &Args) -> Result<Value, BenchError> {
     let path = PathBuf::from(args.text("db")?);
-    let store = Store::open(&path, args.durability()?, args.or("latest", true)?)?;
+    let signing = Signing::parse(&args.or("sign", "off".to_owned())?, 7)?;
+    let store = Store::open_signed(&path, args.durability()?, args.or("latest", true)?, signing)?;
     let first = store.last_position()?;
     let mut last = first;
     let writer = args.or("writer", "alone".to_owned())?;
@@ -298,6 +302,8 @@ fn run(args: &Args) -> Result<Value, BenchError> {
     let event = args.generator(!last)?.event();
     store.append(last, std::slice::from_ref(&event))?;
     store.verify(last + 1, Some(&event))?;
+    let mut report = report;
+    report["signed_entries_checked"] = json!(store.verify_signatures()?);
     Ok(report)
 }
 
@@ -579,7 +585,7 @@ fn fsync(args: &Args) -> Result<Value, BenchError> {
 fn main() -> Result<(), BenchError> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (command, options) = raw.split_first().ok_or(
-        "usage: write-rate <run|journal|commands|fill|open|stats|postgres|fsync> [--option value]",
+        "usage: write-rate <run|journal|commands|fill|open|stats|postgres|fsync|micro|batch-verify|catchup> [--option value]",
     )?;
     let args = Args::parse(options)?;
     let mut report = match command.as_str() {
@@ -591,6 +597,9 @@ fn main() -> Result<(), BenchError> {
         "stats" => stats(&args),
         "postgres" => postgres_run(&args),
         "fsync" => fsync(&args),
+        "micro" => cost::micro(&args),
+        "batch-verify" => cost::batch_verify(&args),
+        "catchup" => cost::catchup(&args),
         other => Err(format!("unknown command {other}").into()),
     }?;
     report["command"] = json!(command);

@@ -53,3 +53,23 @@ more than one million events:
 python3 bench.py replay space --replay-events 1000000 --rounds 2 --secs 8 \
   --quiet-wait 0 --results results/2026-12-22.jsonl
 ```
+
+## Signing cost
+
+`signing.sh` measures what it costs to sign, hash-chain and check each entry
+(see `src/signing.rs` for the entry layout). It runs:
+
+- `micro`: one thread hashes, signs and checks entries of `--size` bytes.
+- `batch-verify`: checks a run of `--n` entries of one chain with one Ed25519
+  batch or one at a time, and proves a broken entry fails the batch.
+- `run --sign entry|group|off`: the write shapes above, with each entry
+  signed, with one signature per commit over a chained head, or unsigned. The
+  run reads every entry back and checks the chain and signatures.
+- `catchup`: a node receives `--entries` from `--writers` chains and checks them
+  with `--threads` workers in runs of `--chunk`, optionally storing each run in
+  one durable commit (`--store true --db <path>`). It reads back and checks
+  what it stored.
+
+```sh
+CARGO_TARGET_DIR=... ./signing.sh /path/to/scratch results.jsonl 5
+```

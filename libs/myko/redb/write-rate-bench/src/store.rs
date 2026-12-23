@@ -7,6 +7,7 @@
 
 use std::{
     path::Path,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,7 @@ use redb::{
 
 use crate::{
     BenchError,
+    signing::{self, Chain},
     workload::{Event, encode, envelope},
 };
 
@@ -25,6 +27,28 @@ pub const EVENTS: TableDefinition<u64, &[u8]> = TableDefinition::new("myko_event
 const ORIGINS: TableDefinition<&[u8], u64> = TableDefinition::new("myko_event_origins");
 pub const LATEST: TableDefinition<(&str, &str), (u64, &[u8])> =
     TableDefinition::new("bench_latest");
+/// One signature per commit in a grouped chain, keyed by the commit's last position.
+pub const GROUP_SIGNATURES: TableDefinition<u64, &[u8]> = TableDefinition::new("bench_group_signatures");
+
+/// How each stored event is signed.
+pub enum Signing {
+    Off,
+    /// Every entry is hashed, linked and signed.
+    Entry(Mutex<Chain>),
+    /// Every entry is hashed and linked; one signature covers each commit.
+    Group(Mutex<Chain>),
+}
+
+impl Signing {
+    pub fn parse(text: &str, seed: u64) -> Result<Self, String> {
+        match text {
+            "off" => Ok(Self::Off),
+            "entry" => Ok(Self::Entry(Mutex::new(Chain::new(seed)))),
+            "group" => Ok(Self::Group(Mutex::new(Chain::new(seed)))),
+            other => Err(format!("unknown signing {other}")),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum CommitMode {
@@ -49,6 +73,7 @@ impl CommitMode {
 #[derive(Default, Clone, Copy)]
 pub struct Phases {
     pub encode: Duration,
+    pub sign: Duration,
     pub insert: Duration,
     pub commit: Duration,
 }
@@ -56,12 +81,13 @@ pub struct Phases {
 impl Phases {
     pub fn add(&mut self, other: Self) {
         self.encode += other.encode;
+        self.sign += other.sign;
         self.insert += other.insert;
         self.commit += other.commit;
     }
 
     pub fn total(self) -> Duration {
-        self.encode + self.insert + self.commit
+        self.encode + self.sign + self.insert + self.commit
     }
 }
 
@@ -75,10 +101,20 @@ pub struct Store {
     pub node: NodeId,
     pub mode: CommitMode,
     pub latest: bool,
+    pub signing: Signing,
 }
 
 impl Store {
     pub fn open(path: &Path, mode: CommitMode, latest: bool) -> Result<Self, BenchError> {
+        Self::open_signed(path, mode, latest, Signing::Off)
+    }
+
+    pub fn open_signed(
+        path: &Path,
+        mode: CommitMode,
+        latest: bool,
+        signing: Signing,
+    ) -> Result<Self, BenchError> {
         // Creates the metadata and tables exactly as a node would.
         let node = RedbJournal::open(path)?.node_id()?;
         Ok(Self {
@@ -86,6 +122,7 @@ impl Store {
             node,
             mode,
             latest,
+            signing,
         })
     }
 
@@ -122,14 +159,82 @@ impl Store {
         Ok(())
     }
 
+    /// Reads every stored event back and checks its chain and signatures.
+    /// Returns how many entries were checked.
+    pub fn verify_signatures(&self) -> Result<u64, BenchError> {
+        let (signed, key) = match &self.signing {
+            Signing::Off => return Ok(0),
+            Signing::Entry(chain) => (true, chain.lock().map_err(|_| "poisoned")?.verifying_key()),
+            Signing::Group(chain) => (false, chain.lock().map_err(|_| "poisoned")?.verifying_key()),
+        };
+        let read = self.database.begin_read()?;
+        let events = read.open_table(EVENTS)?;
+        let mut previous = [0_u8; 32];
+        let mut count = 0_u64;
+        if signed {
+            let rows = events.iter()?.map(|row| row.map(|(_, v)| v.value().to_vec()));
+            let rows = rows.collect::<Result<Vec<_>, _>>()?;
+            let refs: Vec<&[u8]> = rows.iter().map(Vec::as_slice).collect();
+            let span = signing::check_run(&refs, &key, true)?;
+            signing::stitch(&[span])?;
+            return Ok(refs.len() as u64);
+        }
+        let signatures = read.open_table(GROUP_SIGNATURES)?;
+        for row in events.iter()? {
+            let (position, bytes) = row?;
+            let entry = signing::parse(bytes.value(), false)?;
+            count += 1;
+            if entry.sequence != count || entry.previous != previous {
+                return Err("entry does not continue its chain".into());
+            }
+            previous = entry.hash;
+            if let Some(signature) = signatures.get(position.value())? {
+                let signature = signature.value();
+                if signature[64..] != previous {
+                    return Err("group signature names another head".into());
+                }
+                use ed25519_dalek::Verifier as _;
+                let signature = ed25519_dalek::Signature::from_bytes(signature[..64].try_into()?);
+                key.verify(&previous, &signature)?;
+            }
+        }
+        let tail = events.last()?.map(|(position, _)| position.value());
+        if let Some(tail) = tail
+            && signatures.get(tail)?.is_none()
+        {
+            return Err("the newest commit is unsigned".into());
+        }
+        Ok(count)
+    }
+
     /// Appends `events` after position `last` in one transaction.
     pub fn append(&self, last: u64, events: &[Event]) -> Result<Written, BenchError> {
         let started = Instant::now();
-        let encoded = (last + 1..)
+        let mut encoded = (last + 1..)
             .zip(events)
             .map(|(position, event)| encode(&envelope(event, position, self.node)))
             .collect::<Result<Vec<_>, _>>()?;
         let encoded_at = Instant::now();
+        let mut group_signature = None;
+        match &self.signing {
+            Signing::Off => {}
+            Signing::Entry(chain) => {
+                let mut chain = chain.lock().map_err(|_| "signer poisoned")?;
+                for (bytes, _) in &mut encoded {
+                    *bytes = chain.sign(bytes);
+                }
+            }
+            Signing::Group(chain) => {
+                let mut chain = chain.lock().map_err(|_| "signer poisoned")?;
+                for (bytes, _) in &mut encoded {
+                    *bytes = chain.link(bytes);
+                }
+                let mut value = chain.sign_head().to_vec();
+                value.extend_from_slice(&chain.previous);
+                group_signature = Some(value);
+            }
+        }
+        let signed_at = Instant::now();
         let mut write = self.database.begin_write()?;
         write.set_durability(match self.mode {
             CommitMode::None => Durability::None,
@@ -150,6 +255,10 @@ impl Store {
                     return Err("event origin is already durable".into());
                 }
             }
+            if let Some(signature) = &group_signature {
+                let mut signatures = write.open_table(GROUP_SIGNATURES)?;
+                signatures.insert(last + encoded.len() as u64, signature.as_slice())?;
+            }
             if self.latest {
                 let mut latest = write.open_table(LATEST)?;
                 for (position, (event, (bytes, _))) in (last + 1..).zip(events.iter().zip(&encoded))
@@ -166,7 +275,8 @@ impl Store {
         Ok(Written {
             phases: Phases {
                 encode: encoded_at - started,
-                insert: inserted_at - encoded_at,
+                sign: signed_at - encoded_at,
+                insert: inserted_at - signed_at,
                 commit: inserted_at.elapsed(),
             },
             encoded_bytes: encoded.iter().map(|(event, _)| event.len() as u64).sum(),
