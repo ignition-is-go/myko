@@ -152,7 +152,7 @@ pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]
 pub mod held {
     use std::{
         path::PathBuf,
-        sync::{Arc, Condvar, Mutex},
+        sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
         time::Duration,
     };
 
@@ -193,8 +193,13 @@ pub mod held {
     }
 
     impl Control {
+        /// The disk, also after a test failed while it held the lock.
+        fn lock(&self) -> MutexGuard<'_, Disk> {
+            self.disk.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
         pub fn set(&self, change: impl FnOnce(&mut Disk)) {
-            change(&mut self.disk.lock().unwrap());
+            change(&mut self.lock());
             self.moved.notify_all();
         }
 
@@ -214,7 +219,7 @@ pub mod held {
         }
 
         fn until(&self, what: &str, done: impl Fn(&Disk) -> bool) {
-            let disk = self.disk.lock().unwrap();
+            let disk = self.lock();
             let (_disk, waited) = self
                 .moved
                 .wait_timeout_while(disk, LIMIT, |disk| !done(disk))
@@ -224,20 +229,20 @@ pub mod held {
 
         /// Puts an empty journal in the disk's place, and returns the old one.
         pub fn swap_journal(&self) -> MemoryJournal {
-            std::mem::take(&mut self.disk.lock().unwrap().records)
+            std::mem::take(&mut self.lock().records)
         }
 
         pub fn put_journal(&self, records: MemoryJournal) {
-            self.disk.lock().unwrap().records = records;
+            self.lock().records = records;
         }
 
         /// The id of every row the disk holds a change of, in chain order.
         pub fn ids(&self) -> Vec<String> {
-            super::changed_ids(&self.disk.lock().unwrap().records)
+            super::changed_ids(&self.lock().records)
         }
 
         pub fn committed(&self) -> usize {
-            self.disk.lock().unwrap().committed
+            self.lock().committed
         }
     }
 
@@ -265,7 +270,7 @@ pub mod held {
             &self,
             call: impl FnOnce(&MemoryJournal) -> Result<T, JournalError>,
         ) -> Result<T, JournalError> {
-            let mut disk = self.control.disk.lock().unwrap();
+            let mut disk = self.control.lock();
             match &mut disk.reads_left {
                 None => {}
                 Some(0) => {
@@ -283,11 +288,11 @@ pub mod held {
 
     impl Journal for HeldJournal {
         fn start(&mut self) -> Result<Starts, JournalError> {
-            self.control.disk.lock().unwrap().records.start()
+            self.control.lock().records.start()
         }
 
         fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-            let mut disk = self.control.disk.lock().unwrap();
+            let mut disk = self.control.lock();
             if disk.hold && disk.passes == 0 {
                 disk.holds += 1;
                 self.control.moved.notify_all();
@@ -348,7 +353,7 @@ pub mod held {
             journal,
             options,
             Box::new(move || {
-                reopened.disk.lock().unwrap().latched = false;
+                reopened.lock().latched = false;
                 Ok(HeldJournal {
                     control: Arc::clone(&reopened),
                 })

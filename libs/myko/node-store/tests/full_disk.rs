@@ -18,6 +18,7 @@ mod common;
 use std::{
     io::{BufRead as _, BufReader},
     process::{Child, Command, Stdio},
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -67,8 +68,9 @@ fn child() {
         }
     };
     println!("\nFULL {failure}");
-    // A status does not make the store try. Only its own clock does.
-    while store.status().unwrap().failure.is_some() {
+    // The health is read from memory, so nothing wakes the store here.
+    let health = persister.health();
+    while health.consecutive_errors.load(Ordering::SeqCst) > 0 {
         assert!(started.elapsed() < LIMIT, "the store did not recover");
         std::thread::sleep(Duration::from_millis(10));
     }
