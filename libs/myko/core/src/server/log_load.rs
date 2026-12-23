@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::MykoServerContext;
+use super::{LogId, MykoServerContext};
 use crate::{
     core::item::AnyItem,
     wire::{MEvent, MEventType},
@@ -79,6 +79,12 @@ impl LogLoad {
         }
     }
 
+    /// [`push`](Self::push) a row of a log that numbers its rows.
+    pub fn push_at(&mut self, id: LogId, event: &MEvent) {
+        self.ctx.own_rows.loaded(event, id);
+        self.push(event);
+    }
+
     /// Take one row of the snapshot: the latest event of one item. Only a
     /// SET loads anything.
     pub fn push(&mut self, event: &MEvent) {
@@ -141,12 +147,14 @@ impl LogLoad {
             .is_some_and(|store| store.get_value(&id).is_some())
     }
 
-    fn store(&mut self, entity_type: &str, entries: Vec<Row>) {
+    fn store(&mut self, entity_type: &Arc<str>, entries: Vec<Row>) {
+        let ids = entries.iter().map(|(id, _)| id.clone()).collect();
         self.summary.loaded = self.summary.loaded.saturating_add(entries.len());
         self.ctx
             .registry
             .get_or_create(entity_type)
             .insert_many(entries);
+        self.ctx.own_rows.overwritten(entity_type, ids);
     }
 
     /// Land what is still gathered: the rest of the shared rows, then every

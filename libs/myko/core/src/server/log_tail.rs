@@ -1,0 +1,77 @@
+//! Following a persisted log that this host shares with others.
+
+use super::{LogLoad, MykoServerContext};
+use crate::wire::MEvent;
+
+/// Where a row is in its log. Ids order all rows of the log, those of one
+/// item as the log orders them, and a row written after another was read has
+/// the higher one. They need not be dense.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LogId(pub u64);
+
+/// A committed row of the log.
+#[derive(Clone, Debug)]
+pub struct LogRow {
+    pub id: LogId,
+    pub event: MEvent,
+}
+
+/// One reader of a log that numbers its rows, for a backend whose host reads
+/// its own rows back ([`Persister::tails_own_rows`](super::Persister::tails_own_rows)).
+///
+/// Hosts that read each other's rows end on the log's last row for each item,
+/// whatever order the rows are read in: a row counts only if its id is above
+/// the highest read for its item. Another host's row that counts is applied at
+/// once. This host's own row is in the store already when its write went
+/// well, and is compared with the store otherwise: when another write of the
+/// item overlapped, the write failed, another row was applied since, or the
+/// host did not expect the row.
+///
+/// A host that has read no other host's row applies nothing, so it can stay
+/// on another row than its log's last. A partitioned server never applies its
+/// own rows again.
+///
+/// While it lives, the context tracks the writes whose rows it will read.
+/// Dropping it ends that, so a reader that stops costs no memory.
+pub struct LogTail {
+    ctx: MykoServerContext,
+}
+
+impl LogTail {
+    pub(super) fn new(ctx: &MykoServerContext) -> Self {
+        ctx.own_rows.follow();
+        Self { ctx: ctx.clone() }
+    }
+
+    /// Start loading a snapshot of the log, which [`read`](Self::read) then
+    /// continues from. `oldest_unread` is the lowest id below the snapshot
+    /// that the reader may still hand in, if any: it hands in none below it
+    /// later. A snapshot with such an id also pushes
+    /// the latest row of each item above it that is a delete, so that a row
+    /// committing late does not bring the item back.
+    pub fn load(&mut self, oldest_unread: Option<LogId>) -> LogLoad {
+        self.ctx.own_rows.loading(oldest_unread);
+        LogLoad::new(&self.ctx)
+    }
+
+    /// Take rows read from the log, each once, in the order of their ids. Rows
+    /// that share a transaction id follow each other and are applied together.
+    ///
+    /// `oldest_unread` is the lowest id the reader has passed over and may
+    /// still hand in, when a row can commit after one with a higher id. A
+    /// reader never hands in a row below one it has read unless it named an
+    /// id at or below it here before.
+    ///
+    /// Call it between reads too, with no rows: a row kept back while a write
+    /// of its item ran is applied then.
+    pub fn read(&mut self, rows: &[LogRow], oldest_unread: Option<LogId>) {
+        let rows: Vec<_> = rows.iter().map(|row| (row.id, &row.event)).collect();
+        self.ctx.read_logged(&rows, oldest_unread);
+    }
+}
+
+impl Drop for LogTail {
+    fn drop(&mut self) {
+        self.ctx.own_rows.unfollow();
+    }
+}

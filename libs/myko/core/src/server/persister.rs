@@ -181,7 +181,8 @@ pub enum CheckedPersistError {
     /// Another writer's newer event is in the log. `actual` is the revision
     /// of the item's newest event there, or `None` if it has none.
     Conflict { actual: Option<u64> },
-    /// The log could not be written.
+    /// The log could not be written, or did not answer in time. In the second
+    /// case the rows may still reach the log.
     Failed(PersistError),
 }
 
@@ -277,8 +278,15 @@ pub trait Persister: Send + Sync + 'static {
     }
 
     /// Whether the host later reads back, as logged events, the rows it
-    /// writes here. The host then tracks its own unseen rows so a row written
-    /// out of order by another host cannot leave the two hosts disagreeing.
+    /// writes here. The host then applies its own row again where the log
+    /// orders it after another host's, so that all end on the log's last row.
+    ///
+    /// Such a backend writes every row it accepted, those of one item in the
+    /// order it was given them when the writes did not overlap, and hands each
+    /// back with the `tx` and `created_at` it was given.
+    /// It hands what it reads to a [`LogTail`](super::LogTail), or to
+    /// [`apply_logged_events`](super::MykoServerContext::apply_logged_events)
+    /// if its log has no ids.
     fn tails_own_rows(&self) -> bool {
         false
     }

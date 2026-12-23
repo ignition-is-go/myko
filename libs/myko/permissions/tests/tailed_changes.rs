@@ -21,7 +21,10 @@ use myko::{
     command::{CommandContext, CommandError, CommandHandler},
     item::Eventable,
     request::RequestContext,
-    server::{MykoServerContext, PartitionKey, PartitionSchema, PersistError, Persister},
+    server::{
+        CheckedPersistError, EventRecord, MykoServerContext, PartitionKey, PartitionSchema,
+        PersistError, Persister, RevisionGuard,
+    },
     wire::{MEvent, MEventType},
 };
 use myko_auth::{
@@ -233,6 +236,7 @@ fn from_writer(event: &MEvent, writer: &Host) -> MEvent {
 /// One writer and three phases of its permission events.
 struct Phases {
     writer: Host,
+    bootstrap: Vec<MEvent>,
     setup: Vec<MEvent>,
     revoke: Vec<MEvent>,
     delete_role: Vec<MEvent>,
@@ -259,7 +263,7 @@ fn writer_phases() -> TestResult<Phases> {
     )?;
     assert!(writer.permissions.import_from(&seed)?);
     // The imported bootstrap is its own change, not part of the setup change.
-    let _bootstrap = capture.take();
+    let bootstrap = capture.take();
     apply(
         &writer,
         vec![
@@ -289,6 +293,7 @@ fn writer_phases() -> TestResult<Phases> {
     let delete_role = capture.take();
     Ok(Phases {
         writer,
+        bootstrap,
         setup,
         revoke,
         delete_role,
@@ -384,6 +389,7 @@ fn a_tailing_host_applies_a_role_deletion_without_an_invalid_policy() -> TestRes
         setup,
         revoke,
         delete_role,
+        ..
     } = writer_phases()?;
     for partitioned in [false, true] {
         let builder = MykoServer::builder();
@@ -429,6 +435,79 @@ fn a_tailing_host_applies_a_role_deletion_without_an_invalid_policy() -> TestRes
                 .all(|b| b.role_id.as_ref() != "viewer")
         );
     }
+    Ok(())
+}
+
+type WhileTheEditWaits = Box<dyn Fn() + Send + Sync>;
+
+/// A log that refuses a checked edit after something else happened.
+#[derive(Default)]
+struct Refusing(Mutex<Option<WhileTheEditWaits>>);
+impl Persister for Refusing {
+    fn persist(&self, _: MEvent) -> Result<(), PersistError> {
+        Ok(())
+    }
+    fn tails_own_rows(&self) -> bool {
+        true
+    }
+    fn persist_checked(
+        &self,
+        _: Vec<EventRecord>,
+        _: &RevisionGuard,
+    ) -> Result<(), CheckedPersistError> {
+        let meanwhile = self.0.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        Err(CheckedPersistError::Conflict { actual: None })
+    }
+}
+
+/// Another host deletes a role while this host's edit of the role's binding
+/// waits for the log, which then refuses the edit.
+#[test]
+fn a_role_deletion_that_meets_a_refused_edit_never_leaves_the_policy_invalid() -> TestResult {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let phases = writer_phases()?;
+    let from_the_log = |events: &[MEvent]| -> Vec<MEvent> {
+        events
+            .iter()
+            .map(|event| from_writer(event, &phases.writer))
+            .collect()
+    };
+    let log = Arc::new(Refusing::default());
+    let reader = host(
+        MykoServer::builder()
+            .with_default_persister(log.clone())
+            .build(),
+    )?;
+    for change in [&phases.bootstrap, &phases.setup, &phases.revoke] {
+        reader.context.apply_logged_events(&from_the_log(change));
+    }
+    let watch = watch_policy(&reader);
+    let deletion = from_the_log(&phases.delete_role);
+    let context = reader.context.clone();
+    *log.0.lock().unwrap() = Some(Box::new(move || {
+        std::thread::scope(|scope| {
+            scope.spawn(|| context.apply_logged_events(&deletion));
+        });
+    }));
+    let edit = PermissionChange::DeleteRoleBinding(binding_id("viewer", "bob").into());
+    assert!(apply(&reader, vec![edit]).is_err());
+    assert!(log.0.lock().unwrap().is_none(), "the edit reached the log");
+
+    assert_eq!(*watch.invalid.lock().unwrap(), Vec::<String>::new());
+    let policy = reader.permissions.snapshot()?.ok_or("policy missing")?;
+    let document = &policy.document;
+    assert!(document.roles.iter().all(|r| r.id.as_ref() != "viewer"));
+    assert!(
+        document
+            .bindings
+            .iter()
+            .all(|b| b.role_id.as_ref() != "viewer")
+    );
     Ok(())
 }
 
@@ -549,6 +628,7 @@ fn a_role_deleted_through_the_log_never_leaves_the_policy_invalid() -> TestResul
         setup,
         revoke,
         delete_role,
+        ..
     } = writer_phases()?;
     let config = PostgresConfig {
         url: url.clone(),

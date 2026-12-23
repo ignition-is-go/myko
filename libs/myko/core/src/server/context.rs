@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 use super::{
     HandlerRegistry, RelationshipManager, WriteAuthority, WriterScope,
+    log_tail::LogId,
+    own_rows::{self, OwnRows, OwnWrite, Writer},
     partition::{
         PartitionError, PartitionKey, PartitionSchema, Partitions, QueryPlacement,
         SubscriptionWatch,
@@ -296,18 +298,11 @@ enum CheckedWrite {
     Refused(Option<u64>),
 }
 
-/// Rows this host wrote that its tail has not yet read back, per item.
-///
-/// `crossed` is set when another host's row for the item was applied while
-/// some of these were unread: the log puts that row before this host's, so
-/// this host's must be applied again at its log position.
-#[derive(Default)]
-struct UnseenOwn {
-    count: u32,
-    crossed: bool,
+fn finish(own_write: Option<OwnWrite>) {
+    if let Some(own_write) = own_write {
+        own_write.done();
+    }
 }
-
-type UnseenOwnRows = Mutex<HashMap<(Arc<str>, Arc<str>), UnseenOwn>>;
 
 /// Weak-ref report cache entry. The cell stays alive as long as someone is
 /// subscribed to it. When all subscribers drop, the weak ref fails to upgrade
@@ -485,8 +480,8 @@ pub struct MykoServerContext {
     partitions: Option<PartitionsHandle>,
     /// Set on the context of one partition.
     home: Option<Arc<PartitionHome>>,
-    /// Own rows written to a log this host tails and not yet read back.
-    unseen_own: Arc<UnseenOwnRows>,
+    /// This host's writes to a log it tails, until the tail reads them back.
+    pub(super) own_rows: Arc<OwnRows>,
 }
 
 /// How a context names the server's partitions. The root context the
@@ -569,7 +564,7 @@ impl MykoServerContext {
             causal_counters,
             partitions: None,
             home: None,
-            unseen_own: Arc::default(),
+            own_rows: Arc::default(),
         }
     }
 
@@ -1724,6 +1719,9 @@ impl MykoServerContext {
 
         crate::server::entity_set_stats::record_del(entity_type);
 
+        let mut own_write = existing
+            .as_ref()
+            .and_then(|item| self.start_own_write(item.as_ref(), origin));
         // Reduce: remove from store
         self.registry.get_or_create(entity_type).remove(&id_arc);
 
@@ -1733,7 +1731,13 @@ impl MykoServerContext {
         // Persist: produce unless this origin must not (e.g. a peer tombstone).
         if origin.should_produce() {
             if let Some(item) = &existing {
-                self.produce_del_dyn(item)?;
+                self.produce_own_dyn(
+                    item,
+                    MEventType::DEL,
+                    || MEvent::del_from_any(item, &self.host_id_str),
+                    own_write.as_mut(),
+                )?;
+                finish(own_write);
             } else {
                 tracing::warn!(
                     "del_by_id could not persist DEL without full entity: {}:{}",
@@ -2628,112 +2632,57 @@ impl MykoServerContext {
 
     /// Start loading a snapshot of a persisted log: the latest event of each
     /// item, as a backend reads it. Every row lands where this server keeps
-    /// it; see [`LogLoad`](super::LogLoad).
+    /// it; see [`LogLoad`](super::LogLoad). A backend that goes on to read the
+    /// log uses [`LogTail::load`](super::LogTail::load).
     #[must_use]
     pub fn load_log(&self) -> super::LogLoad {
         super::LogLoad::new(self)
     }
 
-    /// Apply one event as a backend tails the log.
-    ///
-    /// An event another host wrote is applied. An event this host wrote is
-    /// already held, and is applied again only when another host's row for
-    /// the same item was applied in between: the log orders that row first,
-    /// so every host must end on this host's.
-    pub fn apply_logged(&self, event: &MEvent) {
-        let own = event.source_id.as_deref() == Some(self.host_id_str.as_ref());
-        if own && self.partitions().is_some() {
-            return;
-        }
-        let Some(id) = event.item.get("id").and_then(|id| id.as_str()) else {
-            if !own {
-                self.apply_foreign_logged(event);
-            }
-            return;
-        };
-        let key = (event.item_type.clone(), Arc::<str>::from(id));
-        if own {
-            if self.read_back_own(&key) {
-                self.reapply_own_logged(event);
-            }
-            return;
-        }
-        if let Some(unseen) = self
-            .unseen_own
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(&key)
-        {
-            unseen.crossed = true;
-        }
-        self.apply_foreign_logged(event);
+    /// Start following a persisted log this host shares with others. See
+    /// [`LogTail`](super::LogTail).
+    #[must_use]
+    pub fn log_tail(&self) -> super::LogTail {
+        super::LogTail::new(self)
     }
 
-    /// Note that this host's own row for `key` was read back, and say whether
-    /// another host's row crossed it.
-    fn read_back_own(&self, key: &(Arc<str>, Arc<str>)) -> bool {
-        let mut unseen = self
-            .unseen_own
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = unseen.get_mut(key) else {
+    /// Apply one event as a backend tails the log. See
+    /// [`apply_logged_events`](Self::apply_logged_events).
+    pub fn apply_logged(&self, event: &MEvent) {
+        self.apply_logged_events(std::slice::from_ref(event));
+    }
+
+    fn wrote(&self, event: &MEvent) -> bool {
+        event.source_id.as_deref() == Some(self.host_id_str.as_ref())
+    }
+
+    /// Whether this host applies again the rows of `entity_type` it wrote. A
+    /// partitioned server never does.
+    fn reads_back(&self, entity_type: &str) -> bool {
+        self.partitions.is_none()
+            && self
+                .persisters
+                .resolve(entity_type)
+                .is_some_and(|backend| backend.tails_own_rows())
+    }
+
+    /// Start a write of `item` whose row a reader of the log will read back,
+    /// if one will.
+    fn start_own_write(&self, item: &dyn AnyItem, origin: Origin) -> Option<OwnWrite> {
+        (origin.should_persist() && self.reads_back(item.entity_type()))
+            .then(|| self.own_rows.write(item.entity_type(), item.id()))
+            .flatten()
+    }
+
+    fn holds_logged(&self, event: &MEvent) -> bool {
+        let Some(item) = self.parse_logged(event) else {
             return false;
         };
-        entry.count = entry.count.saturating_sub(1);
-        let crossed = entry.crossed;
-        if entry.count == 0 {
-            unseen.remove(key);
+        match (self.canonical_item(item.as_ref()), event.change_type) {
+            (Some(held), MEventType::SET) => held.to_value() == item.to_value(),
+            (held, MEventType::DEL) => held.is_none(),
+            (None, MEventType::SET) => false,
         }
-        crossed
-    }
-
-    fn note_unseen_own(
-        &self,
-        backend: &Arc<dyn crate::server::Persister>,
-        record: &super::EventRecord,
-    ) {
-        if !backend.tails_own_rows() {
-            return;
-        }
-        let Some(id) = record.event.item.get("id").and_then(|id| id.as_str()) else {
-            return;
-        };
-        let mut unseen = self
-            .unseen_own
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = unseen
-            .entry((record.event.item_type.clone(), Arc::from(id)))
-            .or_default();
-        entry.count = entry.count.saturating_add(1);
-        drop(unseen);
-    }
-
-    /// Apply this host's own row again at its log position, unless the item
-    /// already holds it. Sagas saw the row when it was written.
-    fn reapply_own_logged(&self, event: &MEvent) {
-        let current = self.parse_logged(event).map(|item| {
-            let held = self.canonical_item(item.as_ref());
-            (item, held)
-        });
-        let unchanged = match (&current, event.change_type) {
-            (Some((item, Some(held))), MEventType::SET) => held.to_value() == item.to_value(),
-            (Some((_, None)), MEventType::DEL) => true,
-            _ => false,
-        };
-        if !unchanged {
-            self.apply_logged_item(event, false);
-        }
-    }
-
-    fn apply_foreign_logged(&self, event: &MEvent) {
-        if self.partitions().is_some() {
-            if let Err(error) = self.replay([event.clone()]) {
-                tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
-            }
-            return;
-        }
-        self.apply_logged_item(event, true);
     }
 
     fn apply_logged_item(&self, event: &MEvent, to_sagas: bool) {
@@ -2786,43 +2735,112 @@ impl MykoServerContext {
         }
     }
 
-    /// Apply events another host wrote, as a backend tails the log, in log
-    /// order. A run of consecutive events sharing a transaction id is one
-    /// change by its writer, so it is applied together: observers see the
-    /// state before the run or after it, never between its rows. A role
-    /// deleted together with its bindings never leaves a policy that refers to
-    /// a role that is gone.
+    /// Apply events as a backend tails a log that gives its rows no ids, in
+    /// log order. A backend whose log numbers its rows uses
+    /// [`LogTail`](super::LogTail), which also takes rows that commit late.
+    ///
+    /// Hosts end on the log's last row for each item, as
+    /// [`LogTail`](super::LogTail) tells. A run of consecutive
+    /// events sharing a transaction id is one change by its writer, so it is
+    /// applied together: observers see the state before the run or after it,
+    /// never between its rows.
     pub fn apply_logged_events(&self, events: &[MEvent]) {
-        let mut rest = events;
-        while let Some(first) = rest.first() {
-            let run = rest.iter().take_while(|event| event.tx == first.tx).count();
-            let (group, tail) = rest.split_at(run);
-            self.apply_logged_group(group);
+        self.own_rows.follow_for_good();
+        let first = self.own_rows.number(events.len());
+        let rows: Vec<_> = (first..).map(LogId).zip(events).collect();
+        self.read_logged(&rows, None);
+    }
+
+    /// Take rows a reader of the log read: each change whole, then what was
+    /// kept and can be applied now.
+    pub(super) fn read_logged(&self, rows: &[(LogId, &MEvent)], oldest_unread: Option<LogId>) {
+        self.own_rows.expect(oldest_unread);
+        self.apply_kept();
+        let mut rest = rows;
+        while let Some((_, first)) = rest.first() {
+            let run = rest
+                .iter()
+                .take_while(|(_, event)| event.tx == first.tx)
+                .count();
+            let (change, tail) = rest.split_at(run);
+            self.read_logged_change(change);
+            self.apply_kept();
             rest = tail;
+        }
+        self.own_rows.pass(oldest_unread);
+    }
+
+    fn apply_kept(&self) {
+        while let Some(batch) = self.own_rows.take_kept() {
+            // Sagas saw these rows when they were read, or written here.
+            self.store_logged(batch, false);
         }
     }
 
-    fn apply_logged_group(&self, group: &[MEvent]) {
-        let own = self.host_id.to_string();
-        let foreign: Vec<&MEvent> = group
+    fn read_logged_change(&self, change: &[(LogId, &MEvent)]) {
+        let batch = self.own_rows.read(change.iter().filter_map(|(id, event)| {
+            let writer = if !self.wrote(event) {
+                Writer::AnotherHost
+            } else if self.reads_back(&event.item_type) {
+                Writer::ThisHost
+            } else {
+                return None;
+            };
+            Some((*id, *event, writer))
+        }));
+        self.store_logged(batch, true);
+    }
+
+    /// Put in the store the rows of `batch` it does not hold, if another host
+    /// writes the log.
+    fn store_logged(&self, batch: own_rows::Batch<'_>, to_sagas: bool) {
+        if batch.rows.is_empty() {
+            return;
+        }
+        let held: Vec<bool> = batch
+            .rows
             .iter()
-            .filter(|event| event.source_id.as_deref() != Some(own.as_str()))
+            .map(|due| due.check && self.holds_logged(&due.event))
             .collect();
+        if batch.shared {
+            let missing = batch.rows.iter().zip(&held).filter(|(_, held)| !**held);
+            self.apply_logged_rows(missing.map(|(due, _)| &*due.event).collect(), to_sagas);
+        }
+        let shared = batch.shared;
+        self.own_rows.stored(
+            batch
+                .rows
+                .into_iter()
+                .zip(held)
+                .map(|(due, held)| (due, held || shared)),
+        );
+    }
+
+    /// Apply logged rows of one change together.
+    fn apply_logged_rows(&self, due: Vec<&MEvent>, to_sagas: bool) {
+        // Sagas saw this host's own row when it was written.
+        let to_sagas = |event: &MEvent| to_sagas && !self.wrote(event);
         // Rows a partition holds go through its replay, which applies one
         // event at a time; only rows kept in the root's own store batch.
-        let batchable = foreign.len() > 1
-            && foreign
+        let batchable = due.len() > 1
+            && due
                 .iter()
                 .all(|event| !self.places(&event.item_type) && self.parse_logged(event).is_some());
         if !batchable {
-            for event in foreign {
-                self.apply_logged(event);
+            for event in due {
+                if self.partitions().is_some() {
+                    if let Err(error) = self.replay([event.clone()]) {
+                        tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
+                    }
+                } else {
+                    self.apply_logged_item(event, to_sagas(event));
+                }
             }
             return;
         }
         // One batch may name a row once: the last event on it is its state.
-        let mut latest: Vec<(Arc<dyn AnyItem>, &MEvent)> = Vec::with_capacity(foreign.len());
-        for event in foreign {
+        let mut latest: Vec<(Arc<dyn AnyItem>, &MEvent)> = Vec::with_capacity(due.len());
+        for event in due {
             let Some(item) = self.parse_logged(event) else {
                 continue;
             };
@@ -2845,7 +2863,9 @@ impl MykoServerContext {
             return;
         }
         for (_, event) in latest {
-            if let Some(sink) = self.matching_event_sink(&event.item_type, event.change_type) {
+            if to_sagas(event)
+                && let Some(sink) = self.matching_event_sink(&event.item_type, event.change_type)
+            {
                 self.send_record_to_saga(sink, self.event_record(event.clone()));
             }
         }
@@ -3016,7 +3036,7 @@ impl MykoServerContext {
         }
         if origin.should_persist() {
             for item in items {
-                self.persist_mutation(item, change, before(item).as_ref())?;
+                self.persist_mutation(item, change, before(item).as_ref(), None)?;
             }
         }
         Ok(match origin {
@@ -3416,6 +3436,7 @@ impl MykoServerContext {
                 .map_err(|error| Self::graph_error(item.as_ref(), error))?;
         }
 
+        let own_write = self.start_own_write(item.as_ref(), origin);
         hyphae::batch(|| -> Result<(), PersistError> {
             self.reduce_one(&item, change);
             if let Some(graph) = coordinated_graph {
@@ -3425,7 +3446,7 @@ impl MykoServerContext {
                     .map_err(|error| Self::graph_error(item.as_ref(), error))?;
             }
             let persist_result = if origin.should_persist() {
-                self.persist_mutation(&item, change, old.as_ref())
+                self.persist_mutation(&item, change, old.as_ref(), own_write)
             } else {
                 if !matches!(origin, Origin::Admitted) {
                     self.remember_partition_row(&item, change);
@@ -3574,6 +3595,12 @@ impl MykoServerContext {
                     .collect()
             });
 
+        let writes: Vec<_> = by_type
+            .values()
+            .flatten()
+            .map(|item| (item, self.start_own_write(item.as_ref(), origin)))
+            .collect();
+
         // Reduce: one store diff per type, across all groups, before any cascade
         // (so the store is fully settled — load-bearing for transitive cascade).
         //
@@ -3619,28 +3646,27 @@ impl MykoServerContext {
             // Canonical state is now locally visible inside the closed batch.
             // Keep projection and durability enqueue ahead of reactive drain.
             let mutation_result = (|| -> Result<(), PersistError> {
-                for group in by_type.values() {
-                    for item in group {
-                        if let Some(graph) = coordinated_graph {
-                            let old = old_by_key
+                for (item, own_write) in writes {
+                    if let Some(graph) = coordinated_graph {
+                        let old = old_by_key
+                            .get(&(item.entity_type(), item.id()))
+                            .and_then(Option::as_deref);
+                        let new = (change == MEventType::SET).then_some(item.as_ref());
+                        graph
+                            .apply(old, new)
+                            .map_err(|error| Self::graph_error(item.as_ref(), error))?;
+                    }
+                    if origin.should_persist() {
+                        self.persist_mutation(
+                            item,
+                            change,
+                            old_by_key
                                 .get(&(item.entity_type(), item.id()))
-                                .and_then(Option::as_deref);
-                            let new = (change == MEventType::SET).then_some(item.as_ref());
-                            graph
-                                .apply(old, new)
-                                .map_err(|error| Self::graph_error(item.as_ref(), error))?;
-                        }
-                        if origin.should_persist() {
-                            self.persist_mutation(
-                                item,
-                                change,
-                                old_by_key
-                                    .get(&(item.entity_type(), item.id()))
-                                    .and_then(Option::as_ref),
-                            )?;
-                        } else if !matches!(origin, Origin::Admitted) {
-                            self.remember_partition_row(item, change);
-                        }
+                                .and_then(Option::as_ref),
+                            own_write,
+                        )?;
+                    } else if !matches!(origin, Origin::Admitted) {
+                        self.remember_partition_row(item, change);
                     }
                 }
                 Ok(())
@@ -3786,10 +3812,18 @@ impl MykoServerContext {
                 .push(item.clone());
         }
 
+        let writes_of = |items: &[Arc<dyn AnyItem>]| -> Vec<_> {
+            items
+                .iter()
+                .map(|item| (item.clone(), self.start_own_write(item.as_ref(), origin)))
+                .collect()
+        };
+        let (mut delete_writes, mut upsert_writes) =
+            (writes_of(&effective_deletes), writes_of(upserts));
         let prepersisted = if origin.should_persist()
             && let Some(guard) = self.take_checked_guard()
         {
-            self.persist_replace_checked(&effective_deletes, upserts, &guard)?;
+            self.persist_replace_checked(&mut delete_writes, &mut upsert_writes, &guard)?;
             true
         } else {
             false
@@ -3838,7 +3872,7 @@ impl MykoServerContext {
                 store.apply_batch(changes);
             }
 
-            for item in &effective_deletes {
+            for (item, own_write) in &mut delete_writes {
                 if let Some(graph) = coordinated_graph {
                     let old = old_by_key
                         .get(&(item.entity_type(), item.id()))
@@ -3847,6 +3881,7 @@ impl MykoServerContext {
                         .apply(old, None)
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
+                let own_write = own_write.take();
                 if origin.should_persist() && !prepersisted {
                     self.persist_mutation(
                         item,
@@ -3854,10 +3889,13 @@ impl MykoServerContext {
                         old_by_key
                             .get(&(item.entity_type(), item.id()))
                             .and_then(Option::as_ref),
+                        own_write,
                     )?;
+                } else {
+                    finish(own_write);
                 }
             }
-            for item in upserts {
+            for (item, own_write) in &mut upsert_writes {
                 if let Some(graph) = coordinated_graph {
                     let old = old_by_key
                         .get(&(item.entity_type(), item.id()))
@@ -3866,6 +3904,7 @@ impl MykoServerContext {
                         .apply(old, Some(item.as_ref()))
                         .map_err(|error| Self::graph_error(item.as_ref(), error))?;
                 }
+                let own_write = own_write.take();
                 if origin.should_persist() && !prepersisted {
                     self.persist_mutation(
                         item,
@@ -3873,7 +3912,10 @@ impl MykoServerContext {
                         old_by_key
                             .get(&(item.entity_type(), item.id()))
                             .and_then(Option::as_ref),
+                        own_write,
                     )?;
+                } else {
+                    finish(own_write);
                 }
             }
             if !graph_watch_changes.is_empty()
@@ -4019,24 +4061,34 @@ impl MykoServerContext {
         &self,
         item: &Arc<dyn AnyItem>,
         change: MEventType,
-        build: impl Fn() -> MEvent,
+        build: impl FnOnce() -> MEvent,
     ) -> Result<(), PersistError> {
-        match (
-            self.persisters.resolve(item.entity_type()),
-            self.matching_event_sink(item.entity_type(), change),
-        ) {
-            (None, None) => {}
-            (Some(persister), None) => {
-                self.persist_record(persister, &self.event_record(build()))?;
+        self.produce_own_dyn(item, change, build, None)
+    }
+
+    /// [`produce_dyn`](Self::produce_dyn) for a write a reader of the log will
+    /// read back.
+    fn produce_own_dyn(
+        &self,
+        item: &Arc<dyn AnyItem>,
+        change: MEventType,
+        build: impl FnOnce() -> MEvent,
+        own_write: Option<&mut OwnWrite>,
+    ) -> Result<(), PersistError> {
+        let persister = self.persisters.resolve(item.entity_type());
+        let sink = self.matching_event_sink(item.entity_type(), change);
+        if persister.is_none() && sink.is_none() {
+            return Ok(());
+        }
+        let record = self.event_record(build());
+        if let Some(persister) = persister {
+            if let Some(own_write) = own_write {
+                own_write.sending(&record.event);
             }
-            (None, Some(sink)) => {
-                self.send_record_to_saga(sink, self.event_record(build()));
-            }
-            (Some(persister), Some(sink)) => {
-                let record = self.event_record(build());
-                self.persist_record(persister, &record)?;
-                self.send_record_to_saga(sink, record);
-            }
+            self.persist_record(persister, &record)?;
+        }
+        if let Some(sink) = sink {
+            self.send_record_to_saga(sink, record);
         }
         Ok(())
     }
@@ -4104,16 +4156,17 @@ impl MykoServerContext {
         record: &super::EventRecord,
     ) -> Result<(), PersistError> {
         backend.persist_record(record.clone())?;
-        self.note_unseen_own(&backend, record);
         self.registry.transactions.recorded(record, backend);
         Ok(())
     }
 
+    /// Log a change the store already holds, which ends `own_write`.
     fn persist_mutation(
         &self,
         item: &Arc<dyn AnyItem>,
         change: MEventType,
         old: Option<&Arc<dyn AnyItem>>,
+        mut own_write: Option<OwnWrite>,
     ) -> Result<(), PersistError> {
         let Some(backend) = self.persisters.resolve(item.entity_type()) else {
             self.remember_partition_row(item, change);
@@ -4141,8 +4194,11 @@ impl MykoServerContext {
                 after,
             ))
         });
+        if let Some(own_write) = &mut own_write {
+            own_write.sending(&record.event);
+        }
         backend.persist_record_with_preview(record.clone(), preview)?;
-        self.note_unseen_own(&backend, &record);
+        finish(own_write);
         self.registry.transactions.recorded(&record, backend);
         self.remember_partition_row(item, change);
         Ok(())
@@ -4156,18 +4212,18 @@ impl MykoServerContext {
     /// after, as an ordinary write: no single log could check them.
     fn persist_replace_checked(
         &self,
-        deletes: &[Arc<dyn AnyItem>],
-        upserts: &[Arc<dyn AnyItem>],
+        deletes: &mut [(Arc<dyn AnyItem>, Option<OwnWrite>)],
+        upserts: &mut [(Arc<dyn AnyItem>, Option<OwnWrite>)],
         guard: &RevisionGuard,
     ) -> Result<(), PersistError> {
         let guarded = self.persisters.resolve(&guard.entity_type);
         let mut checked = Vec::new();
         let mut ordinary = Vec::new();
         let rows = deletes
-            .iter()
-            .map(|item| (item, MEventType::DEL))
-            .chain(upserts.iter().map(|item| (item, MEventType::SET)));
-        for (item, change) in rows {
+            .iter_mut()
+            .map(|write| (write, MEventType::DEL))
+            .chain(upserts.iter_mut().map(|write| (write, MEventType::SET)));
+        for ((item, own_write), change) in rows {
             let Some(backend) = self.persisters.resolve(item.entity_type()) else {
                 continue;
             };
@@ -4178,6 +4234,9 @@ impl MykoServerContext {
                 MEventType::DEL => MEvent::del_from_any(item, &self.host_id_str),
             };
             let record = self.event_record(event);
+            if let Some(own_write) = own_write {
+                own_write.sending(&record.event);
+            }
             if guarded
                 .as_ref()
                 .is_some_and(|guarded| Arc::ptr_eq(guarded, &backend))
@@ -4211,7 +4270,6 @@ impl MykoServerContext {
             {
                 backend.persist_record(record.clone())?;
             }
-            self.note_unseen_own(&backend, &record);
             self.registry.transactions.recorded(&record, backend);
         }
         Ok(())
