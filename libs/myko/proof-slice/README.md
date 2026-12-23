@@ -62,7 +62,7 @@ Each signed value has one byte form. It starts with its kind as text, such as `m
 
 Bytes off the wire become an `Unverified`. Only `Unverified::verify`, with the chain's key, gives a `Verified`. A node's own write passes through `verify` too. `Verified::placed` splits it into a `Durable`, which has a number in its chain, and a `Transient`. A journal `Record` holds a `Durable` and nothing else, so nothing unverified and nothing transient can be stored. A `compile_fail` doc test on `Record` shows that a `Record` cannot be built from a `Delivery` (read from code). `Unsigned::signed` checks the signature it attaches.
 
-A journal that stores bytes writes `Durable::stored_bytes` and reads them back with `myko_entry::stored::read_own_committed`, which does not check the signature again. It is for a journal reading back its own committed bytes and for no other bytes. A node trusts its own disk, which also holds its key.
+A journal that stores bytes writes `Durable::stored_bytes`, which is the delivery's own encoding and holds no key. It reads them back with `myko_entry::stored::read_own_committed(expected, bytes)`, which does not check the signature again. It returns a `Durable` only when the header in the bytes has the entry id `expected` and the content, when present, matches the header's hash (read from code). The entry id covers the whole signed header and its signature, so those bytes are the entry the journal verified. Other bytes are refused as `StoredRefused::NotThisEntry`, which for a journal means disk damage. The caller guarantees only that `expected` is an id the journal committed after verification.
 
 A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refused the content still gets the header, so its chain continues.
 
@@ -213,7 +213,7 @@ Read from the code of `archive/federation-prior-art`.
 
 ## The rules and the tests that hold them
 
-Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entries is listed here with one test that fails when the rule is broken. A rule was broken by changing its code in a scratch copy, and the full test suite of the four crates was run. 86 of the 87 rows failed their named test (measured). Bad bytes in these tests are made the way an attacker makes them, by encoding a valid value and editing its bytes, or by signing edited bytes with the writer's key.
+Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entries is listed here with one test that fails when the rule is broken. A rule was broken by changing its code in a scratch copy, and the full test suite of the four crates was run. Before this round 85 of rows 1 to 87 failed their named test alone (measured). Row 28 did not, because it is redundant with the strict signature check (see below). Row 77 did not, because no test tried a listed node id signed by another key. `a_writer_on_the_list_signed_by_another_key_is_refused` now covers row 77 and fails when the key filter is removed (measured). Rows 88 and 89 were broken and their test failed (measured). Row 90 is a round trip, not a refusal, and was not broken separately. So 88 of the 90 rows fail their named test alone: all but row 28 and row 90 (measured). Bad bytes in these tests are made the way an attacker makes them, by encoding a valid value and editing its bytes, or by signing edited bytes with the writer's key.
 
 | # | Crate | Rule | Test that fails when it is broken | Broken and seen to fail |
 | --- | --- | --- | --- | --- |
@@ -293,7 +293,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 74 | myko-node | A receipt names the root's owner | `a_receipt_for_another_owner_is_refused` (`tests/rules.rs`) | yes |
 | 75 | myko-node | A change is made for the owner | `a_change_for_another_principal_is_not_judged_as_designation` (`tests/rules.rs`) | yes |
 | 76 | myko-node | A designation under a later list is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
-| 77 | myko-node | A writer is on the list under its key | `a_writer_off_the_owners_list_is_refused` (`tests/rules.rs`) | yes |
+| 77 | myko-node | A writer is on the list under its key | `a_writer_on_the_list_signed_by_another_key_is_refused` (`tests/rules.rs`) | yes |
 | 78 | myko-node | A decision under a later list is not judged | `a_decision_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
 | 79 | myko-node | A strict change proves a majority | `minority_strict_write` (`tests/cases`) | yes |
 | 80 | myko-node | A delivery already held is a duplicate | `an_entry_after_a_quarantined_one_waits_for_it` (`tests/rules.rs`) | yes |
@@ -304,6 +304,9 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 85 | myko-node | A copy behind a receipt reads Behind | `relay_hiding_newest_entries` (`tests/cases`) | yes |
 | 86 | myko-node | Heads compare by entry id | `a_rolled_back_node_can_learn_it_is_behind_and_forks_if_it_writes` (`tests/mechanics.rs`) | yes |
 | 87 | myko-node | A signer names one entry at one number | `a_receipt_on_a_forked_chain_repeats_the_head_named_before` (`tests/rules.rs`) | yes |
+| 88 | myko-entry | Stored bytes read back only under their entry id | `stored_bytes_are_read_back_only_as_the_entry_with_their_id` (entry `tests/format.rs`) | yes |
+| 89 | myko-entry | Stored content matches the header hash | `stored_bytes_are_read_back_only_as_the_entry_with_their_id` (entry `tests/format.rs`) | yes |
+| 90 | myko-entry | Stored bytes round trip, full and withheld | `a_journal_reads_back_what_it_stored` (entry `tests/format.rs`) | no, a round trip |
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 

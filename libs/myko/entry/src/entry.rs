@@ -200,7 +200,6 @@ pub enum Placed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Durable {
     delivery: Delivery,
-    key: PublicKey,
     number: Sequence,
 }
 
@@ -236,12 +235,10 @@ impl Verified {
         match delivery.header().fields().place {
             Place::First { .. } => Placed::Durable(Durable {
                 delivery,
-                key,
                 number: Sequence::FIRST,
             }),
             Place::Next(link) => Placed::Durable(Durable {
                 delivery,
-                key,
                 number: link.number(),
             }),
             Place::Transient {
@@ -267,13 +264,6 @@ impl Durable {
         self.delivery.header()
     }
 
-    /// The key the signature was checked against. A journal that stores the
-    /// delivery as bytes stores this beside it, and verifies again on read.
-    #[must_use]
-    pub const fn key(&self) -> PublicKey {
-        self.key
-    }
-
     #[must_use]
     pub const fn number(&self) -> Sequence {
         self.number
@@ -281,49 +271,62 @@ impl Durable {
 }
 
 impl Durable {
-    /// The bytes a journal stores for this delivery and its key. Read them
-    /// back only with [`crate::stored::read_own_committed`].
+    /// The bytes a journal stores for this delivery: the delivery's own
+    /// encoding and nothing beside it. Read them back only with
+    /// [`crate::stored::read_own_committed`], under the entry id.
     #[must_use]
     pub fn stored_bytes(&self) -> Vec<u8> {
-        let mut writer = Writer::new(STORED);
-        writer
-            .text(&self.key.to_string())
-            .bytes(&self.delivery.encode());
-        writer.finish()
+        self.delivery.encode()
     }
 }
 
-const STORED: &str = "myko/stored-delivery/1";
-
 /// Reading back what a journal itself committed.
 pub mod stored {
-    use super::{Durable, Placed, STORED, Unverified, Verified};
-    use crate::{
-        bytes::{Malformed, Reader},
-        key::PublicKey,
-    };
+    use super::{Delivery, Durable, Unverified};
+    use crate::{bytes::Malformed, id::EntryId};
+
+    /// Why stored bytes were not read back.
+    #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+    pub enum StoredRefused {
+        #[error("the stored bytes are not a delivery: {0}")]
+        Malformed(#[from] Malformed),
+        /// The bytes are a delivery, but not the entry with the id they were
+        /// stored under, or its content does not match its header. For a
+        /// journal this means its disk was damaged.
+        #[error("the stored bytes are not the entry with this id")]
+        NotThisEntry,
+        #[error("a journal stores no transient entry")]
+        Transient,
+    }
 
     /// Rebuilds a [`Durable`] from [`Durable::stored_bytes`] without checking
     /// the signature again.
     ///
-    /// For `Journal` implementations reading back their own committed bytes;
-    /// never for bytes from anywhere else. A node trusts its own disk, which
-    /// also holds its key. Bytes from a peer go through
-    /// [`Unverified::verify`].
+    /// For `Journal` implementations reading back their own committed bytes.
+    /// The caller guarantees only that `expected` is an id this journal
+    /// committed after verifying the entry. The id is a hash over the whole
+    /// signed header, signature included, so bytes whose header hashes to
+    /// `expected` and whose content matches that header are the entry that
+    /// was verified. Bytes from a peer go through [`Unverified::verify`].
     ///
     /// # Errors
     ///
-    /// Refuses bytes that are not a stored delivery in its one form, and a
-    /// transient delivery, which a journal never stores.
-    pub fn read_own_committed(bytes: &[u8]) -> Result<Durable, Malformed> {
-        let mut reader = Reader::new(bytes, STORED)?;
-        let key = PublicKey::parse(reader.text("the stored key")?)?;
-        let Unverified(delivery) = Unverified::decode(reader.bytes("the stored delivery")?)?;
-        reader.finish()?;
-        match (Verified { delivery, key }).placed() {
-            Placed::Durable(durable) => Ok(durable),
-            Placed::Transient(_) => Err(Malformed::Invalid("a journal stores no transient entry")),
+    /// Refuses bytes that are not a delivery in its one form, bytes that are
+    /// not the entry with id `expected` ([`StoredRefused::NotThisEntry`]),
+    /// and a transient delivery, which a journal never stores.
+    pub fn read_own_committed(expected: &EntryId, bytes: &[u8]) -> Result<Durable, StoredRefused> {
+        let Unverified(delivery) = Unverified::decode(bytes)?;
+        let header = delivery.header();
+        if header.id() != *expected {
+            return Err(StoredRefused::NotThisEntry);
         }
+        if let Delivery::Full(entry) = &delivery
+            && entry.content.hash() != header.fields().content
+        {
+            return Err(StoredRefused::NotThisEntry);
+        }
+        let number = header.number().ok_or(StoredRefused::Transient)?;
+        Ok(Durable { delivery, number })
     }
 }
 

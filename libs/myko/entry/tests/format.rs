@@ -6,10 +6,11 @@
 use std::error::Error;
 
 use myko_entry::{
-    Content, Delivery, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair, Link,
+    Content, Delivery, Durable, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair, Link,
     ListChangeRefused, ListProposal, ListVersion, MajorityRefused, Malformed, Member, Millis,
     NodeId, NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet,
     Salt, Signer as _, Signs, Starts, TypeName, Unsigned, Unsound, Unverified, stored,
+    stored::StoredRefused,
 };
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -245,17 +246,98 @@ fn a_node_list_changes_only_when_both_lists_agree() -> Outcome {
     Ok(())
 }
 
+/// A founding of key 1 and the entry after it, both verified and numbered.
+fn stored_pair() -> Result<[Durable; 2], Box<dyn Error>> {
+    let (_, first) = found(1, 1)?;
+    let head = first.header().head().ok_or("a founding heads its chain")?;
+    let next = Unsigned::new(
+        RuleSet::CURRENT,
+        Starts(1),
+        Place::Next(Link::after(&head).ok_or("the chain is full")?),
+        &Content::FoundThing(FoundThing {
+            owner: found(2, 2)?.0,
+            ty: TypeName::new("format-test", "Thing", 1),
+        }),
+        Salt([5; 32]),
+    )
+    .sign(&key(1));
+    let mut durable = Vec::new();
+    for entry in [first, next] {
+        let verified = Unverified::from(Delivery::Full(entry)).verify(&key(1).public())?;
+        let Placed::Durable(one) = verified.placed() else {
+            return Err("a linked entry is numbered".into());
+        };
+        durable.push(one);
+    }
+    durable.try_into().map_err(|_| "two entries".into())
+}
+
+/// `bytes` with the last byte of the first window equal to `within` flipped.
+fn flip_in(bytes: &[u8], within: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let at = bytes
+        .windows(within.len())
+        .position(|window| window == within)
+        .ok_or("the bytes do not hold the window")?;
+    let mut flipped = bytes.to_vec();
+    let last = flipped
+        .get_mut(at.saturating_add(within.len()).saturating_sub(1))
+        .ok_or("empty window")?;
+    *last ^= 1;
+    Ok(flipped)
+}
+
 #[test]
 fn a_journal_reads_back_what_it_stored() -> Outcome {
-    let (_, entry) = found(1, 1)?;
-    let verified = Unverified::from(Delivery::Full(entry)).verify(&key(1).public())?;
-    let Placed::Durable(durable) = verified.placed() else {
-        return Err("a founding is numbered".into());
-    };
-    let bytes = durable.stored_bytes();
-    assert_eq!(stored::read_own_committed(&bytes)?, durable);
-    let mut longer = bytes;
-    longer.push(0);
-    assert!(stored::read_own_committed(&longer).is_err());
+    for durable in stored_pair()? {
+        let id = durable.header().id();
+        assert_eq!(
+            stored::read_own_committed(&id, &durable.stored_bytes())?,
+            durable
+        );
+        let withheld = Unverified::from(Delivery::Withheld(durable.header().clone()))
+            .verify(&key(1).public())?;
+        let Placed::Durable(withheld) = withheld.placed() else {
+            return Err("a withheld entry is numbered".into());
+        };
+        assert_eq!(
+            stored::read_own_committed(&id, &withheld.stored_bytes())?,
+            withheld
+        );
+        let mut longer = durable.stored_bytes();
+        longer.push(0);
+        assert!(matches!(
+            stored::read_own_committed(&id, &longer),
+            Err(StoredRefused::Malformed(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn stored_bytes_are_read_back_only_as_the_entry_with_their_id() -> Outcome {
+    let [first, next] = stored_pair()?;
+    for (durable, salt) in [(&first, 1), (&next, 5)] {
+        let id = durable.header().id();
+        let bytes = durable.stored_bytes();
+        let signature = durable.header().signature().to_string();
+        let mut digits = signature.clone().into_bytes();
+        if let Some(digit) = digits.last_mut() {
+            *digit = if *digit == b'0' { b'1' } else { b'0' };
+        }
+        let flipped_signature = splice(&bytes, &signature, std::str::from_utf8(&digits)?)?;
+        let flipped_header = flip_in(&bytes, durable.header().signed_bytes())?;
+        let flipped_content = flip_in(&bytes, &[salt; 32])?;
+        for damaged in [flipped_signature, flipped_header, flipped_content] {
+            assert!(matches!(
+                stored::read_own_committed(&id, &damaged),
+                Err(StoredRefused::NotThisEntry)
+            ));
+        }
+    }
+    // Honest bytes of one entry under the id of another.
+    assert_eq!(
+        stored::read_own_committed(&first.header().id(), &next.stored_bytes()),
+        Err(StoredRefused::NotThisEntry)
+    );
     Ok(())
 }

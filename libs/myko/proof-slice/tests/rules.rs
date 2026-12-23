@@ -269,6 +269,25 @@ fn a_writer_off_the_owners_list_is_refused() -> Outcome {
 }
 
 #[test]
+fn a_writer_on_the_list_signed_by_another_key_is_refused() -> Outcome {
+    let (mut w, [member, peer]) = World::pair()?;
+    let outsider = w.mesh.start("outsider")?;
+    w.join(outsider)?;
+    let mut change = w
+        .mesh
+        .change(outsider, w.owner, relaxed("note", "t", b"x")?)?;
+    change.writer = w.mesh.node(member)?.id();
+    let forged = w
+        .mesh
+        .forge_content(outsider, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotDesignated)
+    );
+    Ok(())
+}
+
+#[test]
 fn a_receipt_from_a_member_that_signs_none_is_refused() -> Outcome {
     let (mut w, [a, silent]) = World::with([("a", EVERY_ROLE), ("silent", Roles::default())])?;
     let receipt = Content::Receipt(
