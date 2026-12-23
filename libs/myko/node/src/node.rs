@@ -54,6 +54,10 @@ pub enum WriteError {
     ChainFull,
     #[error("the node built an entry it cannot use: {0}")]
     Unbuildable(&'static str),
+    /// The node found at start that it was rolled back. It writes nothing
+    /// under the old key. A guard on the writer, never a receiver's verdict.
+    #[error("the node was rolled back and writes nothing under this key")]
+    RolledBack,
 }
 
 enum Target {

@@ -110,13 +110,13 @@ pub enum Refusal {
     /// earlier list judged it.
     #[error("the undo window closed before the void was signed")]
     WindowClosed,
+    /// A void signed by a recovery key ranked at or below the key that
+    /// signed the recovery it voids.
+    #[error("the void is not signed by a higher recovery key")]
+    NotOutranked,
     /// The key handed over to a new key and writes nothing more.
     #[error("the key was handed over to a new key")]
     KeyHandedOver,
-    /// The node found at start that it was rolled back. It writes nothing
-    /// under the old key.
-    #[error("the node was rolled back and writes nothing under this key")]
-    RolledBack,
     /// A second entry at a number that a checkpoint already holds.
     #[error("the entry forks a chain before a checkpoint")]
     BeforeCheckpoint,
