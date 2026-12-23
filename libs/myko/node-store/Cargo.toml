@@ -1,0 +1,35 @@
+[package]
+name = "myko-node-store"
+version = "8.1.0"
+edition = "2024"
+description = "A Myko server's durable store as a node: every durable write is a signed entry in the node's own journal"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint"]
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+flume.workspace = true
+getrandom = "0.3"
+myko.workspace = true
+myko-entry.workspace = true
+myko-journal.workspace = true
+myko-node.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+myko-server.workspace = true
+# `#[myko_item]` derives name the crate.
+serde.workspace = true
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

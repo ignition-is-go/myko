@@ -5196,6 +5196,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "myko-node-store"
+version = "8.1.0"
+dependencies = [
+ "blake3",
+ "flume 0.11.1",
+ "getrandom 0.3.4",
+ "myko",
+ "myko-entry",
+ "myko-journal",
+ "myko-node",
+ "myko-server",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "myko-permissions"
 version = "8.1.0"
 dependencies = [
