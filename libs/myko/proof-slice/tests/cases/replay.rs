@@ -1,7 +1,7 @@
 use myko_entry::{Authority, Delivery, Edit, Seen, Subject};
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Draft, HeadReading, Refusal, Verdict};
-use myko_proof_slice::{Outcome, Shown, World, head_of, note, relaxed};
+use myko_proof_slice::{Outcome, Shown, World, head_of, named, note, relaxed};
 
 /// One writer emits visible entry A1, private B2, visible A3. A peer granted
 /// only A validates and resumes without B’s content, and can tell a withheld
@@ -344,7 +344,7 @@ fn partial_copy_with_local_children() -> Outcome {
         partial,
         &grant,
         w.project,
-        &relaxed("parent", "title", b"new")?,
+        &named("parent", "title", Some(b"new"), &[&parent])?,
     )?;
     assert_eq!(w.mesh.deliver(full, &edit)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(full, &edit)?, Some(Shelf::Accepted));
@@ -370,7 +370,7 @@ fn partial_copy_with_local_children() -> Outcome {
         Draft {
             ty: note(),
             subject: Subject::Entity("other".into()),
-            edit: Edit::Remove(Seen::default()),
+            edit: Edit::Remove(Seen::new(vec![other.header().id()])),
             authority: Authority::Relaxed,
         },
     )?;
