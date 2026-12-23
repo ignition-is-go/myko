@@ -4,12 +4,17 @@
 //! or the reader of a real host can be interrupted: a write stores, hands its
 //! row over and ends as three steps, the producer commits rows some time
 //! later and out of order, and the reader compares a row with the store,
-//! applies it and reports back as three more. A seed names its schedule
-//! exactly, which the threads of `tests/log_schedules.rs` cannot.
+//! stores it and reports back as steps of its own. The reader takes the steps
+//! the context takes, and only the store's change under
+//! [`OwnRows::settling`] is one step. A seed names its schedule exactly,
+//! which the threads of `tests/log_schedules.rs` cannot.
 //!
 //! Intent: whatever the order, the host's store ends on the log's last row of
 //! every item once all rows are read, and a host alone on its log stores
-//! nothing it reads.
+//! nothing it reads. On the way there, what the reader stores again never
+//! replaces what a write the log took has stored while that write's row is
+//! unread, never replaces a live-only value, and is never what the store
+//! already holds. A watcher of the store sees each of those as a change.
 
 #![allow(
     clippy::expect_used,
@@ -17,18 +22,98 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::collections::BTreeSet;
+use std::{
+    any::Any,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde_json::json;
 
 use super::*;
-use crate::wire::MEventType;
+use crate::{common::with_id::WithId, wire::MEventType};
 
 const THIS_HOST: &str = "this-host";
 const ANOTHER_HOST: &str = "another-host";
 
 /// What an item holds, or `None` once it is deleted.
 type Value = Option<u32>;
+
+/// The parent, whose delete this host cascades to [`CHILD`].
+const PARENT: usize = 0;
+const CHILD: usize = 1;
+
+/// What the store holds for an item.
+#[derive(Debug, serde::Serialize)]
+struct Held {
+    id: Arc<str>,
+    value: u32,
+}
+
+impl WithId for Held {
+    fn id(&self) -> Arc<str> {
+        self.id.clone()
+    }
+}
+
+impl AnyItem for Held {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn entity_type(&self) -> &'static str {
+        "Item"
+    }
+
+    fn equals(&self, other: &dyn AnyItem) -> bool {
+        let other = other.as_any().downcast_ref::<Self>();
+        other.is_some_and(|other| other.value == self.value)
+    }
+}
+
+fn holding(item: usize, value: Value) -> Option<Arc<dyn AnyItem>> {
+    value.map(|value| -> Arc<dyn AnyItem> {
+        Arc::new(Held {
+            id: format!("i{item}").into(),
+            value,
+        })
+    })
+}
+
+/// Who put in the store what it holds for an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    Nobody,
+    /// The reader, or a snapshot's load.
+    Reader,
+    /// The write of this host with this stamp.
+    Write(u32),
+    /// A live-only write.
+    Live,
+}
+
+#[derive(Clone)]
+struct Slot {
+    held: Option<Arc<dyn AnyItem>>,
+    by: By,
+}
+
+impl Slot {
+    fn value(&self) -> Value {
+        let held = self.held.as_ref()?.as_any().downcast_ref::<Held>();
+        held.map(|held| held.value)
+    }
+}
+
+/// What became of a write of this host.
+#[derive(Clone, Copy, Default)]
+struct Fate {
+    /// The host knows that the log took its row.
+    took: bool,
+    /// A reader followed the log when the write began, and has since.
+    tracked: bool,
+    /// How many copies of its row the reader has been handed.
+    read: usize,
+}
 
 /// Xorshift, so that a seed always names the same schedule.
 struct Dice(u64);
@@ -89,6 +174,9 @@ enum Kind {
     Plain,
     /// Stored, then refused by the log.
     Refused,
+    /// Stored and handed to the producer, which loses the row. The host
+    /// takes it for written.
+    Dropped,
     /// Stored and never handed to the log, as when an earlier row of its
     /// change is refused.
     Unsent,
@@ -101,6 +189,9 @@ enum Kind {
     /// The caller gives up, so it is never stored, and the log gets the row
     /// later.
     CheckedLate,
+    /// Stored and nothing more: a live-only value. The reader stores no row
+    /// of the item meanwhile, so it is one step.
+    Live,
 }
 
 /// One step of a write, which nothing interrupts.
@@ -123,21 +214,27 @@ impl Kind {
         match self {
             Self::Plain => (&[Step::Store, Step::Send, Step::Queue], true),
             Self::Refused => (&[Step::Store, Step::Send], false),
+            Self::Dropped => (&[Step::Store, Step::Send], true),
             Self::Unsent => (&[Step::Store], false),
             Self::Checked => (&[Step::Send, Step::Log, Step::Store], true),
             Self::CheckedRefused => (&[Step::Send], false),
             Self::CheckedLost => (&[Step::Send, Step::Log], false),
             Self::CheckedLate => (&[Step::Send, Step::Queue], false),
+            Self::Live => (&[Step::Store], false),
         }
     }
 }
 
 struct Write {
     kind: Kind,
+    stamp: u32,
     row: MEvent,
+    /// What it stores, or `None` for a delete.
+    stores: Option<Arc<dyn AnyItem>>,
     /// How many of its steps it has taken.
     taken: usize,
-    tracked: OwnWrite,
+    /// `None` for a live-only write.
+    tracked: Option<OwnWrite>,
 }
 
 struct Logged {
@@ -160,6 +257,14 @@ struct Sweep {
     start: Start,
     /// The reader stops halfway, and a new one loads a snapshot.
     restarts: bool,
+    /// The second item is a child of the first: this host deletes it when it
+    /// deletes the first or applies another host's delete of the first, and
+    /// logs that.
+    family: bool,
+    /// Live-only writes, which no row follows.
+    live: bool,
+    /// Rows the producer loses after the host took them for written.
+    drops: bool,
 }
 
 /// What another host writes to the log.
@@ -168,6 +273,9 @@ enum Peer {
     Nothing,
     /// A row before this host starts, and nothing more.
     OneRowBefore,
+    /// Rows of every item before this host starts, and nothing more: what an
+    /// earlier run of a server left under another host id.
+    AnEarlierRun,
     /// A row before this host starts, rows while it runs, and a row of an
     /// item of its own once this host is done.
     Rows,
@@ -190,7 +298,11 @@ struct World {
     sweep: Sweep,
     dice: Dice,
     rows: Arc<OwnRows>,
-    store: Vec<Value>,
+    store: Vec<Slot>,
+    /// By the stamp of a write of this host.
+    fates: BTreeMap<u32, Fate>,
+    /// What the reader did that no host may do.
+    faults: Vec<String>,
     /// A row's id is its place here, counted from one.
     log: Vec<Logged>,
     /// Rows the producer has not written yet.
@@ -221,7 +333,15 @@ impl World {
             sweep,
             dice: Dice::seeded(seed),
             rows: Arc::default(),
-            store: vec![None; items],
+            store: vec![
+                Slot {
+                    held: None,
+                    by: By::Nobody,
+                };
+                items
+            ],
+            fates: BTreeMap::new(),
+            faults: Vec::new(),
             log: Vec::new(),
             queued: Vec::new(),
             read: 0,
@@ -267,27 +387,94 @@ impl World {
     fn begin_write(&mut self) {
         let (stamp, value) = self.next_value();
         let item = self.dice.roll(self.sweep.items);
+        if self.sweep.live && self.dice.chance(1, 5) {
+            return self.begin(item, stamp, Some(stamp), Kind::Live);
+        }
         let kinds = if self.sweep.failing_writes { 10 } else { 6 };
         let kind = match self.dice.roll(kinds) {
             0..=3 => Kind::Plain,
             4 | 5 => Kind::Checked,
+            6 if self.sweep.drops && self.dice.chance(1, 2) => Kind::Dropped,
             6 => Kind::Refused,
             7 => Kind::CheckedRefused,
             8 => Kind::CheckedLost,
             _ if self.dice.chance(1, 2) => Kind::CheckedLate,
             _ => Kind::Unsent,
         };
-        let mut row = row_of(item, value, stamp, THIS_HOST, &self.tx_of(stamp));
-        row.created_at = format!("t{}", stamp / self.sweep.group).into();
-        let tracked = self.rows.write("Item", format!("i{item}").into());
+        self.begin(item, stamp, value, kind);
+    }
+
+    fn begin(&mut self, item: usize, stamp: u32, value: Value, kind: Kind) {
+        // An event of this process has a time of its own, so the rows of
+        // one change share only the transaction id.
+        let row = row_of(item, value, stamp, THIS_HOST, &self.tx_of(stamp));
+        let stores = holding(item, value);
+        let tracked = (kind != Kind::Live).then(|| {
+            let stored = stores.as_ref().map(Stored::of);
+            self.rows.write("Item", format!("i{item}").into(), stored)
+        });
+        self.fates.insert(
+            stamp,
+            Fate {
+                took: kind.course().1 && kind != Kind::Dropped,
+                tracked: self.rows.followed(),
+                read: 0,
+            },
+        );
         self.trace
             .push(format!("write {stamp} begins: {kind:?} i{item}={value:?}"));
         self.writes.push(Write {
             kind,
+            stamp,
             row,
+            stores,
             taken: 0,
             tracked,
         });
+    }
+
+    /// This host deletes the child of a parent it has deleted, as a write of
+    /// its own.
+    fn cascade(&mut self, item: usize, value: Value) {
+        let orphans = item == PARENT && value.is_none() && self.store[CHILD].held.is_some();
+        if self.sweep.family && orphans {
+            self.stamp += 1;
+            self.trace.push("  which cascades".into());
+            self.begin(CHILD, self.stamp, None, Kind::Plain);
+        }
+    }
+
+    /// The reader was handed a row.
+    fn note_read(&mut self, row: &MEvent) {
+        if writer_of(row) == Writer::ThisHost
+            && let Some(stamp) = row.item.get("value").and_then(serde_json::Value::as_u64)
+            && let Some(fate) = self.fates.get_mut(&u32::try_from(stamp).expect("a stamp"))
+        {
+            fate.read += 1;
+        }
+    }
+
+    /// Whether the store holds for `item` what a write the log took has
+    /// stored, whose row the reader has not been handed and the log orders
+    /// after `place`.
+    fn holds_a_later_write(&self, item: usize, place: Option<usize>) -> Option<u32> {
+        let By::Write(stamp) = self.store[item].by else {
+            return None;
+        };
+        let fate = self.fates.get(&stamp)?;
+        let wrote = |logged: &Logged| {
+            writer_of(&logged.row) == Writer::ThisHost
+                && logged.row.item.get("value").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(stamp))
+        };
+        // A row still on its way gets a higher id than any in the log.
+        let later = self.log.iter().position(wrote).is_none_or(|at| Some(at) > place);
+        (fate.took && fate.tracked && fate.read == 0 && later).then_some(stamp)
+    }
+
+    fn place_of(&self, row: &MEvent) -> Option<usize> {
+        let same = |logged: &Logged| logged.row.tx == row.tx && logged.row.item == row.item;
+        self.log.iter().rposition(same)
     }
 
     /// Whether a row of `item` that counts is still to be read.
@@ -310,8 +497,11 @@ impl World {
         let (steps, logged) = write.kind.course();
         let Some(step) = steps.get(write.taken) else {
             self.trace.push(format!("write of i{item}={value:?} ends"));
-            if logged {
-                write.tracked.done();
+            if logged && let Some(tracked) = write.tracked {
+                tracked.done();
+            }
+            if steps.iter().any(|step| matches!(step, Step::Store)) && write.kind != Kind::Live {
+                self.cascade(item, value);
             }
             return;
         };
@@ -319,12 +509,27 @@ impl World {
             .push(format!("write of i{item}={value:?}: step {}", write.taken));
         match step {
             Step::Store => {
-                self.store[item] = value;
-                if !logged {
+                let (live, by) = if write.kind == Kind::Live {
+                    (self.rows.live(write.stores.as_slice()), By::Live)
+                } else {
+                    (None, By::Write(write.stamp))
+                };
+                self.store[item] = Slot {
+                    held: write.stores.clone(),
+                    by,
+                };
+                if let Some(live) = live {
+                    live.stored(write.stores.as_slice(), MEventType::SET);
+                }
+                if (!logged || write.kind == Kind::Dropped) && write.kind != Kind::Live {
                     self.left_over[item] = (!self.awaits_a_row_of(item)).then_some(value);
                 }
             }
-            Step::Send => write.tracked.sending(&write.row),
+            Step::Send => {
+                if let Some(tracked) = &mut write.tracked {
+                    tracked.sending(&write.row);
+                }
+            }
             Step::Queue => self.queued.push(write.row.clone()),
             Step::Log => {
                 self.queued.push(write.row.clone());
@@ -385,35 +590,98 @@ impl World {
         }
     }
 
-    /// The reader stores a batch as the context does: compare, apply what
-    /// the store lacks, report.
+    /// The reader stores a batch as the context does: another host's rows
+    /// as they are read, then each of the others where the store holds
+    /// something else that the row may replace.
     fn store_batch(&mut self, batch: Batch<'_>, winding_down: bool) {
         self.meanwhile(winding_down);
-        let mut held = Vec::new();
-        for due in &batch.rows {
-            held.push(due.check && self.store[item_of(&due.event)] == value_of(&due.event));
+        for due in batch.rows.iter().filter(|due| !due.check) {
+            let (item, value) = (item_of(&due.event), value_of(&due.event));
+            self.trace
+                .push(format!("  the reader applies i{item}={value:?}"));
+            self.store[item] = Slot {
+                held: holding(item, value),
+                by: By::Reader,
+            };
+            self.applied += 1;
+            self.cascade(item, value);
             self.meanwhile(winding_down);
         }
-        if batch.shared {
-            for (due, _) in batch.rows.iter().zip(&held).filter(|(_, held)| !**held) {
-                let (item, value) = (item_of(&due.event), value_of(&due.event));
-                self.trace
-                    .push(format!("  the reader stores i{item}={value:?}"));
-                self.store[item] = value;
-                self.applied += 1;
-                self.meanwhile(winding_down);
-            }
+        let mut outcomes = Vec::new();
+        for due in &batch.rows {
+            outcomes.push(if due.check {
+                self.check(due, batch.shared, winding_down)
+            } else {
+                Outcome::Settled
+            });
+            self.meanwhile(winding_down);
         }
-        let shared = batch.shared;
         let rows = self.rows.clone();
-        rows.stored(
-            batch
-                .rows
-                .into_iter()
-                .zip(held)
-                .map(|(due, held)| (due, held || shared)),
-        );
+        rows.stored(batch.rows.into_iter().zip(outcomes));
         self.meanwhile(winding_down);
+    }
+
+    /// Compare a row with the store and store it, as the context does.
+    fn check(&mut self, due: &Due<'_>, shared: bool, winding_down: bool) -> Outcome {
+        let (item, value) = (item_of(&due.event), value_of(&due.event));
+        let held = self.store[item].held.clone();
+        let as_written = match (&held, &due.stored) {
+            (Some(held), Some(stored)) => stored.is(held),
+            (None, _) => value.is_none(),
+            (Some(_), None) => false,
+        };
+        if as_written {
+            return Outcome::Settled;
+        }
+        self.meanwhile(winding_down);
+        match self.rows.ahead(due, held.as_ref()) {
+            Ahead::Live => return Outcome::Settled,
+            Ahead::Unread => return Outcome::Behind,
+            Ahead::No => {}
+        }
+        let holds = held.as_ref().and_then(|held| held.as_any().downcast_ref());
+        if holds.map(|held: &Held| held.value) == value {
+            return Outcome::Settled;
+        }
+        if !shared {
+            return Outcome::Differs;
+        }
+        self.meanwhile(winding_down);
+        let rows = self.rows.clone();
+        let Some(settling) = rows.settling("Item", &format!("i{item}").into()) else {
+            self.trace
+                .push(format!("  the reader leaves i{item}: a write began"));
+            return Outcome::Settled;
+        };
+        self.trace
+            .push(format!("  the reader stores i{item}={value:?}"));
+        let stamp = due.event.item.get("value").and_then(serde_json::Value::as_u64);
+        let fate = stamp
+            .and_then(|stamp| self.fates.get(&u32::try_from(stamp).expect("a stamp")))
+            .filter(|_| writer_of(&due.event) == Writer::ThisHost);
+        // A row the host still awaits: the log took it, and this is its
+        // first copy.
+        let awaited = fate.is_some_and(|fate| fate.took && fate.read == 1);
+        if self.store[item].value() == value {
+            self.faults
+                .push(format!("stored i{item}={value:?}, which the store held"));
+        }
+        if let Some(later) = self.holds_a_later_write(item, self.place_of(&due.event)) {
+            self.faults.push(format!(
+                "stored i{item}={value:?} over write {later}, whose row is later and unread"
+            ));
+        }
+        if self.store[item].by == By::Live && awaited {
+            self.faults
+                .push(format!("stored i{item}={value:?} over a live-only value"));
+        }
+        self.store[item] = Slot {
+            held: holding(item, value),
+            by: By::Reader,
+        };
+        drop(settling);
+        self.applied += 1;
+        Outcome::Settled
     }
 
     fn store_kept(&mut self, winding_down: bool) {
@@ -441,6 +709,9 @@ impl World {
                 .collect();
             self.trace
                 .push(format!("the reader reads {}", named.join(", ")));
+            for (_, row) in change {
+                self.note_read(row);
+            }
             let batch = rows.read(change.iter().map(|(id, row)| (*id, row, writer_of(row))));
             self.store_batch(batch, winding_down);
             self.store_kept(winding_down);
@@ -498,26 +769,53 @@ impl World {
         ));
         self.meanwhile(false);
         let rows = self.rows.clone();
-        let written = rows.loading(oldest_unread);
+        let (ahead, sent) = rows.loading(oldest_unread);
         self.meanwhile(false);
+        let in_snapshot: Vec<_> = (0..high_water)
+            .filter(|place| !self.passed_over.contains(place))
+            .map(|place| self.log[place].row.clone())
+            .filter(|row| writer_of(row) == Writer::ThisHost && sent.contains(&row.tx))
+            .collect();
+        for row in in_snapshot {
+            self.note_read(&row);
+            rows.in_snapshot(&row);
+            self.meanwhile(false);
+        }
         let mut sets = Vec::new();
         for place in latest {
             let (id, row) = (id_at(place), self.log[place].row.clone());
             let (item, set) = (item_of(&row), row.change_type == MEventType::SET);
-            let wrote = written.iter().any(|(_, id)| **id == format!("i{item}"));
+            let wrote = ahead.iter().any(|(_, id)| **id == format!("i{item}"));
             if !set && !wrote && oldest_unread.is_none_or(|oldest| id < oldest) {
                 continue;
             }
             let writer = writer_of(&row);
-            let left_out = writer == Writer::ThisHost && self.store[item].is_some();
-            rows.loaded(&row, id, writer, left_out);
+            self.note_read(&row);
+            let holds = self.store[item].held.is_some();
+            if rows.loaded(&row, id, writer, holds) == Loaded::Leave {
+                self.meanwhile(false);
+                continue;
+            }
+            // NOTE(ts): The load gathers its rows and stores them later, so a
+            // write that begins from here on is replaced, as on `main`. Its
+            // row is read above the snapshot and stored again.
+            if let Some(later) = self.holds_a_later_write(item, Some(place)) {
+                self.faults.push(format!(
+                    "the snapshot takes row {} of i{item} over write {later}, whose row is later \
+                     and unread",
+                    id.0
+                ));
+            }
             self.meanwhile(false);
             if !set {
-                if writer == Writer::AnotherHost {
+                if writer == Writer::AnotherHost && self.store[item].held.is_some() {
                     self.trace.push(format!("  the snapshot deletes i{item}"));
-                    self.store[item] = None;
+                    self.store[item] = Slot {
+                        held: None,
+                        by: By::Reader,
+                    };
                 }
-            } else if !left_out {
+            } else {
                 sets.push(row);
             }
         }
@@ -525,9 +823,13 @@ impl World {
             let (item, value) = (item_of(&row), value_of(&row));
             self.trace
                 .push(format!("  the snapshot stores i{item}={value:?}"));
-            self.store[item] = value;
+            self.store[item] = Slot {
+                held: holding(item, value),
+                by: By::Reader,
+            };
             self.meanwhile(false);
         }
+        rows.loaded_all();
         self.meanwhile(false);
     }
 
@@ -538,6 +840,17 @@ impl World {
                 row,
                 committed: true,
             });
+        }
+        if self.sweep.peer == Peer::AnEarlierRun {
+            for earlier in 0..self.dice.roll(6) {
+                let item = self.dice.roll(self.sweep.items);
+                let stamp = 9_000_001 + u32::try_from(earlier).expect("few rows");
+                let value = (!self.sweep.deletes || self.dice.chance(2, 3)).then_some(stamp);
+                self.log.push(Logged {
+                    row: row_of(item, value, stamp, ANOTHER_HOST, &format!("earlier{earlier}")),
+                    committed: true,
+                });
+            }
         }
         let untracked = self.sweep.start == Start::SnapshotAfterUntrackedWrites;
         if !untracked {
@@ -560,6 +873,9 @@ impl World {
                 self.trace
                     .push("the reader stops, and a new one starts".into());
                 self.rows.unfollow();
+                for fate in self.fates.values_mut() {
+                    fate.tracked = false;
+                }
                 self.meanwhile(false);
                 self.rows.follow();
                 self.meanwhile(false);
@@ -585,37 +901,51 @@ impl World {
                 committed: true,
             });
         }
-        for _ in 0..3 {
+        // A row read here can delete a parent, which begins a write.
+        let mut rounds = 0;
+        while rounds < 3 || !self.writes.is_empty() || !self.queued.is_empty() {
+            while let Some(last) = self.writes.len().checked_sub(1) {
+                self.advance(last);
+            }
             self.write_queued(usize::MAX, false, false);
             for logged in &mut self.log {
                 logged.committed = true;
             }
             self.read_on(usize::MAX, true);
+            rounds += 1;
         }
         self.hand_in(&[], true);
     }
 
-    /// What is wrong with where the schedule ended, if anything.
+    /// What is wrong with the schedule or with where it ended, if anything.
     fn fault(&self) -> Option<String> {
-        if self.sweep.peer == Peer::Nothing {
+        if let Some(fault) = self.faults.first() {
+            return Some(fault.clone());
+        }
+        // A host that has seen no row of another host leaves what it wrote.
+        // An earlier run can have left only deletes, which no snapshot shows.
+        let alone = self.sweep.peer == Peer::AnEarlierRun && !self.rows.state().shared;
+        if self.sweep.peer == Peer::Nothing || alone {
             return (self.applied > 0).then(|| format!("stored {} rows it read", self.applied));
         }
         let mut last = vec![None; self.store.len()];
         for logged in &self.log {
             last[item_of(&logged.row)] = value_of(&logged.row);
         }
+        let store: Vec<_> = self.store.iter().map(Slot::value).collect();
+        // A live-only value is in no log.
         let differing: Vec<_> = (0..last.len())
-            .filter(|item| last[*item] != self.store[*item])
+            .filter(|item| last[*item] != store[*item] && self.store[*item].by != By::Live)
             .collect();
         // lv-246a: a write the log refused stays until a later row is read.
         if differing
             .iter()
-            .any(|item| self.left_over[*item] == Some(self.store[*item]))
+            .any(|item| self.left_over[*item] == Some(store[*item]))
         {
             return None;
         }
         if !differing.is_empty() {
-            return Some(format!("store {:?}, log {last:?}", self.store));
+            return Some(format!("store {store:?}, log {last:?}"));
         }
         let tracked = self.rows.state().items.len();
         (tracked > 0).then(|| format!("{tracked} items still tracked"))
@@ -665,6 +995,9 @@ const PLAIN: Sweep = Sweep {
     peer: Peer::Rows,
     start: Start::Reading,
     restarts: false,
+    family: false,
+    live: false,
+    drops: false,
 };
 
 const FAILING: Sweep = Sweep {
@@ -808,6 +1141,89 @@ fn a_host_alone_on_its_log_stores_nothing_it_reads() {
         Sweep {
             peer: Peer::Nothing,
             ..PLAIN
+        },
+        &[],
+    );
+}
+
+/// What a restarted server finds when it gets a new host id: its earlier
+/// run's rows look like another host's, and no other host writes.
+const AFTER_AN_EARLIER_RUN: Sweep = Sweep {
+    peer: Peer::AnEarlierRun,
+    items: 2,
+    steps: 8,
+    family: true,
+    live: true,
+    ..PLAIN
+};
+
+#[test]
+fn a_host_alone_after_an_earlier_run_loses_nothing_it_wrote() {
+    check(AFTER_AN_EARLIER_RUN, &[]);
+    check(
+        Sweep {
+            start: Start::SnapshotAfterWrites,
+            ..AFTER_AN_EARLIER_RUN
+        },
+        &[],
+    );
+    check(
+        Sweep {
+            failing_writes: true,
+            start: Start::Snapshot,
+            ..AFTER_AN_EARLIER_RUN
+        },
+        &[],
+    );
+}
+
+#[test]
+fn rows_the_producer_loses() {
+    let losing = Sweep {
+        items: 2,
+        steps: 8,
+        drops: true,
+        ..FAILING
+    };
+    check(losing, &[]);
+    check(
+        Sweep {
+            start: Start::SnapshotAfterWrites,
+            ..losing
+        },
+        &[],
+    );
+    check(
+        Sweep {
+            peer: Peer::AnEarlierRun,
+            live: true,
+            ..losing
+        },
+        &[],
+    );
+}
+
+#[test]
+fn live_values_and_children_beside_another_host() {
+    let family = Sweep {
+        items: 2,
+        steps: 8,
+        family: true,
+        live: true,
+        ..PLAIN
+    };
+    check(family, &[]);
+    check(
+        Sweep {
+            failing_writes: true,
+            ..family
+        },
+        &[],
+    );
+    check(
+        Sweep {
+            start: Start::SnapshotAfterWrites,
+            ..family
         },
         &[],
     );

@@ -366,6 +366,14 @@ impl Host {
                 write();
             }
             let written = load.written().to_vec();
+            // A backend says which rows the host still awaits are in the
+            // snapshot.
+            let sent = load.sent().to_vec();
+            for row in log.iter().filter(|row| row.committed) {
+                if sent.contains(&row.event.tx) {
+                    load.in_snapshot(&row.event);
+                }
+            }
             for index in latest {
                 let row = log.get(index).expect("in the log");
                 let id = row.event.item.get("id").and_then(|id| id.as_str());

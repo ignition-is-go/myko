@@ -1403,13 +1403,17 @@ fn load_consumer_snapshot(
     // the snapshot reads deletes above the lowest one.
     let oldest_open = gaps.first();
     let keep_deletes_above = oldest_open.unwrap_or(high_water);
+    // NOTE(ts): After the snapshot is taken: a row in it was handed to the log before,
+    // so the host already awaits it and names it here.
+    let mut loading = tail.load(oldest_open.map(log_id));
+    note_sent_rows(&mut snapshot, &mut loading, &config.table, high_water)
+        .map_err(pg_error("query(snapshot rows this host sent)"))?;
     let params: [&(dyn postgres::types::ToSql + Sync); 3] =
         [&high_water, &snapshot_types, &keep_deletes_above];
     let mut rows = snapshot
         .query_raw(&snapshot_sql(&config.table, source), params)
         .map_err(pg_error("query(snapshot latest events)"))?;
     let mut count = 0_usize;
-    let mut loading = tail.load(oldest_open.map(log_id));
     while let Some(row) = rows
         .next()
         .map_err(pg_error("stream(snapshot latest events)"))?
@@ -1507,6 +1511,33 @@ fn push_written_deletes(
         [&high_water, &types, &ids, &keep_deletes_above];
     for row in snapshot.query(sql, &params)? {
         push_snapshot_row(loading, &row);
+    }
+    Ok(())
+}
+
+/// Tell the load which of the rows this host still awaits are at or below `high_water`,
+/// so that it does not wait for the tail to read them.
+fn note_sent_rows(
+    snapshot: &mut postgres::Transaction<'_>,
+    loading: &mut LogLoad,
+    table: &str,
+    high_water: i64,
+) -> Result<(), postgres::Error> {
+    let sent: Vec<String> = loading.sent().iter().map(ToString::to_string).collect();
+    if sent.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT id, event::text FROM {} WHERE tx = ANY($2) AND id <= $1 ORDER BY id",
+        qi(table)
+    );
+    for row in snapshot.query(&sql, &[&high_water, &sent])? {
+        let id: i64 = row.get(0);
+        let event_json: String = row.get(1);
+        match MEvent::from_str_trim(&event_json) {
+            Ok(event) => loading.in_snapshot(&event),
+            Err(error) => error!("Invalid postgres snapshot row id={id}: {error}"),
+        }
     }
     Ok(())
 }

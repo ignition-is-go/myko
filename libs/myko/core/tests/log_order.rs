@@ -18,7 +18,7 @@ use myko::{
     item::AnyItem,
     prelude::Eventable,
     server::{
-        CheckedPersistError, EventRecord, HandlerRegistry, LogId, LogRow, LogTail,
+        CheckedPersistError, EventRecord, HandlerRegistry, LogId, LogLoad, LogRow, LogTail,
         MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema, PersistError,
         Persister, RelationshipManager, RevisionGuard, persister::PersisterRouter,
     },
@@ -238,6 +238,15 @@ fn own_rows(log: &SharedLog, first: u64) -> Vec<LogRow> {
         .zip(records.iter())
         .map(|(id, record)| row(id, &record.event))
         .collect()
+}
+
+/// The snapshot being loaded holds the first `rows` rows this host wrote. A
+/// backend says so for each row the host still awaits.
+fn snapshot_holds(load: &mut LogLoad, log: &SharedLog, rows: usize) {
+    let records = log.records.lock().expect("records");
+    for record in records.iter().take(rows) {
+        load.in_snapshot(&record.event);
+    }
 }
 
 /// Write `value` guarded on the log, which takes it.
@@ -508,11 +517,12 @@ fn a_write_made_while_the_snapshot_loads_outlasts_the_snapshots_row() {
 #[test]
 fn an_item_written_before_the_snapshot_goes_when_the_snapshot_holds_its_delete() {
     let _serial = SERIAL.lock();
-    let (ctx, _log) = host();
+    let (ctx, log) = host();
     let mut tail = ctx.log_tail();
     ctx.set(&entry(1, "early")).expect("write");
 
     let mut load = tail.load(None);
+    snapshot_holds(&mut load, &log, 1);
     load.push_at(LogId(2), &deleted_by_other(&entry(1, "early")));
     load.finish().expect("load");
     assert_eq!(value(&ctx), None);
@@ -525,10 +535,11 @@ fn a_guarded_write_running_across_the_snapshot_does_not_outlast_a_delete_in_it()
     let _serial = SERIAL.lock();
     let (ctx, log) = host();
     let tail = Arc::new(Mutex::new(ctx.log_tail()));
-    let loading = tail.clone();
+    let (loading, logged) = (tail.clone(), log.clone());
     *log.then.lock().expect("then") = Some(Box::new(move || {
         elsewhere(|| {
             let mut load = loading.lock().expect("tail").load(None);
+            snapshot_holds(&mut load, &logged, 1);
             load.push_at(LogId(2), &deleted_by_other(&entry(1, "early")));
             load.finish().expect("load");
         });
@@ -598,6 +609,7 @@ fn a_snapshot_of_the_hosts_own_row_replaces_what_an_overlapping_write_left() {
     assert_eq!(value(&ctx).as_deref(), Some("guarded"));
 
     let mut load = tail.load(None);
+    snapshot_holds(&mut load, &log, 2);
     load.push_at(LogId(1), &logged_by_other(&entry_at("f", 1, "theirs")));
     load.push_at(LogId(3), &logged(&log, &entry(1, "plain")));
     load.finish().expect("load");
@@ -632,6 +644,7 @@ fn an_item_written_again_stays_when_the_snapshot_holds_the_hosts_own_delete() {
 
     let delete = log.records.lock().expect("records").get(1).cloned();
     let mut load = tail.load(None);
+    snapshot_holds(&mut load, &log, 2);
     load.push_at(LogId(2), &delete.expect("the delete's row").event);
     load.finish().expect("load");
     tail.read(&[], None);

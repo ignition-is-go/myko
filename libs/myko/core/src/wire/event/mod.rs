@@ -1,6 +1,9 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -56,8 +59,20 @@ fn generate_random_uuid() -> Arc<str> {
     Arc::from(uuid::Uuid::new_v4().to_string())
 }
 
+/// The time now, and never a time this process got here before: an event's
+/// transaction id and time together name one event of the process. A host
+/// that reads its own rows back from a shared log tells them apart by that.
 fn utc_now_iso() -> Arc<str> {
-    Arc::from(Utc::now().to_rfc3339())
+    static LAST: AtomicI64 = AtomicI64::new(i64::MIN);
+    let now = Utc::now();
+    let Some(nanos) = now.timestamp_nanos_opt() else {
+        return Arc::from(now.to_rfc3339());
+    };
+    let later = |last: i64| nanos.max(last.saturating_add(1));
+    let last = LAST
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| Some(later(last)))
+        .unwrap_or_else(|last| last);
+    Arc::from(DateTime::from_timestamp_nanos(later(last)).to_rfc3339())
 }
 
 impl MEvent {
@@ -95,7 +110,7 @@ impl MEvent {
             }),
             change_type,
             item_type: intern_entity_type(item.entity_type()),
-            created_at: Arc::from(Utc::now().to_rfc3339()),
+            created_at: utc_now_iso(),
             tx: Arc::from(uuid::Uuid::new_v4().to_string()),
             source_id: Some(Arc::from(source_id)),
         }
@@ -110,7 +125,7 @@ impl MEvent {
             }),
             change_type: MEventType::DEL,
             item_type: intern_entity_type(item.entity_type()),
-            created_at: Arc::from(Utc::now().to_rfc3339()),
+            created_at: utc_now_iso(),
             tx: Arc::from(uuid::Uuid::new_v4().to_string()),
             source_id: Some(Arc::from(source_id)),
         }
@@ -122,7 +137,7 @@ impl MEvent {
             item: item.to_value(),
             change_type: MEventType::DEL,
             item_type: intern_entity_type(item.entity_type()),
-            created_at: Arc::from(Utc::now().to_rfc3339()),
+            created_at: utc_now_iso(),
             tx: Arc::from(uuid::Uuid::new_v4().to_string()),
             source_id: Some(Arc::from(source_id)),
         }
@@ -135,7 +150,7 @@ impl MEvent {
             item: value,
             change_type: MEventType::SET,
             item_type: Arc::from(entity_type),
-            created_at: Arc::from(Utc::now().to_rfc3339()),
+            created_at: utc_now_iso(),
             tx: Arc::from(uuid::Uuid::new_v4().to_string()),
             source_id: Some(Arc::from(source_id)),
         }
@@ -199,5 +214,25 @@ impl MEvent {
             sanitize_arc(sid);
         }
         sanitize_value(&mut self.item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn no_two_events_of_a_process_have_the_same_time() {
+        let threads: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..20_000).map(|_| utc_now_iso()).collect::<Vec<_>>()))
+            .collect();
+        let times: Vec<_> = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("a thread"))
+            .collect();
+        let distinct: HashSet<_> = times.iter().collect();
+        assert_eq!(distinct.len(), times.len());
     }
 }

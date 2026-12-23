@@ -54,10 +54,11 @@ impl LogTail {
     /// later. A snapshot with such an id also pushes
     /// the latest row of each item above it that is a delete, so that a row
     /// committing late does not bring the item back. See also
-    /// [`LogLoad::written`].
+    /// [`LogLoad::written`] and [`LogLoad::sent`]: a backend must hand in
+    /// what both ask for.
     pub fn load(&mut self, oldest_unread: Option<LogId>) -> LogLoad {
-        let written = self.ctx.own_rows.loading(oldest_unread);
-        LogLoad::new(&self.ctx, written)
+        let (written, sent) = self.ctx.own_rows.loading(oldest_unread);
+        LogLoad::new(&self.ctx, written, sent)
     }
 
     /// Take rows read from the log, each once, in the order of their ids. Rows

@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{LogId, MykoServerContext, own_rows::Writer};
+use super::{LogId, MykoServerContext, own_rows::Loaded};
 use crate::{
     core::item::AnyItem,
     wire::{MEvent, MEventType},
@@ -66,23 +66,29 @@ pub struct LogLoad {
     /// Rows a partition schema has a say in, applied after the shared rows.
     placed: Vec<Arc<dyn AnyItem>>,
     written: Vec<(Arc<str>, Arc<str>)>,
+    sent: Vec<Arc<str>>,
     summary: LoadSummary,
 }
 
 impl LogLoad {
-    pub(crate) fn new(ctx: &MykoServerContext, written: Vec<(Arc<str>, Arc<str>)>) -> Self {
+    pub(crate) fn new(
+        ctx: &MykoServerContext,
+        written: Vec<(Arc<str>, Arc<str>)>,
+        sent: Vec<Arc<str>>,
+    ) -> Self {
         Self {
             ctx: ctx.clone(),
             host_id: ctx.host_id.to_string(),
             batches: std::collections::HashMap::new(),
             placed: Vec::new(),
             written,
+            sent,
             summary: LoadSummary::default(),
         }
     }
 
-    /// The type and id of each item this host wrote before the snapshot
-    /// whose row its reader had not read back. Push the latest row of each
+    /// The type and id of each item this host has a write of that its reader
+    /// had not read back when the load began. Push the latest row of each
     /// of them even when it is a delete: the host may hold the item from a
     /// write the log orders before that delete.
     #[must_use]
@@ -90,13 +96,40 @@ impl LogLoad {
         &self.written
     }
 
-    /// [`push`](Self::push) a row of a log that numbers its rows.
+    /// The transaction ids of the rows this host sent for the items of
+    /// [`written`](Self::written). Hand each row of them that is at or below
+    /// the snapshot to [`in_snapshot`](Self::in_snapshot), so that the host
+    /// can tell a write the snapshot already holds from one whose row its
+    /// reader will read later. The host leaves an item as it is while it
+    /// waits for such a row.
+    #[must_use]
+    pub fn sent(&self) -> &[Arc<str>] {
+        &self.sent
+    }
+
+    /// A row of this host at or below the snapshot, with a transaction id
+    /// of [`sent`](Self::sent): its reader will not read it. The row need not
+    /// be the latest of its item.
+    pub fn in_snapshot(&mut self, event: &MEvent) {
+        if self.wrote(event) {
+            self.ctx.own_rows.in_snapshot(event);
+        }
+    }
+
+    /// [`push`](Self::push) a row of a log that numbers its rows. A row is
+    /// left out while a write of this host for its item is ahead of the log,
+    /// and compared with the store once none is.
     pub fn push_at(&mut self, id: LogId, event: &MEvent) {
         let writer = self.ctx.writer_of(event);
-        // `push` leaves such a row out.
-        let left_out = writer == Writer::ThisHost && self.holds_row(event);
-        self.ctx.own_rows.loaded(event, id, writer, left_out);
-        self.push(event);
+        let holds = self.holds_row(event);
+        match self.ctx.own_rows.loaded(event, id, writer, holds) {
+            Loaded::Store => self.push(event),
+            Loaded::Leave => {
+                if self.wrote(event) && event.change_type == MEventType::SET {
+                    self.summary.own = self.summary.own.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// Whether a store of this context holds the item `event` names.
@@ -115,7 +148,7 @@ impl LogLoad {
 
     /// Take one row of the snapshot: the latest event of one item. A SET
     /// loads the item. A delete by another host removes an item this host
-    /// already holds.
+    /// already holds, and nothing else: the log holds what it cascaded to.
     pub fn push(&mut self, event: &MEvent) {
         if event.change_type != MEventType::SET {
             // This host's copy is from a write later than its own delete.
@@ -199,6 +232,7 @@ impl LogLoad {
         for (entity_type, entries) in std::mem::take(&mut self.batches) {
             self.store(&entity_type, entries);
         }
+        self.ctx.own_rows.loaded_all();
         // NOTE(ts): Shared rows land in their stores without a write, so the
         // root graph projection, built with the context, has not seen them.
         // Placed rows project themselves as they land.
