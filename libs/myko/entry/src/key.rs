@@ -149,9 +149,18 @@ mod tests {
 
     #[test]
     fn a_weak_key_is_refused() {
-        let weak = PublicKey::Ed25519([0; 32]);
-        let signature = Signature::Ed25519([0; 64]);
-        assert_eq!(weak.verify(b"message", &signature), Err(BadSignature));
+        // NOTE(ts): the identity point as the key, R the identity and S zero.
+        // [S]B - [k]A is the identity for every message, so a lenient check
+        // accepts it.
+        let mut identity = [0; 32];
+        identity[0] = 1;
+        let mut zero_signature = [0; 64];
+        zero_signature[0] = 1;
+        let weak = PublicKey::Ed25519(identity);
+        let signature = Signature::Ed25519(zero_signature);
+        for message in [b"message".as_slice(), b"another"] {
+            assert_eq!(weak.verify(message, &signature), Err(BadSignature));
+        }
     }
 
     #[test]
