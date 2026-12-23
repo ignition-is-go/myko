@@ -10,8 +10,10 @@
 mod checks;
 mod env;
 mod node;
+mod state;
 mod verdict;
 
 pub use env::{Clock, Entropy, Env};
 pub use node::{Draft, Identity, Node, WriteError};
+pub use state::Shown;
 pub use verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict};

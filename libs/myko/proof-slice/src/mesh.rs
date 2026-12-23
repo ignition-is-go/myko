@@ -8,7 +8,9 @@ use myko_entry::{
     Unsigned, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
-use myko_node::{Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Verdict, WriteError};
+use myko_node::{
+    Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Shown, Verdict, WriteError,
+};
 
 /// What a case returns. A case that reaches a part of the model this build
 /// does not have fails with the `Missing` unit as its error.
@@ -461,6 +463,18 @@ impl Mesh {
             .map(|record| record.shelf))
     }
 
+    /// What `at` shows for one field of a note.
+    pub fn shown(&self, at: Who, root: Root, entity: &str, field: &str) -> Outcome<Shown> {
+        Ok(self
+            .node(at)?
+            .shown(root, &note(), &Subject::Entity(entity.into()), field))
+    }
+
+    /// A write that names what `by` had seen of each field it sets.
+    pub fn write_seen(&mut self, by: Who, root: Root, draft: &Draft) -> Outcome<Entry> {
+        Ok(self.node_mut(by)?.write_seen(root, draft.clone())?)
+    }
+
     /// Hands `to` bytes as they came off the wire.
     pub fn deliver_bytes(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
         Ok(self.node_mut(to)?.receive(bytes)?)
@@ -500,6 +514,35 @@ pub fn draft(entity: &str, field: &str, value: &[u8], authority: Authority) -> O
         edit: Edit::Fields(edits),
         authority,
     })
+}
+
+/// A relaxed change that sets one field of one note, or deletes it when
+/// `value` is `None`, naming `seen` as what its writer had seen.
+pub fn named(entity: &str, field: &str, value: Option<&[u8]>, seen: &[&Entry]) -> Outcome<Draft> {
+    let edits = FieldEdits::new(vec![FieldEdit {
+        field: field.into(),
+        value: value.map(Payload::new),
+        seen: Seen::new(seen.iter().map(|entry| entry.header().id()).collect()),
+    }])
+    .ok_or("an edit names at least one field")?;
+    Ok(Draft {
+        ty: note(),
+        subject: Subject::Entity(entity.into()),
+        edit: Edit::Fields(edits),
+        authority: Authority::Relaxed,
+    })
+}
+
+/// A relaxed removal of one note, naming `seen` as what its writer had seen.
+pub fn removal(entity: &str, seen: &[&Entry]) -> Draft {
+    Draft {
+        ty: note(),
+        subject: Subject::Entity(entity.into()),
+        edit: Edit::Remove(Seen::new(
+            seen.iter().map(|entry| entry.header().id()).collect(),
+        )),
+        authority: Authority::Relaxed,
+    }
 }
 
 /// A mesh with one owner and one project, founded by the first node. Every

@@ -154,7 +154,6 @@ fn removal_and_replay_order() -> Outcome {
 /// The same entries applied in opposite orders on two nodes give the same
 /// state and the same collisions
 #[test]
-#[ignore = "needs merge: state by field, and collisions"]
 fn reverse_replay() -> Outcome {
     let (mut w, [one, two, forward]) = World::trio()?;
     let backward = w.mesh.start("backward")?;
@@ -209,7 +208,6 @@ fn sorted(shown: Shown) -> Shown {
 /// One node writes a field twice and another writes it once from the same
 /// base. The result is a collision, not a silent win
 #[test]
-#[ignore = "needs merge: writes that name what they had seen, and collisions"]
 fn concurrent_offline_edits() -> Outcome {
     let (mut w, [twice, once]) = World::pair()?;
     let base = w.mesh.write(twice, w.project, "note", "title", b"base")?;
@@ -249,7 +247,7 @@ fn concurrent_offline_edits() -> Outcome {
 /// collision. Nothing is lost, and a holder that trimmed refuses a stray fork
 /// from before the cut and keeps it as evidence
 #[test]
-#[ignore = "needs merge: writes that name what they had seen; then checkpoints: a cut, trimming, and links to a cut"]
+#[ignore = "needs checkpoints: a cut, trimming, and links to a cut"]
 fn offline_writer_across_a_checkpoint() -> Outcome {
     let (mut w, [offline, first, second]) = World::trio()?;
     let before_any_write = w.mesh.snapshot(offline)?;

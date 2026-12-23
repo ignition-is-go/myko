@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
-    EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
-    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer,
-    Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
+    EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId,
+    NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt,
+    Seen, Sequence, Signer, Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
     checks::Owner,
     env::Env,
+    state::{Shown, State},
     verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
@@ -73,6 +74,8 @@ pub struct Node<J, S> {
     /// The founding entry of every root this node has accepted.
     pub(crate) roots: BTreeMap<Root, EntryId>,
     pub(crate) frozen: BTreeSet<PublicKey>,
+    /// State by field, rebuilt from the journal at open.
+    state: State,
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -98,7 +101,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
             starts,
             roots,
             frozen: BTreeSet::new(),
+            state: State::default(),
         };
+        for chain in node.journal.chains()? {
+            let Some(top) = node.journal.top(&chain)? else {
+                continue;
+            };
+            let mut at = Some(Sequence::FIRST);
+            while let Some(number) = at.filter(|number| *number <= top) {
+                for record in node.journal.at(&chain, number)? {
+                    node.reindex(&record)?;
+                }
+                at = number.next();
+            }
+        }
         for (chain, _) in node.journal.forks()? {
             if let Some((key, _)) = node.opening(&chain)? {
                 node.frozen.insert(key);
@@ -211,6 +227,52 @@ impl<J: Journal, S: Signer> Node<J, S> {
             time: self.env.clock.now(),
         }));
         self.append(&Target::Under(root), &content)
+    }
+
+    /// As [`Node::write`], with each field, or the removal, naming every
+    /// entry this node shows as current for it. So the change replaces what
+    /// its writer saw, and settles a collision it saw.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+        let seen_of = |field: &str| {
+            Seen::new(
+                self.state
+                    .current(root, &draft.ty, &draft.subject, field)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect(),
+            )
+        };
+        draft.edit = match &draft.edit {
+            Edit::Fields(edits) => {
+                let named = edits
+                    .edits()
+                    .iter()
+                    .map(|edit| FieldEdit {
+                        seen: seen_of(&edit.field),
+                        ..edit.clone()
+                    })
+                    .collect();
+                Edit::Fields(
+                    FieldEdits::new(named)
+                        .ok_or(WriteError::Unbuildable("an edit names each field once"))?,
+                )
+            }
+            Edit::Remove(_) => {
+                Edit::Remove(self.state.seen_by_removal(root, &draft.ty, &draft.subject))
+            }
+        };
+        self.write(root, draft)
+    }
+
+    /// What this node shows for one field of one subject under `root`.
+    #[must_use]
+    pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
+        self.state.shown(root, ty, subject, field)
     }
 
     /// Signs a receipt for every chain head this node holds under `root`.
@@ -418,7 +480,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let header = durable.header().clone();
         let number = durable.number();
         let record = Record::new(durable, onto);
-        self.journal.commit(vec![record])?;
+        self.journal.commit(vec![record.clone()])?;
+        self.reindex(&record)?;
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }
@@ -457,6 +520,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
+    /// Brings the state by field in line with what `record` now is.
+    fn reindex(&mut self, record: &Record) -> Result<(), JournalError> {
+        if let Some((_, root)) = self.opening(&record.header().chain())? {
+            self.state.index(root, record);
+        }
+        Ok(())
+    }
+
     fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
         // NOTE(ts): an entry that was kept is never dropped by a later
         // judgment. It stays where it was for the owner to see.
@@ -469,7 +540,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut moved = record.clone();
         moved.shelf = onto;
         let header = moved.header().clone();
-        self.journal.commit(vec![moved])?;
+        self.journal.commit(vec![moved.clone()])?;
+        self.reindex(&moved)?;
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }
