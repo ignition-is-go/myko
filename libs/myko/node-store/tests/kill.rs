@@ -34,7 +34,8 @@ use std::{
 
 use common::note::{StoreNote, StoreNoteId};
 use myko_journal::Journal as _;
-use myko_node_store::{LogFileJournal, NodeStore};
+use myko_journal_redb::{Options, RedbJournal};
+use myko_node_store::NodeStore;
 use myko_server::MykoServer;
 
 const CHILD_ENV: &str = "MYKO_NODE_STORE_KILL_CHILD";
@@ -292,7 +293,7 @@ fn every_reported_write_survives_a_kill() {
         }
     }
 
-    let journal = LogFileJournal::open(&folder.join("journal.log")).unwrap();
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     let [chain] = journal.chains().unwrap()[..] else {
         panic!("the journal holds more than the node's one chain");
     };

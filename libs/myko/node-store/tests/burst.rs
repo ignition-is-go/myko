@@ -89,7 +89,9 @@ fn a_burst_of_new_rows() {
     drop(server);
     store.close().unwrap();
     drop(store);
-    let size = std::fs::metadata(folder.join("journal.log")).unwrap().len();
+    let size = std::fs::metadata(folder.join("journal.redb"))
+        .unwrap()
+        .len();
     let started = Instant::now();
     let store = Arc::new(NodeStore::open(&folder).unwrap());
     let opened = started.elapsed();

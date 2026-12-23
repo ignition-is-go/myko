@@ -141,6 +141,7 @@ myko = { version = "8.1.0", path = "libs/myko/core" }
 myko-server = { version = "8.1.0", path = "libs/myko/server" }
 myko-entry = { path = "libs/myko/entry" }
 myko-journal = { path = "libs/myko/journal" }
+myko-journal-redb = { path = "libs/myko/journal-redb" }
 myko-node = { path = "libs/myko/node" }
 
 [patch.crates-io]

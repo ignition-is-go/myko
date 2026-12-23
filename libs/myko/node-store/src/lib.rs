@@ -6,8 +6,8 @@
 //! host id that is the same on every start. Every durable write becomes a
 //! signed entry in the node's own chain.
 //!
-//! The store runs over any [`myko_journal::Journal`]. [`LogFileJournal`] is
-//! the plain one it opens by default.
+//! The store runs over any [`myko_journal::Journal`].
+//! [`NodeStore::open`] opens a `myko-journal-redb` journal in the folder.
 //!
 //! # What is not here yet
 //!
@@ -25,14 +25,12 @@
 
 mod folder;
 mod grouped;
-mod log_file;
 mod rows;
 mod store;
 
-pub use folder::{DataFolder, StartError, journal_node};
+pub use folder::{DataFolder, StartError};
 pub use grouped::Grouped;
-pub use log_file::LogFileJournal;
-pub use store::{FLUSH_TIMEOUT_ENV, NodeStore, Status};
+pub use store::{FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, Status, StoreOptions};
 
 /// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
 /// is set and under the system's temporary folder when it is not.

@@ -19,6 +19,7 @@ getrandom = "0.3"
 myko.workspace = true
 myko-entry.workspace = true
 myko-journal.workspace = true
+myko-journal-redb.workspace = true
 myko-node.workspace = true
 serde_json.workspace = true
 thiserror = "2"

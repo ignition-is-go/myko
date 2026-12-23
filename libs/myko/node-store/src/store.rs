@@ -2,31 +2,32 @@
 
 use std::{
     collections::HashMap,
+    num::NonZeroU64,
     path::PathBuf,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use myko::{
-    item::item_origin,
+    item::{item_origin, item_origin_conflicts},
     server::{DurableStore, LogLoad, PersistError, PersistHealth, Persister},
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
     Authority, ChainHead, ChainId, Content, Delivery, FoundPrincipal, Keypair, Member, Millis,
-    NodeId, NodeList, Opened, PrincipalId, Roles, Root, Sequence, Signs, Subject, TypeName,
-    WallTime,
+    NodeId, NodeList, Opened, PrincipalId, PublicKey, Roles, Root, Sequence, Signs, Subject,
+    TypeName, WallTime,
 };
 use myko_journal::{Journal, Shelf};
+use myko_journal_redb::RedbJournal;
 use myko_node::{Clock, Draft, Entropy, Env, Identity, Node};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    folder::{DataFolder, StartError, journal_node},
+    folder::{Born, DataFolder, StartError},
     grouped::Grouped,
-    log_file::LogFileJournal,
     rows::Rows,
 };
 
@@ -34,6 +35,41 @@ use crate::{
 /// without limit.
 pub const FLUSH_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS";
 const FLUSH_TIMEOUT_DEFAULT_SECS: u64 = 10;
+
+/// How many writes may wait for the disk before [`Persister::persist`]
+/// blocks until the store catches up. 0 or unset sets no limit.
+pub const MAX_PENDING_ENV: &str = "MYKO_NODE_STORE_MAX_PENDING";
+
+/// How a store is opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreOptions {
+    /// Writes that may wait for the disk before a write blocks. `None` sets
+    /// no limit. There is no default number.
+    pub max_pending: Option<NonZeroU64>,
+}
+
+impl StoreOptions {
+    /// The options [`MAX_PENDING_ENV`] states.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a value that is not a non-negative integer.
+    pub fn from_env() -> Result<Self, StartError> {
+        let max_pending = match std::env::var(MAX_PENDING_ENV) {
+            Err(std::env::VarError::NotPresent) => None,
+            Ok(text) => Some(text.trim().parse::<u64>().ok().map(NonZeroU64::new)),
+            Err(std::env::VarError::NotUnicode(_)) => Some(None),
+        };
+        match max_pending {
+            None => Ok(Self::default()),
+            Some(Some(max_pending)) => Ok(Self { max_pending }),
+            Some(None) => Err(StartError::Option(format!(
+                "{MAX_PENDING_ENV} must be a non-negative integer number of writes (0 sets no \
+                 limit)"
+            ))),
+        }
+    }
+}
 
 type Answer = Result<(), String>;
 
@@ -60,6 +96,8 @@ pub struct Status {
     pub writing: Duration,
     /// Time spent waiting for the disk.
     pub committing: Duration,
+    /// Writes handed over and not yet on the disk.
+    pub pending: u64,
 }
 
 /// A server's durable store, kept as a node.
@@ -88,20 +126,60 @@ struct NodePersister {
     requests: flume::Sender<Request>,
     health: Arc<PersistHealth>,
     flush_limit: Option<Duration>,
+    gate: Arc<Gate>,
+    max_pending: Option<NonZeroU64>,
+}
+
+/// What the persister and the node's thread share about the disk.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    /// Writes handed over and not yet on the disk.
+    pending: u64,
+    /// Why the last commit failed, until a later one succeeds.
+    failure: Option<String>,
+}
+
+impl Gate {
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn committed(&self, writes: u64) {
+        let mut state = self.lock();
+        state.pending = state.pending.saturating_sub(writes);
+        state.failure = None;
+        drop(state);
+        self.moved.notify_all();
+    }
+
+    fn failed(&self, error: String) {
+        self.lock().failure = Some(error);
+        self.moved.notify_all();
+    }
 }
 
 /// What the node's thread reports once it is open.
 struct Report {
     /// The node the journal names.
     node: NodeId,
+    key: PublicKey,
     owner: PrincipalId,
     chain: ChainId,
+    /// Whether the key file already records the chain.
+    marked: bool,
     rows: Vec<(TypeName, Value)>,
 }
 
 impl NodeStore {
-    /// Opens the node whose data folder is `path`, on the log file journal
-    /// in that folder. The folder is made at the first start.
+    /// Opens the node whose data folder is `path`, on the redb journal in
+    /// that folder, with the options the environment states. The folder is
+    /// made at the first start.
     ///
     /// # Errors
     ///
@@ -109,17 +187,29 @@ impl NodeStore {
     /// and the journal do not belong together, or if the journal cannot be
     /// read into rows.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StartError> {
+        Self::open_with(path, StoreOptions::from_env()?)
+    }
+
+    /// As [`Self::open`], with `options`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::open`].
+    pub fn open_with(path: impl Into<PathBuf>, options: StoreOptions) -> Result<Self, StartError> {
         let folder = DataFolder::open(path)?;
-        let journal = LogFileJournal::open(&folder.journal_file())?;
-        Self::start(folder, journal)
+        let path = folder.journal_file();
+        let journal = RedbJournal::open(&path, myko_journal_redb::Options::default())
+            .map_err(|error| StartError::JournalOpen { path, error })?;
+        Self::start(folder, journal, options)
     }
 
     /// Starts the node of `folder` on `journal`.
     ///
     /// At the first start the node writes its first entry, which founds the
-    /// one owner every row sits under and names the node's key. At every
-    /// start after that the node's id is read from the journal, and the key
-    /// file is checked against it.
+    /// one owner every row sits under and names the node's key, flushes it,
+    /// and then marks the key file with that entry's chain. At every start
+    /// after that the key file names the chain, and the journal must hold
+    /// it, opened by the key.
     ///
     /// # Errors
     ///
@@ -127,13 +217,31 @@ impl NodeStore {
     pub fn start<J: Journal + Send + 'static>(
         folder: DataFolder,
         journal: J,
+        options: StoreOptions,
     ) -> Result<Self, StartError> {
+        Self::start_until(folder, journal, options, Step::Marked)
+    }
+
+    fn start_until<J: Journal + Send + 'static>(
+        folder: DataFolder,
+        journal: J,
+        options: StoreOptions,
+        until: Step,
+    ) -> Result<Self, StartError> {
+        if let Some((name, packages)) = item_origin_conflicts().into_iter().next() {
+            return Err(StartError::TypeDefinedTwice {
+                name: name.to_owned(),
+                packages,
+            });
+        }
         let flush_limit = flush_limit()?;
-        let identity = folder.identity(&journal)?;
+        let (key, born) = folder.identity(&journal)?;
         let mut seed = [0_u8; 32];
         getrandom::fill(&mut seed).map_err(|error| StartError::NoEntropy(error.to_string()))?;
 
         let health = Arc::new(PersistHealth::default());
+        let gate = Arc::new(Gate::default());
+        let worker_gate = Arc::clone(&gate);
         let (requests, waiting) = flume::unbounded();
         let (opened, open) = flume::bounded(1);
         let worker_health = Arc::clone(&health);
@@ -143,7 +251,7 @@ impl NodeStore {
                 // NOTE(ts): the node is built here because its clock and
                 // random source need not be `Send`. It never leaves this
                 // thread.
-                match Worker::open(journal, identity, seed, worker_health) {
+                match Worker::open(journal, key, born, seed, worker_health, worker_gate, until) {
                     Ok((worker, report)) => {
                         if opened.send(Ok(report)).is_ok() {
                             worker.run(&waiting);
@@ -156,6 +264,9 @@ impl NodeStore {
         let report = open
             .recv()
             .map_err(|_| StartError::Thread("it stopped before the node opened".to_owned()))??;
+        if !report.marked && until == Step::Marked {
+            folder.mark(&report.key, report.chain)?;
+        }
 
         let node = report.node;
         let host_id = host_id_of(&node);
@@ -177,6 +288,8 @@ impl NodeStore {
                 requests,
                 health,
                 flush_limit,
+                gate,
+                max_pending: options.max_pending,
             }),
             node,
             owner: report.owner,
@@ -321,9 +434,35 @@ impl Persister for NodePersister {
         if event.item.get("id").and_then(Value::as_str).is_none() {
             return Err(self.refuse(&event, "the row has no text id".to_owned()));
         }
+        let mut state = self.gate.lock();
+        loop {
+            if let Some(failure) = &state.failure {
+                let message = format!(
+                    "the node store's last commit failed, and writes are refused until a flush \
+                     reaches the disk: {failure}"
+                );
+                drop(state);
+                return Err(self.refuse(&event, message));
+            }
+            match self.max_pending {
+                Some(max) if state.pending >= max.get() => {
+                    state = self
+                        .gate
+                        .moved
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                _ => break,
+            }
+        }
+        state.pending = state.pending.saturating_add(1);
+        drop(state);
         let entity_type = Arc::clone(&event.item_type);
         self.health.record_enqueue();
         self.requests.send(Request::Write(event)).map_err(|_| {
+            let mut state = self.gate.lock();
+            state.pending = state.pending.saturating_sub(1);
+            drop(state);
             self.health.record_error(STOPPED.to_owned());
             PersistError {
                 entity_type,
@@ -383,6 +522,19 @@ fn host_id_of(node: &NodeId) -> Uuid {
     uuid::Builder::from_custom_bytes(bytes).into_uuid()
 }
 
+/// How far a start goes. Anything short of [`Step::Marked`] stands in, in
+/// tests, for a process killed at that point of a first start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The key file is made, and the first entry is not written.
+    KeyFile,
+    /// The first entry is on the disk, and the key file is not marked.
+    #[cfg(test)]
+    Founded,
+    /// The whole start.
+    Marked,
+}
+
 struct SystemClock;
 
 impl Clock for SystemClock {
@@ -417,8 +569,12 @@ struct Worker<J> {
     rows: Rows,
     names: HashMap<Arc<str>, TypeName>,
     health: Arc<PersistHealth>,
+    gate: Arc<Gate>,
     /// Writes taken in since the last commit that reached the disk.
     uncommitted: u64,
+    /// Writes taken in, refused or not, since the last commit that reached
+    /// the disk.
+    taken: u64,
     /// The first write refused since a flush last reported one, and how many.
     refused: Option<(String, u64)>,
     entries: u64,
@@ -430,17 +586,37 @@ struct Worker<J> {
 impl<J: Journal> Worker<J> {
     fn open(
         journal: J,
-        identity: Identity<Keypair>,
+        key: Keypair,
+        born: Born,
         seed: [u8; 32],
         health: Arc<PersistHealth>,
+        gate: Arc<Gate>,
+        until: Step,
     ) -> Result<(Self, Report), StartError> {
         let env = Env {
             clock: Box::new(SystemClock),
             entropy: Box::new(SeededEntropy { seed, drawn: 0 }),
         };
-        let mut node = Node::open(identity, Grouped::new(journal), env)?;
-        let owner = match founded_owners(node.journal())?.as_slice() {
-            [] => {
+        let mut node = Node::open(Identity::first(key), Grouped::new(journal), env)?;
+        let (owner, marked) = match born {
+            Born::Founded {
+                chain,
+                owner,
+                marked,
+            } => {
+                if chain != ChainId::of(&node.key(), &Root::Principal(owner)) {
+                    return Err(StartError::Chain(format!(
+                        "chain {chain} is not the chain the node's key opens for {owner}"
+                    )));
+                }
+                (owner, marked)
+            }
+            Born::Unborn => {
+                if until == Step::KeyFile {
+                    return Err(StartError::Founding(
+                        "stopped before the first entry".to_owned(),
+                    ));
+                }
                 let (owner, _) = node
                     .found_principal(FoundPrincipal {
                         nodes: NodeList::new(vec![Member {
@@ -457,28 +633,11 @@ impl<J: Journal> Worker<J> {
                     })
                     .map_err(|error| StartError::Founding(error.to_string()))?;
                 node.journal().flush()?;
-                owner
-            }
-            [owner] => *owner,
-            owners => {
-                return Err(StartError::Chain(format!(
-                    "the journal founds {} owners, and this build puts every row under one",
-                    owners.len()
-                )));
+                (owner, false)
             }
         };
-        // The journal now holds the node's first entry. What that entry
-        // names is who the node is.
-        let named = journal_node(node.journal())?.ok_or_else(|| {
-            StartError::Chain("the journal names no one node after its first entry".to_owned())
-        })?;
-        if named != node.id() {
-            return Err(StartError::IdentityMoved {
-                journal: named,
-                opened: node.id(),
-            });
-        }
         let chain = ChainId::of(&node.key(), &Root::Principal(owner));
+        let (id, key) = (node.id(), node.key());
         let rows = fold(node.journal(), &chain)?;
         for ty in rows.types() {
             if let Some(origin) = item_origin(&ty.name)
@@ -504,7 +663,9 @@ impl<J: Journal> Worker<J> {
                 rows,
                 names: HashMap::new(),
                 health,
+                gate,
                 uncommitted: 0,
+                taken: 0,
                 refused: None,
                 entries: 0,
                 commits: 0,
@@ -512,9 +673,11 @@ impl<J: Journal> Worker<J> {
                 committing: Duration::ZERO,
             },
             Report {
-                node: named,
+                node: id,
+                key,
                 owner,
                 chain,
+                marked,
                 rows: live,
             },
         ))
@@ -578,6 +741,11 @@ impl<J: Journal> Worker<J> {
         Ok(())
     }
 
+    fn take(&mut self, event: &MEvent) -> Result<(), String> {
+        self.taken = self.taken.saturating_add(1);
+        self.timed_write(event)
+    }
+
     fn timed_write(&mut self, event: &MEvent) -> Result<(), String> {
         let started = Instant::now();
         let outcome = self.write(event);
@@ -599,11 +767,18 @@ impl<J: Journal> Worker<J> {
                     self.health.record_success_batch(self.uncommitted);
                     self.uncommitted = 0;
                 }
+                self.gate.committed(self.taken);
+                self.taken = 0;
                 Ok(())
             }
             Err(error) => {
-                tracing::error!(%error, "the node store could not reach the disk; it will try again");
+                tracing::error!(
+                    %error,
+                    "the node store could not reach the disk; writes are refused until a flush \
+                     succeeds"
+                );
                 self.health.record_error_no_dequeue(error.to_string());
+                self.gate.failed(error.to_string());
                 Err(error.to_string())
             }
         }
@@ -626,6 +801,7 @@ impl<J: Journal> Worker<J> {
             commits: self.commits,
             writing: self.writing,
             committing: self.committing,
+            pending: self.gate.lock().pending,
         })
     }
 
@@ -638,7 +814,7 @@ impl<J: Journal> Worker<J> {
             let group = waiting.len();
             for request in std::iter::once(first).chain(waiting.try_iter().take(group)) {
                 match request {
-                    Request::Write(event) => match self.timed_write(&event) {
+                    Request::Write(event) => match self.take(&event) {
                         Ok(()) => self.uncommitted = self.uncommitted.saturating_add(1),
                         Err(error) => {
                             tracing::error!(%error, "the node store refused a write");
@@ -688,21 +864,6 @@ impl<J: Journal> Worker<J> {
     }
 }
 
-/// Every principal the journal holds an accepted founding of.
-fn founded_owners<J: Journal>(journal: &J) -> Result<Vec<PrincipalId>, StartError> {
-    let mut owners = Vec::new();
-    for chain in journal.chains()? {
-        for record in journal.at(&chain, Sequence::FIRST)? {
-            if let (Shelf::Accepted, Some(Root::Principal(owner))) =
-                (record.shelf, record.header().founds())
-            {
-                owners.push(owner);
-            }
-        }
-    }
-    Ok(owners)
-}
-
 /// Reads `chain` from its first entry to its newest into rows.
 fn fold<J: Journal>(journal: &J, chain: &ChainId) -> Result<Rows, StartError> {
     let mut rows = Rows::default();
@@ -734,4 +895,78 @@ fn fold<J: Journal>(journal: &J, chain: &ChainId) -> Result<Rows, StartError> {
         at = number.next();
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::panic,
+        clippy::arithmetic_side_effects,
+        clippy::string_slice
+    )]
+
+    use myko_journal_redb::{Options, RedbJournal};
+
+    use myko_entry::Signer as _;
+
+    use super::{NodeStore, Step, StoreOptions};
+    use crate::folder::DataFolder;
+
+    /// Runs a first start in `path` that stops at `until`, as a process
+    /// killed there would, and drops everything it held.
+    fn first_start_until(path: &std::path::Path, until: Step) {
+        let folder = DataFolder::open(path).unwrap();
+        let journal = RedbJournal::open(folder.journal_file(), Options::default()).unwrap();
+        match NodeStore::start_until(folder, journal, StoreOptions::default(), until) {
+            Ok(store) => store.close().unwrap(),
+            Err(error) => assert_eq!(until, Step::KeyFile, "{error}"),
+        }
+    }
+
+    fn reopen_twice(path: &std::path::Path) -> (myko_entry::NodeId, String) {
+        let store = NodeStore::open(path).unwrap();
+        let node = store.node_id();
+        let chain = store.chain();
+        store.close().unwrap();
+        drop(store);
+        let again = NodeStore::open(path).unwrap();
+        assert_eq!(again.node_id(), node, "the id changed on a second open");
+        again.close().unwrap();
+        drop(again);
+        let key = std::fs::read_to_string(path.join("node.key")).unwrap();
+        assert!(
+            key.ends_with(&format!("\n{chain}\n")),
+            "the key file is not marked: {key}"
+        );
+        (node, key)
+    }
+
+    #[test]
+    fn a_first_start_killed_at_any_step_reopens_as_one_node_with_one_id() {
+        for until in [Step::KeyFile, Step::Founded, Step::Marked] {
+            let path = crate::test_folder(&format!("killed-{until:?}")).unwrap();
+            first_start_until(&path, until);
+            let seed = std::fs::read_to_string(path.join("node.key")).unwrap();
+            let seed = seed.lines().next().unwrap().to_owned();
+            let (node, key) = reopen_twice(&path);
+            assert!(key.starts_with(&seed), "{until:?}: a new key was made");
+            assert_eq!(
+                node,
+                myko_entry::NodeId::of_first_key(
+                    &myko_entry::Keypair::from_seed(&hex32(&seed)).public()
+                ),
+                "{until:?}"
+            );
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    fn hex32(text: &str) -> [u8; 32] {
+        let mut seed = [0_u8; 32];
+        for (index, byte) in seed.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        seed
+    }
 }

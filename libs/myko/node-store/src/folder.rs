@@ -1,25 +1,39 @@
 //! The data folder: its lock, the node's secret key, and the check of that
 //! key against the journal.
 //!
-//! The journal says who the node is. The first header of a node's own chain
-//! names the node's first key in signed bytes, and the node id is the hash of
-//! that key. The folder holds the secret half of the key and nothing else
-//! that states identity, so the two can never disagree in silence.
+//! The key file holds the node's secret key and, once the node's first entry
+//! is on the disk, the id of the chain that entry opens: the node's "born"
+//! mark. The first header of that chain names the key in signed bytes, and
+//! the node id is the hash of that key. So the folder can say which chain in
+//! the journal is the node's own without reading any other, and a journal
+//! that lost the node's chain is told apart from a node that never wrote.
+//!
+//! | key file | journal | outcome |
+//! | --- | --- | --- |
+//! | none | empty | first start: a new key |
+//! | none | has entries | refused |
+//! | unmarked | empty | first start continues with that key |
+//! | unmarked | a chain opened by this key | the mark is written |
+//! | unmarked | no chain opened by this key | refused |
+//! | marked | holds the marked chain, opened by this key | open |
+//! | marked | empty or missing | refused: the journal is gone |
+//! | marked | lacks the chain, or another key opened it | refused |
+//!
+//! No path makes a second key or a second id for a folder that has one.
 
 use std::{
-    collections::BTreeSet,
     fs::{File, OpenOptions, TryLockError},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
 };
 
-use myko_entry::{Keypair, NodeId, PublicKey, Sequence, Signer as _};
+use myko_entry::{ChainId, Keypair, PrincipalId, PublicKey, Root, Sequence, Signer as _};
 use myko_journal::{Journal, JournalError};
-use myko_node::Identity;
 
 const LOCK_FILE: &str = "lock";
 const KEY_FILE: &str = "node.key";
-const JOURNAL_FILE: &str = "journal.log";
+const JOURNAL_FILE: &str = "journal.redb";
+const KEY_TEMP_FILE: &str = "node.key.new";
 
 /// Why a node could not start on its data folder.
 #[derive(Debug, thiserror::Error)]
@@ -36,29 +50,48 @@ pub enum StartError {
     )]
     InUse(PathBuf),
     #[error(
-        "the journal in {} has entries, and the key file {} is missing. The node's id comes \
-         from the journal, and its entries were signed with the key {journal_key}. Put that \
-         key file back. No new key was made.",
+        "the journal in {} has entries, and the key file {} is missing. The node's entries \
+         were signed with the key that file held. Put it back. No new key was made.",
         folder.display(),
         key_file.display()
     )]
-    KeyMissing {
+    KeyMissing { folder: PathBuf, key_file: PathBuf },
+    #[error(
+        "the key file {} says the node wrote its first entry in chain {chain}, and the \
+         journal in {} is empty or missing. The journal is gone. The node will not restart \
+         under the same id with nothing behind it. Restore the journal, or remove the whole \
+         folder to start a new node with a new id.",
+        key_file.display(),
+        folder.display()
+    )]
+    JournalGone {
         folder: PathBuf,
         key_file: PathBuf,
-        journal_key: PublicKey,
+        chain: ChainId,
     },
     #[error(
-        "the key file {} holds the key {file_key}, and the journal in {} was written with the \
-         key {journal_key}. The node's id comes from the journal. Put back the key file that \
-         belongs to this journal. Nothing was written.",
+        "the key file {} says the node's chain is {chain}, and the journal in {} {problem}. \
+         The key file and the journal do not belong together. Nothing was written.",
         key_file.display(),
         folder.display()
     )]
     KeyMismatch {
         folder: PathBuf,
         key_file: PathBuf,
+        chain: ChainId,
+        problem: String,
+    },
+    #[error(
+        "the key file {} holds the key {file_key}, which opens no chain in the journal in {}, \
+         and the journal has entries. The key file and the journal do not belong together. \
+         Nothing was written.",
+        key_file.display(),
+        folder.display()
+    )]
+    KeyUnclaimed {
+        folder: PathBuf,
+        key_file: PathBuf,
         file_key: PublicKey,
-        journal_key: PublicKey,
     },
     #[error("the key file {} is not a node key: {reason}", path.display())]
     KeyUnreadable { path: PathBuf, reason: &'static str },
@@ -68,17 +101,19 @@ pub enum StartError {
         path.display()
     )]
     KeyExposed { path: PathBuf, mode: u32 },
-    #[error(
-        "the journal in {} holds chains signed with {count} keys. This build takes the one key \
-         a journal names as the node's own, and cannot tell which of several is. That needs \
-         the journal to say which entry it committed first.",
-        folder.display()
-    )]
-    ManyKeys { folder: PathBuf, count: usize },
-    #[error("the journal names the node {journal}, and the node opened as {opened}")]
-    IdentityMoved { journal: NodeId, opened: NodeId },
     #[error("{0}")]
     Journal(#[from] JournalError),
+    #[error("the journal {} did not open: {error}", path.display())]
+    JournalOpen {
+        path: PathBuf,
+        error: myko_journal_redb::OpenError,
+    },
+    #[error(
+        "the entity type {name} is defined by more than one package ({}). A store names each \
+         type by the package that defines it, so it cannot tell these apart. Rename one.",
+        packages.join(", ")
+    )]
+    TypeDefinedTwice { name: String, packages: Vec<String> },
     #[error("the node could not write its first entry: {0}")]
     Founding(String),
     #[error("the node's chain cannot be read into rows: {0}")]
@@ -95,6 +130,8 @@ pub enum StartError {
     },
     #[error("{0}")]
     TimeLimit(String),
+    #[error("{0}")]
+    Option(String),
     #[error("the operating system gave no random bytes: {0}")]
     NoEntropy(String),
     #[error("the store's thread could not start: {0}")]
@@ -139,7 +176,7 @@ impl DataFolder {
         &self.path
     }
 
-    /// Where the log file journal of this folder lives.
+    /// Where the journal of this folder lives.
     #[must_use]
     pub fn journal_file(&self) -> PathBuf {
         self.path.join(JOURNAL_FILE)
@@ -150,57 +187,137 @@ impl DataFolder {
         self.path.join(KEY_FILE)
     }
 
-    /// Who `journal` says the node is, with the secret key from this folder.
-    ///
-    /// A journal with no entry names no node yet. Then the key in the folder
-    /// is used, or made if there is none, and the node's first entry will
-    /// name it.
+    /// The node's key and where its chain stands, from the key file and
+    /// `journal`, by the table at the top of this module.
     ///
     /// # Errors
     ///
-    /// Refuses a journal with entries beside a missing key file, and a key
-    /// file that holds another key than the journal names. Neither makes a
-    /// new key.
-    pub fn identity<J: Journal>(&self, journal: &J) -> Result<Identity<Keypair>, StartError> {
-        let named = named_keys(journal)?;
-        let journal_key = match named.len() {
-            0 | 1 => named.into_iter().next(),
-            count => {
-                return Err(StartError::ManyKeys {
-                    folder: self.path.clone(),
-                    count,
-                });
+    /// Every refusal in that table. None makes a key.
+    pub(crate) fn identity<J: Journal>(&self, journal: &J) -> Result<(Keypair, Born), StartError> {
+        let Some(file) = self.read_key()? else {
+            if journal_is_empty(journal)? {
+                return Ok((self.make_key()?, Born::Unborn));
             }
+            return Err(StartError::KeyMissing {
+                folder: self.path.clone(),
+                key_file: self.key_file(),
+            });
         };
-        match (journal_key, self.read_key()?) {
-            (None, None) => Ok(Identity::first(self.make_key()?)),
-            (None, Some(key)) => {
-                tracing::warn!(
-                    folder = %self.path.display(),
-                    "the data folder has a node key and an empty journal; the node starts its \
-                     chain with that key"
-                );
-                Ok(Identity::first(key))
+        let born = match file.born {
+            Some(chain) => self.marked_chain(journal, &file.key, chain)?,
+            None if journal_is_empty(journal)? => Born::Unborn,
+            None => self.unmarked_chain(journal, &file.key)?,
+        };
+        Ok((file.key, born))
+    }
+
+    /// Checks the marked chain: present, and opened by `key`. Reads that one
+    /// chain only.
+    fn marked_chain<J: Journal>(
+        &self,
+        journal: &J,
+        key: &Keypair,
+        chain: ChainId,
+    ) -> Result<Born, StartError> {
+        let mismatch = |problem: String| StartError::KeyMismatch {
+            folder: self.path.clone(),
+            key_file: self.key_file(),
+            chain,
+            problem,
+        };
+        let records = journal.at(&chain, Sequence::FIRST)?;
+        let [record] = records.as_slice() else {
+            if records.is_empty() {
+                if journal_is_empty(journal)? {
+                    return Err(StartError::JournalGone {
+                        folder: self.path.clone(),
+                        key_file: self.key_file(),
+                        chain,
+                    });
+                }
+                return Err(mismatch("does not hold that chain".to_owned()));
             }
-            (Some(journal_key), None) => Err(StartError::KeyMissing {
+            return Err(mismatch(
+                "holds a fork at that chain's first entry".to_owned(),
+            ));
+        };
+        let founded = founded_by(record.header(), &key.public())
+            .filter(|(_, opened)| *opened == chain)
+            .ok_or_else(|| {
+                mismatch(format!(
+                    "opened that chain with another key than {}",
+                    key.public()
+                ))
+            })?;
+        Ok(Born::Founded {
+            chain,
+            owner: founded.0,
+            marked: true,
+        })
+    }
+
+    /// Finds the chain `key` founded, for a node that wrote its first entry
+    /// and stopped before it marked the key file. Only this crash path reads
+    /// every chain's first entry, because before the mark nothing else says
+    /// which chain is the node's.
+    fn unmarked_chain<J: Journal>(&self, journal: &J, key: &Keypair) -> Result<Born, StartError> {
+        let public = key.public();
+        let mut found = Vec::new();
+        for chain in journal.chains()? {
+            for record in journal.at(&chain, Sequence::FIRST)? {
+                if let Some((owner, opened)) = founded_by(record.header(), &public)
+                    && opened == chain
+                {
+                    found.push((owner, chain));
+                }
+            }
+        }
+        match found.as_slice() {
+            [(owner, chain)] => Ok(Born::Founded {
+                chain: *chain,
+                owner: *owner,
+                marked: false,
+            }),
+            _ => Err(StartError::KeyUnclaimed {
                 folder: self.path.clone(),
                 key_file: self.key_file(),
-                journal_key,
-            }),
-            (Some(journal_key), Some(key)) if key.public() == journal_key => Ok(Identity {
-                node: NodeId::of_first_key(&journal_key),
-                key,
-            }),
-            (Some(journal_key), Some(key)) => Err(StartError::KeyMismatch {
-                folder: self.path.clone(),
-                key_file: self.key_file(),
-                file_key: key.public(),
-                journal_key,
+                file_key: public,
             }),
         }
     }
 
-    fn read_key(&self) -> Result<Option<Keypair>, StartError> {
+    /// Writes the born mark: the key file again, with `chain`, by a new file
+    /// that replaces the old one only once it is on the disk.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the key file no longer holds `key`.
+    pub(crate) fn mark(&self, key: &PublicKey, chain: ChainId) -> Result<(), StartError> {
+        let file = self
+            .read_key()?
+            .filter(|file| file.key.public() == *key)
+            .ok_or_else(|| StartError::KeyUnreadable {
+                path: self.key_file(),
+                reason: "it no longer holds the key the node opened with",
+            })?;
+        let temp = self.path.join(KEY_TEMP_FILE);
+        let folder = |error| StartError::Folder {
+            path: temp.clone(),
+            error,
+        };
+        match std::fs::remove_file(&temp) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(folder(error));
+            }
+            _ => {}
+        }
+        write_new_private(&temp, &key_text(&file.seed, Some(chain))).map_err(folder)?;
+        std::fs::rename(&temp, self.key_file())
+            .and_then(|()| File::open(&self.path)?.sync_all())
+            .map_err(folder)
+    }
+
+    fn read_key(&self) -> Result<Option<KeyFile>, StartError> {
         let path = self.key_file();
         let folder = |error| StartError::Folder {
             path: path.clone(),
@@ -221,11 +338,36 @@ impl DataFolder {
         }
         let mut text = String::new();
         file.read_to_string(&mut text).map_err(folder)?;
-        let seed = unhex(text.trim_end()).ok_or(StartError::KeyUnreadable {
-            path,
-            reason: "it does not hold 64 lowercase hexadecimal digits",
-        })?;
-        Ok(Some(Keypair::from_seed(&seed)))
+        let mut lines = text.lines();
+        let seed = lines
+            .next()
+            .and_then(unhex)
+            .ok_or_else(|| StartError::KeyUnreadable {
+                path: path.clone(),
+                reason: "its first line is not 64 lowercase hexadecimal digits",
+            })?;
+        let born = match (lines.next(), lines.next()) {
+            (None, None) => None,
+            (Some(chain), None) => {
+                Some(
+                    ChainId::parse(chain).map_err(|_| StartError::KeyUnreadable {
+                        path: path.clone(),
+                        reason: "its second line is not a chain id",
+                    })?,
+                )
+            }
+            _ => {
+                return Err(StartError::KeyUnreadable {
+                    path,
+                    reason: "it has more than two lines",
+                });
+            }
+        };
+        Ok(Some(KeyFile {
+            seed,
+            key: Keypair::from_seed(&seed),
+            born,
+        }))
     }
 
     fn make_key(&self) -> Result<Keypair, StartError> {
@@ -236,46 +378,69 @@ impl DataFolder {
         };
         let mut seed = [0_u8; 32];
         getrandom::fill(&mut seed).map_err(|error| StartError::NoEntropy(error.to_string()))?;
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).map_err(folder)?;
-        file.write_all(format!("{}\n", hex(&seed)).as_bytes())
-            .and_then(|()| file.sync_all())
+        let key = Keypair::from_seed(&seed);
+        write_new_private(&path, &key_text(&seed, None))
             .and_then(|()| File::open(&self.path)?.sync_all())
             .map_err(folder)?;
-        Ok(Keypair::from_seed(&seed))
+        Ok(key)
     }
 }
 
-/// Every key that the first header of a chain in `journal` names.
-fn named_keys<J: Journal>(journal: &J) -> Result<BTreeSet<PublicKey>, JournalError> {
-    let mut keys = BTreeSet::new();
-    for chain in journal.chains()? {
-        for record in journal.at(&chain, Sequence::FIRST)? {
-            keys.extend(record.header().opening().map(|(key, _)| key));
+/// Where a node's chain stands at open.
+#[derive(Debug, Clone, Copy)]
+pub enum Born {
+    /// No entry yet. The node founds its owner first.
+    Unborn,
+    /// The node's first entry founded `owner` in `chain`. `marked` says
+    /// whether the key file records it yet.
+    Founded {
+        chain: ChainId,
+        owner: PrincipalId,
+        marked: bool,
+    },
+}
+
+struct KeyFile {
+    seed: [u8; 32],
+    key: Keypair,
+    born: Option<ChainId>,
+}
+
+/// The owner a first header founds and the chain it opens, when `key`
+/// signed it.
+fn founded_by(
+    header: &myko_entry::SignedHeader,
+    key: &PublicKey,
+) -> Option<(PrincipalId, ChainId)> {
+    match (header.opening(), header.founds()) {
+        (Some((opener, _)), Some(Root::Principal(owner))) if opener == *key => {
+            Some((owner, header.chain()))
         }
+        _ => None,
     }
-    Ok(keys)
 }
 
-/// The node `journal` names: the hash of the one key its chains open with.
-/// `None` while the journal has no entry.
-///
-/// # Errors
-///
-/// Returns an error if the journal cannot be read.
-pub fn journal_node<J: Journal>(journal: &J) -> Result<Option<NodeId>, JournalError> {
-    let keys = named_keys(journal)?;
-    let mut keys = keys.iter();
-    Ok(match (keys.next(), keys.next()) {
-        (Some(key), None) => Some(NodeId::of_first_key(key)),
-        _ => None,
-    })
+fn journal_is_empty<J: Journal>(journal: &J) -> Result<bool, JournalError> {
+    Ok(journal.chains()?.is_empty() && journal.set_aside()?.is_empty())
+}
+
+fn key_text(seed: &[u8; 32], born: Option<ChainId>) -> String {
+    let seed = hex(seed);
+    born.map_or_else(|| format!("{seed}\n"), |chain| format!("{seed}\n{chain}\n"))
+}
+
+/// Makes `path`, readable by its owner only, writes `text` and flushes it.
+fn write_new_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 fn hex(bytes: &[u8]) -> String {

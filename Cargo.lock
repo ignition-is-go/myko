@@ -5205,6 +5205,7 @@ dependencies = [
  "myko",
  "myko-entry",
  "myko-journal",
+ "myko-journal-redb",
  "myko-node",
  "myko-server",
  "serde",

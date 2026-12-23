@@ -20,7 +20,8 @@ use myko_entry::{
     Unverified,
 };
 use myko_journal::{Journal, Shelf};
-use myko_node_store::{LogFileJournal, NodeStore, journal_node};
+use myko_journal_redb::{Options, RedbJournal};
+use myko_node_store::NodeStore;
 use myko_server::{DurableStore as _, MykoServer};
 use uuid::Uuid;
 
@@ -102,7 +103,7 @@ struct Written {
 /// Reads the chain from the journal file, and checks every entry from its
 /// bytes against the key the chain's first header names.
 fn chain_from_disk(folder: &Path, chain: &ChainId) -> (PublicKey, Vec<Written>) {
-    let journal = LogFileJournal::open(&folder.join("journal.log")).unwrap();
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     assert_eq!(journal.chains().unwrap(), [*chain]);
     assert!(journal.forks().unwrap().is_empty());
     assert!(journal.set_aside().unwrap().is_empty());
@@ -204,8 +205,6 @@ fn a_server_on_a_data_folder_finds_its_rows_after_a_restart() {
     let (key, written) = chain_from_disk(&folder, &before.chain);
     // The node id is the one the journal's first entry establishes.
     assert_eq!(NodeId::of_first_key(&key), before.node);
-    let journal = LogFileJournal::open(&folder.join("journal.log")).unwrap();
-    assert_eq!(journal_node(&journal).unwrap(), Some(before.node));
 
     // The founding, four new rows, one changed field, one removal.
     assert_eq!(written.len(), 7);
@@ -290,6 +289,18 @@ fn a_second_store_on_one_folder_is_refused() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Every chain of the folder's journal with its top. redb rewrites its file
+/// header on open, so the bytes are not compared.
+fn journal_state(folder: &Path) -> Vec<(ChainId, Option<Sequence>)> {
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    journal
+        .chains()
+        .unwrap()
+        .into_iter()
+        .map(|chain| (chain, journal.top(&chain).unwrap()))
+        .collect()
+}
+
 /// A folder whose journal has entries, closed, with its node id.
 fn written_folder(name: &str) -> (std::path::PathBuf, NodeId) {
     let folder = common::folder(name);
@@ -305,14 +316,14 @@ fn written_folder(name: &str) -> (std::path::PathBuf, NodeId) {
 fn a_missing_key_beside_a_journal_is_refused_and_no_key_is_made() {
     let (folder, _) = written_folder("key-missing");
     let key_file = folder.join("node.key");
-    let journal = std::fs::read(folder.join("journal.log")).unwrap();
+    let journal = journal_state(&folder);
     std::fs::remove_file(&key_file).unwrap();
 
     let refused = NodeStore::open(&folder).err().unwrap().to_string();
     assert!(refused.contains("is missing"), "{refused}");
     assert!(refused.contains("No new key was made"), "{refused}");
     assert!(!key_file.exists(), "a key was made");
-    assert_eq!(std::fs::read(folder.join("journal.log")).unwrap(), journal);
+    assert_eq!(journal_state(&folder), journal, "the journal changed");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -325,13 +336,13 @@ fn another_key_beside_a_journal_is_refused_and_the_right_key_is_taken_back() {
     let (other, _) = written_folder("key-donor");
     let key_file = folder.join("node.key");
     let own = std::fs::read(&key_file).unwrap();
-    let journal = std::fs::read(folder.join("journal.log")).unwrap();
+    let journal = journal_state(&folder);
 
     std::fs::copy(other.join("node.key"), &key_file).unwrap();
     let refused = NodeStore::open(&folder).err().unwrap().to_string();
     assert!(refused.contains("Nothing was written"), "{refused}");
-    assert!(refused.contains("belongs to this journal"), "{refused}");
-    assert_eq!(std::fs::read(folder.join("journal.log")).unwrap(), journal);
+    assert!(refused.contains("do not belong together"), "{refused}");
+    assert_eq!(journal_state(&folder), journal, "the journal changed");
 
     std::fs::write(&key_file, &own).unwrap();
     std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o644)).unwrap();
