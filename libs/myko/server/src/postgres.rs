@@ -21,8 +21,8 @@ use myko::{
     hyphae::{Cell, CellImmutable, CellMutable, Mutable},
     server::{
         CheckedPersistError, CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey,
-        HistoryEvent, HistoryPage, MykoServerContext, PersistError, PersistHealth, Persister,
-        RevisionGuard,
+        HistoryEvent, HistoryPage, LogId, LogRow, LogTail, MykoServerContext, PersistError,
+        PersistHealth, Persister, RevisionGuard,
     },
     store::StoreRegistry,
     wire::QueryWindow,
@@ -1332,6 +1332,7 @@ fn load_consumer_snapshot(
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
     ctx: &MykoServerContext,
+    tail: &mut LogTail,
     mut saga_cursor: Option<&mut SagaCursor>,
 ) -> Result<(i64, usize, TailGaps), String> {
     info!(
@@ -1385,6 +1386,11 @@ fn load_consumer_snapshot(
         let id: i64 = row.get(0);
         gaps.open_range(id, id, now);
     }
+    if let Some(cursor) = saga_cursor.as_deref_mut() {
+        cursor
+            .locate(&mut snapshot, high_water, &mut gaps)
+            .map_err(pg_error("query(saga cursor position)"))?;
+    }
     let source = if schema::latest_table_ready(&mut snapshot, &config.table)
         .map_err(pg_error("query(schema version)"))?
     {
@@ -1394,12 +1400,17 @@ fn load_consumer_snapshot(
     };
     info!("Postgres snapshot source: {source:?}");
     let snapshot_types = snapshot_item_types(handler_registry);
-    let params: [&(dyn postgres::types::ToSql + Sync); 2] = [&high_water, &snapshot_types];
+    // An open id may commit as an older row of an item whose latest row is a delete, so
+    // the snapshot reads deletes above the lowest one.
+    let oldest_open = gaps.first();
+    let keep_deletes_above = oldest_open.unwrap_or(high_water);
+    let params: [&(dyn postgres::types::ToSql + Sync); 3] =
+        [&high_water, &snapshot_types, &keep_deletes_above];
     let mut rows = snapshot
         .query_raw(&snapshot_sql(&config.table, source), params)
         .map_err(pg_error("query(snapshot latest events)"))?;
     let mut count = 0_usize;
-    let mut loading = ctx.load_log();
+    let mut loading = tail.load(oldest_open.map(log_id));
     while let Some(row) = rows
         .next()
         .map_err(pg_error("stream(snapshot latest events)"))?
@@ -1407,16 +1418,16 @@ fn load_consumer_snapshot(
         let id: i64 = row.get(0);
         let event_json: String = row.get(1);
         match MEvent::from_str_trim(&event_json) {
-            Ok(event) => loading.push(&event),
+            Ok(event) => loading.push_at(log_id(id), &event),
             Err(error) => error!("Invalid postgres snapshot row id={id}: {error}"),
         }
         count = count.saturating_add(1);
     }
     drop(rows);
     // In the same snapshot, so a row it hands the sagas is one the tail will not apply again.
-    if let Some(cursor) = saga_cursor.as_deref_mut() {
+    if let Some(cursor) = saga_cursor.as_deref() {
         cursor
-            .resume(&mut snapshot, high_water, &mut gaps, ctx)
+            .resume(&mut snapshot, high_water, ctx)
             .map_err(pg_error("query(saga cursor replay)"))?;
     }
     snapshot.commit().map_err(pg_error("commit(snapshot)"))?;
@@ -1462,13 +1473,15 @@ enum SnapshotSource {
     EventsSkipScan,
 }
 
-/// Latest event at or below `$1` for every item of the types in `$2`, keeping SET rows.
+/// Latest event at or below `$1` for every item of the types in `$2`, keeping SET rows
+/// and, above `$3`, deletes.
 fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
     let events = qi(table);
     match source {
         SnapshotSource::LatestTable => format!(
             "SELECT last_id, event::text FROM {} \
-             WHERE change_type = 'SET' AND item_type = ANY($2) AND last_id <= $1 ORDER BY last_id ASC",
+             WHERE (change_type = 'SET' OR last_id > $3) AND item_type = ANY($2) AND last_id <= $1 \
+             ORDER BY last_id ASC",
             qi(&format!("{table}_latest"))
         ),
         // NOTE(ts): Select each item's latest event, deletes included, before filtering on
@@ -1497,7 +1510,7 @@ fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
             SELECT e.id, e.event::text
             FROM latest
             JOIN {events} e ON e.id = latest.id
-            WHERE e.change_type = 'SET'
+            WHERE e.change_type = 'SET' OR e.id > $3
             ORDER BY e.id ASC
             "
         ),
@@ -1522,12 +1535,8 @@ impl TailSql {
                 "SELECT id, item_type, item_id, CASE WHEN item_type = ANY($3) THEN event::text END \
                  FROM {table} WHERE id > $1 AND id <= $2 ORDER BY id ASC LIMIT $4"
             ),
-            // A late row that a newer row of the same item already replaced is dropped:
-            // applying it would put the item back to an older state than the snapshot a
-            // restarted host loads (the latest table keeps the highest id per item).
             late: format!(
-                "SELECT e.id, e.item_type, e.item_id, CASE WHEN e.item_type = ANY($2) THEN e.event::text END, \
-                 EXISTS (SELECT 1 FROM {table} n WHERE n.item_type = e.item_type AND n.item_id = e.item_id AND n.id > e.id) \
+                "SELECT e.id, e.item_type, e.item_id, CASE WHEN e.item_type = ANY($2) THEN e.event::text END \
                  FROM {table} e WHERE e.id = ANY($1) ORDER BY e.id ASC"
             ),
         }
@@ -1545,11 +1554,14 @@ fn run_consumer_loop(
     let mut reader = connect_consumer_client("reader", config)?;
     let mut listener = connect_listener_client(config)?;
     check_server_settings(&mut reader);
+    // Ends with this thread, and with it the host's tracking of its own rows.
+    let mut tail = ctx.log_tail();
     let (high_water, snapshot_count, mut gaps) = load_consumer_snapshot(
         &mut reader,
         config,
         handler_registry,
         ctx,
+        &mut tail,
         saga_cursor.as_mut(),
     )?;
     let TailSql {
@@ -1573,6 +1585,8 @@ fn run_consumer_loop(
         if let Some(cursor) = saga_cursor.as_mut() {
             cursor.tick(&mut reader, last_seen_id, &gaps);
         }
+        // Applies a row kept back while a write of its item ran.
+        tail.read(&[], gaps.first().map(log_id));
         if !gaps.is_empty() && last_gap_check.elapsed() >= PG_GAP_RECHECK {
             last_gap_check = Instant::now();
             apply_late_rows(
@@ -1581,7 +1595,7 @@ fn run_consumer_loop(
                 &gap_sql,
                 &tailed_types,
                 &mut gaps,
-                ctx,
+                &mut tail,
                 history_replay,
             );
         }
@@ -1623,7 +1637,7 @@ fn run_consumer_loop(
             }
         };
         if !rows.is_empty() {
-            apply_tail_rows(ctx, history_replay, rows);
+            apply_tail_rows(&mut tail, &gaps, history_replay, rows);
             continue;
         }
 
@@ -1661,7 +1675,7 @@ fn apply_late_rows(
     gap_sql: &str,
     tailed_types: &[String],
     gaps: &mut TailGaps,
-    ctx: &MykoServerContext,
+    tail: &mut LogTail,
     history_replay: &PostgresHistoryReplayProvider,
 ) {
     let expired = gaps.expire(Instant::now(), GAP_TTL);
@@ -1681,16 +1695,11 @@ fn apply_late_rows(
             return;
         }
     };
-    let mut applied = Vec::with_capacity(late.len());
-    for row in late {
-        let tail = TailRow::from_row(&row);
-        gaps.close(tail.id);
-        let superseded: bool = row.get(4);
-        if !superseded {
-            applied.push(tail);
-        }
+    let late: Vec<TailRow> = late.iter().map(TailRow::from_row).collect();
+    for row in &late {
+        gaps.close(row.id);
     }
-    apply_tail_rows(ctx, history_replay, applied);
+    apply_tail_rows(tail, gaps, history_replay, late);
 }
 
 /// A row the tail fetched: its id, its item, and its event when this server parses the
@@ -1745,10 +1754,17 @@ fn complete_changes_len(rows: &mut Vec<TailRow>) {
     }
 }
 
-/// Applies fetched rows in log order. A run of rows sharing a transaction id is one
-/// change by its writer and applies as one batch, so observers never see part of it.
+/// A log id as the host takes it. The table's ids start at one.
+fn log_id(id: i64) -> LogId {
+    LogId(u64::try_from(id).unwrap_or_default())
+}
+
+/// Hands fetched rows to the host in id order. A run of rows sharing a transaction id
+/// is one change by its writer and applies as one batch, so observers never see part
+/// of it.
 fn apply_tail_rows(
-    ctx: &MykoServerContext,
+    tail: &mut LogTail,
+    gaps: &TailGaps,
     history_replay: &PostgresHistoryReplayProvider,
     rows: Vec<TailRow>,
 ) {
@@ -1756,11 +1772,14 @@ fn apply_tail_rows(
     let mut observed = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(event) = row.event {
-            events.push(event);
+            events.push(LogRow {
+                id: log_id(row.id),
+                event,
+            });
             observed.push((row.key, row.id));
         }
     }
-    ctx.apply_logged_events(&events);
+    tail.read(&events, gaps.first().map(log_id));
     for (key, id) in observed {
         history_replay.observe_committed(key, id);
     }

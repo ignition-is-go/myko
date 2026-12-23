@@ -123,21 +123,20 @@ impl SagaCursor {
         client.batch_execute(&self.sql.create)
     }
 
-    /// Hands the sagas every row of their types that `snapshot` shows after
-    /// the saved position, oldest id first, and opens in `gaps` the ids the
-    /// position still waits on that have not committed. Returns how many rows
-    /// were handed over; a service with no saved position, or one saved past
-    /// `high_water`, gets none and starts at the snapshot.
-    pub(super) fn resume(
+    /// Loads the saved position and opens in `gaps` the ids it still waits on
+    /// that have not committed. A service with no saved position, or one
+    /// saved past `high_water`, starts at the snapshot. Call it before the
+    /// snapshot's rows are read: which deletes they hold depends on the
+    /// lowest open id.
+    pub(super) fn locate(
         &mut self,
         snapshot: &mut Transaction<'_>,
         high_water: i64,
         gaps: &mut TailGaps,
-        ctx: &MykoServerContext,
-    ) -> Result<usize, ::postgres::Error> {
+    ) -> Result<(), ::postgres::Error> {
         let Some(row) = snapshot.query_opt(&self.sql.load, &[&self.service])? else {
             info!(service = %self.service, "Saga cursor starts at the snapshot (high_water={high_water})");
-            return Ok(0);
+            return Ok(());
         };
         let saved = Position {
             watermark: row.get(0),
@@ -150,13 +149,29 @@ impl SagaCursor {
                 high_water,
                 "Saga cursor is past the end of the log, which was recreated; it starts at the snapshot"
             );
-            return Ok(0);
+            return Ok(());
         }
         let now = Instant::now();
         for row in snapshot.query(&self.sql.absent, &[&saved.pending])? {
             let id: i64 = row.get(0);
             gaps.open_range(id, id, now);
         }
+        self.saved = Some(saved);
+        Ok(())
+    }
+
+    /// Hands the sagas every row of their types that `snapshot` shows after
+    /// the position [`locate`](Self::locate) loaded, oldest id first. Returns
+    /// how many rows were handed over.
+    pub(super) fn resume(
+        &self,
+        snapshot: &mut Transaction<'_>,
+        high_water: i64,
+        ctx: &MykoServerContext,
+    ) -> Result<usize, ::postgres::Error> {
+        let Some(saved) = &self.saved else {
+            return Ok(0);
+        };
         let types = saga_item_types();
         let params: [&(dyn ::postgres::types::ToSql + Sync); 4] =
             [&saved.watermark, &high_water, &saved.pending, &types];
@@ -182,7 +197,6 @@ impl SagaCursor {
             replayed,
             "Saga cursor handed its sagas the rows committed after it"
         );
-        self.saved = Some(saved);
         Ok(replayed)
     }
 

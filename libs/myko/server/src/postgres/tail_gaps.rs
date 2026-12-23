@@ -61,6 +61,11 @@ impl TailGaps {
         self.open.keys().copied().collect()
     }
 
+    /// The lowest id still absent.
+    pub(super) fn first(&self) -> Option<i64> {
+        self.open.keys().next().copied()
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.open.is_empty()
     }
