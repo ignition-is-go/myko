@@ -311,6 +311,32 @@ async fn a_public_document_at_the_configured_mcp_path_stops_the_server_starting(
 }
 
 #[tokio::test]
+async fn an_oauth_api_url_that_is_the_mcp_endpoint_stops_the_server_starting() -> TestResult {
+    for (api, mcp_path) in [
+        ("https://api.example/myko/mcp", "/myko/mcp"),
+        ("https://api.example/myko/mcp/", "/myko/mcp"),
+        ("https://api.example/tools", "/tools"),
+    ] {
+        let api = myko_auth::OAuthResource::new(api, vec!["https://login.example/".into()])?;
+        let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy)).with_oauth(api);
+        let error = timeout(
+            Duration::from_secs(5),
+            MykoServer::builder()
+                .with_mcp_path(mcp_path)
+                .with_bind_addr("127.0.0.1:0".parse()?)
+                .with_auth_provider(Arc::new(provider))
+                .build()
+                .run_ws_loop(),
+        )
+        .await?
+        .err()
+        .ok_or("the server started")?;
+        assert!(error.to_string().contains("public URL"), "{error}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_public_document_named_mcp_is_allowed_when_mcp_lives_elsewhere() -> TestResult {
     let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy))
         .with_public_document("mcp", json!({"ok": true}))?;

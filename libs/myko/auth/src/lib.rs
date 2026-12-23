@@ -483,7 +483,8 @@ impl MykoAuthProvider {
     /// The preferred way to accept OAuth bearer tokens. `api` describes the
     /// server's public URL, with no trailing slash, such as
     /// `https://myko.example.com` or `http://localhost:5155`. Its scopes and
-    /// `401` hint apply to both resources.
+    /// `401` hint apply to both resources. A Myko server refuses to start when
+    /// `api` is the MCP endpoint's own URL.
     ///
     /// The server derives the MCP endpoint's resource, `<public URL><MCP path>`,
     /// and serves each resource's RFC 9728 metadata at its own well-known path.
@@ -491,7 +492,8 @@ impl MykoAuthProvider {
     /// [`Authenticator::authenticate_for`] against the resource it was
     /// presented to: the MCP endpoint's for MCP requests, the API's for the
     /// WebSocket. So MCP clients sign in for the MCP endpoint, and its tokens
-    /// open nothing else.
+    /// open nothing else. An [`Authenticator`] that keeps the default
+    /// `authenticate_for` skips this check.
     #[must_use]
     pub fn with_oauth(mut self, api: OAuthResource) -> Self {
         self.mcp_oauth = api.at_path(oauth::DEFAULT_MCP_PATH).ok();
