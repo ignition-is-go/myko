@@ -1,0 +1,102 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use myko_entry::{ChainId, EntryId, Sequence, Starts};
+
+use crate::{Journal, JournalError, Record, Shelf};
+
+/// A journal that lives in memory.
+///
+/// A clone is a copy of the disk as it was, so a test can roll a node back or
+/// run two copies of one node.
+#[derive(Debug, Clone, Default)]
+pub struct MemoryJournal {
+    starts: u32,
+    records: BTreeMap<EntryId, Record>,
+    places: BTreeMap<(ChainId, Sequence), BTreeSet<EntryId>>,
+}
+
+impl MemoryJournal {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Journal for MemoryJournal {
+    fn start(&mut self) -> Result<Starts, JournalError> {
+        self.starts = self
+            .starts
+            .checked_add(1)
+            .ok_or_else(|| JournalError("the start count is used up".to_owned()))?;
+        Ok(Starts(self.starts))
+    }
+
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        for record in batch {
+            let header = record.header();
+            self.places
+                .entry((header.chain(), record.number()))
+                .or_default()
+                .insert(header.id());
+            self.records.insert(header.id(), record);
+        }
+        Ok(())
+    }
+
+    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+        Ok(self.records.get(id).cloned())
+    }
+
+    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+        Ok(self
+            .places
+            .get(&(*chain, number))
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.records.get(id).cloned())
+            .collect())
+    }
+
+    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        Ok(self
+            .places
+            .range((*chain, Sequence::FIRST)..)
+            .take_while(|((found, _), _)| found == chain)
+            .map(|((_, number), _)| *number)
+            .last())
+    }
+
+    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        let chains: BTreeSet<_> = self.places.keys().map(|(chain, _)| *chain).collect();
+        Ok(chains.into_iter().collect())
+    }
+
+    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+        Ok(self
+            .places
+            .iter()
+            .filter(|(_, entries)| entries.len() > 1)
+            .map(|(place, _)| *place)
+            .collect())
+    }
+
+    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+        Ok(self
+            .records
+            .values()
+            .filter(|record| record.shelf != Shelf::Accepted)
+            .cloned()
+            .collect())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_journal_keeps_the_journal_contract() -> Result<(), String> {
+        crate::conformance(MemoryJournal::new, |journal| journal)
+    }
+}

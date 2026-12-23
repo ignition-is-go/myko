@@ -1,0 +1,227 @@
+//! The entry format as its users see it: ids, the one byte form, and the two
+//! proofs of agreement.
+
+#![allow(clippy::panic_in_result_fn)]
+
+use std::error::Error;
+
+use myko_entry::{
+    Content, Delivery, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair, Link,
+    ListChangeRefused, ListProposal, ListVersion, MajorityRefused, Malformed, Member, Millis,
+    NodeId, NodeList, Opens, Place, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt,
+    Signer as _, Signs, Starts, TypeName, Unsigned, Unsound, Unverified,
+};
+
+type Outcome = Result<(), Box<dyn Error>>;
+
+const VOTER: Roles = Roles {
+    signs: Signs::Votes,
+    hosts_proof_page: false,
+};
+
+fn key(seed: u8) -> Keypair {
+    Keypair::from_seed(&[seed; 32])
+}
+
+fn member(seed: u8) -> Member {
+    Member {
+        node: NodeId::of_first_key(&key(seed).public()),
+        key: key(seed).public(),
+        roles: VOTER,
+    }
+}
+
+fn list(seeds: &[u8]) -> Result<NodeList, Box<dyn Error>> {
+    Ok(NodeList::new(seeds.iter().copied().map(member).collect())?)
+}
+
+fn found(founder: u8, salt: u8) -> Result<(PrincipalId, Entry), Box<dyn Error>> {
+    let content = Content::FoundPrincipal(FoundPrincipal {
+        nodes: list(&[founder])?,
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    });
+    let place = Place::First {
+        key: key(founder).public(),
+        opens: Opens::Founding(RootKind::Principal),
+    };
+    let entry = Unsigned::new(
+        RuleSet::CURRENT,
+        Starts(1),
+        place,
+        &content,
+        Salt([salt; 32]),
+    )
+    .sign(&key(founder));
+    match entry.header().founds() {
+        Some(Root::Principal(id)) => Ok((id, entry)),
+        _ => Err("a principal founding founds a principal".into()),
+    }
+}
+
+/// The published vectors of the id rules. The keys are the first two test
+/// keys of RFC 8032.
+#[test]
+fn ids_reproduce_the_published_vectors() -> Outcome {
+    for (key_text, node_id) in [
+        (
+            "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            "node-blake3:3b5ca63dbc3da44540f46843daf9052cf6b46b02ee778ded60ed4a7df6f83bd6",
+        ),
+        (
+            "ed25519:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+            "node-blake3:967472277de4a3c1873e1f6a6f8d3c0cd870209546de8bd3dcff9dd12076ff12",
+        ),
+    ] {
+        let key = PublicKey::parse(key_text)?;
+        assert_eq!(key.to_string(), key_text);
+        assert_eq!(NodeId::of_first_key(&key).to_string(), node_id);
+    }
+
+    let keyless = KeylessId::of("3f2b8c1e-5d4a-4e6b-9a7c-0d1e2f3a4b5c", "caf\u{e9}", &[])?;
+    assert_eq!(
+        keyless.to_string(),
+        "keyless-blake3:de7b5f42d1964c71c02b325e65bf89e6349531881298793dca08206162853593"
+    );
+    assert_eq!(KeylessId::parse(&keyless.to_string())?, keyless);
+    for (machine, service) in [("", "service"), ("machine", ""), ("machine", "ser\nvice")] {
+        assert!(matches!(
+            KeylessId::of(machine, service, &[]),
+            Err(Malformed::Invalid(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_founding_gives_an_id_that_only_its_own_bytes_give() -> Outcome {
+    let (id, entry) = found(1, 1)?;
+    let (same_again, _) = found(1, 1)?;
+    let (other_salt, _) = found(1, 2)?;
+    let (other_founder, _) = found(2, 1)?;
+    assert_eq!(id, same_again);
+    assert_ne!(id, other_salt);
+    assert_ne!(id, other_founder);
+    // NOTE(ts): the founded id leaves the signature out and the entry id
+    // takes it in, so the two never have the same digits.
+    let digits = |text: String| text.rsplit(':').next().map(str::to_owned);
+    assert_ne!(
+        digits(id.to_string()),
+        digits(entry.header().id().to_string())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_delivery_reads_back_and_keeps_its_id() -> Outcome {
+    let (_, entry) = found(1, 1)?;
+    let key = key(1).public();
+    for delivery in [
+        Delivery::Full(entry.clone()),
+        Delivery::Withheld(entry.header().clone()),
+    ] {
+        let read = Unverified::decode(&delivery.encode())?.verify(&key)?;
+        assert_eq!(read, delivery);
+        assert_eq!(read.header().id(), entry.header().id());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_delivery_is_refused_unless_it_is_the_bytes_that_were_signed() -> Outcome {
+    let (_, entry) = found(1, 1)?;
+    let bytes = Delivery::Full(entry.clone()).encode();
+
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(matches!(
+        Unverified::decode(&longer),
+        Err(Malformed::Trailing(_))
+    ));
+
+    let other_key = key(2).public();
+    assert_eq!(
+        Unverified::decode(&bytes)?.verify(&other_key),
+        Err(Unsound::BadSignature)
+    );
+
+    let unsigned = Unsigned::new(
+        RuleSet::CURRENT,
+        Starts(1),
+        entry.header().fields().place,
+        &Content::FoundThing(FoundThing {
+            owner: found(2, 2)?.0,
+            ty: TypeName::new("format-test", "Thing", 1),
+        }),
+        Salt([3; 32]),
+    );
+    let swapped = unsigned.signed(*entry.header().signature());
+    assert_eq!(
+        Unverified::decode(&Delivery::Full(swapped).encode())?.verify(&key(1).public()),
+        Err(Unsound::BadSignature)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_founding_is_the_content_of_a_founding_place_and_of_no_other() -> Outcome {
+    let (owner, founding) = found(1, 1)?;
+    let head = founding.header().head().ok_or("a founding is a head")?;
+    let link = Link::after(&head).ok_or("the chain has a second number")?;
+    let misplaced = Unsigned::new(
+        RuleSet::CURRENT,
+        Starts(1),
+        Place::Next(link),
+        &Content::FoundThing(FoundThing {
+            owner,
+            ty: TypeName::new("format-test", "Thing", 1),
+        }),
+        Salt([2; 32]),
+    )
+    .sign(&key(1));
+    assert!(founding.open().is_ok());
+    assert!(matches!(misplaced.open(), Err(Malformed::Invalid(_))));
+    Ok(())
+}
+
+#[test]
+fn a_node_list_changes_only_when_both_lists_agree() -> Outcome {
+    let (owner, _) = found(1, 1)?;
+    let old = list(&[1, 2, 3])?;
+    let proposal = ListProposal {
+        owner,
+        from: ListVersion::FIRST,
+        nodes: list(&[3, 4, 5])?,
+    };
+    let outgoing: Vec<_> = [1, 2]
+        .map(|seed| proposal.outgoing(member(seed).node, Vec::new(), &key(seed)))
+        .into();
+    let incoming: Vec<_> = [4, 5]
+        .map(|seed| proposal.incoming(member(seed).node, &outgoing, &key(seed)))
+        .into();
+
+    let both = proposal.clone().signed(outgoing.clone(), incoming.clone());
+    assert_eq!(both.verify(&old), Ok(()));
+    assert!(matches!(
+        proposal
+            .clone()
+            .signed(outgoing.clone(), Vec::new())
+            .verify(&old),
+        Err(ListChangeRefused::New(MajorityRefused::Minority { .. }))
+    ));
+    assert!(matches!(
+        proposal.clone().signed(Vec::new(), incoming).verify(&old),
+        Err(ListChangeRefused::Old(MajorityRefused::Minority { .. }))
+    ));
+
+    // A new voter that signed before it held what the old signers carried
+    // signed other bytes, and its vote does not count.
+    let early: Vec<_> = [4, 5]
+        .map(|seed| proposal.incoming(member(seed).node, &[], &key(seed)))
+        .into();
+    assert!(matches!(
+        proposal.signed(outgoing, early).verify(&old),
+        Err(ListChangeRefused::New(MajorityRefused::BadSignature(_)))
+    ));
+    Ok(())
+}

@@ -1,0 +1,465 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use myko_entry::{
+    ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit, Entry, EntryId,
+    FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
+    PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer, Starts,
+    Subject, ThingId, TypeName, Unsigned, Unverified,
+};
+use myko_journal::{Journal, JournalError, Record, Shelf};
+
+use crate::{
+    checks::Owner,
+    env::Env,
+    verdict::{Comparison, Fork, HeadReading, Refusal, Verdict},
+};
+
+/// Who a node is: its id and the key it signs with now.
+///
+/// The id comes from the node's first key and stays when the key is replaced,
+/// so the two are held apart.
+pub struct Identity<S> {
+    pub node: NodeId,
+    pub key: S,
+}
+
+impl<S: Signer> Identity<S> {
+    /// The identity of a node that still signs with its first key.
+    #[must_use]
+    pub fn first(key: S) -> Self {
+        Self {
+            node: NodeId::of_first_key(&key.public()),
+            key,
+        }
+    }
+}
+
+/// One change a node is asked to write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub ty: TypeName,
+    pub subject: Subject,
+    pub edit: Edit,
+    pub authority: Authority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WriteError {
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    /// The node's own checks did not accept the entry. Nothing was written.
+    #[error("the node would not accept its own entry: {0:?}")]
+    NotAccepted(Verdict),
+    #[error("the chain has used every number")]
+    ChainFull,
+    #[error("the node built an entry it cannot use: {0}")]
+    Unbuildable(&'static str),
+}
+
+enum Target {
+    Found(RootKind),
+    Under(Root),
+}
+
+pub struct Node<J, S> {
+    identity: Identity<S>,
+    pub(crate) journal: J,
+    env: Env,
+    starts: Starts,
+    /// The founding entry of every root this node has accepted.
+    pub(crate) roots: BTreeMap<Root, EntryId>,
+    pub(crate) frozen: BTreeSet<PublicKey>,
+}
+
+impl<J: Journal, S: Signer> Node<J, S> {
+    /// Opens a node on its journal, and counts the start durably.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read or the start counted.
+    pub fn open(identity: Identity<S>, mut journal: J, env: Env) -> Result<Self, JournalError> {
+        let starts = journal.start()?;
+        let mut roots = BTreeMap::new();
+        for chain in journal.chains()? {
+            for record in journal.at(&chain, Sequence::FIRST)? {
+                if let (Shelf::Accepted, Some(root)) = (record.shelf, record.header().founds()) {
+                    roots.insert(root, record.header().id());
+                }
+            }
+        }
+        let mut node = Self {
+            identity,
+            journal,
+            env,
+            starts,
+            roots,
+            frozen: BTreeSet::new(),
+        };
+        for (chain, _) in node.journal.forks()? {
+            if let Some((key, _)) = node.opening(&chain)? {
+                node.frozen.insert(key);
+            }
+        }
+        Ok(node)
+    }
+
+    /// Stops the node and hands back its journal.
+    #[must_use]
+    pub fn close(self) -> J {
+        self.journal
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> NodeId {
+        self.identity.node
+    }
+
+    #[must_use]
+    pub fn key(&self) -> PublicKey {
+        self.identity.key.public()
+    }
+
+    #[must_use]
+    pub const fn starts(&self) -> Starts {
+        self.starts
+    }
+
+    #[must_use]
+    pub const fn journal(&self) -> &J {
+        &self.journal
+    }
+
+    /// Whether this node has seen `key` sign two entries with one number.
+    #[must_use]
+    pub fn is_frozen(&self, key: &PublicKey) -> bool {
+        self.frozen.contains(key)
+    }
+
+    /// The nodes this node takes as designated for `owner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn designated(&self, owner: &PrincipalId) -> Result<Option<NodeList>, JournalError> {
+        Ok(self.principal(owner)?.map(|founding| founding.nodes))
+    }
+
+    /// Founds a principal. Its id is the hash of the entry's header.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry could not be written.
+    pub fn found_principal(
+        &mut self,
+        founding: FoundPrincipal,
+    ) -> Result<(PrincipalId, Entry), WriteError> {
+        let entry = self.append(
+            &Target::Found(RootKind::Principal),
+            &Content::FoundPrincipal(founding),
+        )?;
+        match entry.header().founds() {
+            Some(Root::Principal(id)) => Ok((id, entry)),
+            _ => Err(WriteError::Unbuildable(
+                "a principal founding founds a principal",
+            )),
+        }
+    }
+
+    /// Founds a top-level thing for `owner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the entry could not be written.
+    pub fn found_thing(
+        &mut self,
+        owner: PrincipalId,
+        ty: TypeName,
+    ) -> Result<(ThingId, Entry), WriteError> {
+        let entry = self.append(
+            &Target::Found(RootKind::Thing),
+            &Content::FoundThing(FoundThing { owner, ty }),
+        )?;
+        match entry.header().founds() {
+            Some(Root::Thing(id)) => Ok((id, entry)),
+            _ => Err(WriteError::Unbuildable("a thing founding founds a thing")),
+        }
+    }
+
+    /// Writes one change under `root`, acting for the root's owner as one of
+    /// its designated nodes. The entry is durable before this returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node would not accept the entry from another,
+    /// or could not make it durable. Nothing is written then.
+    pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        let owner = self.owner_or_refuse(&root)?;
+        let content = Content::Change(Box::new(Change {
+            writer: self.identity.node,
+            made_for: owner.id,
+            by: ActsBy::Designation(ListVersion::FIRST),
+            group: self.group(),
+            ty: draft.ty,
+            subject: draft.subject,
+            edit: draft.edit,
+            authority: draft.authority,
+            fresh_proof: None,
+            time: self.env.clock.now(),
+        }));
+        self.append(&Target::Under(root), &content)
+    }
+
+    /// Signs a receipt for every chain head this node holds under `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node is not a receipt signer for the root's
+    /// owner, or could not make the receipt durable.
+    pub fn sign_receipt(&mut self, root: Root) -> Result<Entry, WriteError> {
+        let owner = self.owner_or_refuse(&root)?;
+        let own = ChainId::of(&self.key(), &root);
+        let mut heads = Vec::new();
+        for chain in self.journal.chains()? {
+            if !matches!(self.opening(&chain)?, Some((_, under)) if under == root) {
+                continue;
+            }
+            let head = match self.head(&chain)? {
+                HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
+                // NOTE(ts): a signer names one entry at one number, so for a
+                // forked chain it repeats what it named before the fork.
+                HeadReading::Forked(_) => self.last_named(&own, &chain)?,
+                HeadReading::Unknown => None,
+            };
+            heads.extend(head);
+        }
+        let receipt = Receipt::new(
+            owner.id,
+            ListVersion::FIRST,
+            self.identity.node,
+            heads,
+            self.env.clock.now(),
+        )
+        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?;
+        self.append(&Target::Under(root), &Content::Receipt(receipt))
+    }
+
+    /// Takes an entry, or a withheld header, from another node.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal fails. A verdict is not an error.
+    pub fn receive(&mut self, bytes: &[u8]) -> Result<Verdict, JournalError> {
+        let unverified = match Unverified::decode(bytes) {
+            Ok(unverified) => unverified,
+            Err(malformed) => return Ok(Verdict::Refused(Refusal::Malformed(malformed))),
+        };
+        let header = unverified.header();
+        let known = match header.opening() {
+            Some(opening) => Some(opening),
+            None => self.opening(&header.chain())?,
+        };
+        let Some((key, _)) = known else {
+            return Ok(Verdict::Refused(Refusal::UnknownChain(header.chain())));
+        };
+        let delivery = match unverified.verify(&key) {
+            Ok(delivery) => delivery,
+            Err(unsound) => return Ok(Verdict::Refused(Refusal::Unsound(unsound))),
+        };
+        if let Some(held) = self.journal.entry(&delivery.header().id())?
+            && (matches!(held.delivery(), Delivery::Full(_))
+                || matches!(delivery, Delivery::Withheld(_)))
+        {
+            return Ok(Verdict::Duplicate);
+        }
+        let verdict = self.judge(&delivery)?;
+        self.keep(delivery, &verdict)?;
+        self.settle()?;
+        Ok(verdict)
+    }
+
+    /// The newest entry of `chain` in this node's copy, with its standing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn head(&self, chain: &ChainId) -> Result<HeadReading, JournalError> {
+        let Some((key, root)) = self.opening(chain)? else {
+            return Ok(HeadReading::Unknown);
+        };
+        let fork = self
+            .journal
+            .forks()?
+            .into_iter()
+            .find(|(forked, _)| forked == chain);
+        if let Some((_, number)) = fork {
+            return Ok(HeadReading::Forked(Fork {
+                key,
+                chain: *chain,
+                number,
+            }));
+        }
+        let Some(copy) = self.copy_head(chain)? else {
+            return Ok(HeadReading::Unknown);
+        };
+        let known = self
+            .receipted(&root, chain)?
+            .into_iter()
+            .map(|(_, head)| head)
+            .max_by_key(|head| head.number);
+        Ok(match known {
+            Some(known) if known.number > copy.number => HeadReading::Behind { copy, known },
+            _ => HeadReading::Current(copy),
+        })
+    }
+
+    /// Compares another node's head of a chain with this node's copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn compare(&self, theirs: &ChainHead) -> Result<Comparison, JournalError> {
+        let mine = match self.head(&theirs.chain)? {
+            HeadReading::Unknown => return Ok(Comparison::Unknown),
+            HeadReading::Forked(_) => return Ok(Comparison::Diverged),
+            HeadReading::Current(mine) | HeadReading::Behind { copy: mine, .. } => mine,
+        };
+        Ok(if mine.entry == theirs.entry {
+            Comparison::Same
+        } else if theirs.number > mine.number {
+            Comparison::TheyAreAhead
+        } else if self
+            .journal
+            .at(&theirs.chain, theirs.number)?
+            .iter()
+            .any(|record| record.header().id() == theirs.entry)
+        {
+            Comparison::WeAreAhead
+        } else {
+            Comparison::Diverged
+        })
+    }
+
+    fn group(&mut self) -> Group {
+        let mut group = [0; 16];
+        self.env.entropy.fill(&mut group);
+        Group(group)
+    }
+
+    fn owner_or_refuse(&self, root: &Root) -> Result<Owner, WriteError> {
+        self.owner(root)?
+            .map_err(|awaiting| WriteError::NotAccepted(Verdict::Pending(awaiting)))
+    }
+
+    fn append(&mut self, target: &Target, content: &Content) -> Result<Entry, WriteError> {
+        let key = self.key();
+        let place = match target {
+            Target::Found(kind) => Place::First {
+                key,
+                opens: Opens::Founding(*kind),
+            },
+            Target::Under(root) => {
+                let chain = ChainId::of(&key, root);
+                match self.journal.top(&chain)? {
+                    None => Place::First {
+                        key,
+                        opens: Opens::Under(*root),
+                    },
+                    Some(top) => {
+                        let records = self.journal.at(&chain, top)?;
+                        let head = match records.as_slice() {
+                            [only] => only.header().head(),
+                            _ => None,
+                        };
+                        let head = head.ok_or(WriteError::NotAccepted(Verdict::Held))?;
+                        Place::Next(Link::after(&head).ok_or(WriteError::ChainFull)?)
+                    }
+                }
+            }
+        };
+        let mut salt = [0; 32];
+        self.env.entropy.fill(&mut salt);
+        let entry = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
+            .sign(&self.identity.key);
+        let delivery = Delivery::Full(entry.clone());
+        // NOTE(ts): a node's own entry passes the checks a received one
+        // does, and nothing is written unless it is accepted. A quarantined
+        // entry in the node's own chain would fork it on the next write.
+        match self.judge(&delivery)? {
+            Verdict::Accepted => {
+                self.keep(delivery, &Verdict::Accepted)?;
+                self.settle()?;
+                Ok(entry)
+            }
+            verdict => Err(WriteError::NotAccepted(verdict)),
+        }
+    }
+
+    /// Stores `delivery` on the shelf its verdict names, and freezes the key
+    /// if the entry shares its number with another.
+    fn keep(&mut self, delivery: Delivery, verdict: &Verdict) -> Result<(), JournalError> {
+        let Some(onto) = verdict.shelf() else {
+            return Ok(());
+        };
+        let header = delivery.header().clone();
+        let Some(record) = Record::new(delivery, onto) else {
+            return Ok(());
+        };
+        let number = record.number();
+        self.journal.commit(vec![record])?;
+        if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
+            self.roots.insert(root, header.id());
+        }
+        let chain = header.chain();
+        if self.journal.at(&chain, number)?.len() > 1 {
+            if let Some((key, _)) = self.opening(&chain)? {
+                self.frozen.insert(key);
+            }
+            // NOTE(ts): the entries this one forked from were accepted before
+            // the fork was known, and stand now only if receipts cover them.
+            let mut at = Some(number);
+            while let Some(number) = at {
+                let records = self.journal.at(&chain, number)?;
+                if records.is_empty() {
+                    break;
+                }
+                for record in records {
+                    self.rejudge(&record)?;
+                }
+                at = number.next();
+            }
+        }
+        Ok(())
+    }
+
+    /// Judges again every entry that was set aside, until nothing moves.
+    fn settle(&mut self) -> Result<(), JournalError> {
+        loop {
+            let mut moved = false;
+            for record in self.journal.set_aside()? {
+                moved |= self.rejudge(&record)?;
+            }
+            if !moved {
+                return Ok(());
+            }
+        }
+    }
+
+    fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
+        // NOTE(ts): an entry that was kept is never dropped by a later
+        // judgment. It stays where it was for the owner to see.
+        let Some(onto) = self.judge(record.delivery())?.shelf() else {
+            return Ok(false);
+        };
+        if onto == record.shelf {
+            return Ok(false);
+        }
+        let mut moved = record.clone();
+        moved.shelf = onto;
+        let header = moved.header().clone();
+        self.journal.commit(vec![moved])?;
+        if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
+            self.roots.insert(root, header.id());
+        }
+        Ok(true)
+    }
+}

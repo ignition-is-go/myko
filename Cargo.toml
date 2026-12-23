@@ -14,6 +14,10 @@ members = [
   "libs/myko/bench-suite",
   "libs/myko/leptos",
   "libs/myko/gpui",
+  "libs/myko/entry",
+  "libs/myko/journal",
+  "libs/myko/node",
+  "libs/myko/proof-slice",
   "libs/autosocket",
 ]
 
@@ -133,6 +137,9 @@ myko-leptos = { version = "8.1.0", path = "libs/myko/leptos" }
 myko-macros = { version = "8.1.0", path = "libs/myko/macros" }
 myko = { version = "8.1.0", path = "libs/myko/core" }
 myko-server = { version = "8.1.0", path = "libs/myko/server" }
+myko-entry = { path = "libs/myko/entry" }
+myko-journal = { path = "libs/myko/journal" }
+myko-node = { path = "libs/myko/node" }
 
 [patch.crates-io]
 # Test the Git-distributed GPUI bridge against this workspace's Myko core.

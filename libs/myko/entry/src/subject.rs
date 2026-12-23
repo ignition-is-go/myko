@@ -1,0 +1,124 @@
+//! What a change is about: a type and an entity or edge of it.
+
+use std::{fmt, sync::Arc};
+
+use crate::bytes::{Malformed, Reader, Writer};
+
+/// A type's full name: the package that defines it, the type, and that
+/// package's major version.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TypeName {
+    pub package: Arc<str>,
+    pub name: Arc<str>,
+    pub major: u32,
+}
+
+impl TypeName {
+    #[must_use]
+    pub fn new(package: &str, name: &str, major: u32) -> Self {
+        Self {
+            package: package.into(),
+            name: name.into(),
+            major,
+        }
+    }
+
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        writer.text(&self.package).text(&self.name).u32(self.major);
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            package: reader.text("the type's package")?.into(),
+            name: reader.text("the type's name")?.into(),
+            major: reader.u32("the type's major version")?,
+        })
+    }
+}
+
+impl fmt::Display for TypeName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}@{}", self.package, self.name, self.major)
+    }
+}
+
+/// One entity, named by its type and id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EntityRef {
+    pub ty: TypeName,
+    pub id: Arc<str>,
+}
+
+impl EntityRef {
+    fn write(&self, writer: &mut Writer) {
+        self.ty.write(writer);
+        writer.text(&self.id);
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            ty: TypeName::read(reader)?,
+            id: reader.text("an entity id")?.into(),
+        })
+    }
+}
+
+/// What a change is about, within the type the change names. An edge is named
+/// by both ends, so two nodes that connect the same pair name the same edge.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Subject {
+    Entity(Arc<str>),
+    Edge { from: EntityRef, to: EntityRef },
+}
+
+impl Subject {
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        match self {
+            Self::Entity(id) => {
+                writer.tag(1).text(id);
+            }
+            Self::Edge { from, to } => {
+                writer.tag(2);
+                from.write(writer);
+                to.write(writer);
+            }
+        }
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        match reader.tag("the subject")? {
+            1 => Ok(Self::Entity(reader.text("the entity id")?.into())),
+            2 => Ok(Self::Edge {
+                from: EntityRef::read(reader)?,
+                to: EntityRef::read(reader)?,
+            }),
+            tag => Err(Malformed::UnknownTag {
+                what: "subject",
+                tag,
+            }),
+        }
+    }
+}
+
+/// A field value as its writer encoded it. A node that only stores or passes
+/// on an entry never decodes it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Payload(Arc<[u8]>);
+
+impl Payload {
+    #[must_use]
+    pub fn new(bytes: impl Into<Arc<[u8]>>) -> Self {
+        Self(bytes.into())
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Payload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Payload({} bytes)", self.0.len())
+    }
+}

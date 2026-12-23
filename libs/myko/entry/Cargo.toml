@@ -1,0 +1,22 @@
+[package]
+name = "myko-entry"
+version = "8.1.0"
+edition = "2024"
+description = "The signed entry format for Myko: ids, canonical bytes, chain links, receipts and majority proofs"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "check-wasm"]
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc"] }
+thiserror = "2"
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []
