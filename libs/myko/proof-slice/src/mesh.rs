@@ -1,15 +1,16 @@
-use std::{cell::Cell, error::Error, rc::Rc};
+use std::{cell::Cell, collections::BTreeMap, error::Error, rc::Rc, sync::Arc};
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Change, Content, Decision, Delivery, Edit, Entry,
-    FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Keypair, Lifetime, Link, ListVersion,
-    Member, Millis, NodeList, Opens, Payload, Place, PrincipalId, RecordVersion, Roles, Root,
-    RootKind, RuleSet, Salt, Seen, Sequence, Signer as _, Signs, Subject, ThingId, TypeName,
-    Unsigned, WallTime,
+    ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Decision, Delivery, Edit,
+    Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Keypair, Lifetime, Link,
+    ListVersion, Member, Millis, NodeList, Opens, Payload, Place, PrincipalId, RecordVersion,
+    Roles, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer as _, Signs, Subject, ThingId,
+    TypeName, Unsigned, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
 use myko_node::{
-    Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Shown, Verdict, WriteError,
+    Build, Clock, Draft, Entropy, Env, HeadReading, Identity, LevelReading, Migration, Node, Shown,
+    Verdict, WriteError,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -52,8 +53,13 @@ impl Entropy for Seeded {
     }
 }
 
+/// A control type, unrelated to any field name, that every node is built to
+/// read except one started with [`Mesh::start_reading`].
+const LATER_CONTROL: &str = "retention-policy@1";
+
 struct Seat {
     seed: [u8; 32],
+    build: Build,
     node: TestNode,
 }
 
@@ -74,7 +80,7 @@ impl Mesh {
         Self::default()
     }
 
-    fn open(&mut self, seed: [u8; 32], journal: MemoryJournal) -> Outcome<TestNode> {
+    fn open(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<TestNode> {
         let mut entropy = Seeded {
             seed,
             drawn: self.opened,
@@ -85,6 +91,7 @@ impl Mesh {
         Ok(Node::open(
             Identity::first(Keypair::from_seed(&seed)),
             journal,
+            build,
             Env {
                 clock: Box::new(ManualClock(Rc::clone(&self.clock))),
                 entropy: Box::new(Seeded {
@@ -103,18 +110,53 @@ impl Mesh {
         Ok(self.seats.get_mut(who.0).ok_or("no such node")?)
     }
 
-    fn add(&mut self, seed: [u8; 32], journal: MemoryJournal) -> Outcome<Who> {
-        let node = self.open(seed, journal)?;
-        self.seats.push(Seat { seed, node });
+    fn add(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<Who> {
+        let node = self.open(seed, journal, build.clone())?;
+        self.seats.push(Seat { seed, build, node });
         Ok(Who(self.seats.len().saturating_sub(1)))
     }
 
     /// Starts a node with an empty journal. Its key comes from its name.
+    ///
+    /// It hands values out as bytes, so no level is above it.
     pub fn start(&mut self, name: &str) -> Outcome<Who> {
+        self.start_built(name, Build::opaque().controlled_by(LATER_CONTROL))
+    }
+
+    /// As `start`, for a node whose program is `build`.
+    pub fn start_built(&mut self, name: &str, build: Build) -> Outcome<Who> {
         self.add(
             *blake3::hash(name.as_bytes()).as_bytes(),
             MemoryJournal::new(),
+            build,
         )
+    }
+
+    /// Starts a node built to read `ty` up to level `reads`, knowing only
+    /// the fields in `knows`.
+    pub fn start_reading(
+        &mut self,
+        name: &str,
+        ty: &TypeName,
+        reads: u32,
+        knows: &[&str],
+    ) -> Outcome<Who> {
+        self.start_built(
+            name,
+            Build::storing()
+                .reading(&ty.package, reads)
+                .knowing(ty, knows),
+        )
+    }
+
+    /// Stops a node and starts it again as `build`, on the same journal.
+    pub fn install(&mut self, who: Who, build: Build) -> Outcome {
+        self.seat_mut(who)?.build = build;
+        self.restart(who)
+    }
+
+    pub fn build(&self, who: Who) -> Outcome<Build> {
+        Ok(self.seat(who)?.build.clone())
     }
 
     pub fn node(&self, who: Who) -> Outcome<&TestNode> {
@@ -157,17 +199,19 @@ impl Mesh {
 
     /// Stops a node and starts it on `disk`, as a restore from a backup does.
     pub fn roll_back(&mut self, who: Who, disk: MemoryJournal) -> Outcome {
-        let seed = self.seat(who)?.seed;
-        let node = self.open(seed, disk)?;
+        let Seat { seed, build, .. } = self.seat(who)?;
+        let (seed, build) = (*seed, build.clone());
+        let node = self.open(seed, disk, build)?;
         self.seat_mut(who)?.node = node;
         Ok(())
     }
 
     /// Starts a second node from a copy of a node's disk, with the same key.
     pub fn clone_machine(&mut self, who: Who) -> Outcome<Who> {
-        let seed = self.seat(who)?.seed;
+        let Seat { seed, build, .. } = self.seat(who)?;
+        let (seed, build) = (*seed, build.clone());
         let disk = self.snapshot(who)?;
-        self.add(seed, disk)
+        self.add(seed, disk, build)
     }
 
     /// Founds a principal on `founder`, designating `members`.
@@ -196,6 +240,23 @@ impl Mesh {
         Ok(self.node_mut(founder)?.found_thing(owner, ty.clone())?)
     }
 
+    /// A relaxed change that sets one field of one note, in the shape of the
+    /// root's level, as a program on `by` that knows every level writes it.
+    fn at_level(
+        &self,
+        by: Who,
+        root: Root,
+        entity: &str,
+        field: &str,
+        value: &[u8],
+    ) -> Outcome<Draft> {
+        let mut draft = relaxed(entity, field, value)?;
+        if let LevelReading::At(level) = self.level(by, root, &draft.ty)? {
+            draft.ty.major = level;
+        }
+        Ok(draft)
+    }
+
     /// A relaxed write of one field on `by`, through the node's own checks.
     pub fn write(
         &mut self,
@@ -205,9 +266,8 @@ impl Mesh {
         field: &str,
         value: &[u8],
     ) -> Outcome<Entry> {
-        Ok(self
-            .node_mut(by)?
-            .write(root, relaxed(entity, field, value)?)?)
+        let draft = self.at_level(by, root, entity, field, value)?;
+        Ok(self.node_mut(by)?.write(root, draft)?)
     }
 
     /// A relaxed write of one field on `by`, answering the node's refusal
@@ -220,7 +280,7 @@ impl Mesh {
         field: &str,
         value: &[u8],
     ) -> Outcome<Result<Entry, WriteError>> {
-        let draft = relaxed(entity, field, value)?;
+        let draft = self.at_level(by, root, entity, field, value)?;
         Ok(self.node_mut(by)?.write(root, draft))
     }
 
@@ -473,6 +533,135 @@ impl Mesh {
     /// A write that names what `by` had seen of each field it sets.
     pub fn write_seen(&mut self, by: Who, root: Root, draft: &Draft) -> Outcome<Entry> {
         Ok(self.node_mut(by)?.write_seen(root, draft.clone())?)
+    }
+
+    /// Where `at` says the package of `ty` stands under `root`.
+    pub fn level(&self, at: Who, root: Root, ty: &TypeName) -> Outcome<LevelReading> {
+        Ok(self.node(at)?.level(&root, &ty.package))
+    }
+
+    /// Whether `at` may serve what it holds of `root`.
+    pub fn serving(&self, at: Who, root: Root) -> Outcome<bool> {
+        Ok(self.node(at)?.serves(&root))
+    }
+
+    /// `draft` written by `by` as `record`, with the votes of every voter of
+    /// the root's owner that is a node of this mesh.
+    // NOTE(ts): strict commit (unit 5) gathers votes between nodes. Until
+    // then the mesh signs for the voters, as every strict case here does.
+    pub fn write_decided(
+        &mut self,
+        by: Who,
+        root: Root,
+        mut draft: Draft,
+        record: RecordVersion,
+    ) -> Outcome<Entry> {
+        let node = self.node(by)?;
+        let owner = node
+            .owner_of(&root)?
+            .ok_or("the root's owner is not held")?;
+        let list = node.designated(&owner)?.ok_or("the owner is not held")?;
+        let voters: Vec<Who> = self
+            .seats
+            .iter()
+            .enumerate()
+            .filter(|(_, seat)| {
+                list.member(&seat.node.id())
+                    .is_some_and(|member| member.roles.votes() && member.key == seat.node.key())
+            })
+            .map(|(at, _)| Who(at))
+            .collect();
+        draft.authority = self.decide(owner, root, &draft, record, &voters)?;
+        Ok(self.node_mut(by)?.write(root, draft)?)
+    }
+
+    /// One decision that raises each of these packages.
+    pub fn raise(&mut self, by: Who, root: Root, raises: &[(&str, u32)]) -> Outcome<Entry> {
+        let raises: BTreeMap<Arc<str>, u32> = raises
+            .iter()
+            .map(|(package, level)| ((*package).into(), *level))
+            .collect();
+        let (draft, record) = self.node(by)?.draft_levels(root, &raises)?;
+        self.write_decided(by, root, draft, record)
+    }
+
+    /// One upgrade that raises every type in `types` to `level` together.
+    /// The owner does it by hand, so it waits for no holder.
+    pub fn raise_level(
+        &mut self,
+        by: Who,
+        root: Root,
+        types: &[TypeName],
+        level: u32,
+    ) -> Outcome<Entry> {
+        let raises: Vec<_> = types.iter().map(|ty| (&*ty.package, level)).collect();
+        self.raise(by, root, &raises)
+    }
+
+    /// Migrates and raises every package that each designated node said it
+    /// can read at a higher major. `None` when there is none.
+    pub fn raise_when_ready(&mut self, by: Who, root: Root) -> Outcome<Option<Entry>> {
+        let ready = self.node(by)?.ready(&root)?;
+        if ready.is_empty() {
+            return Ok(None);
+        }
+        for (package, to) in &ready {
+            self.node_mut(by)?.migrate(root, package, *to)?;
+        }
+        let raises: Vec<_> = ready
+            .iter()
+            .map(|(package, to)| (&**package, *to))
+            .collect();
+        self.raise(by, root, &raises).map(Some)
+    }
+
+    /// A statement of a kind every node must read to keep serving: a
+    /// decision of a control type.
+    pub fn require_statement(&mut self, by: Who, root: Root, kind: &str) -> Outcome<Entry> {
+        let mut draft = relaxed(kind, "terms", b"as the owner decided")?;
+        draft.ty = TypeName::new(CONTROL, kind, 1);
+        self.write_decided(by, root, draft, RecordVersion(1))
+    }
+
+    /// Writes each value of `ty`'s package as `upgrade` makes it, and stops
+    /// before the level is published. `by` runs a build with that reader from
+    /// then on.
+    pub fn migrate_values(
+        &mut self,
+        by: Who,
+        root: Root,
+        ty: &TypeName,
+        level: u32,
+        upgrade: fn(&[u8]) -> Vec<u8>,
+    ) -> Outcome<Migration> {
+        let from = level.checked_sub(1).ok_or("a level has one before it")?;
+        let build = self.build(by)?.upgrading(
+            &ty.package,
+            from,
+            Arc::new(move |_, _, value| Some(upgrade(value))),
+        );
+        self.install(by, build)?;
+        Ok(self.node_mut(by)?.migrate(root, &ty.package, level)?)
+    }
+
+    /// Runs again the one migration under `root` that is not published.
+    pub fn resume_migration(&mut self, by: Who, root: Root) -> Outcome<Migration> {
+        let node = self.node_mut(by)?;
+        let (package, to) = node
+            .unpublished(root)
+            .pop()
+            .ok_or("no migration was begun")?;
+        Ok(node.migrate(root, &package, to)?)
+    }
+
+    /// Makes a migration's values current. What was written since it ran is
+    /// migrated first.
+    pub fn publish_level(&mut self, by: Who, migration: &Migration) -> Outcome<Entry> {
+        let Migration {
+            root, package, to, ..
+        } = migration;
+        self.node_mut(by)?.migrate(*root, package, *to)?;
+        self.raise(by, *root, &[(package, *to)])
     }
 
     /// Hands `to` bytes as they came off the wire.

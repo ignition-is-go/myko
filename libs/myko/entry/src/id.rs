@@ -74,6 +74,12 @@ hash_id!(
     "keyless"
 );
 
+hash_id!(
+    /// Names one migration of one package under one root to one major.
+    MigrationId,
+    "migration"
+);
+
 impl KeylessId {
     /// The id of the program that states these three values. `extra` is any
     /// bytes the program uses to tell its own instances on one machine apart.

@@ -2,9 +2,9 @@
 //! journal they rest on.
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Content, Delivery, Durable, FoundPrincipal, ListVersion,
-    Member, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Root, RuleSet, Sequence,
-    SignedHeader, Signer, is_majority,
+    ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
+    FoundPrincipal, ListVersion, Malformed, Member, NodeId, NodeList, Opened, Place, PrincipalId,
+    PublicKey, Root, RuleSet, Sequence, SignedHeader, Signer, is_majority,
 };
 use myko_journal::{Journal, JournalError, Shelf};
 
@@ -17,6 +17,17 @@ use crate::{
 pub struct Owner {
     pub id: PrincipalId,
     pub nodes: NodeList,
+}
+
+/// Whether a change is one a node of any build reads alike: it names each
+/// package at one major, and a control type it knows is in its form.
+fn in_shape(change: &Change) -> Result<(), Malformed> {
+    if !change.is_at_one_level() {
+        return Err(Malformed::Invalid(
+            "a change names each package at one major",
+        ));
+    }
+    Control::of(change).map(|_| ())
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -88,6 +99,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<Verdict, JournalError> {
         if let Content::FoundPrincipal(_) = content {
             return Ok(Verdict::Accepted);
+        }
+        if let Content::Change(change) = content
+            && let Err(malformed) = in_shape(change)
+        {
+            return Ok(Verdict::Refused(Refusal::Malformed(malformed)));
         }
         let owner = match content {
             Content::FoundThing(founding) => self.owner(&Root::Principal(founding.owner))?,
