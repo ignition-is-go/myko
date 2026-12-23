@@ -1,11 +1,15 @@
 //! Auth0 login methods using shared OIDC verification and PKCE binding.
-use crate::LEGACY_TIMEOUTS;
-use myko_auth::AuthError;
+use myko_auth::{AuthError, Timeouts};
 use myko_auth_client::{read_json, secure_url};
 use myko_auth_jwt::JwtAuthenticator;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
+
+const LOGIN_TIMEOUTS: Timeouts = Timeouts {
+    http: Duration::from_secs(10),
+    interactive: Duration::ZERO,
+};
 
 /// Host-owned provider configuration. Login admission policy belongs to the host.
 #[derive(Clone)]
@@ -63,7 +67,7 @@ impl LoginProvider {
             &config.issuer,
             &config.client_id,
             jwks_uri,
-            LEGACY_TIMEOUTS,
+            LOGIN_TIMEOUTS,
         )?
         .with_http_client(http.clone());
         Ok(Self {

@@ -8,21 +8,13 @@
 //! This crate keeps Auth0's hosted login methods in [`login`].
 //!
 //! [`TargetResource::Audience`]: myko_auth_client::TargetResource::Audience
-use std::time::Duration;
-
-use myko_auth::Timeouts;
-
 pub mod login;
-
-/// The HTTP limit hosted login has always used.
-const LEGACY_TIMEOUTS: Timeouts = Timeouts {
-    http: Duration::from_secs(10),
-    interactive: Duration::ZERO,
-};
 
 #[cfg(test)]
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
