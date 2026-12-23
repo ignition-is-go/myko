@@ -8,18 +8,30 @@
 //! a silent win. A later change that names every entry of a collision settles
 //! it.
 //!
+//! A collision is one list of alternates. An alternate is a value or an
+//! absence. The list is ordered by the height each writer stated, then by
+//! entry id, the greatest pair first, and its first member is displayed. The
+//! order decides what is displayed and never whether a collision exists.
+//!
 //! State is a function of the set of accepted entries and of nothing else:
 //! the arrival order, the clock and the entries' numbers play no part. A name
 //! of an entry the node does not hold is kept, so the entry is replaced when
 //! it arrives.
 //!
+//! A node that holds an entry as a header alone does not know which subject
+//! it changed. So the state of a subject is exact only on a node that holds
+//! every change of that subject in full.
+//!
 //! The index lives in the node and is rebuilt from the journal at open. Each
 //! read looks at one field's writes and the subject's removals, never at a
 //! whole chain.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
-use myko_entry::{Content, Delivery, Edit, EntryId, Opened, Root, Seen, Subject, TypeName};
+use myko_entry::{Content, Delivery, Edit, EntryId, Height, Opened, Root, Seen, Subject, TypeName};
 use myko_journal::{Record, Shelf};
 
 /// What a node shows for one field.
@@ -30,12 +42,32 @@ pub enum Shown {
     /// The field was never set, or was deleted, or its subject removed.
     Absent,
     Value(Vec<u8>),
-    /// Concurrent values, the greatest height first, then by entry id. The
-    /// first is the one displayed. Every node picks it the same way.
-    Collision(Vec<Vec<u8>>),
-    /// Concurrent values, and a concurrent delete or removal of the field.
-    /// The values are ordered as in a collision.
-    CollisionWithAbsent(Vec<Vec<u8>>),
+    /// Concurrent changes that do not agree, the greatest height first, then
+    /// the greatest entry id. The first is the one displayed. Every node that
+    /// holds them picks it the same way.
+    Collision(Vec<Alternate>),
+}
+
+/// One member of a collision.
+///
+/// Alternates compare by value first, so a sorted list of them reads as a set
+/// of values. That is not the order of a collision.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Alternate {
+    /// `None` is an absence: the field was deleted or its subject removed.
+    pub value: Option<Vec<u8>>,
+    /// The height its writer stated.
+    pub height: Height,
+    /// The entry that made the change. When several agree, the one that
+    /// comes first in the collision's order.
+    pub entry: EntryId,
+}
+
+/// Whether the alternate is this value, whoever wrote it.
+impl PartialEq<Vec<u8>> for Alternate {
+    fn eq(&self, value: &Vec<u8>) -> bool {
+        self.value.as_ref() == Some(value)
+    }
 }
 
 /// Where a name replaces the entry it names.
@@ -52,11 +84,19 @@ struct SubjectKey {
     subject: Subject,
 }
 
+/// One write of one field, as its writer stated it.
+#[derive(Debug, Clone)]
+struct Write {
+    /// `None` deletes the field.
+    value: Option<Vec<u8>>,
+    height: Height,
+}
+
 #[derive(Debug, Default, Clone)]
 struct SubjectState {
-    /// Each field's writes. `None` deletes the field.
-    fields: BTreeMap<Box<str>, BTreeMap<EntryId, Option<Vec<u8>>>>,
-    removals: BTreeSet<EntryId>,
+    fields: BTreeMap<Box<str>, BTreeMap<EntryId, Write>>,
+    /// Each removal, with the height it stated.
+    removals: BTreeMap<EntryId, Height>,
     /// For each named entry, who named it and where.
     named: BTreeMap<EntryId, BTreeSet<(Scope, EntryId)>>,
 }
@@ -136,14 +176,17 @@ impl State {
                     let field: Box<str> = (*edit.field).into();
                     state.fields.entry(field.clone()).or_default().insert(
                         id,
-                        edit.value.as_ref().map(|value| value.as_bytes().to_vec()),
+                        Write {
+                            value: edit.value.as_ref().map(|value| value.as_bytes().to_vec()),
+                            height: edit.seen.height(),
+                        },
                     );
                     name(&edit.seen, Scope::Field(field.clone()), state);
                     contribution.fields.push(field);
                 }
             }
             Edit::Remove(seen) => {
-                state.removals.insert(id);
+                state.removals.insert(id, seen.height());
                 name(seen, Scope::Subject, state);
                 contribution.removal = true;
             }
@@ -182,73 +225,45 @@ impl State {
         }
     }
 
-    /// An entry's height in one field: one more than the greatest height of
-    /// the held entries it names there, deletes and removals included. It
-    /// follows from what the change had seen, so it is never stored.
-    fn height(&self, state: &SubjectState, entry: EntryId, field: &str) -> u64 {
-        let in_field = |id: &EntryId| {
-            state.removals.contains(id)
-                || state
-                    .fields
-                    .get(field)
-                    .is_some_and(|writes| writes.contains_key(id))
+    /// The height a writer states for `field`, or for a removal when there is
+    /// none: one more than the greatest height among the entries it names.
+    /// Deletes and removals count. A named entry this node does not hold in
+    /// full, or that did not touch the field, has no height here.
+    pub fn height_above(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        field: Option<&str>,
+        named: &Seen,
+    ) -> Height {
+        let key = SubjectKey {
+            root,
+            ty: ty.clone(),
+            subject: subject.clone(),
         };
-        let predecessors = |id: &EntryId| -> Vec<EntryId> {
-            self.by_entry
-                .get(id)
-                .into_iter()
-                .flat_map(|contribution| contribution.names.iter())
-                .filter(|(named, scope)| {
-                    in_field(named)
-                        && match scope {
-                            Scope::Subject => true,
-                            Scope::Field(named_field) => &**named_field == field,
-                        }
-                })
-                .map(|(named, _)| *named)
-                .collect()
+        let Some(state) = self.subjects.get(&key) else {
+            return Height::FIRST;
         };
-        // NOTE(ts): a walk with its own stack, so a long history cannot
-        // overflow the thread's.
-        let mut heights: BTreeMap<EntryId, u64> = BTreeMap::new();
-        let mut stack = vec![entry];
-        while let Some(top) = stack.last().copied() {
-            if heights.contains_key(&top) {
-                stack.pop();
-                continue;
-            }
-            let named = predecessors(&top);
-            let waiting: Vec<_> = named
+        Height::above(named.entries().iter().flat_map(|id| {
+            let writes = state
+                .fields
                 .iter()
-                .filter(|id| !heights.contains_key(id))
-                .copied()
-                .collect();
-            if waiting.is_empty() {
-                let below = named
-                    .iter()
-                    .filter_map(|id| heights.get(id))
-                    .max()
-                    .copied()
-                    .unwrap_or(0);
-                heights.insert(top, below.saturating_add(1));
-                stack.pop();
-            } else {
-                stack.extend(waiting);
-            }
-        }
-        heights.get(&entry).copied().unwrap_or(1)
+                .filter(move |(name, _)| field.is_none_or(|field| &***name == field))
+                .filter_map(move |(_, writes)| writes.get(id).map(|write| write.height));
+            writes.chain(state.removals.get(id).copied())
+        }))
     }
 
     /// The current entries of one field: every write and removal that no
-    /// accepted change replaces there, the greatest height first, then by
-    /// entry id.
+    /// accepted change replaces there, in a collision's order.
     pub fn current(
         &self,
         root: Root,
         ty: &TypeName,
         subject: &Subject,
         field: &str,
-    ) -> Option<Vec<(EntryId, Option<Vec<u8>>)>> {
+    ) -> Option<Vec<Alternate>> {
         let key = SubjectKey {
             root,
             ty: ty.clone(),
@@ -261,17 +276,24 @@ impl State {
             .into_iter()
             .flatten()
             .filter(|(id, _)| !state.replaced_in(id, field))
-            .map(|(id, value)| (*id, value.clone()))
+            .map(|(id, write)| Alternate {
+                value: write.value.clone(),
+                height: write.height,
+                entry: *id,
+            })
             .chain(
                 state
                     .removals
                     .iter()
-                    .filter(|id| !state.replaced_in(id, field))
-                    .map(|id| (*id, None)),
+                    .filter(|(id, _)| !state.replaced_in(id, field))
+                    .map(|(id, height)| Alternate {
+                        value: None,
+                        height: *height,
+                        entry: *id,
+                    }),
             )
             .collect();
-        current
-            .sort_by_cached_key(|(id, _)| (std::cmp::Reverse(self.height(state, *id, field)), *id));
+        current.sort_by_key(|alternate| Reverse((alternate.height, alternate.entry)));
         Some(current)
     }
 
@@ -292,12 +314,12 @@ impl State {
                 self.current(root, ty, subject, field)
                     .into_iter()
                     .flatten()
-                    .map(|(id, _)| id),
+                    .map(|alternate| alternate.entry),
             );
         }
         // NOTE(ts): a removal replaced in one field still stands in the
         // fields no change set after it.
-        seen.extend(state.removals.iter().filter(|id| {
+        seen.extend(state.removals.keys().filter(|id| {
             !state
                 .named
                 .get(id)
@@ -310,20 +332,23 @@ impl State {
         let Some(current) = self.current(root, ty, subject, field) else {
             return Shown::Unknown;
         };
-        let absent = current.iter().any(|(_, value)| value.is_none());
-        let mut values: Vec<Vec<u8>> = Vec::new();
-        for value in current.into_iter().filter_map(|(_, value)| value) {
-            // NOTE(ts): equal concurrent values agree, so there is nothing
-            // for a person to settle between them.
-            if !values.contains(&value) {
-                values.push(value);
+        let mut alternates: Vec<Alternate> = Vec::new();
+        for alternate in current {
+            // NOTE(ts): equal concurrent values agree, and so do two
+            // absences, so there is nothing for a person to settle.
+            if !alternates
+                .iter()
+                .any(|listed| listed.value == alternate.value)
+            {
+                alternates.push(alternate);
             }
         }
-        match (values.len(), absent) {
-            (0, _) => Shown::Absent,
-            (1, false) => Shown::Value(values.remove(0)),
-            (_, false) => Shown::Collision(values),
-            (_, true) => Shown::CollisionWithAbsent(values),
+        if alternates.len() > 1 {
+            return Shown::Collision(alternates);
         }
+        alternates
+            .pop()
+            .and_then(|only| only.value)
+            .map_or(Shown::Absent, Shown::Value)
     }
 }

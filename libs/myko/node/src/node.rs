@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
-    EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId,
-    NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt,
-    Seen, Sequence, Signer, Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
+    EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
+    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
+    Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -219,12 +219,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes one change under `root`, acting for the root's owner as one of
     /// its designated nodes. The entry is durable before this returns.
     ///
+    /// The node states the height of each field, or of the removal, from the
+    /// entries the draft names there. A height in the draft is replaced. The
+    /// votes of a strict draft cover the edit with its heights.
+    ///
     /// # Errors
     ///
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
+        let edit = draft.edit.map_seen(|field, seen| {
+            let height = self
+                .state
+                .height_above(root, &draft.ty, &draft.subject, field, seen);
+            seen.clone().at(height)
+        });
         let content = Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for: owner.id,
@@ -232,7 +242,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             group: self.group(),
             ty: draft.ty,
             subject: draft.subject,
-            edit: draft.edit,
+            edit,
             authority: draft.authority,
             fresh_proof: None,
             time: self.env.clock.now(),
@@ -248,35 +258,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
-        let seen_of = |field: &str| {
-            Seen::new(
+        let Draft {
+            ty, subject, edit, ..
+        } = &draft;
+        draft.edit = edit.clone().map_seen(|field, _| match field {
+            Some(field) => Seen::new(
                 self.state
-                    .current(root, &draft.ty, &draft.subject, field)
-                    .unwrap_or_default()
+                    .current(root, ty, subject, field)
                     .into_iter()
-                    .map(|(id, _)| id)
+                    .flatten()
+                    .map(|alternate| alternate.entry)
                     .collect(),
-            )
-        };
-        draft.edit = match &draft.edit {
-            Edit::Fields(edits) => {
-                let named = edits
-                    .edits()
-                    .iter()
-                    .map(|edit| FieldEdit {
-                        seen: seen_of(&edit.field),
-                        ..edit.clone()
-                    })
-                    .collect();
-                Edit::Fields(
-                    FieldEdits::new(named)
-                        .ok_or(WriteError::Unbuildable("an edit names each field once"))?,
-                )
-            }
-            Edit::Remove(_) => {
-                Edit::Remove(self.state.seen_by_removal(root, &draft.ty, &draft.subject))
-            }
-        };
+            ),
+            None => self.state.seen_by_removal(root, ty, subject),
+        });
         self.write(root, draft)
     }
 
