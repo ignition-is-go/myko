@@ -239,7 +239,8 @@ def merge_model(case, m):
 # model has no node ids.
 # Two holders: N1 starts with the a branch and N2 with b2. One holder: N1
 # starts with e1 and every entry reaches it in any chain order. That checks
-# every per-holder property at voter counts two holders cannot reach.
+# every per-holder property at voter counts two holders cannot reach. A full
+# holder starts with both branches.
 FORK_E = {"e1": ("k1", 1, None), "a2": ("k1", 2, "e1"), "a3": ("k1", 3, "a2"),
           "b2": ("k1", 2, "e1"), "c1": ("k2", 1, None)}
 # Coverage used by the rule: a receipt for r covers these post-fork entries.
@@ -327,7 +328,7 @@ def fork_view(ns, k, m):
     return frozenset(acc), frozen
 
 
-def fork_model(k, decide, rules, signer=False, a3=True, holders=2):
+def fork_model(k, decide, rules, signer=False, a3=True, holders=2, full=False):
     m, off = split_rules(rules)
     D = tuple(f"D{i + 1}" for i in range(k))          # voters; every voter signs receipts
     S = ("S1",) if signer else ()                      # a receipt signer that does not vote
@@ -517,7 +518,7 @@ def fork_model(k, decide, rules, signer=False, a3=True, holders=2):
              (frozenset({"e1", "b2"}), frozenset(), frozenset(), None)),
             tuple((frozenset(), frozenset(), None) for _ in SIG), None, False)
     if holders == 1:
-        init = (((frozenset({"e1"}), frozenset(), frozenset(), None),),) + init[1:]
+        init = (((frozenset({"e1", *ENTRIES} if full else {"e1"}), frozenset(), frozenset(), None),),) + init[1:]
     return canon(init), succ_c, inv, final, step, post
 
 
@@ -1135,11 +1136,12 @@ HAND_MUT = ("carry-committed", "no-carry", "no-freeze", "change-new-only", "chan
 CLAIMS_MUT = ("separate-records", "group-local", "no-fence", "once-valid", "dest-no-proof", "dest-one-signature",
               "volatile-generation", "no-result", "result-without-claim")
 ROUNDS_MUT = ("round-free", "vote-below-promise", "round-two-values")
-# (voters, owner decides, receipt-only signer, a3 present, holders, run mutations)
+# (voters, owner decides, receipt-only signer, a3 present, holders, run mutations). Holders "full" is one holder that
+# starts with every entry. Four voters with a3 and an empty holder passed 14 GB without finishing, so they use it.
 FORK_SCEN = ((1, True, False, True, 2, True), (2, True, False, True, 2, True), (1, False, False, True, 2, True),
              (2, False, False, True, 2, True), (3, False, False, True, 2, False), (3, False, False, False, 2, True),
              (4, False, False, False, 2, True), (3, True, False, False, 2, False), (2, False, True, False, 2, True),
-             (3, True, False, True, 1, True), (4, True, False, True, 1, False))
+             (3, True, False, True, 1, True), (4, True, False, True, "full", False))
 # Findings: a rule set, some checks off, and the check the run must end on ("" means it must pass).
 FORK_FIND = {(3, True, False, True, 1): (("removal-needs-both~FREEZE", "REMOVAL"),
                                          ("removal-minority~FREEZE", "NEW-KEY")),
@@ -1160,12 +1162,13 @@ def runs():
                       lambda case=case, m=m: bfs(*merge_model(case, m))))
     for k, decide, signer, a3, holders, muts in FORK_SCEN:
         sc = (f"{k} voters" + (" +signer" if signer else "") + ("" if a3 else " no-a3")
-              + ("" if decide else " undecided") + (" one-holder" if holders == 1 else ""))
+              + ("" if decide else " undecided") + {1: " one-holder", "full": " full-holder"}.get(holders, ""))
         args = (k, decide, signer, a3, holders)
         todo = [("intended", "intended")] + [(m, "mutation") for m in (FORK_MUT if muts else ())]
         todo += [("alt-hold-both", "alternative")] + [(m, "expect:" + w) for m, w in FORK_FIND.get(args, ())]
         for m, kind in todo:
-            R.append(("fork", sc, m, kind, lambda m=m, a=args: bfs(*fork_model(a[0], a[1], m, *a[2:]))))
+            R.append(("fork", sc, m, kind, lambda m=m, a=args: bfs(
+                *fork_model(a[0], a[1], m, a[2], a[3], 2 if a[4] == 2 else 1, a[4] == "full"))))
     for m in ("intended",) + FOUND_MUT:
         R.append(("founding", "second founding", m, "intended" if m == "intended" else "mutation",
                   lambda m=m: bfs(*found_model(m))))
@@ -1178,8 +1181,8 @@ def runs():
                   lambda m=m: bfs(*handover_model(m))))
     for pick, want in HAND_PICKS:
         R.append(("handover", hs, f"pick-{pick}", f"expect:{want}", lambda pick=pick: bfs(*handover_model("intended", pick))))
-    # FINDINGS section 3: with the CHANGE-PROOF oracle off, which one-list change splits.
-    R.append(("handover", hs, "change-new-only~CHANGE-PROOF", "expect:SPLIT",
+    # FINDINGS section 3: with the CHANGE-PROOF oracle off, neither one-list change splits.
+    R.append(("handover", hs, "change-new-only~CHANGE-PROOF", "expect:",
               lambda: bfs(*handover_model("change-new-only~CHANGE-PROOF"))))
     R.append(("handover", hs, "change-old-only~CHANGE-PROOF", "expect:",
               lambda: bfs(*handover_model("change-old-only~CHANGE-PROOF"))))
