@@ -99,7 +99,6 @@ fn widening() -> Outcome {
 /// A write is replayed before and after a removal on two replicas. Both end
 /// with the same visibility
 #[test]
-#[ignore = "needs statements: a grant and its removal"]
 fn removal_and_replay_order() -> Outcome {
     // NOTE(ts): the receipt is signed on a fourth designated node. Signed on
     // the granter, the removal would link to it and wait for it.

@@ -4,12 +4,12 @@ use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
     EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
     Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer,
-    Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
+    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
-    checks::Owner,
+    checks::{Owner, Weighed},
     env::Env,
     verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
@@ -68,11 +68,18 @@ enum Target {
 pub struct Node<J, S> {
     identity: Identity<S>,
     pub(crate) journal: J,
-    env: Env,
+    pub(crate) env: Env,
     starts: Starts,
     /// The founding entry of every root this node has accepted.
     pub(crate) roots: BTreeMap<Root, EntryId>,
     pub(crate) frozen: BTreeSet<PublicKey>,
+    /// The entries accepted by this node's clock alone, each with the last
+    /// moment its statement is valid. No trusted receipt covers them yet.
+    pub(crate) provisional: BTreeMap<EntryId, WallTime>,
+    /// A removal or a receipt this node is about to accept. The entries it
+    /// moves are judged as if it were held, so that it and they are stored
+    /// in one commit.
+    pub(crate) arriving: Option<Record>,
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -98,13 +105,47 @@ impl<J: Journal, S: Signer> Node<J, S> {
             starts,
             roots,
             frozen: BTreeSet::new(),
+            provisional: BTreeMap::new(),
+            arriving: None,
         };
         for (chain, _) in node.journal.forks()? {
             if let Some((key, _)) = node.opening(&chain)? {
                 node.frozen.insert(key);
             }
         }
+        node.recall()?;
         Ok(node)
+    }
+
+    /// Finds again the entries that were accepted by this node's clock
+    /// alone. They lie past the last receipt of their chain.
+    fn recall(&mut self) -> Result<(), JournalError> {
+        for chain in self.journal.chains()? {
+            let Some((_, root)) = self.opening(&chain)? else {
+                continue;
+            };
+            let receipted = self
+                .receipted(&root, &chain)?
+                .into_iter()
+                .map(|(_, head)| head.number)
+                .max();
+            let mut at = self.journal.top(&chain)?;
+            while let Some(number) = at.filter(|number| receipted.is_none_or(|last| *number > last))
+            {
+                for record in self.journal.at(&chain, number)? {
+                    if record.shelf == Shelf::Accepted
+                        && let Weighed {
+                            verdict: Verdict::Accepted,
+                            until: Some(until),
+                        } = self.weigh(record.durable())?
+                    {
+                        self.provisional.insert(record.header().id(), until);
+                    }
+                }
+                at = number.previous();
+            }
+        }
+        Ok(())
     }
 
     /// Stops the node and hands back its journal.
@@ -137,6 +178,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn is_frozen(&self, key: &PublicKey) -> bool {
         self.frozen.contains(key)
+    }
+
+    /// Whether this node accepted `entry` by its own clock alone. Such an
+    /// entry is shown as not yet final. It becomes final when a trusted
+    /// receipt covers it, and is held if its statement expires first.
+    #[must_use]
+    pub fn is_provisional(&self, entry: &EntryId) -> bool {
+        self.provisional.contains_key(entry)
+    }
+
+    /// The owner of `root`, when this node holds its founding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn owner_of(&self, root: &Root) -> Result<Option<PrincipalId>, JournalError> {
+        Ok(self.owner(root)?.ok().map(|owner| owner.id))
     }
 
     /// The nodes this node takes as designated for `owner`.
@@ -198,10 +256,73 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
+        self.change(
+            root,
+            owner.id,
+            ActsBy::Designation(ListVersion::FIRST),
+            draft,
+        )
+    }
+
+    /// Writes one change under `root` for `made_for`, a principal that this
+    /// node is designated by and that holds a grant under the root.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_for(
+        &mut self,
+        root: Root,
+        made_for: PrincipalId,
+        draft: Draft,
+    ) -> Result<Entry, WriteError> {
+        self.change(
+            root,
+            made_for,
+            ActsBy::Designation(ListVersion::FIRST),
+            draft,
+        )
+    }
+
+    /// Writes one change under `root` for the root's owner, resting on a
+    /// statement that names this node: an acts-for statement, a standing
+    /// grant, or a lending that the owner accepted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`]. A node whose statement expired by its own clock
+    /// writes nothing.
+    pub fn write_under(
+        &mut self,
+        root: Root,
+        statement: EntryId,
+        draft: Draft,
+    ) -> Result<Entry, WriteError> {
+        let owner = self.owner_or_refuse(&root)?;
+        self.change(root, owner.id, ActsBy::Statement(statement), draft)
+    }
+
+    /// Writes a statement under `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this node may not state it, or could not make it
+    /// durable. Nothing is written then.
+    pub fn state(&mut self, root: Root, statement: Statement) -> Result<Entry, WriteError> {
+        self.append(&Target::Under(root), &Content::Statement(statement))
+    }
+
+    fn change(
+        &mut self,
+        root: Root,
+        made_for: PrincipalId,
+        by: ActsBy,
+        draft: Draft,
+    ) -> Result<Entry, WriteError> {
         let content = Content::Change(Box::new(Change {
             writer: self.identity.node,
-            made_for: owner.id,
-            by: ActsBy::Designation(ListVersion::FIRST),
+            made_for,
+            by,
             group: self.group(),
             ty: draft.ty,
             subject: draft.subject,
@@ -253,6 +374,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns an error if the journal fails. A verdict is not an error.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Verdict, JournalError> {
+        self.expire()?;
         let unverified = match Unverified::decode(bytes) {
             Ok(unverified) => unverified,
             Err(malformed) => return Ok(Verdict::Refused(Refusal::Malformed(malformed))),
@@ -281,10 +403,37 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             return Ok(Verdict::Duplicate);
         }
-        let verdict = self.judge(&durable)?;
-        self.keep(durable, &verdict)?;
+        let weighed = self.weigh(&durable)?;
+        self.keep(durable, &weighed)?;
         self.settle()?;
-        Ok(verdict)
+        Ok(weighed.verdict)
+    }
+
+    /// Holds for the owner every provisional entry whose statement expired
+    /// by this node's clock. A node calls it as often as it shows entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal fails.
+    pub fn expire(&mut self) -> Result<(), JournalError> {
+        let now = self.env.clock.now();
+        let due: Vec<EntryId> = self
+            .provisional
+            .iter()
+            .filter(|(_, until)| **until < now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            match self.journal.entry(&id)? {
+                Some(record) => {
+                    self.rejudge(&record)?;
+                }
+                None => {
+                    self.provisional.remove(&id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The newest entry of `chain` in this node's copy, with its standing.
@@ -361,6 +510,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     fn append(&mut self, target: &Target, content: &Content) -> Result<Entry, WriteError> {
+        self.expire()?;
         let key = self.key();
         let place = match target {
             Target::Found(kind) => Place::First {
@@ -399,29 +549,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): a node's own entry passes the checks a received one
         // does, and nothing is written unless it is accepted. A quarantined
         // entry in the node's own chain would fork it on the next write.
-        match self.judge(&durable)? {
-            Verdict::Accepted => {
-                self.keep(durable, &Verdict::Accepted)?;
-                self.settle()?;
-                Ok(entry)
-            }
-            verdict => Err(WriteError::NotAccepted(verdict)),
+        let weighed = self.weigh(&durable)?;
+        if weighed.verdict == Verdict::Accepted {
+            self.keep(durable, &weighed)?;
+            self.settle()?;
+            Ok(entry)
+        } else {
+            Err(WriteError::NotAccepted(weighed.verdict))
         }
     }
 
     /// Stores `durable` on the shelf its verdict names, and freezes the key
     /// if the entry shares its number with another.
-    fn keep(&mut self, durable: Durable, verdict: &Verdict) -> Result<(), JournalError> {
-        let Some(onto) = verdict.shelf() else {
+    fn keep(&mut self, durable: Durable, weighed: &Weighed) -> Result<(), JournalError> {
+        let Some(onto) = weighed.verdict.shelf() else {
             return Ok(());
         };
         let header = durable.header().clone();
         let number = durable.number();
-        let record = Record::new(durable, onto);
-        self.journal.commit(vec![record])?;
-        if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
-            self.roots.insert(root, header.id());
-        }
+        self.place(Record::new(durable, onto), weighed.until)?;
         let chain = header.chain();
         if self.journal.at(&chain, number)?.len() > 1 {
             if let Some((key, _)) = self.opening(&chain)? {
@@ -460,19 +606,66 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
         // NOTE(ts): an entry that was kept is never dropped by a later
         // judgment. It stays where it was for the owner to see.
-        let Some(onto) = self.judge(record.durable())?.shelf() else {
+        let weighed = self.weigh(record.durable())?;
+        let Some(onto) = weighed.verdict.shelf() else {
             return Ok(false);
         };
         if onto == record.shelf {
+            self.note(record.header().id(), onto, weighed.until);
             return Ok(false);
         }
         let mut moved = record.clone();
         moved.shelf = onto;
-        let header = moved.header().clone();
-        self.journal.commit(vec![moved])?;
+        self.place(moved, weighed.until)?;
+        Ok(true)
+    }
+
+    /// Stores `record` on its shelf. When it is a removal or a receipt that
+    /// is accepted, the entries it moves change shelf in the same commit, so
+    /// a node that stops in between never shows a write past a removal.
+    fn place(&mut self, record: Record, until: Option<WallTime>) -> Result<(), JournalError> {
+        let header = record.header().clone();
+        let onto = record.shelf;
+        let mut moved = Vec::new();
+        if onto == Shelf::Accepted {
+            let touched = self.touched_by(&record)?;
+            self.arriving = Some(record.clone());
+            let weighed: Result<Vec<Weighed>, JournalError> = touched
+                .iter()
+                .map(|touched| self.weigh(touched.durable()))
+                .collect();
+            self.arriving = None;
+            for (mut touched, weighed) in touched.into_iter().zip(weighed?) {
+                // NOTE(ts): an entry that was kept is never dropped, so a
+                // verdict that keeps nothing leaves it where it was.
+                if let Some(shelf) = weighed.verdict.shelf() {
+                    touched.shelf = shelf;
+                    moved.push((touched, weighed.until));
+                }
+            }
+        }
+        let mut batch = vec![record];
+        batch.extend(moved.iter().map(|(touched, _)| touched.clone()));
+        self.journal.commit(batch)?;
+        self.note(header.id(), onto, until);
+        for (touched, until) in moved {
+            self.note(touched.header().id(), touched.shelf, until);
+        }
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Keeps the list of provisional entries in step with the journal.
+    fn note(&mut self, id: EntryId, onto: Shelf, until: Option<WallTime>) {
+        match (onto, until) {
+            (Shelf::Accepted, Some(until)) => {
+                self.provisional.insert(id, until);
+            }
+            _ => {
+                self.provisional.remove(&id);
+            }
+        }
     }
 }

@@ -1,8 +1,8 @@
 //! What a node answers when it is handed an entry.
 
 use myko_entry::{
-    ChainHead, ChainId, ListChangeRefused, MajorityRefused, Malformed, PublicKey, Root, RuleSet,
-    Sequence, Unsound,
+    ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, PrincipalId,
+    PublicKey, Root, RuleSet, Sequence, Unsound,
 };
 use myko_journal::Shelf;
 
@@ -12,8 +12,6 @@ use myko_journal::Shelf;
 /// place that still waited for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Missing {
-    #[error("statements: node key, acts-for, grant and removal, and their expiry by receipt")]
-    Statements,
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
     #[error("merge: state by field from the entries each change had seen, and collisions")]
@@ -56,6 +54,30 @@ pub enum Awaiting {
     Rules(RuleSet),
     /// A build that reads this kind of content.
     Reader(String),
+    /// The statement the entry names, held with its content and accepted.
+    Statement(EntryId),
+    /// A grant, under the entry's root, that lets this principal make the
+    /// change. The entry is made for a principal that does not own the root.
+    Grant(PrincipalId),
+    /// The entries after it in its chain, up to this number, which a removal
+    /// names as the last accepted. Until they arrive this node cannot tell
+    /// whether the entry is on the branch the removal accepts.
+    Successor { chain: ChainId, number: Sequence },
+}
+
+/// Why the statement an entry names did not allow it at its point in its
+/// chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lapse {
+    /// The statement expired, and no trusted receipt from before the expiry
+    /// covers the entry.
+    Expired { statement: EntryId },
+    /// The statement was removed, and the entry is past the last entry the
+    /// removal names for its chain. A receipt plays no part.
+    Removed {
+        statement: EntryId,
+        removal: EntryId,
+    },
 }
 
 /// Two entries with one number in one chain. It freezes the key. It says
@@ -95,6 +117,18 @@ pub enum Refusal {
     StaleGeneration,
     #[error("the writer acts beyond the grant it names")]
     OutsideGrant,
+    #[error(
+        "the entry it names is not a statement of the kind this entry rests on, under this root"
+    )]
+    NotAStatement,
+    #[error("the statement names another node or another principal")]
+    NotTheStatedActor,
+    #[error("the signer is not a designated node of the principal the statement speaks for")]
+    NotTheirStatement,
+    #[error("the node lent is not a designated node of the lender")]
+    NotTheirNode,
+    #[error("the statement does not sit under a root of the principal it names")]
+    Misplaced,
     /// The change needs a fresh proof made on a designated node's page, bound
     /// to this change, and carries none that is.
     #[error("no fresh proof made on a designated node's page names the change")]
@@ -142,6 +176,9 @@ pub enum Verdict {
     /// Kept for the owner, as `Held`. This entry shares its number with
     /// another.
     Forked(Fork),
+    /// Kept for the owner, and not shown. The statement it names did not
+    /// allow it at its point in its chain.
+    NotInForce(Lapse),
     Refused(Refusal),
 }
 
@@ -152,7 +189,7 @@ impl Verdict {
             Self::Accepted | Self::Withheld => Some(Shelf::Accepted),
             Self::Unjudged(Missing::Transient) | Self::Duplicate | Self::Refused(_) => None,
             Self::Pending(_) | Self::Unjudged(_) => Some(Shelf::Quarantined),
-            Self::Held | Self::Forked(_) => Some(Shelf::Held),
+            Self::Held | Self::Forked(_) | Self::NotInForce(_) => Some(Shelf::Held),
         }
     }
 }

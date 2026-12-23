@@ -8,7 +8,7 @@
 use myko_entry::{
     Ballot, ChainHead, ChainId, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange,
     ListProposal, ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, RecordVersion, Roles,
-    Root, Sequence, TypeName, Vote, WallTime,
+    Root, Sequence, TypeName, Vote,
 };
 use myko_journal::MemoryJournal;
 use myko_node::{Draft, Fork, Missing, Verdict};
@@ -177,33 +177,6 @@ macro_rules! unbuilt {
 // like any receiver. A verb signed by a key that is no node's (`recover`,
 // `void`) stores it nowhere. Every case body follows this rule.
 unbuilt! {
-    /// `by`, for the root's owner, grants the principal of `to` the notes
-    /// named by `scope`. A scope names one entity, not the ones under it.
-    Statements: fn grant(by: Who, root: Root, to: Who, scope: &str) -> Entry;
-    /// `by`, for the root's owner, grants `to` every entity of type `ty`.
-    Statements: fn grant_type(by: Who, root: Root, to: PrincipalId, ty: &TypeName) -> Entry;
-    /// A write by a node that is not designated, under a statement, signed
-    /// without the writer's own checks.
-    Statements: fn write_under(by: Who, evidence: &Entry, root: Root, draft: &Draft) -> Entry;
-    /// As `write_under`, with the entry's time set by the writer.
-    Statements: fn write_under_dated(by: Who, evidence: &Entry, root: Root, draft: &Draft, time: WallTime) -> Entry;
-    /// A statement that `node` acts for the root's owner until `expires`.
-    Statements: fn acts_for(by: Who, root: Root, node: Who, expires: WallTime) -> Entry;
-    /// `by` removes `statement`. A write under it stands when it is no
-    /// later in its chain than `last_accepted`, and not otherwise. A receipt
-    /// decides nothing here.
-    Statements: fn remove(by: Who, root: Root, statement: &Entry, last_accepted: &Entry) -> Entry;
-    /// Whether `at` shows `entry`.
-    Statements: fn visible(at: Who, root: Root, entry: &Entry) -> bool;
-    /// The owner's half of lending `by` to `borrower`.
-    Statements: fn lend(by: Who, borrower: PrincipalId) -> Entry;
-    /// The borrower's half: `by`, a designated node of the borrower, accepts
-    /// the owner's offer.
-    Statements: fn accept_lending(by: Who, offer: &Entry) -> Entry;
-    /// An entry `by` signs as made for `made_for`, naming `evidence`, without
-    /// `by`'s own checks.
-    Statements: fn act_for(by: Who, made_for: PrincipalId, evidence: &Entry, root: Root, draft: &Draft) -> Entry;
-
     /// `from` serves `chain` to `to`: content where `to` may read it, and
     /// the header alone where it may not.
     Walks: fn serve(from: Who, to: Who, chain: &ChainId) -> Vec<Verdict>;

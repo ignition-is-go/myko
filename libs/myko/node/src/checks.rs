@@ -2,9 +2,9 @@
 //! journal they rest on.
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Content, Delivery, Durable, FoundPrincipal, ListVersion,
+    Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, FoundPrincipal, ListVersion,
     Member, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Root, RuleSet, Sequence,
-    SignedHeader, Signer, is_majority,
+    SignedHeader, Signer, WallTime, is_majority,
 };
 use myko_journal::{Journal, JournalError, Shelf};
 
@@ -19,12 +19,55 @@ pub struct Owner {
     pub nodes: NodeList,
 }
 
+/// A verdict. For an entry that is accepted before any trusted receipt
+/// covers it, `until` is the last moment its statement is valid.
+pub struct Weighed {
+    pub verdict: Verdict,
+    pub until: Option<WallTime>,
+}
+
+impl From<Verdict> for Weighed {
+    fn from(verdict: Verdict) -> Self {
+        Self {
+            verdict,
+            until: None,
+        }
+    }
+}
+
+/// Whether `key` is the key of `node` on `nodes`.
+pub fn designated_as(nodes: &NodeList, node: &NodeId, key: &PublicKey) -> bool {
+    nodes.member(node).is_some_and(|member| member.key == *key)
+}
+
+/// Whether `key` is the key of any node on `nodes`, whatever its role.
+pub fn designated(nodes: &NodeList, key: &PublicKey) -> bool {
+    nodes.members().iter().any(|member| member.key == *key)
+}
+
+/// The proof a change carries that it was agreed, where it needs one.
+pub fn agreed(change: &Change, owner: &Owner, root: &Root) -> Verdict {
+    match &change.authority {
+        Authority::Relaxed => Verdict::Accepted,
+        Authority::Strict(decision) if decision.list != ListVersion::FIRST => {
+            Verdict::Unjudged(Missing::ListChange)
+        }
+        Authority::Strict(decision) => {
+            let ballot = change.ballot(owner.id, *root, decision.record, decision.list);
+            match owner.nodes.verify_majority(&ballot, decision.votes()) {
+                Ok(()) => Verdict::Accepted,
+                Err(refused) => Verdict::Refused(Refusal::NoMajority(refused)),
+            }
+        }
+    }
+}
+
 impl<J: Journal, S: Signer> Node<J, S> {
     /// The four entry checks, as far as this build applies them.
-    pub(crate) fn judge(&self, durable: &Durable) -> Result<Verdict, JournalError> {
+    pub(crate) fn weigh(&self, durable: &Durable) -> Result<Weighed, JournalError> {
         let header = durable.header();
         if header.fields().rules != RuleSet::CURRENT {
-            return Ok(Verdict::Pending(Awaiting::Rules(header.fields().rules)));
+            return Ok(Verdict::Pending(Awaiting::Rules(header.fields().rules)).into());
         }
         let number = durable.number();
         let chain = header.chain();
@@ -34,15 +77,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 number: number.previous().unwrap_or(Sequence::FIRST),
             };
             match self.journal.entry(&link.previous())? {
-                None => return Ok(Verdict::Pending(before)),
+                None => return Ok(Verdict::Pending(before).into()),
                 Some(previous) if previous.shelf == Shelf::Quarantined => {
-                    return Ok(Verdict::Pending(before));
+                    return Ok(Verdict::Pending(before).into());
                 }
                 Some(previous)
                     if previous.header().chain() != chain
                         || previous.number().next() != Some(number) =>
                 {
-                    return Ok(Verdict::Refused(Refusal::BrokenLink));
+                    return Ok(Verdict::Refused(Refusal::BrokenLink).into());
                 }
                 Some(_) => {}
             }
@@ -55,7 +98,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Verdict::Pending(Awaiting::Predecessor {
                 chain,
                 number: Sequence::FIRST,
-            }));
+            })
+            .into());
         };
         let shares_number = self
             .journal
@@ -67,17 +111,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 Verdict::Forked(Fork { key, chain, number })
             } else {
                 Verdict::Held
-            });
+            }
+            .into());
         }
         let Delivery::Full(entry) = durable.delivery() else {
-            return Ok(Verdict::Withheld);
+            return Ok(Verdict::Withheld.into());
         };
         let content = match entry.open() {
             Ok(Opened::Content(content)) => content,
-            Ok(Opened::UnknownKind(kind)) => return Ok(Verdict::Pending(Awaiting::Reader(kind))),
-            Err(malformed) => return Ok(Verdict::Refused(Refusal::Malformed(malformed))),
+            Ok(Opened::UnknownKind(kind)) => {
+                return Ok(Verdict::Pending(Awaiting::Reader(kind)).into());
+            }
+            Err(malformed) => return Ok(Verdict::Refused(Refusal::Malformed(malformed)).into()),
         };
-        self.judge_content(&content, &key, &root)
+        self.judge_content(&content, &key, &root, header)
     }
 
     pub(crate) fn judge_content(
@@ -85,9 +132,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         content: &Content,
         key: &PublicKey,
         root: &Root,
-    ) -> Result<Verdict, JournalError> {
+        header: &SignedHeader,
+    ) -> Result<Weighed, JournalError> {
         if let Content::FoundPrincipal(_) = content {
-            return Ok(Verdict::Accepted);
+            return Ok(Verdict::Accepted.into());
         }
         let owner = match content {
             Content::FoundThing(founding) => self.owner(&Root::Principal(founding.owner))?,
@@ -95,7 +143,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         };
         let owner = match owner {
             Ok(owner) => owner,
-            Err(awaiting) => return Ok(Verdict::Pending(awaiting)),
+            Err(awaiting) => return Ok(Verdict::Pending(awaiting).into()),
         };
         let signs_as = |node: &NodeId| {
             owner
@@ -104,20 +152,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .filter(|member| member.key == *key)
                 .copied()
         };
-        Ok(match content {
+        let verdict = match content {
             Content::FoundPrincipal(_) => Verdict::Accepted,
-            // NOTE(ts): a founder that is not designated may hold a grant to
-            // create, which this build cannot read.
+            // NOTE(ts): a founding names no statement, so only a designated
+            // node founds a thing for its owner.
             Content::FoundThing(_) => {
-                if owner
-                    .nodes
-                    .members()
-                    .iter()
-                    .any(|member| member.key == *key)
-                {
+                if designated(&owner.nodes, key) {
                     Verdict::Accepted
                 } else {
-                    Verdict::Unjudged(Missing::Statements)
+                    Verdict::Refused(Refusal::NotDesignated)
                 }
             }
             Content::ChangeNodes(_) => Verdict::Unjudged(Missing::ListChange),
@@ -132,26 +175,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     Verdict::Refused(Refusal::NotAReceiptSigner)
                 }
             }
-            Content::Change(change) => match (&change.by, &change.authority) {
-                (ActsBy::Statement(_), _) => Verdict::Unjudged(Missing::Statements),
-                _ if change.made_for != owner.id => Verdict::Unjudged(Missing::Statements),
-                (ActsBy::Designation(list), _) if *list != ListVersion::FIRST => {
-                    Verdict::Unjudged(Missing::ListChange)
-                }
-                _ if signs_as(&change.writer).is_none() => Verdict::Refused(Refusal::NotDesignated),
-                (_, Authority::Relaxed) => Verdict::Accepted,
-                (_, Authority::Strict(decision)) if decision.list != ListVersion::FIRST => {
-                    Verdict::Unjudged(Missing::ListChange)
-                }
-                (_, Authority::Strict(decision)) => {
-                    let ballot = change.ballot(owner.id, *root, decision.record, decision.list);
-                    match owner.nodes.verify_majority(&ballot, decision.votes()) {
-                        Ok(()) => Verdict::Accepted,
-                        Err(refused) => Verdict::Refused(Refusal::NoMajority(refused)),
-                    }
-                }
-            },
-        })
+            Content::Change(change) => {
+                return self.judge_change(change, key, root, &owner, header);
+            }
+            Content::Statement(statement) => self.judge_statement(statement, key, root, &owner)?,
+        };
+        Ok(verdict.into())
     }
 
     /// The key and root of a chain, from its first entry.

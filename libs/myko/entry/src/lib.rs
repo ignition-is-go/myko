@@ -16,6 +16,9 @@ mod id;
 mod key;
 #[cfg(test)]
 mod rules;
+mod statement;
+#[cfg(test)]
+mod statement_rules;
 mod strict;
 mod subject;
 
@@ -24,9 +27,8 @@ pub use content::{
     ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
     FreshProof, Group, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
 };
-pub use entry::stored;
 pub use entry::{
-    Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified,
+    Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,
 };
 pub use hash::Digest;
 pub use header::{
@@ -35,6 +37,10 @@ pub use header::{
 };
 pub use id::{ChainId, EntryId, KeylessId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
+pub use statement::{
+    Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
+    Statement,
+};
 pub use strict::{
     Ballot, Cast, Decision, InvalidList, ListChange, ListChangeRefused, ListProposal, ListVersion,
     MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote, is_majority,

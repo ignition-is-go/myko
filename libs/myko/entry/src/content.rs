@@ -12,6 +12,7 @@ use crate::{
     header::{ChainHead, ContentHash, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
     subject::{Payload, Subject, TypeName},
 };
@@ -87,7 +88,10 @@ impl Sealed {
             CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
-            unknown => return Ok(Opened::UnknownKind(unknown.to_owned())),
+            other => match Statement::read(other, &mut reader)? {
+                Some(statement) => Content::Statement(statement),
+                None => return Ok(Opened::UnknownKind(other.to_owned())),
+            },
         };
         reader.finish()?;
         Ok(Opened::Content(content))
@@ -117,6 +121,7 @@ pub enum Content {
     Change(Box<Change>),
     Receipt(Receipt),
     ChangeNodes(ListChange),
+    Statement(Statement),
 }
 
 impl Content {
@@ -152,6 +157,7 @@ impl Content {
                 change.write(&mut writer);
                 writer.finish()
             }
+            Self::Statement(statement) => statement.encode(),
         }
     }
 }

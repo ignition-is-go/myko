@@ -6,7 +6,7 @@
 
 use myko_entry::{
     ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Keypair, Lifetime, Link,
-    ListVersion, Receipt, RecordVersion, Roles, Sequence, Signer as _, Signs, Unverified,
+    ListVersion, Receipt, RecordVersion, Roles, Root, Sequence, Signer as _, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
@@ -116,8 +116,8 @@ fn a_nodes_own_write_that_it_would_not_accept_is_not_kept() -> Outcome {
     };
     assert_eq!(
         error.downcast_ref::<WriteError>(),
-        Some(&WriteError::NotAccepted(Verdict::Unjudged(
-            Missing::Statements
+        Some(&WriteError::NotAccepted(Verdict::Refused(
+            Refusal::NotDesignated
         )))
     );
     let journal = w.mesh.node(outsider)?.journal();
@@ -246,10 +246,14 @@ fn a_change_for_another_principal_is_not_judged_as_designation() -> Outcome {
     let forged = w
         .mesh
         .forge(writer, other, w.project, relaxed("note", "t", b"x")?)?;
+    // The writer is designated by the root's owner. That does not carry to
+    // a change made for another principal, which waits for that principal's
+    // founding and then for its grant.
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
-        Verdict::Unjudged(Missing::Statements)
+        Verdict::Pending(Awaiting::Founding(Root::Principal(other)))
     );
+    assert_eq!(w.mesh.shelf(peer, &forged)?, Some(Shelf::Quarantined));
     Ok(())
 }
 

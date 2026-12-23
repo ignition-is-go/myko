@@ -6,7 +6,6 @@ use myko_proof_slice::{EVERY_ROLE, EdgeAttempt, Outcome, World, head_of, note, r
 /// An owner names a borrower who did not accept. The node cannot act for that
 /// borrower
 #[test]
-#[ignore = "needs statements: the two halves of lending a node"]
 fn unwilling_borrower() -> Outcome {
     let (mut w, [lent, other]) = World::pair()?;
     let borrower_node = w.mesh.start("borrower")?;
@@ -252,7 +251,6 @@ fn edge_session_beyond_its_rights() -> Outcome {
 /// afterward reaches the same two answers. An early receipt signed by a node
 /// the owner did not designate changes nothing
 #[test]
-#[ignore = "needs statements: an acts-for statement, and its expiry judged by receipts"]
 fn late_write() -> Outcome {
     let (mut w, [granter, signer, receiver]) = World::trio()?;
     let guest = w.mesh.start("guest")?;

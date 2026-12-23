@@ -1,10 +1,11 @@
-use std::{cell::Cell, error::Error, rc::Rc};
+use std::{cell::Cell, collections::BTreeMap, error::Error, rc::Rc};
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Change, Content, Decision, Delivery, Edit, Entry,
-    FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Keypair, Lifetime, Link, ListVersion,
-    Member, Millis, NodeList, Opens, Payload, Place, PrincipalId, RecordVersion, Roles, Root,
-    RootKind, RuleSet, Salt, Seen, Sequence, Signer as _, Signs, Subject, ThingId, TypeName,
+    Access, ActsBy, ActsFor, Authority, ChainHead, ChainId, Change, Content, Decision, Delivery,
+    Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Grant, Group, Holder, Keypair,
+    Lending, LendingAccepted, Lifetime, Link, ListVersion, Member, Millis, NodeList, Opens,
+    Payload, Place, PrincipalId, RecordVersion, Removal, Removed, Roles, Root, RootKind, RuleSet,
+    Salt, Scope, Seen, Sequence, Signer as _, Signs, Statement, Subject, ThingId, TypeName,
     Unsigned, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
@@ -64,6 +65,10 @@ pub struct Mesh {
     /// random bytes. Two copies of one machine then write different entries.
     opened: u64,
     seats: Vec<Seat>,
+    /// The last entry signed for each chain without its node's own checks.
+    /// The node does not hold it, so the next one cannot be placed from the
+    /// node's journal.
+    forged: BTreeMap<ChainId, ChainHead>,
 }
 
 impl Mesh {
@@ -464,6 +469,234 @@ impl Mesh {
     /// Hands `to` bytes as they came off the wire.
     pub fn deliver_bytes(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
         Ok(self.node_mut(to)?.receive(bytes)?)
+    }
+}
+
+/// The verbs of statements: who may write what, said by signed entries.
+impl Mesh {
+    fn owner_of(&self, at: Who, root: Root) -> Outcome<PrincipalId> {
+        Ok(self
+            .node(at)?
+            .owner_of(&root)?
+            .ok_or("the node does not hold the root's founding")?)
+    }
+
+    /// The root an entry sits under, read from `at`'s copy of its chain.
+    fn root_of(&self, at: Who, entry: &Entry) -> Outcome<Root> {
+        let first = self
+            .node(at)?
+            .journal()
+            .at(&entry.header().chain(), Sequence::FIRST)?;
+        Ok(entry
+            .header()
+            .opening()
+            .or_else(|| first.iter().find_map(|record| record.header().opening()))
+            .map(|(_, root)| root)
+            .ok_or("the node does not hold the start of the entry's chain")?)
+    }
+
+    /// Any content signed with `by`'s key after the last entry of `by`'s
+    /// chain under `root`, counting the ones signed here that `by` does not
+    /// hold. So a case signs several in a row without `by`'s own checks.
+    fn forge_after(&mut self, by: Who, root: Root, content: &Content) -> Outcome<Entry> {
+        let key = self.key(by)?.public();
+        let chain = ChainId::of(&key, &root);
+        let own = match self.node(by)?.head(&chain)? {
+            HeadReading::Unknown => None,
+            HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
+            HeadReading::Forked(_) => return Err("the chain is forked".into()),
+        };
+        let last = own
+            .into_iter()
+            .chain(self.forged.get(&chain).copied())
+            .max_by_key(|head| head.number);
+        let place = match last {
+            None => Place::First {
+                key,
+                opens: Opens::Under(root),
+            },
+            Some(head) => Place::Next(Link::after(&head).ok_or("the chain is full")?),
+        };
+        let entry = self.forge_at(by, place, content)?;
+        self.forged.insert(chain, head_of(&entry)?);
+        Ok(entry)
+    }
+
+    /// `by`, for the root's owner, grants the node `to` the note named by
+    /// `scope`, to read and to write under its own key. A scope names one
+    /// entity, not the ones under it.
+    pub fn grant(&mut self, by: Who, root: Root, to: Who, scope: &str) -> Outcome<Entry> {
+        let holder = Holder::Node(self.node(to)?.id());
+        let grant = Grant {
+            holder,
+            access: Access::Write,
+            scope: Scope::Subject {
+                ty: note(),
+                subject: Subject::Entity(scope.into()),
+            },
+            not_after: None,
+        };
+        Ok(self.node_mut(by)?.state(root, Statement::Grant(grant))?)
+    }
+
+    /// `by`, for the root's owner, grants `to` every entity of type `ty`.
+    pub fn grant_type(
+        &mut self,
+        by: Who,
+        root: Root,
+        to: PrincipalId,
+        ty: &TypeName,
+    ) -> Outcome<Entry> {
+        let grant = Grant {
+            holder: Holder::Principal(to),
+            access: Access::Write,
+            scope: Scope::Type(ty.clone()),
+            not_after: None,
+        };
+        Ok(self.node_mut(by)?.state(root, Statement::Grant(grant))?)
+    }
+
+    /// A write by a node that is not designated, under a statement, signed
+    /// without the writer's own checks.
+    pub fn write_under(
+        &mut self,
+        by: Who,
+        evidence: &Entry,
+        root: Root,
+        draft: &Draft,
+    ) -> Outcome<Entry> {
+        let time = WallTime(self.clock.get());
+        self.write_under_dated(by, evidence, root, draft, time)
+    }
+
+    /// As `write_under`, with the entry's time set by the writer.
+    pub fn write_under_dated(
+        &mut self,
+        by: Who,
+        evidence: &Entry,
+        root: Root,
+        draft: &Draft,
+        time: WallTime,
+    ) -> Outcome<Entry> {
+        let owner = self.owner_of(by, root)?;
+        let mut change = self.change(by, owner, draft.clone())?;
+        change.by = ActsBy::Statement(evidence.header().id());
+        change.time = time;
+        self.forge_after(by, root, &Content::Change(Box::new(change)))
+    }
+
+    /// A statement that `node` acts for the root's owner until `expires`.
+    pub fn acts_for(
+        &mut self,
+        by: Who,
+        root: Root,
+        node: Who,
+        expires: WallTime,
+    ) -> Outcome<Entry> {
+        let acts = ActsFor {
+            node: self.node(node)?.id(),
+            principal: self.owner_of(by, root)?,
+            not_after: Some(expires),
+        };
+        Ok(self.node_mut(by)?.state(root, Statement::ActsFor(acts))?)
+    }
+
+    /// `by` removes `statement`. A write under it stands when it is no
+    /// later in its chain than `last_accepted`, and not otherwise. A receipt
+    /// decides nothing here.
+    pub fn remove(
+        &mut self,
+        by: Who,
+        root: Root,
+        statement: &Entry,
+        last_accepted: &Entry,
+    ) -> Outcome<Entry> {
+        let removal = Removal::new(
+            Removed::Statement(statement.header().id()),
+            vec![head_of(last_accepted)?],
+        )
+        .ok_or("a removal names each chain once")?;
+        Ok(self
+            .node_mut(by)?
+            .state(root, Statement::Removal(removal))?)
+    }
+
+    /// Whether `at` shows `entry`: it holds the content, under `root`, as
+    /// accepted.
+    pub fn visible(&self, at: Who, root: Root, entry: &Entry) -> Outcome<bool> {
+        let held = self.node(at)?.journal().entry(&entry.header().id())?;
+        Ok(match held {
+            Some(record) => {
+                record.shelf == Shelf::Accepted
+                    && matches!(record.delivery(), Delivery::Full(_))
+                    && self.root_of(at, entry)? == root
+            }
+            None => false,
+        })
+    }
+
+    /// The owner's half of lending `by` to `borrower`. The owner is the one
+    /// principal that designated `by`. The statement sits under the
+    /// borrower, with what it governs.
+    pub fn lend(&mut self, by: Who, borrower: PrincipalId) -> Outcome<Entry> {
+        let node = self.node(by)?;
+        let mut lenders = Vec::new();
+        for chain in node.journal().chains()? {
+            for record in node.journal().at(&chain, Sequence::FIRST)? {
+                if let (Shelf::Accepted, Some(Root::Principal(principal))) =
+                    (record.shelf, record.header().founds())
+                    && node
+                        .designated(&principal)?
+                        .is_some_and(|nodes| nodes.member(&node.id()).is_some())
+                {
+                    lenders.push(principal);
+                }
+            }
+        }
+        let [lender] = lenders.as_slice() else {
+            return Err("the node is designated by no principal, or by more than one".into());
+        };
+        let lending = Lending {
+            lender: *lender,
+            node: node.id(),
+            borrower,
+            not_after: None,
+        };
+        Ok(self
+            .node_mut(by)?
+            .state(Root::Principal(borrower), Statement::Lending(lending))?)
+    }
+
+    /// The borrower's half: `by`, a designated node of the borrower, accepts
+    /// the owner's offer. A node that may not accept refuses to write it, and
+    /// the entry is then signed without `by`'s own checks.
+    pub fn accept_lending(&mut self, by: Who, offer: &Entry) -> Outcome<Entry> {
+        let root = self.root_of(by, offer)?;
+        let accepted = Statement::LendingAccepted(LendingAccepted {
+            lending: offer.header().id(),
+        });
+        match self.node_mut(by)?.state(root, accepted.clone()) {
+            Ok(entry) => Ok(entry),
+            Err(WriteError::NotAccepted(_)) => {
+                self.forge_content(by, root, &Content::Statement(accepted))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// An entry `by` signs as made for `made_for`, naming `evidence`, without
+    /// `by`'s own checks.
+    pub fn act_for(
+        &mut self,
+        by: Who,
+        made_for: PrincipalId,
+        evidence: &Entry,
+        root: Root,
+        draft: &Draft,
+    ) -> Outcome<Entry> {
+        let mut change = self.change(by, made_for, draft.clone())?;
+        change.by = ActsBy::Statement(evidence.header().id());
+        self.forge_after(by, root, &Content::Change(Box::new(change)))
     }
 }
 
