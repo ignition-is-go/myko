@@ -421,6 +421,14 @@ checks the tokens it issues.
 1. Register an API with your provider whose identifier is the MCP endpoint's URL,
    `<public URL>/myko/mcp`. If you cannot, choose an audience the provider can
    issue and pass it to `with_accepted_audiences`.
+
+   The WebSocket is checked too. `with_oauth_server` left WebSocket tokens to
+   your authenticator's own audience. `with_oauth` requires a WebSocket token's
+   audience to be the server's public URL, so a token issued for the MCP
+   endpoint, or for the audience you used before, is refused with `401` on the
+   WebSocket. Register the public URL as an API as well, or list the audience
+   your clients already use in `with_accepted_audiences`, which accepts it on
+   both endpoints.
 2. Give MCP clients a way to register there: dynamic client registration, client
    ID metadata documents, or a client ID that you create for them.
 3. Verify the tokens with `myko_auth_jwt::JwtAuthenticator`. If you write your own
