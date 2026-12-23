@@ -270,29 +270,43 @@ fn only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds() -> Outcome 
         );
     }
 
-    // The borrower accepts a lending, and nothing else.
-    refused_to_write(
-        w.mesh.node_mut(borrower_node)?.state(
-            Root::Principal(borrower),
-            Statement::LendingAccepted(LendingAccepted {
-                lending: borrower_founding.header().id(),
-            }),
-        ),
-        &Verdict::Refused(Refusal::NotAStatement),
+    // The borrower accepts a lending, and nothing else: no entry that is
+    // not a statement, and no other kind of statement.
+    let own_grant = grant_to(&w, lent, Access::Write, Scope::Root)?;
+    let own_grant = state(
+        &mut w.mesh,
+        borrower_node,
+        Root::Principal(borrower),
+        own_grant,
     )?;
+    for not_a_lending in [&borrower_founding, &own_grant] {
+        refused_to_write(
+            w.mesh.node_mut(borrower_node)?.state(
+                Root::Principal(borrower),
+                Statement::LendingAccepted(LendingAccepted {
+                    lending: not_a_lending.header().id(),
+                }),
+            ),
+            &Verdict::Refused(Refusal::NotAStatement),
+        )?;
+    }
 
     // An acceptance that arrives before the lending waits for it.
     let acceptance = w.mesh.accept_lending(borrower_node, &offer)?;
     let late = w.mesh.start("late")?;
     w.join(late)?;
-    assert_eq!(w.mesh.deliver(late, &borrower_founding)?, Verdict::Accepted);
+    for entry in [&borrower_founding, &own_grant] {
+        assert_eq!(w.mesh.deliver(late, entry)?, Verdict::Accepted);
+    }
     assert_eq!(
         w.mesh.deliver(late, &acceptance)?,
         Verdict::Pending(Awaiting::Statement(offer.header().id()))
     );
     assert_eq!(w.mesh.deliver(late, &offer)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(late, &acceptance)?, Some(Shelf::Accepted));
-    assert_eq!(w.mesh.deliver(other, &acceptance)?, Verdict::Accepted);
+    for entry in [&own_grant, &acceptance] {
+        assert_eq!(w.mesh.deliver(other, entry)?, Verdict::Accepted);
+    }
     Ok(())
 }
 
@@ -941,11 +955,17 @@ fn a_provisional_entry_is_held_when_its_statement_expires_first() -> Outcome {
     }
     let receipt = w.mesh.receipt(signer, w.project)?;
 
-    // The last moment of the statement is still inside it.
+    // The last moment of the statement is still inside it, for a node that
+    // holds the entry and for one that receives it at that moment.
     w.mesh.advance(600);
     w.mesh.node_mut(peer)?.expire()?;
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
     assert!(w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    let on_time = w.mesh.start("on time")?;
+    w.join(on_time)?;
+    for entry in [&statement, &write] {
+        assert_eq!(w.mesh.deliver(on_time, entry)?, Verdict::Accepted);
+    }
     w.mesh.advance(1);
     w.mesh.node_mut(peer)?.expire()?;
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
@@ -1309,5 +1329,43 @@ fn a_lender_withdraws_its_offer_and_the_node_acts_no_further() -> Outcome {
         w.mesh.shelf(borrower_node, &acceptance)?,
         Some(Shelf::Accepted)
     );
+    Ok(())
+}
+
+#[test]
+fn a_removal_on_a_branch_that_does_not_stand_cuts_nothing() -> Outcome {
+    let (mut w, [granter, peer, _], guest) = with_guest()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let write = w
+        .mesh
+        .write_under(guest, &grant, w.project, &relaxed("note", "t", b"x")?)?;
+    // The granter's key signs two entries after the grant. One is a removal
+    // of the grant that names no chain, so it would cut every write.
+    let after = Link::after(&head_of(&grant)?).ok_or("the chain is full")?;
+    let other = w
+        .mesh
+        .change(granter, w.owner, relaxed("other", "t", b"y")?)?;
+    let shown = w.mesh.forge_at(
+        granter,
+        Place::Next(after),
+        &Content::Change(Box::new(other)),
+    )?;
+    let removal = w.mesh.forge_at(
+        granter,
+        Place::Next(after),
+        &Content::Statement(removal_of(&grant, &[])?),
+    )?;
+    for entry in [&grant, &shown] {
+        assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted);
+    }
+    // The removal shares its number with an entry the node holds. No
+    // receipts cover it, so it is held, and a held removal cuts nothing.
+    assert!(matches!(
+        w.mesh.deliver(peer, &removal)?,
+        Verdict::Forked(_)
+    ));
+    assert_eq!(w.mesh.shelf(peer, &removal)?, Some(Shelf::Held));
+    assert_eq!(w.mesh.shelf(peer, &grant)?, Some(Shelf::Accepted));
+    assert_eq!(w.mesh.deliver(peer, &write)?, Verdict::Accepted);
     Ok(())
 }

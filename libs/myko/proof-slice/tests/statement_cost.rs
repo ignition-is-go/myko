@@ -218,6 +218,10 @@ fn a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number() -> Outco
 
         // The node reads the granter's chain for a removal of the grant.
         let (mut opened, reads) = open_counted(&w, node, 0)?;
+        // A stray entry that arrives while the node runs counts for no more
+        // than one it finds when it opens.
+        let live = stray(&w, granter, number.saturating_add(1))?;
+        assert!(matches!(hand(&mut opened, &live)?, Verdict::Pending(_)));
         reads.set(0);
         assert_eq!(hand(&mut opened, &write)?, Verdict::Accepted);
         // It shows nothing of a chain whose entries are all set aside.
