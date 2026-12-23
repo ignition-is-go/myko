@@ -1,0 +1,25 @@
+[package]
+name = "myko-redb-write-rate"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Write-rate, space, and replay benchmark for the myko-redb journal layout"
+license = "AGPL-3.0-or-later"
+
+# Its own workspace, so the Postgres client it compares against never enters
+# the main lockfile.
+[workspace]
+
+[dependencies]
+chrono = "0.4"
+myko-federation = { path = "../../federation" }
+myko-redb = { path = ".." }
+postgres = "0.19"
+redb = "4.2"
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+
+# A [patch] in the repository's root manifest does not reach another workspace.
+# Keep this revision equal to the root manifest's.
+[patch.crates-io]
+hyphae = { git = "https://github.com/ignition-is-go/hyphae", rev = "9c582fd501ff85640705c59007f4b1fdc9b7bf3c" }
