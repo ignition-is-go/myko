@@ -1,7 +1,7 @@
-use myko_entry::Delivery;
+use myko_entry::{Authority, Delivery, Edit, Seen, Subject};
 use myko_journal::{Journal as _, Shelf};
-use myko_node::{Awaiting, HeadReading, Refusal, Verdict};
-use myko_proof_slice::{Outcome, Shown, World, head_of, relaxed};
+use myko_node::{Awaiting, Draft, HeadReading, Refusal, Verdict};
+use myko_proof_slice::{Outcome, Shown, World, head_of, note, relaxed};
 
 /// One writer emits visible entry A1, private B2, visible A3. A peer granted
 /// only A validates and resumes without B’s content, and can tell a withheld
@@ -107,29 +107,35 @@ fn removal_and_replay_order() -> Outcome {
         w.project,
         &relaxed("note", "title", b"hello")?,
     )?;
-    // NOTE(ts): the granter's receipt fixes the moment of the removal in the
-    // guest's chain. The write it covers was made under the grant. The guest
-    // writes again after the removal, not having received it, and no receipt
-    // from before the removal covers that write.
-    for entry in [&grant, &write] {
-        assert_eq!(w.mesh.deliver(granter, entry)?, Verdict::Accepted);
-    }
-    let receipt = w.mesh.receipt(granter, w.project)?;
-    let removal = w.mesh.remove(granter, w.project, &grant)?;
     let late = w.mesh.write_under(
         guest,
         &grant,
         w.project,
         &relaxed("note", "title", b"after the removal")?,
     )?;
-
-    for entry in [&grant, &write, &receipt, &late, &removal] {
+    // NOTE(ts): the removal names `write` as the last accepted entry on the
+    // guest's chain. That alone decides. `late` is past it, so it does not
+    // stand, and no receipt is needed for `write` to stand.
+    for entry in [&grant, &write, &late] {
+        w.mesh.deliver(granter, entry)?;
+    }
+    let receipt = w.mesh.receipt(granter, w.project)?;
+    let removal = w.mesh.remove(granter, w.project, &grant, &write)?;
+    for entry in [&grant, &write, &late, &removal] {
         w.mesh.deliver(before, entry)?;
     }
-    for entry in [&grant, &removal, &receipt, &late, &write] {
+    for entry in [&grant, &removal, &late, &write] {
         w.mesh.deliver(after, entry)?;
     }
     for node in [before, after] {
+        assert!(w.mesh.visible(node, w.project, &write)?);
+        assert!(!w.mesh.visible(node, w.project, &late)?);
+    }
+
+    // The receipt covers `late` and was signed before the removal. Handed
+    // to both replicas afterwards, it changes nothing.
+    for node in [before, after] {
+        assert_eq!(w.mesh.deliver(node, &receipt)?, Verdict::Accepted);
         assert!(w.mesh.visible(node, w.project, &write)?);
         assert!(!w.mesh.visible(node, w.project, &late)?);
     }
@@ -164,8 +170,8 @@ fn reverse_replay() -> Outcome {
     }
     for field in ["title", "body"] {
         assert_eq!(
-            w.mesh.shown(forward, w.project, "note", field)?,
-            w.mesh.shown(backward, w.project, "note", field)?
+            sorted(w.mesh.shown(forward, w.project, "note", field)?),
+            sorted(w.mesh.shown(backward, w.project, "note", field)?)
         );
     }
     assert_eq!(
@@ -178,6 +184,17 @@ fn reverse_replay() -> Outcome {
     values.sort();
     assert_eq!(values, [b"from one".to_vec(), b"from two".to_vec()]);
     Ok(())
+}
+
+/// A collision's values in one order, so two nodes compare as sets.
+fn sorted(shown: Shown) -> Shown {
+    match shown {
+        Shown::Collision(mut values) => {
+            values.sort();
+            Shown::Collision(values)
+        }
+        other => other,
+    }
 }
 
 /// One node writes a field twice and another writes it once from the same
@@ -328,6 +345,35 @@ fn partial_copy_with_local_children() -> Outcome {
     assert_eq!(
         w.mesh.shown(full, w.project, "parent/child", "title")?,
         Shown::Value(b"kept".to_vec())
+    );
+    assert_eq!(w.mesh.sweeps(partial)?, 0);
+
+    // A control: the full node removes a parent it holds whole. Its child
+    // lost its parent, a sweep runs there, and the partial copy still ran
+    // none.
+    let other = w.mesh.write(full, w.project, "other", "title", b"gone")?;
+    let orphan = w
+        .mesh
+        .write(full, w.project, "other/child", "title", b"orphan")?;
+    let removed = w.mesh.node_mut(full)?.write(
+        w.project,
+        Draft {
+            ty: note(),
+            subject: Subject::Entity("other".into()),
+            edit: Edit::Remove(Seen::default()),
+            authority: Authority::Relaxed,
+        },
+    )?;
+    for entry in [&other, &orphan, &removed] {
+        assert_eq!(w.mesh.shelf(full, entry)?, Some(Shelf::Accepted));
+    }
+    assert!(
+        w.mesh.sweeps(full)? > 0,
+        "removing a parent with a child ran no sweep"
+    );
+    assert_eq!(
+        w.mesh.shown(full, w.project, "other/child", "title")?,
+        Shown::Absent
     );
     assert_eq!(w.mesh.sweeps(partial)?, 0);
     Ok(())

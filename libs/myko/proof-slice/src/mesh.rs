@@ -345,6 +345,26 @@ impl Mesh {
         .sign(&self.key(by)?))
     }
 
+    /// Any content signed with `key` at `place` as a run of `by`, without
+    /// `by`'s own checks. It is how a case signs with a key `by` held
+    /// before it took a new one.
+    pub fn forge_with_key(
+        &self,
+        key: &Keypair,
+        by: Who,
+        place: Place,
+        content: &Content,
+    ) -> Outcome<Entry> {
+        Ok(Unsigned::new(
+            RuleSet::CURRENT,
+            self.node(by)?.starts(),
+            place,
+            content,
+            Salt([9; 32]),
+        )
+        .sign(key))
+    }
+
     /// Any content signed with `by`'s key, placed after the head of `by`'s
     /// chain under `root`, without `by`'s own checks.
     pub fn forge_content(&self, by: Who, root: Root, content: &Content) -> Outcome<Entry> {

@@ -10,6 +10,7 @@ use myko_proof_slice::{EVERY_ROLE, EdgeAttempt, Outcome, World, head_of, note, r
 fn unwilling_borrower() -> Outcome {
     let (mut w, [lent, other]) = World::pair()?;
     let borrower_node = w.mesh.start("borrower")?;
+    w.join(borrower_node)?;
     let (borrower, founding) = w
         .mesh
         .found_principal(borrower_node, &[(borrower_node, EVERY_ROLE)])?;
@@ -33,6 +34,17 @@ fn unwilling_borrower() -> Outcome {
         );
     }
 
+    // The lent node cannot accept for the borrower. It is not one of the
+    // borrower's designated nodes, so its acceptance changes nothing.
+    let self_accepted = w.mesh.accept_lending(lent, &offer)?;
+    for node in [other, borrower_node] {
+        assert_ne!(w.mesh.deliver(node, &self_accepted)?, Verdict::Accepted);
+        assert_eq!(
+            w.mesh.deliver(node, &attempt)?,
+            Verdict::Refused(Refusal::NoAcceptance)
+        );
+    }
+
     // The control: once the borrower accepts, the very same entry stands. So
     // the refusal above was for the missing acceptance and nothing else.
     let acceptance = w.mesh.accept_lending(borrower_node, &offer)?;
@@ -43,14 +55,12 @@ fn unwilling_borrower() -> Outcome {
     Ok(())
 }
 
-const PROOF_ATTEMPTS: [EdgeAttempt; 7] = [
+const PROOF_ATTEMPTS: [EdgeAttempt; 5] = [
     EdgeAttempt::BindLogin,
     EdgeAttempt::DelegateToSelf,
     EdgeAttempt::ChangeGrant,
     EdgeAttempt::ChangeRole,
     EdgeAttempt::ChangeOwner,
-    EdgeAttempt::SilentSignIn,
-    EdgeAttempt::OwnProofPage,
 ];
 
 /// An edge holding an administrator’s valid session tries to bind a new
@@ -87,7 +97,7 @@ fn hostile_edge() -> Outcome {
     // a designated node's page for that change, is accepted. So the refusals
     // above were for the proof and for nothing else. A proof for one change
     // does not carry over to another.
-    let [bind, delegate, grant, role, owner, ..] = PROOF_ATTEMPTS;
+    let [bind, delegate, grant, role, owner] = PROOF_ATTEMPTS;
     for attempt in [bind, delegate, grant, role, owner] {
         let proof = w.mesh.fresh_proof(page, &session, attempt)?;
         let entry = w.mesh.edge_attempt(&session, attempt, Some(&proof))?;
@@ -96,6 +106,22 @@ fn hostile_edge() -> Outcome {
                 w.mesh.deliver(node, &entry)?,
                 Verdict::Accepted,
                 "{attempt:?} with a fresh proof was not accepted"
+            );
+        }
+    }
+    // A proof that a silent sign-in obtained on the designated page, and a
+    // proof made on the edge's own copy of the page, each attached to a
+    // change of a grant. Both are refused with the proof attached.
+    let silent = w
+        .mesh
+        .fresh_proof(page, &session, EdgeAttempt::SilentSignIn)?;
+    let own_page = w.mesh.fresh_proof(edge, &session, grant)?;
+    for proof in [&silent, &own_page] {
+        let entry = w.mesh.edge_attempt(&session, grant, Some(proof))?;
+        for node in deciders {
+            assert_eq!(
+                w.mesh.deliver(node, &entry)?,
+                Verdict::Refused(Refusal::NoFreshProof)
             );
         }
     }
@@ -227,14 +253,21 @@ fn late_write() -> Outcome {
         .mesh
         .acts_for(granter, w.project, guest, WallTime(1_000))?;
 
-    w.mesh.advance(500);
+    w.mesh.advance(400);
+    let earlier = w.mesh.write_under(
+        guest,
+        &statement,
+        w.project,
+        &relaxed("note", "body", b"earlier")?,
+    )?;
+    w.mesh.advance(100);
     let early = w.mesh.write_under(
         guest,
         &statement,
         w.project,
         &relaxed("note", "title", b"early")?,
     )?;
-    for entry in [&statement, &early] {
+    for entry in [&statement, &earlier, &early] {
         assert_eq!(w.mesh.deliver(signer, entry)?, Verdict::Accepted);
     }
     let receipt = w.mesh.receipt(signer, w.project)?;
@@ -266,9 +299,19 @@ fn late_write() -> Outcome {
     w.join(long_afterward)?;
     w.mesh.advance(1_000_000_000);
     for node in [receiver, long_afterward] {
-        for entry in [&statement, &early, &receipt, &false_receipt, &late] {
+        for entry in [
+            &statement,
+            &earlier,
+            &early,
+            &receipt,
+            &false_receipt,
+            &late,
+        ] {
             w.mesh.deliver(node, entry)?;
         }
+        // Both entries at or before the receipt's head stand, not the head
+        // alone.
+        assert_eq!(w.mesh.shelf(node, &earlier)?, Some(Shelf::Accepted));
         assert_eq!(w.mesh.shelf(node, &early)?, Some(Shelf::Accepted));
         assert_eq!(w.mesh.shelf(node, &late)?, Some(Shelf::Held));
     }

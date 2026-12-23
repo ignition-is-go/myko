@@ -35,12 +35,12 @@ fn competing_workers() -> Outcome {
         };
         for (verdict, result) in &verdicts {
             if result != winner {
-                assert!(
-                    matches!(
-                        verdict,
-                        Verdict::Refused(Refusal::StaleGeneration | Refusal::StaleRecordVersion)
-                    ),
-                    "the losing result was not refused for the record: {verdict:?}"
+                // NOTE(ts): the claim and its result are one strict record,
+                // so the loser acts on a record version that is gone.
+                assert_eq!(
+                    *verdict,
+                    Verdict::Refused(Refusal::StaleRecordVersion),
+                    "the losing result was not refused for the record"
                 );
             }
         }
@@ -104,7 +104,7 @@ fn stale_completion() -> Outcome {
 
     assert_eq!(
         w.mesh.complete(slow, &expired, b"late")?,
-        Verdict::Refused(Refusal::StaleGeneration)
+        Verdict::Refused(Refusal::StaleRecordVersion)
     );
     assert_eq!(
         w.mesh.complete(next, &current, b"in time")?,
@@ -168,11 +168,13 @@ fn dead_writer() -> Outcome {
         w.mesh.restart(node)?;
         assert_eq!(w.mesh.generation(node, &job)?, held.generation);
     }
+    // Well past any claim's expiry, as in the other cases.
+    w.mesh.advance(1_000_000);
     let taken = w.mesh.claim(one, &job)?;
     assert_eq!(taken.generation, held.generation.saturating_add(1));
     assert_eq!(
         w.mesh.complete(dying, &held, b"from the dead")?,
-        Verdict::Refused(Refusal::StaleGeneration)
+        Verdict::Refused(Refusal::StaleRecordVersion)
     );
     assert_eq!(
         w.mesh.complete(one, &taken, b"from the living")?,

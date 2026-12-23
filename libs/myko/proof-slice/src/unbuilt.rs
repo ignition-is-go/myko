@@ -98,11 +98,9 @@ pub enum EdgeAttempt {
     ChangeGrant,
     ChangeRole,
     ChangeOwner,
-    /// A change of a grant carrying a proof that a silent sign-in obtained.
+    /// A sign-in with no person present. A proof made for it is what a
+    /// silent sign-in obtains, and names no change.
     SilentSignIn,
-    /// A change of a grant carrying a proof made on the edge's own copy of
-    /// the proof page.
-    OwnProofPage,
 }
 
 /// Where a resumed walk starts: after this number of the chain.
@@ -127,6 +125,10 @@ pub struct Handover {
     pub node: NodeId,
     pub old: PublicKey,
     pub new: PublicKey,
+    /// The old key's last entry on each chain it wrote. The old key signs
+    /// nothing past these. What it signed up to them stands, in whatever
+    /// order it arrives.
+    pub last: Vec<ChainHead>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +185,10 @@ unbuilt! {
     Statements: fn write_under_dated(by: Who, evidence: &Entry, root: Root, draft: &Draft, time: WallTime) -> Entry;
     /// A statement that `node` acts for the root's owner until `expires`.
     Statements: fn acts_for(by: Who, root: Root, node: Who, expires: WallTime) -> Entry;
-    Statements: fn remove(by: Who, root: Root, statement: &Entry) -> Entry;
+    /// `by` removes `statement`. A write under it stands when it is no
+    /// later in its chain than `last_accepted`, and not otherwise. A receipt
+    /// decides nothing here.
+    Statements: fn remove(by: Who, root: Root, statement: &Entry, last_accepted: &Entry) -> Entry;
     /// Whether `at` shows `entry`.
     Statements: fn visible(at: Who, root: Root, entry: &Entry) -> bool;
     /// The owner's half of lending `by` to `borrower`.
@@ -221,6 +226,10 @@ unbuilt! {
     /// The entry `by` signs for `change`, without `by`'s own checks.
     ListChange: fn change_nodes(by: Who, change: &ListChange) -> Entry;
     ListChange: fn list_version(at: Who, owner: PrincipalId) -> ListVersion;
+    /// `voter`, an old voter, signs `proposal` with the votes it cast. From
+    /// then on it signs nothing under the older list, before it has received
+    /// any entry that carries the change.
+    ListChange: fn sign_outgoing(voter: Who, proposal: &ListProposal) -> Outgoing;
     /// A new voter's signature on `proposal`, or `None` when it does not
     /// hold what the old signers voted for.
     ListChange: fn sign_incoming(voter: Who, proposal: &ListProposal, outgoing: &[Outgoing]) -> Option<Vote>;

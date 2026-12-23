@@ -1,8 +1,13 @@
 use crate::every_order;
-use myko_entry::{Delivery, Entry, Opened, Root, Salt, Sealed};
+use myko_entry::{
+    Content, Delivery, Entry, Link, ListVersion, Opened, Place, Receipt, Root, Salt, Sealed,
+    WallTime,
+};
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Fork, HeadReading, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Mesh, Outcome, StartCheck, World, head_of, note, relaxed};
+use myko_proof_slice::{
+    EVERY_ROLE, Mesh, Outcome, Shown, StartCheck, World, head_of, note, relaxed,
+};
 
 fn contains(bytes: &[u8], text: &str) -> bool {
     bytes
@@ -18,6 +23,7 @@ fn header_privacy() -> Outcome {
     let open = w
         .mesh
         .write(writer, w.project, "public", "title", b"hello")?;
+    let before_secret = w.mesh.snapshot(writer)?;
     let secret = w
         .mesh
         .write(writer, w.project, "launch-plan", "budget", b"moon")?;
@@ -116,6 +122,30 @@ fn header_privacy() -> Outcome {
         "two seals of one content give one hash"
     );
     assert_ne!(twin.header().fields().content, header.fields().content);
+
+    // The same content written again at the identical place gives another
+    // hash, so the salt is not a function of where the entry sits.
+    w.mesh.roll_back(writer, before_secret)?;
+    let again = w
+        .mesh
+        .write(writer, w.project, "launch-plan", "budget", b"moon")?;
+    assert_eq!(
+        again.header().fields().place,
+        header.fields().place,
+        "the rewrite did not land at the same place"
+    );
+    // NOTE(ts): the change carries a random group, so the hashes would
+    // differ with any salt. The salts are compared too.
+    assert_ne!(
+        salt_of(&again)?,
+        salt,
+        "one place gave one salt, so the salt follows the place"
+    );
+    assert_ne!(
+        again.header().fields().content,
+        header.fields().content,
+        "one content at one place gives one hash"
+    );
     Ok(())
 }
 
@@ -150,9 +180,16 @@ fn forked_chain() -> Outcome {
     let (mut w, [writer, left_node, right_node]) = World::trio()?;
     let disk = w.mesh.snapshot(writer)?;
     let left = w.mesh.write(writer, w.project, "note", "title", b"left")?;
+    // The left branch goes one entry further. The owner's removal names
+    // `left` as the branch's last accepted entry, so this one must not
+    // stand, though it arrived before the removal.
+    let past_left = w
+        .mesh
+        .write(writer, w.project, "note", "title", b"past left")?;
     w.mesh.roll_back(writer, disk)?;
     let right = w.mesh.write(writer, w.project, "note", "title", b"right")?;
     assert_eq!(w.mesh.deliver(left_node, &left)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(left_node, &past_left)?, Verdict::Accepted);
     assert_eq!(w.mesh.deliver(right_node, &right)?, Verdict::Accepted);
 
     // NOTE(ts): the report names a key, a chain and a number, and has no
@@ -178,8 +215,27 @@ fn forked_chain() -> Outcome {
     assert!(matches!(w.mesh.deliver(writer, &left)?, Verdict::Forked(_)));
     for node in [writer, left_node, right_node] {
         assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);
+        w.mesh.deliver(node, &past_left)?;
     }
-    let after = w.mesh.write(writer, w.project, "note", "title", b"after")?;
+    for node in [writer, left_node, right_node] {
+        for named in [&left, &right] {
+            assert_eq!(w.mesh.shelf(node, named)?, Some(Shelf::Accepted));
+        }
+        assert_ne!(
+            w.mesh.shelf(node, &past_left)?,
+            Some(Shelf::Accepted),
+            "an entry past the removal's last accepted entry stands"
+        );
+    }
+    let collided = w.mesh.shown(left_node, w.project, "note", "title")?;
+    let Shown::Collision(mut values) = collided else {
+        return Err(format!("the two named branches do not collide: {collided:?}").into());
+    };
+    values.sort();
+    assert_eq!(values, [b"left".to_vec(), b"right".to_vec()]);
+    let after = w
+        .mesh
+        .write_seen(writer, w.project, &relaxed("note", "title", b"after")?)?;
     let new_key = w.mesh.node(writer)?.key();
     assert_ne!(new_key, fork.key);
     assert_eq!(new_key, replacement.key);
@@ -187,9 +243,11 @@ fn forked_chain() -> Outcome {
     for node in [left_node, right_node] {
         assert_eq!(w.mesh.deliver(node, &after)?, Verdict::Accepted);
     }
-    let shown = w.mesh.shown(writer, w.project, "note", "title")?;
-    for node in [left_node, right_node] {
-        assert_eq!(w.mesh.shown(node, w.project, "note", "title")?, shown);
+    for node in [writer, left_node, right_node] {
+        assert_eq!(
+            w.mesh.shown(node, w.project, "note", "title")?,
+            Shown::Value(b"after".to_vec())
+        );
     }
     Ok(())
 }
@@ -218,17 +276,24 @@ fn restore_then_write() -> Outcome {
     );
     assert_eq!(
         w.mesh.try_write(node, w.project, "note", "title", b"two")?,
-        Err(WriteError::NotAccepted(Verdict::Refused(
-            Refusal::RolledBack
-        )))
+        Err(WriteError::RolledBack)
     );
     let id = w.mesh.node(node)?.id();
     let old_key = w.mesh.node(node)?.key();
+    let old_pair = w.mesh.key(node)?;
+    assert_eq!(w.mesh.deliver(node, &written)?, Verdict::Accepted);
     let replacement = w.mesh.replace_key(node)?;
     assert_ne!(replacement.key, old_key);
     assert_eq!(w.mesh.node(node)?.key(), replacement.key);
     assert_eq!(w.mesh.node(node)?.id(), id);
-    assert_eq!(w.mesh.deliver(node, &written)?, Verdict::Accepted);
+    // The handover names the old key's last entry, the one the peer held.
+    let ahead_on_chain: Vec<_> = replacement
+        .handover
+        .last
+        .iter()
+        .filter(|head| head.chain == ahead.chain)
+        .collect();
+    assert_eq!(ahead_on_chain, [&ahead]);
     let caught_up = w.mesh.write(node, w.project, "note", "title", b"two")?;
     assert_eq!(
         caught_up.header().opening(),
@@ -244,17 +309,29 @@ fn restore_then_write() -> Outcome {
         Some(replacement.handover)
     );
     assert!(!w.mesh.node(peer)?.is_frozen(&old_key));
-    // The old key writes nothing more.
-    let stale = w.mesh.forge(
+    // A node that learns of the handover first still takes the old key's
+    // entry from before it.
+    let late = w.mesh.start("late")?;
+    w.join(late)?;
+    assert_eq!(w.mesh.deliver(late, &caught_up)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(late, &written)?, Verdict::Accepted);
+    // The old key signs nothing past the entry its handover names.
+    let stale = w.mesh.forge_with_key(
+        &old_pair,
         node,
-        w.owner,
-        w.project,
-        relaxed("note", "title", b"under the old key")?,
+        Place::Next(Link::after(&ahead).ok_or("the chain is full")?),
+        &Content::Change(Box::new(w.mesh.change(
+            node,
+            w.owner,
+            relaxed("note", "title", b"under the old key")?,
+        )?)),
     )?;
-    assert_eq!(
-        w.mesh.deliver(peer, &stale)?,
-        Verdict::Refused(Refusal::KeyHandedOver)
-    );
+    for receiver in [peer, late] {
+        assert_eq!(
+            w.mesh.deliver(receiver, &stale)?,
+            Verdict::Refused(Refusal::KeyHandedOver)
+        );
+    }
 
     // The second record of chain heads catches a restore of the journal
     // file alone, with no peer in reach.
@@ -268,9 +345,7 @@ fn restore_then_write() -> Outcome {
     );
     assert_eq!(
         w.mesh.try_write(node, w.project, "note", "title", b"two")?,
-        Err(WriteError::NotAccepted(Verdict::Refused(
-            Refusal::RolledBack
-        )))
+        Err(WriteError::RolledBack)
     );
 
     // The case again, with the whole disk restored, the record with it, and
@@ -314,16 +389,20 @@ fn cloned_machine() -> Outcome {
     let (mut w, [node, peer]) = World::pair()?;
     let copy = w.mesh.clone_machine(node)?;
     let first = w.mesh.write(node, w.project, "note", "title", b"one")?;
+    let past_first = w
+        .mesh
+        .write(node, w.project, "note", "title", b"past one")?;
     let second = w.mesh.write(copy, w.project, "note", "title", b"two")?;
     let key = w.mesh.node(node)?.key();
     let id = w.mesh.node(node)?.id();
     let replacement = w.mesh.replace_key(node)?;
     assert_eq!(w.mesh.deliver(peer, &first)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(peer, &past_first)?, Verdict::Accepted);
     let Verdict::Forked(fork) = w.mesh.deliver(peer, &second)? else {
         return Err("the second copy's entry did not fork the chain".into());
     };
     assert!(w.mesh.node(peer)?.is_frozen(&key));
-    for work in [&first, &second] {
+    for work in [&first, &past_first, &second] {
         assert_eq!(w.mesh.shelf(peer, work)?, Some(Shelf::Held));
     }
 
@@ -334,8 +413,37 @@ fn cloned_machine() -> Outcome {
     assert_eq!(w.mesh.deliver(peer, &continued)?, Verdict::Held);
     let branches = [first.header().id(), second.header().id()];
     let removal = w.mesh.remove_key(peer, fork, &branches, node)?;
-    assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);
+    for receiver in [peer, node] {
+        assert_eq!(w.mesh.deliver(receiver, &removal)?, Verdict::Accepted);
+    }
     assert_eq!(w.mesh.shelf(peer, &continued)?, Some(Shelf::Accepted));
+    for named in [&first, &second] {
+        assert_eq!(w.mesh.shelf(peer, named)?, Some(Shelf::Accepted));
+    }
+    assert_ne!(
+        w.mesh.shelf(peer, &past_first)?,
+        Some(Shelf::Accepted),
+        "an entry past the removal's last accepted entry stands"
+    );
+    // The handover names the old key's last entry on the chain. A node that
+    // receives the new key's entry and the removal first still takes the
+    // old key's named entries when they arrive after them.
+    let on_chain: Vec<_> = replacement
+        .handover
+        .last
+        .iter()
+        .filter(|head| head.chain == fork.chain)
+        .collect();
+    assert_eq!(on_chain, [&head_of(&past_first)?]);
+    let late = w.mesh.start("late")?;
+    w.join(late)?;
+    for entry in [&continued, &removal, &first, &past_first, &second] {
+        w.mesh.deliver(late, entry)?;
+    }
+    for named in [&continued, &first, &second] {
+        assert_eq!(w.mesh.shelf(late, named)?, Some(Shelf::Accepted));
+    }
+    assert_ne!(w.mesh.shelf(late, &past_first)?, Some(Shelf::Accepted));
     assert_ne!(w.mesh.become_new_node(copy)?, id);
     assert_ne!(w.mesh.node(copy)?.key(), key);
     assert_ne!(w.mesh.node(copy)?.key(), replacement.key);
@@ -427,7 +535,9 @@ fn second_founding() -> Outcome {
 fn relay_hiding_newest_entries() -> Outcome {
     let (mut w, [writer, signer]) = World::pair()?;
     let reader = w.mesh.start("reader")?;
+    let stranger = w.mesh.start("stranger")?;
     w.join(reader)?;
+    w.join(stranger)?;
     let older = w.mesh.write(writer, w.project, "note", "title", b"one")?;
     let newest = w.mesh.write(writer, w.project, "note", "title", b"two")?;
     let chain = newest.header().chain();
@@ -440,6 +550,31 @@ fn relay_hiding_newest_entries() -> Outcome {
         w.mesh.node(reader)?.head(&chain)?,
         HeadReading::Current(head_of(&older)?),
         "without a receipt the reader cannot know"
+    );
+    // The control: the same claim from a node the owner did not designate
+    // tells the reader nothing.
+    let untrusted = w.mesh.forge_content(
+        stranger,
+        w.project,
+        &Content::Receipt(
+            Receipt::new(
+                w.owner,
+                ListVersion::FIRST,
+                w.mesh.node(stranger)?.id(),
+                vec![head_of(&newest)?],
+                WallTime(0),
+            )
+            .ok_or("a receipt names each chain once")?,
+        ),
+    )?;
+    assert_eq!(
+        w.mesh.deliver(reader, &untrusted)?,
+        Verdict::Refused(Refusal::NotAReceiptSigner)
+    );
+    assert_eq!(
+        w.mesh.node(reader)?.head(&chain)?,
+        HeadReading::Current(head_of(&older)?),
+        "an untrusted receipt moved the known head"
     );
     assert_eq!(w.mesh.deliver(reader, &receipt)?, Verdict::Accepted);
     assert_eq!(

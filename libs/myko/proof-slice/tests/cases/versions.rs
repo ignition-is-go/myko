@@ -84,7 +84,11 @@ fn mixed_versions() -> Outcome {
 
     assert!(w.mesh.serving(old, w.project)?);
     assert!(w.mesh.serving(reader, w.project)?);
-    let required = w.mesh.require_statement(newer, w.project, "added-later")?;
+    // NOTE(ts): a statement kind, unrelated to any field name, that the old
+    // node was not built to read.
+    let required = w
+        .mesh
+        .require_statement(newer, w.project, "retention-policy")?;
     w.mesh.deliver(old, &required)?;
     w.mesh.deliver(reader, &required)?;
     assert!(!w.mesh.serving(old, w.project)?);
@@ -145,16 +149,18 @@ fn shout(value: &[u8]) -> Vec<u8> {
 /// rises, then the write arrives. It shows as a collision, and neither side
 /// is lost
 #[test]
-#[ignore = "needs levels: migration; then merge: collisions"]
+#[ignore = "needs merge: writes that name what they had seen; then levels: migration"]
 fn late_old_shape_write() -> Outcome {
     let (mut w, [migrator, offline]) = World::pair()?;
     let base = w
         .mesh
         .write(migrator, w.project, "note", "title", b"base")?;
     assert_eq!(w.mesh.deliver(offline, &base)?, Verdict::Accepted);
-    let old_shape = w
-        .mesh
-        .write(offline, w.project, "note", "title", b"old shape")?;
+    // The offline write names the base it replaced, so it collides with
+    // the migrated base for the level, not for a missing view.
+    let old_shape =
+        w.mesh
+            .write_seen(offline, w.project, &relaxed("note", "title", b"old shape")?)?;
 
     let migration = w
         .mesh
