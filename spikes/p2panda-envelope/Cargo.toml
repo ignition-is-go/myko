@@ -1,0 +1,21 @@
+[package]
+name = "p2panda-envelope-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace: not a member of the main myko workspace.
+[workspace]
+
+[dependencies]
+p2panda-core = "=0.8.3"
+p2panda-sync = "=0.8.3"
+p2panda-store = { version = "=0.8.3", default-features = false }
+futures-util = { version = "0.3", features = ["sink"] }
+futures-channel = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+rand = "0.8"
+anyhow = "1"
+iroh = "=1.7.0"
