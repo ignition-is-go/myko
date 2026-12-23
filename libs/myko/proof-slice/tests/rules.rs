@@ -413,3 +413,43 @@ fn a_receipt_for_another_owner_is_refused() -> Outcome {
     );
     Ok(())
 }
+
+#[test]
+fn a_later_entry_of_a_frozen_key_is_held() -> Outcome {
+    let (mut w, [writer, reader]) = World::pair()?;
+    let disk = w.mesh.snapshot(writer)?;
+    let left = w.mesh.write(writer, w.project, "note", "title", b"left")?;
+    w.mesh.roll_back(writer, disk)?;
+    let right = w.mesh.write(writer, w.project, "note", "title", b"right")?;
+    let later = w.mesh.write(writer, w.project, "note", "title", b"later")?;
+    assert_eq!(w.mesh.deliver(reader, &left)?, Verdict::Accepted);
+    assert!(matches!(
+        w.mesh.deliver(reader, &right)?,
+        Verdict::Forked(_)
+    ));
+    assert_eq!(w.mesh.deliver(reader, &later)?, Verdict::Held);
+    Ok(())
+}
+
+/// A signer names one entry at one number, so after a fork its receipt
+/// repeats the head it named before.
+#[test]
+fn a_receipt_on_a_forked_chain_repeats_the_head_named_before() -> Outcome {
+    let (mut w, [writer, signer]) = World::pair()?;
+    let disk = w.mesh.snapshot(writer)?;
+    let left = w.mesh.write(writer, w.project, "note", "title", b"left")?;
+    w.mesh.roll_back(writer, disk)?;
+    let right = w.mesh.write(writer, w.project, "note", "title", b"right")?;
+    assert_eq!(w.mesh.deliver(signer, &left)?, Verdict::Accepted);
+    w.mesh.receipt(signer, w.project)?;
+    assert!(matches!(
+        w.mesh.deliver(signer, &right)?,
+        Verdict::Forked(_)
+    ));
+    let receipt = w.mesh.receipt(signer, w.project)?;
+    let myko_entry::Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt opens as a receipt".into());
+    };
+    assert!(receipt.heads().contains(&head_of(&left)?));
+    Ok(())
+}
