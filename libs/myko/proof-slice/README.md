@@ -2,7 +2,7 @@
 
 The proof slice is the smallest end-to-end version of the federated model. Its thirty-one failure cases gate the entry format. Nothing else is built on the format until they pass.
 
-This is the first unit of it. It holds the shape of the code and the cases as tests. Six cases pass. Twenty-five are ignored, and each names the unit of work it waits for.
+This is the first unit of it. It holds the shape of the code and the cases as tests. Nine cases pass. Twenty-two are ignored, and each names the unit of work it waits for.
 
 | Crate | Holds |
 | --- | --- |
@@ -188,6 +188,63 @@ The votes of a strict change cover its edit with the heights. So votes are gathe
 
 A quarantined entry can claim any number in its chain, and any key can send one. An entry leaves quarantine only after the one before it. So the rebuild at open stops at the first number the journal does not hold. The backward walks of `copy_head` and `last_named` start at the highest number that left quarantine, and not at the journal's top. `tests/cost.rs` counts journal reads and finds the same count for a claimed number of 2^62 as for a small one (measured). Once checkpoints (unit 8) let a chain start later than 1, the rebuild starts at the cut the chain links to.
 
+### Levels
+
+A type's version is the major of the package that defines it. A root has one level for each package, so two types of one package have one level between them (read from code). There is no other place a level is kept, so they cannot come apart. The rule:
+
+1. The level of a package under a root is the greatest major that the root's founding or an accepted level decision names for it. The founding of a thing names the package of the thing's type. A package that nothing names has no level, and nothing of it is shown or written until a decision names it.
+2. A change says at which major it was written. A change above the level is kept and passed on, shows no value and replaces nothing. It becomes current when the level reaches it, and nothing is written then.
+3. A change below the level still counts. It keeps its own shape, and what the node shows says which shape that is.
+4. A change never replaces one written at a higher major, even when it names it.
+5. A level never goes down.
+
+**A level decision is a strict change.** It is one record for each root, of the control type `myko-control/Levels`, with one field for each package. One decision can name several packages, and they rise in one step. It uses the same bytes as every other change, so the signed format is unchanged, and a node of any version can read the decision that leaves it behind. `Control` in `myko-entry` holds the form and a vector.
+
+**A decision outlives the key that carried it.** An entry of a key that forks later is held. A level decision still counts then, because the voters made it and their votes are in it. If it did not count, a fork would take a level down.
+
+**The subject is the same at every level.** State leaves the major out of a subject's name, and out of the names of an edge's two ends. A change that names one package at two majors is refused.
+
+**Equal bytes in two shapes do not agree.** Five can be dollars in one shape and cents in the next. So they are two members of a collision. Two absences agree at any level.
+
+#### What a node writes
+
+`Node::write` takes a change only in the shape of the level. It never changes the major a draft states, since only the caller knows what shape the bytes are in. A strict draft whose level rose while its votes were gathered is voted on again.
+
+#### Migration
+
+`Node::migrate` writes each current value of a package as the new major has it, through the readers in the node's `Build`. The new values name the old ones and sit above the level, so nobody sees them until the level is published. That is one decision, so all of them become current at once.
+
+- **There is one migration for each root, package and major.** Its id is a hash of the three. Its entries carry the first 16 bytes of that id as their group. The old major is not in the id. Each value states its own major, and a migration that began at one level can finish at a later one.
+- **It can stop at any point.** Run again, by the same node or by another that holds what was written, it writes what is left. Two nodes that ran it apart wrote equal values, since a reader is a pure function, and equal values agree.
+- **A collision stays a collision.** Each of its values is migrated by itself. Two values at one height can change places in the order, since the order then falls to the entry id.
+- **A value changed while it ran is migrated again.** The new entry names the migrated value that is out of date, and only a value that carries the migration's group can be out of date.
+- **It writes nothing once the level is there.** A change that arrives later in an old shape is for a person to settle.
+- **It writes nothing when it cannot finish.** All values are read before the first is written.
+
+`Node::draft_levels` drafts the decision. It refuses while values are left to migrate, when this build does not read the new major, when the level would not rise, and when it would break what one package needs of another. An owner whose build has no reader can raise a level by hand with no migration. The old values then show as `Shown::Older`.
+
+**A level can rise by itself.** Each designated node says which majors it reads, with `Node::state_reads`. `Node::ready` gives the least major that all of them read, for each package where that is above the level. `Mesh::raise_when_ready` migrates and publishes then. A designated node that has said nothing is not ready.
+
+#### What a node does that cannot read
+
+- **A type above what it reads.** The node holds that package under that root. It keeps every entry whole and passes it on, answers `LevelReading::Held`, shows `Shown::NeedsNewer` and writes nothing of the package. It serves all the same, other packages included.
+- **A control type it does not read.** Every node must judge by a control type. So a strict change of one that the build does not name stops the node from serving that root. `Node::unread` names it. A relaxed one stops nothing, since one writer could then stop every older node.
+- **A field it does not know.** The node keeps it and passes it on. `Node::unknown_fields` names it.
+
+#### What Levels leaves to others
+
+- **A program states its `Build` when it opens a node.** `Build::storing` reads no package. `Build::opaque` hands bytes to a caller that reads them itself.
+- **A program decides the first level of each package it stores.** A principal's own root gives none, and a thing's founding gives one.
+- **Holders that are not designated do not say what they read.** They need a statement to write under the root. So `ready` counts designated nodes only until the unit that decides who holds a root (Walks) adds the rest.
+- **A type in a grant is compared without its major.** Otherwise a grant ends when a level rises. The unit that lands second makes that so.
+- **`Node::serves` gates what is sent.** Walks calls it.
+- **A header alone hides a decision.** A node that was refused the content of a level decision does not learn the level, as with any change.
+- **Two majors that declare one shape are not joined.** A node that reads the first is held at the second. The declaration and its fingerprint are not built.
+- **Publishers are not pinned.** The level record names packages and no publisher.
+- **A reader maps one field to itself.** A major that renames, splits or joins fields needs a wider reader.
+- **The rule set version is not in the level record yet.** There is one rule set.
+- **A majority can decide a level that no build reads.** Every node then holds that package, and nothing takes it back. `draft_levels` refuses to draft it.
+
 ### The test mesh
 
 `Mesh` holds nodes in one process. Each has its own `MemoryJournal`. Nothing moves between nodes unless a case delivers it, so a case decides what each node sees and in what order. The clock is moved by the case. Random bytes repeat on every run.
@@ -214,6 +271,8 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | Key replacement | `Identity` | It holds the node id apart from the key. The handover that a new key's first entry carries has no shape yet. |
 | Checkpoints | `Place` and the fork rule | No place links to a cut yet. A checkpoint is final, so the fork rule must stop at the newest cut. It does not yet. |
 | Clock and random bytes | `Env` | A node reads neither any other way. |
+| What a program reads | `Build` | The newest major of each package, a reader from each major to the next, and the control types it knows. |
+| Later control types | `Control::Other` | A statement that every node must judge by. |
 
 ## What is not settled
 
@@ -385,10 +444,47 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 121 | myko-node | A number claimed while the node runs bounds no walk: a quarantined entry is not reached, and a fork is judged again only as far as entries are held | `a_number_claimed_since_open_bounds_no_walk` (`tests/cost.rs`) | yes |
 | 122 | myko-node | Values that agree take the place and the entry of the greatest of them | `values_that_agree_take_the_place_of_the_greatest_of_them` (`tests/merge.rs`) | yes |
 | 123 | myko-node | A removal by what was seen names a removal that still stands | `a_removal_by_what_was_seen_names_a_removal_that_still_stands` (`tests/merge.rs`) | yes |
+| 124 | myko-entry | A level is a strict decision of a root's one level record | `a_level_is_a_strict_decision_of_the_one_record` (entry `src/rules.rs`) | yes |
+| 125 | myko-entry | A stated major is four bytes and is never taken back | `a_stated_major_is_four_bytes_and_is_never_taken_back` (entry `src/rules.rs`) | yes |
+| 126 | myko-entry | No level governs the control types | `no_level_governs_the_control_types` (entry `src/rules.rs`) | yes |
+| 127 | myko-entry | A node says what it reads for itself alone | `a_node_says_what_it_reads_for_itself_alone` (entry `src/rules.rs`) | yes |
+| 128 | myko-entry | A change names each package at one major | `an_edge_names_each_package_at_one_major` (entry `src/rules.rs`) | yes |
+| 129 | myko-entry | A level decision and a migration keep their published bytes | `a_level_and_a_migration_reproduce_their_vectors` (entry `src/rules.rs`) | yes |
+| 130 | myko-node | The level is the greatest decided and never goes down | `a_level_is_the_greatest_decided_and_never_goes_down` (`tests/levels.rs`) | yes |
+| 131 | myko-node | A thing's founding gives its package the first level, and a package nothing names has none | `a_founding_gives_its_package_the_first_level_and_no_other_has_one` (`tests/levels.rs`) | yes |
+| 132 | myko-node | A decision counts after its carrier's key forks, and only with a majority | `a_level_stands_when_the_key_that_carried_it_forks` (`tests/levels.rs`) | yes |
+| 133 | myko-node | A decision in quarantine gives no level | `a_decision_in_quarantine_gives_no_level` (`tests/levels.rs`) | yes |
+| 134 | myko-node | A level that no majority decided is refused | `a_level_that_no_majority_decided_is_refused` (`tests/levels.rs`) | yes |
+| 135 | myko-node | One decision raises every package it names | `one_decision_raises_several_packages_at_once` (`tests/levels.rs`) | yes |
+| 136 | myko-node | A level is the same in every order, at every step and after a restart | `every_order_of_a_small_set_gives_one_level_at_every_step` (`tests/level_order.rs`) | yes |
+| 137 | myko-node | A value above the level shows nothing and replaces nothing | `a_value_above_the_level_waits_for_it` (`tests/levels.rs`) | yes |
+| 138 | myko-node | A removal above the level removes nothing | `a_removal_above_the_level_waits_for_it` (`tests/levels.rs`) | yes |
+| 139 | myko-node | An older shape never replaces a newer one | `an_older_shape_never_replaces_a_newer_one` (`tests/levels.rs`) | yes |
+| 140 | myko-node | Equal bytes in two shapes do not agree, and two absences do | `equal_bytes_in_two_shapes_do_not_agree` (`tests/levels.rs`) | yes |
+| 141 | myko-node | One value below the level says its shape | `one_value_below_the_level_says_its_shape` (`tests/levels.rs`) | yes |
+| 142 | myko-node | A subject is the same at every level, an edge's ends included | `a_subject_is_the_same_at_every_level` (`tests/levels.rs`) | yes |
+| 143 | myko-node | A node refuses a change that names one package at two majors | `a_change_names_each_package_at_one_major` (`tests/levels.rs`) | yes |
+| 144 | myko-node | A node that cannot read the level shows and writes nothing of the package, passes it on and serves | `a_node_that_cannot_read_the_level_holds` (`tests/levels.rs`) | yes |
+| 145 | myko-node | A node writes at the level and never relabels a value | `a_node_writes_at_the_level_and_never_relabels_a_value` (`tests/levels.rs`) | yes |
+| 146 | myko-node | A strict control type the build does not read stops serving, and a relaxed one does not | `a_node_that_cannot_read_a_control_type_stops_serving` (`tests/levels.rs`) | yes |
+| 147 | myko-node | A node names the fields it does not know | `a_node_names_the_fields_it_does_not_know` (`tests/levels.rs`) | yes |
+| 148 | myko-node | A raise that does not rise, that this build does not read or that breaks a requirement is not drafted | `a_raise_that_would_hurt_is_not_drafted` (`tests/levels.rs`) | yes |
+| 149 | myko-node | A level is not drafted while values are left to migrate | `a_level_is_not_drafted_before_its_values_are_migrated` (`tests/levels.rs`) | yes |
+| 150 | myko-node | A level rises to the least that every designated node said it reads | `a_level_rises_to_the_least_that_every_designated_node_reads` (`tests/levels.rs`) | yes |
+| 151 | myko-node | A node refuses what another says for it | `a_node_says_only_what_it_reads_itself` (`tests/levels.rs`) | yes |
+| 152 | myko-node | A migration stopped at any point ends the same, by the same node or another | `a_migration_stopped_at_any_point_ends_the_same` (`tests/levels.rs`) | yes |
+| 153 | myko-node | A change made while a migration runs is migrated too, and nothing is migrated after the level | `a_change_made_during_a_migration_is_migrated_too` (`tests/levels.rs`) | yes |
+| 154 | myko-node | A migration replaces only what a migration wrote | `a_migration_replaces_only_what_a_migration_wrote` (`tests/levels.rs`) | yes |
+| 155 | myko-node | A migrated value of an entry not held is left alone | `a_migrated_value_of_an_entry_not_held_is_left_alone` (`tests/levels.rs`) | yes |
+| 156 | myko-node | A migration that cannot finish writes nothing | `a_migration_that_cannot_finish_writes_nothing` (`tests/levels.rs`) | yes |
+| 157 | myko-node | Each value is read from the major it was written at, one reader for each step | `a_migration_reads_each_value_from_the_major_it_was_written_at` (`tests/levels.rs`) | yes |
+| 158 | myko-node | A migrated edge names its ends at the new major | `a_migrated_edge_is_the_same_edge_in_one_shape` (`tests/levels.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
 A second review broke five rules that no test held. Rows 121 to 123 hold them, and row 109 now also covers a removal's height. Six breaks were made in a scratch copy, one at a time, and each made its named test fail (measured).
+
+Rows 124 to 158 hold the levels. 71 breaks were made in a scratch copy, one at a time, and each made its named test fail (measured). `tests/level_order.rs` gives five entries in all 120 orders, and 22 entries in 60 seeded orders, to nodes that read up to 1, up to 2, up to 3 and any major. Each node restarts once, and one more joins at the end. The level is checked after every delivery against the accepted decisions in the node's journal (measured).
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
@@ -409,14 +505,14 @@ The last column is what each body asserts of its roadmap text.
 | Competing workers | ignored | Work. | In both orders exactly one completion is accepted, the other is refused for a stale record version, and every node shows the winner. |
 | Crash after effect | ignored | Work. | The job reads open before the effect. A retry on another worker either reaches the destination no second time, or the result reads unknown. |
 | Stale completion | ignored | Work, for claim generations and a claim's expiry. | Refused for a stale generation, and again after the stale holder learns of the newer claim and proposes at the next record version. The current claim's result stands. |
-| Mixed versions | ignored | Levels, with a node built for an older level. | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
+| Mixed versions | passing |  | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
 | Keyless client | ignored | Keyless clients. | The client's entry matches the node's own write of the same change in chain and content, and reads the same value. |
 | Partial copy with local children | ignored | Statements, then walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
-| Late old-shape write | ignored | Levels. | The migrated and the old-shape values collide on the migrator and on the writer. |
+| Late old-shape write | passing |  | The migrated and the old-shape values collide on the migrator and on the writer. |
 | Hostile edge | ignored | Sessions with fresh proofs, then statements for the standing grant. | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
 | Three-voter handover | ignored | Strict commit, then node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
 | Two separate groups | ignored | Strict commit. | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
-| Crash mid-migration | ignored | Levels. | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
+| Crash mid-migration | passing |  | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
 | Header privacy | passing |  | No subject, type, type hash, reader or writer in the header. No guess confirmed with a derived salt. The salt is in no header and differs between two seals. |
 | New holder | ignored | Leases. | Unknown before the last state, then that state. |
 | Forked chain | ignored | Key replacement for the removal. | Both report the fork. After the removal the writer has a new key and its old id, and all three nodes show the same. |
@@ -432,7 +528,7 @@ The last column is what each body asserts of its roadmap text.
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 6, ignored 25, failing 0 (measured). Run with `--ignored`, each of the 25 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 9, ignored 22, failing 0 (measured). Run with `--ignored`, each of the 22 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
