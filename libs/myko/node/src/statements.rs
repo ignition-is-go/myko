@@ -441,12 +441,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Everything accepted, with its content, in the chains of `nodes` under
     /// `root`, oldest first in each chain. It includes the entry this node
-    /// is about to accept.
+    /// is about to accept. The walk ends at the last entry that left
+    /// quarantine, never at a number an entry only claims.
     fn said(&self, nodes: &NodeList, root: &Root) -> Result<Vec<(EntryId, Content)>, JournalError> {
         let mut said = Vec::new();
         for member in nodes.members() {
             let chain = ChainId::of(&member.key, root);
-            let Some(top) = self.journal.top(&chain)? else {
+            let Some(top) = self.reached.get(&chain).copied() else {
                 continue;
             };
             let mut at = Some(Sequence::FIRST);
@@ -526,18 +527,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     return Ok(Vec::new());
                 };
                 let mut touched = Vec::new();
-                for chain in self.journal.chains()? {
-                    if !matches!(self.opening(&chain)?, Some((_, under)) if under == root) {
+                // NOTE(ts): only a chain with an entry off quarantine holds
+                // anything to move, and the walk starts at the last such
+                // entry. A quarantined entry can claim any number.
+                for (chain, top) in &self.reached {
+                    if !matches!(self.opening(chain)?, Some((_, under)) if under == root) {
                         continue;
                     }
-                    let last = removal.last_in(&chain).map(|head| head.number);
-                    let mut at = self.journal.top(&chain)?;
+                    let last = removal.last_in(chain).map(|head| head.number);
+                    let mut at = Some(*top);
                     while let Some(number) =
                         at.filter(|number| last.is_none_or(|last| *number > last))
                     {
                         touched.extend(
                             self.journal
-                                .at(&chain, number)?
+                                .at(chain, number)?
                                 .into_iter()
                                 .filter(|held| held.shelf == Shelf::Accepted),
                         );

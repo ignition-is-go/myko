@@ -73,6 +73,10 @@ pub struct Node<J, S> {
     /// The founding entry of every root this node has accepted.
     pub(crate) roots: BTreeMap<Root, EntryId>,
     pub(crate) frozen: BTreeSet<PublicKey>,
+    /// The highest number of each chain that was ever off the quarantined
+    /// shelf since open. A backward walk starts here and not at the
+    /// journal's top, which any key can push to any number.
+    pub(crate) reached: BTreeMap<ChainId, Sequence>,
     /// The entries accepted by this node's clock alone, each with the last
     /// moment its statement is valid. No trusted receipt covers them yet.
     pub(crate) provisional: BTreeMap<EntryId, WallTime>,
@@ -105,9 +109,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
             starts,
             roots,
             frozen: BTreeSet::new(),
+            reached: BTreeMap::new(),
             provisional: BTreeMap::new(),
             arriving: None,
         };
+        for chain in node.journal.chains()? {
+            // NOTE(ts): an entry leaves quarantine only after the one before
+            // it, so nothing past the first empty number was ever judged.
+            // The journal's top is no bound: a quarantined entry can claim
+            // any number.
+            let mut at = Some(Sequence::FIRST);
+            while let Some(number) = at {
+                let records = node.journal.at(&chain, number)?;
+                if records.is_empty() {
+                    break;
+                }
+                for record in records {
+                    node.reindex(&record);
+                }
+                at = number.next();
+            }
+        }
         for (chain, _) in node.journal.forks()? {
             if let Some((key, _)) = node.opening(&chain)? {
                 node.frozen.insert(key);
@@ -121,7 +143,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// alone. They lie past the last receipt of their chain, since a
     /// receipt makes the ones it covers final or holds them.
     fn recall(&mut self) -> Result<(), JournalError> {
-        for chain in self.journal.chains()? {
+        let reached: Vec<(ChainId, Sequence)> = self
+            .reached
+            .iter()
+            .map(|(chain, top)| (*chain, *top))
+            .collect();
+        for (chain, top) in reached {
             let Some((_, root)) = self.opening(&chain)? else {
                 continue;
             };
@@ -130,7 +157,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .into_iter()
                 .map(|(_, head)| head.number)
                 .max();
-            let mut at = self.journal.top(&chain)?;
+            let mut at = Some(top);
             while let Some(number) = at.filter(|number| receipted.is_none_or(|last| *number > last))
             {
                 for record in self.journal.at(&chain, number)? {
@@ -658,7 +685,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         let mut batch = vec![record];
         batch.extend(moved.iter().map(|(touched, _)| touched.clone()));
-        self.journal.commit(batch)?;
+        self.journal.commit(batch.clone())?;
+        for stored in &batch {
+            self.reindex(stored);
+        }
         self.note(header.id(), onto, until);
         for (touched, until) in moved {
             self.note(touched.header().id(), touched.shelf, until);
@@ -667,6 +697,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.roots.insert(root, header.id());
         }
         Ok(())
+    }
+
+    /// Brings the indexes in memory in line with what `record` now is.
+    fn reindex(&mut self, record: &Record) {
+        if record.shelf != Shelf::Quarantined {
+            let number = record.number();
+            self.reached
+                .entry(record.header().chain())
+                .and_modify(|reached| *reached = number.max(*reached))
+                .or_insert(number);
+        }
     }
 
     /// Keeps the list of provisional entries in step with the journal.

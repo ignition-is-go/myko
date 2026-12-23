@@ -1,0 +1,264 @@
+//! What a chain number that an entry only claims can make a node pay when
+//! it judges by statements. An entry whose predecessor is missing is kept in
+//! quarantine under whatever number it states, so no walk may be bounded by
+//! one. The cost is counted in journal reads, never in time.
+
+#![allow(clippy::panic_in_result_fn)]
+
+use std::{cell::Cell, rc::Rc};
+
+use myko_entry::{
+    ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, Place, Sequence,
+    Signer as _, Starts, WallTime,
+};
+use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
+use myko_node::{Clock, Entropy, Env, Identity, Lapse, Node, Verdict};
+use myko_proof_slice::{Outcome, Who, World, relaxed};
+
+/// Far above what any of these nodes reads. A walk that a claimed number
+/// bounds fails here and does not hang the test.
+const TOO_MANY: u64 = 10_000;
+
+/// The two numbers a stray entry claims. A node reads the same for both.
+const CLAIMED: [u64; 2] = [9, 1 << 62];
+
+/// A journal that counts its reads.
+struct Counting {
+    inner: MemoryJournal,
+    reads: Rc<Cell<u64>>,
+}
+
+impl Counting {
+    fn read(&self) -> Result<(), JournalError> {
+        self.reads.set(self.reads.get().saturating_add(1));
+        if self.reads.get() > TOO_MANY {
+            return Err(JournalError("too many reads".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+impl Journal for Counting {
+    fn start(&mut self) -> Result<Starts, JournalError> {
+        self.inner.start()
+    }
+
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.inner.commit(batch)
+    }
+
+    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+        self.read()?;
+        self.inner.entry(id)
+    }
+
+    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+        self.read()?;
+        self.inner.at(chain, number)
+    }
+
+    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        self.read()?;
+        self.inner.top(chain)
+    }
+
+    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        self.read()?;
+        self.inner.chains()
+    }
+
+    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+        self.read()?;
+        self.inner.forks()
+    }
+
+    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+        self.read()?;
+        self.inner.set_aside()
+    }
+}
+
+/// A clock that stands at one moment, and bytes that repeat.
+struct Still(u64);
+
+impl Clock for Still {
+    fn now(&self) -> WallTime {
+        WallTime(self.0)
+    }
+}
+
+impl Entropy for Still {
+    fn fill(&mut self, bytes: &mut [u8]) {
+        bytes.fill(5);
+    }
+}
+
+type CountingNode = Node<Counting, myko_entry::Keypair>;
+
+/// Opens a node on a copy of `who`'s disk at the moment `now`, with the
+/// reads it took to open.
+fn open_counted(w: &World, who: Who, now: u64) -> Outcome<(CountingNode, Rc<Cell<u64>>)> {
+    let reads = Rc::new(Cell::new(0));
+    let node = Node::open(
+        Identity::first(w.mesh.key(who)?),
+        Counting {
+            inner: w.mesh.snapshot(who)?,
+            reads: Rc::clone(&reads),
+        },
+        Env {
+            clock: Box::new(Still(now)),
+            entropy: Box::new(Still(now)),
+        },
+    )?;
+    Ok((node, reads))
+}
+
+/// An entry of `by` at `number` whose predecessor nobody holds.
+fn stray(w: &World, by: Who, number: u64) -> Outcome<Entry> {
+    let before = ChainHead {
+        chain: ChainId::of(&w.mesh.key(by)?.public(), &w.project),
+        number: Sequence::new(number.saturating_sub(1)).ok_or("a predecessor has a number")?,
+        entry: EntryId::parse(&format!("entry-blake3:{}", "0".repeat(64)))?,
+    };
+    let change = w
+        .mesh
+        .change(by, w.owner, relaxed("note", "title", b"stray")?)?;
+    w.mesh.forge_at(
+        by,
+        Place::Next(Link::after(&before).ok_or("the chain is full")?),
+        &Content::Change(Box::new(change)),
+    )
+}
+
+/// Hands `node` the quarantined entries of two keys. A stranger, whose key
+/// nobody designated, sends a first entry and one that claims `number`. A
+/// designated node, whose key can be stolen, sends one that claims `number`
+/// after the entries of its chain that `node` holds.
+fn visit(w: &mut World, node: Who, designated: Who, number: u64) -> Outcome {
+    let stranger = w.mesh.start("stranger")?;
+    // It names a statement nobody holds, so it waits and is kept.
+    let nothing = EntryId::parse(&format!("entry-blake3:{}", "1".repeat(64)))?;
+    let mut change = w
+        .mesh
+        .change(stranger, w.owner, relaxed("note", "title", b"first")?)?;
+    change.by = ActsBy::Statement(nothing);
+    let first = w
+        .mesh
+        .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
+    for entry in [
+        first,
+        stray(w, stranger, number)?,
+        stray(w, designated, number)?,
+    ] {
+        w.mesh.deliver(node, &entry)?;
+        assert_eq!(w.mesh.shelf(node, &entry)?, Some(Shelf::Quarantined));
+    }
+    Ok(())
+}
+
+fn hand(node: &mut CountingNode, entry: &Entry) -> Outcome<Verdict> {
+    Ok(node.receive(&Delivery::Full(entry.clone()).encode())?)
+}
+
+#[test]
+fn open_finds_its_provisional_entries_without_a_walk_from_a_claimed_number() -> Outcome {
+    let mut counts = Vec::new();
+    for number in CLAIMED {
+        let (mut w, [granter, node]) = World::pair()?;
+        let guest = w.mesh.start("guest")?;
+        w.join(guest)?;
+        let statement = w
+            .mesh
+            .acts_for(granter, w.project, guest, WallTime(1_000))?;
+        let write =
+            w.mesh
+                .write_under(guest, &statement, w.project, &relaxed("note", "t", b"x")?)?;
+        for entry in [&statement, &write] {
+            assert_eq!(w.mesh.deliver(node, entry)?, Verdict::Accepted);
+        }
+        visit(&mut w, node, granter, number)?;
+
+        // Before the expiry the node finds the provisional entry again.
+        let (opened, reads) = open_counted(&w, node, 500)?;
+        assert!(opened.is_provisional(&write.header().id()));
+        counts.push(reads.get());
+        // After it, the node holds the entry as it opens.
+        let (opened, reads) = open_counted(&w, node, 2_000)?;
+        assert_eq!(
+            opened.verdict_of(&write.header().id())?,
+            Some(Verdict::NotInForce(Lapse::Expired {
+                statement: statement.header().id(),
+            }))
+        );
+        counts.push(reads.get());
+    }
+    let [small, small_late, large, large_late] = counts.as_slice() else {
+        return Err("four counts".into());
+    };
+    assert_eq!(small, large);
+    assert_eq!(small_late, large_late);
+    Ok(())
+}
+
+#[test]
+fn a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number() -> Outcome {
+    let mut counts = Vec::new();
+    for number in CLAIMED {
+        let (mut w, [granter, node]) = World::pair()?;
+        let guest = w.mesh.start("guest")?;
+        w.join(guest)?;
+        let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+        let write = w
+            .mesh
+            .write_under(guest, &grant, w.project, &relaxed("note", "t", b"x")?)?;
+        assert_eq!(w.mesh.deliver(node, &grant)?, Verdict::Accepted);
+        visit(&mut w, node, granter, number)?;
+
+        // The node reads the granter's chain for a removal of the grant.
+        let (mut opened, reads) = open_counted(&w, node, 0)?;
+        reads.set(0);
+        assert_eq!(hand(&mut opened, &write)?, Verdict::Accepted);
+        counts.push(reads.get());
+    }
+    assert_eq!(counts.first(), counts.last());
+    Ok(())
+}
+
+#[test]
+fn a_removal_moves_the_writes_past_it_without_a_walk_from_a_claimed_number() -> Outcome {
+    let mut counts = Vec::new();
+    for number in CLAIMED {
+        let (mut w, [granter, node, other]) = World::trio()?;
+        let guest = w.mesh.start("guest")?;
+        w.join(guest)?;
+        let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+        let write = w
+            .mesh
+            .write_under(guest, &grant, w.project, &relaxed("note", "t", b"x")?)?;
+        let past = w
+            .mesh
+            .write_under(guest, &grant, w.project, &relaxed("note", "t", b"y")?)?;
+        let removal = w.mesh.remove(granter, w.project, &grant, &write)?;
+        let theirs = w.mesh.write(other, w.project, "other", "t", b"z")?;
+        for entry in [&grant, &write, &past, &theirs] {
+            assert_eq!(w.mesh.deliver(node, entry)?, Verdict::Accepted);
+        }
+        // The stray entry of a designated node is in another chain than the
+        // removal's, so the removal still follows what the node holds.
+        visit(&mut w, node, other, number)?;
+
+        let (mut opened, reads) = open_counted(&w, node, 0)?;
+        reads.set(0);
+        assert_eq!(hand(&mut opened, &removal)?, Verdict::Accepted);
+        counts.push(reads.get());
+        assert_eq!(
+            opened.verdict_of(&past.header().id())?,
+            Some(Verdict::NotInForce(Lapse::Removed {
+                statement: grant.header().id(),
+                removal: removal.header().id(),
+            }))
+        );
+    }
+    assert_eq!(counts.first(), counts.last());
+    Ok(())
+}
