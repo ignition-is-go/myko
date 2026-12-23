@@ -85,6 +85,27 @@ fn changes_that_do_not_name_each_other_collide() -> Outcome {
 }
 
 #[test]
+fn a_collision_puts_the_greatest_height_first_then_the_lower_entry_id() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let x1 = write(&mut w, a, "n", "title", Some(b"x1"), &[])?;
+    write(&mut w, a, "n", "title", Some(b"x2"), &[&x1])?;
+    let low_one = write(&mut w, b, "n", "title", Some(b"y"), &[])?;
+    let low_two = write(&mut w, c, "n", "title", Some(b"z"), &[])?;
+    let mut low = [
+        (low_one.header().id(), b"y".to_vec()),
+        (low_two.header().id(), b"z".to_vec()),
+    ];
+    low.sort();
+    let [(_, first_low), (_, second_low)] = low;
+    deliver_all(&mut w, a, &[&low_one, &low_two])?;
+    assert_eq!(
+        w.mesh.shown(a, w.project, "n", "title")?,
+        Shown::Collision(vec![b"x2".to_vec(), first_low, second_low])
+    );
+    Ok(())
+}
+
+#[test]
 fn equal_concurrent_values_show_as_one_value() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
     let left = write(&mut w, a, "n", "title", Some(b"same"), &[])?;

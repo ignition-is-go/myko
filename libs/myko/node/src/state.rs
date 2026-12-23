@@ -30,10 +30,11 @@ pub enum Shown {
     /// The field was never set, or was deleted, or its subject removed.
     Absent,
     Value(Vec<u8>),
-    /// Concurrent values, ordered by entry id.
+    /// Concurrent values, the greatest height first, then by entry id. The
+    /// first is the one displayed. Every node picks it the same way.
     Collision(Vec<Vec<u8>>),
     /// Concurrent values, and a concurrent delete or removal of the field.
-    /// The values are ordered by entry id.
+    /// The values are ordered as in a collision.
     CollisionWithAbsent(Vec<Vec<u8>>),
 }
 
@@ -181,8 +182,66 @@ impl State {
         }
     }
 
+    /// An entry's height in one field: one more than the greatest height of
+    /// the held entries it names there, deletes and removals included. It
+    /// follows from what the change had seen, so it is never stored.
+    fn height(&self, state: &SubjectState, entry: EntryId, field: &str) -> u64 {
+        let in_field = |id: &EntryId| {
+            state.removals.contains(id)
+                || state
+                    .fields
+                    .get(field)
+                    .is_some_and(|writes| writes.contains_key(id))
+        };
+        let predecessors = |id: &EntryId| -> Vec<EntryId> {
+            self.by_entry
+                .get(id)
+                .into_iter()
+                .flat_map(|contribution| contribution.names.iter())
+                .filter(|(named, scope)| {
+                    in_field(named)
+                        && match scope {
+                            Scope::Subject => true,
+                            Scope::Field(named_field) => &**named_field == field,
+                        }
+                })
+                .map(|(named, _)| *named)
+                .collect()
+        };
+        // NOTE(ts): a walk with its own stack, so a long history cannot
+        // overflow the thread's.
+        let mut heights: BTreeMap<EntryId, u64> = BTreeMap::new();
+        let mut stack = vec![entry];
+        while let Some(top) = stack.last().copied() {
+            if heights.contains_key(&top) {
+                stack.pop();
+                continue;
+            }
+            let named = predecessors(&top);
+            let waiting: Vec<_> = named
+                .iter()
+                .filter(|id| !heights.contains_key(id))
+                .copied()
+                .collect();
+            if waiting.is_empty() {
+                let below = named
+                    .iter()
+                    .filter_map(|id| heights.get(id))
+                    .max()
+                    .copied()
+                    .unwrap_or(0);
+                heights.insert(top, below.saturating_add(1));
+                stack.pop();
+            } else {
+                stack.extend(waiting);
+            }
+        }
+        heights.get(&entry).copied().unwrap_or(1)
+    }
+
     /// The current entries of one field: every write and removal that no
-    /// accepted change replaces there, ordered by entry id.
+    /// accepted change replaces there, the greatest height first, then by
+    /// entry id.
     pub fn current(
         &self,
         root: Root,
@@ -211,7 +270,8 @@ impl State {
                     .map(|id| (*id, None)),
             )
             .collect();
-        current.sort_by_key(|(id, _)| *id);
+        current
+            .sort_by_cached_key(|(id, _)| (std::cmp::Reverse(self.height(state, *id, field)), *id));
         Some(current)
     }
 
