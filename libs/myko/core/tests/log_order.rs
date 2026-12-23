@@ -7,8 +7,9 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
     thread,
+    time::Duration,
 };
 
 pub use myko::*;
@@ -48,10 +49,60 @@ pub mod space {
     }
 }
 
+pub mod folder {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct LoFolder {
+        #[serde(with = "super::met_by_the_reader")]
+        #[ts(type = "string")]
+        pub name: String,
+    }
+}
+
+pub mod file {
+    use myko::prelude::*;
+
+    use super::folder::{LoFolder, LoFolderId};
+
+    #[myko_item]
+    pub struct LoFile {
+        #[belongs_to(LoFolder)]
+        pub folder_id: LoFolderId,
+    }
+}
+
 use entry::LoEntry;
+use file::{LoFile, LoFileId};
+use folder::{LoFolder, LoFolderId};
 use space::LoSpace;
 
 type Meanwhile = Box<dyn FnOnce() + Send>;
+
+/// Happens the next time a folder is turned into JSON or back, which a host
+/// does while it takes the folder's own row from the log.
+static WHILE_READING: Mutex<Option<Meanwhile>> = Mutex::new(None);
+
+fn meanwhile() {
+    let meanwhile = WHILE_READING.lock().expect("while reading").take();
+    if let Some(meanwhile) = meanwhile {
+        meanwhile();
+    }
+}
+
+mod met_by_the_reader {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(name: &str, serializer: S) -> Result<S::Ok, S::Error> {
+        super::meanwhile();
+        serializer.serialize_str(name)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+        super::meanwhile();
+        String::deserialize(deserializer)
+    }
+}
 
 /// A log this host also tails. What a write does is the test's to decide.
 struct SharedLog {
@@ -588,4 +639,102 @@ fn an_item_written_again_stays_when_the_snapshot_holds_the_hosts_own_delete() {
 
     tail.read(&own_rows(&log, 1).split_off(2), None);
     assert_eq!(value(&ctx).as_deref(), Some("again"), "the log's last row");
+}
+
+fn folder(id: &str, name: &str) -> LoFolder {
+    LoFolder {
+        id: LoFolderId::from(id),
+        name: name.into(),
+    }
+}
+
+/// Read back the rows this host has logged since the last time. `write` runs
+/// whole on another thread while the host takes them, or right after if the
+/// host lets no write in or takes them without a look at their folders.
+fn read_back_while(ctx: &MykoServerContext, log: &SharedLog, write: impl FnOnce() + Send) {
+    let rows = unread(log);
+    let (start, started) = mpsc::channel();
+    let (finish, finished) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            started.recv().expect("the read");
+            write();
+            finish.send(()).ok();
+        });
+        *WHILE_READING.lock().expect("while reading") = Some(Box::new(move || {
+            start.send(()).expect("the writer");
+            finished.recv_timeout(Duration::from_secs(1)).ok();
+        }));
+        ctx.apply_logged_events(&rows);
+        meanwhile();
+    });
+}
+
+fn unread(log: &SharedLog) -> Vec<MEvent> {
+    let mut records = log.records.lock().expect("records");
+    records.drain(..).map(|record| record.event).collect()
+}
+
+/// A host that knows it shares its log.
+fn host_that_read_another_hosts_row() -> (MykoServerContext, Arc<SharedLog>) {
+    let (ctx, log) = host();
+    ctx.apply_logged(&logged_by_other(&entry_at("f", 1, "theirs")));
+    (ctx, log)
+}
+
+#[test]
+fn a_finished_write_is_not_replaced_by_an_earlier_own_row_that_is_being_read_back() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host_that_read_another_hosts_row();
+    let change = ["a", "b"].map(|id| -> Arc<dyn AnyItem> { Arc::new(folder(id, "first")) });
+    ctx.replace_batch_any(change, []).expect("write");
+    read_back_while(&ctx, &log, || {
+        ctx.set(&folder("b", "second")).expect("write");
+    });
+
+    let held = ctx
+        .registry
+        .get_or_create(LoFolder::ENTITY_NAME_STATIC)
+        .get_value(&Arc::from("b"));
+    assert_eq!(
+        held.map(|item| item.to_value()),
+        Some(folder("b", "second").to_value())
+    );
+}
+
+#[test]
+fn a_child_of_a_parent_written_again_stays_while_the_parents_own_delete_is_read_back() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host_that_read_another_hosts_row();
+    ctx.set(&folder("parent", "first")).expect("write");
+    ctx.apply_logged_events(&unread(&log));
+    ctx.del(&folder("parent", "first")).expect("delete");
+    read_back_while(&ctx, &log, || {
+        ctx.set(&folder("parent", "again")).expect("write");
+        ctx.set(&LoFile {
+            id: LoFileId::from("child"),
+            folder_id: LoFolderId::from("parent"),
+        })
+        .expect("write");
+    });
+
+    let rows = unread(&log);
+    let deleted: Vec<_> = rows
+        .iter()
+        .filter(|event| event.change_type == MEventType::DEL)
+        .map(|event| &event.item)
+        .collect();
+    let held = [
+        (LoFolder::ENTITY_NAME_STATIC, "parent"),
+        (LoFile::ENTITY_NAME_STATIC, "child"),
+    ]
+    .map(|(kind, id)| {
+        let store = ctx.registry.get_or_create(kind);
+        store.get_value(&Arc::from(id)).is_some()
+    });
+    assert_eq!(
+        (held, deleted),
+        ([true, true], vec![]),
+        "whether parent and child are held, and what the log deletes"
+    );
 }

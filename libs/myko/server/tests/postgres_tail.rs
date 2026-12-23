@@ -7,14 +7,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use myko::{
     entities::demo::{DemoStatus, DemoStatusId, DemoTask, DemoTaskId},
     event::{MEvent, MEventType},
+    hyphae,
     item::{AnyItem, Eventable},
+    prelude::{Materialize, Watchable},
     search::SearchIndex,
     server::{
         HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
@@ -59,27 +64,67 @@ impl Fixture {
     }
 
     fn host(&self) -> TestResult<Arc<MykoServer>> {
-        let server = Arc::new(
-            MykoServer::builder()
-                .with_postgres(self.config.clone())
-                .build(),
-        );
+        let server = Arc::new(self.starting_host());
         server.init_postgres_and_wait(Duration::from_secs(30))?;
         Ok(server)
     }
 
     /// A host that partitions its tasks, and so never applies its own rows again.
     fn partitioned_host(&self) -> TestResult<Arc<MykoServer>> {
-        let schema = PartitionSchema::new()
-            .partition_by::<DemoTask>(|task| PartitionKey::new(task.id.0.to_string()));
-        let server = Arc::new(
-            MykoServer::builder()
-                .with_postgres(self.config.clone())
-                .with_partitions(schema)
-                .build(),
-        );
+        let server = Arc::new(self.starting_partitioned_host());
         server.init_postgres_and_wait(Duration::from_secs(30))?;
         Ok(server)
+    }
+
+    /// A host that may not have loaded its snapshot yet.
+    fn starting_host(&self) -> MykoServer {
+        MykoServer::builder()
+            .with_postgres(self.config.clone())
+            .build()
+    }
+
+    fn starting_partitioned_host(&self) -> MykoServer {
+        let schema = PartitionSchema::new()
+            .partition_by::<DemoTask>(|task| PartitionKey::new(task.id.0.to_string()));
+        MykoServer::builder()
+            .with_postgres(self.config.clone())
+            .with_partitions(schema)
+            .build()
+    }
+
+    /// Keeps the rows hosts write out of the log until released. Rows of this fixture's
+    /// own source go in.
+    fn hold_back_hosts(&self) -> TestResult<HeldBack> {
+        myko_server::postgres::migrate(&self.config)?;
+        let mut client = self.client()?;
+        let (table, source) = (&self.config.table, &self.source);
+        client.batch_execute(&format!(
+            "CREATE OR REPLACE FUNCTION {table}_hold() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.source_id IS DISTINCT FROM '{source}' THEN \
+                 PERFORM pg_advisory_xact_lock_shared(hashtext('{table}')); \
+               END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER hold BEFORE INSERT ON \"{table}\" \
+               FOR EACH ROW EXECUTE FUNCTION {table}_hold(); \
+             SELECT pg_advisory_lock(hashtext('{table}'))"
+        ))?;
+        Ok(HeldBack(client))
+    }
+
+    /// Waits until `host` has read every row now written, its own included.
+    fn read_to_the_end(&self, host: &MykoServer) -> TestResult {
+        let mut client = self.client()?;
+        host.ctx().set(&status("own-marker", "own-marker"))?;
+        let logged = format!(
+            "SELECT 1 FROM \"{}\" WHERE item_id = 'own-marker'",
+            self.config.table
+        );
+        wait_for("the host's marker in the log", || {
+            client
+                .query_opt(&logged, &[])
+                .is_ok_and(|row| row.is_some())
+        })?;
+        self.insert(&mut client, "end", "end")?;
+        wait_for("the end of the log", || name_of(host, "end").is_some())
     }
 
     fn rows(&self, client: &mut postgres::Client) -> TestResult<i64> {
@@ -95,6 +140,16 @@ impl Fixture {
         name: &str,
     ) -> TestResult<i64> {
         insert_status(client, &self.config.table, &self.source, id, name, None)
+    }
+}
+
+struct HeldBack(postgres::Client);
+
+impl HeldBack {
+    fn release(mut self) -> TestResult {
+        self.0
+            .batch_execute("SELECT pg_advisory_unlock_all()")
+            .map_err(Into::into)
     }
 }
 
@@ -694,6 +749,210 @@ fn another_hosts_row_applies_after_an_own_row_the_tail_cannot_read() -> TestResu
     wait_for("the other host's row", || {
         name_of(&host, "same").as_deref() == Some("theirs")
     })
+}
+
+/// An earlier run of a server, under another host id, wrote status `again` and deleted it.
+/// The process `start` starts makes `writes` before it reads the snapshot, and its rows stay
+/// out of the log until the snapshot is loaded. `open_id` leaves an id below the delete open.
+/// Returns the host with the snapshot loaded.
+fn written_before_the_snapshot(
+    fx: &Fixture,
+    open_id: bool,
+    start: impl FnOnce(&Fixture) -> MykoServer,
+    writes: impl FnOnce(&MykoServer) -> TestResult,
+) -> TestResult<(MykoServer, HeldBack)> {
+    let held_back = fx.hold_back_hosts()?;
+    let (mut client, mut blocker) = (fx.client()?, fx.client()?);
+    let table = &fx.config.table;
+    if open_id {
+        client.batch_execute(&format!(
+            "SELECT nextval(pg_get_serial_sequence('\"{table}\"', 'id'))"
+        ))?;
+    }
+    fx.insert(&mut client, "again", "earlier")?;
+    let delete = MEvent::from_item(&status("again", "earlier"), MEventType::DEL, &fx.source);
+    insert_event(&mut client, table, &fx.source, "again", &delete, None)?;
+
+    let mut unreadable = blocker.transaction()?;
+    unreadable.batch_execute(&format!(
+        "LOCK TABLE \"{table}_latest\" IN ACCESS EXCLUSIVE MODE"
+    ))?;
+    let host = start(fx);
+    writes(&host)?;
+    unreadable.commit()?;
+    host.init_postgres_and_wait(Duration::from_secs(30))?;
+    Ok((host, held_back))
+}
+
+fn a_parent_written_again_keeps_its_child(table: &str, open_id: bool) -> TestResult {
+    let fx = Fixture::new(table)?;
+    let (host, held_back) =
+        written_before_the_snapshot(&fx, open_id, Fixture::starting_host, |host| {
+            host.ctx().set(&status("again", "ours"))?;
+            host.ctx().set(&DemoTask {
+                id: DemoTaskId::from("child"),
+                title: "child".into(),
+                completed: false,
+                status_id: DemoStatusId::from("again"),
+            })?;
+            Ok(())
+        })?;
+    held_back.release()?;
+    fx.read_to_the_end(&host)?;
+
+    let child_rows: Vec<String> = fx
+        .client()?
+        .query(
+            &format!("SELECT change_type FROM \"{table}\" WHERE item_id = 'child' ORDER BY id"),
+            &[],
+        )?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let child_held = holds(&host.ctx().registry, DemoTask::ENTITY_NAME_STATIC, "child");
+    assert_eq!(
+        (name_of(&host, "again").as_deref(), child_held, child_rows),
+        (Some("ours"), true, vec!["SET".to_owned()]),
+        "the parent, whether its child is held, and the child's rows in the log"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_parent_an_earlier_run_deleted_keeps_its_child_when_both_are_written_before_the_snapshot()
+-> TestResult {
+    a_parent_written_again_keeps_its_child("tail_parent_again", false)
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_parent_written_before_the_snapshot_keeps_its_child_while_an_id_below_its_delete_is_open()
+-> TestResult {
+    a_parent_written_again_keeps_its_child("tail_parent_again_open_id", true)
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_partitioned_host_holds_what_it_wrote_before_the_snapshot_when_an_earlier_run_deleted_it()
+-> TestResult {
+    let fx = Fixture::new("tail_partitioned_again")?;
+    let (host, held_back) =
+        written_before_the_snapshot(&fx, true, Fixture::starting_partitioned_host, |host| {
+            Ok(host.ctx().set(&status("again", "ours"))?)
+        })?;
+    let loaded = name_of(&host, "again");
+    held_back.release()?;
+    fx.read_to_the_end(&host)?;
+    assert_eq!(
+        [loaded.as_deref(), name_of(&host, "again").as_deref()],
+        [Some("ours"); 2],
+        "with the snapshot loaded, and with the host's own row read"
+    );
+    Ok(())
+}
+
+/// Another host's row takes the lower id, and commits while this host's newer row of the
+/// item is on its way to the log.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_partitioned_host_keeps_its_row_when_an_older_row_commits_just_before_it() -> TestResult {
+    let fx = Fixture::new("tail_partitioned_late_before")?;
+    let held_back = fx.hold_back_hosts()?;
+    let host = fx.partitioned_host()?;
+    let (mut slow, mut client) = (fx.client()?, fx.client()?);
+
+    let mut open = slow.transaction()?;
+    fx.insert(&mut open, "same", "older")?;
+    fx.insert(&mut open, "late", "late")?;
+    fx.insert(&mut client, "marker", "marker")?;
+    wait_for("the marker", || name_of(&host, "marker").is_some())?;
+
+    host.ctx().set(&status("same", "ours"))?;
+    open.commit()?;
+    wait_for("the late rows", || name_of(&host, "late").is_some())?;
+    held_back.release()?;
+    fx.read_to_the_end(&host)?;
+
+    let last: String = client
+        .query_one(
+            &format!(
+                "SELECT event->'item'->>'name' FROM \"{}\" WHERE item_id = 'same' \
+                 ORDER BY id DESC LIMIT 1",
+                fx.config.table
+            ),
+            &[],
+        )?
+        .get(0);
+    assert_eq!(last, "ours");
+    assert_eq!(name_of(&host, "same"), Some(last), "the log's last row");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_live_value_stays_when_the_saved_row_under_it_is_read_back() -> TestResult {
+    let fx = Fixture::new("tail_live_value")?;
+    let held_back = fx.hold_back_hosts()?;
+    fx.insert(&mut fx.client()?, "earlier", "earlier")?;
+    let host = fx.host()?;
+    host.ctx().set(&status("fader", "saved"))?;
+    host.ctx().set_transient(&status("fader", "live"))?;
+
+    held_back.release()?;
+    fx.read_to_the_end(&host)?;
+    assert_eq!(name_of(&host, "fader").as_deref(), Some("live"));
+    Ok(())
+}
+
+mod reading {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct TailReading {
+        pub value: f64,
+    }
+}
+
+use reading::{TailReading, TailReadingId};
+
+/// A log's JSON does not bring every float back to the last bit.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn floats_a_host_wrote_do_not_change_again_when_their_rows_are_read_back() -> TestResult {
+    let fx = Fixture::new("tail_float_values")?;
+    let held_back = fx.hold_back_hosts()?;
+    fx.insert(&mut fx.client()?, "earlier", "earlier")?;
+    let host = fx.host()?;
+    for n in 1..=200_u32 {
+        host.ctx().set(&TailReading {
+            id: TailReadingId::from(n.to_string().as_str()),
+            value: f64::from(n).sqrt(),
+        })?;
+    }
+
+    let changes = Arc::new(AtomicUsize::new(0));
+    let counted = changes.clone();
+    let _watching = host
+        .ctx()
+        .registry
+        .get_or_create(TailReading::ENTITY_NAME_STATIC)
+        .entries()
+        .materialize()
+        .subscribe(move |signal| {
+            if matches!(signal, hyphae::Signal::Value(_)) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let before = changes.load(Ordering::SeqCst);
+    held_back.release()?;
+    fx.read_to_the_end(&host)?;
+    assert_eq!(
+        changes.load(Ordering::SeqCst),
+        before,
+        "store changes a watcher saw after the host's writes"
+    );
+    Ok(())
 }
 
 /// A type another service writes to the shared log, which no server here registers.
