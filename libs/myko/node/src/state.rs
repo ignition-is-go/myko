@@ -519,7 +519,7 @@ impl State {
     ) -> Vec<Rewrite> {
         let sources = state.current(field, level);
         let mut outdated = Vec::new();
-        let mut migrated: BTreeMap<EntryId, Vec<EntryId>> = BTreeMap::new();
+        let mut migrated = BTreeSet::new();
         for ahead in state.current(field, to) {
             let Some(by) = self
                 .by_entry
@@ -538,7 +538,7 @@ impl State {
             for named in named {
                 if sources.iter().any(|source| source.entry == named) {
                     is_current = true;
-                    migrated.entry(named).or_default().push(ahead.entry);
+                    migrated.insert(named);
                 }
                 is_known &= self.by_entry.contains_key(&named);
             }
@@ -550,17 +550,17 @@ impl State {
         }
         let mut left: Vec<_> = sources
             .iter()
-            .filter(|source| source.value.is_some() && !migrated.contains_key(&source.entry))
+            .filter(|source| source.value.is_some() && !migrated.contains(&source.entry))
             .collect();
         // NOTE(ts): an outdated value would collide with what replaced its source
         // once the level rises, so one current entry is written again over it.
+        // A second migrated value of one entry is equal to the first.
         if left.is_empty() && !outdated.is_empty() {
             left.extend(sources.first());
         }
         left.into_iter()
             .map(|source| {
                 let mut names = vec![source.entry];
-                names.extend(migrated.get(&source.entry).into_iter().flatten());
                 names.extend(&outdated);
                 Rewrite {
                     ty: TypeName {

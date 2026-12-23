@@ -7,7 +7,7 @@
 
 #![allow(clippy::panic_in_result_fn)]
 
-use std::error::Error;
+use std::{collections::BTreeMap, error::Error};
 
 use crate::{
     bytes::{Malformed, Writer},
@@ -17,13 +17,14 @@ use crate::{
     },
     hash::Digest,
     header::{ChainHead, Link, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
-    id::{ChainId, EntryId, NodeId, PrincipalId, Root, ThingId},
+    id::{ChainId, EntryId, MigrationId, NodeId, PrincipalId, Root, ThingId},
     key::{Keypair, PublicKey, Signature, Signer as _},
+    level::{CONTROL, Control, Majors},
     strict::{
         Ballot, Cast, Decision, InvalidList, ListChangeRefused, ListProposal, ListVersion,
         MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote,
     },
-    subject::{Payload, Subject, TypeName},
+    subject::{EntityRef, Payload, Subject, TypeName},
 };
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -961,4 +962,184 @@ fn every_voter_signs_receipts() {
     assert!(RECEIPTS_ONLY.signs_receipts());
     assert!(!Roles::default().signs_receipts());
     assert!(!RECEIPTS_ONLY.votes());
+}
+
+fn strict() -> Authority {
+    Authority::Strict(Decision::new(
+        RecordVersion(1),
+        ListVersion::FIRST,
+        Vec::new(),
+    ))
+}
+
+/// A change of a control type by `node(1)`.
+fn control((ty, subject): (TypeName, Subject), edit: Edit, authority: Authority) -> Change {
+    Change {
+        writer: node(1),
+        made_for: PrincipalId(digest("owner")),
+        by: ActsBy::Designation(ListVersion::FIRST),
+        group: Group([0xab; 16]),
+        ty,
+        subject,
+        edit,
+        authority,
+        fresh_proof: None,
+        time: WallTime(0),
+    }
+}
+
+fn majors(all: &[(&str, u32)]) -> Result<Majors, Box<dyn Error>> {
+    let majors: BTreeMap<_, _> = all
+        .iter()
+        .map(|(package, major)| ((*package).into(), *major))
+        .collect();
+    Ok(Majors::new(majors).ok_or("a package, and not the control package")?)
+}
+
+fn stating(all: &[(&str, u32)]) -> Result<Edit, Box<dyn Error>> {
+    Ok(majors(all)?.edit().ok_or("an edit names a field")?)
+}
+
+#[test]
+fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
+    let edit = stating(&[("rules-test", 2)])?;
+    assert_eq!(
+        Control::of(&control(Control::levels(), edit.clone(), strict()))?,
+        Some(Control::Levels(majors(&[("rules-test", 2)])?))
+    );
+    assert_eq!(
+        Control::of(&control(
+            Control::levels(),
+            edit.clone(),
+            Authority::Relaxed
+        )),
+        Err(Malformed::Invalid("a level is a strict decision"))
+    );
+    let (ty, _) = Control::levels();
+    assert_eq!(
+        Control::of(&control(
+            (ty, Subject::Entity("other".into())),
+            edit,
+            strict()
+        )),
+        Err(Malformed::Invalid("a root has one level record"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stated_major_is_four_bytes_and_is_never_taken_back() -> Outcome {
+    let of = |edit| Control::of(&control(Control::levels(), edit, strict()));
+    for value in [None, Some(&b"\0\0\x02"[..]), Some(b"\0\0\0\0\x02")] {
+        let edit = fields(vec![FieldEdit {
+            field: "rules-test".into(),
+            value: value.map(Payload::new),
+            seen: Seen::default(),
+        }])?;
+        assert_eq!(
+            of(edit),
+            Err(Malformed::Invalid("a stated major is four bytes"))
+        );
+    }
+    assert_eq!(
+        of(Edit::Remove(Seen::default())),
+        Err(Malformed::Invalid("a stated major is never removed"))
+    );
+    Ok(())
+}
+
+#[test]
+fn no_level_governs_the_control_types() -> Outcome {
+    assert_eq!(Majors::new(BTreeMap::from([(CONTROL.into(), 2)])), None);
+    let edit = fields(vec![FieldEdit {
+        field: CONTROL.into(),
+        value: Some(Payload::new(2_u32.to_be_bytes().as_slice())),
+        seen: Seen::default(),
+    }])?;
+    assert_eq!(
+        Control::of(&control(Control::levels(), edit, strict())),
+        Err(Malformed::Invalid("no level governs the control types"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_node_says_what_it_reads_for_itself_alone() -> Outcome {
+    let edit = stating(&[("rules-test", 2)])?;
+    let of = |who| {
+        Control::of(&control(
+            Control::reads(&node(who)),
+            edit.clone(),
+            Authority::Relaxed,
+        ))
+    };
+    assert_eq!(of(1)?, Some(Control::Reads(majors(&[("rules-test", 2)])?)));
+    assert_eq!(
+        of(2),
+        Err(Malformed::Invalid("a node says only what it reads itself"))
+    );
+    Ok(())
+}
+
+/// Every pair of the three types an edge names.
+#[test]
+fn an_edge_names_each_package_at_one_major() {
+    let at = |[own, from, to]: [(&str, u32); 3]| {
+        let ty = |(package, major)| TypeName::new(package, "Type", major);
+        let end = |of| EntityRef {
+            ty: ty(of),
+            id: "end".into(),
+        };
+        control(
+            (
+                ty(own),
+                Subject::Edge {
+                    from: end(from),
+                    to: end(to),
+                },
+            ),
+            Edit::Remove(Seen::default()),
+            Authority::Relaxed,
+        )
+        .is_at_one_level()
+    };
+    assert!(at([("a", 1), ("a", 1), ("a", 1)]));
+    assert!(at([("a", 1), ("b", 2), ("c", 3)]));
+    assert!(!at([("a", 1), ("a", 2), ("b", 1)]));
+    assert!(!at([("a", 1), ("b", 1), ("a", 2)]));
+    assert!(!at([("b", 1), ("a", 1), ("a", 2)]));
+}
+
+/// Vectors: the content hash of one level decision with no votes under a salt
+/// of zeros, and the id and the group of one migration.
+#[test]
+fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
+    let level = control(
+        Control::levels(),
+        stating(&[("package-one", 2), ("package-two", 0x0102_0304)])?,
+        strict(),
+    );
+    assert_eq!(
+        Sealed::seal(&Content::Change(Box::new(level)), Salt([0; 32]))
+            .hash()
+            .0
+            .to_string(),
+        "blake3:7fe95ea7a9dc87a11ab42c6bb8c0d0cae0bf83ab6900b45fb7f37cca14906a94"
+    );
+    let root = Root::Thing(ThingId(digest("thing")));
+    let id = MigrationId::of(&root, "package-one", 2);
+    assert_eq!(
+        id.to_string(),
+        "migration-blake3:d2e85ba8770a0d037e4eb25be96caee5cdca37998c339241f0b368324c4a900d"
+    );
+    assert_eq!(MigrationId::parse(&id.to_string())?, id);
+    assert_eq!(Some(id.group().0.as_slice()), id.0.as_bytes().get(..16));
+    for other in [
+        MigrationId::of(&root, "package-one", 3),
+        MigrationId::of(&root, "package-two", 2),
+        MigrationId::of(&Root::Thing(ThingId(digest("other"))), "package-one", 2),
+    ] {
+        assert_ne!(other, id);
+    }
+    Ok(())
 }
