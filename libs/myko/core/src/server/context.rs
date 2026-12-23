@@ -2806,8 +2806,6 @@ impl MykoServerContext {
         self.store_logged(batch, true);
     }
 
-    /// Put in the store the rows of `batch` it does not hold, if another host
-    /// writes the log.
     fn apply_logged_row(&self, event: &MEvent, to_sagas: bool) {
         if self.partitions().is_some() {
             if let Err(error) = self.replay([event.clone()]) {
@@ -2818,12 +2816,14 @@ impl MykoServerContext {
         }
     }
 
-    /// Remove the item a snapshot's delete names, if this server holds it.
-    /// Sagas get the delete from their cursor, or not at all.
+    /// Remove the item a snapshot's delete names. Sagas get the delete from
+    /// their cursor, or not at all.
     pub(super) fn remove_loaded(&self, event: &MEvent) {
         self.apply_logged_row(event, false);
     }
 
+    /// Put in the store the rows of `batch` it does not hold, if another host
+    /// writes the log.
     fn store_logged(&self, batch: own_rows::Batch<'_>, to_sagas: bool) {
         if batch.rows.is_empty() {
             return;

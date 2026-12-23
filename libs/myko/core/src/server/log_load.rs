@@ -119,7 +119,7 @@ impl LogLoad {
     pub fn push(&mut self, event: &MEvent) {
         if event.change_type != MEventType::SET {
             // This host's copy is from a write later than its own delete.
-            if !self.wrote(event) {
+            if !self.wrote(event) && self.holds_row(event) {
                 self.ctx.remove_loaded(event);
             }
             return;
@@ -136,7 +136,8 @@ impl LogLoad {
         // NOTE(ts): A host id can outlive the process that used it: a host
         // restarted with a fixed id finds its earlier run's rows under its own
         // id and holds none of them. Only a row this process already holds is
-        // its own write, and its copy is at least as new as the logged one.
+        // its own write, so its copy stays. After `push_at` the reader
+        // compares the two.
         if self.wrote(event) && self.holds(item.as_ref()) {
             self.summary.own = self.summary.own.saturating_add(1);
             return;
