@@ -71,3 +71,66 @@ fn write_rate() {
     run(dir.path(), "single.redb", 11, commits, 1);
     run(dir.path(), "batch.redb", 12, commits, 100);
 }
+
+/// Measures what the check on every read costs: rebuilding a stored entry
+/// with its id and content checked, against decoding it with no check, and
+/// a whole `entry` read.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn read_check_cost() {
+    use myko_entry::{Unverified, stored};
+
+    let rounds = 20_000_u32;
+    let records = chain_of(13, 999);
+    let stored_bytes: Vec<_> = records
+        .iter()
+        .map(|record| (record.header().id(), record.durable().stored_bytes()))
+        .collect();
+    let per_read = |seconds: f64, reads: usize| {
+        #[allow(clippy::cast_precision_loss, clippy::as_conversions)]
+        let reads = reads as f64;
+        seconds * 1e9 / reads
+    };
+    let reads = stored_bytes.len() * usize::try_from(rounds / 1000).unwrap_or(1);
+
+    let started = Instant::now();
+    for _ in 0..rounds / 1000 {
+        for (_, bytes) in &stored_bytes {
+            std::hint::black_box(Unverified::decode(bytes).unwrap_or_else(|e| panic!("{e}")));
+        }
+    }
+    let decode = per_read(started.elapsed().as_secs_f64(), reads);
+
+    let started = Instant::now();
+    for _ in 0..rounds / 1000 {
+        for (id, bytes) in &stored_bytes {
+            std::hint::black_box(
+                stored::read_own_committed(id, bytes).unwrap_or_else(|e| panic!("{e}")),
+            );
+        }
+    }
+    let checked = per_read(started.elapsed().as_secs_f64(), reads);
+
+    let dir = common::scratch();
+    let mut journal = RedbJournal::open(dir.path().join("read.redb"), Options::default())
+        .unwrap_or_else(|error| panic!("{error}"));
+    journal
+        .commit(records)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let started = Instant::now();
+    for _ in 0..rounds / 1000 {
+        for (id, _) in &stored_bytes {
+            std::hint::black_box(journal.entry(id).unwrap_or_else(|e| panic!("{e}")));
+        }
+    }
+    let whole = per_read(started.elapsed().as_secs_f64(), reads);
+    println!(
+        "{reads} reads, {} stored bytes each on average: decode only {decode:.0} ns, \
+         read_own_committed {checked:.0} ns, journal entry() {whole:.0} ns",
+        stored_bytes
+            .iter()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+            / stored_bytes.len()
+    );
+}
