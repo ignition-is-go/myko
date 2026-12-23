@@ -24,3 +24,33 @@ fn the_redb_journal_keeps_the_journal_contract() -> Result<(), String> {
         open()
     })
 }
+
+#[test]
+fn a_journal_on_a_backend_keeps_the_journal_contract() -> Result<(), String> {
+    let dir = common::scratch();
+    let path = dir.path().join("backend.redb");
+    let open = || {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let backend =
+            redb::backends::FileBackend::new(file).unwrap_or_else(|error| panic!("{error}"));
+        RedbJournal::open_backend(backend, Options::default())
+            .unwrap_or_else(|error| panic!("the journal did not open: {error}"))
+    };
+    myko_journal::conformance(open, |journal| {
+        drop(journal);
+        open()
+    })?;
+    myko_journal::conformance(
+        || {
+            RedbJournal::open_backend(redb::backends::InMemoryBackend::new(), Options::default())
+                .unwrap_or_else(|error| panic!("the journal did not open: {error}"))
+        },
+        |journal| journal,
+    )
+}
