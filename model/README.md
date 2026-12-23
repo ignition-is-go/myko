@@ -5,7 +5,7 @@ deduplicates states. Both run on one thread.
 
 | checker | run | runtime (measured, one thread) |
 | --- | --- | --- |
-| `entity_edge/check.py` | `python3 model/entity_edge/check.py [-v]` | about 30 s |
+| `entity_edge/check.py` | `python3 model/entity_edge/check.py [-v]` | 29 to 43 s |
 | `federation/check.py` | `python3 model/federation/check.py [-v] [model ...]` | see the table below |
 
 ## entity_edge (carried)
