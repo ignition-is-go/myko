@@ -349,7 +349,7 @@ fn administration_connection(
 }
 
 #[test]
-fn administration_selectors_follow_assignments_and_disabled_inheritance() {
+fn administration_selectors_list_direct_roles_and_nothing_through_groups() {
     use myko_permissions_leptos::myko_permissions::{PermissionChange, PermissionGrantee};
     use myko_permissions_leptos::{
         assign_role, use_assignable_roles, use_grantee_roles, use_role_users,
@@ -360,6 +360,10 @@ fn administration_selectors_follow_assignments_and_disabled_inheritance() {
         let connection = administration_connection(structure);
         let grantee = Signal::stored(PermissionGrantee::Principal("alice".into()));
         let roles = use_grantee_roles(connection, grantee);
+        let group_roles = use_grantee_roles(
+            connection,
+            Signal::stored(PermissionGrantee::Group("group-a".into())),
+        );
         let choices = use_assignable_roles(connection, grantee);
         let members = use_role_users(connection, Signal::stored("role-a".into()));
         assert!(roles.get().is_empty());
@@ -373,27 +377,12 @@ fn administration_selectors_follow_assignments_and_disabled_inheritance() {
             }
         });
         assert!(
-            roles
-                .get()
-                .first()
-                .is_some_and(|r| r.direct.is_none() && r.role.active)
+            roles.get().is_empty(),
+            "an enabled group grants its members nothing"
         );
-        assert_eq!(members.get().len(), 1);
-        assert_eq!(
-            choices.get().len(),
-            2,
-            "inherited roles may also be assigned directly"
-        );
-        structure.update(|s| {
-            if let Some(group) = s
-                .as_mut()
-                .and_then(|s| s.document.as_mut())
-                .and_then(|d| d.groups.first_mut())
-            {
-                group.enabled = false;
-            }
-        });
-        assert!(roles.get().first().is_some_and(|r| !r.role.active));
+        assert!(members.get().is_empty());
+        assert!(group_roles.get().is_empty());
+        assert_eq!(choices.get().len(), 2);
         structure.update(|s| {
             if let Some(document) = s.as_mut().and_then(|s| s.document.as_mut())
                 && let PermissionChange::UpsertRoleBinding(binding) = assign_role(
@@ -409,14 +398,24 @@ fn administration_selectors_follow_assignments_and_disabled_inheritance() {
                 .get()
                 .first()
                 .is_some_and(|r| r.role.active && r.direct.is_some()),
-            "direct grant survives disabled group"
+            "a role bound to the user is active and removable"
         );
-        assert_eq!(
-            roles.get().len(),
-            1,
-            "direct and inherited sources share one row"
-        );
+        assert_eq!(roles.get().len(), 1);
+        assert_eq!(members.get().len(), 1);
         assert_eq!(choices.get().len(), 1);
+        structure.update(|s| {
+            if let Some(role) = s
+                .as_mut()
+                .and_then(|s| s.document.as_mut())
+                .and_then(|d| d.roles.first_mut())
+            {
+                role.enabled = false;
+            }
+        });
+        assert!(
+            roles.get().first().is_some_and(|r| !r.role.active),
+            "a disabled role stays listed as inactive"
+        );
         structure.update(|s| {
             if let Some(document) = s.as_mut().and_then(|s| s.document.as_mut()) {
                 document.bindings.clear();

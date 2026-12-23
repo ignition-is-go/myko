@@ -47,68 +47,34 @@ pub fn groups_options(permissions: PermissionConnection) -> Signal<Vec<(String, 
     .into()
 }
 
-/// Direct and group-inherited roles, retaining disabled sources for explanation.
+/// Roles bound to `principal`, retaining disabled ones for explanation. A role
+/// bound to a stored group is not listed: groups grant nothing.
 #[must_use]
 pub fn user_roles(
     document: &PermissionDocument,
     principal: &PermissionPrincipal,
 ) -> Vec<PrincipalRoleSummary> {
-    let mut assigned = std::collections::BTreeMap::<String, PrincipalRoleSummary>::new();
-    for binding in &document.bindings {
-        let source = match &binding.grantee {
-            PermissionGrantee::Principal(id) if id == &principal.id => {
-                Some(("Assigned directly".to_owned(), true))
-            }
-            PermissionGrantee::Group(id)
-                if document.memberships.iter().any(|membership| {
-                    membership.principal_id == principal.id && membership.group_id == *id
-                }) =>
-            {
-                document
-                    .groups
-                    .iter()
-                    .find(|group| group.id == *id)
-                    .map(|group| {
-                        (
-                            format!(
-                                "Via group {}{}",
-                                group.name,
-                                if group.enabled { "" } else { " (disabled)" }
-                            ),
-                            group.enabled,
-                        )
-                    })
-            }
-            _ => None,
-        };
-        let Some((source, active)) = source else {
-            continue;
-        };
-        let Some(role) = document
-            .roles
-            .iter()
-            .find(|role| role.id == binding.role_id)
-        else {
-            continue;
-        };
-        let summary = assigned
-            .entry(role.id.to_string())
-            .or_insert_with(|| PrincipalRoleSummary {
-                role_id: role.id.clone(),
-                name: role.name.clone(),
-                active: false,
-                sources: String::new(),
-            });
-        summary.active |= role.enabled && active;
-        if !summary.sources.is_empty() {
-            summary.sources.push_str("; ");
-        }
-        summary.sources.push_str(&source);
-        if !role.enabled {
-            summary.sources.push_str(" (role disabled)");
-        }
-    }
-    let mut roles = assigned.into_values().collect::<Vec<_>>();
+    let grantee = PermissionGrantee::Principal(principal.id.clone());
+    let mut roles = document
+        .roles
+        .iter()
+        .filter(|role| {
+            document
+                .bindings
+                .iter()
+                .any(|binding| binding.role_id == role.id && binding.grantee == grantee)
+        })
+        .map(|role| PrincipalRoleSummary {
+            role_id: role.id.clone(),
+            name: role.name.clone(),
+            active: role.enabled,
+            sources: if role.enabled {
+                "Assigned directly".into()
+            } else {
+                "Assigned directly (role disabled)".into()
+            },
+        })
+        .collect::<Vec<_>>();
     roles.sort_by_key(|role| role.name.to_lowercase());
     roles
 }
@@ -225,7 +191,8 @@ pub fn use_permission_roles(permissions: PermissionConnection) -> Memo<Vec<Permi
     })
 }
 
-/// Direct and inherited roles with removable direct binding identifiers.
+/// Roles bound to a principal, with removable binding identifiers. A stored
+/// group lists none, because groups grant nothing.
 #[must_use]
 pub fn use_grantee_roles(
     permissions: PermissionConnection,
@@ -246,22 +213,7 @@ pub fn use_grantee_roles(
                 .iter()
                 .find(|principal| &principal.id == id)
                 .map_or_else(Vec::new, |principal| user_roles(&document, principal)),
-            PermissionGrantee::Group(_) => document
-                .roles
-                .iter()
-                .filter(|role| {
-                    document
-                        .bindings
-                        .iter()
-                        .any(|binding| binding.role_id == role.id && binding.grantee == target)
-                })
-                .map(|role| PrincipalRoleSummary {
-                    role_id: role.id.clone(),
-                    name: role.name.clone(),
-                    active: role.enabled,
-                    sources: "Assigned to this group".into(),
-                })
-                .collect(),
+            PermissionGrantee::Group(_) => Vec::new(),
         };
         roles
             .into_iter()
@@ -307,7 +259,7 @@ pub fn use_assignable_roles(
     })
 }
 
-/// Human users holding a role, including group-inherited assignments.
+/// Human users the role is bound to.
 #[must_use]
 pub fn use_role_users(
     permissions: PermissionConnection,
