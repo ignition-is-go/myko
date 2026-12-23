@@ -123,7 +123,6 @@ pub struct JwtAuthenticator {
     http: reqwest::Client,
     jwks: Jwks,
     keys: Arc<Mutex<KeyCache>>,
-    is_service: fn(&Value, &str, Option<&str>) -> bool,
     user_info: UserInfoCache,
 }
 
@@ -195,7 +194,6 @@ impl JwtAuthenticator {
             http,
             jwks,
             keys: Arc::new(Mutex::new(KeyCache::new(JwkSet { keys: Vec::new() }, None))),
-            is_service,
             user_info: UserInfoCache::new(discovery, None),
         }
     }
@@ -455,7 +453,7 @@ impl JwtAuthenticator {
             .or_else(|| claims.get("client_id"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let kind = if (self.is_service)(&claims, &subject, client_id.as_deref()) {
+        let kind = if is_service(&claims, &subject, client_id.as_deref()) {
             PrincipalKind::Service
         } else {
             PrincipalKind::User
