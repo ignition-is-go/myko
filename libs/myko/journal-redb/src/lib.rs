@@ -26,19 +26,22 @@ mod probe;
 use std::{
     fs::{File, OpenOptions},
     io::ErrorKind,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
 use myko_journal::{Journal, JournalError, Record, Shelf};
 use probe::{Probe, Shared};
+pub use redb::StorageBackend;
 use redb::{
     Builder, Database, DatabaseError, Durability, MultimapTableDefinition, ReadableDatabase,
     ReadableMultimapTable, ReadableTable, TableDefinition, WriteTransaction,
 };
-
-pub use redb::StorageBackend;
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const RECORDS: TableDefinition<&str, &[u8]> = TableDefinition::new("records");
@@ -67,7 +70,9 @@ pub struct Options {
 /// Why a journal did not open. A refused file is left exactly as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    #[error("the journal is already open in another process or handle")]
+    /// Another process or handle holds the journal's lock. Nothing was
+    /// changed.
+    #[error("the journal is in use: another process or handle holds it open")]
     Locked,
     #[error("the file is not a readable redb database: {0}")]
     Unreadable(String),
@@ -87,6 +92,16 @@ pub enum OpenError {
 #[derive(Debug)]
 pub struct RedbJournal {
     db: Database,
+    /// The open lock file, held for the life of the journal. `None` for a
+    /// journal opened on a backend, which locks its own storage.
+    #[allow(
+        dead_code,
+        reason = "held only so the lock lasts as long as the journal"
+    )]
+    lock: Option<File>,
+    /// Set when a call panicked inside redb. The file is damaged, and every
+    /// later call refuses.
+    broken: AtomicBool,
 }
 
 fn storage(error: impl std::fmt::Display) -> JournalError {
@@ -116,6 +131,20 @@ fn shelf_of(byte: u8) -> Result<Shelf, JournalError> {
     }
 }
 
+/// The text of a caught panic.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
+/// The name of the lock file kept beside a journal file.
+fn lock_path(path: &Path) -> Result<PathBuf, OpenError> {
+    sibling(path, ".lock")
+}
+
 /// What a probe found in storage.
 enum Found {
     Journal,
@@ -124,12 +153,17 @@ enum Found {
 
 /// The name a new journal file is made under before it is renamed into place.
 fn creating_path(path: &Path) -> Result<PathBuf, OpenError> {
+    sibling(path, ".creating")
+}
+
+/// `.<name><suffix>` in the journal's folder.
+fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, OpenError> {
     let name = path
         .file_name()
         .ok_or_else(|| open_failed("the journal path names no file"))?;
     let mut creating = std::ffi::OsString::from(".");
     creating.push(name);
-    creating.push(".creating");
+    creating.push(suffix);
     Ok(path.with_file_name(creating))
 }
 
@@ -148,13 +182,36 @@ impl RedbJournal {
     /// and then linked into place, so a file at `path` is always a complete
     /// journal. A temporary file a killed creation left is removed here.
     ///
+    /// Before anything else, `open` takes an exclusive lock on the lock file
+    /// `.<name>.lock` beside the journal, and holds it until the journal is
+    /// dropped. Cleanup, creation and the link all happen under it, so a
+    /// second process never deletes or links another's temporary file. The
+    /// operating system releases the lock when its holder dies. The lock file
+    /// is never removed.
+    ///
     /// # Errors
     ///
-    /// Refuses a file that another handle holds, an empty file, a file that is
-    /// not redb, a redb file this crate did not write, and a layout this build
-    /// does not know. A refused file is not changed.
+    /// Refuses with [`OpenError::Locked`] while another process or handle
+    /// holds the lock, without touching anything. Refuses an empty file, a
+    /// file that is not redb, a redb file this crate did not write, a layout
+    /// this build does not know, and a file so damaged that redb panics
+    /// reading it ([`OpenError::Unreadable`]). A refused file is not changed.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self, OpenError> {
         let path = path.as_ref();
+        let lock = lock(&lock_path(path)?)?;
+        let mut journal = catch_unwind(AssertUnwindSafe(|| Self::open_locked(path, options)))
+            .map_err(|panic| {
+                OpenError::Unreadable(format!(
+                    "redb panicked reading the file: {}",
+                    panic_text(panic.as_ref())
+                ))
+            })??;
+        journal.lock = Some(lock);
+        Ok(journal)
+    }
+
+    /// The part of [`Self::open`] done while the lock is held.
+    fn open_locked(path: &Path, options: Options) -> Result<Self, OpenError> {
         let creating = creating_path(path)?;
         match std::fs::remove_file(&creating) {
             Err(error) if error.kind() != ErrorKind::NotFound => return Err(open_failed(error)),
@@ -186,7 +243,7 @@ impl RedbJournal {
         let db = builder(options)
             .create_with_backend(backend)
             .map_err(database_error)?;
-        Self { db }.initialize().map_err(open_failed)?;
+        Self::new(db).initialize().map_err(open_failed)?;
         file.sync_all().map_err(open_failed)?;
         drop(file);
         // A link fails if something appeared at `path` meanwhile, where a
@@ -239,11 +296,40 @@ impl RedbJournal {
         let db = builder(options)
             .create_with_backend(Shared(backend))
             .map_err(database_error)?;
-        let journal = Self { db };
+        let journal = Self::new(db);
         if matches!(identify(&journal.db)?, Found::Empty) {
             journal.initialize().map_err(open_failed)?;
         }
         Ok(Some(journal))
+    }
+
+    const fn new(db: Database) -> Self {
+        Self {
+            db,
+            lock: None,
+            broken: AtomicBool::new(false),
+        }
+    }
+
+    /// Runs one journal call. A panic inside redb, which a damaged file can
+    /// cause, becomes an error, and every later call refuses: redb's state
+    /// after a panic is not trusted.
+    fn guarded<T>(
+        &self,
+        call: impl FnOnce() -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err(JournalError(
+                "an earlier call panicked inside redb; the file is damaged".to_owned(),
+            ));
+        }
+        catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
+            self.broken.store(true, Ordering::Release);
+            Err(JournalError(format!(
+                "redb panicked reading the file, which is damaged: {}",
+                panic_text(panic.as_ref())
+            )))
+        })
     }
 
     fn initialize(&self) -> Result<(), redb::Error> {
@@ -274,15 +360,47 @@ impl RedbJournal {
         Ok(txn)
     }
 
+    /// Reads the record stored under `id`, and refuses it unless its shelf
+    /// byte and the set-aside index agree on its standing. Either one damaged
+    /// alone would otherwise serve the entry under another standing.
     fn read_record(
         records: &impl ReadableTable<&'static str, &'static [u8]>,
+        set_aside: &impl ReadableTable<&'static str, ()>,
         id: &str,
     ) -> Result<Option<Record>, JournalError> {
         let Some(stored) = records.get(id).map_err(storage)? else {
             return Ok(None);
         };
         let (shelf, durable) = decode_stored(id, stored.value())?;
+        let indexed = set_aside.get(id).map_err(storage)?.is_some();
+        if indexed == (shelf == Shelf::Accepted) {
+            return Err(JournalError(format!(
+                "standing disagrees: the record {id} is stored as {shelf:?}, and the set-aside \
+                 index {} it",
+                if indexed { "holds" } else { "does not hold" }
+            )));
+        }
         Ok(Some(Record::new(durable, shelf)))
+    }
+}
+
+/// Opens the lock file at `path` and takes an exclusive lock on it without
+/// waiting.
+fn lock(path: &Path) -> Result<File, OpenError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|error| open_failed(format!("the lock file {}: {error}", path.display())))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(OpenError::Locked),
+        Err(std::fs::TryLockError::Error(error)) => Err(open_failed(format!(
+            "the lock file {} cannot be locked, and a journal is never opened unlocked: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -368,6 +486,41 @@ fn parse_number(number: u64) -> Result<Sequence, JournalError> {
 
 impl Journal for RedbJournal {
     fn start(&mut self) -> Result<Starts, JournalError> {
+        self.guarded(|| self.start_unguarded())
+    }
+
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.guarded(|| self.commit_unguarded(&batch))
+    }
+
+    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+        self.guarded(|| self.entry_unguarded(id))
+    }
+
+    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+        self.guarded(|| self.at_unguarded(chain, number))
+    }
+
+    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        self.guarded(|| self.top_unguarded(chain))
+    }
+
+    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        self.guarded(|| self.chains_unguarded())
+    }
+
+    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+        self.guarded(|| self.forks_unguarded())
+    }
+
+    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+        self.guarded(|| self.set_aside_unguarded())
+    }
+}
+
+/// The journal calls, each run under [`RedbJournal::guarded`].
+impl RedbJournal {
+    fn start_unguarded(&self) -> Result<Starts, JournalError> {
         let txn = self.write().map_err(storage)?;
         let starts = {
             let mut meta = txn.open_table(META).map_err(storage)?;
@@ -390,7 +543,7 @@ impl Journal for RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_unguarded(&self, batch: &[Record]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -398,7 +551,7 @@ impl Journal for RedbJournal {
             let mut forks = txn.open_table(FORKS).map_err(storage)?;
             let mut set_aside = txn.open_table(SET_ASIDE).map_err(storage)?;
             let mut chains = txn.open_table(CHAINS).map_err(storage)?;
-            for record in &batch {
+            for record in batch {
                 let header = record.header();
                 let id = header.id().to_string();
                 let chain = header.chain().to_string();
@@ -437,15 +590,17 @@ impl Journal for RedbJournal {
         txn.commit().map_err(storage)
     }
 
-    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+    fn entry_unguarded(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
-        Self::read_record(&records, &id.to_string())
+        let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
+        Self::read_record(&records, &set_aside, &id.to_string())
     }
 
-    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+    fn at_unguarded(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
+        let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
         let places = read.open_multimap_table(PLACES).map_err(storage)?;
         let chain = chain.to_string();
         let mut found = Vec::new();
@@ -454,7 +609,7 @@ impl Journal for RedbJournal {
             .map_err(storage)?
         {
             let id = id.map_err(storage)?;
-            let record = Self::read_record(&records, id.value())?.ok_or_else(|| {
+            let record = Self::read_record(&records, &set_aside, id.value())?.ok_or_else(|| {
                 JournalError(format!(
                     "the place index names a missing record {}",
                     id.value()
@@ -465,7 +620,7 @@ impl Journal for RedbJournal {
         Ok(found)
     }
 
-    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+    fn top_unguarded(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let places = read.open_multimap_table(PLACES).map_err(storage)?;
         let chain = chain.to_string();
@@ -479,7 +634,7 @@ impl Journal for RedbJournal {
             .transpose()
     }
 
-    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+    fn chains_unguarded(&self) -> Result<Vec<ChainId>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let chains = read.open_table(CHAINS).map_err(storage)?;
         chains
@@ -489,7 +644,7 @@ impl Journal for RedbJournal {
             .collect()
     }
 
-    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+    fn forks_unguarded(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let forks = read.open_table(FORKS).map_err(storage)?;
         forks
@@ -503,7 +658,7 @@ impl Journal for RedbJournal {
             .collect()
     }
 
-    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+    fn set_aside_unguarded(&self) -> Result<Vec<Record>, JournalError> {
         let read = self.db.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
         let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
@@ -512,7 +667,7 @@ impl Journal for RedbJournal {
             .map_err(storage)?
             .map(|item| {
                 let id = item.map_err(storage)?.0;
-                Self::read_record(&records, id.value())?.ok_or_else(|| {
+                Self::read_record(&records, &set_aside, id.value())?.ok_or_else(|| {
                     JournalError(format!(
                         "the set-aside index names a missing record {}",
                         id.value()

@@ -2,7 +2,14 @@
 //! moments, most of them inside a commit. Every batch it reported as
 //! committed must survive whole, byte for byte, and no part of an unreported
 //! batch may show in any index. A second test kills a child while it makes a
-//! new journal, and every file left at the journal's path must open.
+//! new journal, and every file left at the journal's path must open. A third
+//! starts two processes that open one new journal at once, kills them at
+//! random moments, and requires that the file left behind opens.
+//!
+//! A child tells the parent where it is with marked lines. The parent finds
+//! the mark anywhere in a line, because the test harness may print its own
+//! text before the child's on the same line, and a run that never sees a mark
+//! fails rather than passing on nothing.
 //!
 //! The child reports a batch only after `commit` returns. This proves
 //! recovery from a killed process, where the kernel still holds every write
@@ -27,16 +34,34 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc,
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use myko_entry::{Entry, Sequence};
 use myko_journal::{Journal, Record, Shelf};
-use myko_journal_redb::{Options, RedbJournal};
+use myko_journal_redb::{OpenError, Options, RedbJournal};
 
 const CHILD: &str = "MYKO_JOURNAL_KILL_CHILD";
 const KILLS: &str = "MYKO_JOURNAL_KILLS";
 const CREATE_KILLS: &str = "MYKO_JOURNAL_CREATE_KILLS";
+const RACE_ROUNDS: &str = "MYKO_JOURNAL_RACE_ROUNDS";
+const GO: &str = "MYKO_JOURNAL_RACE_GO";
+/// Starts every line the parent reads from a child. The control character
+/// keeps it out of anything the test harness prints.
+const MARK: &str = "\u{1e}journal-kill-child:";
+
+/// How long the parent waits for one mark, and a child for its parent.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Prints one marked line to the parent.
+fn tell(what: &str) {
+    println!("{MARK}{what}");
+}
+
+/// The text after the mark, wherever in the line the mark is.
+fn marked(line: &str) -> Option<&str> {
+    line.find(MARK).and_then(|at| line.get(at + MARK.len()..))
+}
 /// Added to a number to salt the fork entry at that number.
 const FORK_SALT: u64 = 1 << 40;
 /// The most entries in one batch, so the parent knows how far past the top
@@ -132,16 +157,16 @@ fn child_commits_until_killed() {
     let mut journal = RedbJournal::open(&path, Options::default())
         .unwrap_or_else(|error| panic!("child open: {error}"));
     let starts = journal.start().unwrap_or_else(|error| panic!("{error}"));
-    println!("START {}", starts.0);
+    tell(&format!("START {}", starts.0));
     let id = expected.chain.founding.header().chain();
     let stored = journal.top(&id).unwrap_or_else(|e| panic!("{e}"));
     let mut top = stored.map_or_else(
         || {
-            println!("BEGIN 1 1");
+            tell("BEGIN 1 1");
             journal
                 .commit(expected.records(1))
                 .unwrap_or_else(|error| panic!("{error}"));
-            println!("DONE 1 1");
+            tell("DONE 1 1");
             1
         },
         Sequence::get,
@@ -152,11 +177,11 @@ fn child_commits_until_killed() {
         let batch: Vec<Record> = (top + 1..=top + size)
             .flat_map(|at| expected.records(at))
             .collect();
-        println!("BEGIN {} {}", top + 1, top + size);
+        tell(&format!("BEGIN {} {}", top + 1, top + size));
         journal
             .commit(batch)
             .unwrap_or_else(|error| panic!("{error}"));
-        println!("DONE {} {}", top + 1, top + size);
+        tell(&format!("DONE {} {}", top + 1, top + size));
         top += size;
     }
 }
@@ -168,19 +193,78 @@ fn child_creates_until_killed() {
     let Some(path) = std::env::var_os(CHILD) else {
         return;
     };
-    println!("READY");
+    tell("READY");
     let journal = RedbJournal::open(&path, Options::default())
         .unwrap_or_else(|error| panic!("child open: {error}"));
-    println!("OPENED");
+    tell("OPENED");
     std::thread::sleep(Duration::from_secs(60));
     drop(journal);
 }
 
-fn spawn(test: &str, path: &Path) -> (Child, mpsc::Receiver<String>, JoinHandle<()>) {
+/// A child that waits for the go file, opens the journal, says how that went,
+/// and waits to be killed.
+#[test]
+#[ignore = "run by two_processes_create_at_once as a child process"]
+fn child_races_to_open() {
+    let (Some(path), Some(go)) = (std::env::var_os(CHILD), std::env::var_os(GO)) else {
+        return;
+    };
+    tell("READY");
+    let end = Instant::now() + PATIENCE;
+    while !Path::new(&go).exists() {
+        assert!(Instant::now() < end, "the parent never said go");
+        std::hint::spin_loop();
+    }
+    let journal = match RedbJournal::open(&path, Options::default()) {
+        Ok(mut journal) => {
+            journal
+                .start()
+                .unwrap_or_else(|error| panic!("child start: {error}"));
+            tell("OPENED");
+            Some(journal)
+        }
+        Err(OpenError::Locked) => {
+            tell("LOCKED");
+            None
+        }
+        Err(error) => {
+            tell(&format!("FAILED {error}"));
+            None
+        }
+    };
+    std::thread::sleep(Duration::from_secs(60));
+    drop(journal);
+}
+
+/// A child process and the lines it prints. Dropping it kills the child, so a
+/// test that fails never leaves one writing.
+struct Running {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+fn spawn(test: &str, path: &Path) -> Running {
+    spawn_with(test, path, None)
+}
+
+fn spawn_with(test: &str, path: &Path, go: Option<&Path>) -> Running {
     let exe = std::env::current_exe().unwrap_or_else(|error| panic!("{error}"));
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(["--exact", test, "--ignored", "--nocapture"])
-        .env(CHILD, path)
+        .env(CHILD, path);
+    if let Some(go) = go {
+        command.env(GO, go);
+    }
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -194,33 +278,58 @@ fn spawn(test: &str, path: &Path) -> (Child, mpsc::Receiver<String>, JoinHandle<
             }
         }
     });
-    (child, lines, reader)
-}
-
-/// Kills the child with SIGKILL and requires that the signal killed it.
-fn kill(mut child: Child, reader: JoinHandle<()>, what: &str) {
-    child.kill().unwrap_or_else(|error| panic!("{error}"));
-    let status = child.wait().unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(
-        status.signal(),
-        Some(9),
-        "{what}: the child was not killed by SIGKILL: {status}"
-    );
-    reader
-        .join()
-        .unwrap_or_else(|_| panic!("the reader panicked"));
-}
-
-/// Reads lines until one starts with `word`, keeping every line read.
-fn wait_for(lines: &mpsc::Receiver<String>, word: &str, kept: &mut Vec<String>) -> bool {
-    while let Ok(line) = lines.recv_timeout(Duration::from_secs(60)) {
-        let found = line.starts_with(word);
-        kept.push(line);
-        if found {
-            return true;
-        }
+    Running {
+        child,
+        lines,
+        reader: Some(reader),
     }
-    false
+}
+
+impl Running {
+    /// Kills the child with SIGKILL, requires that the signal killed it, and
+    /// returns the lines not read yet.
+    fn kill(mut self, what: &str) -> Vec<String> {
+        self.child.kill().unwrap_or_else(|error| panic!("{error}"));
+        let status = self.child.wait().unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            status.signal(),
+            Some(9),
+            "{what}: the child was not killed by SIGKILL: {status}"
+        );
+        if let Some(reader) = self.reader.take() {
+            reader
+                .join()
+                .unwrap_or_else(|_| panic!("the reader panicked"));
+        }
+        self.lines.try_iter().collect()
+    }
+
+    /// Reads lines until a marked one starts with `word`, keeping every line
+    /// read, and returns the marked text. Fails the test if none comes within
+    /// [`PATIENCE`], however many other lines the child prints.
+    fn wait_for(&self, word: &str, kept: &mut Vec<String>) -> String {
+        let end = Instant::now() + PATIENCE;
+        while let Ok(line) = self
+            .lines
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            let found = marked(&line)
+                .filter(|text| text.starts_with(word))
+                .map(str::to_owned);
+            kept.push(line);
+            if let Some(text) = found {
+                return text;
+            }
+            if Instant::now() >= end {
+                break;
+            }
+        }
+        let last = &kept[kept.len().saturating_sub(5)..];
+        panic!(
+            "the parent never saw the child's {word:?} mark; the child failed or its output \
+             changed. The last lines read: {last:?}"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -230,10 +339,13 @@ struct Seen {
     done: Option<u64>,
 }
 
-fn read_child(early: Vec<String>, lines: &mpsc::Receiver<String>) -> Seen {
+fn read_child(lines: Vec<String>) -> Seen {
     let mut seen = Seen::default();
-    for line in early.into_iter().chain(lines.try_iter()) {
-        let words: Vec<&str> = line.split_whitespace().collect();
+    for line in lines {
+        let Some(text) = marked(&line) else {
+            continue;
+        };
+        let words: Vec<&str> = text.split_whitespace().collect();
         let parse = |at: usize| -> u64 {
             words
                 .get(at)
@@ -351,23 +463,26 @@ fn kill_at_random_moments() {
     let mut between = 0_u32;
 
     for kill_at in 0..kills {
-        let (child, lines, reader) = spawn("child_commits_until_killed", &path);
+        let child = spawn("child_commits_until_killed", &path);
         // One kill in eight lands while the child may still be opening. The
         // rest land a little after a batch begins, so most land inside a
         // commit.
         let mut early = Vec::new();
-        if rng.below(8) == 0 {
-            std::thread::sleep(Duration::from_micros(rng.below(200_000)));
-        } else {
-            let mut begun = 0;
-            let wanted = rng.below(4) + 1;
-            while begun < wanted && wait_for(&lines, "BEGIN", &mut early) {
-                begun += 1;
+        let waited = rng.below(8) != 0;
+        if waited {
+            for _ in 0..=rng.below(4) {
+                child.wait_for("BEGIN", &mut early);
             }
             std::thread::sleep(Duration::from_micros(rng.below(3_000)));
+        } else {
+            std::thread::sleep(Duration::from_micros(rng.below(200_000)));
         }
-        kill(child, reader, &format!("kill {kill_at}"));
-        let seen = read_child(early, &lines);
+        early.extend(child.kill(&format!("kill {kill_at}")));
+        let seen = read_child(early);
+        assert!(
+            !waited || seen.starts.is_some(),
+            "kill {kill_at}: the child began a batch but its start mark was not read"
+        );
 
         let mut journal = RedbJournal::open(&path, Options::default())
             .unwrap_or_else(|error| panic!("reopen after kill {kill_at}: {error}"));
@@ -434,14 +549,10 @@ fn kill_during_creation() {
     for kill_at in 0..kills {
         let path = dir.path().join(format!("journal-{kill_at}.redb"));
         let creating = dir.path().join(format!(".journal-{kill_at}.redb.creating"));
-        let (child, lines, reader) = spawn("child_creates_until_killed", &path);
-        let mut early = Vec::new();
-        assert!(
-            wait_for(&lines, "READY", &mut early),
-            "the child never started"
-        );
+        let child = spawn("child_creates_until_killed", &path);
+        child.wait_for("READY", &mut Vec::new());
         std::thread::sleep(Duration::from_micros(rng.below(6_000)));
-        kill(child, reader, &format!("creation kill {kill_at}"));
+        child.kill(&format!("creation kill {kill_at}"));
         if path.exists() {
             made += 1;
         } else {
@@ -467,5 +578,65 @@ fn kill_during_creation() {
     println!(
         "creation kills {kills}, unopenable 0, journal at its path {made}, no journal yet \
          {absent}, temporary file left behind {leftovers}"
+    );
+}
+
+#[test]
+fn two_processes_create_at_once() {
+    let rounds = count(RACE_ROUNDS, 20);
+    let dir = common::scratch();
+    let mut rng = Rng(0xfeed_face_cafe_beef);
+    let (mut killed, mut both_reported) = (0_u32, 0_u32);
+    for round in 0..rounds {
+        let folder = dir.path().join(format!("round-{round}"));
+        std::fs::create_dir_all(&folder).unwrap_or_else(|error| panic!("{error}"));
+        let path = folder.join("journal.redb");
+        let go = folder.join("go");
+        let children: Vec<_> = (0..2)
+            .map(|_| spawn_with("child_races_to_open", &path, Some(&go)))
+            .collect();
+        for child in &children {
+            child.wait_for("READY", &mut Vec::new());
+        }
+        std::fs::write(&go, b"").unwrap_or_else(|error| panic!("{error}"));
+        if round % 2 == 0 {
+            // Kill one racer at a random moment and the other a little
+            // later, so one can die while the other goes on.
+            killed += 1;
+            let mut children = children;
+            if rng.below(2) == 0 {
+                children.reverse();
+            }
+            for child in children {
+                std::thread::sleep(Duration::from_micros(rng.below(20_000)));
+                child.kill(&format!("race round {round}"));
+            }
+        } else {
+            // Both finish: exactly one holds the journal, and the other is
+            // told it is in use.
+            both_reported += 1;
+            let mut said: Vec<String> = children
+                .iter()
+                .map(|child| child.wait_for("", &mut Vec::new()))
+                .collect();
+            said.sort();
+            assert_eq!(said, ["LOCKED", "OPENED"], "race round {round}");
+            for child in children {
+                child.kill(&format!("race round {round}"));
+            }
+        }
+        let mut journal = RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| {
+            panic!("race round {round}: the journal does not open: {error}")
+        });
+        assert!(
+            journal.start().is_ok(),
+            "race round {round}: the journal does not take a start"
+        );
+        drop(journal);
+        std::fs::remove_dir_all(&folder).ok();
+    }
+    println!(
+        "race rounds {rounds}, unopenable 0, rounds with kills {killed}, rounds where both \
+         reported {both_reported}"
     );
 }
