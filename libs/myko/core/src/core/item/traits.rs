@@ -207,33 +207,60 @@ pub struct ItemOrigin {
     pub major: u32,
 }
 
-/// Where `entity_type` is defined. `None` for a type no `#[myko_item]`
-/// registered, and for a name two packages both define.
+/// Every distinct registration of each entity type name.
+fn item_origins() -> &'static AMap<&'static str, Vec<&'static ItemOriginRegistration>> {
+    static INDEX: OnceLock<AMap<&'static str, Vec<&'static ItemOriginRegistration>>> =
+        OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut origins: AMap<&'static str, Vec<&'static ItemOriginRegistration>> = AMap::default();
+        for registration in inventory::iter::<ItemOriginRegistration> {
+            let held = origins.entry(registration.entity_type).or_default();
+            if !held.iter().any(|other| {
+                other.package == registration.package && other.major == registration.major
+            }) {
+                held.push(registration);
+            }
+        }
+        origins
+    })
+}
+
+/// Where `entity_type` is defined.
+///
+/// `None` for a type no `#[myko_item]` registered, for a major version Cargo
+/// did not state as a number, and for a name two packages both define.
+/// [`item_origin_conflicts`] lists the last, so a store can refuse them when
+/// it starts.
 #[must_use]
 pub fn item_origin(entity_type: &str) -> Option<ItemOrigin> {
-    static INDEX: OnceLock<AMap<&'static str, Option<ItemOrigin>>> = OnceLock::new();
-    INDEX
-        .get_or_init(|| {
-            let mut origins: AMap<&'static str, Option<ItemOrigin>> = AMap::default();
-            for registration in inventory::iter::<ItemOriginRegistration> {
-                let origin = registration.major.parse().ok().map(|major| ItemOrigin {
-                    package: registration.package,
-                    major,
-                });
-                origins
-                    .entry(registration.entity_type)
-                    .and_modify(|held| {
-                        if *held != origin {
-                            *held = None;
-                        }
-                    })
-                    .or_insert(origin);
-            }
-            origins
+    match item_origins().get(entity_type)?.as_slice() {
+        [registration] => registration.major.parse().ok().map(|major| ItemOrigin {
+            package: registration.package,
+            major,
+        }),
+        _ => None,
+    }
+}
+
+/// Every entity type name that more than one package, or more than one
+/// major version of a package, defines, with each `package@major` that does,
+/// sorted by name.
+#[must_use]
+pub fn item_origin_conflicts() -> Vec<(&'static str, Vec<String>)> {
+    let mut conflicts: Vec<_> = item_origins()
+        .iter()
+        .filter(|(_, held)| held.len() > 1)
+        .map(|(name, held)| {
+            let mut packages: Vec<String> = held
+                .iter()
+                .map(|registration| format!("{}@{}", registration.package, registration.major))
+                .collect();
+            packages.sort();
+            (*name, packages)
         })
-        .get(entity_type)
-        .copied()
-        .flatten()
+        .collect();
+    conflicts.sort();
+    conflicts
 }
 
 /// Opt-in ingest buffering policy for high-volume entity streams.
