@@ -78,7 +78,18 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 
 A node stores and passes on content of a kind it does not read.
 
-An edit is a set of fields or a removal. Each field names the entries its writer had seen for it. Fields are named, so a node that does not know a field keeps it.
+An edit is a set of fields or a removal. Each field names the entries its writer had seen for it, and states a height. A removal names entries once and states one height. Fields are named, so a node that does not know a field keeps it.
+
+The bytes of an edit, inside the content of a change. Every number is big-endian, every length and count is 64 bits wide, and a tag is one byte.
+
+| Form | Bytes, in order |
+| --- | --- |
+| A set of fields | tag 1, the count of fields, then each field in name order |
+| One field | name (length and text), tag 1 and the value (length and bytes) or tag 0 for a delete, then what was seen |
+| A removal | tag 2, then what was seen |
+| What was seen | the count of names, each entry id (length and text) in id order, then the height as an unsigned 64-bit number |
+
+A reader refuses a height of 0, since heights start at 1. It refuses names or fields that are out of order or named twice. `entry/src/rules.rs` holds a vector for each form, which this crate computed and no other implementation has reproduced yet.
 
 ### Chain link, head and receipt
 
@@ -152,13 +163,28 @@ A node keeps the state of every subject it holds accepted changes of, in an inde
 
 1. A change that names an entry for a field replaces that entry in that field. A removal that names an entry replaces it in every field.
 2. A name counts only within its root, type and subject.
-3. What no accepted change replaces is current. One current value shows as that value. Two or more show as a `Collision`, and with a current delete or removal as a `CollisionWithAbsent`. Equal values agree and show as one.
-4. A collision is ordered by height, the greatest first, then by entry id. Height is one more than the greatest height of the held entries a change named in the field. The first value is the one displayed.
-5. A name of an entry the node does not hold is kept, so the entry is replaced when it arrives. An entry that leaves the accepted shelf leaves the state.
+3. What no accepted change replaces is current. When all that is current agrees, the field shows that value, or absent. Otherwise it shows a `Collision`. Equal values agree, and so do two absences.
+4. A collision is one ordered list of alternates. An alternate is a value or an absence, with its entry id and its height. An absence is a delete of the field or a removal of the subject.
+5. The list is ordered by height, then by entry id compared as bytes, the greatest pair first. The first member is the one displayed. So a delete at height 3 against a stale value at height 1 displays as absent.
+6. A name of an entry the node does not hold is kept, so the entry is replaced when it arrives. An entry that leaves the accepted shelf leaves the state.
 
-So state is a function of the set of accepted entries. `the_same_entries_give_the_same_state_in_every_order` in `tests/merge.rs` delivers one set of eleven entries from three writers to fresh nodes in 200 seeded orders, and five of them in all 120 orders, and every node shows the same (measured). A read looks at one field's writes and the subject's removals, never at a chain. The `Journal` trait is unchanged.
+**The writer states the height.** It is one more than the greatest height among the entries the change names for that field, and 1 when it names none. A removal's height is one more than the greatest among all it names. Deletes and removals count. A name of an entry that did not touch the field, or that the writer does not hold in full, adds nothing. Above the maximum of an unsigned 64-bit number the height stays at the maximum. `Node::write` computes the height and replaces any height in its draft. Readers use the stated number and never compute it, so a node that holds a named entry as a header alone displays what a full node displays.
+
+**A wrong height is accepted.** Only some nodes hold the named entries and could check it, so a refusal would make nodes disagree. Height decides only which member of a collision is displayed. It never decides whether a collision exists. The consequence is that a writer can push its own value to the front of a collision by stating a great height. It could already do that with a private line of writes. The other members stay in the list for a person to settle.
+
+So state is a function of the set of accepted entries. `the_same_entries_give_the_same_state_in_every_order` in `tests/merge.rs` delivers one set of eleven entries from three writers to fresh nodes in 200 seeded orders, and five of them in all 120 orders, and every node shows the same (measured). In 100 of the 200 orders the node gets three replaced entries as headers alone, and it shows what a full node shows, heights and order included (measured). A read looks at one field's writes and the subject's removals, never at a chain. The `Journal` trait is unchanged.
 
 `Node::write` names what its draft names. `Node::write_seen` names every entry the node shows as current for each field, so it replaces what its writer saw and settles a collision it saw.
+
+The votes of a strict change cover its edit with the heights. So votes are gathered on the edit as `Node::write` will state it.
+
+#### What Merge does not decide
+
+- **Whether a subject is complete.** A header hides its subject by design. So a node that holds a header alone cannot tell which subject lacks a change, and marks none. State is exact for a subject only when every change to that subject is held in full. A node that lacks one can show a replaced value as current, with no mark. Serving every change of a subject in full is the job of Walks (unit 3).
+
+#### What a claimed number costs
+
+A quarantined entry can claim any number in its chain, and any key can send one. An entry leaves quarantine only after the one before it. So the rebuild at open stops at the first number the journal does not hold. The backward walks of `copy_head` and `last_named` start at the highest number that left quarantine, and not at the journal's top. `tests/cost.rs` counts journal reads and finds the same count for a claimed number of 2^62 as for a small one (measured). Once checkpoints (unit 8) let a chain start later than 1, the rebuild starts at the cut the chain links to.
 
 ### The test mesh
 
@@ -199,6 +225,9 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **Reading a head scans the signers' chains backward** for their latest receipt. A journal index replaces the scan later.
 - **`last_named`, `copy_head` and `reaches` walk a chain one step at a time.** The unit that touches each replaces the walk.
 - **The node list comes only from the founding entry.** Node list change (unit 6) adds later versions.
+- **A relaxed change that names a strict entry replaces it in what is shown.** Strict commit (unit 5) settles that.
+- **Whether an entry forked at an earlier number stands can depend on arrival order** until receipts cover a branch. Key replacement (unit 4) settles that.
+- **A read of a field scans every write the field ever had.** A later performance unit bounds it.
 - **`chains`, `forks` and `set_aside` return whole lists with no limit.** The unit that needs paging adds it.
 
 ## Carried from the prior art, and left
@@ -213,6 +242,7 @@ Read from the code of `archive/federation-prior-art`.
 | A journal whose append is durable before it returns | `Journal::commit`. |
 | A group on each entry, and whom an entry was made for | `Change::group` and `Change::made_for`. |
 | Tests where each node has its own store | `Mesh`. |
+| A stored height | `Seen::height`, stated for each field and not for the whole row. |
 
 | Left | Why |
 | --- | --- |
@@ -221,7 +251,6 @@ Read from the code of `archive/federation-prior-art`.
 | An entry with no signature and no link | The envelope is new. The prior entry could not show a fork. |
 | `replay()` of the whole log | A node never loads its whole history. |
 | Whole-row ranking by height and id | State is by field, from the entries each change had seen. |
-| The stored height | It follows from what a change had seen. |
 | The ballot and promise code of the control quorum | Only its verification rule is carried. Voting between nodes is a later unit. |
 | Tests on real sockets with a polling helper | A case must choose each delivery and its order. |
 
@@ -325,16 +354,34 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 92 | myko-node | Changes that do not name each other collide | `changes_that_do_not_name_each_other_collide` (`tests/merge.rs`) | yes |
 | 93 | myko-node | Equal concurrent values show as one value | `equal_concurrent_values_show_as_one_value` (`tests/merge.rs`) | yes |
 | 94 | myko-node | A name replaces only in its own field | `a_name_replaces_only_in_its_own_field` (`tests/merge.rs`) | yes |
-| 95 | myko-node | A name replaces only within its root, type and subject | `a_name_replaces_only_within_its_subject` (`tests/merge.rs`) | yes |
+| 95 | myko-node | A name replaces only within its subject | `a_name_replaces_only_within_its_subject` (`tests/merge.rs`) | yes |
 | 96 | myko-node | A removal replaces what it names in every field | `a_removal_replaces_what_it_names_in_every_field` (`tests/merge.rs`) | yes |
 | 97 | myko-node | A delete or removal concurrent with a value shows both | `a_delete_racing_a_value_shows_both` (`tests/merge.rs`) | yes |
 | 98 | myko-node | A name of an entry not yet held replaces it when it arrives | `a_name_of_an_entry_not_yet_held_replaces_it_when_it_arrives` (`tests/merge.rs`) | yes |
 | 99 | myko-node | A write that names what it saw names every current entry | `a_write_that_names_what_it_saw_settles_a_collision` (`tests/merge.rs`) | yes |
 | 100 | myko-node | State is rebuilt from the journal at open | `state_is_rebuilt_from_the_journal_at_open` (`tests/merge.rs`) | yes |
 | 101 | myko-node | An entry that leaves the accepted shelf leaves the state | `an_entry_that_leaves_the_accepted_shelf_leaves_the_state` (`tests/merge.rs`) | yes |
-| 102 | myko-node | A collision is ordered by height, then by entry id | `a_collision_puts_the_greatest_height_first_then_the_lower_entry_id` (`tests/merge.rs`) | yes |
+| 102 | myko-node | A collision is ordered by height, then by entry id, the greatest first | `a_collision_puts_the_greatest_height_first_then_the_greater_entry_id` (`tests/merge.rs`) | yes |
+| 103 | myko-node | A name replaces only within its type | `a_name_replaces_only_within_its_type` (`tests/merge.rs`) | yes |
+| 104 | myko-node | A name replaces only within its root | `a_name_replaces_only_within_its_root` (`tests/merge.rs`) | yes |
+| 105 | myko-node | A field's name of a removal replaces it in that field only | `a_fields_name_of_a_removal_replaces_it_in_that_field_only` (`tests/merge.rs`) | yes |
+| 106 | myko-node | A quarantined or held entry is not in the state | `an_entry_off_the_accepted_shelf_is_not_in_the_state` (`tests/merge.rs`) | yes |
+| 107 | myko-node | Two concurrent absences agree | `two_concurrent_absences_agree` (`tests/merge.rs`) | yes |
+| 108 | myko-node | An absence takes its place in the order | `an_absence_takes_its_place_in_the_order_like_a_value` (`tests/merge.rs`) | yes |
+| 109 | myko-node | A reader uses the stated height | `a_node_that_lacks_a_named_entry_displays_the_same_value` (`tests/merge.rs`) | yes |
+| 110 | myko-node | A wrong height is accepted | `a_wrong_height_is_accepted_and_decides_only_what_is_displayed` (`tests/merge.rs`) | yes |
+| 111 | myko-node | A writer states one more than the greatest height it names in the field, deletes and removals included | `a_writer_states_one_more_than_the_greatest_height_it_names` (`tests/merge.rs`) | yes |
+| 112 | myko-node | A writer above the maximum states the maximum | `a_writer_above_the_greatest_height_there_is_states_it_again` (`tests/merge.rs`) | yes |
+| 113 | myko-entry | A height is 64 bits beside the names | `a_change_and_a_removal_state_a_height_beside_the_names` (entry `src/rules.rs`) | yes |
+| 114 | myko-entry | A change and a removal keep their published bytes | `a_change_and_a_removal_reproduce_their_vectors` (entry `src/rules.rs`) | yes |
+| 115 | myko-entry | Heights start at 1 | `a_height_of_0_or_a_missing_height_is_refused` (entry `src/rules.rs`) | yes |
+| 116 | myko-entry | A height is one more than the greatest below it | `a_height_is_one_more_than_the_greatest_below_it_and_never_overflows` (entry `src/rules.rs`) | yes |
+| 117 | myko-entry | A ballot covers the height | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 118 | myko-node | Open reads what the journal holds, whatever a number claims | `open_reads_what_the_journal_holds_and_not_what_a_number_claims` (`tests/cost.rs`) | yes |
+| 119 | myko-node | A head is read without a walk from a claimed number | `a_head_is_read_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
+| 120 | myko-node | A signer's latest receipt is found without a walk from a claimed number | `a_signers_latest_receipt_is_found_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
 
-Rows 91 to 102 were broken one at a time in a scratch copy, and the named test was run. All 12 failed (measured).
+Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
