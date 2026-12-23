@@ -106,6 +106,14 @@ fn removal_and_replay_order() -> Outcome {
     let guest = w.mesh.start("guest")?;
     w.join(guest)?;
     let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    // An entry before the one the removal names. It stands too, so the
+    // removal accepts a chain up to an entry and not that entry alone.
+    let first = w.mesh.write_under(
+        guest,
+        &grant,
+        w.project,
+        &relaxed("note", "body", b"before")?,
+    )?;
     let write = w.mesh.write_under(
         guest,
         &grant,
@@ -121,29 +129,35 @@ fn removal_and_replay_order() -> Outcome {
     // NOTE(ts): the removal names `write` as the last accepted entry on the
     // guest's chain. That alone decides. `late` is past it, so it does not
     // stand, and no receipt is needed for `write` to stand.
-    for entry in [&write, &late] {
+    for entry in [&first, &write, &late] {
         w.mesh.deliver(granter, entry)?;
     }
-    for entry in [&grant, &write, &late] {
+    for entry in [&grant, &first, &write, &late] {
         w.mesh.deliver(signer, entry)?;
     }
     let receipt = w.mesh.receipt(signer, w.project)?;
     let removal = w.mesh.remove(granter, w.project, &grant, &write)?;
-    for entry in [&grant, &write, &late, &removal] {
+    for entry in [&grant, &first, &write, &late, &removal] {
         w.mesh.deliver(before, entry)?;
     }
-    for entry in [&grant, &removal, &late, &write] {
+    // The second replica holds the removal before any write under the
+    // grant, and receives the guest's chain in order. So it keeps `late`,
+    // and the removal decides for an entry that came after it.
+    for entry in [&grant, &removal, &first, &write, &late] {
         w.mesh.deliver(after, entry)?;
     }
     for node in [before, after] {
+        assert!(w.mesh.visible(node, w.project, &first)?);
         assert!(w.mesh.visible(node, w.project, &write)?);
         assert!(!w.mesh.visible(node, w.project, &late)?);
+        assert_eq!(w.mesh.shelf(node, &late)?, Some(Shelf::Held));
     }
 
     // The receipt covers `late` and was signed before the removal. Handed
     // to both replicas afterwards, it changes nothing.
     for node in [before, after] {
         assert_eq!(w.mesh.deliver(node, &receipt)?, Verdict::Accepted);
+        assert!(w.mesh.visible(node, w.project, &first)?);
         assert!(w.mesh.visible(node, w.project, &write)?);
         assert!(!w.mesh.visible(node, w.project, &late)?);
     }
