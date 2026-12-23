@@ -21,8 +21,8 @@ use myko::{
     hyphae::{Cell, CellImmutable, CellMutable, Mutable},
     server::{
         CheckedPersistError, CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey,
-        HistoryEvent, HistoryPage, LogId, LogRow, LogTail, MykoServerContext, PersistError,
-        PersistHealth, Persister, RevisionGuard,
+        HistoryEvent, HistoryPage, LogId, LogLoad, LogRow, LogTail, MykoServerContext,
+        PersistError, PersistHealth, Persister, RevisionGuard,
     },
     store::StoreRegistry,
     wire::QueryWindow,
@@ -1285,12 +1285,16 @@ impl PostgresConsumer {
         let status = catch_up_status.clone();
         let cfg = config.clone();
         let saga_cursor = saga_cursor.map(|setup| SagaCursor::new(setup, &config.table));
+        // Here, so that the snapshot knows of every item the host writes from now on. It
+        // ends with the thread, and with it the host's tracking of its own rows.
+        let tail = ctx.log_tail();
 
         let handle = std::thread::spawn(move || {
             if let Err(err) = run_consumer_loop(
                 &cfg,
                 &handler_registry,
                 &ctx,
+                tail,
                 &status,
                 &history_replay,
                 saga_cursor,
@@ -1391,13 +1395,8 @@ fn load_consumer_snapshot(
             .locate(&mut snapshot, high_water, &mut gaps)
             .map_err(pg_error("query(saga cursor position)"))?;
     }
-    let source = if schema::latest_table_ready(&mut snapshot, &config.table)
-        .map_err(pg_error("query(schema version)"))?
-    {
-        SnapshotSource::LatestTable
-    } else {
-        SnapshotSource::EventsSkipScan
-    };
+    let source = SnapshotSource::of(&mut snapshot, &config.table)
+        .map_err(pg_error("query(schema version)"))?;
     info!("Postgres snapshot source: {source:?}");
     let snapshot_types = snapshot_item_types(handler_registry);
     // An open id may commit as an older row of an item whose latest row is a delete, so
@@ -1415,15 +1414,18 @@ fn load_consumer_snapshot(
         .next()
         .map_err(pg_error("stream(snapshot latest events)"))?
     {
-        let id: i64 = row.get(0);
-        let event_json: String = row.get(1);
-        match MEvent::from_str_trim(&event_json) {
-            Ok(event) => loading.push_at(log_id(id), &event),
-            Err(error) => error!("Invalid postgres snapshot row id={id}: {error}"),
-        }
+        push_snapshot_row(&mut loading, &row);
         count = count.saturating_add(1);
     }
     drop(rows);
+    push_written_deletes(
+        &mut snapshot,
+        &mut loading,
+        &written_deletes_sql(&config.table, source),
+        high_water,
+        keep_deletes_above,
+    )
+    .map_err(pg_error("query(snapshot deletes of written items)"))?;
     // In the same snapshot, so a row it hands the sagas is one the tail will not apply again.
     if let Some(cursor) = saga_cursor.as_deref() {
         cursor
@@ -1471,6 +1473,78 @@ enum SnapshotSource {
     /// Loose index scan over `item_latest_idx`: each step jumps to the next item of the
     /// same type, so cost scales with this server's item count rather than the log length.
     EventsSkipScan,
+}
+
+impl SnapshotSource {
+    fn of(snapshot: &mut postgres::Transaction<'_>, table: &str) -> Result<Self, postgres::Error> {
+        Ok(if schema::latest_table_ready(snapshot, table)? {
+            Self::LatestTable
+        } else {
+            Self::EventsSkipScan
+        })
+    }
+}
+
+/// Push the latest row of each item this host wrote and has not read back, where it is a
+/// delete that [`snapshot_sql`] leaves out: the host may hold the item from a write the
+/// log orders before that delete.
+fn push_written_deletes(
+    snapshot: &mut postgres::Transaction<'_>,
+    loading: &mut LogLoad,
+    sql: &str,
+    high_water: i64,
+    keep_deletes_above: i64,
+) -> Result<(), postgres::Error> {
+    let (types, ids): (Vec<String>, Vec<String>) = loading
+        .written()
+        .iter()
+        .map(|(item_type, item_id)| (item_type.to_string(), item_id.to_string()))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let params: [&(dyn postgres::types::ToSql + Sync); 4] =
+        [&high_water, &types, &ids, &keep_deletes_above];
+    for row in snapshot.query(sql, &params)? {
+        push_snapshot_row(loading, &row);
+    }
+    Ok(())
+}
+
+/// Push a snapshot row of an id and its event's text.
+fn push_snapshot_row(loading: &mut LogLoad, row: &postgres::Row) {
+    let id: i64 = row.get(0);
+    let event_json: String = row.get(1);
+    match MEvent::from_str_trim(&event_json) {
+        Ok(event) => loading.push_at(log_id(id), &event),
+        Err(error) => error!("Invalid postgres snapshot row id={id}: {error}"),
+    }
+}
+
+/// Latest event at or below `$1` of each item named by the type in `$2` and the id at the
+/// same place in `$3`, where it is a delete at or below `$4`: [`snapshot_sql`] has those
+/// above.
+fn written_deletes_sql(table: &str, source: SnapshotSource) -> String {
+    let events = qi(table);
+    match source {
+        SnapshotSource::LatestTable => format!(
+            "SELECT l.last_id, l.event::text FROM {} l \
+             JOIN unnest($2::text[], $3::text[]) AS written(item_type, item_id) \
+             ON l.item_type = written.item_type AND l.item_id = written.item_id \
+             WHERE l.change_type <> 'SET' AND l.last_id <= $1 AND l.last_id <= $4",
+            qi(&format!("{table}_latest"))
+        ),
+        SnapshotSource::EventsSkipScan => format!(
+            "SELECT latest.id, latest.event::text \
+             FROM unnest($2::text[], $3::text[]) AS written(item_type, item_id) \
+             CROSS JOIN LATERAL ( \
+                 SELECT m.id, m.change_type, m.event FROM {events} m \
+                 WHERE m.item_type = written.item_type AND m.item_id = written.item_id \
+                 AND m.id <= $1 ORDER BY m.id DESC LIMIT 1 \
+             ) latest \
+             WHERE latest.change_type <> 'SET' AND latest.id <= $4"
+        ),
+    }
 }
 
 /// Latest event at or below `$1` for every item of the types in `$2`, keeping SET rows
@@ -1547,6 +1621,7 @@ fn run_consumer_loop(
     config: &PostgresConfig,
     handler_registry: &Arc<HandlerRegistry>,
     ctx: &MykoServerContext,
+    mut tail: LogTail,
     status: &Arc<CatchUpStatus>,
     history_replay: &PostgresHistoryReplayProvider,
     mut saga_cursor: Option<SagaCursor>,
@@ -1554,8 +1629,6 @@ fn run_consumer_loop(
     let mut reader = connect_consumer_client("reader", config)?;
     let mut listener = connect_listener_client(config)?;
     check_server_settings(&mut reader);
-    // Ends with this thread, and with it the host's tracking of its own rows.
-    let mut tail = ctx.log_tail();
     let (high_water, snapshot_count, mut gaps) = load_consumer_snapshot(
         &mut reader,
         config,

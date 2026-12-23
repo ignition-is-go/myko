@@ -289,9 +289,20 @@ fn a_partitioned_host_does_not_bring_back_an_item_it_deleted_when_an_older_row_c
 #[test]
 #[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
 fn an_item_written_before_the_snapshot_goes_when_another_host_deleted_it_since() -> TestResult {
-    let fx = Fixture::new("tail_early_write_deleted")?;
+    an_early_write_goes_with_its_delete("tail_early_write_deleted", true)?;
+    an_early_write_goes_with_its_delete("tail_early_write_deleted_scan", false)
+}
+
+/// `latest_table` tells whether the snapshot reads `{table}_latest` or scans the log.
+fn an_early_write_goes_with_its_delete(table: &str, latest_table: bool) -> TestResult {
+    let fx = Fixture::new(table)?;
     myko_server::postgres::migrate(&fx.config)?;
     let mut client = fx.client()?;
+    if !latest_table {
+        client.batch_execute(&format!(
+            "DELETE FROM {table}_schema_migrations WHERE version >= 6"
+        ))?;
+    }
     let host_id = uuid::Uuid::new_v4();
     let producer = PostgresProducer::new(&fx.config, host_id)?;
     let mut router = PersisterRouter::default();
@@ -332,7 +343,7 @@ fn an_item_written_before_the_snapshot_goes_when_another_host_deleted_it_since()
     drop(following);
     assert!(
         !holds(&ctx.registry, DemoStatus::ENTITY_NAME_STATIC, "early"),
-        "the log's last row is the delete"
+        "the log's last row is the delete (latest table: {latest_table})"
     );
     Ok(())
 }

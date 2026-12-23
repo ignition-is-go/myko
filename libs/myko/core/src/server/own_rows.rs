@@ -15,10 +15,13 @@
 //! - A host that never applies its own rows of a type again, as a partitioned
 //!   server, still has their ids counted, so that an older row cannot replace
 //!   them.
+//! - A snapshot's row counts as one read. When it is this host's and the
+//!   load leaves it out because the host holds the item, it is compared with
+//!   the store like a row read.
 //!
 //! An entry lives while a write of its item runs or its row is unread, while
 //! a row is kept for it, and while the reader may still hand in a lower id
-//! than the highest read.
+//! than the highest read. With no reader, only running writes have one.
 
 use std::{
     borrow::Cow,
@@ -198,7 +201,8 @@ impl State {
 #[derive(Default)]
 pub(super) struct OwnRows {
     state: Mutex<State>,
-    /// Readers now following the log. Without one, no write is tracked.
+    /// Readers now following the log. Without one, only the writes now
+    /// running are tracked.
     readers: AtomicUsize,
     /// A reader without ids follows, which never says that it stops.
     unnumbered: AtomicBool,
@@ -221,31 +225,46 @@ impl OwnRows {
         }
     }
 
-    /// A reader is gone. With the last one, nothing is left to track.
+    fn followed(&self) -> bool {
+        self.readers.load(Ordering::SeqCst) > 0
+    }
+
+    /// A reader is gone. With the last one, only the writes now running are
+    /// left to track: the next reader may start before they end.
     pub(super) fn unfollow(&self) {
         if self.readers.fetch_sub(1, Ordering::SeqCst) == 1 {
-            *self.state() = State::default();
+            let mut state = self.state();
+            let mut items = std::mem::take(&mut state.items);
+            items.retain(|_, item| item.writing > 0);
+            for item in items.values_mut() {
+                *item = Item {
+                    writing: item.writing,
+                    dirty: true,
+                    ..Item::default()
+                };
+            }
+            *state = State {
+                items,
+                ..State::default()
+            };
         }
     }
 
     /// Start a write whose row a reader will read back. Call it before the
     /// store changes and before the row is written.
-    pub(super) fn write(self: &Arc<Self>, entity_type: &str, id: Arc<str>) -> Option<OwnWrite> {
-        if self.readers.load(Ordering::SeqCst) == 0 {
-            return None;
-        }
+    pub(super) fn write(self: &Arc<Self>, entity_type: &str, id: Arc<str>) -> OwnWrite {
         let key = (Arc::from(entity_type), id);
         let mut state = self.state();
         let item = state.items.entry(key.clone()).or_default();
         item.dirty = true;
         item.writing = item.writing.saturating_add(1);
         drop(state);
-        Some(OwnWrite {
+        OwnWrite {
             rows: self.clone(),
             key,
             sent: None,
             done: false,
-        })
+        }
     }
 
     /// Number `count` rows of a reader that has no ids, in the order read.
@@ -391,36 +410,48 @@ impl OwnRows {
     }
 
     /// A snapshot of the log is about to be stored. The reader resumes above
-    /// it, so it reads back none of the rows written so far.
-    pub(super) fn loading(&self, oldest_unread: Option<LogId>) {
+    /// it, so it reads back none of the rows written so far. Returns the items
+    /// this host wrote whose rows it had not read back.
+    pub(super) fn loading(&self, oldest_unread: Option<LogId>) -> Vec<Key> {
         let mut state = self.state();
         state.floor = oldest_unread;
         let keys: Vec<_> = state.items.keys().cloned().collect();
+        let mut written = Vec::new();
         for key in keys {
             if let Some(item) = state.items.get_mut(&key) {
+                if !item.quiet() {
+                    written.push(key.clone());
+                }
                 item.local = None;
             }
             state.settle(&key);
         }
+        written
     }
 
-    /// The snapshot holds the row `id` for an item.
-    pub(super) fn loaded(&self, event: &MEvent, id: LogId, writer: Writer) {
+    /// The snapshot holds the row `id` for an item. `left_out` tells that
+    /// the load leaves the row out of the store, which holds this host's own
+    /// copy of the item.
+    pub(super) fn loaded(&self, event: &MEvent, id: LogId, writer: Writer, left_out: bool) {
         let mut state = self.state();
         if writer == Writer::AnotherHost {
             state.share();
         }
         let Some(key) = key_of(event) else { return };
-        if state.floor.is_none_or(|floor| id < floor) && !state.items.contains_key(&key) {
+        if !left_out
+            && state.floor.is_none_or(|floor| id < floor)
+            && !state.items.contains_key(&key)
+        {
             return;
         }
         let item = state.items.entry(key.clone()).or_default();
         if item.at < Some(id) {
             item.at = Some(id);
-            // A write that began before the snapshot may store its row over
-            // the snapshot's.
-            item.kept =
-                (item.writing > 0 || item.kept.is_some()).then(|| Kept::Unchecked(event.clone()));
+            // The host's copy may be of an earlier row, and a write that
+            // began before the snapshot may store its row over the
+            // snapshot's.
+            item.kept = (left_out || item.writing > 0 || item.kept.is_some())
+                .then(|| Kept::Unchecked(event.clone()));
         }
         state.settle(&key);
     }
@@ -439,6 +470,9 @@ impl OwnWrite {
     /// Await `event`, the write's row as the log gets it. Call it before the
     /// log does, or a reader could read the row first.
     pub(super) fn sending(&mut self, event: &MEvent) {
+        if !self.rows.followed() {
+            return;
+        }
         let row = RowId::of(event);
         self.sent = Some(row.clone());
         if let Some(item) = self.rows.state().items.get_mut(&self.key) {
@@ -455,11 +489,19 @@ impl OwnWrite {
 impl Drop for OwnWrite {
     fn drop(&mut self) {
         let mut state = self.rows.state();
-        if let Some(item) = state.items.get_mut(&self.key) {
-            item.writing = item.writing.saturating_sub(1);
-            if !self.done && self.sent.is_some() && item.local == self.sent {
-                item.local = None;
+        let Some(item) = state.items.get_mut(&self.key) else {
+            return;
+        };
+        item.writing = item.writing.saturating_sub(1);
+        if !self.rows.followed() {
+            // No reader will read the row back.
+            if item.writing == 0 {
+                state.items.remove(&self.key);
             }
+            return;
+        }
+        if !self.done && self.sent.is_some() && item.local == self.sent {
+            item.local = None;
         }
         state.settle(&self.key);
     }
@@ -477,11 +519,10 @@ mod tests {
 
     fn write(rows: &Arc<OwnRows>, value: u32, taken: bool) -> MEvent {
         let event = row(value);
-        if let Some(mut write) = rows.write("Item", "e".into()) {
-            write.sending(&event);
-            if taken {
-                write.done();
-            }
+        let mut write = rows.write("Item", "e".into());
+        write.sending(&event);
+        if taken {
+            write.done();
         }
         event
     }
@@ -522,7 +563,7 @@ mod tests {
         let running = rows.write("Item", "e".into());
         read(&rows, 10, &row(5), None);
         assert_eq!(rows.state().items.len(), 1, "while a write runs");
-        running.into_iter().for_each(OwnWrite::done);
+        running.done();
         compare_kept(&rows);
         assert!(
             rows.state().items.is_empty(),
@@ -536,7 +577,8 @@ mod tests {
         write(&rows, 6, true);
         rows.unfollow();
         assert!(rows.state().items.is_empty(), "with no reader left");
-        assert!(rows.write("Item", "e".into()).is_none());
+        write(&rows, 7, true);
+        assert!(rows.state().items.is_empty(), "after a write no reader saw");
     }
 }
 

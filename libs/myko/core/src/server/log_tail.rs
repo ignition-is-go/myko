@@ -34,7 +34,10 @@ pub struct LogRow {
 /// them.
 ///
 /// While it lives, the context tracks the writes whose rows it will read.
-/// Dropping it ends that, so a reader that stops costs no memory.
+/// Dropping it ends that, so a reader that stops costs no memory. Create it
+/// before the host writes what the snapshot should settle: a snapshot hands
+/// over the delete of an item only if the host wrote the item while a
+/// `LogTail` lived.
 pub struct LogTail {
     ctx: MykoServerContext,
 }
@@ -50,10 +53,11 @@ impl LogTail {
     /// that the reader may still hand in, if any: it hands in none below it
     /// later. A snapshot with such an id also pushes
     /// the latest row of each item above it that is a delete, so that a row
-    /// committing late does not bring the item back.
+    /// committing late does not bring the item back. See also
+    /// [`LogLoad::written`].
     pub fn load(&mut self, oldest_unread: Option<LogId>) -> LogLoad {
-        self.ctx.own_rows.loading(oldest_unread);
-        LogLoad::new(&self.ctx)
+        let written = self.ctx.own_rows.loading(oldest_unread);
+        LogLoad::new(&self.ctx, written)
     }
 
     /// Take rows read from the log, each once, in the order of their ids. Rows

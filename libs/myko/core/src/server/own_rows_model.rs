@@ -137,7 +137,7 @@ struct Write {
     row: MEvent,
     /// How many of its steps it has taken.
     taken: usize,
-    tracked: Option<OwnWrite>,
+    tracked: OwnWrite,
 }
 
 struct Logged {
@@ -179,9 +179,11 @@ enum Start {
     Reading,
     /// The reader loads a snapshot first.
     Snapshot,
-    /// As [`Start::Snapshot`], after writes that began before the host
-    /// followed its log.
+    /// As [`Start::Snapshot`], after the host has written for a while.
     SnapshotAfterWrites,
+    /// As [`Start::SnapshotAfterWrites`], but the host follows its log only
+    /// once it has written.
+    SnapshotAfterUntrackedWrites,
 }
 
 struct World {
@@ -309,7 +311,7 @@ impl World {
         let Some(step) = steps.get(write.taken) else {
             self.trace.push(format!("write of i{item}={value:?} ends"));
             if logged {
-                write.tracked.into_iter().for_each(OwnWrite::done);
+                write.tracked.done();
             }
             return;
         };
@@ -322,11 +324,7 @@ impl World {
                     self.left_over[item] = (!self.awaits_a_row_of(item)).then_some(value);
                 }
             }
-            Step::Send => {
-                if let Some(tracked) = &mut write.tracked {
-                    tracked.sending(&write.row);
-                }
-            }
+            Step::Send => write.tracked.sending(&write.row),
             Step::Queue => self.queued.push(write.row.clone()),
             Step::Log => {
                 self.queued.push(write.row.clone());
@@ -480,7 +478,8 @@ impl World {
     }
 
     /// The reader loads a snapshot, as a backend does: the latest row of
-    /// each item when it is a SET, or a delete above the lowest open id.
+    /// each item when it is a SET, a delete above the lowest open id, or a
+    /// delete of an item this host wrote before.
     fn load_snapshot(&mut self) {
         let high_water = self.log.len();
         self.passed_over = (0..high_water)
@@ -499,19 +498,26 @@ impl World {
         ));
         self.meanwhile(false);
         let rows = self.rows.clone();
-        rows.loading(oldest_unread);
+        let written = rows.loading(oldest_unread);
         self.meanwhile(false);
         let mut sets = Vec::new();
         for place in latest {
             let (id, row) = (id_at(place), self.log[place].row.clone());
             let (item, set) = (item_of(&row), row.change_type == MEventType::SET);
-            if !set && oldest_unread.is_none_or(|oldest| id < oldest) {
+            let wrote = written.iter().any(|(_, id)| **id == format!("i{item}"));
+            if !set && !wrote && oldest_unread.is_none_or(|oldest| id < oldest) {
                 continue;
             }
             let writer = writer_of(&row);
-            rows.loaded(&row, id, writer);
+            let left_out = writer == Writer::ThisHost && self.store[item].is_some();
+            rows.loaded(&row, id, writer, left_out);
             self.meanwhile(false);
-            if set && (writer == Writer::AnotherHost || self.store[item].is_none()) {
+            if !set {
+                if writer == Writer::AnotherHost {
+                    self.trace.push(format!("  the snapshot deletes i{item}"));
+                    self.store[item] = None;
+                }
+            } else if !left_out {
                 sets.push(row);
             }
         }
@@ -533,11 +539,18 @@ impl World {
                 committed: true,
             });
         }
-        if self.sweep.start == Start::SnapshotAfterWrites {
-            self.meanwhile(false);
-            self.meanwhile(false);
+        let untracked = self.sweep.start == Start::SnapshotAfterUntrackedWrites;
+        if !untracked {
+            self.rows.follow();
         }
-        self.rows.follow();
+        if untracked || self.sweep.start == Start::SnapshotAfterWrites {
+            for _ in 0..6 {
+                self.meanwhile(false);
+            }
+        }
+        if untracked {
+            self.rows.follow();
+        }
         if self.sweep.start != Start::Reading {
             self.load_snapshot();
         }
@@ -741,11 +754,37 @@ fn a_snapshot_loaded_after_writes_began() {
         start: Start::SnapshotAfterWrites,
         ..SNAPSHOT
     };
-    check(after_writes, &[39_435]);
+    check(after_writes, &[57_684]);
     check(
         Sweep {
             deletes: false,
             ..after_writes
+        },
+        &[],
+    );
+    check(
+        Sweep {
+            steps: 0,
+            ..after_writes
+        },
+        &[],
+    );
+}
+
+/// Without deletes: the snapshot hands over a delete only for an item the
+/// host wrote while it followed the log.
+#[test]
+fn a_snapshot_loaded_after_writes_the_host_did_not_track() {
+    let untracked = Sweep {
+        start: Start::SnapshotAfterUntrackedWrites,
+        deletes: false,
+        ..SNAPSHOT
+    };
+    check(untracked, &[64_942]);
+    check(
+        Sweep {
+            steps: 0,
+            ..untracked
         },
         &[],
     );
@@ -759,7 +798,7 @@ fn a_snapshot_of_a_host_that_writes_nothing_more() {
             peer: Peer::OneRowBefore,
             ..SNAPSHOT
         },
-        &[],
+        &[3454, 10_074],
     );
 }
 
@@ -774,20 +813,25 @@ fn a_host_alone_on_its_log_stores_nothing_it_reads() {
     );
 }
 
+const RESTART: Sweep = Sweep {
+    restarts: true,
+    steps: 8,
+    ..PLAIN
+};
+
 #[test]
-#[ignore = "lv-0cd1: a tail restarted on a live context forgets the writes that run"]
 fn a_reader_that_restarts_on_a_live_host() {
-    let restarts = Sweep {
-        restarts: true,
-        steps: 8,
-        ..PLAIN
-    };
-    check(restarts, &[]);
     check(
         Sweep {
             deletes: false,
-            ..restarts
+            ..RESTART
         },
         &[],
     );
+}
+
+#[test]
+#[ignore = "lv-0cd1: a restarted reader's snapshot leaves an item the host holds from a row since deleted"]
+fn a_reader_that_restarts_on_a_live_host_that_holds_deleted_items() {
+    check(RESTART, &[]);
 }

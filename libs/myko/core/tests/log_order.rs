@@ -510,3 +510,82 @@ fn a_write_begun_before_the_log_was_followed_does_not_hide_a_later_one() {
     tail.read(&rows, None);
     assert_eq!(value(&ctx).as_deref(), Some("later"), "the log's last row");
 }
+
+/// A guarded write is running when the host starts to follow the log, and
+/// the snapshot the host then loads holds another host's later row.
+#[test]
+fn a_write_running_when_the_log_is_first_followed_does_not_outlast_a_later_row() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let tail = Arc::new(Mutex::new(None));
+    let (following, second) = (tail.clone(), ctx.clone());
+    *log.then.lock().expect("then") = Some(Box::new(move || {
+        let mut tail = second.log_tail();
+        let mut load = tail.load(None);
+        load.push_at(LogId(2), &logged_by_other(&entry(2, "later")));
+        load.finish().expect("load");
+        *following.lock().expect("tail") = Some(tail);
+    }));
+    guarded_write(&ctx, "earlier");
+    assert_eq!(value(&ctx).as_deref(), Some("earlier"));
+
+    let mut tail = tail.lock().expect("tail").take().expect("a tail");
+    tail.read(&[], None);
+    assert_eq!(value(&ctx).as_deref(), Some("later"), "the log's last row");
+}
+
+/// Two writes of one item overlapped before the snapshot: the host applied
+/// the guarded one last, and the log took it first. The snapshot holds the
+/// plain one, which the host leaves out because it holds the item.
+#[test]
+fn a_snapshot_of_the_hosts_own_row_replaces_what_an_overlapping_write_left() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let mut tail = ctx.log_tail();
+    ctx.set(&entry(1, "plain")).expect("plain write");
+    guarded_write(&ctx, "guarded");
+    assert_eq!(value(&ctx).as_deref(), Some("guarded"));
+
+    let mut load = tail.load(None);
+    load.push_at(LogId(1), &logged_by_other(&entry_at("f", 1, "theirs")));
+    load.push_at(LogId(3), &logged(&log, &entry(1, "plain")));
+    load.finish().expect("load");
+    tail.read(&[], None);
+    assert_eq!(value(&ctx).as_deref(), Some("plain"), "the log's last row");
+}
+
+#[test]
+fn a_snapshot_names_the_items_the_host_wrote_and_has_not_read_back() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let mut tail = ctx.log_tail();
+    ctx.set(&entry_at("read", 1, "a")).expect("write");
+    tail.read(&own_rows(&log, 1), None);
+    ctx.set(&entry_at("unread", 1, "b")).expect("write");
+
+    let load = tail.load(None);
+    let written: Vec<_> = load.written().iter().map(|(_, id)| &**id).collect();
+    assert_eq!(written, ["unread"]);
+}
+
+/// The host deleted the item and wrote it again. The log has the delete,
+/// and not yet the second write.
+#[test]
+fn an_item_written_again_stays_when_the_snapshot_holds_the_hosts_own_delete() {
+    let _serial = SERIAL.lock();
+    let (ctx, log) = host();
+    let mut tail = ctx.log_tail();
+    ctx.set(&entry(1, "first")).expect("write");
+    ctx.del(&entry(1, "first")).expect("delete");
+    ctx.set(&entry(2, "again")).expect("write");
+
+    let delete = log.records.lock().expect("records").get(1).cloned();
+    let mut load = tail.load(None);
+    load.push_at(LogId(2), &delete.expect("the delete's row").event);
+    load.finish().expect("load");
+    tail.read(&[], None);
+    assert_eq!(value(&ctx).as_deref(), Some("again"));
+
+    tail.read(&own_rows(&log, 1).split_off(2), None);
+    assert_eq!(value(&ctx).as_deref(), Some("again"), "the log's last row");
+}

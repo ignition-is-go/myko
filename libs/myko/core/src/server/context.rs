@@ -2636,7 +2636,7 @@ impl MykoServerContext {
     /// log uses [`LogTail::load`](super::LogTail::load).
     #[must_use]
     pub fn load_log(&self) -> super::LogLoad {
-        super::LogLoad::new(self)
+        super::LogLoad::new(self, Vec::new())
     }
 
     /// Start following a persisted log this host shares with others. See
@@ -2666,12 +2666,21 @@ impl MykoServerContext {
                 .is_some_and(|backend| backend.tails_own_rows())
     }
 
+    pub(super) fn writer_of(&self, event: &MEvent) -> Writer {
+        if !self.wrote(event) {
+            Writer::AnotherHost
+        } else if self.reads_back(&event.item_type) {
+            Writer::ThisHost
+        } else {
+            Writer::ThisHostAsWritten
+        }
+    }
+
     /// Start a write of `item` whose row a reader of the log will read back,
     /// if one will.
     fn start_own_write(&self, item: &dyn AnyItem, origin: Origin) -> Option<OwnWrite> {
         (origin.should_persist() && self.reads_back(item.entity_type()))
             .then(|| self.own_rows.write(item.entity_type(), item.id()))
-            .flatten()
     }
 
     fn holds_logged(&self, event: &MEvent) -> bool {
@@ -2789,21 +2798,32 @@ impl MykoServerContext {
     }
 
     fn read_logged_change(&self, change: &[(LogId, &MEvent)]) {
-        let batch = self.own_rows.read(change.iter().map(|(id, event)| {
-            let writer = if !self.wrote(event) {
-                Writer::AnotherHost
-            } else if self.reads_back(&event.item_type) {
-                Writer::ThisHost
-            } else {
-                Writer::ThisHostAsWritten
-            };
-            (*id, *event, writer)
-        }));
+        let batch = self.own_rows.read(
+            change
+                .iter()
+                .map(|(id, event)| (*id, *event, self.writer_of(event))),
+        );
         self.store_logged(batch, true);
     }
 
     /// Put in the store the rows of `batch` it does not hold, if another host
     /// writes the log.
+    fn apply_logged_row(&self, event: &MEvent, to_sagas: bool) {
+        if self.partitions().is_some() {
+            if let Err(error) = self.replay([event.clone()]) {
+                tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
+            }
+        } else {
+            self.apply_logged_item(event, to_sagas);
+        }
+    }
+
+    /// Remove the item a snapshot's delete names, if this server holds it.
+    /// Sagas get the delete from their cursor, or not at all.
+    pub(super) fn remove_loaded(&self, event: &MEvent) {
+        self.apply_logged_row(event, false);
+    }
+
     fn store_logged(&self, batch: own_rows::Batch<'_>, to_sagas: bool) {
         if batch.rows.is_empty() {
             return;
@@ -2839,13 +2859,7 @@ impl MykoServerContext {
                 .all(|event| !self.places(&event.item_type) && self.parse_logged(event).is_some());
         if !batchable {
             for event in due {
-                if self.partitions().is_some() {
-                    if let Err(error) = self.replay([event.clone()]) {
-                        tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
-                    }
-                } else {
-                    self.apply_logged_item(event, to_sagas(event));
-                }
+                self.apply_logged_row(event, to_sagas(event));
             }
             return;
         }

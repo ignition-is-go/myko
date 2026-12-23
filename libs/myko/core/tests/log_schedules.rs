@@ -365,11 +365,17 @@ impl Host {
             if when == Some(Early::WhileItLoads) {
                 write();
             }
+            let written = load.written().to_vec();
             for index in latest {
                 let row = log.get(index).expect("in the log");
-                // A backend leaves out deletes that no late row can precede.
+                let id = row.event.item.get("id").and_then(|id| id.as_str());
+                // A backend leaves out a delete that no late row can precede
+                // and that follows no write of this process.
                 if row.event.change_type == MEventType::SET
                     || oldest_unread.is_some_and(|oldest| id_at(index) > oldest)
+                    || written.iter().any(|(item_type, item_id)| {
+                        *item_type == row.event.item_type && Some(&**item_id) == id
+                    })
                 {
                     load.push_at(id_at(index), &row.event);
                 }

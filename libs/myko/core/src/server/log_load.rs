@@ -65,39 +65,63 @@ pub struct LogLoad {
     batches: std::collections::HashMap<Arc<str>, Vec<Row>>,
     /// Rows a partition schema has a say in, applied after the shared rows.
     placed: Vec<Arc<dyn AnyItem>>,
+    written: Vec<(Arc<str>, Arc<str>)>,
     summary: LoadSummary,
 }
 
 impl LogLoad {
-    pub(crate) fn new(ctx: &MykoServerContext) -> Self {
+    pub(crate) fn new(ctx: &MykoServerContext, written: Vec<(Arc<str>, Arc<str>)>) -> Self {
         Self {
             ctx: ctx.clone(),
             host_id: ctx.host_id.to_string(),
             batches: std::collections::HashMap::new(),
             placed: Vec::new(),
+            written,
             summary: LoadSummary::default(),
         }
     }
 
+    /// The type and id of each item this host wrote before the snapshot
+    /// whose row its reader had not read back. Push the latest row of each
+    /// of them even when it is a delete: the host may hold the item from a
+    /// write the log orders before that delete.
+    #[must_use]
+    pub fn written(&self) -> &[(Arc<str>, Arc<str>)] {
+        &self.written
+    }
+
     /// [`push`](Self::push) a row of a log that numbers its rows.
     pub fn push_at(&mut self, id: LogId, event: &MEvent) {
-        let writer = if self.wrote(event) {
-            Writer::ThisHost
-        } else {
-            Writer::AnotherHost
-        };
-        self.ctx.own_rows.loaded(event, id, writer);
+        let writer = self.ctx.writer_of(event);
+        // `push` leaves such a row out.
+        let left_out = writer == Writer::ThisHost && self.holds_row(event);
+        self.ctx.own_rows.loaded(event, id, writer, left_out);
         self.push(event);
+    }
+
+    /// Whether a store of this context holds the item `event` names.
+    fn holds_row(&self, event: &MEvent) -> bool {
+        event
+            .item
+            .get("id")
+            .and_then(|id| id.as_str())
+            .zip(self.ctx.registry.get(&event.item_type))
+            .is_some_and(|(id, store)| store.get_value(&Arc::from(id)).is_some())
     }
 
     fn wrote(&self, event: &MEvent) -> bool {
         event.source_id.as_deref() == Some(self.host_id.as_str())
     }
 
-    /// Take one row of the snapshot: the latest event of one item. Only a
-    /// SET loads anything.
+    /// Take one row of the snapshot: the latest event of one item. A SET
+    /// loads the item. A delete by another host removes an item this host
+    /// already holds.
     pub fn push(&mut self, event: &MEvent) {
         if event.change_type != MEventType::SET {
+            // This host's copy is from a write later than its own delete.
+            if !self.wrote(event) {
+                self.ctx.remove_loaded(event);
+            }
             return;
         }
         let Some(item) = self.ctx.parse_logged(event) else {
