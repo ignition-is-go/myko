@@ -14,6 +14,8 @@ mod hash;
 mod header;
 mod id;
 mod key;
+#[cfg(test)]
+mod rules;
 mod strict;
 mod subject;
 

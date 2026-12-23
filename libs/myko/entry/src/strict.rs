@@ -395,7 +395,7 @@ fn write_casts(writer: &mut Writer, casts: &[Cast]) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
     pub voter: NodeId,
-    casts: Vec<Cast>,
+    pub(crate) casts: Vec<Cast>,
     pub signature: Signature,
 }
 

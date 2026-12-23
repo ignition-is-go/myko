@@ -284,7 +284,13 @@ impl Mesh {
     /// claiming to act for `owner` as a designated node. It is what a node
     /// that ignores the rules sends. The node itself does not hold it.
     pub fn forge(&self, by: Who, owner: PrincipalId, root: Root, draft: Draft) -> Outcome<Entry> {
-        let content = Content::Change(Box::new(Change {
+        let content = Content::Change(Box::new(self.change(by, owner, draft)?));
+        self.forge_content(by, root, &content)
+    }
+
+    /// The change `by` would write for `owner` as a designated node.
+    pub fn change(&self, by: Who, owner: PrincipalId, draft: Draft) -> Outcome<Change> {
+        Ok(Change {
             writer: self.node(by)?.id(),
             made_for: owner,
             by: ActsBy::Designation(ListVersion::FIRST),
@@ -295,8 +301,20 @@ impl Mesh {
             authority: draft.authority,
             fresh_proof: None,
             time: WallTime(self.clock.get()),
-        }));
-        self.forge_content(by, root, &content)
+        })
+    }
+
+    /// Any content signed with `by`'s key at `place`, without `by`'s own
+    /// checks.
+    pub fn forge_at(&self, by: Who, place: Place, content: &Content) -> Outcome<Entry> {
+        Ok(Unsigned::new(
+            RuleSet::CURRENT,
+            self.node(by)?.starts(),
+            place,
+            content,
+            Salt([9; 32]),
+        )
+        .sign(&self.key(by)?))
     }
 
     /// Any content signed with `by`'s key, placed after the head of `by`'s
