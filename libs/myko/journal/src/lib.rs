@@ -13,7 +13,7 @@ mod memory;
 
 pub use conformance::conformance;
 pub use memory::MemoryJournal;
-use myko_entry::{ChainId, Delivery, EntryId, Sequence, SignedHeader, Starts};
+use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, SignedHeader, Starts};
 
 /// Where a stored entry stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,39 +28,59 @@ pub enum Shelf {
 
 /// One stored entry: whole, or its header alone when this node was refused
 /// the content.
+///
+/// A record holds a [`Durable`], so only a verified, numbered delivery can be
+/// stored. A transient entry is never a record. Neither is anything that did
+/// not pass [`myko_entry::Unverified::verify`]:
+///
+/// ```compile_fail
+/// # use myko_entry::Delivery;
+/// # use myko_journal::{Record, Shelf};
+/// fn store(delivery: Delivery) -> Record {
+///     Record::new(delivery, Shelf::Accepted)
+/// }
+/// ```
+///
+/// ```
+/// # use myko_entry::{Delivery, Placed, Unverified};
+/// # use myko_journal::{Record, Shelf};
+/// fn store(delivery: Delivery, key: &myko_entry::PublicKey) -> Option<Record> {
+///     match Unverified::from(delivery).verify(key).ok()?.placed() {
+///         Placed::Durable(durable) => Some(Record::new(durable, Shelf::Accepted)),
+///         Placed::Transient(_) => None,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
-    delivery: Delivery,
-    number: Sequence,
+    durable: Durable,
     pub shelf: Shelf,
 }
 
 impl Record {
-    /// `None` for a transient entry, which is held in memory and never
-    /// journaled.
     #[must_use]
-    pub fn new(delivery: Delivery, shelf: Shelf) -> Option<Self> {
-        let number = delivery.header().number()?;
-        Some(Self {
-            delivery,
-            number,
-            shelf,
-        })
+    pub const fn new(durable: Durable, shelf: Shelf) -> Self {
+        Self { durable, shelf }
+    }
+
+    #[must_use]
+    pub const fn durable(&self) -> &Durable {
+        &self.durable
     }
 
     #[must_use]
     pub const fn delivery(&self) -> &Delivery {
-        &self.delivery
+        self.durable.delivery()
     }
 
     #[must_use]
     pub const fn header(&self) -> &SignedHeader {
-        self.delivery.header()
+        self.durable.header()
     }
 
     #[must_use]
     pub const fn number(&self) -> Sequence {
-        self.number
+        self.durable.number()
     }
 }
 

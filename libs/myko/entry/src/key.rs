@@ -98,7 +98,8 @@ impl fmt::Debug for Signature {
 ///
 /// A key that signs outside the process, or only asynchronously, does not fit
 /// this trait. Such a caller takes [`crate::Unsigned::signing_bytes`], signs
-/// them its own way and hands the signature to [`crate::Unsigned::signed`].
+/// them its own way and hands the signature to [`crate::Unsigned::signed`],
+/// which checks it.
 pub trait Signer {
     fn public(&self) -> PublicKey;
     fn sign(&self, message: &[u8]) -> Signature;

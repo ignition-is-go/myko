@@ -59,6 +59,19 @@ fn found(founder: u8, salt: u8) -> Result<(PrincipalId, Entry), Box<dyn Error>> 
     }
 }
 
+/// `bytes` with the one place that holds `from` changed to `to`, as an
+/// attacker edits a delivery on the wire.
+fn splice(bytes: &[u8], from: &str, to: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (from, to) = (from.as_bytes(), to.as_bytes());
+    let at = bytes
+        .windows(from.len())
+        .position(|window| window == from)
+        .ok_or("the bytes do not hold the text")?;
+    let mut spliced = bytes.to_vec();
+    spliced.splice(at..at.saturating_add(from.len()), to.iter().copied());
+    Ok(spliced)
+}
+
 /// The published vectors of the id rules. The keys are the first two test
 /// keys of RFC 8032.
 #[test]
@@ -121,7 +134,7 @@ fn a_delivery_reads_back_and_keeps_its_id() -> Outcome {
         Delivery::Withheld(entry.header().clone()),
     ] {
         let read = Unverified::decode(&delivery.encode())?.verify(&key)?;
-        assert_eq!(read, delivery);
+        assert_eq!(read.delivery(), &delivery);
         assert_eq!(read.header().id(), entry.header().id());
     }
     Ok(())
@@ -155,9 +168,15 @@ fn a_delivery_is_refused_unless_it_is_the_bytes_that_were_signed() -> Outcome {
         }),
         Salt([3; 32]),
     );
-    let swapped = unsigned.signed(*entry.header().signature());
+    // An attacker moves a real signature onto other bytes, as bytes.
+    let other = unsigned.sign(&key(1));
+    let swapped = splice(
+        &Delivery::Full(other.clone()).encode(),
+        &other.header().signature().to_string(),
+        &entry.header().signature().to_string(),
+    )?;
     assert_eq!(
-        Unverified::decode(&Delivery::Full(swapped).encode())?.verify(&key(1).public()),
+        Unverified::decode(&swapped)?.verify(&key(1).public()),
         Err(Unsound::BadSignature)
     );
     Ok(())

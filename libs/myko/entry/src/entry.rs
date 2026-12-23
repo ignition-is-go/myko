@@ -3,7 +3,7 @@
 use crate::{
     bytes::{Malformed, Reader, Writer},
     content::{Content, Opened, Salt, Sealed},
-    header::{Header, Opens, Place, RootKind, RuleSet, SignedHeader, Starts},
+    header::{Header, Lifetime, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
     key::{PublicKey, Signature, Signer},
 };
 
@@ -129,16 +129,28 @@ impl Unsigned {
         &self.bytes
     }
 
+    /// Signs with `signer`. The entry is not trusted for that: it becomes a
+    /// [`Verified`] only through [`Unverified::verify`], as a received one
+    /// does.
     #[must_use]
     pub fn sign(self, signer: &impl Signer) -> Entry {
         let signature = signer.sign(&self.bytes);
-        self.signed(signature)
+        self.attach(signature)
     }
 
-    /// Attaches a signature made elsewhere over [`Self::signing_bytes`]. It
-    /// is not checked here. A receiver refuses the entry if it does not match.
-    #[must_use]
-    pub fn signed(self, signature: Signature) -> Entry {
+    /// Attaches a signature made elsewhere over [`Self::signing_bytes`], and
+    /// checks it against `key`.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a signature that does not match `key` and the header.
+    pub fn signed(self, key: &PublicKey, signature: Signature) -> Result<Entry, Unsound> {
+        key.verify(&self.bytes, &signature)
+            .map_err(|_| Unsound::BadSignature)?;
+        Ok(self.attach(signature))
+    }
+
+    fn attach(self, signature: Signature) -> Entry {
         Entry {
             header: SignedHeader::from_parts(self.header, self.bytes, signature),
             content: self.content,
@@ -146,10 +158,154 @@ impl Unsigned {
     }
 }
 
-/// A delivery read from bytes, whose signature and content hash are not yet
-/// checked. Only [`Self::verify`] turns it into a [`Delivery`].
+/// A delivery whose signature and content hash are not yet checked: read from
+/// bytes, or built in memory. Only [`Self::verify`] turns it into a
+/// [`Verified`].
 #[derive(Debug, Clone)]
 pub struct Unverified(Delivery);
+
+impl From<Delivery> for Unverified {
+    fn from(delivery: Delivery) -> Self {
+        Self(delivery)
+    }
+}
+
+/// A delivery whose signature matched `key` and whose content matched its
+/// header's hash. [`Unverified::verify`] is the only way to make one.
+///
+/// ```compile_fail
+/// # use myko_entry::{Delivery, Verified};
+/// fn trust(delivery: Delivery) -> Verified {
+///     Verified { delivery, key: todo!() }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    delivery: Delivery,
+    key: PublicKey,
+}
+
+/// A verified delivery, split by what its place says about keeping it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placed {
+    /// Numbered in its chain. A journal keeps it.
+    Durable(Durable),
+    /// A number and no link. It is held in memory for its lifetime and never
+    /// journaled.
+    Transient(Transient),
+}
+
+/// A verified delivery with a number in its chain: the only thing a journal
+/// record holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Durable {
+    delivery: Delivery,
+    key: PublicKey,
+    number: Sequence,
+}
+
+/// A verified transient delivery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transient {
+    delivery: Delivery,
+    key: PublicKey,
+    counter: u64,
+    lifetime: Lifetime,
+}
+
+impl Verified {
+    #[must_use]
+    pub const fn delivery(&self) -> &Delivery {
+        &self.delivery
+    }
+
+    #[must_use]
+    pub const fn header(&self) -> &SignedHeader {
+        self.delivery.header()
+    }
+
+    /// The key the signature was checked against.
+    #[must_use]
+    pub const fn key(&self) -> PublicKey {
+        self.key
+    }
+
+    #[must_use]
+    pub fn placed(self) -> Placed {
+        let Self { delivery, key } = self;
+        match delivery.header().fields().place {
+            Place::First { .. } => Placed::Durable(Durable {
+                delivery,
+                key,
+                number: Sequence::FIRST,
+            }),
+            Place::Next(link) => Placed::Durable(Durable {
+                delivery,
+                key,
+                number: link.number(),
+            }),
+            Place::Transient {
+                counter, lifetime, ..
+            } => Placed::Transient(Transient {
+                delivery,
+                key,
+                counter,
+                lifetime,
+            }),
+        }
+    }
+}
+
+impl Durable {
+    #[must_use]
+    pub const fn delivery(&self) -> &Delivery {
+        &self.delivery
+    }
+
+    #[must_use]
+    pub const fn header(&self) -> &SignedHeader {
+        self.delivery.header()
+    }
+
+    /// The key the signature was checked against. A journal that stores the
+    /// delivery as bytes stores this beside it, and verifies again on read.
+    #[must_use]
+    pub const fn key(&self) -> PublicKey {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn number(&self) -> Sequence {
+        self.number
+    }
+}
+
+impl Transient {
+    #[must_use]
+    pub const fn delivery(&self) -> &Delivery {
+        &self.delivery
+    }
+
+    #[must_use]
+    pub const fn header(&self) -> &SignedHeader {
+        self.delivery.header()
+    }
+
+    #[must_use]
+    pub const fn key(&self) -> PublicKey {
+        self.key
+    }
+
+    #[must_use]
+    pub const fn counter(&self) -> u64 {
+        self.counter
+    }
+
+    #[must_use]
+    pub const fn lifetime(&self) -> Lifetime {
+        self.lifetime
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Unsound {
@@ -195,7 +351,7 @@ impl Unverified {
     /// # Errors
     ///
     /// Refuses a signature that does not match and content that does not.
-    pub fn verify(self, key: &PublicKey) -> Result<Delivery, Unsound> {
+    pub fn verify(self, key: &PublicKey) -> Result<Verified, Unsound> {
         let header = self.0.header();
         key.verify(header.signed_bytes(), header.signature())
             .map_err(|_| Unsound::BadSignature)?;
@@ -204,6 +360,9 @@ impl Unverified {
         {
             return Err(Unsound::ContentMismatch);
         }
-        Ok(self.0)
+        Ok(Verified {
+            delivery: self.0,
+            key: *key,
+        })
     }
 }

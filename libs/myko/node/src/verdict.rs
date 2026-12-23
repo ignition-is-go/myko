@@ -95,8 +95,9 @@ pub enum Verdict {
     Duplicate,
     /// Quarantined until its evidence arrives. Never displayed.
     Pending(Awaiting),
-    /// Quarantined because this build cannot judge it. A transient entry is
-    /// not kept.
+    /// Quarantined because this build cannot judge it. A transient entry
+    /// answers `Unjudged(Missing::Transient)` and is not kept: it is never
+    /// journaled, and the unit that holds it in memory is not built.
     Unjudged(Missing),
     /// Kept for the owner. Its key is frozen, and receipts from a majority of
     /// the owner's voters do not cover it.
@@ -112,9 +113,9 @@ impl Verdict {
     pub(crate) const fn shelf(&self) -> Option<Shelf> {
         match self {
             Self::Accepted | Self::Withheld => Some(Shelf::Accepted),
+            Self::Unjudged(Missing::Transient) | Self::Duplicate | Self::Refused(_) => None,
             Self::Pending(_) | Self::Unjudged(_) => Some(Shelf::Quarantined),
             Self::Held | Self::Forked(_) => Some(Shelf::Held),
-            Self::Duplicate | Self::Refused(_) => None,
         }
     }
 }

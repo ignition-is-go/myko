@@ -2,9 +2,9 @@
 //! journal they rest on.
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Content, Delivery, FoundPrincipal, ListVersion, Member,
-    NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Root, RuleSet, Sequence, SignedHeader,
-    Signer, is_majority,
+    ActsBy, Authority, ChainHead, ChainId, Content, Delivery, Durable, FoundPrincipal, ListVersion,
+    Member, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Root, RuleSet, Sequence,
+    SignedHeader, Signer, is_majority,
 };
 use myko_journal::{Journal, JournalError, Shelf};
 
@@ -21,14 +21,12 @@ pub struct Owner {
 
 impl<J: Journal, S: Signer> Node<J, S> {
     /// The four entry checks, as far as this build applies them.
-    pub(crate) fn judge(&self, delivery: &Delivery) -> Result<Verdict, JournalError> {
-        let header = delivery.header();
+    pub(crate) fn judge(&self, durable: &Durable) -> Result<Verdict, JournalError> {
+        let header = durable.header();
         if header.fields().rules != RuleSet::CURRENT {
             return Ok(Verdict::Pending(Awaiting::Rules(header.fields().rules)));
         }
-        let Some(number) = header.number() else {
-            return Ok(Verdict::Unjudged(Missing::Transient));
-        };
+        let number = durable.number();
         let chain = header.chain();
         if let Place::Next(link) = &header.fields().place {
             let before = Awaiting::Predecessor {
@@ -71,7 +69,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 Verdict::Held
             });
         }
-        let Delivery::Full(entry) = delivery else {
+        let Delivery::Full(entry) = durable.delivery() else {
             return Ok(Verdict::Withheld);
         };
         let content = match entry.open() {

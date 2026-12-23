@@ -2,9 +2,9 @@
 
 use myko_entry::{
     ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FoundPrincipal, Group, Keypair,
-    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, PrincipalId, Roles, Root,
-    RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject, TypeName, Unsigned,
-    WallTime,
+    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, Placed, PrincipalId, Roles,
+    Root, RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject, TypeName, Unsigned,
+    Unverified, WallTime,
 };
 
 use crate::{Journal, Record, Shelf};
@@ -35,9 +35,20 @@ fn change(writer: NodeId, owner: PrincipalId) -> Content {
     }))
 }
 
+fn record(delivery: Delivery, shelf: Shelf) -> Result<Record, String> {
+    let key = Keypair::from_seed(&[7; 32]).public();
+    match Unverified::from(delivery)
+        .verify(&key)
+        .map_err(|unsound| unsound.to_string())?
+        .placed()
+    {
+        Placed::Durable(durable) => Ok(Record::new(durable, shelf)),
+        Placed::Transient(_) => Err("a chained entry was placed as transient".to_owned()),
+    }
+}
+
 fn stored(entry: &Entry, shelf: Shelf) -> Result<Record, String> {
-    Record::new(Delivery::Full(entry.clone()), shelf)
-        .ok_or_else(|| "a chained entry was refused as a record".to_owned())
+    record(Delivery::Full(entry.clone()), shelf)
 }
 
 fn expect(holds: bool, what: &str) -> Result<(), String> {
@@ -121,8 +132,7 @@ pub fn conformance<J: Journal>(
     journal
         .commit(vec![
             stored(&founding, Shelf::Accepted)?,
-            Record::new(Delivery::Withheld(second.header().clone()), Shelf::Accepted)
-                .ok_or("a chained header was refused as a record")?,
+            record(Delivery::Withheld(second.header().clone()), Shelf::Accepted)?,
         ])
         .map_err(fail)?;
 

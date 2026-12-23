@@ -22,7 +22,9 @@ pub use content::{
     ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
     FreshProof, Group, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
 };
-pub use entry::{Delivery, Entry, Unsigned, Unsound, Unverified};
+pub use entry::{
+    Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified,
+};
 pub use hash::Digest;
 pub use header::{
     ChainHead, ContentHash, Header, Lifetime, Link, Opens, Place, RootKind, RuleSet, Sequence,

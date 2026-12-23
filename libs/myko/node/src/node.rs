@@ -1,17 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit, Entry, EntryId,
-    FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
-    PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer, Starts,
-    Subject, ThingId, TypeName, Unsigned, Unverified,
+    ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
+    EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
+    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer,
+    Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
     checks::Owner,
     env::Env,
-    verdict::{Comparison, Fork, HeadReading, Refusal, Verdict},
+    verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
 /// Who a node is: its id and the key it signs with now.
@@ -261,18 +261,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Some((key, _)) = known else {
             return Ok(Verdict::Refused(Refusal::UnknownChain(header.chain())));
         };
-        let delivery = match unverified.verify(&key) {
-            Ok(delivery) => delivery,
+        let verified = match unverified.verify(&key) {
+            Ok(verified) => verified,
             Err(unsound) => return Ok(Verdict::Refused(Refusal::Unsound(unsound))),
         };
-        if let Some(held) = self.journal.entry(&delivery.header().id())?
+        let durable = match verified.placed() {
+            Placed::Durable(durable) => durable,
+            // NOTE(ts): a transient entry is held in memory for its lifetime
+            // and never journaled. This build has no such memory yet.
+            Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
+        };
+        if let Some(held) = self.journal.entry(&durable.header().id())?
             && (matches!(held.delivery(), Delivery::Full(_))
-                || matches!(delivery, Delivery::Withheld(_)))
+                || matches!(durable.delivery(), Delivery::Withheld(_)))
         {
             return Ok(Verdict::Duplicate);
         }
-        let verdict = self.judge(&delivery)?;
-        self.keep(delivery, &verdict)?;
+        let verdict = self.judge(&durable)?;
+        self.keep(durable, &verdict)?;
         self.settle()?;
         Ok(verdict)
     }
@@ -380,13 +386,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.env.entropy.fill(&mut salt);
         let entry = Unsigned::new(RuleSet::CURRENT, self.starts, place, content, Salt(salt))
             .sign(&self.identity.key);
-        let delivery = Delivery::Full(entry.clone());
+        let verified = Unverified::from(Delivery::Full(entry.clone()))
+            .verify(&key)
+            .map_err(|_| WriteError::Unbuildable("the node's key did not sign its own entry"))?;
+        let Placed::Durable(durable) = verified.placed() else {
+            return Err(WriteError::Unbuildable("a node's own write is numbered"));
+        };
         // NOTE(ts): a node's own entry passes the checks a received one
         // does, and nothing is written unless it is accepted. A quarantined
         // entry in the node's own chain would fork it on the next write.
-        match self.judge(&delivery)? {
+        match self.judge(&durable)? {
             Verdict::Accepted => {
-                self.keep(delivery, &Verdict::Accepted)?;
+                self.keep(durable, &Verdict::Accepted)?;
                 self.settle()?;
                 Ok(entry)
             }
@@ -394,17 +405,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
-    /// Stores `delivery` on the shelf its verdict names, and freezes the key
+    /// Stores `durable` on the shelf its verdict names, and freezes the key
     /// if the entry shares its number with another.
-    fn keep(&mut self, delivery: Delivery, verdict: &Verdict) -> Result<(), JournalError> {
+    fn keep(&mut self, durable: Durable, verdict: &Verdict) -> Result<(), JournalError> {
         let Some(onto) = verdict.shelf() else {
             return Ok(());
         };
-        let header = delivery.header().clone();
-        let Some(record) = Record::new(delivery, onto) else {
-            return Ok(());
-        };
-        let number = record.number();
+        let header = durable.header().clone();
+        let number = durable.number();
+        let record = Record::new(durable, onto);
         self.journal.commit(vec![record])?;
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
@@ -447,7 +456,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
         // NOTE(ts): an entry that was kept is never dropped by a later
         // judgment. It stays where it was for the owner to see.
-        let Some(onto) = self.judge(record.delivery())?.shelf() else {
+        let Some(onto) = self.judge(record.durable())?.shelf() else {
             return Ok(false);
         };
         if onto == record.shelf {
