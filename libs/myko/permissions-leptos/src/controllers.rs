@@ -1,13 +1,10 @@
 use leptos::prelude::*;
 use myko_permissions::{
-    PERMISSION_STRUCTURE_VERSION, PermissionGroupId, PermissionInspectionStatus,
-    PermissionMembership, PermissionMembershipId, PermissionPrincipal, PermissionPrincipalId,
-    PermissionRole, PermissionRoleId, PermissionRule, PermissionStructure,
+    PERMISSION_STRUCTURE_VERSION, PermissionInspectionStatus, PermissionRole, PermissionRoleId,
+    PermissionRule, PermissionStructure,
 };
 
-use crate::{
-    MembershipEdit, PermissionMatrixRow, RoleEdit, RoleRuleChoice, permission_matrix, set_role_rule,
-};
+use crate::{PermissionMatrixRow, RoleEdit, RoleRuleChoice, permission_matrix, set_role_rule};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PermissionEditorStatus {
@@ -81,7 +78,6 @@ fn command_allowed(value: &PermissionStructure, name: &str) -> bool {
 pub enum PermissionEditError {
     NotEditable(PermissionEditorStatus),
     UnknownScope,
-    MissingPrincipal,
 }
 impl std::fmt::Display for PermissionEditError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,7 +86,6 @@ impl std::fmt::Display for PermissionEditError {
             Self::UnknownScope => {
                 "This scope is not advertised. Obsolete rules can only be removed.".into()
             }
-            Self::MissingPrincipal => "This principal no longer exists.".into(),
         })
     }
 }
@@ -217,6 +212,7 @@ impl RoleEditorController {
         if let Some(rule) = role.rules.iter().find(|rule| rule.scope == scope) {
             return Some(match rule.effect {
                 myko_permissions::PermissionEffect::Allow => RoleRuleChoice::Allow,
+                #[allow(deprecated, reason = "a stored rule can still hold it")]
                 myko_permissions::PermissionEffect::Deny => RoleRuleChoice::Deny,
             });
         }
@@ -307,207 +303,6 @@ impl RoleEditorController {
             callback.run(RoleEdit {
                 expected_revision: draft.revision,
                 role: draft.edited,
-                reason,
-            });
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct MembershipEditorRow {
-    pub principal: PermissionPrincipal,
-    pub membership: Option<PermissionMembership>,
-    pub editable: bool,
-}
-#[derive(Clone, Debug)]
-struct GroupBaseline {
-    revision: u64,
-    group_id: PermissionGroupId,
-}
-
-#[derive(Clone, Copy)]
-pub struct GroupMembershipController {
-    structure: Signal<Option<PermissionStructure>>,
-    group_id: Signal<PermissionGroupId>,
-    baseline: RwSignal<Option<GroupBaseline>>,
-    /// Optional app-supplied audit context. Blank values use an action description.
-    pub reason: RwSignal<String>,
-    reload_epoch: RwSignal<u64>,
-    on_save: Option<Callback<MembershipEdit>>,
-}
-#[must_use]
-pub fn use_group_membership_editor(
-    structure: Signal<Option<PermissionStructure>>,
-    group_id: Signal<PermissionGroupId>,
-    on_save: Option<Callback<MembershipEdit>>,
-) -> GroupMembershipController {
-    GroupMembershipController {
-        structure,
-        group_id,
-        baseline: RwSignal::new(None),
-        reason: RwSignal::new(String::new()),
-        reload_epoch: RwSignal::new(0),
-        on_save,
-    }
-}
-impl GroupMembershipController {
-    fn invalidate(self) {
-        if self.baseline.get_untracked().is_some() {
-            self.baseline.set(None);
-            self.reason.set(String::new());
-        }
-    }
-    #[must_use]
-    pub fn status(self) -> PermissionEditorStatus {
-        let _ = self.reload_epoch.get();
-        let Some(value) = self.structure.get() else {
-            self.invalidate();
-            return PermissionEditorStatus::Loading;
-        };
-        let status = structure_status(&value);
-        if status != PermissionEditorStatus::Ready {
-            self.invalidate();
-            return status;
-        }
-        let group_id = self.group_id.get();
-        if !value
-            .document
-            .as_ref()
-            .is_some_and(|document| document.groups.iter().any(|group| group.id == group_id))
-        {
-            self.invalidate();
-            return PermissionEditorStatus::Missing(
-                "This group no longer exists. Reload the current group selection.".into(),
-            );
-        }
-        let Some(revision) = value.revision else {
-            return PermissionEditorStatus::Unavailable("Permission revision missing.".into());
-        };
-        if let Some(baseline) = self.baseline.get_untracked() {
-            if baseline.group_id != group_id {
-                self.invalidate();
-                self.baseline
-                    .set(Some(GroupBaseline { revision, group_id }));
-            } else if baseline.revision != revision {
-                return PermissionEditorStatus::Stale;
-            }
-        } else {
-            self.baseline
-                .set(Some(GroupBaseline { revision, group_id }));
-        }
-        if self.on_save.is_none()
-            || !["UpsertPermissionMembership", "RemovePermissionMembership"]
-                .iter()
-                .any(|operation| command_allowed(&value, operation))
-        {
-            PermissionEditorStatus::ReadOnly
-        } else {
-            PermissionEditorStatus::Ready
-        }
-    }
-    #[must_use]
-    pub fn group_name(self) -> Option<String> {
-        if !self.status().is_visible() {
-            return None;
-        }
-        let group_id = self.group_id.get();
-        self.structure
-            .get()
-            .and_then(|value| value.document)
-            .and_then(|document| {
-                document
-                    .groups
-                    .into_iter()
-                    .find(|group| group.id == group_id)
-                    .map(|group| group.name)
-            })
-    }
-    #[must_use]
-    pub fn rows(self) -> Vec<MembershipEditorRow> {
-        if !self.status().is_visible() {
-            return vec![];
-        }
-        let Some(value) = self.structure.get() else {
-            return vec![];
-        };
-        let Some(document) = value.document.as_ref() else {
-            return vec![];
-        };
-        let group_id = self.group_id.get();
-        document
-            .principals
-            .iter()
-            .map(|principal| {
-                let membership = document
-                    .memberships
-                    .iter()
-                    .find(|entry| entry.group_id == group_id && entry.principal_id == principal.id)
-                    .cloned();
-                let operation = if membership.is_some() {
-                    "RemovePermissionMembership"
-                } else {
-                    "UpsertPermissionMembership"
-                };
-                MembershipEditorRow {
-                    principal: principal.clone(),
-                    membership,
-                    editable: self.status().is_editable() && command_allowed(&value, operation),
-                }
-            })
-            .collect()
-    }
-    pub fn reload(self) {
-        self.baseline.set(None);
-        self.reason.set(String::new());
-        self.reload_epoch
-            .update(|epoch| *epoch = epoch.wrapping_add(1));
-        let _ = self.status();
-    }
-    /// # Errors
-    /// Rechecks the selected group, principal, revision, and operation capability.
-    pub fn set_member(
-        self,
-        principal_id: &PermissionPrincipalId,
-        member: bool,
-    ) -> Result<(), PermissionEditError> {
-        let status = self.status();
-        if !status.is_editable() {
-            return Err(PermissionEditError::NotEditable(status));
-        }
-        let reason = audit_reason(
-            self.reason.get_untracked(),
-            if member {
-                "Add group membership"
-            } else {
-                "Remove group membership"
-            },
-        );
-        let row = self
-            .rows()
-            .into_iter()
-            .find(|row| row.principal.id == *principal_id)
-            .ok_or(PermissionEditError::MissingPrincipal)?;
-        if row.membership.is_some() == member {
-            return Ok(());
-        }
-        if !row.editable {
-            return Err(PermissionEditError::NotEditable(
-                PermissionEditorStatus::ReadOnly,
-            ));
-        }
-        let group_id = self.group_id.get_untracked();
-        let membership = row.membership.unwrap_or_else(|| PermissionMembership {
-            id: PermissionMembershipId::from(uuid::Uuid::new_v4().to_string()),
-            authority_id: row.principal.authority_id.clone(),
-            principal_id: row.principal.id,
-            group_id,
-        });
-        if let (Some(baseline), Some(callback)) = (self.baseline.get_untracked(), self.on_save) {
-            callback.run(MembershipEdit {
-                expected_revision: baseline.revision,
-                membership,
-                member,
                 reason,
             });
         }

@@ -435,26 +435,16 @@ impl Drop for Served {
     }
 }
 
-/// A myko server whose MCP endpoint uses the deprecated
-/// [`MykoAuthProvider::with_mcp_oauth`] with `resource`, built for the
-/// server's origin and `fake`'s issuer.
+/// A myko server configured with [`MykoAuthProvider::with_oauth`] for its
+/// origin, after `resource` adjusts that origin's resource. Connections are
+/// routed directly, without a server builder, so the MCP resource comes from
+/// `with_oauth`'s own default derivation.
 async fn serve_myko(
     fake: &FakeAs,
     resource: impl FnOnce(OAuthResource) -> Result<OAuthResource, AuthError>,
 ) -> TestResult<Served> {
-    #[allow(deprecated)]
     serve_with(fake, |provider, origin| {
-        Ok(provider.with_mcp_oauth(resource(origin)?))
-    })
-    .await
-}
-
-/// A myko server configured the preferred way: [`MykoAuthProvider::with_oauth`]
-/// for its origin. Connections are routed directly, without a server builder,
-/// so the MCP resource comes from `with_oauth`'s own default derivation.
-async fn serve_myko_with_oauth(fake: &FakeAs) -> TestResult<Served> {
-    serve_with(fake, |provider, origin| {
-        Ok(provider.with_oauth(origin.with_scopes(vec![SCOPE.into()])?))
+        Ok(provider.with_oauth(resource(origin)?))
     })
     .await
 }
@@ -594,7 +584,7 @@ fn assert_resource_bound_sign_in(run: &Run) {
     assert_eq!(
         run.challenge,
         format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"{SCOPE}\"",
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/myko/mcp\", scope=\"{SCOPE}\"",
             run.origin
         )
     );
@@ -605,7 +595,7 @@ fn assert_resource_bound_sign_in(run: &Run) {
     for request in authorize.iter().chain(&token) {
         assert_eq!(
             request.get("resource"),
-            Some(&run.origin),
+            Some(&format!("{}/myko/mcp", run.origin)),
             "RFC 8707 resource"
         );
     }
@@ -675,7 +665,7 @@ async fn rmcp_steps_up_when_its_token_lacks_a_required_scope() -> TestResult {
         Some(
             format!(
                 "Bearer error=\"insufficient_scope\", scope=\"{SCOPE}\", \
-                 resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+                 resource_metadata=\"{}/.well-known/oauth-protected-resource/myko/mcp\"",
                 served.origin
             )
             .as_str()
@@ -755,7 +745,7 @@ async fn unauthenticated_mcp_responses_carry_the_configured_hint() -> TestResult
     assert_eq!(
         header("www-authenticate"),
         Some(format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/myko/mcp\"",
             served.origin
         ))
     );
@@ -801,7 +791,7 @@ async fn metadata(url: &str) -> TestResult<Value> {
 #[tokio::test]
 async fn with_oauth_makes_the_mcp_endpoint_its_own_protected_resource() -> TestResult {
     let fake = FakeAs::start(Registration::Dynamic).await?;
-    let served = serve_myko_with_oauth(&fake).await?;
+    let served = serve_myko(&fake, |resource| resource.with_scopes(vec![SCOPE.into()])).await?;
     let api = served.origin.clone();
     let mcp = format!("{api}/myko/mcp");
 

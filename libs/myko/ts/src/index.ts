@@ -5,7 +5,12 @@
  * plus Rust-generated type bindings.
  */
 
-import type { ID, ItemStub, LogLevel, MEvent, WrappedItem } from './generated'
+import type {
+  EventContainer,
+  ItemStub,
+  LogLevel,
+  WrappedItem,
+} from './generated'
 
 // Re-export all Rust-generated types from ./generated
 // This includes the ID type alias (ID = string)
@@ -83,12 +88,6 @@ export const LOG_RANK = [
   'VERBOSE',
 ] as const
 
-/**
- * GetEventLog is now ServerEventLog in the Rust system.
- * @deprecated Use ServerEventLog from ./generated instead
- */
-// Note: ServerEventLog is re-exported from ./generated via export * above
-
 // Export the client
 export {
   type ClientStats,
@@ -120,15 +119,6 @@ export {
 // ─────────────────────────────────────────────────────────────────────────────
 // Legacy stubs (not yet in Rust)
 // ─────────────────────────────────────────────────────────────────────────────
-
-/**
- * Container for an event with associated metadata.
- * @deprecated Will be generated from Rust
- */
-export type EventContainer = {
-  id: ID
-  event: MEvent
-}
 
 /**
  * Query that returns events for a specific entity.

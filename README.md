@@ -233,7 +233,7 @@ Myko 6.12 adds app-owned authentication and local operation authorization:
 | Package                   | Responsibility                                                           |
 | ------------------------- | ------------------------------------------------------------------------ |
 | `myko-auth`               | Authenticator/authorizer contracts, sessions, operation scopes           |
-| `myko-auth0`              | Auth0 authentication and machine credential support                      |
+| `myko-auth0`              | Auth0 hosted login                                                       |
 | `myko-permissions`        | Persisted principals, groups, roles, grants and protected administration |
 | `myko-permissions-leptos` | Leptos permission administration UI                                      |
 

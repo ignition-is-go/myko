@@ -44,9 +44,7 @@ Set `permissions.selected_principal` to a selected ID from the discovered
 permission document to request its local access explanation.
 
 For each discovered role, render a `RoleEditor` with `structure`, `role`, and
-`on_save=permissions.save_role`. Render `GroupMembershipEditor` with `structure`,
-a discovered `group_id`, and `on_save=permissions.save_membership`. Omit `on_save`
-for read-only editors. Display `permissions.mutation` alongside those controls to
+`on_save=permissions.save_role`. Omit `on_save` for read-only editors. Display `permissions.mutation` alongside those controls to
 show pending, saved, error, and uncertain outcomes.
 
 The native server links `myko-permissions` with its `server` feature and attaches
@@ -66,8 +64,7 @@ insert elements, require CSS classes, or choose your app's controls.
 groups the server's access explanations into the same layout. A missing cell means
 the server did not describe that action. It does not mean Deny or Inherit.
 
-Use `use_role_editor` and `use_group_membership_editor` to keep the default editing
-behavior while rendering your own forms. For example, connect a headless role
+Use `use_role_editor` to keep the default editing behavior while rendering your own forms. For example, connect a headless role
 editor to the existing mutation callback.
 
 ```rust,ignore
@@ -113,12 +110,12 @@ without inventing additional action columns.
 Use the headless administration helpers for application-styled lists and pickers:
 
 - `use_permission_users` searches human users by name or role;
-  `use_permission_roles` and `use_permission_groups` list roles and groups alphabetically.
-- `use_grantee_roles` returns direct and inherited assignments for a user or group,
-  including provenance, active state, and an optional removable direct binding ID.
+  `use_permission_roles` lists roles alphabetically.
+- `use_grantee_roles` returns the roles bound to a user, with their active state
+  and the binding ID that removes each one. Roles bound to a stored group are not
+  listed, because [groups grant nothing](permissions.md#administer-permissions).
 - `use_assignable_roles`, `use_role_users`, and `use_assignable_users` drive role
-  and user pickers. Inherited roles may also be assigned directly. Removing a
-  direct binding does not remove a group-inherited assignment.
+  and user pickers.
 - `use_permission_reference` supplies entity and operation metadata for searchable
   scope browsers. `permission_explanation_text` formats server-computed decisions.
 - `use_role_rule_values` indexes draft rules once; `use_role_permission_rows`
@@ -139,8 +136,8 @@ apply.run(vec![assign_role(role_id, grantee.get_untracked())]);
 apply.run(vec![PermissionChange::DeleteRoleBinding(binding_id)]);
 ```
 
-`create_role(name)` and `create_group(name)` construct enabled records without
-additional grants; submit them through the same action. These helpers provide no
+`create_role(name)` constructs an enabled role with no grants; submit it through
+the same action. These helpers provide no
 local authorization bypass. The server validates each change and its references.
 
 `use_permission_list_search(rows, search, text)` adds trimmed, case-insensitive
@@ -191,12 +188,12 @@ the operation. Row-level policies remain outside this operation-permission model
 
 ## Edit permissions
 
-Role rules have three settings. **Allow** grants the scope, **Deny** rejects it,
-and **Inherit** removes that role's explicit rule. Other roles and overrides still
-participate in the effective result.
+Role rules have two settings. **Allow** grants the scope, and **Inherit** removes
+that role's explicit rule. Other roles and overrides still participate in the
+effective result. A stored **Deny** rule has no effect; `RoleEditor` shows it as
+"Deny (no effect)" so that you can replace it.
 
-Membership edits change which groups contribute rules to a principal. Both role
-and membership edits use the existing protected administration commands with an
+Role edits use the existing protected administration commands with an
 expected policy revision and an automatically supplied audit description. Users
 do not need to explain each edit. The server rechecks authorization,
 references, and the last effective administrator before committing.

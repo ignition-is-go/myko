@@ -1,4 +1,4 @@
-use myko_permissions::{PermissionEffect, PermissionMembership, PermissionRole, PermissionRule};
+use myko_permissions::{PermissionEffect, PermissionRole, PermissionRule};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoleRuleChoice {
@@ -23,6 +23,7 @@ pub fn set_role_rule(role: &mut PermissionRole, scope: &str, choice: RoleRuleCho
     let effect = match choice {
         RoleRuleChoice::Inherit => return,
         RoleRuleChoice::Allow => PermissionEffect::Allow,
+        #[allow(deprecated, reason = "a stored rule can still hold it")]
         RoleRuleChoice::Deny => PermissionEffect::Deny,
     };
     role.rules.push(PermissionRule {
@@ -39,13 +40,6 @@ pub struct RoleEdit {
     pub role: PermissionRole,
     pub reason: String,
 }
-#[derive(Clone, Debug)]
-pub struct MembershipEdit {
-    pub expected_revision: u64,
-    pub membership: PermissionMembership,
-    pub member: bool,
-    pub reason: String,
-}
 
 #[cfg(test)]
 mod tests {
@@ -55,6 +49,7 @@ mod tests {
     };
 
     #[test]
+    #[allow(deprecated, reason = "a stored rule can still hold Deny")]
     fn inherit_removes_only_the_selected_rule() {
         let mut role = PermissionRole {
             id: PermissionRoleId::from("role"),

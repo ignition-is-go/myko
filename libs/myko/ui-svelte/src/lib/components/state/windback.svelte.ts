@@ -16,9 +16,14 @@ export class WindbackState {
 	#localWindbackTime: DateTime | undefined = $state();
 
 	constructor() {
-		client.watchReport(new WindbackStatus({})).subscribe((result: WindbackStatusOutput) => {
-			this.#liveWindbackTime = result.windback ?? null;
-			this.#localWindbackTime = result.windback ? DateTime.fromISO(result.windback) : undefined;
+		$effect.root(() => {
+			const status = client.liveReport(() => new WindbackStatus({}));
+			$effect(() => {
+				const result: WindbackStatusOutput | undefined = status.value;
+				if (!result) return;
+				this.#liveWindbackTime = result.windback ?? null;
+				this.#localWindbackTime = result.windback ? DateTime.fromISO(result.windback) : undefined;
+			});
 		});
 	}
 

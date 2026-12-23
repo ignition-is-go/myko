@@ -19,16 +19,19 @@
 
 	let { server, isClientServer = false }: Props = $props();
 
-	let alive = $derived(
+	let clientPing = $derived(
 		isClientServer
 			? (interval(500).pipe(switchMap(() => client.ping().catch((e) => false))) as Observable<
 					number | false
 				>)
-			: client.watchReport(new PeerAlive({ peerId: server.id }))
+			: undefined
+	);
+	const peerAlive = client.liveReport(() =>
+		isClientServer ? null : new PeerAlive({ peerId: server.id })
 	);
 
 	let ping = $derived.by(() => {
-		const value = $alive;
+		const value = isClientServer ? $clientPing : peerAlive.value;
 		if (value === undefined) return 'Connecting';
 		if (value === false) return 'Dead';
 		if (!Number.isFinite(value) || value < 0) return 'Unknown';
@@ -45,7 +48,7 @@
 		clearInterval(startedInterbal);
 	});
 
-	const currentLogLevel = $derived(client.watchReport(new ServerLogLevel({ serverId: server.id })));
+	const currentLogLevel = client.liveReport(() => new ServerLogLevel({ serverId: server.id }));
 </script>
 
 <div class="server flex gap-5">
@@ -69,7 +72,7 @@
 			}}
 		>
 			{#each LOG_RANK as rank}
-				<option selected={rank === $currentLogLevel} value={rank}>{rank}</option>
+				<option selected={rank === currentLogLevel.value} value={rank}>{rank}</option>
 			{/each}
 		</select>
 	</div>

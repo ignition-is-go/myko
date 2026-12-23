@@ -124,15 +124,13 @@ async fn fixture_with(
     let runtime = server.clone();
     let mut provider = configure(MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy)))?;
     if oauth {
-        #[allow(deprecated)]
-        let legacy = provider.with_mcp_oauth(
+        provider = provider.with_oauth(
             myko_auth::OAuthResource::new(
-                format!("http://{addr}/myko/mcp"),
+                format!("http://{addr}"),
                 vec!["https://login.example/".into()],
             )?
             .with_scopes(vec!["mcp:use".into()])?,
         );
-        provider = legacy;
     }
     let provider = Arc::new(provider);
     let task = tokio::spawn(async move {
@@ -209,9 +207,12 @@ async fn oauth_mcp_static_discovery_is_public_while_tool_calls_require_login() -
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert_eq!(response.headers().get("www-authenticate").and_then(|v| v.to_str().ok()),
         Some(format!("Bearer resource_metadata=\"http://{}/.well-known/oauth-protected-resource/myko/mcp\", scope=\"mcp:use\"",f.addr).as_str()));
-    for path in [
-        "/.well-known/oauth-protected-resource",
-        "/.well-known/oauth-protected-resource/myko/mcp",
+    for (path, resource) in [
+        ("/.well-known/oauth-protected-resource", ""),
+        (
+            "/.well-known/oauth-protected-resource/myko/mcp",
+            "/myko/mcp",
+        ),
     ] {
         let response = client
             .get(format!("http://{}{path}", f.addr))
@@ -221,7 +222,7 @@ async fn oauth_mcp_static_discovery_is_public_while_tool_calls_require_login() -
         let metadata: Value = response.json().await?;
         assert_eq!(
             metadata.get("resource"),
-            Some(&json!(format!("http://{}/myko/mcp", f.addr)))
+            Some(&json!(format!("http://{}{resource}", f.addr)))
         );
         assert_eq!(
             metadata.get("authorization_servers"),
@@ -306,6 +307,32 @@ async fn a_public_document_at_the_configured_mcp_path_stops_the_server_starting(
         .err()
         .ok_or("the server started")?;
     assert!(error.to_string().contains("/myko/tools"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oauth_api_url_that_is_the_mcp_endpoint_stops_the_server_starting() -> TestResult {
+    for (api, mcp_path) in [
+        ("https://api.example/myko/mcp", "/myko/mcp"),
+        ("https://api.example/myko/mcp/", "/myko/mcp"),
+        ("https://api.example/tools", "/tools"),
+    ] {
+        let api = myko_auth::OAuthResource::new(api, vec!["https://login.example/".into()])?;
+        let provider = MykoAuthProvider::new(Arc::new(Reject), Arc::new(Policy)).with_oauth(api);
+        let error = timeout(
+            Duration::from_secs(5),
+            MykoServer::builder()
+                .with_mcp_path(mcp_path)
+                .with_bind_addr("127.0.0.1:0".parse()?)
+                .with_auth_provider(Arc::new(provider))
+                .build()
+                .run_ws_loop(),
+        )
+        .await?
+        .err()
+        .ok_or("the server started")?;
+        assert!(error.to_string().contains("public URL"), "{error}");
+    }
     Ok(())
 }
 

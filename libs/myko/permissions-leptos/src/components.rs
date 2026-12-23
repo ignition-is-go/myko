@@ -1,16 +1,16 @@
 use leptos::prelude::*;
 use myko_permissions::{
-    PERMISSION_STRUCTURE_VERSION, PermissionGroupId, PermissionInspectionStatus,
-    PermissionPrincipalInspection, PermissionRole, PermissionRuleSource, PermissionStructure,
+    PERMISSION_STRUCTURE_VERSION, PermissionInspectionStatus, PermissionPrincipalInspection,
+    PermissionRole, PermissionRuleSource, PermissionStructure,
 };
 
 use crate::controllers::structure_status;
 use crate::{
-    MembershipEdit, PermissionEditorStatus, RoleEdit, RoleEditorController, RoleRuleChoice,
-    inspection_matrix, permission_matrix, permission_tree, use_group_membership_editor,
-    use_role_editor,
+    PermissionEditorStatus, RoleEdit, RoleEditorController, RoleRuleChoice, inspection_matrix,
+    permission_matrix, permission_tree, use_role_editor,
 };
 
+#[allow(deprecated, reason = "shows stored groups and memberships")]
 #[component]
 pub fn PermissionExplorer(structure: Signal<Option<PermissionStructure>>) -> impl IntoView {
     move || {
@@ -118,35 +118,6 @@ fn RoleRuleCell(editor: RoleEditorController, scope: Option<String>) -> impl Int
             </select>
         }.into_any()
     })
-}
-
-#[deprecated(note = "groups grant nothing; assign roles to users or use email role rules")]
-#[component]
-pub fn GroupMembershipEditor(
-    structure: Signal<Option<PermissionStructure>>,
-    group_id: PermissionGroupId,
-    #[prop(optional)] on_save: Option<Callback<MembershipEdit>>,
-) -> impl IntoView {
-    let editor = use_group_membership_editor(structure, Signal::stored(group_id), on_save);
-    move || {
-        let status = editor.status();
-        if !status.is_visible() {
-            return view! { <p role="status">{status.message()}</p> }.into_any();
-        }
-        view! {
-            <section class="myko-membership-editor"><h2>{editor.group_name().map_or_else(String::new, |name| format!("Group: {name}"))}</h2>
-                <ul>{editor.rows().into_iter().map(|row| {
-                    let is_member = row.membership.is_some();
-                    let principal_id = row.principal.id.clone();
-                    view! { <li>{row.principal.name}<button type="button" aria-label=format!("{} {}", if is_member { "Remove" } else { "Add" }, row.principal.subject)
-                        disabled=move || !row.editable || !editor.status().is_editable()
-                        on:click=move |_| { let _ = editor.set_member(&principal_id, !is_member); }>{if is_member { "Remove member" } else { "Add member" }}</button></li> }
-                }).collect_view()}</ul>
-                <button type="button" on:click=move |_| editor.reload()>"Reload membership draft"</button>
-                <p role="status">{move || editor.status().message()}</p>
-            </section>
-        }.into_any()
-    }
 }
 
 #[component]

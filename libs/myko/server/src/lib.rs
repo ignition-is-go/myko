@@ -1189,6 +1189,18 @@ impl MykoServer {
                     ),
                 ));
             }
+            if let (Some(api), Some(mcp)) = (provider.api_oauth(), provider.mcp_oauth())
+                && api.resource().trim_end_matches('/') == mcp.resource().trim_end_matches('/')
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "with_oauth was given the MCP endpoint's URL {:?}; give it the server's \
+                         public URL, from which it derives the MCP endpoint's",
+                        api.resource()
+                    ),
+                ));
+            }
             let prefix = self.websocket_path.trim_end_matches('/');
             for name in provider.public_document_paths() {
                 let path = format!("{prefix}/{name}");

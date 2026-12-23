@@ -5075,7 +5075,6 @@ dependencies = [
 name = "myko-auth0"
 version = "8.0.0"
 dependencies = [
- "futures",
  "jsonwebtoken",
  "myko-auth",
  "myko-auth-client",
@@ -5084,7 +5083,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "url",
 ]
 
 [[package]]

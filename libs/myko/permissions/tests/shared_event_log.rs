@@ -365,3 +365,103 @@ async fn a_log_that_already_holds_duplicate_principals_recovers() -> TestResult 
     }
     Ok(())
 }
+
+/// Groups, memberships and `Deny` rules grant nothing, but logs written while
+/// they were offered still hold them. A host restarted from such a log must
+/// load the policy whole: a role that also carries a `Deny` rule keeps its
+/// allows, and the retired records stay in the document.
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_log_holding_groups_memberships_and_deny_rules_still_loads() -> TestResult {
+    use myko_permissions::{
+        PermissionEffect, PermissionGrantee, PermissionGroup, PermissionMembership,
+        PermissionOverride, PermissionRole, PermissionRoleBinding, PermissionRule,
+    };
+
+    let log = Arc::new(Log::default());
+    let (a, b) = initialized_pair(&log)?;
+    a.sign_in("ada").await?;
+    let ada = one_principal(&[&a], "ada")?;
+    let authority = || PermissionAuthorityId::from(AUTHORITY_ID);
+    let project = support::project::SharedProject::ENTITY_NAME_STATIC;
+    let deny = |scope: &str| PermissionRule {
+        scope: scope.into(),
+        effect: PermissionEffect::Deny,
+    };
+    a.administer(
+        OWNER,
+        vec![
+            PermissionChange::UpsertRole(PermissionRole {
+                id: "viewer".into(),
+                authority_id: authority(),
+                name: "viewer".into(),
+                enabled: true,
+                rules: vec![
+                    PermissionRule {
+                        scope: format!("{project}:read"),
+                        effect: PermissionEffect::Allow,
+                    },
+                    deny(&format!("{project}:write")),
+                ],
+            }),
+            PermissionChange::UpsertRoleBinding(PermissionRoleBinding {
+                id: "viewer-ada".into(),
+                authority_id: authority(),
+                role_id: "viewer".into(),
+                grantee: PermissionGrantee::Principal(ada.clone()),
+            }),
+            PermissionChange::UpsertGroup(PermissionGroup {
+                id: "operators".into(),
+                authority_id: authority(),
+                name: "operators".into(),
+                enabled: true,
+            }),
+            PermissionChange::UpsertMembership(PermissionMembership {
+                id: "operators-ada".into(),
+                authority_id: authority(),
+                principal_id: ada,
+                group_id: "operators".into(),
+            }),
+            PermissionChange::UpsertRoleBinding(PermissionRoleBinding {
+                id: "viewer-operators".into(),
+                authority_id: authority(),
+                role_id: "viewer".into(),
+                grantee: PermissionGrantee::Group("operators".into()),
+            }),
+            PermissionChange::UpsertOverride(PermissionOverride {
+                id: "operators-deny".into(),
+                authority_id: authority(),
+                grantee: PermissionGrantee::Group("operators".into()),
+                rule: deny(&format!("{project}:read")),
+            }),
+        ],
+    )?;
+    assert!(a.reads("ada", "launch"));
+    let revision = a.revision()?;
+    drop((a, b));
+
+    let restarted = Tailing::restart(&log, 2)?;
+    assert_eq!(restarted.revision()?, revision, "the policy loads whole");
+    let document = restarted
+        .permissions
+        .snapshot()?
+        .ok_or("no policy")?
+        .document
+        .clone();
+    assert_eq!(document.groups.len(), 1);
+    assert_eq!(document.memberships.len(), 1);
+    assert_eq!(
+        document
+            .roles
+            .iter()
+            .find(|role| role.id.as_ref() == "viewer")
+            .map(|role| role.rules.len()),
+        Some(2),
+        "the role keeps its allow beside the retired deny"
+    );
+    assert!(
+        restarted.reads("ada", "launch"),
+        "allows still apply; deny rules and group overrides have no effect"
+    );
+    owner_administers(&[&restarted], || Ok(()))
+}

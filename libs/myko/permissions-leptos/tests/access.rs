@@ -189,7 +189,6 @@ fn connection() -> PermissionConnection {
         inspection: Signal::stored(None),
         mutation: RwSignal::new(PermissionMutationState::Idle),
         save_role: Callback::new(|_| {}),
-        save_membership: Callback::new(|_| {}),
     }
 }
 

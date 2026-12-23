@@ -4,13 +4,13 @@
 	import { fromISOMemo, FULL_DATE_FORMAT } from '../state/viewstate.svelte.js';
 
 	const { tx }: { tx: ID } = $props();
-	const events = client.watchReport(new EventsForTransaction({ transactionId: tx }));
+	const events = client.liveReport(() => new EventsForTransaction({ transactionId: tx }));
 </script>
 
-{#if $events && 'Err' in $events}
-	<p role="alert">{$events.Err}</p>
-{:else if $events && 'Ok' in $events}
-	{#each $events.Ok as event (event)}
+{#if events.value && 'Err' in events.value}
+	<p role="alert">{events.value.Err}</p>
+{:else if events.value && 'Ok' in events.value}
+	{#each events.value.Ok as event (event)}
 		<div class="div">
 			<p>{event.itemType}</p>
 			<p>{event.changeType}</p>

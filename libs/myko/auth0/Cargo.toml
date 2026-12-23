@@ -2,7 +2,7 @@
 name = "myko-auth0"
 version = "8.0.0"
 edition = "2024"
-description = "Auth0 authentication and machine credentials for Myko"
+description = "Auth0 hosted login for Myko"
 license = "AGPL-3.0-or-later"
 
 [lints]
@@ -15,20 +15,14 @@ tasks = ["check", "build", "test", "lint", "publish"]
 myko-auth.workspace = true
 myko-auth-client.workspace = true
 myko-auth-jwt.workspace = true
-futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [dev-dependencies]
 jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto", "use_pem"] }
 tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
-url = "2"
 
 [features]
 default = []
-# Deprecated: kept because 7.1 declared it. It gates nothing;
-# `Auth0ClientCredentials` is always available.
-client-credentials = []
-ci = ["client-credentials"]
+ci = []
