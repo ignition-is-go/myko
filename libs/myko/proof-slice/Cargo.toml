@@ -1,0 +1,24 @@
+[package]
+name = "myko-proof-slice"
+version = "8.1.0"
+edition = "2024"
+description = "The proof slice: the failure cases that gate the Myko entry format, on nodes with separate journals in one process"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "test", "lint"]
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+myko-entry.workspace = true
+myko-journal.workspace = true
+myko-node.workspace = true
+thiserror = "2"
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

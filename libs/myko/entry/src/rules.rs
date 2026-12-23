@@ -1,0 +1,836 @@
+//! One test for each rule of the signed format that a reader or a check
+//! enforces. Each test fails when its rule is broken. The proof slice's
+//! README lists them with the rule each one holds.
+//!
+//! Bad bytes are made the way an attacker makes them: a valid value is
+//! encoded, and its bytes are edited.
+
+#![allow(clippy::panic_in_result_fn)]
+
+use std::error::Error;
+
+use crate::{
+    bytes::{Malformed, Writer},
+    content::{
+        ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, Group,
+        Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+    },
+    hash::Digest,
+    header::{ChainHead, Link, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
+    id::{ChainId, EntryId, NodeId, PrincipalId, Root, ThingId},
+    key::{Keypair, PublicKey, Signature, Signer as _},
+    strict::{
+        Ballot, Cast, Decision, InvalidList, ListChangeRefused, ListProposal, ListVersion,
+        MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote,
+    },
+    subject::{Payload, Subject, TypeName},
+};
+
+type Outcome = Result<(), Box<dyn Error>>;
+
+const VOTER: Roles = Roles {
+    signs: Signs::Votes,
+    hosts_proof_page: false,
+};
+
+const RECEIPTS_ONLY: Roles = Roles {
+    signs: Signs::Receipts,
+    hosts_proof_page: false,
+};
+
+fn key(seed: u8) -> Keypair {
+    Keypair::from_seed(&[seed; 32])
+}
+
+fn node(seed: u8) -> NodeId {
+    NodeId::of_first_key(&key(seed).public())
+}
+
+fn member(seed: u8, roles: Roles) -> Member {
+    Member {
+        node: node(seed),
+        key: key(seed).public(),
+        roles,
+    }
+}
+
+fn voters(seeds: &[u8]) -> Result<NodeList, InvalidList> {
+    NodeList::new(seeds.iter().map(|seed| member(*seed, VOTER)).collect())
+}
+
+/// `bytes` with every place that holds `from` changed to `to`.
+fn replace(bytes: &[u8], from: &[u8], to: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    let mut found = false;
+    while let Some(at) = rest.windows(from.len()).position(|window| window == from) {
+        let (before, after) = rest.split_at(at);
+        out.extend_from_slice(before);
+        out.extend_from_slice(to);
+        rest = after
+            .get(from.len()..)
+            .ok_or("the match runs past the end")?;
+        found = true;
+    }
+    out.extend_from_slice(rest);
+    if found {
+        Ok(out)
+    } else {
+        Err("the bytes do not hold the value to replace".into())
+    }
+}
+
+/// The bytes a writer appends for `write`, without a kind.
+fn raw(write: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    let mut writer = Writer::new("");
+    write(&mut writer);
+    writer.finish().split_off(8)
+}
+
+fn digest(text: &str) -> Digest {
+    Digest::of("rules-test", text.as_bytes())
+}
+
+/// Content as its bytes are after `edit`, opened.
+fn open_edited(
+    content: &Content,
+    edit: impl FnOnce(&[u8]) -> Result<Vec<u8>, Box<dyn Error>>,
+) -> Result<Result<Opened, Malformed>, Box<dyn Error>> {
+    let sealed = Sealed::seal(content, Salt([0; 32]));
+    assert!(sealed.open().is_ok(), "the unedited content does not open");
+    Ok(Sealed {
+        salt: sealed.salt,
+        bytes: edit(&sealed.bytes)?.into(),
+    }
+    .open())
+}
+
+fn change(edit: Edit, authority: Authority) -> Content {
+    Content::Change(Box::new(Change {
+        writer: node(1),
+        made_for: PrincipalId(digest("owner")),
+        by: ActsBy::Designation(ListVersion::FIRST),
+        group: Group([0xab; 16]),
+        ty: TypeName::new("rules-test", "Note", 1),
+        subject: Subject::Entity("note".into()),
+        edit,
+        authority,
+        fresh_proof: None,
+        time: WallTime(0),
+    }))
+}
+
+fn field(name: &str, seen: Seen) -> FieldEdit {
+    FieldEdit {
+        field: name.into(),
+        value: Some(Payload::new(b"value".as_slice())),
+        seen,
+    }
+}
+
+fn fields(edits: Vec<FieldEdit>) -> Result<Edit, Box<dyn Error>> {
+    Ok(Edit::Fields(
+        FieldEdits::new(edits).ok_or("the fields are not distinct")?,
+    ))
+}
+
+fn founding(nodes: NodeList, recovery: Vec<PublicKey>) -> Content {
+    Content::FoundPrincipal(FoundPrincipal {
+        nodes,
+        recovery,
+        undo_window: Millis(0),
+    })
+}
+
+fn header(place: Place) -> Result<Vec<u8>, Box<dyn Error>> {
+    Ok(crate::Unsigned::new(
+        RuleSet::CURRENT,
+        Starts(1),
+        place,
+        &founding(voters(&[1])?, Vec::new()),
+        Salt([0; 32]),
+    )
+    .signing_bytes()
+    .to_vec())
+}
+
+fn read_header(bytes: Vec<u8>) -> Result<SignedHeader, Malformed> {
+    SignedHeader::new(bytes, Signature::Ed25519([0; 64]))
+}
+
+fn first() -> Place {
+    Place::First {
+        key: key(1).public(),
+        opens: Opens::Founding(RootKind::Principal),
+    }
+}
+
+// Where fields sit in a header: the kind text `myko/entry/1` is an 8-byte
+// length and 12 bytes, then the format, the rule set and the start count at
+// 4 bytes each, then the place tag.
+const FORMAT_AT: usize = 20;
+const RULES_AT: usize = 24;
+const PLACE_AT: usize = 32;
+
+fn set_u32(mut bytes: Vec<u8>, at: usize, value: u32) -> Result<Vec<u8>, Box<dyn Error>> {
+    bytes
+        .get_mut(at..at.saturating_add(4))
+        .ok_or("the header is short")?
+        .copy_from_slice(&value.to_be_bytes());
+    Ok(bytes)
+}
+
+#[test]
+fn an_unknown_entry_format_is_refused() -> Outcome {
+    assert!(read_header(header(first())?).is_ok());
+    let bytes = set_u32(header(first())?, FORMAT_AT, 2)?;
+    assert_eq!(read_header(bytes), Err(Malformed::UnknownFormat(2)));
+    Ok(())
+}
+
+#[test]
+fn rule_sets_start_at_1() -> Outcome {
+    let bytes = set_u32(header(first())?, RULES_AT, 0)?;
+    assert!(matches!(read_header(bytes), Err(Malformed::Invalid(_))));
+    Ok(())
+}
+
+#[test]
+fn a_linked_entry_is_numbered_2_or_more() -> Outcome {
+    let head = ChainHead {
+        chain: ChainId(digest("chain")),
+        number: Sequence::FIRST,
+        entry: EntryId(digest("entry")),
+    };
+    let link = Link::after(&head).ok_or("the chain has a second number")?;
+    let bytes = header(Place::Next(link))?;
+    assert!(read_header(bytes.clone()).is_ok());
+    let two = raw(|writer| {
+        writer.text(&head.chain.to_string()).u64(2);
+    });
+    for number in [0, 1] {
+        let edited = replace(
+            &bytes,
+            &two,
+            &raw(|writer| {
+                writer.text(&head.chain.to_string()).u64(number);
+            }),
+        )?;
+        assert!(matches!(read_header(edited), Err(Malformed::Invalid(_))));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_place_is_refused() -> Outcome {
+    let mut bytes = header(first())?;
+    *bytes.get_mut(PLACE_AT).ok_or("the header is short")? = 4;
+    assert!(matches!(
+        read_header(bytes),
+        Err(Malformed::UnknownTag { what: "place", .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_salt_is_32_bytes() -> Outcome {
+    let mut writer = Writer::new("salt-test");
+    writer.bytes(&[0; 31]).bytes(b"content");
+    let bytes = writer.finish();
+    let mut reader = crate::bytes::Reader::new(&bytes, "salt-test")?;
+    assert_eq!(
+        Sealed::read(&mut reader),
+        Err(Malformed::Invalid("a salt is 32 bytes"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_group_is_16_bytes() -> Outcome {
+    let content = change(
+        fields(vec![field("field-one", Seen::default())])?,
+        Authority::Relaxed,
+    );
+    let opened = open_edited(&content, |bytes| {
+        replace(
+            bytes,
+            &raw(|writer| {
+                writer.bytes(&[0xab; 16]);
+            }),
+            &raw(|writer| {
+                writer.bytes(&[0xab; 15]);
+            }),
+        )
+    })?;
+    assert_eq!(opened, Err(Malformed::Invalid("a group is 16 bytes")));
+    Ok(())
+}
+
+#[test]
+fn a_node_list_is_read_in_node_order() -> Outcome {
+    let (one, two) = (member(1, VOTER), member(2, VOTER));
+    let content = founding(voters(&[1, 2])?, Vec::new());
+    // Swapping the node ids leaves each key and role in place, so the
+    // members are distinct and out of order.
+    let opened = open_edited(&content, |bytes| {
+        let placeholder = NodeId(digest("placeholder")).to_string();
+        let bytes = replace(
+            bytes,
+            one.node.to_string().as_bytes(),
+            placeholder.as_bytes(),
+        )?;
+        let bytes = replace(
+            &bytes,
+            two.node.to_string().as_bytes(),
+            one.node.to_string().as_bytes(),
+        )?;
+        replace(
+            &bytes,
+            placeholder.as_bytes(),
+            two.node.to_string().as_bytes(),
+        )
+    })?;
+    assert!(matches!(opened, Err(Malformed::Invalid(_))));
+    Ok(())
+}
+
+#[test]
+fn a_node_list_names_each_node_and_each_key_once_and_has_a_voter() {
+    let mut twice = member(2, VOTER);
+    twice.node = node(1);
+    assert_eq!(
+        NodeList::new(vec![member(1, VOTER), twice]),
+        Err(InvalidList::RepeatedNode)
+    );
+    let mut shared = member(2, VOTER);
+    shared.key = key(1).public();
+    assert_eq!(
+        NodeList::new(vec![member(1, VOTER), shared]),
+        Err(InvalidList::RepeatedKey)
+    );
+    assert_eq!(
+        NodeList::new(vec![member(1, RECEIPTS_ONLY), member(2, Roles::default())]),
+        Err(InvalidList::NoVoter)
+    );
+}
+
+#[test]
+fn a_recovery_key_is_named_once() -> Outcome {
+    let nodes = voters(&[1])?;
+    let ranked = founding(nodes.clone(), vec![key(3).public(), key(2).public()]);
+    assert!(Sealed::seal(&ranked, Salt([0; 32])).open().is_ok());
+    let repeated = founding(
+        nodes,
+        vec![key(2).public(), key(3).public(), key(2).public()],
+    );
+    assert!(matches!(
+        Sealed::seal(&repeated, Salt([0; 32])).open(),
+        Err(Malformed::Invalid(_))
+    ));
+    Ok(())
+}
+
+// Each set in the signed bytes is read only in ascending order with no
+// member twice. Each test names two members, then names the first twice.
+
+#[test]
+fn entries_seen_are_named_once_in_order() -> Outcome {
+    let (one, two) = (EntryId(digest("one")), EntryId(digest("two")));
+    let seen = change(
+        fields(vec![field("field-one", Seen::new(vec![one, two]))])?,
+        Authority::Relaxed,
+    );
+    let opened = open_edited(&seen, |bytes| {
+        replace(
+            bytes,
+            two.to_string().as_bytes(),
+            one.to_string().as_bytes(),
+        )
+    })?;
+    assert!(matches!(
+        opened,
+        Err(Malformed::Invalid("entries seen are ordered by id"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn fields_are_named_once_in_order() -> Outcome {
+    let named = change(
+        fields(vec![
+            field("field-one", Seen::default()),
+            field("field-two", Seen::default()),
+        ])?,
+        Authority::Relaxed,
+    );
+    let opened = open_edited(&named, |bytes| replace(bytes, b"field-two", b"field-one"))?;
+    assert!(matches!(
+        opened,
+        Err(Malformed::Invalid("fields are ordered"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn votes_are_named_once_in_voter_order() -> Outcome {
+    let ballot = Ballot {
+        owner: PrincipalId(digest("owner")),
+        root: Root::Thing(ThingId(digest("thing"))),
+        ty: TypeName::new("rules-test", "Note", 1),
+        subject: Subject::Entity("note".into()),
+        record: RecordVersion(1),
+        list: ListVersion::FIRST,
+        change: digest("change"),
+    };
+    let votes = vec![ballot.vote(node(1), &key(1)), ballot.vote(node(2), &key(2))];
+    let strict = change(
+        fields(vec![field("field-one", Seen::default())])?,
+        Authority::Strict(Decision::new(RecordVersion(1), ListVersion::FIRST, votes)),
+    );
+    let opened = open_edited(&strict, |bytes| {
+        replace(
+            bytes,
+            node(2).to_string().as_bytes(),
+            node(1).to_string().as_bytes(),
+        )
+    })?;
+    assert!(matches!(
+        opened,
+        Err(Malformed::Invalid("votes are ordered by voter"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn receipt_heads_are_named_once_in_chain_order() -> Outcome {
+    let heads = [ChainId(digest("left")), ChainId(digest("right"))].map(|chain| ChainHead {
+        chain,
+        number: Sequence::FIRST,
+        entry: EntryId(digest("head")),
+    });
+    let receipt = Content::Receipt(
+        Receipt::new(
+            PrincipalId(digest("owner")),
+            ListVersion::FIRST,
+            node(1),
+            heads.to_vec(),
+            WallTime(0),
+        )
+        .ok_or("two chains are two heads")?,
+    );
+    let [left, right] = heads;
+    let opened = open_edited(&receipt, |bytes| {
+        replace(
+            bytes,
+            right.chain.to_string().as_bytes(),
+            left.chain.to_string().as_bytes(),
+        )
+    })?;
+    assert!(matches!(
+        opened,
+        Err(Malformed::Invalid("heads are ordered by chain"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn old_signers_and_their_votes_are_named_once_in_order() -> Outcome {
+    let proposal = ListProposal {
+        owner: PrincipalId(digest("owner")),
+        from: ListVersion::FIRST,
+        nodes: voters(&[3])?,
+    };
+    let cast = |subject: &str| Cast {
+        ty: TypeName::new("rules-test", "Note", 1),
+        subject: Subject::Entity(subject.into()),
+        record: RecordVersion(1),
+        change: digest("change"),
+    };
+    let outgoing = vec![
+        proposal.outgoing(
+            node(1),
+            vec![cast("subject-one"), cast("subject-two")],
+            &key(1),
+        ),
+        proposal.outgoing(node(2), Vec::new(), &key(2)),
+    ];
+    let list_change = Content::ChangeNodes(proposal.signed(outgoing, Vec::new()));
+    let opened = open_edited(&list_change, |bytes| {
+        replace(
+            bytes,
+            node(2).to_string().as_bytes(),
+            node(1).to_string().as_bytes(),
+        )
+    })?;
+    assert!(matches!(
+        opened,
+        Err(Malformed::Invalid("old signers are ordered"))
+    ));
+    let opened = open_edited(&list_change, |bytes| {
+        replace(bytes, b"subject-two", b"subject-one")
+    })?;
+    assert!(matches!(
+        opened,
+        Err(Malformed::Invalid("an old signer's votes are ordered"))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_receipt_names_one_head_for_each_chain_and_numbers_from_1() -> Outcome {
+    let chain = ChainId(digest("chain"));
+    let head = |entry: &str| ChainHead {
+        chain,
+        number: Sequence::FIRST,
+        entry: EntryId(digest(entry)),
+    };
+    let owner = PrincipalId(digest("owner"));
+    assert_eq!(
+        Receipt::new(
+            owner,
+            ListVersion::FIRST,
+            node(1),
+            vec![head("a"), head("b")],
+            WallTime(0)
+        ),
+        None
+    );
+    let receipt = Content::Receipt(
+        Receipt::new(
+            owner,
+            ListVersion::FIRST,
+            node(1),
+            vec![head("a")],
+            WallTime(0),
+        )
+        .ok_or("one head is one chain")?,
+    );
+    let opened = open_edited(&receipt, |bytes| {
+        replace(
+            bytes,
+            &raw(|writer| {
+                writer.text(&chain.to_string()).u64(1);
+            }),
+            &raw(|writer| {
+                writer.text(&chain.to_string()).u64(0);
+            }),
+        )
+    })?;
+    assert_eq!(opened, Err(Malformed::Invalid("chain numbers start at 1")));
+    Ok(())
+}
+
+#[test]
+fn an_edit_names_at_least_one_field() -> Outcome {
+    let content = change(
+        fields(vec![field("field-one", Seen::default())])?,
+        Authority::Relaxed,
+    );
+    let one_field = raw(|writer| {
+        writer
+            .tag(1)
+            .u64(1)
+            .text("field-one")
+            .tag(1)
+            .bytes(b"value")
+            .u64(0);
+    });
+    let opened = open_edited(&content, |bytes| {
+        replace(
+            bytes,
+            &one_field,
+            &raw(|writer| {
+                writer.tag(1).u64(0);
+            }),
+        )
+    })?;
+    assert_eq!(
+        opened,
+        Err(Malformed::Invalid("an edit names at least one field"))
+    );
+    Ok(())
+}
+
+/// A signature that `verify` accepts and `verify_strict` refuses: its R is
+/// the identity point, which has small order. Made outside this crate from
+/// the secret of seed `[1; 32]` as S = k * a, so [S]B - [k]A is the identity.
+#[test]
+fn a_signature_is_checked_strictly() -> Outcome {
+    let signer = key(1);
+    let public = signer.public();
+    assert_eq!(
+        public.to_string(),
+        "ed25519:8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c"
+    );
+    let bytes: [u8; 64] = crate::bytes::unhex(concat!(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "4f8ccc002d340c0c5601f66c60479bf55c2ba4ac7e63d958026062464a3c3b0a"
+    ))
+    .ok_or("the signature is 64 bytes")?;
+    let PublicKey::Ed25519(key_bytes) = public;
+    let lenient = ed25519_dalek::VerifyingKey::from_bytes(&key_bytes)?;
+    assert!(
+        lenient
+            .verify_strict(b"strict", &ed25519_dalek::Signature::from_bytes(&bytes))
+            .is_err()
+    );
+    #[allow(deprecated)]
+    let accepted = {
+        use ed25519_dalek::Verifier as _;
+        lenient.verify(b"strict", &ed25519_dalek::Signature::from_bytes(&bytes))
+    };
+    assert!(
+        accepted.is_ok(),
+        "the vector is not a valid lenient signature"
+    );
+    assert!(
+        public
+            .verify(b"strict", &Signature::Ed25519(bytes))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_content_hash_covers_the_salt_and_the_content() -> Outcome {
+    let content = founding(voters(&[1])?, Vec::new());
+    let other = founding(voters(&[2])?, Vec::new());
+    let hash = Sealed::seal(&content, Salt([0; 32])).hash();
+    assert_ne!(hash, Sealed::seal(&content, Salt([1; 32])).hash());
+    assert_ne!(hash, Sealed::seal(&other, Salt([0; 32])).hash());
+    Ok(())
+}
+
+/// An entry id covers the header and the signature. A founded id covers the
+/// header and not the signature.
+#[test]
+fn an_entry_id_covers_the_signature_and_a_founded_id_does_not() -> Outcome {
+    let nodes = voters(&[1])?;
+    let unsigned = |salt: u8| {
+        crate::Unsigned::new(
+            RuleSet::CURRENT,
+            Starts(1),
+            Place::First {
+                key: key(1).public(),
+                opens: Opens::Founding(RootKind::Thing),
+            },
+            &founding(nodes.clone(), Vec::new()),
+            Salt([salt; 32]),
+        )
+    };
+    let mine = unsigned(0).sign(&key(1));
+    let other_signature = unsigned(0).sign(&key(2));
+    let other_header = unsigned(1).sign(&key(1));
+    assert_eq!(mine.header().founds(), other_signature.header().founds());
+    assert_ne!(mine.header().id(), other_signature.header().id());
+    assert_ne!(mine.header().founds(), other_header.header().founds());
+    assert_ne!(mine.header().id(), other_header.header().id());
+    Ok(())
+}
+
+fn ballot() -> Ballot {
+    Ballot {
+        owner: PrincipalId(digest("owner")),
+        root: Root::Thing(ThingId(digest("thing"))),
+        ty: TypeName::new("rules-test", "Note", 1),
+        subject: Subject::Entity("note".into()),
+        record: RecordVersion(1),
+        list: ListVersion::FIRST,
+        change: digest("change"),
+    }
+}
+
+/// A ballot's bytes change with each of its fields, so a vote holds only for
+/// the ballot it was cast on.
+#[test]
+fn a_ballot_covers_every_field() -> Outcome {
+    let base = ballot();
+    let edit =
+        |name: &str| -> Result<Edit, Box<dyn Error>> { fields(vec![field(name, Seen::default())]) };
+    let changed: Vec<(&str, Ballot)> = vec![
+        (
+            "owner",
+            Ballot {
+                owner: PrincipalId(digest("other")),
+                ..base.clone()
+            },
+        ),
+        (
+            "root",
+            Ballot {
+                root: Root::Thing(ThingId(digest("other"))),
+                ..base.clone()
+            },
+        ),
+        (
+            "type",
+            Ballot {
+                ty: TypeName::new("rules-test", "Other", 1),
+                ..base.clone()
+            },
+        ),
+        (
+            "subject",
+            Ballot {
+                subject: Subject::Entity("other".into()),
+                ..base.clone()
+            },
+        ),
+        (
+            "record",
+            Ballot {
+                record: RecordVersion(2),
+                ..base.clone()
+            },
+        ),
+        (
+            "list",
+            Ballot {
+                list: ListVersion::FIRST.next().ok_or("a second list version")?,
+                ..base.clone()
+            },
+        ),
+        (
+            "change",
+            Ballot {
+                change: digest("other"),
+                ..base.clone()
+            },
+        ),
+    ];
+    for (field, ballot) in &changed {
+        assert_ne!(
+            ballot.signing_bytes(),
+            base.signing_bytes(),
+            "the ballot does not cover its {field}"
+        );
+    }
+    let (owner, root, ty, subject) = (base.owner, base.root, base.ty.clone(), base.subject.clone());
+    let one = edit("field-one")?.ballot(owner, root, &ty, &subject, base.record, base.list);
+    let two = edit("field-two")?.ballot(owner, root, &ty, &subject, base.record, base.list);
+    assert_ne!(one.change, two.change, "the ballot does not cover the edit");
+
+    let list = voters(&[1])?;
+    let vote = base.vote(node(1), &key(1));
+    assert_eq!(list.verify_majority(&base, &[vote]), Ok(()));
+    for (field, ballot) in &changed {
+        assert_eq!(
+            list.verify_majority(ballot, &[vote]),
+            Err(MajorityRefused::BadSignature(node(1))),
+            "a vote held for a ballot with another {field}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_voter_on_the_list_votes() -> Outcome {
+    let list = NodeList::new(vec![member(1, VOTER), member(2, RECEIPTS_ONLY)])?;
+    let ballot = ballot();
+    let votes = [ballot.vote(node(1), &key(1)), ballot.vote(node(2), &key(2))];
+    assert_eq!(
+        list.verify_majority(&ballot, &votes),
+        Err(MajorityRefused::NotAVoter(node(2)))
+    );
+    let outsider = [ballot.vote(node(1), &key(1)), ballot.vote(node(3), &key(3))];
+    assert_eq!(
+        list.verify_majority(&ballot, &outsider),
+        Err(MajorityRefused::NotAVoter(node(3)))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_voter_votes_once_and_with_its_own_key() -> Outcome {
+    let list = voters(&[1, 2, 3])?;
+    let ballot = ballot();
+    let once = ballot.vote(node(1), &key(1));
+    assert_eq!(
+        list.verify_majority(&ballot, &[once, once]),
+        Err(MajorityRefused::VotedTwice(node(1)))
+    );
+    let borrowed = Vote {
+        voter: node(2),
+        signature: once.signature,
+    };
+    assert_eq!(
+        list.verify_majority(&ballot, &[once, borrowed]),
+        Err(MajorityRefused::BadSignature(node(2)))
+    );
+    Ok(())
+}
+
+/// A majority is more than half of the voters. Members that do not vote are
+/// not counted.
+#[test]
+fn a_majority_is_more_than_half_of_the_voters() -> Outcome {
+    let ballot = ballot();
+    let vote = |seed: u8| ballot.vote(node(seed), &key(seed));
+
+    let few_voters = NodeList::new(vec![
+        member(1, VOTER),
+        member(2, RECEIPTS_ONLY),
+        member(3, RECEIPTS_ONLY),
+    ])?;
+    assert_eq!(few_voters.voters(), 1);
+    assert_eq!(few_voters.verify_majority(&ballot, &[vote(1)]), Ok(()));
+
+    let four = voters(&[1, 2, 3, 4])?;
+    assert_eq!(
+        four.verify_majority(&ballot, &[vote(1), vote(2)]),
+        Err(MajorityRefused::Minority {
+            signed: 2,
+            voters: 4
+        })
+    );
+    assert_eq!(
+        four.verify_majority(&ballot, &[vote(1), vote(2), vote(3)]),
+        Ok(())
+    );
+    Ok(())
+}
+
+/// An old voter's signature on a list change covers the votes it carried.
+#[test]
+fn an_old_voters_signature_covers_its_votes() -> Outcome {
+    let old = voters(&[1, 2, 3])?;
+    let proposal = ListProposal {
+        owner: PrincipalId(digest("owner")),
+        from: ListVersion::FIRST,
+        nodes: voters(&[4])?,
+    };
+    let cast = |subject: &str| Cast {
+        ty: TypeName::new("rules-test", "Note", 1),
+        subject: Subject::Entity(subject.into()),
+        record: RecordVersion(1),
+        change: digest("change"),
+    };
+    let mut outgoing = vec![
+        proposal.outgoing(node(1), vec![cast("carried")], &key(1)),
+        proposal.outgoing(node(2), Vec::new(), &key(2)),
+    ];
+    let honest = proposal.clone().signed(
+        outgoing.clone(),
+        vec![proposal.incoming(node(4), &outgoing, &key(4))],
+    );
+    assert_eq!(honest.verify(&old), Ok(()));
+
+    let first: &mut Outgoing = outgoing.first_mut().ok_or("two old signers")?;
+    first.casts = vec![cast("hidden")];
+    let incoming = vec![proposal.incoming(node(4), &outgoing, &key(4))];
+    assert_eq!(
+        proposal.signed(outgoing, incoming).verify(&old),
+        Err(ListChangeRefused::Old(MajorityRefused::BadSignature(node(
+            1
+        ))))
+    );
+    Ok(())
+}
+
+#[test]
+fn every_voter_signs_receipts() {
+    assert!(VOTER.signs_receipts());
+    assert!(RECEIPTS_ONLY.signs_receipts());
+    assert!(!Roles::default().signs_receipts());
+    assert!(!RECEIPTS_ONLY.votes());
+}

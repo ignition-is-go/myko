@@ -790,6 +790,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.0",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1336,6 +1349,15 @@ name = "const_str_slice_concat"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f67855af358fcb20fac58f9d714c94e2b228fe5694c1c9b4ead4a366343eda1b"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "convert_case"
@@ -5099,6 +5121,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "myko-entry"
+version = "8.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek 3.0.0",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "myko-gpui"
 version = "8.1.0"
 dependencies = [
@@ -5110,6 +5141,14 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "myko-journal"
+version = "8.1.0"
+dependencies = [
+ "myko-entry",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -5134,6 +5173,15 @@ dependencies = [
  "quote",
  "serde_derive_internals 0.29.1",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "myko-node"
+version = "8.1.0"
+dependencies = [
+ "myko-entry",
+ "myko-journal",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -5167,6 +5215,17 @@ dependencies = [
  "myko-permissions",
  "serde",
  "uuid",
+]
+
+[[package]]
+name = "myko-proof-slice"
+version = "8.1.0"
+dependencies = [
+ "blake3",
+ "myko-entry",
+ "myko-journal",
+ "myko-node",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

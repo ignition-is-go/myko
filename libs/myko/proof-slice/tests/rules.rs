@@ -1,0 +1,474 @@
+//! One test for each rule a node applies to an entry before it holds it,
+//! and to its own writes. Each test fails when its rule is broken. The
+//! README lists them with the rule each one holds.
+
+#![allow(clippy::panic_in_result_fn)]
+
+use myko_entry::{
+    ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Keypair, Lifetime, Link,
+    ListVersion, Receipt, RecordVersion, Roles, Sequence, Signer as _, Signs, Unverified,
+};
+use myko_journal::{Journal as _, Shelf};
+use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
+use myko_proof_slice::{EVERY_ROLE, Outcome, World, head_of, note, relaxed};
+
+const RECEIPTS_ONLY: Roles = Roles {
+    signs: Signs::Receipts,
+    hosts_proof_page: false,
+};
+
+fn be(bytes: &[u8], at: usize) -> Outcome<(usize, usize)> {
+    let len: [u8; 8] = bytes
+        .get(at..at.saturating_add(8))
+        .ok_or("short")?
+        .try_into()?;
+    let start = at.saturating_add(8);
+    Ok((
+        start,
+        start.saturating_add(usize::try_from(u64::from_be_bytes(len))?),
+    ))
+}
+
+fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Outcome {
+    out.extend_from_slice(&u64::try_from(bytes.len())?.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// The delivery of `entry` after an attacker who holds the writer's key
+/// edits its header and its content, hashes the content again and signs the
+/// header again.
+fn tamper(
+    entry: &Entry,
+    key: &Keypair,
+    header: impl FnOnce(&mut Vec<u8>),
+    content: impl FnOnce(&mut Vec<u8>),
+) -> Outcome<Vec<u8>> {
+    let bytes = Delivery::Full(entry.clone()).encode();
+    let (_, kind_end) = be(&bytes, 0)?;
+    let header_at = kind_end.saturating_add(1);
+    let (header_start, header_end) = be(&bytes, header_at)?;
+    let (_, signature_end) = be(&bytes, header_end)?;
+    let (salt_start, salt_end) = be(&bytes, signature_end)?;
+    let (content_start, content_end) = be(&bytes, salt_end)?;
+    let salt = bytes.get(salt_start..salt_end).ok_or("short")?;
+    let mut new_content = bytes
+        .get(content_start..content_end)
+        .ok_or("short")?
+        .to_vec();
+    let hash = |content: &[u8]| {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update(b"myko/content/1\n")
+            .update(salt)
+            .update(content);
+        format!("blake3:{}", hasher.finalize().to_hex())
+    };
+    let old_hash = hash(&new_content);
+    content(&mut new_content);
+    let new_hash = hash(&new_content);
+    let mut new_header = bytes.get(header_start..header_end).ok_or("short")?.to_vec();
+    header(&mut new_header);
+    let at = new_header
+        .windows(old_hash.len())
+        .position(|window| window == old_hash.as_bytes())
+        .ok_or("the header does not hold the content hash")?;
+    new_header.splice(at..at.saturating_add(old_hash.len()), new_hash.bytes());
+
+    let mut out = bytes.get(..header_at).ok_or("short")?.to_vec();
+    field(&mut out, &new_header)?;
+    field(&mut out, key.sign(&new_header).to_string().as_bytes())?;
+    field(&mut out, salt)?;
+    field(&mut out, &new_content)?;
+    Ok(out)
+}
+
+#[test]
+fn a_transient_entry_is_answered_and_never_journaled() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let bytes = w.mesh.transient(
+        writer,
+        w.owner,
+        w.project,
+        relaxed("note", "title", b"one")?,
+        Lifetime::Never,
+    )?;
+    let id = Unverified::decode(&bytes)?.header().id();
+    assert_eq!(
+        w.mesh.deliver_bytes(peer, &bytes)?,
+        Verdict::Unjudged(Missing::Transient)
+    );
+    let journal = w.mesh.node(peer)?.journal();
+    assert_eq!(journal.entry(&id)?, None);
+    assert!(journal.set_aside()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_nodes_own_write_that_it_would_not_accept_is_not_kept() -> Outcome {
+    let (mut w, _) = World::pair()?;
+    let outsider = w.mesh.start("outsider")?;
+    w.join(outsider)?;
+    let chains = w.mesh.node(outsider)?.journal().chains()?;
+    let refused = w.mesh.found_thing(outsider, w.owner, &note());
+    let Err(error) = refused else {
+        return Err("a node founded a thing for an owner that did not designate it".into());
+    };
+    assert_eq!(
+        error.downcast_ref::<WriteError>(),
+        Some(&WriteError::NotAccepted(Verdict::Unjudged(
+            Missing::Statements
+        )))
+    );
+    let journal = w.mesh.node(outsider)?.journal();
+    assert_eq!(journal.chains()?, chains);
+    assert!(journal.set_aside()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_entry_of_a_chain_whose_first_entry_is_not_held_is_refused() -> Outcome {
+    let (mut w, [_, writer]) = World::pair()?;
+    w.mesh.write(writer, w.project, "note", "title", b"one")?;
+    let second = w.mesh.write(writer, w.project, "note", "title", b"two")?;
+    let stranger = w.mesh.start("stranger")?;
+    w.join(stranger)?;
+    assert_eq!(
+        w.mesh.deliver(stranger, &second)?,
+        Verdict::Refused(Refusal::UnknownChain(second.header().chain()))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_link_to_an_entry_that_is_not_the_one_before_is_refused() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let first = w.mesh.write(writer, w.project, "note", "title", b"one")?;
+    let skip = ChainHead {
+        number: Sequence::new(3).ok_or("three")?,
+        ..head_of(&first)?
+    };
+    let link = Link::after(&skip).ok_or("four")?;
+    let forged = w.mesh.forge_at(
+        writer,
+        myko_entry::Place::Next(link),
+        &Content::Change(Box::new(w.mesh.change(
+            writer,
+            w.owner,
+            relaxed("note", "t", b"x")?,
+        )?)),
+    )?;
+    assert_eq!(w.mesh.deliver(peer, &first)?, Verdict::Accepted);
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::BrokenLink)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_entry_after_a_quarantined_one_waits_for_it() -> Outcome {
+    let (mut w, [_, writer]) = World::pair()?;
+    let first = w.mesh.write(writer, w.project, "note", "title", b"one")?;
+    let second = w.mesh.write(writer, w.project, "note", "title", b"two")?;
+    let early = w.mesh.start("early")?;
+    assert_eq!(
+        w.mesh.deliver(early, &first)?,
+        Verdict::Pending(Awaiting::Founding(w.project))
+    );
+    assert_eq!(
+        w.mesh.deliver(early, &second)?,
+        Verdict::Pending(Awaiting::Predecessor {
+            chain: first.header().chain(),
+            number: head_of(&first)?.number,
+        })
+    );
+    w.join(early)?;
+    assert_eq!(w.mesh.shelf(early, &second)?, Some(Shelf::Accepted));
+    assert_eq!(w.mesh.deliver(early, &second)?, Verdict::Duplicate);
+    Ok(())
+}
+
+#[test]
+fn an_entry_under_rules_this_build_does_not_apply_waits() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let entry = w.mesh.write(writer, w.project, "note", "title", b"one")?;
+    let key = w.mesh.key(writer)?;
+    // The rule set is the second 4-byte field after the 20 bytes of kind.
+    let bytes = tamper(
+        &entry,
+        &key,
+        |header| {
+            if let Some(rules) = header.get_mut(24..28) {
+                rules.copy_from_slice(&2_u32.to_be_bytes());
+            }
+        },
+        |_| {},
+    )?;
+    let verdict = w.mesh.deliver_bytes(peer, &bytes)?;
+    assert!(
+        matches!(verdict, Verdict::Pending(Awaiting::Rules(rules)) if rules.get() == 2),
+        "{verdict:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcome {
+    let (mut w, [writer, peer, other]) = World::trio()?;
+    let entry = w.mesh.write(writer, w.project, "note", "title", b"one")?;
+    let key = w.mesh.key(writer)?;
+    let rename = |content: &mut Vec<u8>| {
+        if let Some(at) = content
+            .windows(13)
+            .position(|window| window == b"myko/change/1")
+        {
+            content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
+        }
+    };
+    let unknown = tamper(&entry, &key, |_| {}, rename)?;
+    assert_eq!(
+        w.mesh.deliver_bytes(peer, &unknown)?,
+        Verdict::Pending(Awaiting::Reader("myko/future/1".to_owned()))
+    );
+    let longer = tamper(&entry, &key, |_| {}, |content| content.push(0))?;
+    assert!(matches!(
+        w.mesh.deliver_bytes(other, &longer)?,
+        Verdict::Refused(Refusal::Malformed(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_change_for_another_principal_is_not_judged_as_designation() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let (other, _) = w.mesh.found_principal(writer, &[(writer, EVERY_ROLE)])?;
+    let forged = w
+        .mesh
+        .forge(writer, other, w.project, relaxed("note", "t", b"x")?)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Unjudged(Missing::Statements)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_writer_off_the_owners_list_is_refused() -> Outcome {
+    let (mut w, [_, peer]) = World::pair()?;
+    let outsider = w.mesh.start("outsider")?;
+    w.join(outsider)?;
+    let forged = w
+        .mesh
+        .forge(outsider, w.owner, w.project, relaxed("note", "t", b"x")?)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotDesignated)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_writer_on_the_list_signed_by_another_key_is_refused() -> Outcome {
+    let (mut w, [member, peer]) = World::pair()?;
+    let outsider = w.mesh.start("outsider")?;
+    w.join(outsider)?;
+    let mut change = w
+        .mesh
+        .change(outsider, w.owner, relaxed("note", "t", b"x")?)?;
+    change.writer = w.mesh.node(member)?.id();
+    let forged = w
+        .mesh
+        .forge_content(outsider, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotDesignated)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_receipt_from_a_member_that_signs_none_is_refused() -> Outcome {
+    let (mut w, [a, silent]) = World::with([("a", EVERY_ROLE), ("silent", Roles::default())])?;
+    let receipt = Content::Receipt(
+        Receipt::new(
+            w.owner,
+            ListVersion::FIRST,
+            w.mesh.node(silent)?.id(),
+            Vec::new(),
+            myko_entry::WallTime(0),
+        )
+        .ok_or("no heads")?,
+    );
+    let forged = w.mesh.forge_content(silent, w.project, &receipt)?;
+    assert_eq!(
+        w.mesh.deliver(a, &forged)?,
+        Verdict::Refused(Refusal::NotAReceiptSigner)
+    );
+    Ok(())
+}
+
+#[test]
+fn evidence_under_a_later_list_version_is_not_judged() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let later = ListVersion::FIRST.next().ok_or("two")?;
+    let receipt = Content::Receipt(
+        Receipt::new(
+            w.owner,
+            later,
+            w.mesh.node(writer)?.id(),
+            Vec::new(),
+            myko_entry::WallTime(0),
+        )
+        .ok_or("no heads")?,
+    );
+    let forged = w.mesh.forge_content(writer, w.project, &receipt)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Unjudged(Missing::ListChange)
+    );
+    Ok(())
+}
+
+/// Three voters and three receipt signers. Two voters cover the left
+/// branch, which is a majority of the voters and not of the members.
+#[test]
+fn a_majority_of_the_voters_covers_a_fork_whatever_the_other_members_sign() -> Outcome {
+    let (mut world, [writer, one, two, ..]) = World::with([
+        ("writer", EVERY_ROLE),
+        ("voter one", EVERY_ROLE),
+        ("voter two", EVERY_ROLE),
+        ("signer one", RECEIPTS_ONLY),
+        ("signer two", RECEIPTS_ONLY),
+        ("signer three", RECEIPTS_ONLY),
+    ])?;
+    let disk = world.mesh.snapshot(writer)?;
+    let left = world
+        .mesh
+        .write(writer, world.project, "note", "title", b"left")?;
+    world.mesh.roll_back(writer, disk)?;
+    let right = world
+        .mesh
+        .write(writer, world.project, "note", "title", b"right")?;
+    let mut receipts = Vec::new();
+    for voter in [one, two] {
+        assert_eq!(world.mesh.deliver(voter, &left)?, Verdict::Accepted);
+        receipts.push(world.mesh.receipt(voter, world.project)?);
+    }
+    let reader = world.mesh.start("reader")?;
+    world.join(reader)?;
+    for entry in [&left, &right].into_iter().chain(&receipts) {
+        world.mesh.deliver(reader, entry)?;
+    }
+    assert_eq!(world.mesh.shelf(reader, &left)?, Some(Shelf::Accepted));
+    assert_eq!(world.mesh.shelf(reader, &right)?, Some(Shelf::Held));
+
+    let key = world.mesh.node(writer)?.key();
+    assert!(world.mesh.node(reader)?.is_frozen(&key));
+    world.mesh.restart(reader)?;
+    assert!(
+        world.mesh.node(reader)?.is_frozen(&key),
+        "a restart forgot the fork"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_designation_under_a_later_list_version_is_not_judged() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let mut change = w
+        .mesh
+        .change(writer, w.owner, relaxed("note", "t", b"x")?)?;
+    change.by = ActsBy::Designation(ListVersion::FIRST.next().ok_or("two")?);
+    let forged = w
+        .mesh
+        .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Unjudged(Missing::ListChange)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_decision_under_a_later_list_version_is_not_judged() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let mut change = w
+        .mesh
+        .change(writer, w.owner, relaxed("note", "t", b"x")?)?;
+    change.authority = Authority::Strict(Decision::new(
+        RecordVersion(1),
+        ListVersion::FIRST.next().ok_or("two")?,
+        Vec::new(),
+    ));
+    let forged = w
+        .mesh
+        .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Unjudged(Missing::ListChange)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_receipt_for_another_owner_is_refused() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let (other, _) = w.mesh.found_principal(writer, &[(writer, EVERY_ROLE)])?;
+    let receipt = Content::Receipt(
+        Receipt::new(
+            other,
+            ListVersion::FIRST,
+            w.mesh.node(writer)?.id(),
+            Vec::new(),
+            myko_entry::WallTime(0),
+        )
+        .ok_or("no heads")?,
+    );
+    let forged = w.mesh.forge_content(writer, w.project, &receipt)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotAReceiptSigner)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_later_entry_of_a_frozen_key_is_held() -> Outcome {
+    let (mut w, [writer, reader]) = World::pair()?;
+    let disk = w.mesh.snapshot(writer)?;
+    let left = w.mesh.write(writer, w.project, "note", "title", b"left")?;
+    w.mesh.roll_back(writer, disk)?;
+    let right = w.mesh.write(writer, w.project, "note", "title", b"right")?;
+    let later = w.mesh.write(writer, w.project, "note", "title", b"later")?;
+    assert_eq!(w.mesh.deliver(reader, &left)?, Verdict::Accepted);
+    assert!(matches!(
+        w.mesh.deliver(reader, &right)?,
+        Verdict::Forked(_)
+    ));
+    assert_eq!(w.mesh.deliver(reader, &later)?, Verdict::Held);
+    Ok(())
+}
+
+/// A signer names one entry at one number, so after a fork its receipt
+/// repeats the head it named before.
+#[test]
+fn a_receipt_on_a_forked_chain_repeats_the_head_named_before() -> Outcome {
+    let (mut w, [writer, signer]) = World::pair()?;
+    let disk = w.mesh.snapshot(writer)?;
+    let left = w.mesh.write(writer, w.project, "note", "title", b"left")?;
+    w.mesh.roll_back(writer, disk)?;
+    let right = w.mesh.write(writer, w.project, "note", "title", b"right")?;
+    assert_eq!(w.mesh.deliver(signer, &left)?, Verdict::Accepted);
+    w.mesh.receipt(signer, w.project)?;
+    assert!(matches!(
+        w.mesh.deliver(signer, &right)?,
+        Verdict::Forked(_)
+    ));
+    let receipt = w.mesh.receipt(signer, w.project)?;
+    let myko_entry::Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt opens as a receipt".into());
+    };
+    assert!(receipt.heads().contains(&head_of(&left)?));
+    Ok(())
+}

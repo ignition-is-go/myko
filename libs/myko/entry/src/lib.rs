@@ -1,0 +1,42 @@
+//! The signed entry format: ids, the one byte form of every signed value,
+//! chain links, receipts and majority proofs.
+//!
+//! This crate reads no clock, no file and no source of randomness. The caller
+//! supplies them, so it builds the same for a server and for a browser. See
+//! the README for the shapes and the seams.
+
+#![forbid(unsafe_code)]
+
+mod bytes;
+mod content;
+mod entry;
+mod hash;
+mod header;
+mod id;
+mod key;
+#[cfg(test)]
+mod rules;
+mod strict;
+mod subject;
+
+pub use bytes::Malformed;
+pub use content::{
+    ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
+    FreshProof, Group, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+};
+pub use entry::stored;
+pub use entry::{
+    Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified,
+};
+pub use hash::Digest;
+pub use header::{
+    ChainHead, ContentHash, Header, Lifetime, Link, Opens, Place, RootKind, RuleSet, Sequence,
+    SignedHeader, Starts,
+};
+pub use id::{ChainId, EntryId, KeylessId, NodeId, PrincipalId, Root, ThingId};
+pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
+pub use strict::{
+    Ballot, Cast, Decision, InvalidList, ListChange, ListChangeRefused, ListProposal, ListVersion,
+    MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote, is_majority,
+};
+pub use subject::{EntityRef, Payload, Subject, TypeName};

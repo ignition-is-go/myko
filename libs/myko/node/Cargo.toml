@@ -1,0 +1,22 @@
+[package]
+name = "myko-node"
+version = "8.1.0"
+edition = "2024"
+description = "A Myko node: one key, one journal, and the checks an entry passes before the node holds it"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "check-wasm"]
+
+[lints]
+workspace = true
+
+[dependencies]
+myko-entry.workspace = true
+myko-journal.workspace = true
+thiserror = "2"
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []
