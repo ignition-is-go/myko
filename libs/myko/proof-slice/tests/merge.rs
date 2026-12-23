@@ -86,21 +86,30 @@ fn changes_that_do_not_name_each_other_collide() -> Outcome {
 
 #[test]
 fn a_collision_puts_the_greatest_height_first_then_the_lower_entry_id() -> Outcome {
-    let (mut w, [a, b, c]) = World::trio()?;
-    let x1 = write(&mut w, a, "n", "title", Some(b"x1"), &[])?;
-    write(&mut w, a, "n", "title", Some(b"x2"), &[&x1])?;
-    let low_one = write(&mut w, b, "n", "title", Some(b"y"), &[])?;
-    let low_two = write(&mut w, c, "n", "title", Some(b"z"), &[])?;
-    let mut low = [
-        (low_one.header().id(), b"y".to_vec()),
-        (low_two.header().id(), b"z".to_vec()),
-    ];
-    low.sort();
-    let [(_, first_low), (_, second_low)] = low;
-    deliver_all(&mut w, a, &[&low_one, &low_two])?;
+    let (mut w, [high, low]) = World::pair()?;
+    let base = write(&mut w, high, "n", "title", Some(b"base"), &[])?;
+    let top = write(&mut w, high, "n", "title", Some(b"top"), &[&base])?;
+    // NOTE(ts): concurrent writes of height 1 until two of them sort below
+    // the higher entry by id, so an order by id alone would put them first.
+    let mut lows = Vec::new();
+    let mut below = 0_usize;
+    while below < 2 {
+        let value = format!("low {}", lows.len()).into_bytes();
+        let entry = write(&mut w, low, "n", "title", Some(&value), &[])?;
+        if entry.header().id() < top.header().id() {
+            below = below.saturating_add(1);
+        }
+        lows.push((entry.header().id(), value, entry));
+    }
+    for (_, _, entry) in &lows {
+        deliver_all(&mut w, high, &[entry])?;
+    }
+    lows.sort_by_key(|(id, _, _)| *id);
+    let mut expected = vec![b"top".to_vec()];
+    expected.extend(lows.into_iter().map(|(_, value, _)| value));
     assert_eq!(
-        w.mesh.shown(a, w.project, "n", "title")?,
-        Shown::Collision(vec![b"x2".to_vec(), first_low, second_low])
+        w.mesh.shown(high, w.project, "n", "title")?,
+        Shown::Collision(expected)
     );
     Ok(())
 }
