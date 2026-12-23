@@ -8,8 +8,9 @@ pub use cell_map_cast::{
     typed_map_from_any_item, typed_map_from_any_item_with_typed_id,
 };
 pub use traits::{
-    AnyItem, Eventable, IngestBufferPolicy, IngestBufferRegistration, ItemParseBytesFn,
-    ItemParseFn, ItemRegistration, ItemSerializeJsonFn, UndoableRegistration, is_undoable_entity,
-    lookup_item_registration, validate_item_registrations,
+    AnyItem, Eventable, IngestBufferPolicy, IngestBufferRegistration, ItemOrigin,
+    ItemOriginRegistration, ItemParseBytesFn, ItemParseFn, ItemRegistration, ItemSerializeJsonFn,
+    UndoableRegistration, is_undoable_entity, item_origin, lookup_item_registration,
+    validate_item_registrations,
 };
 pub(crate) use traits::{assert_unique_items, registered_entity_types};
