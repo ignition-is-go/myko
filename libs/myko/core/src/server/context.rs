@@ -2675,6 +2675,17 @@ impl MykoServerContext {
     }
 
     fn holds_logged(&self, event: &MEvent) -> bool {
+        // Most rows are this host's own, just as it wrote them.
+        if event.change_type == MEventType::SET
+            && let Some(id) = event.item.get("id").and_then(|id| id.as_str())
+            && let Some(held) = self
+                .registry
+                .get(&event.item_type)
+                .and_then(|store| store.get_value(&Arc::from(id)))
+            && held.to_value() == event.item
+        {
+            return true;
+        }
         let Some(item) = self.parse_logged(event) else {
             return false;
         };

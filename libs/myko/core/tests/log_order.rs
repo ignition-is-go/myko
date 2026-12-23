@@ -285,11 +285,8 @@ fn a_delete_the_log_orders_after_another_hosts_write_removes_the_row() {
     b.del(&entry(1, "seed")).expect("local delete");
     b.apply_logged(&logged_by_other(&entry(2, "from-a")));
     assert_eq!(value(&b).as_deref(), Some("from-a"));
-    b.apply_logged(&MEvent::from_item(
-        &entry(1, "seed"),
-        MEventType::DEL,
-        &b.host_id.to_string(),
-    ));
+    let delete = log.records.lock().expect("records").last().cloned();
+    b.apply_logged(&delete.expect("the delete's row").event);
     assert_eq!(value(&b), None, "the delete is last in the log");
 }
 

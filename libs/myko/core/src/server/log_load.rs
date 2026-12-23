@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use super::{LogId, MykoServerContext};
+use super::{LogId, MykoServerContext, own_rows::Writer};
 use crate::{
     core::item::AnyItem,
     wire::{MEvent, MEventType},
@@ -81,8 +81,17 @@ impl LogLoad {
 
     /// [`push`](Self::push) a row of a log that numbers its rows.
     pub fn push_at(&mut self, id: LogId, event: &MEvent) {
-        self.ctx.own_rows.loaded(event, id);
+        let writer = if self.wrote(event) {
+            Writer::ThisHost
+        } else {
+            Writer::AnotherHost
+        };
+        self.ctx.own_rows.loaded(event, id, writer);
         self.push(event);
+    }
+
+    fn wrote(&self, event: &MEvent) -> bool {
+        event.source_id.as_deref() == Some(self.host_id.as_str())
     }
 
     /// Take one row of the snapshot: the latest event of one item. Only a
@@ -104,7 +113,7 @@ impl LogLoad {
         // restarted with a fixed id finds its earlier run's rows under its own
         // id and holds none of them. Only a row this process already holds is
         // its own write, and its copy is at least as new as the logged one.
-        if event.source_id.as_deref() == Some(self.host_id.as_str()) && self.holds(item.as_ref()) {
+        if self.wrote(event) && self.holds(item.as_ref()) {
             self.summary.own = self.summary.own.saturating_add(1);
             return;
         }
@@ -148,13 +157,11 @@ impl LogLoad {
     }
 
     fn store(&mut self, entity_type: &Arc<str>, entries: Vec<Row>) {
-        let ids = entries.iter().map(|(id, _)| id.clone()).collect();
         self.summary.loaded = self.summary.loaded.saturating_add(entries.len());
         self.ctx
             .registry
             .get_or_create(entity_type)
             .insert_many(entries);
-        self.ctx.own_rows.overwritten(entity_type, ids);
     }
 
     /// Land what is still gathered: the rest of the shared rows, then every

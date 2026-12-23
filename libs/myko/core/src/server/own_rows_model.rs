@@ -508,22 +508,20 @@ impl World {
             if !set && oldest_unread.is_none_or(|oldest| id < oldest) {
                 continue;
             }
-            rows.loaded(&row, id);
+            let writer = writer_of(&row);
+            rows.loaded(&row, id, writer);
             self.meanwhile(false);
-            if set && (writer_of(&row) == Writer::AnotherHost || self.store[item].is_none()) {
+            if set && (writer == Writer::AnotherHost || self.store[item].is_none()) {
                 sets.push(row);
             }
         }
-        let mut stored = Vec::new();
         for row in sets {
             let (item, value) = (item_of(&row), value_of(&row));
             self.trace
                 .push(format!("  the snapshot stores i{item}={value:?}"));
             self.store[item] = value;
-            stored.push(Arc::from(format!("i{item}")));
             self.meanwhile(false);
         }
-        rows.overwritten(&Arc::from("Item"), stored);
         self.meanwhile(false);
     }
 

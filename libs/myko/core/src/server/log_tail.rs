@@ -22,15 +22,16 @@ pub struct LogRow {
 /// Hosts that read each other's rows end on the log's last row for each item,
 /// whatever order the rows are read in: a row counts only if its id is above
 /// the highest read for its item. Another host's row that counts is applied at
-/// once. This host's own row is in the store already when its write went
-/// well, and is compared with the store otherwise: when another write of the
-/// item overlapped, the write failed, another row was applied since, or the
-/// host did not expect the row.
+/// once. This host's own row that counts is compared with the store once no
+/// write of the item is on its way, and applied if the store holds something
+/// else.
 ///
-/// A host that has read no other host's row applies nothing, so it can stay
-/// on another row than its log's last. A partitioned server never applies its
-/// own rows again, but counts their ids: an older row of another host that
-/// commits late does not replace them.
+/// A host that has seen no other host's row, read or in a snapshot, applies
+/// nothing, so it can stay on another row than its log's last. A host
+/// restarted under a new id takes the rows of its earlier run for another
+/// host's. A partitioned server never applies its own rows again, but counts
+/// their ids: an older row of another host that commits late does not replace
+/// them.
 ///
 /// While it lives, the context tracks the writes whose rows it will read.
 /// Dropping it ends that, so a reader that stops costs no memory.

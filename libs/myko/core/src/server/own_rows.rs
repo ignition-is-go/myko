@@ -7,13 +7,11 @@
 //! not matter.
 //!
 //! - Another host's row that counts is applied at once.
-//! - This host's row that counts is in the store already, unless something
-//!   came between: another write of the item overlapped, the write failed, or
-//!   another row was applied since. Only then is the store compared with it.
-//! - While a write of the item runs, this host's row that counts is kept, and
-//!   compared with the store once the write has ended.
-//! - A host that has read no other host's row applies nothing. What it would
-//!   apply it keeps, until it reads one.
+//! - This host's row that counts is compared with the store, and applied if
+//!   the store holds something else. While a write of the item runs or a row
+//!   it sent is unread, the row is kept, and compared once neither is so.
+//! - A host that has seen no other host's row, read or in a snapshot, applies
+//!   nothing. What it would apply it keeps, until it sees one.
 //! - A host that never applies its own rows of a type again, as a partitioned
 //!   server, still has their ids counted, so that an older row cannot replace
 //!   them.
@@ -68,10 +66,18 @@ struct Item {
     writing: usize,
     /// Rows the reader is now putting in the store.
     applying: usize,
-    /// The store may hold neither this host's last write nor the row `at`.
+    /// A write of this host began since a row of the item was last handed
+    /// out to store, so the store may not hold that row.
     dirty: bool,
-    /// The row `at`, to compare the store with once the item is quiet.
-    kept: Option<MEvent>,
+    /// The row `at`, held back from the store.
+    kept: Option<Kept>,
+}
+
+enum Kept {
+    /// To compare with the store once the item is quiet.
+    Unchecked(MEvent),
+    /// The store held something else while this host applied nothing.
+    Unapplied(MEvent),
 }
 
 impl Item {
@@ -80,8 +86,16 @@ impl Item {
         self.writing == 0 && self.local.is_none()
     }
 
-    const fn due(&self) -> bool {
-        self.quiet() && self.applying == 0 && self.kept.is_some()
+    /// The kept row can go to the reader. `shared` tells that the reader
+    /// applies what the store does not hold.
+    const fn due(&self, shared: bool) -> bool {
+        self.quiet()
+            && self.applying == 0
+            && match self.kept {
+                Some(Kept::Unchecked(_)) => true,
+                Some(Kept::Unapplied(_)) => shared,
+                None => false,
+            }
     }
 }
 
@@ -113,7 +127,8 @@ impl Due<'_> {
 /// [`OwnRows::stored`].
 pub(super) struct Batch<'a> {
     pub rows: Vec<Due<'a>>,
-    /// Another host writes this log. Otherwise nothing is applied.
+    /// Another host writes this log. Otherwise nothing is applied, and the
+    /// rows are only compared with the store.
     pub shared: bool,
 }
 
@@ -132,15 +147,26 @@ struct State {
 }
 
 impl State {
+    /// Another host writes this log, so what was kept can be applied.
+    fn share(&mut self) {
+        if !std::mem::replace(&mut self.shared, true) {
+            let Self { items, due, .. } = self;
+            due.extend(
+                items
+                    .iter()
+                    .filter(|(_, item)| item.due(true))
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+    }
+
     /// Queue an item's kept row, or drop an item nothing is left to do for.
     fn settle(&mut self, key: &Key) {
         let Some(item) = self.items.get(key) else {
             return;
         };
-        if item.due() {
-            if self.shared {
-                self.due.push(key.clone());
-            }
+        if item.due(self.shared) {
+            self.due.push(key.clone());
         } else if item.quiet() && item.applying == 0 && item.kept.is_none() {
             match (item.at, self.floor) {
                 (Some(at), Some(floor)) if at > floor => {
@@ -211,8 +237,7 @@ impl OwnRows {
         let key = (Arc::from(entity_type), id);
         let mut state = self.state();
         let item = state.items.entry(key.clone()).or_default();
-        // Alone, it leaves its row in the store.
-        item.dirty = item.writing > 0 || item.applying > 0;
+        item.dirty = true;
         item.writing = item.writing.saturating_add(1);
         drop(state);
         Some(OwnWrite {
@@ -256,14 +281,8 @@ impl OwnRows {
         let mut state = self.state();
         let mut rows = Vec::new();
         for (id, event, writer) in change {
-            if writer == Writer::AnotherHost && !std::mem::replace(&mut state.shared, true) {
-                let State { items, due, .. } = &mut *state;
-                due.extend(
-                    items
-                        .iter()
-                        .filter(|(_, item)| item.due())
-                        .map(|(key, _)| key.clone()),
-                );
+            if writer == Writer::AnotherHost {
+                state.share();
             }
             let Some(key) = key_of(event) else {
                 if writer == Writer::AnotherHost {
@@ -276,9 +295,7 @@ impl OwnRows {
                 continue;
             };
             let item = state.items.entry(key.clone()).or_default();
-            let awaited =
-                writer == Writer::ThisHost && item.local.as_ref() == Some(&RowId::of(event));
-            if awaited {
+            if writer == Writer::ThisHost && item.local.as_ref() == Some(&RowId::of(event)) {
                 item.local = None;
             }
             if item.at.is_some_and(|at| id <= at) {
@@ -301,20 +318,14 @@ impl OwnRows {
                     state.settle(&key);
                     continue;
                 }
-                // The write now running may put its row in the store after
-                // this one, and then fail.
-                Writer::ThisHost if item.writing > 0 => {
-                    item.kept = Some(event.clone());
-                    continue;
-                }
-                // The store holds the row as it was written, or a later write
-                // whose row follows.
-                Writer::ThisHost if (awaited || !item.quiet()) && !item.dirty => {
-                    state.settle(&key);
+                // A write of this host is in the store ahead of the log, or
+                // may yet get there. Its row need not follow this one.
+                Writer::ThisHost if !item.quiet() => {
+                    item.kept = Some(Kept::Unchecked(event.clone()));
                     continue;
                 }
                 Writer::ThisHost => {
-                    item.dirty = !item.quiet();
+                    item.dirty = false;
                     true
                 }
             };
@@ -331,19 +342,18 @@ impl OwnRows {
         }
     }
 
-    /// The kept rows that can be applied now, to store together.
+    /// The kept rows that can go to the store now, to store together.
     pub(super) fn take_kept(&self) -> Option<Batch<'static>> {
         let mut state = self.state();
-        if !state.shared {
-            state.due.clear();
-            return None;
-        }
+        let shared = state.shared;
         let mut rows = Vec::new();
         for key in std::mem::take(&mut state.due) {
-            let Some(item) = state.items.get_mut(&key).filter(|item| item.due()) else {
+            let Some(item) = state.items.get_mut(&key).filter(|item| item.due(shared)) else {
                 continue;
             };
-            let (Some(kept), Some(at)) = (item.kept.take(), item.at) else {
+            let (Some(Kept::Unchecked(kept) | Kept::Unapplied(kept)), Some(at)) =
+                (item.kept.take(), item.at)
+            else {
                 continue;
             };
             item.dirty = false;
@@ -355,7 +365,7 @@ impl OwnRows {
             });
         }
         drop(state);
-        (!rows.is_empty()).then_some(Batch { rows, shared: true })
+        (!rows.is_empty()).then_some(Batch { rows, shared })
     }
 
     /// The reader is done with `rows`. `settled` tells that the store holds a
@@ -366,10 +376,14 @@ impl OwnRows {
             let Some((key, id)) = due.key else { continue };
             if let Some(item) = state.items.get_mut(&key) {
                 item.applying = item.applying.saturating_sub(1);
-                // A write ran meanwhile, or the host applies nothing yet. A
-                // row read since has taken this one's place.
-                if (!settled || item.dirty) && item.at == Some(id) {
-                    item.kept = Some(due.event.into_owned());
+                // A row read since has taken this one's place.
+                if item.at == Some(id) {
+                    if item.dirty {
+                        // A write ran meanwhile.
+                        item.kept = Some(Kept::Unchecked(due.event.into_owned()));
+                    } else if !settled {
+                        item.kept = Some(Kept::Unapplied(due.event.into_owned()));
+                    }
                 }
             }
             state.settle(&key);
@@ -391,9 +405,12 @@ impl OwnRows {
     }
 
     /// The snapshot holds the row `id` for an item.
-    pub(super) fn loaded(&self, event: &MEvent, id: LogId) {
-        let Some(key) = key_of(event) else { return };
+    pub(super) fn loaded(&self, event: &MEvent, id: LogId, writer: Writer) {
         let mut state = self.state();
+        if writer == Writer::AnotherHost {
+            state.share();
+        }
+        let Some(key) = key_of(event) else { return };
         if state.floor.is_none_or(|floor| id < floor) && !state.items.contains_key(&key) {
             return;
         }
@@ -402,25 +419,15 @@ impl OwnRows {
             item.at = Some(id);
             // A write that began before the snapshot may store its row over
             // the snapshot's.
-            item.kept = (item.writing > 0 || item.kept.is_some()).then(|| event.clone());
+            item.kept =
+                (item.writing > 0 || item.kept.is_some()).then(|| Kept::Unchecked(event.clone()));
         }
         state.settle(&key);
-    }
-
-    /// The snapshot was stored over these items of one type.
-    pub(super) fn overwritten(&self, entity_type: &Arc<str>, ids: Vec<Arc<str>>) {
-        let mut state = self.state();
-        for id in ids {
-            if let Some(item) = state.items.get_mut(&(entity_type.clone(), id)) {
-                item.dirty = true;
-            }
-        }
     }
 }
 
 /// One write of this host, from before its store change until its row is both
-/// written and applied. Dropped before that, its row is not awaited: if the
-/// log has it after all, the store is compared with it once it is read.
+/// written and applied. Dropped before that, its row is not awaited.
 pub(super) struct OwnWrite {
     rows: Arc<OwnRows>,
     key: Key,
@@ -450,15 +457,8 @@ impl Drop for OwnWrite {
         let mut state = self.rows.state();
         if let Some(item) = state.items.get_mut(&self.key) {
             item.writing = item.writing.saturating_sub(1);
-            if !self.done {
-                // The store may hold the write though the log does not.
-                item.dirty = true;
-                if self.sent.is_some() && item.local == self.sent {
-                    item.local = None;
-                }
-            } else if !item.dirty {
-                // Its row follows every row read so far.
-                item.kept = None;
+            if !self.done && self.sent.is_some() && item.local == self.sent {
+                item.local = None;
             }
         }
         state.settle(&self.key);
@@ -490,7 +490,15 @@ mod tests {
         rows.expect(oldest_unread.map(LogId));
         let batch = rows.read(std::iter::once((LogId(id), event, Writer::ThisHost)));
         rows.stored(batch.rows.into_iter().map(|due| (due, true)));
+        compare_kept(rows);
         rows.pass(oldest_unread.map(LogId));
+    }
+
+    /// The reader finds every kept row in the store.
+    fn compare_kept(rows: &OwnRows) {
+        while let Some(batch) = rows.take_kept() {
+            rows.stored(batch.rows.into_iter().map(|due| (due, true)));
+        }
     }
 
     /// A host runs for months, so an item must cost nothing once its rows are
@@ -515,7 +523,11 @@ mod tests {
         read(&rows, 10, &row(5), None);
         assert_eq!(rows.state().items.len(), 1, "while a write runs");
         running.into_iter().for_each(OwnWrite::done);
-        assert!(rows.state().items.is_empty(), "once it has ended");
+        compare_kept(&rows);
+        assert!(
+            rows.state().items.is_empty(),
+            "once it has ended and the reader has compared the row"
+        );
 
         write(&rows, 5, true);
         rows.loading(None);
