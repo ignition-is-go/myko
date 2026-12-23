@@ -12,7 +12,7 @@ use myko_entry::{
     Signer as _, Starts, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
-use myko_node::{Clock, Entropy, Env, Identity, Lapse, Node, Verdict};
+use myko_node::{Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Verdict};
 use myko_proof_slice::{Outcome, Who, World, relaxed};
 
 /// Far above what any of these nodes reads. A walk that a claimed number
@@ -133,8 +133,9 @@ fn stray(w: &World, by: Who, number: u64) -> Outcome<Entry> {
 /// Hands `node` the quarantined entries of two keys. A stranger, whose key
 /// nobody designated, sends a first entry and one that claims `number`. A
 /// designated node, whose key can be stolen, sends one that claims `number`
-/// after the entries of its chain that `node` holds.
-fn visit(w: &mut World, node: Who, designated: Who, number: u64) -> Outcome {
+/// after the entries of its chain that `node` holds. Returns the
+/// stranger's chain.
+fn visit(w: &mut World, node: Who, designated: Who, number: u64) -> Outcome<ChainId> {
     let stranger = w.mesh.start("stranger")?;
     // It names a statement nobody holds, so it waits and is kept.
     let nothing = EntryId::parse(&format!("entry-blake3:{}", "1".repeat(64)))?;
@@ -145,6 +146,7 @@ fn visit(w: &mut World, node: Who, designated: Who, number: u64) -> Outcome {
     let first = w
         .mesh
         .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
+    let chain = first.header().chain();
     for entry in [
         first,
         stray(w, stranger, number)?,
@@ -153,7 +155,7 @@ fn visit(w: &mut World, node: Who, designated: Who, number: u64) -> Outcome {
         w.mesh.deliver(node, &entry)?;
         assert_eq!(w.mesh.shelf(node, &entry)?, Some(Shelf::Quarantined));
     }
-    Ok(())
+    Ok(chain)
 }
 
 fn hand(node: &mut CountingNode, entry: &Entry) -> Outcome<Verdict> {
@@ -212,12 +214,14 @@ fn a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number() -> Outco
             .mesh
             .write_under(guest, &grant, w.project, &relaxed("note", "t", b"x")?)?;
         assert_eq!(w.mesh.deliver(node, &grant)?, Verdict::Accepted);
-        visit(&mut w, node, granter, number)?;
+        let strangers = visit(&mut w, node, granter, number)?;
 
         // The node reads the granter's chain for a removal of the grant.
         let (mut opened, reads) = open_counted(&w, node, 0)?;
         reads.set(0);
         assert_eq!(hand(&mut opened, &write)?, Verdict::Accepted);
+        // It shows nothing of a chain whose entries are all set aside.
+        assert_eq!(opened.head(&strangers)?, HeadReading::Unknown);
         counts.push(reads.get());
     }
     assert_eq!(counts.first(), counts.last());

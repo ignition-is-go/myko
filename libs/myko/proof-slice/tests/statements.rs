@@ -1263,3 +1263,51 @@ fn an_entry_on_another_branch_than_the_named_one_does_not_stand() -> Outcome {
     }
     Ok(())
 }
+
+#[test]
+fn a_lender_withdraws_its_offer_and_the_node_acts_no_further() -> Outcome {
+    let Loan {
+        mut w,
+        lent,
+        other,
+        borrower_node,
+        borrower,
+        ..
+    } = loan()?;
+    let under_borrower = Root::Principal(borrower);
+    let offer = w.mesh.lend(lent, borrower)?;
+    for node in [other, borrower_node] {
+        assert_eq!(w.mesh.deliver(node, &offer)?, Verdict::Accepted);
+    }
+    let acceptance = w.mesh.accept_lending(borrower_node, &offer)?;
+    let draft = relaxed("note", "title", b"lent")?;
+    let before = w
+        .mesh
+        .act_for(lent, borrower, &offer, under_borrower, &draft)?;
+    let after = w
+        .mesh
+        .act_for(lent, borrower, &offer, under_borrower, &draft)?;
+    // Another node of the lender withdraws the offer. The borrower's
+    // acceptance still stands, and alone it lets the node act no further.
+    let withdrawn = state(
+        &mut w.mesh,
+        other,
+        under_borrower,
+        removal_of(&offer, &[&before])?,
+    )?;
+    for entry in [&withdrawn, &before] {
+        assert_eq!(w.mesh.deliver(borrower_node, entry)?, Verdict::Accepted);
+    }
+    assert_eq!(
+        w.mesh.deliver(borrower_node, &after)?,
+        Verdict::NotInForce(Lapse::Removed {
+            statement: offer.header().id(),
+            removal: withdrawn.header().id(),
+        })
+    );
+    assert_eq!(
+        w.mesh.shelf(borrower_node, &acceptance)?,
+        Some(Shelf::Accepted)
+    );
+    Ok(())
+}
