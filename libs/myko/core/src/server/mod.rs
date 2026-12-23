@@ -46,7 +46,7 @@ pub mod history_feed;
 pub mod history_replay;
 mod log_load;
 pub use durable_store::DurableStore;
-pub use log_load::{LoadSummary, LogLoad};
+pub use log_load::{LoadSummary, LogLoad, NotLoaded};
 pub mod partition;
 mod pending_writes;
 pub use pending_writes::PendingWrites;

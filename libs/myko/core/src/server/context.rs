@@ -2854,8 +2854,19 @@ impl MykoServerContext {
     /// The item a logged event holds, or `None` when its type is unknown
     /// here or it does not parse into the type's current shape.
     pub(crate) fn parse_logged(&self, event: &MEvent) -> Option<Arc<dyn AnyItem>> {
-        let parse = self.handler_registry.item_parser(&event.item_type)?;
-        parse(event.item.clone()).ok()
+        self.try_parse_logged(event).ok()
+    }
+
+    pub(crate) fn try_parse_logged(
+        &self,
+        event: &MEvent,
+    ) -> Result<Arc<dyn AnyItem>, super::NotLoaded> {
+        let parse = self
+            .handler_registry
+            .item_parser(&event.item_type)
+            .ok_or(super::NotLoaded::Unregistered)?;
+        parse(event.item.clone())
+            .map_err(|error| super::NotLoaded::Undecodable(format!("{error:#}")))
     }
 
     /// Whether a loaded row of `entity_type` goes through the partition
