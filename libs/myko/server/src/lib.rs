@@ -123,6 +123,7 @@ pub struct MykoServerBuilder {
     history_replay: Option<Arc<dyn myko::server::HistoryReplayProvider>>,
     partitions: Option<myko::server::PartitionSchema>,
     saga_cursor: Option<String>,
+    store: Option<Arc<dyn DurableStore>>,
 }
 
 type AfterInitCallback =
@@ -251,6 +252,28 @@ impl MykoServerBuilder {
         self
     }
 
+    /// Start from `store`, with no Postgres. Every durable write leaves
+    /// through the store's persister, the server takes the store's host id,
+    /// and the rows the store holds are loaded before the server reports
+    /// ready: by [`MykoServer::run`], or by [`MykoServer::load_store`] for a
+    /// caller that uses the server before it runs.
+    ///
+    /// It replaces [`with_postgres`](Self::with_postgres),
+    /// [`with_default_persister`](Self::with_default_persister) and
+    /// [`with_host_id`](Self::with_host_id). A server given any of them as
+    /// well refuses to load. Per-type persister overrides still apply.
+    ///
+    /// Not on a store yet, each refused or absent by name: the saga cursor
+    /// ([`with_saga_cursor`](Self::with_saga_cursor) is refused at startup),
+    /// and history, undo and replay, which answer that no provider is
+    /// configured unless [`with_history_replay`](Self::with_history_replay)
+    /// supplies one.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<dyn DurableStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     /// Configure peer registry for federation.
     #[must_use]
     pub fn with_peer_registry(mut self, config: peer_registry::PeerRegistryConfig) -> Self {
@@ -354,16 +377,45 @@ impl MykoServerBuilder {
 
         let server_info = Arc::new(self.server_info.unwrap_or_default());
 
+        let store_refusal = self.store.as_ref().and_then(|_| {
+            let also: Vec<&str> = [
+                (self.postgres.is_some(), "with_postgres"),
+                (self.default_persister.is_some(), "with_default_persister"),
+                (self.host_id.is_some(), "with_host_id"),
+            ]
+            .into_iter()
+            .filter_map(|(set, name)| set.then_some(name))
+            .collect();
+            (!also.is_empty()).then(|| {
+                format!(
+                    "with_store replaces {}: the store is the server's only log, default \
+                     persister and source of its host id. Remove the other call.",
+                    also.join(" and ")
+                )
+            })
+        });
         let mut server = MykoServer::assemble(MykoServerConfig {
             bind_addr,
             tcp_nodelay: self.tcp_nodelay.unwrap_or(true),
             postgres: self.postgres,
-            host_id: self.host_id,
+            host_id: self
+                .host_id
+                .or_else(|| self.store.as_ref().map(|store| store.host_id())),
             peer_registry: self.peer_registry,
-            default_persister: self.default_persister,
+            default_persister: self
+                .default_persister
+                .or_else(|| self.store.as_ref().map(|store| store.persister())),
             persister_overrides: self.persister_overrides,
             peer_clients: self.peer_clients,
         });
+        if let Some(store) = self.store {
+            server.ready.store(false, Ordering::SeqCst);
+            server.store = Some(StoreStart {
+                store,
+                refusal: store_refusal,
+                loaded: std::sync::Mutex::new(false),
+            });
+        }
         server.after_init = std::sync::Mutex::new(self.after_init);
         server.auth_start = std::sync::Mutex::new(self.auth_start);
         server.server_info = server_info;
@@ -457,6 +509,15 @@ pub struct MykoServer {
     saga_cursor: Option<String>,
     /// How far the sagas have got, for the saga cursor.
     saga_progress: Arc<saga_progress::SagaProgress>,
+    /// The store the server starts from, when it has one.
+    store: Option<StoreStart>,
+}
+
+struct StoreStart {
+    store: Arc<dyn DurableStore>,
+    /// Why this server cannot start on its store, found when it was built.
+    refusal: Option<String>,
+    loaded: std::sync::Mutex<bool>,
 }
 
 impl MykoServer {
@@ -609,6 +670,7 @@ impl MykoServer {
             partitioned: false,
             saga_cursor: None,
             saga_progress: Arc::new(saga_progress::SagaProgress::new()),
+            store: None,
         }
     }
 
@@ -888,6 +950,39 @@ impl MykoServer {
         Ok(())
     }
 
+    /// Load the rows the server's store holds, as [`run`](Self::run) does
+    /// before it serves. It loads once: a second call, and a server with no
+    /// store, do nothing. Relations and the search index are left to `run`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server was also given what the store
+    /// replaces, when the store cannot be read, or when a row is refused
+    /// where it lands. The server stays not ready.
+    pub fn load_store(&self) -> Result<(), String> {
+        let Some(start) = &self.store else {
+            return Ok(());
+        };
+        if let Some(refusal) = &start.refusal {
+            return Err(refusal.clone());
+        }
+        let mut loaded = start
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *loaded {
+            return Ok(());
+        }
+        let mut loading = self.ctx().load_log();
+        start.store.load(&mut loading)?;
+        let summary = loading.finish().map_err(|error| error.to_string())?;
+        tracing::info!("loaded from the store: {summary}");
+        *loaded = true;
+        drop(loaded);
+        self.ready.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Load a snapshot the way startup loads one from Postgres.
     ///
     /// Each SET event's item goes straight into its store. The mutation
@@ -938,7 +1033,7 @@ impl MykoServer {
             }
             return false;
         }
-        true
+        self.ready.load(Ordering::SeqCst)
     }
 
     fn validate_saga_cursor(&self) -> Result<(), String> {
@@ -952,6 +1047,13 @@ impl MykoServer {
             return Err(format!(
                 "Saga cursor `{service}` cannot run on a server with partitions: its tail does not \
                  hand events to sagas"
+            ));
+        }
+        if self.store.is_some() {
+            return Err(format!(
+                "Saga cursor `{service}` needs the Postgres log, and this server starts from a \
+                 store. A store keeps no saga cursor yet: remove with_saga_cursor, and sagas \
+                 react only to writes made while the server runs."
             ));
         }
         if self.config.postgres.is_none() {
@@ -1005,6 +1107,9 @@ impl MykoServer {
                 .map_err(|reason| format!("Postgres startup catch-up failed: {reason}"))?;
             tracing::info!("Postgres caught up, ready to accept connections");
         }
+
+        self.load_store()
+            .map_err(|reason| format!("Loading from the store failed: {reason}"))?;
 
         // Build search index from store data (after catch-up)
         tracing::info!("Building search index...");
