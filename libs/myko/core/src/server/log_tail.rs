@@ -29,7 +29,8 @@ pub struct LogRow {
 ///
 /// A host that has read no other host's row applies nothing, so it can stay
 /// on another row than its log's last. A partitioned server never applies its
-/// own rows again.
+/// own rows again, but counts their ids: an older row of another host that
+/// commits late does not replace them.
 ///
 /// While it lives, the context tracks the writes whose rows it will read.
 /// Dropping it ends that, so a reader that stops costs no memory.

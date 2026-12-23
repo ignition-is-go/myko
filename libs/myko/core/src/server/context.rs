@@ -2778,15 +2778,15 @@ impl MykoServerContext {
     }
 
     fn read_logged_change(&self, change: &[(LogId, &MEvent)]) {
-        let batch = self.own_rows.read(change.iter().filter_map(|(id, event)| {
+        let batch = self.own_rows.read(change.iter().map(|(id, event)| {
             let writer = if !self.wrote(event) {
                 Writer::AnotherHost
             } else if self.reads_back(&event.item_type) {
                 Writer::ThisHost
             } else {
-                return None;
+                Writer::ThisHostAsWritten
             };
-            Some((*id, *event, writer))
+            (*id, *event, writer)
         }));
         self.store_logged(batch, true);
     }

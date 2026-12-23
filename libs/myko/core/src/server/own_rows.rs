@@ -14,6 +14,9 @@
 //!   compared with the store once the write has ended.
 //! - A host that has read no other host's row applies nothing. What it would
 //!   apply it keeps, until it reads one.
+//! - A host that never applies its own rows of a type again, as a partitioned
+//!   server, still has their ids counted, so that an older row cannot replace
+//!   them.
 //!
 //! An entry lives while a write of its item runs or its row is unread, while
 //! a row is kept for it, and while the reader may still hand in a lower id
@@ -84,7 +87,10 @@ impl Item {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Writer {
+    /// This host, whose writes of the row's type are tracked here.
     ThisHost,
+    /// This host, which leaves its rows of the type as it wrote them.
+    ThisHostAsWritten,
     AnotherHost,
 }
 
@@ -290,6 +296,10 @@ impl OwnRows {
                 Writer::AnotherHost => {
                     item.dirty = !item.quiet();
                     false
+                }
+                Writer::ThisHostAsWritten => {
+                    state.settle(&key);
+                    continue;
                 }
                 // The write now running may put its row in the store after
                 // this one, and then fail.
