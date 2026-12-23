@@ -24,11 +24,13 @@ Exit status 0 iff every intended run passes and every mutation is caught.
 """
 import functools
 import itertools
+import resource
 import sys
 import time
 from collections import deque
 
 VERBOSE = "-v" in sys.argv
+FILTER = next((a[9:] for a in sys.argv if a.startswith("--filter=")), "")
 
 
 def bfs(init, succ, inv, final=None, step=None, post=None):
@@ -72,6 +74,12 @@ def replace(tup, i, v):
     return tup[:i] + (v,) + tup[i + 1:]
 
 
+def split_rules(m):
+    """'name~CHECK' runs the rule set `name` with the named check off, to show what the others see."""
+    name, *off = m.split("~")
+    return name, frozenset(off)
+
+
 def tag(msg):
     return msg.split(":")[0] if msg else ""
 
@@ -89,6 +97,7 @@ def tag(msg):
 #   show-replaced   an entry replaced by a later one in the same field can be shown
 #   show-pending    an entry whose predecessor has not arrived is shown
 #   no-collision    concurrent heads are shown without reporting a collision
+#   accept-on-held-pred  an entry is accepted when its predecessor is held, though that one is pending
 MERGE_CASES = {
     "reverse replay": (
         {"N11": ("x", "a", (), 1), "N12": ("y", "c", (), 1), "N21": ("x", "b", (), 1)},
@@ -103,6 +112,10 @@ MERGE_CASES = {
         {"N11": ("x", "a", (), 1), "N12": ("x", "b", ("N11",), 2)},
         {"N1": ("N11", "N12"), "N2": (), "N3": ()},
         {"x": ("N12", frozenset())}),
+    "chain with a missing root": (
+        {"N11": ("x", "a", (), 1), "N12": ("x", "b", ("N11",), 2), "N13": ("x", "c", ("N12",), 3)},
+        {"N1": ("N12", "N13"), "N2": (), "N3": ("N11",)},
+        {"x": ("N13", frozenset())}),
     "different fields both stand": (
         {"N11": ("x", "a", (), 1), "N21": ("y", "b", (), 1)},
         {"N1": ("N11",), "N2": ("N21",)},
@@ -117,7 +130,8 @@ def merge_view(E, held, m):
     while changed:
         changed = False
         for e in held:
-            if e not in acc and (m == "show-pending" or all(p in acc for p in E[e][2])):
+            if e not in acc and (m == "show-pending" or all(p in (held if m == "accept-on-held-pred" else acc)
+                                                              for p in E[e][2])):
                 acc.add(e)
                 changed = True
 
@@ -210,34 +224,51 @@ def merge_model(case, m):
 # =============================================================================
 # fork: two entries with one number in one chain; receipts; removal statement
 # Case: forked chain. Rule (adopted): a post-fork entry stands only if receipts
-# from a majority of the designated nodes cover it.
+# from a majority of the voters cover it.
 # =============================================================================
-# Key k1 of node W: e1 (seq 1) everywhere, then a2, a3 on one branch at N1 and
-# b2 on the other at N2. Designated nodes D1..Dk start with e1 only. Each signs
-# a receipt for the head of its k1 chain while it has not seen the fork. When
-# the owner decides, a designated majority signs the removal statement R that
-# names a2 and b2 as the last accepted entries and k2 as the new key. Then W
-# writes c1 under k2 at N1. Every node, designated or not, is a holder whose
-# view is checked.
+# Key k1 of node W: e1 (seq 1) everywhere, then a2, a3 on one branch and b2 on
+# the other. Voters D1..Dk start with e1 only. Each signs a receipt for the
+# head of its k1 chain while it has not seen the fork. When the owner decides,
+# the removal is a strict record with one fixed content: the last accepted
+# entry of each branch (its cut) and the new key k2. The a branch may be cut
+# at a2 or at a3. A voter signs one cut, once it holds both branches and the
+# entry the cut names, and never a cut below an entry it receipted. A holder
+# acts once a voter majority signed the same cut. Acting freezes the key
+# whether or not the holder has both branches: old-key entries stand only up
+# to the cut, and the new key's entry stands. W writes c1 under k2 at N1. The
+# model has no node ids.
+# Two holders: N1 starts with the a branch and N2 with b2. One holder: N1
+# starts with e1 and every entry reaches it in any chain order. That checks
+# every per-holder property at voter counts two holders cannot reach.
 FORK_E = {"e1": ("k1", 1, None), "a2": ("k1", 2, "e1"), "a3": ("k1", 3, "a2"),
           "b2": ("k1", 2, "e1"), "c1": ("k2", 1, None)}
-# Literal coverage table, the oracle's own: a receipt for r covers these post-fork entries.
+# Coverage used by the rule: a receipt for r covers these post-fork entries.
 COVER = {"a2": {"a2"}, "a3": {"a2", "a3"}, "b2": {"b2"}}
 BRANCH = {"a2": "a", "a3": "a", "b2": "b"}
-REMOVAL_NAMES = {"a2", "b2"}
+# Literal oracle tables, written apart from the rule.
+O_COVERS = {("a2", "a2"), ("a3", "a2"), ("a3", "a3"), ("b2", "b2")}     # (receipt, entry it covers)
+O_MAJ = {1: 1, 2: 2, 3: 2, 4: 3}                                        # voters -> smallest majority
+O_HEADS = {"a2": {"a2", "b2"}, "a3": {"a2", "a3", "b2"}}                # cut of the a branch -> entries that stand
 # Mutations:
 #   first-seen            the second branch to arrive is dropped
 #   receipt-before-report a receipt counts only if held when the fork was first seen
-#   one-receipt           one designated node's receipt is enough
-#   half-counts           receipts from exactly half the designated nodes are enough
+#   one-receipt           one voter's receipt is enough
+#   half-counts           receipts from exactly half the voters are enough
 #   accept-both           both branches stand with no receipt and no removal (verifier A, line 235)
 #   new-key-early         the new key's entry is accepted before the removal arrives (verifier A, line 232)
 #   old-key-after-fork    a post-fork entry under the old key stands without receipts
 #   no-freeze             a node holding both branches does not report the key frozen
-#   dishonest-receipt     a designated node signs receipts after it has seen the fork
+#   dishonest-receipt     a voter signs receipts after it has seen the fork
 #   removal-ignored       the removal does not make the named entries stand
 #   removal-one-branch    the removal is applied to one branch only
 #   count-non-voter       a receipt from a signer that does not vote counts toward a fork
+#   removal-minority      a holder acts on removal signatures from one voter
+#   removal-unseen        a voter signs the removal before it has seen both branches
+#   removal-needs-both    a holder freezes on the removal only when it holds both branches
+#   removal-below-receipt a voter signs a cut below an entry it receipted
+#   receipt-same-branch   a voter that has seen the fork signs a receipt for a later head on the branch it
+#                         already receipted. Harmless while no removal exists. It breaks once the voter
+#                         has signed a cut, because the later receipt is not under that cut.
 # Alternative, reported and not a mutation:
 #   alt-hold-both         the verifier's proposal: one receipt suffices unless receipts cover two branches
 
@@ -249,7 +280,12 @@ def fork_view(ns, k, m):
     for e in held:
         seqs.setdefault(FORK_E[e][:2], set()).add(e)
     fork_at = min((n for (kk, n), es in seqs.items() if kk == "k1" and len(es) > 1), default=None)
-    frozen = fork_at is not None and m != "no-freeze"
+    m, _ = split_rules(m)
+    signed = [c for _, c in removal]
+    cut = next((c for c in ("a2", "a3") if signed.count(c) * 2 > k or (m == "removal-minority" and c in signed)), None)
+    acting = cut is not None
+    names = {"a2", "b2"} | ({"a3"} if cut == "a3" else set())
+    frozen = (fork_at is not None or (acting and m != "removal-needs-both")) and m != "no-freeze"
     counted = at_fork if m == "receipt-before-report" else receipts
     counted = counted or frozenset()
 
@@ -263,14 +299,14 @@ def fork_view(ns, k, m):
         if prev and prev not in held:
             continue
         if kk == "k2":
-            if removal or m == "new-key-early":
+            if acting or m == "new-key-early":
                 acc.add(e)
             continue
-        if not frozen or n < fork_at:
+        if not frozen or n < (fork_at or 2):
             acc.add(e)
             continue
-        if removal and m != "removal-ignored":
-            if e in REMOVAL_NAMES and not (m == "removal-one-branch" and e == "b2"):
+        if acting and m != "removal-ignored":
+            if e in names and not (m == "removal-one-branch" and e == "b2"):
                 acc.add(e)
             continue
         c = len(signers(e))
@@ -291,18 +327,28 @@ def fork_view(ns, k, m):
     return frozenset(acc), frozen
 
 
-def fork_model(k, decide, m, signer=False, a3=True):
+def fork_model(k, decide, rules, signer=False, a3=True, holders=2):
+    m, off = split_rules(rules)
     D = tuple(f"D{i + 1}" for i in range(k))          # voters; every voter signs receipts
     S = ("S1",) if signer else ()                      # a receipt signer that does not vote
     SIG = D + S
-    NODES = ("N1", "N2")                               # the holders whose views are checked
-    # A signer's state is the post-fork entries it has seen. It sees them from the network in chain order
-    # and signs a receipt for its chain head while it has not seen the fork. Signers are holders too, but
-    # their own views are not checked here: N1 and N2 are the checked holders. Receipts are published by
-    # their signer to each checked holder.
+    NODES = ("N1", "N2")[:holders]                     # the holders whose views are checked
+    ENTRIES = ("a2", "a3", "b2") if a3 else ("a2", "b2")
+    # A signer's state is (post-fork entries seen, receipts signed, cut it signed or None). It sees entries
+    # from the network in chain order and signs a receipt for its chain head while it has not seen the fork.
+    # Signers' own views are not checked here.
 
     def has_fork(held):
         return {"a2", "b2"} <= held
+
+    def o_acting(ns):
+        return o_cut(ns) is not None
+
+    def o_cut(ns):
+        for c in O_HEADS:
+            if len({d for d, x in ns[2] if x == c and d in D}) >= O_MAJ[k]:
+                return c
+        return None
 
     def with_entry(ns, e):
         held, receipts, removal, at_fork = ns
@@ -313,92 +359,110 @@ def fork_model(k, decide, m, signer=False, a3=True):
             at_fork = receipts
         return (held2, receipts, removal, at_fork)
 
-    def signed(seen, d):
-        # the receipts an honest signer has signed, given what it has seen, in chain order
-        return seen
-
     def succ(s):
-        nodes, sigs, removal_out, w_wrote = s
+        nodes, sigs, _, w_wrote = s
         out = []
-        for i, a in enumerate(NODES):
+        if holders == 1:
+            for e in ENTRIES:
+                if e not in nodes[0][0] and FORK_E[e][2] in nodes[0][0]:
+                    nb = with_entry(nodes[0], e)
+                    if nb != nodes[0]:
+                        out.append((f"{e} reaches N1", ((nb,), sigs, None, w_wrote)))
+        for i, a in enumerate(NODES if holders == 2 else ()):
             j = 1 - i
             held, rc, rm, af = nodes[j]
             for e in sorted(e for e in nodes[i][0] - held if FORK_E[e][2] in held or FORK_E[e][2] is None):
                 nb = with_entry(nodes[j], e)
                 if nb != nodes[j]:
-                    out.append((f"{a} sends {e} to {NODES[j]}", ((replace(nodes, j, nb)), sigs, removal_out,
-                                                                   w_wrote)))
-            if nodes[i][2] and not rm:
-                out.append((f"{a} sends removal to {NODES[j]}", (replace(nodes, j, (held, rc, True, af)), sigs,
-                                                                   removal_out, w_wrote)))
+                    out.append((f"{a} sends {e} to {NODES[j]}", ((replace(nodes, j, nb)), sigs, None, w_wrote)))
+            if not nodes[i][2] <= rm:
+                out.append((f"{a} sends its removal signatures to {NODES[j]}",
+                            (replace(nodes, j, (held, rc, rm | nodes[i][2], af)), sigs, None, w_wrote)))
         for x, d in enumerate(SIG):
-            seen, rcpt = sigs[x]
-            for e in ("a2", "a3", "b2"):
-                if (e != "a3" or a3) and e not in seen and FORK_E[e][2] in seen | {"e1"}:
-                    seen2 = seen | {e}
-                    out.append((f"{d} sees {e}", (nodes, replace(sigs, x, (seen2, rcpt)), removal_out, w_wrote)))
+            seen, rcpt, rsig = sigs[x]
+            for e in ENTRIES:
+                if e not in seen and FORK_E[e][2] in seen | {"e1"}:
+                    out.append((f"{d} sees {e}", (nodes, replace(sigs, x, (seen | {e}, rcpt, rsig)), None, w_wrote)))
             heads = [e for e in seen if not any(FORK_E[y][2] == e for y in seen)]
             if m == "dishonest-receipt":
                 cands = seen
+            elif has_fork(seen):
+                cands = ([h for h in heads if BRANCH[h] in {BRANCH[r] for r in rcpt}]
+                         if m == "receipt-same-branch" else [])
             else:
-                cands = [] if has_fork(seen) else heads
+                cands = heads
             for h in sorted(cands):
                 if h not in rcpt:
-                    out.append((f"{d} signs receipt for {h}", (nodes, replace(sigs, x, (seen, rcpt | {h})),
-                                                               removal_out, w_wrote)))
+                    out.append((f"{d} signs receipt for {h}", (nodes, replace(sigs, x, (seen, rcpt | {h}, rsig)),
+                                                               None, w_wrote)))
             for r in sorted(rcpt):
                 for j, b in enumerate(NODES):
                     held, rc, rm, af = nodes[j]
-                    if (d, r) not in rc and not rm:      # a holder of the removal ignores receipts
+                    if (d, r) not in rc and not o_acting(nodes[j]):   # receipts no longer matter once it acts
                         out.append((f"{d} publishes receipt for {r} to {b}",
-                                    (replace(nodes, j, (held, rc | {(d, r)}, rm, af)), sigs, removal_out, w_wrote)))
-        if decide and not removal_out:
-            voters_seen = sum(has_fork(sigs[x][0]) for x in range(k))
-            if voters_seen * 2 > k:
+                                    (replace(nodes, j, (held, rc | {(d, r)}, rm, af)), sigs, None, w_wrote)))
+            if decide and d in D and rsig is None and (has_fork(seen) or m == "removal-unseen"):
+                for c in ("a2", "a3"):
+                    if c in seen and (c == "a3" or "a3" not in rcpt or m == "removal-below-receipt"):
+                        out.append((f"{d} signs the removal with the cut at {c}",
+                                    (nodes, replace(sigs, x, (seen, rcpt, c)), None, w_wrote)))
+            if rsig is not None:
                 for j, b in enumerate(NODES):
                     held, rc, rm, af = nodes[j]
-                    out.append((f"a voter majority signs the removal (last accepted a2 and b2, new key k2) and "
-                                f"sends it to {b}", (replace(nodes, j, (held, rc, True, af)), sigs, True, w_wrote)))
+                    if (d, rsig) not in rm:
+                        out.append((f"{d} sends its removal signature to {b}",
+                                    (replace(nodes, j, (held, rc, rm | {(d, rsig)}, af)), sigs, None, w_wrote)))
         if nodes[0][2] and not w_wrote:
-            out.append(("W writes c1 under k2 (same node id) at N1",
-                        (replace(nodes, 0, with_entry(nodes[0], "c1")), sigs, removal_out, True)))
+            out.append(("W writes c1 under k2 at N1",
+                        (replace(nodes, 0, with_entry(nodes[0], "c1")), sigs, None, True)))
         return out
 
     def o_signers(ns, e):
         held, receipts, _, _ = ns
-        return {d for d, r in receipts if r in held and e in COVER[r] and d in D}
+        return {d for d, r in receipts if r in held and (r, e) in O_COVERS and d in D}
+
+    def o_want(ns):
+        named = O_HEADS[o_cut(ns)]
+        return {e for e in ns[0] if e == "e1" or e == "c1" or e in named}
+
+    def seen_fork(ns):
+        return has_fork(ns[0]) or o_acting(ns)
 
     def inv(s):
         nodes, sigs, _, _ = s
-        for d, (seen, rcpt) in zip(SIG, sigs):
+        for d, (seen, rcpt, rsig) in zip(SIG, sigs):
             if len({BRANCH[r] for r in rcpt}) > 1:
                 return f"RECEIPT: {d} signed receipts on both branches"
+            if rsig is not None and not has_fork(seen):
+                return f"REMOVAL-SIGNER: {d} signed the removal without having seen both branches"
         for n, ns in zip(NODES, nodes):
             held, receipts, removal, _ = ns
             acc, frozen = fork_view(ns, k, m)
-            if frozen != has_fork(held):
-                return f"FREEZE: {n} holds both={has_fork(held)} but reports frozen={frozen}"
-            if "c1" in acc and not removal:
-                return f"NEW-KEY: {n} accepts c1 under k2 before it holds the removal"
-            if has_fork(held) and not removal:
+            if frozen != seen_fork(ns) and "FREEZE" not in off:
+                return f"FREEZE: {n} holds both={has_fork(held)}, acting removal={o_acting(ns)}, frozen={frozen}"
+            if "c1" in acc and not o_acting(ns):
+                return f"NEW-KEY: {n} accepts c1 under k2 before it holds a voter majority's removal"
+            if has_fork(held) and not o_acting(ns):
                 for e in ("a2", "a3", "b2"):
                     if m.startswith("alt-"):
                         break                            # an alternative rule is judged on rule-neutral checks
-                    if e in acc and len(o_signers(ns, e)) * 2 <= k:
+                    if e in acc and len(o_signers(ns, e)) < O_MAJ[k]:
                         return (f"HOLD: {n} lets post-fork {e} stand with receipts from voters "
                                 f"{sorted(o_signers(ns, e))} of {k}")
                 if {"a2", "b2"} <= acc:
                     return f"AT-MOST-ONE: {n} lets both branches stand before the removal"
-            if removal and has_fork(held):
-                want = {e for e in ("e1", "a2", "b2", "c1") if e in held}
-                if acc != want:
-                    return f"REMOVAL: {n} holds the removal and accepts {sorted(acc)}, expected {sorted(want)}"
+            if o_acting(ns):
+                for e in sorted(held & {"a2", "a3", "b2"} - acc):
+                    if sum(any((r, e) in O_COVERS for r in sigs[x][1]) for x in range(k)) >= O_MAJ[k]:
+                        return f"MAJORITY-LOST: {n} acts on the removal and drops {e}, which a voter majority receipted"
+            if o_acting(ns) and acc != o_want(ns):
+                return f"REMOVAL: {n} acts on the removal and accepts {sorted(acc)}, expected {sorted(o_want(ns))}"
         return None
 
     def step(s, t):
-        # An entry that stands at a holder after it has seen the fork is never held again, until the removal.
+        # An entry that stands at a holder that has seen the fork, or acts on the removal, is never held again.
         for n, a, b in zip(NODES, s[0], t[0]):
-            if a != b and has_fork(a[0]) and not b[2]:
+            if a != b and seen_fork(a) and "FLIP" not in off:
                 lost = fork_view(a, k, m)[0] - fork_view(b, k, m)[0]
                 if lost:
                     return f"FLIP: {n} had {sorted(lost)} standing and then held it"
@@ -411,33 +475,50 @@ def fork_model(k, decide, m, signer=False, a3=True):
             if not {"a2", "b2"} <= ns[0]:
                 return f"KEEP-BOTH: {n} does not hold both branches"
         views = [fork_view(ns, k, m) for ns in nodes]
-        if views[0] != views[1]:
+        if len(views) == 2 and views[0] != views[1]:
             return "CONVERGENCE: " + " / ".join(f"{n} accepts {sorted(a)}" for n, (a, f) in zip(NODES, views))
-        if decide and views[0][0] != {"e1", "a2", "b2", "c1"}:
-            return f"REMOVAL: at rest holders accept {sorted(views[0][0])}"
+        cuts = [s[1][x][2] for x in range(k)]
+        if decide and any(cuts.count(c) >= O_MAJ[k] for c in O_HEADS):
+            if o_cut(nodes[0]) is None or views[0][0] != O_HEADS[o_cut(nodes[0])] | {"e1", "c1"}:
+                return f"REMOVAL: at rest holders accept {sorted(views[0][0])}"
+        elif decide and len(set(cuts)) < 2:
+            return f"REMOVAL: at rest no cut has a majority, though the voters did not split: {cuts}"
+        return None
+
+    def post(states):
+        # Every cut can take effect: the rule on receipts must not block the removal.
+        if decide:
+            got = {o_cut(ns) for st in states for ns in st[0]} - {None}
+            if got != ({"a2", "a3"} if a3 else {"a2"}):
+                return f"REMOVAL-LIVE: only the cuts {sorted(got)} ever take effect"
         return None
 
     def canon(s):
         # Symmetry reduction: voters are interchangeable, so they are renamed in an order fixed by their own
         # state. Every check counts voters and never names one, so this is sound; traces show the new names.
         nodes, sigs, ro, w = s
-        order = sorted(range(k), key=lambda i: (tuple(sorted(sigs[i][0])), tuple(sorted(sigs[i][1])),
-                                                tuple(sorted(r for d, r in nodes[0][1] if d == D[i])),
-                                                tuple(sorted(r for d, r in nodes[1][1] if d == D[i]))))
+
+        def key(i):
+            return (tuple(sorted(sigs[i][0])), tuple(sorted(sigs[i][1])),
+                    sigs[i][2] or "",
+                    tuple(tuple(tuple(sorted(r for d, r in part or () if d == D[i])) for part in ns[1:]) for ns in nodes))
+        order = sorted(range(k), key=key)
         ren = {D[old]: D[new] for new, old in enumerate(order)}
 
         def rr(x):
             return None if x is None else frozenset((ren.get(d, d), r) for d, r in x)
-        nn = tuple((h, rr(rc), rm, rr(af)) for h, rc, rm, af in nodes)
+        nn = tuple((h, rr(rc), rr(rm), rr(af)) for h, rc, rm, af in nodes)
         return (nn, tuple(sigs[old] for old in order) + sigs[k:], ro, w)
 
     def succ_c(s):
         return [(lab, canon(t)) for lab, t in succ(s)]
 
-    init = (((frozenset({"e1", "a2", "a3"} if a3 else {"e1", "a2"}), frozenset(), False, None),
-             (frozenset({"e1", "b2"}), frozenset(), False, None)),
-            tuple((frozenset(), frozenset()) for _ in SIG), False, False)
-    return canon(init), succ_c, inv, final, step, None
+    init = (((frozenset({"e1", "a2", "a3"} if a3 else {"e1", "a2"}), frozenset(), frozenset(), None),
+             (frozenset({"e1", "b2"}), frozenset(), frozenset(), None)),
+            tuple((frozenset(), frozenset(), None) for _ in SIG), None, False)
+    if holders == 1:
+        init = (((frozenset({"e1"}), frozenset(), frozenset(), None),),) + init[1:]
+    return canon(init), succ_c, inv, final, step, post
 
 
 # =============================================================================
@@ -517,13 +598,14 @@ def found_model(m):
 # Cases: designated-node change, minority strict write.
 # =============================================================================
 # List 1 has four voters so that exactly half is a distinct case.
-LISTS = {1: frozenset("ABCD"), 2: frozenset("CDEFG"), 3: frozenset("FGH")}
+# List 3 has four voters so that exactly half of a new list is a distinct case.
+LISTS = {1: frozenset("ABCD"), 2: frozenset("CDEFG"), 3: frozenset("FGHI")}
 # Literal oracle: the minimal signer sets that are a majority of each list.
 MIN_MAJ = {1: ["ABC", "ABD", "ACD", "BCD"],
            2: ["CDE", "CDF", "CDG", "CEF", "CEG", "CFG", "DEF", "DEG", "DFG", "EFG"],
-           3: ["FG", "FH", "GH"]}
+           3: ["FGH", "FGI", "FHI", "GHI"]}
 # Literal oracle for the walk: (changes held, in order) -> list version the receiver ends on.
-WALK_WANT = {(1, 2): 3, (2, 1): 3, (2,): 1, (1,): 2, (): 1}
+WALK_WANT = {(1, 2): 3, (2, 1): 3, (2,): 1, (1,): 2, (): 1, (1, 2, 1): 3, (1, 1): 2, (1, 2, 2, 1): 3}
 # Mutations:
 #   half-counts      exactly half a list counts as a majority
 #   new-only         a change needs only the new list's majority
@@ -533,6 +615,8 @@ WALK_WANT = {(1, 2): 3, (2, 1): 3, (2,): 1, (1,): 2, (): 1}
 #   skip-walk        a receiver applies a change whose base version it does not hold
 #   reverify-current an old-list strict entry is checked against the receiver's current list
 #   double-step      an accepted change raises the list version by two
+#   replay-rollback  a replayed older change is applied again and sets the version back
+#   half-new         a change counts exactly half of the new list as its majority
 
 
 def maj(signers, L, m):
@@ -548,6 +632,8 @@ def verify_change(signers, frm, m):
         return maj(signers, frm, m)
     if m == "any-two":
         return len(signers & (LISTS[frm] | LISTS[frm + 1])) >= 2
+    if m == "half-new":
+        return maj(signers, frm, m) and len(signers & LISTS[frm + 1]) * 2 >= len(LISTS[frm + 1])
     return maj(signers, frm, m) and maj(signers, frm + 1, m)
 
 
@@ -566,7 +652,7 @@ def verify_walk(order, m):
     while progressed:
         progressed = False
         for frm in list(pending):
-            if frm == have or (m == "skip-walk" and frm > have):
+            if frm == have or (m == "skip-walk" and frm > have) or (m == "replay-rollback" and frm < have):
                 have = frm + (2 if m == "double-step" else 1)
                 pending.remove(frm)
                 progressed = True
@@ -604,39 +690,54 @@ def verify_check(m):
 
 # =============================================================================
 # handover: honest voters signing one at a time, change of the designated list
-# Cases: three-voter handover, designated-node change (safety).
+# Cases: three-voter handover, designated-node change (safety), split votes.
 # =============================================================================
-# One strict record with versions 1 and 2. List 1 = A,B,C and list 2 = B,C,D.
-# Every signature is its own step. A voter signs (rv, value) under list L when
-# it is on L, knows the commit of rv - 1, and has signed no other value at rv.
-# Under list 1 the proposal is x; it may sign only while it has not signed the
-# change (rule 3). Under list 2 it must hold the committed change, and the
-# proposal is the value the change carries for rv, else y (rule 2). Each voter
-# signs the change on its own; its signature carries its own votes. The change
-# commits when a majority of each list has signed it; the votes it carries are
-# those of the old-list voters that had signed by then. A version commits when
-# a majority of a list in force signed it. A list-1 proof still verifies after
-# the change.
+# One strict record with versions 1..RV. List 1 = A,B,C and list 2 = B,C,D.
+# Every signature is its own step. Under list 1 a voter may sign any value of
+# vals1 at version 1 (two by default, so two values compete) and of vals2 at
+# later versions (one by default, to bound the state count). A voter
+# signs at most one value per (record version, list version), and only when it
+# knows the commit of rv - 1. A voter that signed the change signs nothing more
+# under list 1 (rule 3). Each voter signs the change on its own and its
+# signature carries its own votes (rule 2). The change commits when a majority
+# of each list has signed; it carries the signer set and the votes of the
+# old-list signers at that moment. A list-2 voter must hold the committed
+# change and signs only a value the new-voter rule `pick` allows:
+#   any         any carried value, else the free value y (the roadmap's text, read literally)
+#   unanimous   the carried value when every carried vote names it; none if they disagree; y if none
+#   maj-free    the value a majority of list 1 carried; else y
+#   maj-unan    the value a majority of list 1 carried; else unanimous
+#   possible    a value "can commit" if its carried votes plus the list-1 voters whose change signature the
+#               new voter does not hold make a list-1 majority. If one value can, sign only that one. If
+#               two can, sign nothing until another change signature arrives. If none can, sign any value.
+#               This is the intended rule. It counts signatures made after the change committed.
+#   possible-at-commit  the same, using only the signatures the change committed with
+#   possible-either     the same as possible-at-commit, but when two values can commit it signs either
+# A version commits when a majority of a list in force signed one value at it.
 # Mutations:
 #   carry-committed  the change carries only the commits its signers knew (verifier D)
 #   no-carry         list-2 voters ignore what the change carries
 #   no-freeze        a voter that signed the change goes on signing under list 1
 #   change-new-only  the change commits on a majority of the new list alone
-# Not mutations here, because this model shows they are not needed for SPLIT
-# (measured): a change committed on the old majority alone, and a voter signing
-# a second value at one version. The first is caught by the verify model, where
-# the receiver refuses it. The second cannot split because each list offers one
-# value per version and rules 2 and 3 already hold.
+#   change-old-only  the change commits on a majority of the old list alone
+#   two-values       a voter signs a second value at one version under one list
+#   one-per-version  (stuck runs) a voter that voted at a record version never votes at it again, even
+#                    under the new list
 # Alternative, reported: freeze-on-learn also freezes voters that only learned the change.
 HV = "ABCD"
-HL = {1: frozenset("ABC"), 2: frozenset("BCD")}
+# Literal oracle: the minimal majorities of each list.
+H_MIN_MAJ = {"ABC": ("AB", "AC", "BC"), "BCD": ("BC", "BD", "CD")}
 
 
-def handover_model(m):
+def handover_model(rules, pick="possible", vals1=("x", "z"), rvs=(1, 2), change_on=True, stuck=False, hl2="BCD",
+                   vals2=("x",), free=("y",)):
+    m, off = split_rules(rules)
+    HL = {1: frozenset("ABC"), 2: frozenset(hl2)}
     idx = {v: i for i, v in enumerate(HV)}
+    n1 = len(HL[1])
 
     # voter: (votes frozenset (rv, val, L), known commits frozenset (rv, val), change signature or None, learned)
-    # global: (voters, change carried set or None)
+    # global: (voters, change) with change None or (signers, carried frozenset (w, rv, val))
     def commits(voters, change):
         out = set()
         for L in (1, 2):
@@ -655,6 +756,39 @@ def handover_model(m):
     def known_rv(vs):
         return max((rv for rv, _ in vs[1]), default=0)
 
+    def allowed2(voters, change, rv):
+        """The values a list-2 voter may sign at rv."""
+        anything = {f"{y}{rv}" for y in free}
+        if m == "no-carry":
+            return anything
+        at_commit = pick_from(*change, rv, anything)
+        if pick != "possible":
+            return at_commit
+        # A voter that signs the change after it committed is frozen like any other signer, and its signature
+        # carries its votes. A new voter may or may not have received such late signatures.
+        signers = frozenset(w for w in HV if voters[idx[w]][2] is not None)
+        carried = frozenset((w, r, x) for w in HL[1] & signers for r, x in voters[idx[w]][2])
+        return at_commit | pick_from(signers, carried, rv, anything)
+
+    def pick_from(signers, carried, rv, anything):
+        cv = [x for w, r, x in carried if r == rv]
+        vals = set(cv)
+        majv = {x for x in vals if cv.count(x) * 2 > n1}
+        unanimous = vals if len(vals) == 1 else (set() if vals else anything)
+        if pick == "any":
+            return vals or anything
+        if pick == "unanimous":
+            return unanimous
+        if pick == "maj-free":
+            return majv or anything
+        if pick == "maj-unan":
+            return majv or unanimous
+        unknown = len(HL[1] - signers)
+        can = {x for x in (vals1 if rv == 1 else vals2) if (cv.count(x) + unknown) * 2 > n1}
+        if len(can) > 1:
+            return can if pick == "possible-either" else set()
+        return can or anything
+
     def succ(s):
         voters, change = s
         out = []
@@ -669,22 +803,22 @@ def handover_model(m):
                     continue
                 if L == 2 and not learned:
                     continue
-                for rv in (1, 2):
+                for rv in rvs:
                     if known_rv(voters[i]) != rv - 1:
                         continue
-                    if L == 1:
-                        val = f"x{rv}"
-                    else:
-                        carried = {x for r, x in change if r == rv} if m != "no-carry" else set()
-                        val = min(carried) if carried else f"y{rv}"
-                    if (rv, val, L) in votes:
-                        continue
-                    if m != "two-values" and any(r == rv and x != val for r, x, _ in votes):
-                        continue
-                    nv = replace(voters, i, (votes | {(rv, val, L)}, known, sig, learned))
-                    out.append((f"{v} signs v{rv}={val} under list {L}", (nv, change)))
-            if sig is None and v in HL[1] | HL[2]:
-                snap = known if m == "carry-committed" else frozenset((r, x) for r, x, _ in votes)
+                    for val in sorted((vals1 if rv == 1 else vals2) if L == 1 else allowed2(voters, change, rv)):
+                        if (rv, val, L) in votes:
+                            continue
+                        if m != "two-values" and any(r == rv and (LL == L or m == "one-per-version")
+                                                     for r, _, LL in votes):
+                            continue
+                        nv = replace(voters, i, (votes | {(rv, val, L)}, known, sig, learned))
+                        out.append((f"{v} signs v{rv}={val} under list {L}", (nv, change)))
+            if change_on and sig is None and v in HL[1] | HL[2]:
+                if m == "carry-committed":
+                    snap = known
+                else:
+                    snap = frozenset((r, x) for r, x, LL in votes if LL == 1)
                 nv = replace(voters, i, (votes, known, snap, learned))
                 nc = change
                 if change is None:
@@ -696,7 +830,8 @@ def handover_model(m):
                     if m == "change-old-only":
                         ok_new = True
                     if ok_old and ok_new:
-                        nc = frozenset().union(*(nv[idx[w]][2] for w in old)) if old else frozenset()
+                        signers = frozenset(w for w in HV if nv[idx[w]][2] is not None)
+                        nc = (signers, frozenset((w, r, x) for w in old for r, x in nv[idx[w]][2]))
                 out.append((f"{v} signs the change to list 2 carrying {sorted(snap)}"
                             + (" (change commits)" if nc != change else ""), (nv, nc)))
             if change is not None and not learned:
@@ -710,6 +845,12 @@ def handover_model(m):
         return out
 
     def inv(s):
+        voters, change = s
+        if change is not None and "CHANGE-PROOF" not in off:
+            signers = change[0]
+            for L in (1, 2):
+                if not any(set(x) <= signers for x in H_MIN_MAJ["ABC" if L == 1 else hl2]):
+                    return f"CHANGE-PROOF: the change committed with signers {''.join(sorted(signers))}, no majority of list {L}"
         seen = {}
         for rv, val, L, S in commits(*s):
             if seen.setdefault(rv, (val, L, S))[0] != val:
@@ -719,13 +860,144 @@ def handover_model(m):
         return None
 
     def post(states):
-        # The handover must be live: some run commits version 2 under list 2.
-        if not any(rv == 2 and L == 2 for st in states for rv, _, L, _ in commits(*st)):
-            return "NO-PROGRESS: no run commits version 2 under list 2"
+        if not change_on or stuck:
+            return None
+        top = max(rvs)
+        if not any(rv == top and L == 2 for st in states for rv, _, L, _ in commits(*st)):
+            return f"NO-PROGRESS: no run commits version {top} under list 2"
         return None
 
+    def decided(s):
+        return any(rv == rvs[0] for rv, _, _, _ in commits(*s))
+
     init = (tuple((frozenset(), frozenset(), None, False) for _ in HV), None)
+    if stuck:
+        return init, succ, inv, decided
     return init, succ, inv, None, None, post
+
+
+def bfs_stuck(init, succ, inv, decided):
+    """Explore every state, then report the shortest trace to a state from which no continuation decides."""
+    ids = {init: 0}
+    order = [init]
+    parent = [None]
+    rev = [[]]
+    i = 0
+    while i < len(order):
+        s = order[i]
+        msg = inv(s)
+        if msg:
+            return len(order), msg, []
+        for lab, t in succ(s):
+            j = ids.get(t)
+            if j is None:
+                j = ids[t] = len(order)
+                order.append(t)
+                parent.append((i, lab))
+                rev.append([])
+            rev[j].append(i)
+        i += 1
+    good = [decided(s) for s in order]
+    stack = [k for k, g in enumerate(good) if g]
+    while stack:
+        k = stack.pop()
+        for p in rev[k]:
+            if not good[p]:
+                good[p] = True
+                stack.append(p)
+    for k, g in enumerate(good):        # BFS order: the first bad state has the shortest trace
+        if not g:
+            out = []
+            while parent[k] is not None:
+                k, lab = parent[k]
+                out.append(lab)
+            return len(order), "STUCK: from this state no continuation decides the version", out[::-1]
+    return len(order), None, None
+
+
+# =============================================================================
+# rounds: numbered rounds within one record version (the smallest addition that
+# removes a stuck split vote)
+# =============================================================================
+# Three voters, three values, one record version, rounds 1..R. Round 1 is plain
+# strict commit: each voter signs any one value. A voter may promise a higher
+# round r, after which it signs nothing below r. Round r >= 2 has one value,
+# fixed once a majority promised r: the value of the highest earlier round they
+# voted in; when that is round 1, the only value that could still have reached
+# a majority there (counting non-promisers as possible votes), none fixed while
+# two could, and a free choice when none could or nobody voted.
+# Mutations:
+#   round-free          a new round's value is chosen freely, ignoring what a majority saw
+#   vote-below-promise  a voter signs in a round below the one it promised
+#   round-two-values    a round from 2 up may carry more than one value, as if it had two proposers
+RD_V = ("A", "B", "C")
+RD_VALS = ("x", "z", "w")
+
+
+def rounds_model(m, R=3, stuck=False):
+    n = len(RD_V)
+
+    def commits(s):
+        voters, _ = s
+        tally = {}
+        for v, (_, votes) in zip(RD_V, voters):
+            for r, x in votes:
+                tally.setdefault((r, x), set()).add(v)
+        return {(r, x) for (r, x), S in tally.items() if len(S) * 2 > n}
+
+    def fixable(voters, r):
+        P = [vs for vs in voters if vs[0] >= r]
+        if len(P) * 2 <= n:
+            return set()
+        if m == "round-free":
+            return set(RD_VALS)
+        earlier = [(rr, x) for _, votes in P for rr, x in votes if rr < r]
+        if not earlier:
+            return set(RD_VALS)
+        h = max(rr for rr, _ in earlier)
+        at = [x for rr, x in earlier if rr == h]
+        if h >= 2:
+            return {at[0]}
+        poss = {x for x in RD_VALS if at.count(x) + (n - len(P)) > n / 2}
+        return poss if len(poss) == 1 else (set(RD_VALS) if not poss else set())
+
+    def succ(s):
+        voters, props = s
+        out = []
+        for i, v in enumerate(RD_V):
+            p, votes = voters[i]
+            for r in range(1, R + 1):
+                if (r < p and m != "vote-below-promise") or any(rr == r for rr, _ in votes):
+                    continue
+                if any(rr > r for rr, _ in votes):
+                    continue
+                cands = RD_VALS if r == 1 else ((props[r - 2],) if props[r - 2] else ())
+                if r > 1 and m == "round-two-values":
+                    cands = sorted(fixable(voters, r))
+                for x in cands:
+                    out.append((f"{v} signs {x} in round {r}",
+                                (replace(voters, i, (p, votes | {(r, x)})), props)))
+            for r in range(max(p, 1) + 1, R + 1):
+                out.append((f"{v} promises round {r}", (replace(voters, i, (r, votes)), props)))
+        for r in range(2, R + 1):
+            if props[r - 2] is None:
+                for x in sorted(fixable(voters, r)):
+                    out.append((f"round {r} value fixed to {x}", (voters, replace(props, r - 2, x))))
+        return out
+
+    def inv(s):
+        vals = {x for _, x in commits(s)}
+        if len(vals) > 1:
+            return f"SPLIT: values {sorted(vals)} both committed at one version"
+        return None
+
+    def decided(s):
+        return bool(commits(s))
+
+    init = (tuple((0, frozenset()) for _ in RD_V), tuple(None for _ in range(R - 1)))
+    if stuck:
+        return init, succ, inv, decided
+    return init, succ, inv, None, None, None
 
 
 # =============================================================================
@@ -757,6 +1029,7 @@ C_RESULTS_WANT = {("W1", 1), ("W2", 1), ("W2", 2)}   # literal: each claim's res
 #   dest-one-signature   the destination accepts one promise as proof
 #   volatile-generation  a restart forgets the voter's promise
 #   no-result            voters never accept a result (verifier F: nothing required a result to stand)
+#   result-without-claim a voter accepts a result whose claim has not committed
 
 
 def claims_model(m):
@@ -780,7 +1053,7 @@ def claims_model(m):
             if held and (w, g) not in sent:
                 out.append((f"{w} sends its effect g{g} with promises {sorted(held)}",
                             (voters, net | {(w, g, held)}, dest, results, sent | {(w, g)}, restarts, history)))
-            if (w, g) in history and m != "no-result":
+            if ((w, g) in history or m == "result-without-claim") and m != "no-result":
                 for i, v in enumerate(C_VOTERS):
                     p, pr, rv = voters[i]
                     if rv is None and (p == g if m != "once-valid" else (w, g) in pr):
@@ -829,6 +1102,8 @@ def claims_model(m):
         if len({r for r, _ in results}) > 1:
             return f"TWO-RESULTS: {sorted(r for r, _ in results)} both stand"
         for (w, g), hist in results:
+            if (w, g) not in hist:
+                return f"ORPHAN-RESULT: {w}'s result for g{g} stands, but its claim never committed"
             newer = [x for x in hist if x[1] > g]
             if newer:
                 return f"STALE-COMPLETION: {w}'s result for g{g} stands after {newer} committed"
@@ -848,50 +1123,87 @@ def claims_model(m):
 # =============================================================================
 # registry
 # =============================================================================
-MERGE_MUT = ("height-wins", "arrival-lww", "show-replaced", "show-pending", "no-collision")
+MERGE_MUT = ("height-wins", "arrival-lww", "show-replaced", "show-pending", "no-collision", "accept-on-held-pred")
 FORK_MUT = ("first-seen", "receipt-before-report", "one-receipt", "half-counts", "accept-both", "new-key-early",
             "old-key-after-fork", "no-freeze", "dishonest-receipt", "removal-ignored", "removal-one-branch",
-            "count-non-voter")
+            "count-non-voter", "removal-minority", "removal-unseen", "removal-needs-both", "removal-below-receipt",
+            "receipt-same-branch")
 FOUND_MUT = ("claimed-id", "owner-by-name")
 VERIFY_MUT = ("half-counts", "new-only", "old-only", "any-two", "one-designated", "skip-walk", "reverify-current",
-              "double-step")
-HAND_MUT = ("carry-committed", "no-carry", "no-freeze", "change-new-only")
+              "double-step", "replay-rollback", "half-new")
+HAND_MUT = ("carry-committed", "no-carry", "no-freeze", "change-new-only", "change-old-only", "two-values")
 CLAIMS_MUT = ("separate-records", "group-local", "no-fence", "once-valid", "dest-no-proof", "dest-one-signature",
-              "volatile-generation", "no-result")
-# (voters, owner decides, receipt-only signer, a3 present, run mutations). Bounds were chosen by state count
-# (measured): three voters with a3 is 0.4M states and 40 s, so it runs the intended rules only; four voters
-# with a3 did not finish in two minutes; two voters, a signer and a3 is 1.2M states and 112 s.
-FORK_SCEN = ((1, True, False, True, True), (2, True, False, True, True), (1, False, False, True, True),
-             (2, False, False, True, True), (3, False, False, True, False), (3, False, False, False, True),
-             (4, False, False, False, True), (4, True, False, False, True), (2, False, True, False, True))
+              "volatile-generation", "no-result", "result-without-claim")
+ROUNDS_MUT = ("round-free", "vote-below-promise", "round-two-values")
+# (voters, owner decides, receipt-only signer, a3 present, holders, run mutations)
+FORK_SCEN = ((1, True, False, True, 2, True), (2, True, False, True, 2, True), (1, False, False, True, 2, True),
+             (2, False, False, True, 2, True), (3, False, False, True, 2, False), (3, False, False, False, 2, True),
+             (4, False, False, False, 2, True), (3, True, False, False, 2, False), (2, False, True, False, 2, True),
+             (3, True, False, True, 1, True), (4, True, False, True, 1, False))
+# Findings: a rule set, some checks off, and the check the run must end on ("" means it must pass).
+FORK_FIND = {(3, True, False, True, 1): (("removal-needs-both~FREEZE", "REMOVAL"),
+                                         ("removal-minority~FREEZE", "NEW-KEY")),
+             (2, False, False, True, 2): (("alt-hold-both~FLIP", ""),),
+             (3, False, False, False, 2): (("alt-hold-both~FLIP", ""),),
+             (4, False, False, False, 2): (("alt-hold-both~FLIP", ""),)}
+HAND_PICKS = (("any", "SPLIT"), ("maj-free", "SPLIT"), ("possible-either", "SPLIT"), ("unanimous", ""),
+              ("maj-unan", ""), ("possible-at-commit", ""))
 
 
 def runs():
-    """(model, scenario, rules, kind, thunk). kind: intended, mutation, alternative-pass, alternative-fail."""
+    """(model, scenario, rules, kind, thunk). kind: intended, mutation, alternative, or expect:<TAG>
+    (a finding: the run must end on that check, or pass when TAG is empty)."""
     R = []
     for case in MERGE_CASES:
         for m in ("intended",) + MERGE_MUT:
             R.append(("merge", case, m, "intended" if m == "intended" else "mutation",
                       lambda case=case, m=m: bfs(*merge_model(case, m))))
-    for k, decide, signer, a3, muts in FORK_SCEN:
-        sc = (f"fork {k} voters" + (" +signer" if signer else "") + ("" if a3 else " no-a3")
-              + ("" if decide else " undecided"))
-        for m in ("intended",) + (FORK_MUT if muts else ()):
-            R.append(("fork", sc, m, "intended" if m == "intended" else "mutation",
-                      lambda k=k, decide=decide, m=m, signer=signer, a3=a3: bfs(*fork_model(k, decide, m, signer, a3))))
-        R.append(("fork", sc, "alt-hold-both", "alternative", lambda k=k, decide=decide, signer=signer, a3=a3:
-                  bfs(*fork_model(k, decide, "alt-hold-both", signer, a3))))
+    for k, decide, signer, a3, holders, muts in FORK_SCEN:
+        sc = (f"{k} voters" + (" +signer" if signer else "") + ("" if a3 else " no-a3")
+              + ("" if decide else " undecided") + (" one-holder" if holders == 1 else ""))
+        args = (k, decide, signer, a3, holders)
+        todo = [("intended", "intended")] + [(m, "mutation") for m in (FORK_MUT if muts else ())]
+        todo += [("alt-hold-both", "alternative")] + [(m, "expect:" + w) for m, w in FORK_FIND.get(args, ())]
+        for m, kind in todo:
+            R.append(("fork", sc, m, kind, lambda m=m, a=args: bfs(*fork_model(a[0], a[1], m, *a[2:]))))
     for m in ("intended",) + FOUND_MUT:
         R.append(("founding", "second founding", m, "intended" if m == "intended" else "mutation",
                   lambda m=m: bfs(*found_model(m))))
     for m in ("intended",) + VERIFY_MUT:
         R.append(("verify", "designated-node change, minority write", m, "intended" if m == "intended" else "mutation",
                   lambda m=m: verify_check(m)))
+    hs = "handover v1 two values, v2 one value"
     for m in ("intended",) + HAND_MUT:
-        R.append(("handover", "three-voter handover", m, "intended" if m == "intended" else "mutation",
+        R.append(("handover", hs, m, "intended" if m == "intended" else "mutation",
                   lambda m=m: bfs(*handover_model(m))))
-    R.append(("handover", "three-voter handover", "freeze-on-learn", "alternative",
-              lambda: bfs(*handover_model("freeze-on-learn"))))
+    for pick, want in HAND_PICKS:
+        R.append(("handover", hs, f"pick-{pick}", f"expect:{want}", lambda pick=pick: bfs(*handover_model("intended", pick))))
+    # FINDINGS section 3: with the CHANGE-PROOF oracle off, which one-list change splits.
+    R.append(("handover", hs, "change-new-only~CHANGE-PROOF", "expect:SPLIT",
+              lambda: bfs(*handover_model("change-new-only~CHANGE-PROOF"))))
+    R.append(("handover", hs, "change-old-only~CHANGE-PROOF", "expect:",
+              lambda: bfs(*handover_model("change-old-only~CHANGE-PROOF"))))
+    R.append(("handover", hs, "freeze-on-learn", "alternative", lambda: bfs(*handover_model("freeze-on-learn"))))
+    # Stuck checks: one record version, every continuation explored. (name, rules, pick, options, expected)
+    two, three = ("x", "z"), ("x", "z", "w")
+    for name, m, pick, opt, want in (
+            ("no change, 3 values", "intended", "possible", {"vals1": three, "change_on": False}, "STUCK"),
+            ("no change, 2 values", "intended", "possible", {"vals1": two, "change_on": False}, ""),
+            ("change, 2 values", "intended", "unanimous", {"vals1": two}, "STUCK"),
+            ("change, 2 values", "intended", "maj-unan", {"vals1": two}, "STUCK"),
+            ("change, 2 values", "intended", "possible-at-commit", {"vals1": two}, "STUCK"),
+            ("change, 2 values", "intended", "possible", {"vals1": two}, ""),
+            ("change, 3 values", "intended", "possible", {"vals1": three}, ""),
+            ("change, 3 values", "one-per-version", "possible", {"vals1": three}, "STUCK"),
+            ("change, 2 values, 3 free values after", "intended", "possible",
+             {"vals1": two, "free": ("p", "q", "y")}, "STUCK"),
+            ("change to the same 3 voters, 3 values", "intended", "possible", {"vals1": three, "hl2": "ABC"}, "")):
+        R.append(("stuck", name, f"{m}, {pick}", f"expect:{want}", lambda m=m, pick=pick, opt=opt: bfs_stuck(
+            *handover_model(m, pick, rvs=(1,), stuck=True, **opt))))
+    R.append(("rounds", "3 voters, 3 values, rounds 1-3", "intended", "intended",
+              lambda: bfs_stuck(*rounds_model("intended", stuck=True))))
+    for m in ROUNDS_MUT:
+        R.append(("rounds", "3 voters, 3 values, rounds 1-3", m, "mutation", lambda m=m: bfs(*rounds_model(m))))
     for m in ("intended",) + CLAIMS_MUT:
         R.append(("claims", "workers, stale completion, groups, restart", m,
                   "intended" if m == "intended" else "mutation", lambda m=m: bfs(*claims_model(m))))
@@ -908,6 +1220,8 @@ def main():
     for model, case, rules, kind, run in runs():
         if only and model not in only:
             continue
+        if FILTER and FILTER not in f"{case} {rules}":
+            continue
         t = time.time()
         n, msg, trace = run()
         dt = time.time() - t
@@ -921,8 +1235,17 @@ def main():
             caught.setdefault((model, rules), []).append((case, tag(msg)))
         if kind == "alternative":
             alts.append((model, case, rules, tag(msg) or "passes"))
-        print(f"{model:9} {case[:42]:42} {rules:22} states={n:8} {dt:6.1f}s {status}{note}")
-        if msg and (VERBOSE or kind == "intended"):
+        if kind.startswith("expect:"):
+            want = kind[7:]
+            alts.append((model, case, rules, f"{tag(msg) or 'passes'} (expected {want or 'passes'})"))
+            if tag(msg) != want:
+                ok = False
+                note = f"   <-- EXPECTED {want or 'pass'}"
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
+        steps = f" in {len(trace)} steps" if trace else ""
+        print(f"{model:9} {case[:42]:42} {rules:32} states={n:8} {dt:6.1f}s peak={rss:4.1f}GB "
+              f"{status}{' ' + tag(msg) if msg else ''}{steps}{note}", flush=True)
+        if msg and (VERBOSE or kind == "intended" or kind.startswith("expect:")):
             print(f"      {msg}")
             for a in trace:
                 print(f"        {a}")
@@ -936,9 +1259,9 @@ def main():
             survived.append((model, mut))
         print(f"{model:9} {mut:22} {', '.join(tags) or 'NOTHING -- SURVIVED':40} {hit}/{len(res)}")
     if alts:
-        print("\nAlternatives (reported, not gated)")
+        print("\nAlternatives (not gated) and findings (gated on the expected result)")
         for model, case, rules, res in alts:
-            print(f"{model:9} {case[:42]:42} {rules:16} {res}")
+            print(f"{model:9} {case[:42]:42} {rules:32} {res}")
     print("\nRun time per model: " + ", ".join(f"{k} {v:.1f}s" for k, v in times.items()))
     nm = len(caught)
     print(f"Mutations: {nm - len(survived)} of {nm} caught.")
