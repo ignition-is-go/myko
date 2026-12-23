@@ -3,8 +3,9 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::panic_in_result_fn)]
 
 use myko::{
-    hyphae::MapQuery,
+    hyphae::{Definite, MapExt, MapQuery, Materialize},
     prelude::Querying,
+    report::{ReportContext, ReportHandler},
     request::RequestContext,
     server::MykoServerContext,
     view::{ViewBuildArgs, ViewHandler},
@@ -30,6 +31,20 @@ pub struct RlScenesView {}
 impl ViewHandler for RlScenesView {
     fn build_cell(ctx: ViewBuildArgs<Self>) -> impl MapQuery<Key = Arc<str>, Value = Arc<RlScene>> {
         ctx.view_context.query_map_by_str(GetAllRlScenes {})
+    }
+}
+
+/// How many scenes are stored, counted by the server for any caller.
+#[myko::myko_report(usize)]
+pub struct CountStoredRlScenes {}
+impl ReportHandler for CountStoredRlScenes {
+    type Output = usize;
+    fn compute(&self, ctx: ReportContext) -> impl Materialize<Arc<usize>, Definite> {
+        ctx.as_system("fixture: the server counts every scene")
+            .query_map_by_str(GetAllRlScenes {})
+            .entries()
+            .map(|rows| Arc::new(rows.len()))
+            .materialize()
     }
 }
 
@@ -151,6 +166,23 @@ async fn a_window_pages_and_counts_only_readable_rows() -> TestResult {
     let (page, total) = query(&mut bob, "GetAllRlScenes", "RlScene", window).await?;
     assert_eq!(page, ids(&["b1"]));
     assert_eq!(total, Some(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_report_reading_as_the_server_is_not_filtered() -> TestResult {
+    let f = fixture().await?;
+    let mut bob = connect(&f, "bob").await?;
+    assert_eq!(
+        report(&mut bob, "CountStoredRlScenes", json!({})).await?,
+        json!(4),
+        "as_system reads as the server"
+    );
+    assert_eq!(
+        report(&mut bob, "CountAllRlScenes", json!({})).await?,
+        json!({ "count": 1 }),
+        "the caller's own reads stay filtered"
+    );
     Ok(())
 }
 

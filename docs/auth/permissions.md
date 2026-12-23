@@ -455,10 +455,16 @@ moving a row into a project the caller cannot edit is refused. A refused write
 persists nothing. A refusal names the reason when the caller can read the
 row. Otherwise it reports the row as not found, so it does not reveal the row.
 
-A command handler that must write on the server's behalf uses
-`ctx.as_system("reason")`. Those writes are not checked. The reason is a
-static string so the call sites are easy to find. Sagas, startup, replication,
-and relationship cascades also write as the system.
+A command handler that must act on the server's behalf uses
+`ctx.as_system("reason")`. Writes through that context are not checked, and
+its one-shot reads (`exec_query`, `exec_query_first`, `exec_report`) are not
+filtered by the caller's row access, so a handler can find a row its caller
+cannot read, such as one a claim code names. The handler decides what of such
+a read it returns. A report handler has the same call:
+every read through `ctx.as_system("reason")` in a report is unfiltered, which
+suits a public report that answers from a secret in its arguments. The reason
+is a static string so the call sites are easy to find. Sagas, startup,
+replication, and relationship cascades also write as the system.
 
 ### Revocation
 
