@@ -1,0 +1,11 @@
+[package]
+name = "spike-common"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+iroh.workspace = true
+web-time.workspace = true
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }

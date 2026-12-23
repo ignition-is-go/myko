@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["common", "native", "web"]
+
+[workspace.dependencies]
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+
+web-time = "1"
+
+[profile.release]
+debug = false
