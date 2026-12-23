@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use myko_entry::{
     ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FoundPrincipal, Group, Keypair,
-    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, PrincipalId, Roles, Root,
-    RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject, TypeName, Unsigned,
-    WallTime,
+    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, Placed, PrincipalId,
+    PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject,
+    TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Record, Shelf};
 
@@ -71,6 +71,18 @@ impl Chain {
         }
     }
 
+    pub fn record(&self, entry: &Entry, on: Shelf) -> Record {
+        keyed(Delivery::Full(entry.clone()), &self.key.public(), on)
+    }
+
+    pub fn withheld(&self, entry: &Entry, on: Shelf) -> Record {
+        keyed(
+            Delivery::Withheld(entry.header().clone()),
+            &self.key.public(),
+            on,
+        )
+    }
+
     /// The entry after `previous`, told apart from its siblings by `salt`.
     pub fn after(&self, previous: &Entry, salt: u64) -> Entry {
         let head = previous
@@ -102,7 +114,13 @@ impl Chain {
     }
 }
 
-pub fn record(entry: &Entry, shelf: Shelf) -> Record {
-    Record::new(Delivery::Full(entry.clone()), shelf)
-        .unwrap_or_else(|| panic!("a chained entry was refused as a record"))
+pub fn keyed(delivery: Delivery, key: &PublicKey, shelf: Shelf) -> Record {
+    match Unverified::from(delivery)
+        .verify(key)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .placed()
+    {
+        Placed::Durable(durable) => Record::new(durable, shelf),
+        Placed::Transient(_) => panic!("a chained entry was placed as transient"),
+    }
 }

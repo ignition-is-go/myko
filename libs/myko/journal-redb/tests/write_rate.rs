@@ -20,11 +20,11 @@ use myko_journal_redb::{Options, RedbJournal};
 
 fn chain_of(seed: u8, entries: u64) -> Vec<Record> {
     let chain = common::Chain::new(seed);
-    let mut records = vec![common::record(&chain.founding, Shelf::Accepted)];
+    let mut records = vec![chain.record(&chain.founding, Shelf::Accepted)];
     let mut previous = chain.founding.clone();
     for salt in 0..entries {
         let next = chain.after(&previous, salt);
-        records.push(common::record(&next, Shelf::Accepted));
+        records.push(chain.record(&next, Shelf::Accepted));
         previous = next;
     }
     records

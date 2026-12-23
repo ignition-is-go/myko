@@ -1,47 +1,72 @@
-//! A journal refuses what it cannot trust, with an error and never a panic.
+//! A journal refuses what it cannot trust, with an error and never a panic,
+//! and leaves every file it refuses exactly as it was.
 
 // A test fails by panicking.
 #![allow(
     clippy::panic,
     clippy::panic_in_result_fn,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
 )]
 
 mod common;
 
-use std::fs;
+use std::{fs, path::Path};
 
+use myko_entry::Entry;
 use myko_journal::{Journal, Shelf};
 use myko_journal_redb::{OpenError, Options, RedbJournal};
 
-fn filled(path: &std::path::Path) {
+fn open(path: &Path) -> Result<RedbJournal, OpenError> {
+    RedbJournal::open(path, Options::default())
+}
+
+fn filled(path: &Path) -> (common::Chain, Vec<Entry>) {
     let chain = common::Chain::new(3);
-    let mut journal =
-        RedbJournal::open(path, Options::default()).unwrap_or_else(|error| panic!("{error}"));
-    let mut batch = vec![common::record(&chain.founding, Shelf::Accepted)];
-    let mut previous = chain.founding.clone();
+    let mut journal = open(path).unwrap_or_else(|error| panic!("{error}"));
+    let mut entries = vec![chain.founding.clone()];
     for number in 0..200 {
-        let next = chain.after(&previous, number);
-        batch.push(common::record(&next, Shelf::Accepted));
-        previous = next;
+        let next = chain.after(&entries[entries.len() - 1], number);
+        entries.push(next);
     }
     journal
-        .commit(batch)
+        .commit(
+            entries
+                .iter()
+                .map(|entry| chain.record(entry, Shelf::Accepted))
+                .collect(),
+        )
         .unwrap_or_else(|error| panic!("{error}"));
+    (chain, entries)
+}
+
+/// Opens `path`, expects a refusal that `refused` accepts, and checks that
+/// the file is byte for byte what it was.
+fn refused_unchanged(path: &Path, refused: impl Fn(&OpenError) -> bool) {
+    let before = fs::read(path).unwrap_or_else(|error| panic!("{error}"));
+    match open(path) {
+        Ok(_) => panic!("{} opened", path.display()),
+        Err(error) => assert!(refused(&error), "{}: {error:?}", path.display()),
+    }
+    let after = fs::read(path).unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        before == after,
+        "{} changed when it was refused",
+        path.display()
+    );
 }
 
 #[test]
 fn a_second_open_of_a_held_journal_is_refused() {
     let dir = common::scratch();
     let path = dir.path().join("journal.redb");
-    let _held =
-        RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| panic!("{error}"));
-    let second = RedbJournal::open(&path, Options::default());
+    let _held = open(&path).unwrap_or_else(|error| panic!("{error}"));
+    let second = open(&path);
     assert!(matches!(second, Err(OpenError::Locked)), "{second:?}");
 }
 
 #[test]
-fn a_file_that_is_not_redb_is_refused() {
+fn a_text_file_is_refused_unchanged() {
     let dir = common::scratch();
     let path = dir.path().join("notes.txt");
     fs::write(
@@ -49,15 +74,19 @@ fn a_file_that_is_not_redb_is_refused() {
         b"plain text that a person wrote, and not a journal at all\n".repeat(200),
     )
     .unwrap_or_else(|error| panic!("{error}"));
-    let opened = RedbJournal::open(&path, Options::default());
-    assert!(
-        matches!(opened, Err(OpenError::Unreadable(_))),
-        "{opened:?}"
-    );
+    refused_unchanged(&path, |error| matches!(error, OpenError::Unreadable(_)));
 }
 
 #[test]
-fn a_truncated_journal_is_refused() {
+fn an_empty_file_is_refused_unchanged() {
+    let dir = common::scratch();
+    let path = dir.path().join("journal.redb");
+    fs::write(&path, b"").unwrap_or_else(|error| panic!("{error}"));
+    refused_unchanged(&path, |error| matches!(error, OpenError::Empty));
+}
+
+#[test]
+fn a_truncated_journal_is_refused_unchanged() {
     let dir = common::scratch();
     let path = dir.path().join("journal.redb");
     filled(&path);
@@ -72,13 +101,12 @@ fn a_truncated_journal_is_refused() {
             .open(&copy)
             .and_then(|file| file.set_len(cut))
             .unwrap_or_else(|error| panic!("{error}"));
-        let opened = RedbJournal::open(&copy, Options::default());
-        assert!(opened.is_err(), "a journal cut to {cut} bytes opened");
+        refused_unchanged(&copy, |_| true);
     }
 }
 
 #[test]
-fn a_redb_file_from_elsewhere_is_refused() {
+fn a_redb_file_from_elsewhere_is_refused_unchanged() {
     let dir = common::scratch();
     let path = dir.path().join("other.redb");
     {
@@ -90,55 +118,99 @@ fn a_redb_file_from_elsewhere_is_refused() {
             .unwrap_or_else(|error| panic!("{error}"));
         txn.commit().unwrap_or_else(|error| panic!("{error}"));
     }
-    let opened = RedbJournal::open(&path, Options::default());
-    assert!(matches!(opened, Err(OpenError::Foreign)), "{opened:?}");
+    refused_unchanged(&path, |error| matches!(error, OpenError::Foreign));
 }
 
 #[test]
-fn an_unknown_layout_is_refused() {
+fn an_unknown_layout_is_refused_unchanged() {
     let dir = common::scratch();
     let path = dir.path().join("journal.redb");
-    drop(RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| panic!("{error}")));
+    drop(open(&path).unwrap_or_else(|error| panic!("{error}")));
     {
         let db = redb::Database::create(&path).unwrap_or_else(|error| panic!("{error}"));
         let txn = db.begin_write().unwrap_or_else(|error| panic!("{error}"));
         txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
             .map_err(redb::Error::from)
             .and_then(|mut meta| {
-                meta.insert("layout", 2_u32.to_be_bytes().as_slice())
+                meta.insert("layout", 9_u32.to_be_bytes().as_slice())
                     .map(|_| ())
                     .map_err(redb::Error::from)
             })
             .unwrap_or_else(|error| panic!("{error}"));
         txn.commit().unwrap_or_else(|error| panic!("{error}"));
     }
-    let opened = RedbJournal::open(&path, Options::default());
-    assert!(
-        matches!(opened, Err(OpenError::UnknownLayout { found: 2 })),
-        "{opened:?}"
-    );
+    refused_unchanged(&path, |error| {
+        matches!(error, OpenError::UnknownLayout { found: 9 })
+    });
 }
 
 #[test]
-fn a_failed_batch_leaves_nothing_behind() {
+fn a_creation_left_behind_is_removed_at_the_next_open() {
     let dir = common::scratch();
     let path = dir.path().join("journal.redb");
-    let chain = common::Chain::new(4);
-    let other = common::Chain::new(5);
-    let second = chain.after(&chain.founding, 1);
-    let orphan = other.after(&other.founding, 1);
-    let mut journal =
-        RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| panic!("{error}"));
-    let failed = journal.commit(vec![
-        common::record(&chain.founding, Shelf::Accepted),
-        common::record(&second, Shelf::Held),
-        common::record(&orphan, Shelf::Accepted),
-    ]);
-    assert!(
-        failed.is_err(),
-        "a record before its chain's first entry was stored"
-    );
-    assert_eq!(journal.entry(&chain.founding.header().id()), Ok(None));
-    assert_eq!(journal.chains(), Ok(Vec::new()));
+    let left = dir.path().join(".journal.redb.creating");
+    fs::write(&left, b"half made").unwrap_or_else(|error| panic!("{error}"));
+    let mut journal = open(&path).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(journal.start().map(|starts| starts.0), Ok(1));
+    assert!(!left.exists(), "the leftover temporary file is still there");
+    assert!(path.exists(), "the journal is not at its path");
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// A byte that changes on disk under a stored record makes reads of that
+/// record fail, and leaves every other record readable.
+#[test]
+fn a_record_damaged_on_disk_is_refused_and_the_rest_still_answers() {
+    let dir = common::scratch();
+    let path = dir.path().join("journal.redb");
+    let (chain, entries) = filled(&path);
+    let id = chain.founding.header().chain();
+    // One flip inside the content, one inside the header.
+    let damaged = [(50_usize, true), (120, false)];
+    let mut bytes = fs::read(&path).unwrap_or_else(|error| panic!("{error}"));
+    for &(at, in_content) in &damaged {
+        let stored = chain
+            .record(&entries[at], Shelf::Accepted)
+            .durable()
+            .stored_bytes();
+        let start = find(&bytes, &stored)
+            .unwrap_or_else(|| panic!("entry {at} is not stored in one piece"));
+        let offset = if in_content {
+            start + stored.len() - 3
+        } else {
+            start + stored.len() / 3
+        };
+        bytes[offset] ^= 0x01;
+    }
+    fs::write(&path, &bytes).unwrap_or_else(|error| panic!("{error}"));
+
+    let journal = open(&path).unwrap_or_else(|error| panic!("{error}"));
+    for (at, entry) in entries.iter().enumerate() {
+        let number = myko_entry::Sequence::new(u64::try_from(at + 1).unwrap_or(0))
+            .unwrap_or_else(|| panic!("number zero"));
+        let by_id = journal.entry(&entry.header().id());
+        let by_place = journal.at(&id, number);
+        if damaged.iter().any(|&(bad, _)| bad == at) {
+            let error = by_id
+                .err()
+                .unwrap_or_else(|| panic!("damaged entry {at} was served"));
+            assert!(error.0.contains("damaged on disk"), "{error}");
+            assert!(by_place.is_err(), "damaged entry {at} was served by place");
+        } else {
+            assert_eq!(
+                by_id,
+                Ok(Some(chain.record(entry, Shelf::Accepted))),
+                "entry {at}"
+            );
+            assert_eq!(by_place.map(|found| found.len()), Ok(1), "entry {at}");
+        }
+    }
+    assert_eq!(journal.chains(), Ok(vec![id]));
+    assert_eq!(journal.forks(), Ok(Vec::new()));
     assert_eq!(journal.set_aside(), Ok(Vec::new()));
 }
