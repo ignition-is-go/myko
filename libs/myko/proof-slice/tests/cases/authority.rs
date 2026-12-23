@@ -1,6 +1,6 @@
-use myko_entry::{Content, ListVersion, Receipt, RecordVersion, Root, TypeName, WallTime};
+use myko_entry::{Content, ListVersion, Opened, Receipt, RecordVersion, Root, TypeName, WallTime};
 use myko_journal::Shelf;
-use myko_node::{Draft, Refusal, Verdict};
+use myko_node::{Draft, Lapse, Refusal, Verdict};
 use myko_proof_slice::{EVERY_ROLE, EdgeAttempt, Outcome, World, head_of, note, relaxed};
 
 /// An owner names a borrower who did not accept. The node cannot act for that
@@ -288,6 +288,9 @@ fn late_write() -> Outcome {
         &relaxed("note", "title", b"late")?,
         WallTime(900),
     )?;
+    let expired = Lapse::Expired {
+        statement: statement.header().id(),
+    };
     let false_receipt = w.mesh.forge_content(
         stranger,
         w.project,
@@ -303,6 +306,21 @@ fn late_write() -> Outcome {
         ),
     )?;
 
+    // The signer holds the late entry for the owner, and its next receipt
+    // names it. That receipt is trusted and covers `late`, and it was signed
+    // after the expiry. So the date of a receipt decides, not its being
+    // there.
+    assert_eq!(w.mesh.deliver(signer, &late)?, Verdict::NotInForce(expired));
+    let after_expiry = w.mesh.receipt(signer, w.project)?;
+    let named_late = match after_expiry.open()? {
+        Opened::Content(Content::Receipt(receipt)) => receipt.heads().contains(&head_of(&late)?),
+        _ => false,
+    };
+    assert!(
+        named_late,
+        "the later receipt does not cover the late entry"
+    );
+
     let long_afterward = w.mesh.start("long afterward")?;
     w.join(long_afterward)?;
     w.mesh.advance(1_000_000_000);
@@ -314,9 +332,11 @@ fn late_write() -> Outcome {
             &receipt,
             &false_receipt,
             &late,
+            &after_expiry,
         ] {
             w.mesh.deliver(node, entry)?;
         }
+        assert_eq!(w.mesh.shelf(node, &after_expiry)?, Some(Shelf::Accepted));
         // Both entries at or before the receipt's head stand, not the head
         // alone.
         assert_eq!(w.mesh.shelf(node, &earlier)?, Some(Shelf::Accepted));
