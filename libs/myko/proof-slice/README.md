@@ -28,7 +28,7 @@ Every id is a tagged BLAKE3 hash, written as text with the hash name in it. The 
 | `EntryId` | `entry-blake3:<hex>` | An entry's header bytes and its signature. |
 | `ChainId` | `chain-blake3:<hex>` | A key and a root. |
 
-`NodeId` and `KeylessId` reproduce the published vectors of the id rules (measured, `tests/format.rs` in `myko-entry`).
+`NodeId` and `KeylessId` reproduce the published vectors of the id rules (measured). `tests/format.rs` in `myko-entry` holds both node vectors and one keyless vector.
 
 An owner is a principal. A `Root` is a principal or a top-level thing. A chain is the entries one key signed under one root.
 
