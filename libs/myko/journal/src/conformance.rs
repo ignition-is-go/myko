@@ -168,6 +168,17 @@ pub fn conformance<J: Journal>(
     )?;
 
     journal
+        .commit(vec![record(
+            Delivery::Withheld(second.header().clone()),
+            Shelf::Held,
+        )?])
+        .map_err(fail)?;
+    expect(
+        journal.at(&chain, two).map_err(fail)? == [stored(&second, Shelf::Held)?],
+        "a withheld header replaced content already stored",
+    )?;
+
+    journal
         .commit(vec![stored(&branch, Shelf::Held)?])
         .map_err(fail)?;
     let mut both = vec![second.header().id(), branch.header().id()];
