@@ -1,0 +1,17 @@
+¦ditem©dbodyyýOn main at 3a8b76e8:
+- `send_or_queue` discards the socket error when connected (libs/myko/core/src/client/mod.rs:2002-2004), so `send_event` returns Ok and a command's cell never resolves.
+- `pending_sends` is an unbounded Vec (:1071, :4240-4255) that only warns every 10,000 frames (:2008).
+- A watch whose subscribe send fails is logged and not retried until the next connection-status change (:2340-2362).
+- `AutoReconnectSocket::send` fails only when no address is set. While disconnected it queues and returns Ok; at `OUTGOING_QUEUE_CAPACITY = 1024` (libs/autosocket/src/native.rs:17) the blocking flume send (:195) hangs the caller. That constant and the 64 MiB message/frame defaults (:206, :211) are hardcoded limits.
+
+Wanted:
+- `send_or_queue` returns Result; rejected commands resolve through `resolve_command` so CommandLifecycle observers fire.
+- The offline queue takes an optional bound from MykoClientOptions (no default ceiling).
+- One shared subscription helper for all watch types that retries a failed subscribe send; this would also shrink mod.rs (4,953 lines).
+- autosocket queue capacity and size limits come from the caller. Its blocking send is already backpressure and may be enough without a separate admission layer.
+
+Do not add a subscription-count or byte budget until a real consumer needs one. If one appears, the `Usage`/`Reservation` RAII budget from closed PR #112 (7d3502da) is the reusable idea, with immediate cancel now that #114 fences cancels server-side.
+
+Tests worth porting from that branch: transport_admission_tests.rs (rejected typed and raw commands resolve and remove their handlers; a rejected cursor change replays on reconnect) and the reentrancy cases in native_subscriptions/tests.rs.
+
+Related: lv-1c1e (non-queued typed command send).gcreatedx2026-12-23T00:13:31.681622ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx 98f654fdb39a4e84aa15a2234b2d89f4flabels‚fclientitransporthprioritybP2iprojectIdx de9416570df4447d8687b0103b13ae27etitlexqClient sends discard socket errors, the offline queue is unbounded, and autosocket blocks at a fixed 1,024 framesjchangeTypecSEThitemTypedTaskicreatedAtx2026-12-23T00:13:31.681722Zbtxx$463a35ac-6a6d-4c9e-8bf7-97ac1dac8cf0hsourceIdgmalcolm
