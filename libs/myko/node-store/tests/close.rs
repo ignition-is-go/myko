@@ -1,0 +1,211 @@
+//! Closing a store: every write that returned Ok is on the disk when `close`
+//! returns Ok, and nothing waits on a store that is closing.
+//!
+//! `MYKO_NODE_STORE_CLOSE_ROUNDS` sets how many times the race is run with a
+//! pending limit, and again without one.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::print_stdout
+)]
+
+mod common;
+
+use std::{
+    collections::BTreeSet,
+    num::NonZeroU64,
+    sync::{Arc, Barrier, mpsc},
+    time::Duration,
+};
+
+use common::held::{LIMIT, Release, close, note, open, spawn};
+use myko_node_store::{CLOSED, NodeStore, StoreOptions};
+use myko_server::DurableStore as _;
+
+const ROUNDS_ENV: &str = "MYKO_NODE_STORE_CLOSE_ROUNDS";
+const WRITERS: u64 = 8;
+/// The close begins within this many microseconds of the first write. An
+/// unoptimized build signs so slowly that a longer one only adds backlog.
+const WINDOW: u64 = if cfg!(debug_assertions) { 60 } else { 3000 };
+/// More than a writer gets through before the close, so every round closes
+/// while all of them write.
+const WRITES: u64 = 100_000;
+
+fn race(name: &str, max_pending: Option<NonZeroU64>) {
+    let rounds: u64 = std::env::var(ROUNDS_ENV).map_or(200, |rounds| rounds.parse().unwrap());
+    let options = StoreOptions {
+        max_pending,
+        ..StoreOptions::default()
+    };
+    let (mut accepted, mut cut_off) = (0, 0);
+    for round in 0..rounds {
+        let folder = common::folder(name);
+        let store = NodeStore::open_with(&folder, options).unwrap();
+        let begin = Arc::new(Barrier::new(usize::try_from(WRITERS).unwrap() + 1));
+        let (done, writers) = mpsc::channel();
+        for writer in 0..WRITERS {
+            let persister = store.persister();
+            let begin = Arc::clone(&begin);
+            let done = done.clone();
+            std::thread::spawn(move || {
+                begin.wait();
+                let mut ok = Vec::new();
+                let mut refused = None;
+                for write in 0..WRITES {
+                    let id = format!("{writer}-{write}");
+                    match persister.persist(note(&id)) {
+                        Ok(()) => ok.push(id),
+                        Err(error) => {
+                            refused = Some(error.message);
+                            break;
+                        }
+                    }
+                }
+                done.send((ok, refused)).unwrap();
+            });
+        }
+        begin.wait();
+        std::thread::sleep(Duration::from_micros(round * 37 % WINDOW));
+        store.close().unwrap();
+
+        let mut ok = BTreeSet::new();
+        for _ in 0..WRITERS {
+            let (ids, refused) = writers
+                .recv_timeout(LIMIT)
+                .unwrap_or_else(|_| panic!("round {round}: a writer hung"));
+            if let Some(refused) = refused {
+                assert_eq!(refused, CLOSED, "round {round}");
+                cut_off += 1;
+            }
+            ok.extend(ids);
+        }
+        drop(store);
+        let held: BTreeSet<_> = common::ids_on_disk(&folder).into_iter().collect();
+        assert_eq!(
+            ok.difference(&held).count(),
+            0,
+            "round {round}: writes that returned Ok are not on the disk, of {}",
+            ok.len()
+        );
+        assert_eq!(
+            held.len(),
+            ok.len(),
+            "round {round}: a refused write landed"
+        );
+        accepted += ok.len();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+    println!(
+        "{name}: {rounds} closes, {accepted} writes returned Ok and all are on the disk, \
+         {cut_off} writers were cut off by the close"
+    );
+    assert!(cut_off > 0, "no close met a writer");
+}
+
+#[test]
+fn every_write_accepted_before_or_during_a_close_is_on_the_disk() {
+    race("close-race", None);
+}
+
+#[test]
+fn every_write_accepted_before_or_during_a_close_is_on_the_disk_with_a_limit() {
+    race("close-race-limit", NonZeroU64::new(4));
+}
+
+#[test]
+fn after_a_close_a_write_a_flush_and_a_status_return_at_once() {
+    for max_pending in [None, NonZeroU64::new(1)] {
+        let options = StoreOptions {
+            max_pending,
+            ..StoreOptions::default()
+        };
+        let (store, _control, path) = open("after-close", options);
+        store.persister().persist(note("n1")).unwrap();
+        store.close().unwrap();
+        for _ in 0..3 {
+            let persister = store.persister();
+            let write = spawn(move || persister.persist(note("late")).unwrap_err().message);
+            assert_eq!(write.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
+            let persister = store.persister();
+            let flush = spawn(move || persister.flush());
+            assert_eq!(flush.recv_timeout(LIMIT), Ok(Err(CLOSED.to_owned())));
+        }
+        let asked = Arc::clone(&store);
+        let status = spawn(move || asked.status().unwrap_err());
+        assert_eq!(status.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
+        close(store, &path);
+    }
+}
+
+#[test]
+fn a_close_releases_a_writer_at_the_limit_while_the_disk_still_holds() {
+    let options = StoreOptions {
+        max_pending: NonZeroU64::new(1),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-blocked", options);
+    let _release = Release(Arc::clone(&control));
+    let founding = control.committed();
+    let persister = store.persister();
+    control.set(|disk| disk.hold = true);
+    persister.persist(note("n1")).unwrap();
+    control.until_holds(1);
+    let blocked = {
+        let persister = store.persister();
+        spawn(move || persister.persist(note("n2")).map_err(|error| error.message))
+    };
+    assert!(blocked.recv_timeout(Duration::from_millis(300)).is_err());
+
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    // The disk is still held, so only the close can have released it.
+    assert_eq!(blocked.recv_timeout(LIMIT), Ok(Err(CLOSED.to_owned())));
+    let during = spawn(move || persister.persist(note("n3")).unwrap_err().message);
+    assert_eq!(during.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
+    assert!(closing.is_empty(), "the close returned before the commit");
+
+    control.set(|disk| disk.hold = false);
+    assert_eq!(closing.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(control.ids(), ["n1"]);
+    assert_eq!(control.committed(), founding + 1);
+    close(store, &path);
+}
+
+#[test]
+fn a_close_whose_last_commit_fails_returns_the_error_each_time() {
+    let (store, control, path) = open("close-fails", StoreOptions::default());
+    control.set(|disk| disk.fail = true);
+    let persister = store.persister();
+    persister.persist(note("n1")).unwrap();
+    let refused = store.close().unwrap_err();
+    assert!(refused.contains("refused the commit"), "{refused}");
+    assert!(
+        refused.contains("1 accepted write(s) are not on the disk"),
+        "{refused}"
+    );
+    assert_eq!(store.close(), Err(refused));
+    assert_eq!(persister.persist(note("n2")).unwrap_err().message, CLOSED);
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn a_store_dropped_without_a_close_makes_its_writes_durable() {
+    let folder = common::folder("dropped");
+    let store = NodeStore::open(&folder).unwrap();
+    let persister = store.persister();
+    let ids: Vec<String> = (0..300).map(|number| format!("n{number}")).collect();
+    for id in &ids {
+        persister.persist(note(id)).unwrap();
+    }
+    drop(store);
+    assert_eq!(common::ids_on_disk(&folder), ids);
+    // The server can hold the persister longer than the store lives.
+    let late = spawn(move || persister.persist(note("late")).unwrap_err().message);
+    assert_eq!(late.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
+    std::fs::remove_dir_all(&folder).unwrap();
+}

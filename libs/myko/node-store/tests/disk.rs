@@ -13,163 +13,24 @@ mod common;
 
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
-use common::note::StoreNote;
-use myko::{prelude::*, wire::MEvent};
-use myko_entry::{ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Record};
-use myko_node_store::{DataFolder, NodeStore, StoreOptions};
+use common::held::{Release, close, note, open, spawn};
+use myko_node_store::StoreOptions;
 use myko_server::DurableStore as _;
+
+/// Options under which only a flush tries a failed disk again.
+fn never_by_itself() -> StoreOptions {
+    StoreOptions {
+        retry_delay: Duration::from_secs(3600),
+        ..StoreOptions::default()
+    }
+}
 
 /// How long a test waits to be sure something did not happen.
 const QUIET: Duration = Duration::from_millis(400);
-
-#[derive(Default)]
-struct Disk {
-    hold: bool,
-    /// Held commits that may pass anyway, one each.
-    passes: u32,
-    /// Times a commit began to wait on the hold.
-    holds: u64,
-    fail: bool,
-    /// Records the disk took in.
-    committed: usize,
-}
-
-#[derive(Default)]
-struct Control {
-    disk: Mutex<Disk>,
-    moved: Condvar,
-}
-
-impl Control {
-    fn set(&self, change: impl FnOnce(&mut Disk)) {
-        change(&mut self.disk.lock().unwrap());
-        self.moved.notify_all();
-    }
-
-    /// Waits until the hold has stopped `count` commits in all.
-    fn until_holds(&self, count: u64) {
-        let mut disk = self.disk.lock().unwrap();
-        while disk.holds < count {
-            disk = self.moved.wait(disk).unwrap();
-        }
-    }
-
-    fn committed(&self) -> usize {
-        self.disk.lock().unwrap().committed
-    }
-}
-
-/// Lets every held commit through when dropped, so a failed assertion
-/// does not leave the store's close waiting on the hold.
-struct Release(Arc<Control>);
-
-impl Drop for Release {
-    fn drop(&mut self) {
-        self.0.set(|disk| {
-            disk.hold = false;
-            disk.fail = false;
-        });
-    }
-}
-
-/// A journal in memory whose commits a test can hold or make fail.
-struct HeldJournal {
-    inner: MemoryJournal,
-    control: Arc<Control>,
-}
-
-impl Journal for HeldJournal {
-    fn start(&mut self) -> Result<Starts, JournalError> {
-        self.inner.start()
-    }
-
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        let mut disk = self.control.disk.lock().unwrap();
-        if disk.hold && disk.passes == 0 {
-            disk.holds += 1;
-            self.control.moved.notify_all();
-        }
-        while disk.hold && disk.passes == 0 {
-            disk = self.control.moved.wait(disk).unwrap();
-        }
-        if disk.hold {
-            disk.passes -= 1;
-        }
-        if disk.fail {
-            return Err(JournalError("the disk refused the commit".to_owned()));
-        }
-        disk.committed += batch.len();
-        drop(disk);
-        self.inner.commit(batch)
-    }
-
-    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
-        self.inner.entry(id)
-    }
-
-    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
-        self.inner.at(chain, number)
-    }
-
-    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
-        self.inner.top(chain)
-    }
-
-    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
-        self.inner.chains()
-    }
-
-    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
-        self.inner.forks()
-    }
-
-    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
-        self.inner.set_aside()
-    }
-}
-
-fn open(name: &str, options: StoreOptions) -> (Arc<NodeStore>, Arc<Control>, std::path::PathBuf) {
-    let path = common::folder(name);
-    let control = Arc::new(Control::default());
-    let journal = HeldJournal {
-        inner: MemoryJournal::default(),
-        control: Arc::clone(&control),
-    };
-    let store = NodeStore::start(DataFolder::open(&path).unwrap(), journal, options).unwrap();
-    (Arc::new(store), control, path)
-}
-
-fn note(id: &str) -> MEvent {
-    let row = StoreNote {
-        id: id.into(),
-        title: id.into(),
-        body: String::new(),
-        rank: 1,
-    };
-    MEvent::set_from_value(
-        StoreNote::entity_name_static(),
-        serde_json::to_value(row).unwrap(),
-        "test",
-    )
-}
-
-/// Runs `work` on a thread, and returns a receiver for its result.
-fn spawn<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> flume::Receiver<T> {
-    let (done, result) = flume::bounded(1);
-    std::thread::spawn(move || drop(done.send(work())));
-    result
-}
-
-fn close(store: Arc<NodeStore>, path: &std::path::Path) {
-    store.close().unwrap();
-    drop(store);
-    std::fs::remove_dir_all(path).unwrap();
-}
 
 #[test]
 fn a_flush_does_not_return_and_nothing_is_durable_while_the_commit_is_held() {
@@ -217,10 +78,11 @@ fn a_flush_does_not_return_and_nothing_is_durable_while_the_commit_is_held() {
 
 #[test]
 fn a_failed_commit_fails_the_flush_and_later_writes_until_a_flush_succeeds() {
-    let (store, control, path) = open("failed-commit", StoreOptions::default());
+    let (store, control, path) = open("failed-commit", never_by_itself());
     let founding = control.committed();
     let persister = store.persister();
 
+    // The store must not try again by itself while this test looks.
     control.set(|disk| disk.fail = true);
     persister.persist(note("n1")).unwrap();
     let refused = store.flush().unwrap_err();
@@ -250,6 +112,7 @@ fn a_failed_commit_fails_the_flush_and_later_writes_until_a_flush_succeeds() {
 fn past_the_pending_limit_a_write_blocks_until_the_disk_catches_up_and_none_is_lost() {
     let options = StoreOptions {
         max_pending: NonZeroU64::new(2),
+        ..StoreOptions::default()
     };
     let (store, control, path) = open("pending-limit", options);
     let _release = Release(Arc::clone(&control));
@@ -273,5 +136,96 @@ fn past_the_pending_limit_a_write_blocks_until_the_disk_catches_up_and_none_is_l
     store.flush().unwrap();
     assert_eq!(control.committed(), founding + 3, "a write was lost");
     assert_eq!(store.status().unwrap().pending, 0);
+    close(store, &path);
+}
+
+#[test]
+fn a_refused_write_does_not_clear_the_failure() {
+    let (store, control, path) = open("failure-stays", never_by_itself());
+    let persister = store.persister();
+    control.set(|disk| disk.fail = true);
+    persister.persist(note("n1")).unwrap();
+    store.flush().unwrap_err();
+    control.set(|disk| disk.fail = false);
+    // The disk works again, and nothing has reached it yet.
+    for id in ["n2", "n3", "n4"] {
+        let refused = persister.persist(note(id)).unwrap_err().message;
+        assert!(refused.contains("last commit failed"), "{id}: {refused}");
+        assert!(store.status().unwrap().failure.is_some(), "{id}");
+    }
+    store.flush().unwrap();
+    assert_eq!(store.status().unwrap().failure, None);
+    close(store, &path);
+}
+
+#[test]
+fn after_a_failure_the_store_reaches_the_disk_by_itself_and_keeps_the_order() {
+    let options = StoreOptions {
+        retry_delay: Duration::from_millis(20),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("recovers", options);
+    let _release = Release(Arc::clone(&control));
+    let founding = control.committed();
+    let persister = store.persister();
+
+    // The first commit is held while more writes are accepted, so they wait
+    // behind it when it fails.
+    control.set(|disk| disk.hold = true);
+    let ids: Vec<String> = (0..20).map(|number| format!("n{number}")).collect();
+    let (first, rest) = ids.split_first().unwrap();
+    persister.persist(note(first)).unwrap();
+    control.until_holds(1);
+    for id in rest {
+        persister.persist(note(id)).unwrap();
+    }
+    control.set(|disk| {
+        disk.fail = true;
+        disk.hold = false;
+    });
+    control.until_failures(3);
+    let status = store.status().unwrap();
+    let failure = status.failure.unwrap();
+    assert!(failure.contains("refused the commit"), "{failure}");
+    assert_eq!(status.pending, 20);
+    assert!(persister.persist(note("refused")).is_err());
+    assert_eq!(control.committed(), founding);
+
+    // Nothing is asked of the store from here on.
+    control.set(|disk| disk.fail = false);
+    control.until_committed(founding + 20);
+    assert_eq!(control.ids(), ids, "the order changed, or a write was lost");
+
+    let status = store.status().unwrap();
+    assert_eq!((status.failure, status.pending), (None, 0));
+    assert_eq!(persister.health().queued.load(Ordering::SeqCst), 0);
+    persister.persist(note("after")).unwrap();
+    store.flush().unwrap();
+    assert_eq!(control.committed(), founding + 21);
+    close(store, &path);
+}
+
+#[test]
+fn a_journal_that_opens_again_without_its_entries_is_not_written() {
+    let (store, control, path) = open("other-journal", never_by_itself());
+    let persister = store.persister();
+    persister.persist(note("n1")).unwrap();
+    store.flush().unwrap();
+    let committed = control.committed();
+    control.set(|disk| disk.fail = true);
+    persister.persist(note("n2")).unwrap();
+    store.flush().unwrap_err();
+    let kept = control.swap_journal();
+    control.set(|disk| disk.fail = false);
+    let refused = store.flush().unwrap_err();
+    assert!(
+        refused.contains("opened again without the entry"),
+        "{refused}"
+    );
+    assert_eq!(control.committed(), committed);
+
+    control.put_journal(kept);
+    store.flush().unwrap();
+    assert_eq!(control.ids(), ["n1", "n2"]);
     close(store, &path);
 }

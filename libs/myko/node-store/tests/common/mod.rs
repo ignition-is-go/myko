@@ -1,8 +1,23 @@
-//! What the store's tests share: rows defined here, and a folder for each
-//! test.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+//! What the store's tests share: rows defined here, a folder for each test,
+//! and a disk a test can hold or fail.
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::arithmetic_side_effects,
+    clippy::significant_drop_tightening
+)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use myko_entry::{
+    Authority, Content, Delivery, Edit, FieldEdit, FieldEdits, Keypair, Opened, Payload, Root,
+    Seen, Sequence, Subject, TypeName, WallTime,
+};
+use myko_journal::Journal;
+use myko_journal_redb::{Options, RedbJournal};
+use myko_node::{Clock, Draft, Entropy, Env, Identity, Node};
 
 pub mod note {
     use myko::prelude::*;
@@ -34,4 +49,331 @@ pub fn folder(name: &str) -> PathBuf {
         std::fs::remove_dir_all(&folder).unwrap();
     }
     folder
+}
+
+/// The id of every row `journal` holds a change of, in chain order.
+pub fn changed_ids(journal: &impl Journal) -> Vec<String> {
+    let mut ids = Vec::new();
+    for chain in journal.chains().unwrap() {
+        let top = journal.top(&chain).unwrap().unwrap();
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at.filter(|number| *number <= top) {
+            let records = journal.at(&chain, number).unwrap();
+            let [record] = records.as_slice() else {
+                panic!("{} entries at {}", records.len(), number.get());
+            };
+            if let Delivery::Full(entry) = record.delivery()
+                && let Opened::Content(Content::Change(change)) = entry.open().unwrap()
+                && let Subject::Entity(id) = &change.subject
+            {
+                ids.push(id.to_string());
+            }
+            at = number.next();
+        }
+    }
+    ids
+}
+
+/// As [`changed_ids`], from the journal file of a closed store.
+pub fn ids_on_disk(folder: &Path) -> Vec<String> {
+    changed_ids(&RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap())
+}
+
+struct Fixed(u64);
+
+impl Clock for Fixed {
+    fn now(&self) -> WallTime {
+        WallTime(1)
+    }
+}
+
+impl Entropy for Fixed {
+    fn fill(&mut self, bytes: &mut [u8]) {
+        self.0 += 1;
+        for (byte, drawn) in bytes.iter_mut().zip(self.0.to_le_bytes().iter().cycle()) {
+            *byte = *drawn;
+        }
+    }
+}
+
+/// A clock that stands still, and bytes that are not random.
+pub fn fixed_env() -> Env {
+    Env {
+        clock: Box::new(Fixed(0)),
+        entropy: Box::new(Fixed(0)),
+    }
+}
+
+/// Writes one row into the chain of a closed store's node, as another build
+/// of the same application could have: any type, any fields.
+pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]) {
+    let text = std::fs::read_to_string(folder.join("node.key")).unwrap();
+    let digits = text.lines().next().unwrap();
+    let mut seed = [0_u8; 32];
+    for (index, byte) in seed.iter_mut().enumerate() {
+        let pair = digits.get(index * 2..index * 2 + 2).unwrap();
+        *byte = u8::from_str_radix(pair, 16).unwrap();
+    }
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let key = Keypair::from_seed(&seed);
+    let mut node = Node::open(Identity::first(key), journal, fixed_env()).unwrap();
+    let chains = node.journal().chains().unwrap();
+    let owner = chains
+        .iter()
+        .find_map(|chain| {
+            let first = node.journal().at(chain, Sequence::FIRST).unwrap();
+            match first.first()?.header().founds()? {
+                Root::Principal(owner) => Some(owner),
+                Root::Thing(_) => None,
+            }
+        })
+        .unwrap();
+    let edits = fields
+        .iter()
+        .map(|(field, value)| FieldEdit {
+            field: (*field).into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::new(Vec::new()),
+        })
+        .collect();
+    node.write(
+        Root::Principal(owner),
+        Draft {
+            ty: ty.clone(),
+            subject: Subject::Entity(id.into()),
+            edit: Edit::Fields(FieldEdits::new(edits).unwrap()),
+            authority: Authority::Relaxed,
+        },
+    )
+    .unwrap();
+}
+
+/// A disk that holds its commits, or refuses them.
+pub mod held {
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Condvar, Mutex},
+        time::Duration,
+    };
+
+    use myko::{prelude::*, wire::MEvent};
+    use myko_entry::{ChainId, EntryId, Sequence, Starts};
+    use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+    use myko_node_store::{DataFolder, NodeStore, StoreOptions};
+
+    use super::note::StoreNote;
+
+    /// The longest a test waits for something that must happen.
+    pub const LIMIT: Duration = Duration::from_secs(20);
+
+    #[derive(Default)]
+    pub struct Disk {
+        pub hold: bool,
+        /// Held commits that may pass anyway, one each.
+        pub passes: u32,
+        /// Times a commit began to wait on the hold.
+        holds: u64,
+        pub fail: bool,
+        /// Commits that failed.
+        failures: u64,
+        /// A call failed, so every later one does until the journal is reopened,
+        /// as redb does.
+        latched: bool,
+        /// Records the disk took in.
+        committed: usize,
+        records: MemoryJournal,
+    }
+
+    #[derive(Default)]
+    pub struct Control {
+        disk: Mutex<Disk>,
+        moved: Condvar,
+    }
+
+    impl Control {
+        pub fn set(&self, change: impl FnOnce(&mut Disk)) {
+            change(&mut self.disk.lock().unwrap());
+            self.moved.notify_all();
+        }
+
+        /// Waits until the hold has stopped `count` commits in all.
+        pub fn until_holds(&self, count: u64) {
+            self.until("holds", |disk| disk.holds >= count);
+        }
+
+        /// Waits until `count` commits have failed in all.
+        pub fn until_failures(&self, count: u64) {
+            self.until("failures", |disk| disk.failures >= count);
+        }
+
+        /// Waits until the disk has taken in `count` records in all.
+        pub fn until_committed(&self, count: usize) {
+            self.until("commits", |disk| disk.committed >= count);
+        }
+
+        fn until(&self, what: &str, done: impl Fn(&Disk) -> bool) {
+            let disk = self.disk.lock().unwrap();
+            let (_disk, waited) = self
+                .moved
+                .wait_timeout_while(disk, LIMIT, |disk| !done(disk))
+                .unwrap();
+            assert!(!waited.timed_out(), "the {what} did not come");
+        }
+
+        /// Puts an empty journal in the disk's place, and returns the old one.
+        pub fn swap_journal(&self) -> MemoryJournal {
+            std::mem::take(&mut self.disk.lock().unwrap().records)
+        }
+
+        pub fn put_journal(&self, records: MemoryJournal) {
+            self.disk.lock().unwrap().records = records;
+        }
+
+        /// The id of every row the disk holds a change of, in chain order.
+        pub fn ids(&self) -> Vec<String> {
+            super::changed_ids(&self.disk.lock().unwrap().records)
+        }
+
+        pub fn committed(&self) -> usize {
+            self.disk.lock().unwrap().committed
+        }
+    }
+
+    /// Lets every held commit through when dropped, so a failed assertion
+    /// does not leave the store's close waiting on the hold.
+    pub struct Release(pub Arc<Control>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.set(|disk| {
+                disk.hold = false;
+                disk.fail = false;
+            });
+        }
+    }
+
+    /// A journal in memory whose commits a test can hold or make fail. After a
+    /// failure every call fails until it is opened again.
+    struct HeldJournal {
+        control: Arc<Control>,
+    }
+
+    impl HeldJournal {
+        fn read<T>(
+            &self,
+            call: impl FnOnce(&MemoryJournal) -> Result<T, JournalError>,
+        ) -> Result<T, JournalError> {
+            let disk = self.control.disk.lock().unwrap();
+            if disk.latched {
+                return Err(JournalError("an earlier call failed".to_owned()));
+            }
+            call(&disk.records)
+        }
+    }
+
+    impl Journal for HeldJournal {
+        fn start(&mut self) -> Result<Starts, JournalError> {
+            self.control.disk.lock().unwrap().records.start()
+        }
+
+        fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+            let mut disk = self.control.disk.lock().unwrap();
+            if disk.hold && disk.passes == 0 {
+                disk.holds += 1;
+                self.control.moved.notify_all();
+            }
+            while disk.hold && disk.passes == 0 {
+                disk = self.control.moved.wait(disk).unwrap();
+            }
+            if disk.hold {
+                disk.passes -= 1;
+            }
+            if disk.fail || disk.latched {
+                disk.latched = true;
+                disk.failures += 1;
+                self.control.moved.notify_all();
+                return Err(JournalError("the disk refused the commit".to_owned()));
+            }
+            let count = batch.len();
+            disk.records.commit(batch)?;
+            disk.committed += count;
+            self.control.moved.notify_all();
+            Ok(())
+        }
+
+        fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+            self.read(|records| records.entry(id))
+        }
+
+        fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+            self.read(|records| records.at(chain, number))
+        }
+
+        fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+            self.read(|records| records.top(chain))
+        }
+
+        fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+            self.read(MemoryJournal::chains)
+        }
+
+        fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+            self.read(MemoryJournal::forks)
+        }
+
+        fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+            self.read(MemoryJournal::set_aside)
+        }
+    }
+
+    pub fn open(name: &str, options: StoreOptions) -> (Arc<NodeStore>, Arc<Control>, PathBuf) {
+        let path = super::folder(name);
+        let control = Arc::new(Control::default());
+        let journal = HeldJournal {
+            control: Arc::clone(&control),
+        };
+        let reopened = Arc::clone(&control);
+        let store = NodeStore::start_reopening(
+            DataFolder::open(&path).unwrap(),
+            journal,
+            options,
+            Box::new(move || {
+                reopened.disk.lock().unwrap().latched = false;
+                Ok(HeldJournal {
+                    control: Arc::clone(&reopened),
+                })
+            }),
+        )
+        .unwrap();
+        (Arc::new(store), control, path)
+    }
+
+    pub fn note(id: &str) -> MEvent {
+        let row = StoreNote {
+            id: id.into(),
+            title: id.into(),
+            body: String::new(),
+            rank: 1,
+        };
+        MEvent::set_from_value(
+            StoreNote::entity_name_static(),
+            serde_json::to_value(row).unwrap(),
+            "test",
+        )
+    }
+
+    /// Runs `work` on a thread, and returns a receiver for its result.
+    pub fn spawn<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> flume::Receiver<T> {
+        let (done, result) = flume::bounded(1);
+        std::thread::spawn(move || drop(done.send(work())));
+        result
+    }
+
+    pub fn close(store: Arc<NodeStore>, path: &std::path::Path) {
+        store.close().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

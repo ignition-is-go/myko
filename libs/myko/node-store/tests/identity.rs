@@ -12,25 +12,12 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use myko_entry::{FoundPrincipal, Keypair, Member, Millis, NodeList, Roles, Signs, WallTime};
+use myko::item::item_origin;
+use myko_entry::{FoundPrincipal, Keypair, Member, Millis, NodeList, Roles, Signs, TypeName};
 use myko_journal::{Journal as _, MemoryJournal};
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Clock, Entropy, Env, Identity, Node};
+use myko_node::{Identity, Node};
 use myko_node_store::NodeStore;
-
-struct Zero;
-
-impl Clock for Zero {
-    fn now(&self) -> WallTime {
-        WallTime(1)
-    }
-}
-
-impl Entropy for Zero {
-    fn fill(&mut self, bytes: &mut [u8]) {
-        bytes.fill(3);
-    }
-}
 
 fn journal_file(folder: &Path) -> PathBuf {
     folder.join("journal.redb")
@@ -60,10 +47,7 @@ fn key_text(folder: &Path) -> String {
 /// Commits another writer's founding chain into the folder's journal.
 fn add_foreign_chain(folder: &Path) {
     let key = Keypair::from_seed(&[9; 32]);
-    let env = Env {
-        clock: Box::new(Zero),
-        entropy: Box::new(Zero),
-    };
+    let env = common::fixed_env();
     let mut node = Node::open(Identity::first(key), MemoryJournal::default(), env).unwrap();
     node.found_principal(FoundPrincipal {
         nodes: NodeList::new(vec![Member {
@@ -218,6 +202,33 @@ fn a_journal_with_only_another_writer_chain_and_no_key_file_is_refused() {
     assert!(refused.contains("is missing"), "{refused}");
     assert!(!folder.join("node.key").exists(), "a key was made");
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Rows of a registered type under another major version, or another package,
+/// than this build defines it with.
+#[test]
+fn rows_of_another_major_or_package_of_a_registered_type_refuse_the_start() {
+    let here = item_origin("StoreNote").unwrap();
+    let next = TypeName::new(here.package, "StoreNote", here.major + 1);
+    let other = TypeName::new("another-package", "StoreNote", here.major);
+    for ty in [next, other] {
+        let (folder, _) = born("moved-type");
+        common::write_row(&folder, &ty, "n1", &[("id", "\"n1\"")]);
+        let entries = common::ids_on_disk(&folder);
+        for _ in 0..2 {
+            let refused = refusal(&folder);
+            assert!(
+                refused.contains(&format!("the journal holds rows of {ty}")),
+                "{refused}"
+            );
+            assert!(
+                refused.contains(&format!("{}/StoreNote@{}", here.package, here.major)),
+                "{refused}"
+            );
+        }
+        assert_eq!(common::ids_on_disk(&folder), entries, "the journal changed");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }
 
 fn write_key(folder: &Path, text: &str) {
