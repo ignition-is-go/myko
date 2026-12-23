@@ -35,6 +35,9 @@ pub struct Rows {
     names: HashSet<Arc<str>>,
 }
 
+/// A live row's type, id and value.
+pub type LiveRow<'a> = (&'a TypeName, &'a Arc<str>, Result<Value, String>);
+
 #[derive(Debug, thiserror::Error)]
 #[error("a field of {ty} {id} cannot be written as JSON: {error}")]
 pub struct Unwritable {
@@ -160,12 +163,9 @@ impl Rows {
         self.types.keys()
     }
 
-    /// Every live row, as the JSON object its fields make.
-    ///
-    /// # Errors
-    ///
-    /// Returns the type, id and field of a value that is not JSON.
-    pub fn live(&self) -> impl Iterator<Item = Result<(&TypeName, Value), String>> {
+    /// Every live row, as the JSON object its fields make, or the field that
+    /// is not JSON.
+    pub fn live(&self) -> impl Iterator<Item = LiveRow<'_>> {
         self.types.iter().flat_map(|(ty, rows)| {
             rows.iter().filter_map(move |(id, row)| {
                 let Row::Live(fields) = row else {
@@ -176,12 +176,10 @@ impl Rows {
                     .map(|(name, field)| {
                         serde_json::from_slice(field.value.as_bytes())
                             .map(|value| (name.to_string(), value))
-                            .map_err(|error| {
-                                format!("field {name} of {ty} {id} is not JSON: {error}")
-                            })
+                            .map_err(|error| format!("field {name} is not JSON: {error}"))
                     })
                     .collect();
-                Some(object.map(|object| (ty, Value::Object(object))))
+                Some((ty, id, object.map(Value::Object)))
             })
         })
     }
@@ -285,9 +283,8 @@ mod tests {
         assert_eq!(fields(&edit), [("body".to_owned(), None, vec![first])]);
         rows.apply(&ty, &id, &edit, third);
 
-        let live: Vec<_> = rows.live().map(Result::unwrap).collect();
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].1, json!({"id": "n1", "title": "c"}));
+        let live: Vec<_> = rows.live().map(|(_, _, row)| row.unwrap()).collect();
+        assert_eq!(live, [json!({"id": "n1", "title": "c"})]);
     }
 
     #[test]

@@ -12,8 +12,17 @@ use myko_journal::{Journal, JournalError, MemoryJournal, Record};
 /// them durable as one batch. So nothing a node wrote is durable until the
 /// flush returns, and a crash before it loses the whole group and no part.
 pub struct Grouped<J> {
-    inner: RefCell<J>,
+    /// `None` while a journal that failed is closed and did not open again.
+    inner: RefCell<Option<J>>,
     waiting: RefCell<Waiting>,
+    reopen: Option<RefCell<Reopen<J>>>,
+}
+
+/// Opens the journal again after it failed. The failed one is dropped first.
+pub type Reopen<J> = Box<dyn FnMut() -> Result<J, JournalError> + Send>;
+
+fn closed() -> JournalError {
+    JournalError("it is closed after a failure and has not opened again".to_owned())
 }
 
 #[derive(Default)]
@@ -27,9 +36,74 @@ struct Waiting {
 impl<J: Journal> Grouped<J> {
     pub fn new(inner: J) -> Self {
         Self {
-            inner: RefCell::new(inner),
+            inner: RefCell::new(Some(inner)),
             waiting: RefCell::default(),
+            reopen: None,
         }
+    }
+
+    /// As [`Self::new`], with a way to open the journal again. redb refuses
+    /// every call after one failed read or write until its file is reopened.
+    pub fn reopening(inner: J, reopen: Reopen<J>) -> Self {
+        Self {
+            reopen: Some(RefCell::new(reopen)),
+            ..Self::new(inner)
+        }
+    }
+
+    /// Closes the journal and opens it again, when there is a way to. What
+    /// waits keeps waiting. `newest` is an entry the journal must hold: one
+    /// without it is not the journal that failed, and is not used.
+    ///
+    /// # Errors
+    ///
+    /// Returns why it did not open. Every read and flush fails until a later
+    /// call opens it.
+    pub fn reopen(&self, newest: Option<&EntryId>) -> Result<(), JournalError> {
+        let Some(reopen) = &self.reopen else {
+            return Ok(());
+        };
+        // Dropped first, because the open journal holds its own lock.
+        drop(self.inner.borrow_mut().take());
+        let journal = (reopen.borrow_mut())()?;
+        if let Some(newest) = newest
+            && journal.entry(newest)?.is_none()
+        {
+            return Err(JournalError(format!(
+                "the journal opened again without the entry {newest}, which it held"
+            )));
+        }
+        *self.inner.borrow_mut() = Some(journal);
+        Ok(())
+    }
+
+    /// How many records wait for a flush.
+    pub fn waiting(&self) -> usize {
+        self.waiting.borrow().batch.len()
+    }
+
+    /// Drops every waiting record past the first `count`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when what is left cannot be indexed.
+    pub fn keep_first(&self, count: usize) -> Result<(), JournalError> {
+        let mut waiting = self.waiting.borrow_mut();
+        if waiting.batch.len() > count {
+            waiting.batch.truncate(count);
+            let mut index = MemoryJournal::default();
+            index.commit(waiting.batch.clone())?;
+            waiting.index = index;
+        }
+        drop(waiting);
+        Ok(())
+    }
+
+    fn read<T>(&self, call: impl FnOnce(&J) -> Result<T, JournalError>) -> Result<T, JournalError> {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map_or_else(|| Err(closed()), call)
     }
 
     /// Commits everything that waits as one batch, and returns how many
@@ -45,7 +119,11 @@ impl<J: Journal> Grouped<J> {
             return Ok(0);
         }
         let count = batch.len();
-        self.inner.borrow_mut().commit(batch)?;
+        self.inner
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(closed)?
+            .commit(batch)?;
         *self.waiting.borrow_mut() = Waiting::default();
         Ok(count)
     }
@@ -53,7 +131,7 @@ impl<J: Journal> Grouped<J> {
 
 impl<J: Journal> Journal for Grouped<J> {
     fn start(&mut self) -> Result<Starts, JournalError> {
-        self.inner.get_mut().start()
+        self.inner.get_mut().as_mut().ok_or_else(closed)?.start()
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
@@ -65,13 +143,16 @@ impl<J: Journal> Journal for Grouped<J> {
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         let waiting = self.waiting.borrow().index.entry(id)?;
-        waiting.map_or_else(|| self.inner.borrow().entry(id), |record| Ok(Some(record)))
+        waiting.map_or_else(
+            || self.read(|inner| inner.entry(id)),
+            |record| Ok(Some(record)),
+        )
     }
 
     fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
         let waiting = self.waiting.borrow();
         let mut records = waiting.index.at(chain, number)?;
-        for record in self.inner.borrow().at(chain, number)? {
+        for record in self.read(|inner| inner.at(chain, number))? {
             if waiting.index.entry(&record.header().id())?.is_none() {
                 records.push(record);
             }
@@ -82,11 +163,11 @@ impl<J: Journal> Journal for Grouped<J> {
 
     fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
         let waiting = self.waiting.borrow().index.top(chain)?;
-        Ok(waiting.max(self.inner.borrow().top(chain)?))
+        Ok(waiting.max(self.read(|inner| inner.top(chain))?))
     }
 
     fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
-        let mut chains = self.inner.borrow().chains()?;
+        let mut chains = self.read(J::chains)?;
         chains.extend(self.waiting.borrow().index.chains()?);
         chains.sort();
         chains.dedup();
@@ -94,7 +175,7 @@ impl<J: Journal> Journal for Grouped<J> {
     }
 
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
-        let mut forks = self.inner.borrow().forks()?;
+        let mut forks = self.read(J::forks)?;
         let places: Vec<_> = self
             .waiting
             .borrow()
@@ -115,7 +196,7 @@ impl<J: Journal> Journal for Grouped<J> {
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
         let waiting = self.waiting.borrow();
         let mut aside = waiting.index.set_aside()?;
-        for record in self.inner.borrow().set_aside()? {
+        for record in self.read(J::set_aside)? {
             if waiting.index.entry(&record.header().id())?.is_none() {
                 aside.push(record);
             }

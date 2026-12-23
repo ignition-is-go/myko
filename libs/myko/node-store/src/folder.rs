@@ -20,6 +20,9 @@
 //! | marked | lacks the chain, or another key opened it | refused |
 //!
 //! No path makes a second key or a second id for a folder that has one.
+//!
+//! The key file is always replaced whole, at the first start as well. A
+//! process killed while it writes one leaves no key file, or a whole one.
 
 use std::{
     fs::{File, OpenOptions, TryLockError},
@@ -300,6 +303,14 @@ impl DataFolder {
                 path: self.key_file(),
                 reason: "it no longer holds the key the node opened with",
             })?;
+        self.write_key(&key_text(&file.seed, Some(chain)))
+    }
+
+    /// Puts a whole key file in place: a new file, flushed, renamed over the
+    /// key file's name, and the folder flushed. A process killed at any point
+    /// leaves the key file as it was or as it will be, never part of one. A
+    /// new file it left behind is removed by the next write.
+    fn write_key(&self, text: &str) -> Result<(), StartError> {
         let temp = self.path.join(KEY_TEMP_FILE);
         let folder = |error| StartError::Folder {
             path: temp.clone(),
@@ -311,10 +322,14 @@ impl DataFolder {
             }
             _ => {}
         }
-        write_new_private(&temp, &key_text(&file.seed, Some(chain))).map_err(folder)?;
-        std::fs::rename(&temp, self.key_file())
-            .and_then(|()| File::open(&self.path)?.sync_all())
-            .map_err(folder)
+        write_new_private(&temp, text).map_err(folder)?;
+        std::fs::rename(&temp, self.key_file()).map_err(folder)?;
+        reached("renamed");
+        File::open(&self.path)
+            .and_then(|folder| folder.sync_all())
+            .map_err(folder)?;
+        reached("folder flushed");
+        Ok(())
     }
 
     fn read_key(&self) -> Result<Option<KeyFile>, StartError> {
@@ -371,18 +386,10 @@ impl DataFolder {
     }
 
     fn make_key(&self) -> Result<Keypair, StartError> {
-        let path = self.key_file();
-        let folder = |error| StartError::Folder {
-            path: path.clone(),
-            error,
-        };
         let mut seed = [0_u8; 32];
         getrandom::fill(&mut seed).map_err(|error| StartError::NoEntropy(error.to_string()))?;
-        let key = Keypair::from_seed(&seed);
-        write_new_private(&path, &key_text(&seed, None))
-            .and_then(|()| File::open(&self.path)?.sync_all())
-            .map_err(folder)?;
-        Ok(key)
+        self.write_key(&key_text(&seed, None))?;
+        Ok(Keypair::from_seed(&seed))
     }
 }
 
@@ -439,9 +446,20 @@ fn write_new_private(path: &Path, text: &str) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
+    reached("made");
     file.write_all(text.as_bytes())?;
-    file.sync_all()
+    reached("written");
+    file.sync_all()?;
+    reached("flushed");
+    Ok(())
 }
+
+/// Marks a step of a key file's write, where a test kills the process.
+#[cfg(not(test))]
+const fn reached(_step: &str) {}
+
+#[cfg(test)]
+use tests::reached;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -467,4 +485,110 @@ fn unhex(text: &str) -> Option<[u8; 32]> {
         *byte = digit(*high)?.wrapping_shl(4) | digit(*low)?;
     }
     Some(seed)
+}
+
+#[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::arithmetic_side_effects)]
+
+    use std::{
+        process::{Command, Stdio},
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, Instant},
+    };
+
+    use crate::NodeStore;
+
+    const FOLDER_ENV: &str = "MYKO_NODE_STORE_KEY_CHILD";
+    const KILL_AT_ENV: &str = "MYKO_NODE_STORE_KEY_KILL_AT";
+    /// The steps of one write of the key file, in order. A first start
+    /// writes it twice: the key, then the mark.
+    const STEPS: [&str; 5] = ["made", "written", "flushed", "renamed", "folder flushed"];
+
+    /// Kills this process with SIGKILL at the step the environment names.
+    pub fn reached(step: &str) {
+        static REACHED: AtomicUsize = AtomicUsize::new(0);
+        let Ok(kill_at) = std::env::var(KILL_AT_ENV) else {
+            return;
+        };
+        let at = REACHED.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(STEPS.get(at % STEPS.len()), Some(&step));
+        if kill_at == at.to_string() {
+            Command::new("kill")
+                .args(["-KILL", &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    #[test]
+    #[ignore = "runs as the killed process of the key file test"]
+    fn child() {
+        if let Some(folder) = std::env::var_os(FOLDER_ENV) {
+            NodeStore::open(folder).unwrap().close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_start_killed_at_any_step_of_the_key_file_leaves_none_or_a_whole_one() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        for kill_at in 0..STEPS.len() * 2 {
+            let folder = crate::test_folder(&format!("key-kill-{kill_at}")).unwrap();
+            let mut child = Command::new("sh")
+                .args(["-c", r#"ulimit -c 0; ulimit -f 65536; exec "$0" "$@""#])
+                .arg(std::env::current_exe().unwrap())
+                .args(["folder::tests::child", "--exact", "--ignored"])
+                .env(FOLDER_ENV, &folder)
+                .env(KILL_AT_ENV, kill_at.to_string())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(50);
+            let status = loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() > deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("step {kill_at}: the child did not end");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(status.signal(), Some(9), "step {kill_at}");
+
+            let left = std::fs::read_to_string(folder.join("node.key")).ok();
+            // The rename is the fourth step of each write.
+            let lines = match kill_at {
+                0..3 => None,
+                3..8 => Some(1),
+                _ => Some(2),
+            };
+            assert_eq!(
+                left.as_ref().map(|text| text.lines().count()),
+                lines,
+                "step {kill_at}: {left:?}"
+            );
+            if let Some(text) = &left {
+                assert!(text.ends_with('\n'), "step {kill_at}: {text:?}");
+                assert_eq!(text.lines().next().map(str::len), Some(64));
+            }
+
+            let store = NodeStore::open(&folder)
+                .unwrap_or_else(|error| panic!("step {kill_at}: the next start: {error}"));
+            store.close().unwrap();
+            drop(store);
+            let after = std::fs::read_to_string(folder.join("node.key")).unwrap();
+            assert!(
+                after.starts_with(left.as_deref().unwrap_or("")),
+                "step {kill_at}: the key changed"
+            );
+            assert!(!folder.join("node.key.new").exists(), "step {kill_at}");
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
 }
