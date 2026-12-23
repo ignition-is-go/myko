@@ -78,7 +78,6 @@ fn command_allowed(value: &PermissionStructure, name: &str) -> bool {
 pub enum PermissionEditError {
     NotEditable(PermissionEditorStatus),
     UnknownScope,
-    MissingPrincipal,
 }
 impl std::fmt::Display for PermissionEditError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,7 +86,6 @@ impl std::fmt::Display for PermissionEditError {
             Self::UnknownScope => {
                 "This scope is not advertised. Obsolete rules can only be removed.".into()
             }
-            Self::MissingPrincipal => "This principal no longer exists.".into(),
         })
     }
 }
