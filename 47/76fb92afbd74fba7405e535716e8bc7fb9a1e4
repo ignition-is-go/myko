@@ -1,0 +1,11 @@
+¶ditem©dbodyyoOn main at 3a8b76e8, `watch_query_raw_state` (libs/myko/core/src/client/mod.rs:2974-3080) and `watch_view_raw_state` (:3094-3200) are about 107 lines each and differ only in message variant, request field, cancel guard and log text. Unlike the typed list, query-map and view-map watches (`MapSequence::accept` / `reset_epoch`, e.g. :2168, :2245, :2336) they:
+- do no response-sequence check, so after a reconnect a late delta is applied to the old rows before the new snapshot arrives, and a gap or duplicate is applied silently;
+- silently skip an upsert with no string `id` (:3030, :3150) and still set `ready`, where typed watches reject the whole response;
+- apply upserts then deletes (:3030-3037, :3150-3157), where typed watches apply deletes first (tested at query_map.rs:1219). Not established whether the server ever sends one id in both lists;
+- ignore the bool from `try_register_query_handler`.
+
+Fix: one private raw-list helper both functions call, using `MapSequence`, rejecting a response with an invalid id, deletes before upserts, handling a refused registration, and logging rejections. Keep `hold_status_on_ready` (#197) and `error()`.
+
+Tests to port, run for both queries and views, in a sibling test file like ready_order_tests.rs: `invalid_snapshots_and_out_of_order_responses_do_not_initialize_or_partially_apply` and `reconnect_requires_a_new_snapshot_and_can_restore_an_empty_result` from commit 1c06a45f (closed PR #125; also at origin/archive/workspace-cleanup-2026-11-10/gpui-input-snapshots). Do not copy that branch's handler: it has the ready-before-rows ordering bug #197 fixed and keeps the upsert-then-delete order.
+
+Related cleanup: server/src/mcp/exec.rs:391-420 and :456-485 infer readiness by skipping the first emission with a `seen_initial` mutex and never read `error()`, so a server rejection surfaces only as a timeout. They could use `ready()` and `error()`.gcreatedx2026-12-23T00:10:22.581453ZlcreatedByDevxtrevor.a.sargent@gmail.compcreatedByMachinegmalcolmbidx c1e833168ea748ca8ddb6a636dc5e85fflabelsÅfclienthprioritybP2iprojectIdx de9416570df4447d8687b0103b13ae27etitlexVRaw query and view watches skip the sequence and item checks the typed watches enforcejchangeTypecSEThitemTypedTaskicreatedAtx2026-12-23T00:10:22.581572Zbtxx$d2848492-7385-43cc-8fac-6a7f169c0467hsourceIdgmalcolm
