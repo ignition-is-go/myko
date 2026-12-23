@@ -8,8 +8,8 @@ use std::error::Error;
 use myko_entry::{
     Content, Delivery, Entry, FoundPrincipal, FoundThing, KeylessId, Keypair, Link,
     ListChangeRefused, ListProposal, ListVersion, MajorityRefused, Malformed, Member, Millis,
-    NodeId, NodeList, Opens, Place, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt,
-    Signer as _, Signs, Starts, TypeName, Unsigned, Unsound, Unverified,
+    NodeId, NodeList, Opens, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet,
+    Salt, Signer as _, Signs, Starts, TypeName, Unsigned, Unsound, Unverified, stored,
 };
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -242,5 +242,20 @@ fn a_node_list_changes_only_when_both_lists_agree() -> Outcome {
         proposal.signed(outgoing, early).verify(&old),
         Err(ListChangeRefused::New(MajorityRefused::BadSignature(_)))
     ));
+    Ok(())
+}
+
+#[test]
+fn a_journal_reads_back_what_it_stored() -> Outcome {
+    let (_, entry) = found(1, 1)?;
+    let verified = Unverified::from(Delivery::Full(entry)).verify(&key(1).public())?;
+    let Placed::Durable(durable) = verified.placed() else {
+        return Err("a founding is numbered".into());
+    };
+    let bytes = durable.stored_bytes();
+    assert_eq!(stored::read_own_committed(&bytes)?, durable);
+    let mut longer = bytes;
+    longer.push(0);
+    assert!(stored::read_own_committed(&longer).is_err());
     Ok(())
 }

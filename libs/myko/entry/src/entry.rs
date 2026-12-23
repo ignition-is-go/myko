@@ -280,6 +280,53 @@ impl Durable {
     }
 }
 
+impl Durable {
+    /// The bytes a journal stores for this delivery and its key. Read them
+    /// back only with [`crate::stored::read_own_committed`].
+    #[must_use]
+    pub fn stored_bytes(&self) -> Vec<u8> {
+        let mut writer = Writer::new(STORED);
+        writer
+            .text(&self.key.to_string())
+            .bytes(&self.delivery.encode());
+        writer.finish()
+    }
+}
+
+const STORED: &str = "myko/stored-delivery/1";
+
+/// Reading back what a journal itself committed.
+pub mod stored {
+    use super::{Durable, Placed, STORED, Unverified, Verified};
+    use crate::{
+        bytes::{Malformed, Reader},
+        key::PublicKey,
+    };
+
+    /// Rebuilds a [`Durable`] from [`Durable::stored_bytes`] without checking
+    /// the signature again.
+    ///
+    /// For `Journal` implementations reading back their own committed bytes;
+    /// never for bytes from anywhere else. A node trusts its own disk, which
+    /// also holds its key. Bytes from a peer go through
+    /// [`Unverified::verify`].
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes that are not a stored delivery in its one form, and a
+    /// transient delivery, which a journal never stores.
+    pub fn read_own_committed(bytes: &[u8]) -> Result<Durable, Malformed> {
+        let mut reader = Reader::new(bytes, STORED)?;
+        let key = PublicKey::parse(reader.text("the stored key")?)?;
+        let Unverified(delivery) = Unverified::decode(reader.bytes("the stored delivery")?)?;
+        reader.finish()?;
+        match (Verified { delivery, key }).placed() {
+            Placed::Durable(durable) => Ok(durable),
+            Placed::Transient(_) => Err(Malformed::Invalid("a journal stores no transient entry")),
+        }
+    }
+}
+
 impl Transient {
     #[must_use]
     pub const fn delivery(&self) -> &Delivery {
