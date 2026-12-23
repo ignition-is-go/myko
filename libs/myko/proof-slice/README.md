@@ -172,6 +172,8 @@ A node keeps the state of every subject it holds accepted changes of, in an inde
 
 **A wrong height is accepted.** Only some nodes hold the named entries and could check it, so a refusal would make nodes disagree. Height decides only which member of a collision is displayed. It never decides whether a collision exists. The consequence is that a writer can push its own value to the front of a collision by stating a great height. It could already do that with a private line of writes. The other members stay in the list for a person to settle.
 
+**A stated maximum is permanent for that field.** A change above the maximum states the maximum again, so once one writer states it, every later change that names it does too. From then on height no longer separates a new change from a stale one there. A collision between two changes at the maximum is ordered by entry id alone, so a stale write can be displayed above several honest later ones. Both stay in the list. Nothing lowers a height again, and no rule here undoes the push.
+
 So state is a function of the set of accepted entries. `the_same_entries_give_the_same_state_in_every_order` in `tests/merge.rs` delivers one set of eleven entries from three writers to fresh nodes in 200 seeded orders, and five of them in all 120 orders, and every node shows the same (measured). In 100 of the 200 orders the node gets three replaced entries as headers alone, and it shows what a full node shows, heights and order included (measured). A read looks at one field's writes and the subject's removals, never at a chain. The `Journal` trait is unchanged.
 
 `Node::write` names what its draft names. `Node::write_seen` names every entry the node shows as current for each field, so it replaces what its writer saw and settles a collision it saw.
@@ -368,7 +370,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 106 | myko-node | A quarantined or held entry is not in the state | `an_entry_off_the_accepted_shelf_is_not_in_the_state` (`tests/merge.rs`) | yes |
 | 107 | myko-node | Two concurrent absences agree | `two_concurrent_absences_agree` (`tests/merge.rs`) | yes |
 | 108 | myko-node | An absence takes its place in the order | `an_absence_takes_its_place_in_the_order_like_a_value` (`tests/merge.rs`) | yes |
-| 109 | myko-node | A reader uses the stated height | `a_node_that_lacks_a_named_entry_displays_the_same_value` (`tests/merge.rs`) | yes |
+| 109 | myko-node | A reader uses the stated height, of a value and of a removal | `a_node_that_lacks_a_named_entry_displays_the_same_value` (`tests/merge.rs`) | yes |
 | 110 | myko-node | A wrong height is accepted | `a_wrong_height_is_accepted_and_decides_only_what_is_displayed` (`tests/merge.rs`) | yes |
 | 111 | myko-node | A writer states one more than the greatest height it names in the field, deletes and removals included | `a_writer_states_one_more_than_the_greatest_height_it_names` (`tests/merge.rs`) | yes |
 | 112 | myko-node | A writer above the maximum states the maximum | `a_writer_above_the_greatest_height_there_is_states_it_again` (`tests/merge.rs`) | yes |
@@ -380,8 +382,13 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 118 | myko-node | Open reads what the journal holds, whatever a number claims | `open_reads_what_the_journal_holds_and_not_what_a_number_claims` (`tests/cost.rs`) | yes |
 | 119 | myko-node | A head is read without a walk from a claimed number | `a_head_is_read_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
 | 120 | myko-node | A signer's latest receipt is found without a walk from a claimed number | `a_signers_latest_receipt_is_found_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
+| 121 | myko-node | A number claimed while the node runs bounds no walk: a quarantined entry is not reached, and a fork is judged again only as far as entries are held | `a_number_claimed_since_open_bounds_no_walk` (`tests/cost.rs`) | yes |
+| 122 | myko-node | Values that agree take the place and the entry of the greatest of them | `values_that_agree_take_the_place_of_the_greatest_of_them` (`tests/merge.rs`) | yes |
+| 123 | myko-node | A removal by what was seen names a removal that still stands | `a_removal_by_what_was_seen_names_a_removal_that_still_stands` (`tests/merge.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
+
+A second review broke five rules that no test held. Rows 121 to 123 hold them, and row 109 now also covers a removal's height. Six breaks were made in a scratch copy, one at a time, and each made its named test fail (measured).
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
