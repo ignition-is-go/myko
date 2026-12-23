@@ -77,7 +77,7 @@ const PROOF_ATTEMPTS: [EdgeAttempt; 5] = [
 /// under its own key with no proof, and is refused when it goes beyond that
 /// grant
 #[test]
-#[ignore = "needs sessions: fresh proofs made on a designated node's page; then statements: a standing grant"]
+#[ignore = "needs sessions: fresh proofs made on a designated node's page"]
 fn hostile_edge() -> Outcome {
     let (mut w, deciders) = World::trio()?;
     let [page, ..] = deciders;

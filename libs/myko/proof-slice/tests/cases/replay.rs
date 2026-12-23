@@ -7,7 +7,7 @@ use myko_proof_slice::{Outcome, Shown, World, head_of, note, relaxed};
 /// only A validates and resumes without B’s content, and can tell a withheld
 /// entry from a lost one
 #[test]
-#[ignore = "needs statements: a grant; then walks: the serving gate"]
+#[ignore = "needs walks: the serving gate"]
 fn filtered_replay() -> Outcome {
     // NOTE(ts): the grant is signed by a third node, whose chain holds nothing
     // before it, so the peer can accept it without the writer's entries.
@@ -59,7 +59,7 @@ fn filtered_replay() -> Outcome {
 /// That peer is then granted B. It receives B2 even though it has already
 /// seen sequence 3. A high-water mark per writer alone would lose B2
 #[test]
-#[ignore = "needs statements: a grant; then walks: widening"]
+#[ignore = "needs walks: widening"]
 fn widening() -> Outcome {
     // NOTE(ts): a third node signs both grants, so the peer holds every entry
     // before each one when it arrives.
@@ -328,7 +328,7 @@ fn offline_writer_across_a_checkpoint() -> Outcome {
 /// sends it back. The children on the full node are intact, and no sweep ran
 /// on the partial copy
 #[test]
-#[ignore = "needs statements: a grant; then walks: a partial copy; then merge"]
+#[ignore = "needs walks: a partial copy; then merge"]
 fn partial_copy_with_local_children() -> Outcome {
     let (mut w, [full, granter]) = World::pair()?;
     let partial = w.mesh.start("partial")?;
