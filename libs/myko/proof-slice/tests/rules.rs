@@ -5,8 +5,8 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ChainHead, Content, Delivery, Entry, Keypair, Lifetime, Link, ListVersion, Receipt, Roles,
-    Sequence, Signer as _, Signs, Unverified,
+    ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Keypair, Lifetime, Link,
+    ListVersion, Receipt, RecordVersion, Roles, Sequence, Signer as _, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
@@ -350,6 +350,66 @@ fn a_majority_of_the_voters_covers_a_fork_whatever_the_other_members_sign() -> O
     assert!(
         world.mesh.node(reader)?.is_frozen(&key),
         "a restart forgot the fork"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_designation_under_a_later_list_version_is_not_judged() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let mut change = w
+        .mesh
+        .change(writer, w.owner, relaxed("note", "t", b"x")?)?;
+    change.by = ActsBy::Designation(ListVersion::FIRST.next().ok_or("two")?);
+    let forged = w
+        .mesh
+        .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Unjudged(Missing::ListChange)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_decision_under_a_later_list_version_is_not_judged() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let mut change = w
+        .mesh
+        .change(writer, w.owner, relaxed("note", "t", b"x")?)?;
+    change.authority = Authority::Strict(Decision::new(
+        RecordVersion(1),
+        ListVersion::FIRST.next().ok_or("two")?,
+        Vec::new(),
+    ));
+    let forged = w
+        .mesh
+        .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Unjudged(Missing::ListChange)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_receipt_for_another_owner_is_refused() -> Outcome {
+    let (mut w, [writer, peer]) = World::pair()?;
+    let (other, _) = w.mesh.found_principal(writer, &[(writer, EVERY_ROLE)])?;
+    let receipt = Content::Receipt(
+        Receipt::new(
+            other,
+            ListVersion::FIRST,
+            w.mesh.node(writer)?.id(),
+            Vec::new(),
+            myko_entry::WallTime(0),
+        )
+        .ok_or("no heads")?,
+    );
+    let forged = w.mesh.forge_content(writer, w.project, &receipt)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NotAReceiptSigner)
     );
     Ok(())
 }
