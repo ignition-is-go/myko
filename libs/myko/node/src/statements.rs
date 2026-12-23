@@ -527,6 +527,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     return Ok(Vec::new());
                 };
                 let mut touched = Vec::new();
+                let forks = self.journal.forks()?;
                 // NOTE(ts): only a chain with an entry off quarantine holds
                 // anything to move, and the walk starts at the last such
                 // entry. A quarantined entry can claim any number.
@@ -534,10 +535,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     if !matches!(self.opening(chain)?, Some((_, under)) if under == root) {
                         continue;
                     }
-                    let last = removal.last_in(chain).map(|head| head.number);
+                    // NOTE(ts): the walk goes down to the named entry. Where
+                    // the chain forks at or before it, an entry at a lower
+                    // number can lie on another branch, so the walk goes
+                    // down to the fork.
+                    let forked = forks
+                        .iter()
+                        .filter(|(forked, _)| forked == chain)
+                        .map(|(_, number)| *number)
+                        .min();
+                    let floor = match (removal.last_in(chain), forked) {
+                        (None, _) => None,
+                        (Some(last), Some(fork)) if fork <= last.number => fork.previous(),
+                        (Some(last), _) => Some(last.number),
+                    };
                     let mut at = Some(*top);
                     while let Some(number) =
-                        at.filter(|number| last.is_none_or(|last| *number > last))
+                        at.filter(|number| floor.is_none_or(|floor| *number > floor))
                     {
                         touched.extend(
                             self.journal

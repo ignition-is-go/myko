@@ -10,8 +10,8 @@
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Content, EntityRef, Entry, EntryId, Grant, Holder, Lending,
-    LendingAccepted, ListVersion, NodeKey, PrincipalId, Receipt, Removal, Removed, Root, Scope,
-    Statement, Subject, TypeName, WallTime,
+    LendingAccepted, Link, ListVersion, NodeKey, Place, PrincipalId, Receipt, Removal, Removed,
+    Root, Scope, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Draft, Lapse, Missing, Refusal, Verdict, WriteError};
@@ -611,6 +611,14 @@ fn a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant() -> O
     assert_eq!(w.mesh.deliver(peer, &grant)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
     assert_eq!(w.mesh.deliver(granter, &write)?, Verdict::Accepted);
+
+    // One grant in force is enough, whatever became of another.
+    let removal = state(&mut w.mesh, granter, w.project, removal_of(&grant, &[])?)?;
+    assert_eq!(w.mesh.deliver(peer, &removal)?, Verdict::Accepted);
+    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
+    let again = w.mesh.grant_type(granter, w.project, person, &note())?;
+    assert_eq!(w.mesh.deliver(peer, &again)?, Verdict::Accepted);
+    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
     Ok(())
 }
 
@@ -1081,5 +1089,177 @@ fn a_node_that_starts_after_the_expiry_holds_what_no_receipt_covers() -> Outcome
     w.mesh.restart(peer)?;
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
     assert!(!w.mesh.node(peer)?.is_provisional(&write.header().id()));
+    Ok(())
+}
+
+#[test]
+fn only_the_lent_node_acts_under_a_lending_and_only_for_the_borrower() -> Outcome {
+    let Loan {
+        mut w,
+        lent,
+        other,
+        borrower_node,
+        borrower,
+        ..
+    } = loan()?;
+    let under_borrower = Root::Principal(borrower);
+    let offer = w.mesh.lend(lent, borrower)?;
+    assert_eq!(w.mesh.deliver(borrower_node, &offer)?, Verdict::Accepted);
+    w.mesh.accept_lending(borrower_node, &offer)?;
+    let draft = relaxed("note", "title", b"lent")?;
+    let id = offer.header().id();
+    // Another node of the lender was not lent, and the lent node does not
+    // act for its lender under the borrower.
+    let another_node = under(&w, other, borrower, id, under_borrower, draft.clone())?;
+    let another_principal = under(&w, lent, w.owner, id, under_borrower, draft.clone())?;
+    for wrong in [another_node, another_principal] {
+        assert_eq!(
+            w.mesh.deliver(borrower_node, &wrong)?,
+            Verdict::Refused(Refusal::NotTheStatedActor)
+        );
+    }
+    let named = w
+        .mesh
+        .act_for(lent, borrower, &offer, under_borrower, &draft)?;
+    assert_eq!(w.mesh.deliver(borrower_node, &named)?, Verdict::Accepted);
+    Ok(())
+}
+
+#[test]
+fn a_statement_that_is_set_aside_allows_nothing_and_cuts_nothing() -> Outcome {
+    let (mut w, [granter, peer, late], guest) = with_guest()?;
+    let gap = w.mesh.write(granter, w.project, "gap", "t", b"1")?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let write = w
+        .mesh
+        .write_under(guest, &grant, w.project, &relaxed("note", "t", b"x")?)?;
+    let second_gap = w.mesh.write(granter, w.project, "gap", "t", b"2")?;
+    let removal = state(&mut w.mesh, granter, w.project, removal_of(&grant, &[])?)?;
+
+    // The grant waits for the entry before it. Until then it allows nothing.
+    w.mesh.deliver(peer, &grant)?;
+    assert_eq!(w.mesh.shelf(peer, &grant)?, Some(Shelf::Quarantined));
+    assert_eq!(
+        w.mesh.deliver(peer, &write)?,
+        Verdict::Pending(Awaiting::Statement(grant.header().id()))
+    );
+    assert_eq!(w.mesh.deliver(peer, &gap)?, Verdict::Accepted);
+    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
+
+    // The removal waits for the entry before it. Until then it cuts nothing.
+    for entry in [&gap, &grant] {
+        assert_eq!(w.mesh.deliver(late, entry)?, Verdict::Accepted);
+    }
+    w.mesh.deliver(late, &removal)?;
+    assert_eq!(w.mesh.shelf(late, &removal)?, Some(Shelf::Quarantined));
+    assert_eq!(w.mesh.deliver(late, &write)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(late, &second_gap)?, Verdict::Accepted);
+    assert_eq!(w.mesh.shelf(late, &removal)?, Some(Shelf::Accepted));
+    assert_eq!(w.mesh.shelf(late, &write)?, Some(Shelf::Held));
+    Ok(())
+}
+
+#[test]
+fn a_receipt_does_not_carry_a_write_past_a_removal() -> Outcome {
+    let (mut w, [granter, signer, peer], guest, statement, write) = expiring()?;
+    let second = w
+        .mesh
+        .write_under(guest, &statement, w.project, &relaxed("note", "t", b"y")?)?;
+    for entry in [&statement, &write, &second] {
+        assert_eq!(w.mesh.deliver(signer, entry)?, Verdict::Accepted);
+    }
+    w.mesh.advance(100);
+    // The receipt is from before the expiry and covers both writes.
+    let receipt = w.mesh.receipt(signer, w.project)?;
+    let removal = w.mesh.remove(granter, w.project, &statement, &write)?;
+    let lapse = Verdict::NotInForce(Lapse::Removed {
+        statement: statement.header().id(),
+        removal: removal.header().id(),
+    });
+
+    for entry in [&statement, &write, &second, &receipt] {
+        assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted);
+    }
+    assert!(!w.mesh.node(peer)?.is_provisional(&second.header().id()));
+    assert_eq!(w.mesh.deliver(peer, &removal)?, Verdict::Accepted);
+    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
+    assert_eq!(
+        w.mesh.node(peer)?.verdict_of(&second.header().id())?,
+        Some(lapse.clone())
+    );
+    assert_eq!(w.mesh.shelf(peer, &second)?, Some(Shelf::Held));
+
+    // A node that holds the removal first gives the same answer.
+    let reader = w.mesh.start("reader")?;
+    w.join(reader)?;
+    for entry in [&statement, &removal, &receipt, &write] {
+        assert_eq!(w.mesh.deliver(reader, entry)?, Verdict::Accepted);
+    }
+    assert_eq!(w.mesh.deliver(reader, &second)?, lapse);
+    Ok(())
+}
+
+#[test]
+fn an_entry_on_another_branch_than_the_named_one_does_not_stand() -> Outcome {
+    let (mut w, [granter, voter, _], guest) = with_guest()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let first = w
+        .mesh
+        .write_under(guest, &grant, w.project, &relaxed("note", "t", b"1")?)?;
+    // The guest signs two entries after the first.
+    let branch = |value: &[u8]| -> Outcome<Entry> {
+        let mut change = w
+            .mesh
+            .change(guest, w.owner, relaxed("note", "t", value)?)?;
+        change.by = ActsBy::Statement(grant.header().id());
+        let after = Link::after(&head_of(&first)?).ok_or("the chain is full")?;
+        w.mesh.forge_at(
+            guest,
+            Place::Next(after),
+            &Content::Change(Box::new(change)),
+        )
+    };
+    let covered = branch(b"left")?;
+    let named = branch(b"right")?;
+    // Two of the three voters saw one branch and sign for it, so the fork
+    // rule lets that branch stand.
+    let mut receipts = Vec::new();
+    for signer in [granter, voter] {
+        for entry in [&grant, &first, &covered] {
+            w.mesh.deliver(signer, entry)?;
+        }
+        receipts.push(w.mesh.receipt(signer, w.project)?);
+    }
+    // The owner's removal names the other branch.
+    let removal = w.mesh.remove(granter, w.project, &grant, &named)?;
+    let lapse = Verdict::NotInForce(Lapse::Removed {
+        statement: grant.header().id(),
+        removal: removal.header().id(),
+    });
+
+    let removal_last = w.mesh.start("removal last")?;
+    let removal_first = w.mesh.start("removal first")?;
+    for reader in [removal_last, removal_first] {
+        w.join(reader)?;
+        for entry in [&grant, &first] {
+            assert_eq!(w.mesh.deliver(reader, entry)?, Verdict::Accepted);
+        }
+    }
+    for entry in [&covered, &named].into_iter().chain(&receipts) {
+        w.mesh.deliver(removal_last, entry)?;
+    }
+    assert_eq!(w.mesh.shelf(removal_last, &covered)?, Some(Shelf::Accepted));
+    assert_eq!(w.mesh.deliver(removal_last, &removal)?, Verdict::Accepted);
+    for entry in [&removal, &named, &covered].into_iter().chain(&receipts) {
+        w.mesh.deliver(removal_first, entry)?;
+    }
+    for reader in [removal_last, removal_first] {
+        assert_eq!(w.mesh.shelf(reader, &first)?, Some(Shelf::Accepted));
+        assert_eq!(w.mesh.shelf(reader, &covered)?, Some(Shelf::Held));
+        assert_eq!(
+            w.mesh.node(reader)?.verdict_of(&covered.header().id())?,
+            Some(lapse.clone())
+        );
+    }
     Ok(())
 }
