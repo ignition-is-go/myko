@@ -74,6 +74,10 @@ pub struct Node<J, S> {
     /// The founding entry of every root this node has accepted.
     pub(crate) roots: BTreeMap<Root, EntryId>,
     pub(crate) frozen: BTreeSet<PublicKey>,
+    /// The highest number of each chain that was ever off the quarantined
+    /// shelf since open. A backward walk starts here and not at the
+    /// journal's top, which any key can push to any number.
+    pub(crate) reached: BTreeMap<ChainId, Sequence>,
     /// State by field, rebuilt from the journal at open.
     state: State,
 }
@@ -101,15 +105,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
             starts,
             roots,
             frozen: BTreeSet::new(),
+            reached: BTreeMap::new(),
             state: State::default(),
         };
         for chain in node.journal.chains()? {
-            let Some(top) = node.journal.top(&chain)? else {
-                continue;
-            };
+            // NOTE(ts): an entry leaves quarantine only after the one before
+            // it, so nothing past the first empty number is in the state.
+            // The journal's top is no bound: a quarantined entry can claim
+            // any number. Checkpoints (unit 8) let a chain start later than
+            // 1, and then this walk starts at the cut the chain links to.
             let mut at = Some(Sequence::FIRST);
-            while let Some(number) = at.filter(|number| *number <= top) {
-                for record in node.journal.at(&chain, number)? {
+            while let Some(number) = at {
+                let records = node.journal.at(&chain, number)?;
+                if records.is_empty() {
+                    break;
+                }
+                for record in records {
                     node.reindex(&record)?;
                 }
                 at = number.next();
@@ -520,8 +531,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
-    /// Brings the state by field in line with what `record` now is.
+    /// Brings the indexes in memory in line with what `record` now is.
     fn reindex(&mut self, record: &Record) -> Result<(), JournalError> {
+        if record.shelf != Shelf::Quarantined {
+            let number = record.number();
+            self.reached
+                .entry(record.header().chain())
+                .and_modify(|reached| *reached = number.max(*reached))
+                .or_insert(number);
+        }
         if let Some((_, root)) = self.opening(&record.header().chain())? {
             self.state.index(root, record);
         }
