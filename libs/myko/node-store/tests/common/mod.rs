@@ -179,6 +179,8 @@ pub mod held {
         /// A call failed, so every later one does until the journal is reopened,
         /// as redb does.
         latched: bool,
+        /// Reads that still work before one fails.
+        pub reads_left: Option<u32>,
         /// Records the disk took in.
         committed: usize,
         records: MemoryJournal,
@@ -263,7 +265,15 @@ pub mod held {
             &self,
             call: impl FnOnce(&MemoryJournal) -> Result<T, JournalError>,
         ) -> Result<T, JournalError> {
-            let disk = self.control.disk.lock().unwrap();
+            let mut disk = self.control.disk.lock().unwrap();
+            match &mut disk.reads_left {
+                None => {}
+                Some(0) => {
+                    disk.latched = true;
+                    disk.reads_left = None;
+                }
+                Some(left) => *left -= 1,
+            }
             if disk.latched {
                 return Err(JournalError("an earlier call failed".to_owned()));
             }
