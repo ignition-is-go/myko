@@ -20,6 +20,7 @@ use std::{
     path::Path,
     process::{Child, Command, Stdio},
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -347,7 +348,24 @@ fn state(life: &Life, ids: &[String]) -> (usize, bool) {
 
 /// Edits `size` rows on a new disk, and gives the server.
 fn edited(name: &str, size: usize) -> (Life, Arc<held::Control>, std::path::PathBuf) {
-    let (store, control, folder) = held::open(name, patient());
+    edited_with(patient(), name, size)
+}
+
+/// [`edited`] for a test that holds the disk, on a slow machine for long.
+fn edited_to_hold(name: &str, size: usize) -> (Life, Arc<held::Control>, std::path::PathBuf) {
+    let options = StoreOptions {
+        flush_limit: Some(LIMIT),
+        ..patient()
+    };
+    edited_with(options, name, size)
+}
+
+fn edited_with(
+    options: StoreOptions,
+    name: &str,
+    size: usize,
+) -> (Life, Arc<held::Control>, std::path::PathBuf) {
+    let (store, control, folder) = held::open(name, options);
     let life = Life::of(store);
     let ids = ids(size);
     let rows = |value| {
@@ -364,9 +382,12 @@ fn edited(name: &str, size: usize) -> (Life, Arc<held::Control>, std::path::Path
 /// Opens another server on what the disk of `life` holds now, as a kill of
 /// `life` leaves it, and checks that the undo is there whole or not at all.
 fn whole_or_not(life: &Life, control: &Arc<held::Control>, size: usize, wanted: Option<bool>) {
+    // Two tests may run in one process.
+    static COPIES: AtomicU64 = AtomicU64::new(0);
     let copy = Arc::new(held::Control::default());
     copy.put_journal(control.records());
-    let folder = common::folder("undo-copy");
+    let copies = COPIES.fetch_add(1, Ordering::Relaxed);
+    let folder = common::folder(&format!("undo-copy-{copies}"));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::copy(
         life.store.folder().path().join("node.key"),
@@ -389,7 +410,7 @@ fn whole_or_not(life: &Life, control: &Arc<held::Control>, size: usize, wanted: 
 #[test]
 fn an_undo_is_one_commit_and_answers_after_it() {
     for size in [1, 20, 3000] {
-        let (life, control, folder) = edited(&format!("undo-one-commit-{size}"), size);
+        let (life, control, folder) = edited_to_hold(&format!("undo-one-commit-{size}"), size);
         let release = held::Release(control.clone());
         control.set(|disk| disk.hold = true);
         let server = life.server.ctx();
@@ -460,7 +481,7 @@ fn an_undo_while_reads_fail_is_there_whole_or_not_at_all() {
 
 #[test]
 fn an_undo_of_several_transactions_is_one_commit() {
-    let (life, control, folder) = edited("undo-range-one-commit", 20);
+    let (life, control, folder) = edited_to_hold("undo-range-one-commit", 20);
     let more: Vec<_> = ids(20);
     let more: Vec<_> = more.iter().map(|id| (id.as_str(), 3)).collect();
     life.edit("ann", "more", &more);
