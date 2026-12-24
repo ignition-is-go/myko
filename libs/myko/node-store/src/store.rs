@@ -2200,7 +2200,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             // Before any flush is answered, so whoever flushed reads its own
             // writes in the history.
             let head = self.head.map_or(0, |head| head.number.get());
-            self.history.stored(&records, head);
+            self.history.stored(records, head);
             self.live.stored(head, std::mem::take(&mut self.made));
         }
         self.transactions.clear();

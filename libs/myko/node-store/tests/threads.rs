@@ -27,7 +27,12 @@ fn a_store_that_is_gone_leaves_no_thread() {
     let folder = common::folder("threads");
     for _ in 0..3 {
         let store = NodeStore::open(&folder).unwrap();
-        assert!(threads("myko-node-histo") > 0, "the name is another one");
+        // A thread takes its name once it runs.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while threads("myko-node-histo") == 0 {
+            assert!(Instant::now() < deadline, "the name is another one");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         store.close().unwrap();
         drop(store);
     }

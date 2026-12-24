@@ -425,8 +425,13 @@ impl History {
     }
 
     /// Takes in `records`, which the journal has just stored and which end at
-    /// entry `head`. When the index cannot, it is made again.
-    pub(crate) fn stored(self: &Arc<Self>, records: &[Record], head: u64) {
+    /// entry `head`. When the index cannot, it is made again. A commit can hold
+    /// entries of other nodes too, and the index has none of those.
+    pub(crate) fn stored(self: &Arc<Self>, mut records: Vec<Record>, head: u64) {
+        records.retain(|record| record.header().chain() == self.id);
+        if records.is_empty() {
+            return;
+        }
         let next = {
             let mut state = self.lock();
             state.head = head;
@@ -445,7 +450,7 @@ impl History {
             self.index_mut()
                 .as_mut()
                 .ok_or(CLOSED)?
-                .take(&self.root, records)
+                .take(&self.root, &records)
         });
         match taken {
             Ok(()) => self.lock().covered = head,
