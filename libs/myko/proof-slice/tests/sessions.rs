@@ -1307,12 +1307,11 @@ fn a_token_is_read_only_in_the_one_form_a_provider_must_offer() -> Outcome {
     let (_, signature) = good.rsplit_once('.').ok_or("three parts")?;
     let mixed = format!("{body}.{signature}");
     assert_eq!(check(&mixed, &one, "page", "n"), Err(BadToken::Signature));
-    // Half a key.
-    let mut short = Provider::key(0)?;
-    short.modulus = short.modulus.get(..128).ok_or("half")?.into();
-    let short = IssuerKeys::new(issuer, vec![short], end).ok_or("a key")?;
+    // A good signature with a key of 1024 bits.
+    let short = IssuerKeys::new(issuer, vec![Provider::key(3)?], end).ok_or("a key")?;
+    let token = Provider::sign(3, &json!({"alg": "RS256"}), &claims)?;
     assert_eq!(
-        check(&good, &short, "page", "n"),
+        check(&token, &short, "page", "n"),
         Err(BadToken::UnusableKey)
     );
     Ok(())
@@ -1408,5 +1407,93 @@ fn a_session_under_another_principal_is_worth_nothing_here() -> Outcome {
     )?;
     let verdict = desk.w.mesh.deliver(a, &write)?;
     assert_eq!(verdict, Verdict::Refused(Refusal::NotAStatement));
+    Ok(())
+}
+
+#[test]
+fn a_change_in_a_session_names_the_browser_and_its_person() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let [a, ..] = desk.voters;
+    let project = desk.w.project;
+    let edge = desk.w.mesh.node(desk.edge)?.id();
+    let owner = desk.w.owner;
+    let all = Statement::Grant(Grant {
+        holder: Holder::Principal(owner),
+        access: Access::Write,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    let owners = desk.state(project, all)?;
+    let mut by_edge = desk.change("tab", session, "one")?;
+    by_edge.writer = edge;
+    let mut for_owner = desk.change("tab", session, "one")?;
+    for_owner.made_for = owner;
+    for_owner.by = ActsBy::Session {
+        session,
+        grant: Some(owners),
+        proof: None,
+    };
+    for change in [by_edge, for_owner] {
+        let entry = desk.said_by("tab", project, None, &Content::Change(Box::new(change)))?;
+        let node = desk.w.mesh.clone_machine(a)?;
+        assert_eq!(
+            desk.w.mesh.deliver(node, &entry)?,
+            Verdict::Refused(Refusal::NotTheStatedActor)
+        );
+    }
+    Ok(())
+}
+
+/// The session says whose the chain is, so a holder checks its second entry
+/// before the first arrives. What no session allows is refused then.
+#[test]
+fn a_session_opens_the_chains_of_its_key() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let [a, b, _] = desk.voters;
+    let first = desk.write("tab", session, None, "one")?;
+    let second = desk.write("tab", session, Some(&first), "two")?;
+    assert!(matches!(
+        desk.w.mesh.deliver(a, &second)?,
+        Verdict::Pending(_)
+    ));
+    desk.hear(&first, &[a])?;
+    assert_eq!(desk.verdict(a, &second)?, Verdict::Accepted);
+
+    let mut change = desk.change("tab", session, "two")?;
+    change.ty = TypeName::new(&note().package, "Task", 1);
+    let project = desk.w.project;
+    let beyond = desk.said_by(
+        "tab",
+        project,
+        Some(&first),
+        &Content::Change(Box::new(change)),
+    )?;
+    assert_eq!(
+        desk.w.mesh.deliver(b, &beyond)?,
+        Verdict::Refused(Refusal::OutsideSessionRights)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_session_whose_key_signed_two_things_in_one_place_holds_no_more() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let home = desk.home();
+    let [a, ..] = desk.voters;
+    // A copy of the key and the browser each say something first. Neither
+    // carries a good proof, and the fork shows all the same.
+    for last in [desk.login[0], desk.page[0]] {
+        assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+        let removal = Desk::removal(last, &[])?;
+        let entry = desk.through(("tab", session), (home, None), removal, |_, said| {
+            said.person_seen = None;
+        })?;
+        desk.w.mesh.deliver(a, &entry)?;
+    }
+    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
     Ok(())
 }

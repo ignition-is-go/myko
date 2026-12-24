@@ -18,7 +18,7 @@ use crate::mesh::Outcome;
 
 /// The two primes of each key. They were made for these tests and are used
 /// nowhere else, so nothing here is a secret.
-const PRIMES: [(&str, &str); 3] = [
+const PRIMES: [(&str, &str); 4] = [
     (
         "\
          ed54df2b30b29fcdb0185fcd94c718276b0a41477d415f5edccc2ab3abb68b3e\
@@ -59,6 +59,17 @@ const PRIMES: [(&str, &str); 3] = [
          9737c4a7d394ec7488ebc1478db707925ae8b5d07af2953ca20d75ded27b335c\
          0ba4b19124905e0719f30e739846ddf74a21768257127652a9ecb99231b49111\
          ec12c29eef454ae50d389e84ed7039de1ec88fa7c76078996034e6525a9837dd\
+",
+    ),
+    // This one is of 1024 bits, and too short.
+    (
+        "\
+         fd1747195bfa5c5ed8bdebcfc5b4e6ac30dee3650f6d1b70bfab810b57d66a7f\
+         0074a197c22f01e346cf4444e569064d96e35880531686d69dd46d97cfe242eb\
+",
+        "\
+         e57cefbff5f97c96bfd2086f0dd3f49b78468602fcf687b9fb27dee6ff4bb294\
+         f56fc872830d892019d43b407c645bfd436352c3409fa0abeebb848ddf735d05\
 ",
     ),
 ];

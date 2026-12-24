@@ -226,7 +226,8 @@ pub fn holds<V: View>(
 }
 
 /// Whether anybody who may end the session `id` signed an entry, under the
-/// owner, that this node holds as a header alone.
+/// owner, that this node holds as a header alone. The session's own key is
+/// one of its person's.
 pub fn hides_an_end<V: View>(view: &V, id: &EntryId) -> bool {
     let Some((began, Statement::Session(session))) = view
         .kept(id)
@@ -235,9 +236,7 @@ pub fn hides_an_end<V: View>(view: &V, id: &EntryId) -> bool {
         return false;
     };
     let theirs = |id: &PrincipalId| hides_the_word_of(view, &began.root, id);
-    [began.key, session.terms.key]
-        .iter()
-        .any(|key| view.hides(&began.root, key))
+    view.hides(&began.root, &began.key)
         || owner(view, &began.root).is_ok_and(|owner| theirs(&owner.id))
         || person_of(view, session).is_some_and(|person| theirs(&person))
 }
