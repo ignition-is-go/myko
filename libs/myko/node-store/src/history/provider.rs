@@ -60,18 +60,21 @@ impl Reading<'_> {
         let ty = self.ty(&key.item_type)?;
         let (name, id) = (&*key.item_type, &*key.item_id);
         let ended = self.event(&ty, id, last)?;
-        let before = match self.view.newest(name, id, first.saturating_sub(1))? {
+        // The row as it was when the transaction began, not as its last change
+        // left it. A rewrite to a new major can lie between the two, and then
+        // only the later one is there to read.
+        let until = first.saturating_sub(1);
+        let before = match self.view.newest(name, id, until)? {
             None => None,
-            Some(place) => {
-                let mut event = self.event(&ty, id, place.number)?.record.event;
-                // The row is read as it was when the transaction began. A
-                // rewrite to a new major can lie after its last change.
-                if let Some(row) = self.row(&ty, id, first.saturating_sub(1))? {
-                    event.item = Value::Object(row);
-                }
-                Some(event)
-            }
-        };
+            // No undo reads the row that a removal took away. It is there for
+            // a reader, when this build can still read it.
+            Some(place) if place.removal => self
+                .event(&ty, id, place.number)
+                .or_else(|_| self.event_showing(&ty, id, place.number, until))
+                .map(Some)?,
+            Some(place) => Some(self.event_showing(&ty, id, place.number, until)?),
+        }
+        .map(|event| event.record.event);
         let latest = self
             .view
             .newest(name, id, u64::MAX)?
@@ -176,7 +179,7 @@ impl HistoryReplayProvider for Provider {
         let before = before_first_id.map_or(u64::MAX, |id| u64::try_from(id).unwrap_or(0));
         let mut page = Vec::new();
         self.history
-            .view()?
+            .read()?
             .open(user.as_ref(), before, |first, transaction| {
                 page.push(UserTransaction {
                     transaction_id: transaction.into(),

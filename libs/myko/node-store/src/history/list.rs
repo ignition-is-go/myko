@@ -175,7 +175,7 @@ impl Live {
 fn hydrate(history: &History, user: &str) -> Result<(u64, Vec<UndoListSeed>, bool), String> {
     let mut reading = history.read()?;
     let mut found = Vec::new();
-    reading.view.open(user, u64::MAX, |first, transaction| {
+    reading.open(user, u64::MAX, |first, transaction| {
         let parts = reading.view.parts(transaction, usize::MAX)?;
         if parts.iter().any(|(_, ty, _)| is_undoable_entity(ty)) {
             found.push((first, transaction.to_owned(), parts));

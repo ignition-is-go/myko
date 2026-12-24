@@ -27,12 +27,10 @@ use myko::{
     item::{item_origin, item_packages},
     request::RequestContext,
 };
-use myko_entry::{
-    ChainId, FoundPrincipal, Keypair, Member, Millis, NodeList, Roles, Root, Signs, TypeName,
-};
+use myko_entry::{ChainId, TypeName};
 use myko_journal::Journal as _;
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Build, Identity, LevelReading, Node};
+use myko_node::{Build, LevelReading};
 use myko_node_store::{NodeStore, Readers, StoreOptions, Upgrade};
 use myko_server::{DurableStore as _, MykoServer};
 
@@ -73,43 +71,6 @@ fn write(folder: &Path, major: u32, id: &str, title: &str, rank: &str) {
         .map(|(field, value)| (*field, value.as_str()))
         .collect();
     common::write_row(folder, &ty(major), id, &fields);
-}
-
-/// A folder as a build that defines the package at `major` leaves it after
-/// its first start.
-fn founded_at(name: &str, major: u32) -> std::path::PathBuf {
-    let folder = common::folder(name);
-    std::fs::create_dir_all(&folder).unwrap();
-    // The build starts with this build's founding, and with its own level.
-    let key = Keypair::from_seed(&[5; 32]);
-    let file = folder.join("node.key");
-    std::fs::write(&file, format!("{}\n", "05".repeat(32))).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
-    let build = Build::opaque().reading(PACKAGE, major);
-    let env = common::fixed_env();
-    let mut node = Node::open(Identity::first(key), journal, build, env).unwrap();
-    let (owner, _) = node
-        .found_principal(FoundPrincipal {
-            nodes: NodeList::new(vec![Member {
-                node: node.id(),
-                key: node.key(),
-                roles: Roles {
-                    signs: Signs::Votes,
-                    hosts_proof_page: false,
-                },
-            }])
-            .unwrap(),
-            recovery: Vec::new(),
-            undo_window: Millis(0),
-        })
-        .unwrap();
-    common::raise(&mut node, Root::Principal(owner), PACKAGE, major);
-    folder
 }
 
 /// The rank was a text such as `"r7"` before, and is a number now.
@@ -193,7 +154,7 @@ fn a_first_start_records_the_level_of_every_package_and_a_second_writes_nothing(
 
 #[test]
 fn rows_of_the_major_before_are_rewritten_once_and_the_level_is_raised() {
-    let folder = founded_at("older-read", here() - 1);
+    let folder = common::founded_at("older-read", here() - 1);
     write(&folder, here() - 1, "a", "one", "\"r7\"");
     write(&folder, here() - 1, "b", "two", "\"r-3\"");
     let before = entries(&folder);
@@ -229,7 +190,7 @@ fn rows_of_the_major_before_are_rewritten_once_and_the_level_is_raised() {
 /// level where it was.
 #[test]
 fn a_rewrite_that_stopped_halfway_is_finished_and_nothing_of_it_shows_before() {
-    let folder = founded_at("older-halfway", here() - 1);
+    let folder = common::founded_at("older-halfway", here() - 1);
     write(&folder, here() - 1, "a", "one", "\"r7\"");
     let calls = Arc::new(AtomicU64::new(0));
     {
@@ -292,7 +253,7 @@ fn is_held(folder: &Path, readers: Readers, at: u32, rows: u64, why: &str) {
 
 #[test]
 fn rows_of_the_major_before_are_held_when_no_reader_takes_them() {
-    let folder = founded_at("older-held", here() - 1);
+    let folder = common::founded_at("older-held", here() - 1);
     write(&folder, here() - 1, "a", "one", "\"r7\"");
     write(&folder, here() - 1, "b", "two", "\"not a rank\"");
 
@@ -318,7 +279,7 @@ fn rows_of_the_major_before_are_held_when_no_reader_takes_them() {
 
 #[test]
 fn a_store_of_the_major_before_with_no_rows_needs_no_reader() {
-    let folder = founded_at("older-empty", here() - 1);
+    let folder = common::founded_at("older-empty", here() - 1);
     let (store, server, _) = start(&folder, Readers::default());
     server.ctx().set(&note("a", "new", 1)).unwrap();
     stop(store, server);
@@ -373,7 +334,7 @@ fn a_store_a_newer_build_raised_is_held_and_left_as_it_is() {
 /// A held package keeps no other from being written.
 #[test]
 fn another_package_goes_on_beside_a_held_one() {
-    let folder = founded_at("held-beside", here() - 1);
+    let folder = common::founded_at("held-beside", here() - 1);
     write(&folder, here() - 1, "a", "one", "\"r7\"");
     let (store, server, _) = start(&folder, Readers::default());
     let before = store.status().entries;

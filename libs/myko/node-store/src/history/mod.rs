@@ -322,10 +322,10 @@ impl Reading<'_> {
     fn ty(&self, name: &str) -> Result<TypeName, String> {
         let origin = item_origin(name)
             .ok_or_else(|| format!("this build does not define the type {name}"))?;
-        let level = self.view.majors(origin.package)?.last().copied();
+        let level = self.view.majors(origin.package)?.pop_last();
         let reads = self.history.packages.get(origin.package).copied();
         match (level, reads) {
-            (Some(level), Some(reads)) if level != reads => Err(format!(
+            (Some((level, _)), Some(reads)) if level != reads => Err(format!(
                 "the rows of {} are at major {level}, and this build reads {reads}",
                 origin.package
             )),
@@ -374,7 +374,7 @@ impl Reading<'_> {
                     .map(|number| self.history.chain.at(number))
                     .collect::<Result<Vec<_>, _>>()?;
                 let subject = Subject::Entity(id.into());
-                let majors = self.view.majors(&ty.package)?;
+                let majors = self.view.majors(&ty.package)?.into_keys().collect();
                 for (field, shown) in
                     shown_by(self.history.root, ty, &subject, &records, ty.major, &majors)
                 {
@@ -419,10 +419,22 @@ impl Reading<'_> {
     /// Entry `number`, a change of the row `ty` `id`, as an event. A removal
     /// carries the row it removed, as the server's own events do.
     fn event(&mut self, ty: &TypeName, id: &str, number: u64) -> Result<Event, String> {
+        let removal = matches!(self.change(number)?.edit, Edit::Remove(_));
+        self.event_showing(ty, id, number, number.saturating_sub(u64::from(removal)))
+    }
+
+    /// As [`Self::event`], with the row as it was at entry `until`.
+    fn event_showing(
+        &mut self,
+        ty: &TypeName,
+        id: &str,
+        number: u64,
+        until: u64,
+    ) -> Result<Event, String> {
         let change = self.change(number)?;
-        let (change_type, until) = match change.edit {
-            Edit::Fields(_) => (MEventType::SET, number),
-            Edit::Remove(_) => (MEventType::DEL, number.saturating_sub(1)),
+        let change_type = match change.edit {
+            Edit::Fields(_) => MEventType::SET,
+            Edit::Remove(_) => MEventType::DEL,
         };
         let row = self
             .row(ty, id, until)?
@@ -445,6 +457,57 @@ impl Reading<'_> {
                 },
                 provenance,
             },
+        })
+    }
+
+    /// For each package some of whose changes this build cannot read: the last
+    /// entry that they come before.
+    ///
+    /// A level's rewrite leaves the older values in the chain, and only their
+    /// reader brings them to the new major. A build that no longer has the
+    /// reader offers no undo of what came before the rewrite.
+    fn unread(&self) -> Result<BTreeMap<&'static str, u64>, String> {
+        let mut unread = BTreeMap::new();
+        for (package, reads) in &self.history.packages {
+            let majors = self.view.majors(package)?;
+            let Some(level) = majors.keys().next_back().copied() else {
+                continue;
+            };
+            if level != *reads {
+                unread.insert(*package, u64::MAX);
+                continue;
+            }
+            for (from, to) in majors.keys().zip(majors.keys().skip(1)) {
+                if (*from..*to).any(|major| !self.history.build.upgrades(package, major))
+                    && let Some(number) = majors.get(to)
+                {
+                    unread.insert(*package, *number);
+                }
+            }
+        }
+        Ok(unread)
+    }
+
+    /// What `user` can undo and this build can read, the newest first,
+    /// starting below `before`. It stops when `each` says so.
+    fn open(
+        &self,
+        user: &str,
+        before: u64,
+        mut each: impl FnMut(u64, &str) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let unread = self.unread()?;
+        self.view.open(user, before, |first, transaction| {
+            for (_, ty, _) in self.view.parts(transaction, usize::MAX)? {
+                let package = item_origin(&ty).map(|origin| origin.package);
+                let reads = package.is_some_and(|package| {
+                    unread.get(package).is_none_or(|before| first > *before)
+                });
+                if !reads {
+                    return Ok(true);
+                }
+            }
+            each(first, transaction)
         })
     }
 

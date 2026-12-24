@@ -11,7 +11,7 @@
 //! not flushed. A crash takes it back to an earlier number, and the next open
 //! reads the entries after that one again.
 
-use std::{ops::Bound, path::Path};
+use std::{collections::BTreeMap, ops::Bound, path::Path};
 
 use myko_entry::{
     Authority, CONTROL, Change, Content, Control, Delivery, Edit, Finished, Opened, Root, Subject,
@@ -58,8 +58,9 @@ const UNDID: TableDefinition<(&str, &str), ()> = TableDefinition::new("undid");
 /// What each user can undo, by the number of its first entry.
 const OPEN: TableDefinition<(&str, u64), &str> = TableDefinition::new("open");
 const BOUNDARIES: TableDefinition<&str, u64> = TableDefinition::new("boundaries");
-/// Every major that a counted decision named for a package.
-const LEVELS: TableDefinition<(&str, u32), ()> = TableDefinition::new("levels");
+/// Every major that a counted decision named for a package, and the entry
+/// that first did.
+const LEVELS: TableDefinition<(&str, u32), u64> = TableDefinition::new("levels");
 
 const MIGRATED: u8 = 1;
 const REMOVED: u8 = 2;
@@ -250,7 +251,7 @@ struct Tables<'t> {
     undid: Table<'t, (&'static str, &'static str), ()>,
     open: Table<'t, (&'static str, u64), &'static str>,
     boundaries: Table<'t, &'static str, u64>,
-    levels: Table<'t, (&'static str, u32), ()>,
+    levels: Table<'t, (&'static str, u32), u64>,
     /// The id of each entry, to check what a change names.
     ids: Table<'t, u64, &'static str>,
 }
@@ -283,7 +284,7 @@ impl<'t> Tables<'t> {
         };
         match entry.open().map_err(fault)? {
             Opened::Content(Content::Change(change)) if &*change.ty.package == CONTROL => {
-                self.level(&change)
+                self.level(number, &change)
             }
             Opened::Content(Content::Change(change)) => {
                 self.ids
@@ -296,14 +297,15 @@ impl<'t> Tables<'t> {
         }
     }
 
-    fn level(&mut self, change: &Change) -> Result<(), Fault> {
+    fn level(&mut self, number: u64, change: &Change) -> Result<(), Fault> {
         if let (Ok(Some(Control::Levels(majors))), Authority::Strict(_)) =
             (Control::of(change), &change.authority)
         {
             for (package, major) in majors.get() {
-                self.levels
-                    .insert((&**package, *major), ())
-                    .map_err(fault)?;
+                let key = (&**package, *major);
+                if self.levels.get(key).map_err(fault)?.is_none() {
+                    self.levels.insert(key, number).map_err(fault)?;
+                }
             }
         }
         Ok(())
@@ -558,7 +560,7 @@ fn fields(
 /// The last write of `field` that takes part in `change`'s row.
 fn standing(
     writes: &impl ReadableTable<Writes, (u32, u8)>,
-    levels: &impl ReadableTable<(&'static str, u32), ()>,
+    levels: &impl ReadableTable<(&'static str, u32), u64>,
     change: &Change,
     field: &str,
 ) -> Result<Option<u64>, Fault> {
@@ -574,7 +576,7 @@ fn standing(
 /// named takes no part.
 fn written(
     writes: &impl ReadableTable<Writes, (u32, u8)>,
-    levels: &impl ReadableTable<(&'static str, u32), ()>,
+    levels: &impl ReadableTable<(&'static str, u32), u64>,
     package: &str,
     (ty, id): (&str, &str),
     field: &str,
@@ -905,12 +907,15 @@ impl View {
             .map(|(number, _)| number))
     }
 
-    /// Every major a decision named for `package`.
-    pub fn majors(&self, package: &str) -> Result<std::collections::BTreeSet<u32>, Fault> {
+    /// Every major a decision named for `package`, and the entry that did.
+    pub fn majors(&self, package: &str) -> Result<BTreeMap<u32, u64>, Fault> {
         self.table(LEVELS)?
             .range((package, 0)..=(package, u32::MAX))
             .map_err(fault)?
-            .map(|found| found.map(|(key, _)| key.value().1).map_err(fault))
+            .map(|found| {
+                let (key, number) = found.map_err(fault)?;
+                Ok((key.value().1, number.value()))
+            })
             .collect()
     }
 }

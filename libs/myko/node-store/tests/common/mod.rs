@@ -16,8 +16,9 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, CONTROL, Content, Decision, Delivery, Edit, FieldEdit, FieldEdits, Keypair,
-    ListVersion, Opened, Payload, Root, Seen, Sequence, Subject, TypeName, WallTime,
+    Authority, CONTROL, Content, Decision, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal,
+    Keypair, ListVersion, Member, Millis, NodeList, Opened, Payload, Roles, Root, Seen, Sequence,
+    Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
@@ -270,6 +271,48 @@ pub fn fixed_env() -> Env {
         clock: Box::new(Fixed(0)),
         entropy: Box::new(Fixed(0)),
     }
+}
+
+/// A folder as a build that defines the package at `major` leaves it after
+/// its first start.
+pub fn founded_at(name: &str, major: u32) -> PathBuf {
+    let folder = folder(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    // The build starts with this build's founding, and with its own level.
+    let key = Keypair::from_seed(&[5; 32]);
+    let file = folder.join("node.key");
+    std::fs::write(&file, format!("{}\n", "05".repeat(32))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let build = Build::opaque().reading(env!("CARGO_PKG_NAME"), major);
+    let env = fixed_env();
+    let mut node = Node::open(Identity::first(key), journal, build, env).unwrap();
+    let (owner, _) = node
+        .found_principal(FoundPrincipal {
+            nodes: NodeList::new(vec![Member {
+                node: node.id(),
+                key: node.key(),
+                roles: Roles {
+                    signs: Signs::Votes,
+                    hosts_proof_page: false,
+                },
+            }])
+            .unwrap(),
+            recovery: Vec::new(),
+            undo_window: Millis(0),
+        })
+        .unwrap();
+    raise(
+        &mut node,
+        Root::Principal(owner),
+        env!("CARGO_PKG_NAME"),
+        major,
+    );
+    folder
 }
 
 /// The node of a closed store, as another build of the same application opens
