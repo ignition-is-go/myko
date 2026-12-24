@@ -1146,6 +1146,14 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
                 ));
             }
         }
+        // A holder of headers knows less. What it is sure of is so.
+        let sure = history.w.mesh.node(partial)?.standing_of(&id);
+        if sure.is_some_and(|sure| sure.verdict == Verdict::Accepted && !sure.provisional) {
+            tally.count("sure beside headers");
+            if function.get(&id).map(|whole| &whole.verdict) != Some(&Verdict::Accepted) {
+                failures.push(format!("{}: sure beside headers, and wrong", made.name));
+            }
+        }
         if let Some(standing) = function.get(&id)
             && made.name.contains(':')
         {
@@ -1241,6 +1249,7 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             "with no grant",
             "not theirs to say",
             "misplaced",
+            "sure beside headers",
             "a request heard",
             "a request not heard",
         ] {

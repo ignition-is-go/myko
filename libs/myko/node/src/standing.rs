@@ -228,8 +228,9 @@ pub trait View {
     /// Whether something permitted names `key` as a signer under `root`: the
     /// owner's node list, an acts-for statement or a grant of its node, a
     /// grant to a principal that lists it, a lending the owner accepted,
-    /// which names the lent node and the lender's voters, a page the owner's
-    /// people sign in on, or a session of the owner that reaches the root.
+    /// which names the lent node and the lender's voters, a login of a
+    /// principal that lists it, a page the owner's people sign in on, or a
+    /// session of the owner that reaches the root.
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool;
 
     /// The borrower's halves of a lending.
@@ -373,9 +374,8 @@ pub fn admit<V: View>(view: &V, kept: &Kept) -> Admission {
 }
 
 /// Whether a permitted entry needs nothing else to name its signer. A
-/// founding is signed before anything under its root is. A lender, and a
-/// person who ends a session, speaks under a root that is not its own, and
-/// its founding names who signs.
+/// founding is signed before anything under its root is. A lender speaks
+/// under a root that is not its own, and its founding names who signs.
 ///
 /// Such an entry names nobody for the rest of its chain. A lending does so
 /// once the borrower accepts it.
@@ -387,7 +387,7 @@ fn introduces_its_signer<V: View>(view: &V, kept: &Kept) -> bool {
                 let Removed::Statement(removed) = removal.removes;
                 matches!(
                     view.kept(&removed).and_then(Kept::statement),
-                    Some(Statement::Lending(_) | Statement::Session(_))
+                    Some(Statement::Lending(_))
                 )
             }
             statement => matches!(statement, Statement::Lending(_)),

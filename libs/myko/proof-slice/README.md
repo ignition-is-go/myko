@@ -134,7 +134,7 @@ Where a statement sits and who signs it:
 - A removal is signed by a voter of the principal the removed statement speaks for. So neither side of a lending can withdraw the other's half.
 - A node key statement is signed by the key it states. It waits in quarantine until the owner's list names its node, or an accepted acts-for, lending or grant under the same root names the node or a principal whose founding lists it. Any key can write a well-formed one, so being well formed lets it into nobody's root.
 
-- A login, a sign-in page and an issuer's keys speak for the owner. A voter signs them, under the owner's own root. One set serves every thing the owner has.
+- A login, a sign-in page and an issuer's keys speak for the owner. A voter signs them, under the owner's own root. A login names the nodes of its person there, so that they can end the person's sessions. One set serves every thing the owner has.
 - A session is signed by the node its page names, under the owner's own root. See Sessions.
 
 One voter's signature is enough until strict commit (unit 5) asks for a majority.

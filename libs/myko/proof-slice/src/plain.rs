@@ -349,6 +349,7 @@ impl Set<'_> {
                         _ => false,
                     }
                 }
+                Statement::Login(login) => self.member(login.principal, one.key).is_some(),
                 Statement::SignInPage(page) => page.node == node,
                 _ => false,
             })
@@ -374,7 +375,7 @@ impl Set<'_> {
                     let Removed::Statement(removed) = removal.removes;
                     matches!(
                         self.statement(one.root, removed),
-                        Some(Statement::Lending(_) | Statement::Session(_))
+                        Some(Statement::Lending(_))
                     )
                 }
                 _ => false,

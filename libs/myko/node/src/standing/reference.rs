@@ -228,11 +228,12 @@ impl View for Set {
                             _ => false,
                         }
                     }
+                    Statement::Login(login) => principal(self, &login.principal)
+                        .is_some_and(|founding| lists(&founding.nodes)),
                     Statement::SignInPage(page) => page.node == node,
                     Statement::NodeKey(_)
                     | Statement::Lending(_)
                     | Statement::Removal(_)
-                    | Statement::Login(_)
                     | Statement::IssuerKeys(_)
                     | Statement::Session(_) => false,
                 })

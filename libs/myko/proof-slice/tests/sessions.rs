@@ -579,6 +579,7 @@ fn the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else()
     let mut desk = Desk::new()?;
     let other_edge = desk.w.mesh.start("other-edge")?;
     desk.w.join(other_edge)?;
+    desk.a_page(0, other_edge, false)?;
     let session = desk.session("tab")?;
     let elsewhere = desk.session("other-tab")?;
     let write = desk.write("tab", session, None, "one")?;
@@ -624,6 +625,43 @@ fn the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else()
             desk.verdict(node, &after)?,
             Verdict::NotInForce(Lapse::Removed { .. })
         ));
+    }
+    Ok(())
+}
+
+/// A receipt settled the write. Then a node hears that somebody who may end
+/// the session said something, and not what.
+#[test]
+fn a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let elsewhere = desk.session("other-tab")?;
+    let write = desk.write("tab", session, None, "one")?;
+    desk.hear(&write, &desk.everybody())?;
+    let (home, project) = (desk.home(), desk.w.project);
+    let [a, b, _] = desk.voters;
+    let receipt = desk.w.mesh.receipt(a, project)?;
+    desk.hear(&receipt, &[b])?;
+    let removal = Desk::removal(session, &[])?;
+    let statement = Content::Statement(Box::new(removal.clone()));
+    let said = [
+        desk.said_by("tab", home, None, &statement)?,
+        desk.forged(desk.edge, home, removal.clone())?,
+        desk.forged(a, home, removal.clone())?,
+        desk.forged(desk.device, home, removal.clone())?,
+        desk.through(("other-tab", elsewhere), (home, None), removal, |_, _| {})?,
+    ];
+    let is_sure = |desk: &Desk, at| -> Outcome<bool> {
+        let id = write.header().id();
+        let standing = desk.w.mesh.node(at)?.standing_of(&id).ok_or("the write")?;
+        assert_eq!(standing.verdict, Verdict::Accepted);
+        Ok(!standing.provisional)
+    };
+    for (which, entry) in said.iter().enumerate() {
+        let node = desk.w.mesh.clone_machine(b)?;
+        assert!(is_sure(&desk, node)?);
+        desk.w.mesh.deliver_header(node, entry)?;
+        assert!(!is_sure(&desk, node)?, "after the header of ender {which}");
     }
     Ok(())
 }

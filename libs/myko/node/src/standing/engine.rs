@@ -93,8 +93,8 @@ struct Facts {
     roots: BTreeMap<Root, EntryId>,
     keys: BTreeSet<(Root, PublicKey)>,
     nodes: BTreeSet<(Root, NodeId)>,
-    /// The roots where a principal holds a grant.
-    granting: BTreeMap<PrincipalId, BTreeSet<Root>>,
+    /// The roots where a grant or a login names a principal.
+    naming: BTreeMap<PrincipalId, BTreeSet<Root>>,
     /// The grants a principal holds under a root.
     grants: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     acceptances: BTreeMap<EntryId, BTreeSet<EntryId>>,
@@ -246,7 +246,7 @@ impl Facts {
         match content {
             Content::FoundPrincipal(FoundPrincipal { .. }) => {
                 if let Some(Root::Principal(principal)) = founds {
-                    let mut under = self.granting.get(&principal).cloned().unwrap_or_default();
+                    let mut under = self.naming.get(&principal).cloned().unwrap_or_default();
                     under.insert(root);
                     for root in under {
                         self.name_list(root, &principal, false, &mut changed);
@@ -299,8 +299,7 @@ impl Facts {
                 Holder::Node(node) => self.name_node(root, *node, changed),
                 Holder::Principal(holder) => {
                     self.grants.entry((root, *holder)).or_default().insert(id);
-                    self.granting.entry(*holder).or_default().insert(root);
-                    self.name_list(root, holder, false, changed);
+                    self.name_principal(root, *holder, changed);
                 }
             },
             Statement::ActsFor(acts) => self.name_node(root, acts.node, changed),
@@ -324,13 +323,25 @@ impl Facts {
             }
             // A lending names nobody until the borrower accepts it.
             Statement::Lending(_) | Statement::NodeKey(_) => {}
-            Statement::Login(_) | Statement::IssuerKeys(_) => self.sign_in_by(root, id),
+            // NOTE(ts): a person may end their sessions from a node of their
+            // own, so a holder of its header alone must know whose it is.
+            Statement::Login(login) => {
+                self.sign_in_by(root, id);
+                self.name_principal(root, login.principal, changed);
+            }
+            Statement::IssuerKeys(_) => self.sign_in_by(root, id),
             Statement::SignInPage(page) => {
                 self.sign_in_by(root, id);
                 self.name_node(root, page.node, changed);
             }
             Statement::Session(session) => self.permit_session(id, root, session, changed),
         }
+    }
+
+    /// Names the nodes of a principal, now or once its founding arrives.
+    fn name_principal(&mut self, root: Root, id: PrincipalId, changed: &mut Vec<Asked>) {
+        self.naming.entry(id).or_default().insert(root);
+        self.name_list(root, &id, false, changed);
     }
 
     fn sign_in_by(&mut self, root: Root, id: EntryId) {
