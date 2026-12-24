@@ -1,28 +1,56 @@
 """The removal of a key, decided by the numbered rounds of rounds.py. Run through rounds.py, group `removal`.
 
-One key forked after e1 into a2, a3 on one branch and b2 on the other. The removal is a strict record with one
-version. Its value is the cut, the last accepted entry of each branch: (a, b) with a in 0, 2, 3 and b in 0, 2.
-Voters sign receipts for the key's entries until they first promise a round of its removal. The property that rounds.py
-does not have is about those receipts, so this model keeps them and leaves out everything the runs there cover:
-finished versions, versions above 1, and rounds of the list change (it has one round and one candidate list).
+One key forked after e1 into a2 (and a3 where a scenario asks for it) on one branch and b2 on the other. The removal is
+a strict record with one version. Its value is the cut, the last accepted entry of each branch: (a, b) with 0 for none.
+The property that rounds.py does not have is about receipts, so this model keeps them and leaves out what the runs
+there cover: finished versions, versions above 1, acceptances, and rounds of the change of the list (one candidate for
+each change, so every round would carry the same value).
 
-Voter state: the list it holds, the highest round it promised, its votes, its receipts under each list version,
-the vote and the receipts it took over at the change, its vote for the change, which carries its latest vote
-and its receipts, and whether it stopped signing receipts for the key.
+Like rounds.py it does what a literal reader does. Promises, votes, receipts and list votes are messages that are never
+removed. RULES names the sentence part each mutation drops.
+
+Voter state: the list it holds, the highest round it promised there, its kept vote, the receipts that bind it with the
+newest list version one of them was signed under, whether it stopped signing receipts for the key, its votes for
+changes of the list, what each change it moved with carried, and every message it sent.
 """
 import itertools
 from array import array
-from collections import deque
 
-CUTS = tuple((a, b) for a in (0, 2, 3) for b in (0, 2))
-RECEIPTS = ((2, 0), (3, 0), (0, 2))
-NONE = (0, 0)
-LV, MB, VOTES, RCPT, TOOK, TRC, CHG, STOP = range(8)
+NONE = ((0, 0), 0)
+L_, P, W, HELD, STOP, CHG, MOVED, READ, PROM, VOTES, PROPS, RCPT = range(12)
+E = frozenset()
+FRESH = (1, 0, None, NONE, False, None, (), None, E, E, E, E)
+
+RULES = {
+    "refuse-at-vote": (7, "a voter never refuses a cut for a receipt that only it knows"),
+    "receipts-add": (12, "receipts under two list versions do not add up"),
+    "receipts-not-carried": (10, "the vote for a change carries the receipts"),
+    "carry-own-receipts": (10, "receipts taken over are carried on"),
+    "ignore-taken-receipts": (12, "receipts taken over bind like its own"),
+    "receipt-after-freeze": (10, "a voter that signed a change signs no receipt under the old list"),
+    "receipt-other-branch": (12, "a voter receipts one branch only"),
+    "receipts-not-shown": (13, "a promise for a removal shows the receipts"),
+    "receipt-after-promise": (14, "receipts for the key stop at the promise"),
+    "receipt-after-take-over": (14, "receipts for the key stop at a vote taken over"),
+    "torn-receipts": (4, "nothing happens between reading the receipts and writing the promise"),
+    "cut-ignores-receipts": (14, "a free cut covers every receipt shown"),
+    "old-votes-count": (15, "a receipt under a newer list voids older votes"),
+    "only-current-list": (15, "the receipt may be from any list newer than the vote, not the current one alone"),
+    "free-choice": (6, "a shown vote binds the proposer"),
+    "two-in-a-round": (7, "one cut for each round"),
+    "vote-no-promise": (7, "signing in a round promises it"),
+}
 
 
 def join(xs):
     xs = list(xs)
     return (max((x[0] for x in xs), default=0), max((x[1] for x in xs), default=0))
+
+
+def bind(hs):
+    """Receipts put together: what they cover, and the newest list version one of them was signed under."""
+    hs = list(hs)
+    return join(h[0] for h in hs), max((h[1] for h in hs), default=0)
 
 
 def covers(c, x):
@@ -33,23 +61,27 @@ def show(c):
     return " and ".join(filter(None, (c[0] and f"a{c[0]}", c[1] and f"b{c[1]}"))) or "e1"
 
 
+def put(v, **kw):
+    v = list(v)
+    for k, x in kw.items():
+        v[globals()[k]] = x
+    return tuple(v)
+
+
 class Removal:
-    def __init__(self, nodes, lists, K, m="intended"):
-        self.nodes, self.N, self.K, self.m = nodes, len(nodes), K, m
+    def __init__(self, nodes, lists, K, drop=(), deep=False):
+        self.nodes, self.N, self.K, self.drop = nodes, len(nodes), K, frozenset(drop)
+        assert self.drop <= RULES.keys(), self.drop
         self.lists = tuple(frozenset(nodes.index(c) for c in cs) for cs in lists)
+        a = (2, 3) if deep else (2,)
+        self.entries = tuple((x, 0) for x in a) + ((0, 2),)
+        self.cuts = tuple((x, y) for x in (0,) + a for y in (0, 2))
         sig = {}
         for i in range(self.N):
             sig.setdefault(tuple(i in c for c in self.lists), []).append(i)
         self.classes = [g for g in sig.values() if len(g) > 1]
-        self.init = (tuple((1, (1, 0), frozenset(), (NONE, NONE), None, NONE, None, False) for _ in nodes), frozenset())
-
-    def canon(self, s):
-        """Sort nodes that sit on the same lists. Every check counts signers and never names one."""
-        voters = list(s[0])
-        for g in self.classes:
-            for i, v in zip(g, sorted((voters[i] for i in g), key=hash)):
-                voters[i] = v
-        return tuple(voters), s[1]
+        self.bad = None
+        self.init = (FRESH,) * self.N
 
     def quorums(self, L):
         c = sorted(self.lists[L - 1])
@@ -58,226 +90,187 @@ class Removal:
     def name(self, Q):
         return "".join(self.nodes[i] for i in sorted(Q))
 
-    def latest(self, v):
-        ws = [w for w in v[VOTES] if w[0] == v[LV]] + ([v[TOOK]] if v[TOOK] else [])
-        return max(ws, default=None)
-
-    def held(self, v):
-        """Every receipt that binds this voter: the ones it signed and the ones it took over."""
-        return join(v[RCPT] + (v[TRC],))
+    def rounds(self, L, phase):
+        k = self.K.get(L, 1) if isinstance(self.K, dict) else self.K
+        return (k,) if phase == "top" else range(1, k) if phase == "base" else range(1, k + 1)
 
     def decided(self, s):
-        out = set()
-        for L in range(1, len(self.lists) + 1):
-            for Q in self.quorums(L):
-                common = frozenset.intersection(*(s[0][q][VOTES] for q in Q))
-                out |= {w for w in common if w[0] == L}
-        return out
+        return {w[2] for L in range(1, len(self.lists) + 1) for Q in self.quorums(L)
+                for w in frozenset.intersection(*(s[q][VOTES] for q in Q)) if w[0] == L}
 
     def receipted(self, s):
-        """Entries covered by receipts of a majority of the voters of one list version."""
-        return {(e, L) for L in range(1, len(self.lists) + 1) for Q in self.quorums(L) for e in RECEIPTS
-                if all(covers(s[0][q][RCPT][L - 1], e) for q in Q)}
+        """Entries that the receipts of a majority of one list's voters cover."""
+        any_list = "receipts-add" in self.drop
+        return {e for L in range(1, len(self.lists) + 1) for Q in self.quorums(L) for e in self.entries
+                if all(any((r[0] == L or any_list) and covers(r[1], e) for r in s[q][RCPT]) for q in Q)}
 
     def inv(self, s):
-        cuts = {w[2] for w in self.decided(s)}
+        cuts, rec = self.decided(s), self.receipted(s)
         if len(cuts) > 1:
-            a, b = sorted(cuts)[:2]
-            return f"SPLIT: the removal is decided with the cut at {show(a)} and with the cut at {show(b)}"
-        rec = self.receipted(s)
-        if {e[0] > 0 for e, _ in rec} == {True, False}:
+            return "SPLIT: the removal is decided with the cut at " + " and at ".join(map(show, sorted(cuts)))
+        if {e[0] > 0 for e in rec} == {True, False}:
             return "BOTH-STAND: both branches hold receipts from a majority of voters"
         for c in cuts:
-            for e, L in rec:
+            for e in rec:
                 if not covers(c, e):
-                    return (f"MAJORITY-LOST: the cut at {show(c)} drops {show(e)}, which a majority of list {L} "
-                            f"receipted")
+                    return f"MAJORITY-LOST: the cut at {show(c)} drops {show(e)}, which a majority receipted"
         return None
 
     def succ(self, s, phase="all"):
-        voters, props = s
-        m, out = self.m, []
-        rounds = (self.K,) if phase == "top" else range(1, self.K) if phase == "base" else range(1, self.K + 1)
-        top = len(self.lists)
+        D, nm, out, top = self.drop, self.nodes, [], phase == "top"
 
-        def put(i, **kw):
-            v = list(voters[i])
-            for k, x in kw.items():
-                v[globals()[k]] = x
-            return voters[:i] + (tuple(v),) + voters[i + 1:]
+        def go(label, need, i, v):
+            out.append((label, need | 1 << i, s[:i] + (v,) + s[i + 1:]))
 
-        for i, v in enumerate(voters):
-            L, mb, votes, rcpt, took, trc, chg, stop = v
-            bit = 1 << i
-            if L == 1 and top > 1 and i in self.lists[1]:
-                for Q in self.quorums(1):
-                    if all(voters[q][CHG] for q in Q):
-                        w = max((voters[q][CHG][0] for q in Q if voters[q][CHG][0]), default=None)
-                        r = NONE if m == "receipts-not-carried" else join(voters[q][CHG][1] for q in Q)
-                        out.append((f"{self.nodes[i]} holds the change signed {self.name(Q)}, takes over the vote {w} "
-                                    f"and receipts up to {show(r)}", bit | sum(1 << q for q in Q),
-                                    (put(i, LV=2, MB=max(mb, (2, 0)), TOOK=w, TRC=r), props)))
-                for j, u in enumerate(voters):
-                    if u[LV] == 2:
-                        out.append((f"{self.nodes[i]} gets the change from {self.nodes[j]}", bit | 1 << j,
-                                    (put(i, LV=2, MB=max(mb, (2, 0)), TOOK=u[TOOK], TRC=u[TRC]), props)))
-            if i not in self.lists[L - 1] or chg and L == 1:
-                continue
-            # Receipts. They stop for good with the first promise for the removal, or with a vote.
-            stopped = stop and m not in ("receipt-after-promise", "refuse-at-vote")
-            if m == "receipt-after-take-over":
-                stopped = mb > (L, 0)
-            elif self.latest(v):
-                stopped = True
-            if phase != "top" and not stopped:
-                bound = self.held(v) if m != "ignore-taken-receipts" else rcpt[L - 1]
-                for e in RECEIPTS:
-                    # One chain, one direction: never the other branch, never backward.
-                    if covers(e, bound) and e != rcpt[L - 1]:
-                        rc = rcpt[:L - 1] + (e,) + rcpt[L:]
-                        out.append((f"{self.nodes[i]} receipts {show(e)} under list {L}", bit,
-                                    (put(i, RCPT=rc), props)))
-            for w in props:
-                pL, n, c = w
-                if pL != L or n not in rounds or (L, n) < mb or any(u[:2] == (L, n) for u in votes):
-                    continue
-                if m == "refuse-at-vote" and not covers(c, self.held(v)):
-                    continue
-                out.append((f"{self.nodes[i]} signs the cut at {show(c)} in round {n} under list {L}", bit,
-                            (put(i, MB=(L, n), VOTES=votes | {w}, STOP=True), props)))
-            if L == 1 and top > 1 and phase != "top":
-                out.append((f"{self.nodes[i]} signs the change of the list", bit,
-                            (put(i, CHG=(self.latest(v), self.held(v)), MB=max(mb, (2, 0))), props)))
-        for L in range(1, top + 1):
-            for n in rounds:
-                if any(p[:2] == (L, n) for p in props) and m != "round-two-cuts":
-                    continue
+        def mask(Q):
+            return sum(1 << q for q in Q)
+
+        for i, me in enumerate(s):
+            L = me[L_]
+            held = me[HELD]
+            if L < len(self.lists) and any(i in c for c in self.lists[L:]):
+                found = {}
                 for Q in self.quorums(L):
-                    if not all(voters[q][LV] == L and not (L == 1 and voters[q][CHG]) for q in Q):
+                    if all(s[q][CHG] and s[q][L_] == L or len(s[q][MOVED]) >= L and s[q][MOVED][L - 1][2]
+                           for q in Q if not top) and all(s[q][CHG] and s[q][L_] == L for q in Q if top):
+                        cs = [s[q][CHG] if s[q][L_] == L else s[q][MOVED][L - 1][2] for q in Q]
+                        w = max((c[0] for c in cs if c[0]), default=None)
+                        found[w, bind(c[1] for c in cs), mask(Q)] = f"signed {self.name(Q)}"
+                if top:
+                    for j, u in enumerate(s):
+                        if u[L_] > L:
+                            found[u[MOVED][L - 1][:2] + (1 << j,)] = f"from {nm[j]}"
+                for (w, r, need), how in found.items():
+                    if "receipts-not-carried" in D:
+                        r = NONE
+                    if i not in self.lists[L]:      # no voter there, so it only follows the list
+                        go(f"{nm[i]} follows to list {L + 1} {how}", need, i,
+                           put(me, L_=L + 1, P=0, CHG=None, MOVED=me[MOVED] + ((w, r, me[CHG]),), READ=None))
                         continue
-                    seen = [w for q in Q for w in [u for u in voters[q][VOTES] if u[0] == L] + [voters[q][TOOK]]
-                            if w and w[:2] < (L, n)]
-                    if L > 1 and m != "old-vote-over-receipt" and any(voters[q][RCPT][L - 1] != NONE for q in Q):
-                        # Its signer held a finished change that carried no vote for this removal.
-                        seen = [w for w in seen if w[0] == L]
-                    need = join(self.held(voters[q]) for q in Q)
-                    if seen and m != "round-free":
-                        cuts = (max(seen)[2],)
-                    elif m in ("cut-ignores-receipts", "refuse-at-vote"):
-                        cuts = CUTS
-                    else:
-                        cuts = [c for c in CUTS if covers(c, need)]
-                    vs = list(voters)
-                    for q in Q:
-                        vs[q] = vs[q][:MB] + (max(vs[q][MB], (L, n)),) + vs[q][MB + 1:STOP] + (True,)
-                    for c in cuts:
-                        if (L, n, c) not in props:
-                            out.append((f"{self.name(Q)} promise round {n} under list {L} and show receipts up to "
-                                        f"{show(need)}, which proposes the cut at {show(c)}", sum(1 << q for q in Q),
-                                        (tuple(vs), props | {(L, n, c)})))
+                    keep = max((x for x in (me[W], w) if x), default=None)
+                    go(f"{nm[i]} moves to list {L + 1} {how}, which carries the vote {w} and receipts up to "
+                       f"{show(r[0])} of list {r[1]}", need, i,
+                       put(me, L_=L + 1, P=0, W=keep, HELD=bind((held, r)), CHG=None,
+                           MOVED=me[MOVED] + ((w, r, me[CHG]),), READ=None))
+            if i not in self.lists[L - 1] or me[CHG] and "receipt-after-freeze" not in D:
+                continue
+
+            # Receipts. They stop for good at the first promise for the removal, or at a vote, own or taken over.
+            stopped = me[STOP] and "receipt-after-promise" not in D
+            if me[W] and not ("receipt-after-take-over" in D and me[W] not in me[VOTES]):
+                stopped = True
+            if "refuse-at-vote" in D:
+                stopped = False
+            if not top and not stopped:
+                bound = held[0]
+                if "ignore-taken-receipts" in D:
+                    bound = join(r[1] for r in me[RCPT])
+                if "receipt-other-branch" in D:
+                    bound = (0, 0)
+                for e in self.entries:
+                    if covers(e, bound) and (L, e) not in me[RCPT] and not any(
+                            r[0] == L and covers(r[1], e) for r in me[RCPT]):
+                        go(f"{nm[i]} receipts {show(e)} under list {L}", 0, i,
+                           put(me, HELD=bind((held, (e, L))), RCPT=me[RCPT] | {(L, e)}))
+            if me[CHG]:
+                continue
+
+            if "torn-receipts" in D and me[READ] is None:
+                go(f"{nm[i]} reads its receipts for a promise", 0, i, put(me, READ=held))
+            for n in self.rounds(L, phase):
+                if n > me[P]:
+                    r = NONE if "receipts-not-shown" in D else me[READ] or held
+                    go(f"{nm[i]} promises round {n} under list {L}, showing {me[W]} and receipts up to {show(r[0])} of "
+                       f"list {r[1]}", 0, i, put(me, P=n, STOP=True, PROM=me[PROM] | {(L, n, me[W], r)}, READ=None))
+
+            for o, u in enumerate(s):
+                for w in u[PROPS]:
+                    if o != i and w[0] == L and w[1] in self.rounds(L, phase) and self.may_sign(me, w):
+                        if "refuse-at-vote" in D and not covers(w[2], held[0]):
+                            continue
+                        go(f"{nm[i]} signs the cut at {show(w[2])} in round {w[1]} under list {L}", 1 << o, i,
+                           self.signed(me, w))
+            self.propose(s, i, me, L, phase, go, mask)
+
+            if L < len(self.lists):
+                r = held
+                if "carry-own-receipts" in D:
+                    r = bind((e, LL) for LL, e in me[RCPT])
+                go(f"{nm[i]} signs the change to list {L + 1}, carrying {me[W]} and receipts up to {show(r[0])} of "
+                   f"list {r[1]}", 0, i, put(me, CHG=(me[W], r), READ=None))
         return out
 
+    def may_sign(self, v, w):
+        kept = v[W]
+        if w[1] < v[P] or w in v[VOTES]:
+            return False
+        return not kept or w[:2] != kept[:2] or "two-in-a-round" in self.drop
+
+    def signed(self, v, w):
+        p = v[P] if "vote-no-promise" in self.drop else max(v[P], w[1])
+        return put(v, W=w, P=p, STOP=True, VOTES=v[VOTES] | {w}, READ=None)
+
+    def propose(self, s, i, me, L, phase, go, mask):
+        D = self.drop
+        for n in self.rounds(L, phase):
+            if any(o != i and w[:2] == (L, n) for o, u in enumerate(s) for w in u[PROPS]):
+                continue
+            for Q in self.quorums(L):
+                rs = [r for q in Q for r in s[q][PROM] if r[:2] == (L, n)]
+                if i not in Q or len(rs) < len(Q):
+                    continue
+                need, newest = bind(r[3] for r in rs)
+                votes = [r[2] for r in rs if r[2]]
+                if "only-current-list" in D and newest < L:
+                    newest = 0
+                if "old-votes-count" not in D:
+                    votes = [w for w in votes if w[0] >= newest]
+                if votes and "free-choice" not in D:
+                    cuts = (max(votes)[2],)
+                elif "cut-ignores-receipts" in D or "refuse-at-vote" in D:
+                    cuts = self.cuts
+                else:
+                    cuts = [c for c in self.cuts if covers(c, need)]
+                for c in cuts:
+                    w = (L, n, c)
+                    if self.may_sign(me, w):
+                        go(f"{self.nodes[i]} proposes and signs the cut at {show(c)} in round {n} under list {L}, on "
+                           f"the promises of {self.name(Q)}, which show receipts up to {show(need)}", mask(Q), i,
+                           put(self.signed(me, w), PROPS=me[PROPS] | {w}))
+
     def premise(self, s, S):
-        """The live set holds a majority of the newest list. If the change was signed, it must also be able to
-        learn it: a live node holds it, or a majority of the old list that signed it is alive."""
-        voters = s[0]
+        """As in rounds.py: a majority of the list that a majority in S works under, and of every later list that
+        somebody voted for."""
         alive = [i for i in range(self.N) if S >> i & 1]
+        newest = max(v[L_] + bool(v[CHG]) for v in s)
 
-        def maj(L):
-            return any(all(S >> q & 1 for q in Q) for Q in self.quorums(L))
-        if len(self.lists) == 1 or not any(v[CHG] for v in voters):
-            return maj(1)
-        return maj(2) and (any(voters[i][LV] == 2 for i in alive)
-                           or any(all(S >> q & 1 and voters[q][CHG] for q in Q) for Q in self.quorums(1)))
+        def many(L, of):
+            return 2 * len([i for i in of if i in self.lists[L - 1]]) > len(self.lists[L - 1])
+        at = [L for L in range(1, newest + 1) if many(L, [i for i in alive if s[i][L_] >= L])]
+        return bool(at) and all(many(L, alive) for L in range(max(at) + 1, newest + 1))
 
-
-def check(model, cap=0, capped=Exception, live=True):
-    """Every state for safety. With `live`, the highest round is reserved for the live set, as in rounds.py.
-    A run without `live` sorts interchangeable nodes, and walks a trace again without sorting."""
-    order, parent, ids = [model.init], [None], {model.init: 0}
-
-    def trace(k):
-        out = []
-        while parent[k]:
-            k, lab = parent[k]
-            out.append(lab)
-        return out[::-1]
-
-    def replay(k):
-        path = [k]
-        while parent[path[-1]]:
-            path.append(parent[path[-1]][0])
-        cur, labels = model.init, []
-        for want in path[-2::-1]:
-            lab, cur = next((lab, t) for lab, _, t in model.succ(cur) if model.canon(t) == order[want])
-            labels.append(lab)
-        return model.inv(cur), labels
-
-    def add(t, i, lab):
-        t = t if live else model.canon(t)
-        if t not in ids:
-            ids[t] = len(order)
-            order.append(t)
-            parent.append((i, lab))
-            if cap and len(order) > cap:
-                raise capped(len(order))
-        return ids[t]
-    i = 0
-    while i < len(order):
-        msg = model.inv(order[i])
-        if msg:
-            return (len(order), *((msg, trace(i)) if live else replay(i)))
-        for lab, _, t in model.succ(order[i], "base" if live else "all"):
-            add(t, i, lab)
-        i += 1
-    if not live:
-        return len(order), None, None
-    nbase, i = len(order), 0
-    into = {}
-    while i < len(order):
-        if i >= nbase:
-            msg = model.inv(order[i])
-            if msg:
-                return len(order), msg, trace(i)
-        for lab, need, t in model.succ(order[i], "top"):
-            j = add(t, i, lab)
-            into.setdefault(j, array("q")).extend((i, need))
-        i += 1
-    done = [k for k in range(len(order)) if model.decided(order[k])]
-    worst = None
-    for S in range(1, 1 << model.N):
-        good = bytearray(len(order))
-        stack = list(done)
-        for k in stack:
-            good[k] = 1
-        while stack:
-            e = into.get(stack.pop(), ())
-            for x in range(0, len(e), 2):
-                if not good[e[x]] and e[x + 1] & ~S == 0:
-                    good[e[x]] = 1
-                    stack.append(e[x])
-        for k in range(nbase):
-            if worst and k >= worst[0]:
-                break
-            if not good[k] and model.premise(order[k], S):
-                worst = (k, S)
-                break
-    if worst:
-        k, S = worst
-        return (len(order), f"STUCK: with only {model.name(i for i in range(model.N) if S >> i & 1)} alive, no "
-                f"continuation decides the removal", trace(k))
-    return len(order), None, None
+    def done(self, s):
+        return (1 << self.N) - 1 if self.decided(s) else 0
 
 
 ONE = dict(nodes="ABC", lists=("ABC",))
-TWO = dict(nodes="ABCD", lists=("ABC", "BCD"))
 SMALL = dict(nodes="ABC", lists=("AB", "BC"))
+TWO = dict(nodes="ABCD", lists=("ABC", "BCD"))
+CHAIN = dict(nodes="ABC", lists=("A", "B", "C"))
+BACK = dict(nodes="ABCD", lists=("ABC", "ACD", "A"))
 # name -> (arguments, live, mutations)
 SCENARIOS = {
-    "removal: ABC, rounds 1-3": (dict(K=3, **ONE), True, (
-        "refuse-at-vote", "receipt-after-promise", "cut-ignores-receipts", "round-free", "round-two-cuts")),
-    "removal: AB to BC, rounds 1-2": (dict(K=2, **SMALL), True, (
-        "receipts-not-carried", "ignore-taken-receipts")),
-    "removal: ABC to BCD, round 1": (dict(K=1, **TWO), False, ("receipts-not-carried", "ignore-taken-receipts",
-                                                              "receipt-after-take-over", "old-vote-over-receipt")),
+    "removal: ABC, rounds 1-2, receipts to a3": (dict(K=2, deep=True, **ONE), False, (
+        "receipt-after-promise", "receipts-not-shown", "cut-ignores-receipts", "two-in-a-round", "torn-receipts",
+        "receipt-other-branch")),
+    "removal: ABC, rounds 1-3": (dict(K=3, **ONE), False, ("free-choice", "vote-no-promise")),
+    "removal: live, ABC, rounds 1-3": (dict(K=3, **ONE), True, ("refuse-at-vote",)),
+    "removal: live, AB to BC, rounds 1-2": (dict(K=2, **SMALL), True, ()),
+    "removal: ABC to BCD, round 1": (dict(K=1, **TWO), False, (
+        "receipts-not-carried", "ignore-taken-receipts", "receipt-after-take-over", "old-votes-count", "receipts-add",
+        "receipt-after-freeze")),
+    "removal: A to B to C, rounds 1-2": (dict(K=2, **CHAIN), False, ("carry-own-receipts", "receipts-not-carried")),
+    # No round of the removal under the second list. Such a round only adds votes that bind (inferred).
+    "removal: ABC to ACD to A, no round under ACD": (dict(K={2: 0}, **BACK), False, (
+        "only-current-list", "old-votes-count")),
 }

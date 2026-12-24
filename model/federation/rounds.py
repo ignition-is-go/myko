@@ -3,36 +3,26 @@
 
 Standard library only, one thread. Run:  python3 rounds.py [-v] [--filter=TEXT] [group ...]
 
-The protocol is stated in ROUNDS.md beside this file. One owner has a node
-list (a strict record whose version is the list version) and one other strict
-record R with versions 1..V. Every interleaving is explored breadth first.
-A step that needs a message is enabled as soon as the message could exist and
-is never forced, so a message may be delayed without limit or never arrive.
-A voter's state here is exactly what it keeps on disk, so a restart changes
-nothing and is not a step.
+The protocol is stated in ROUNDS.md beside this file. This model does what a
+literal reader of those sentences does, and nothing else. RULES names every
+sentence part that can be dropped, with the number of its sentence. A run with
+a name dropped does what a reader of the text without that part may do.
 
-Voter state: the lists it holds (its path), the highest round it promised for
-R, its signed votes on R, the vote it took over at each change of the list,
-its promise and votes on the node list, and the highest finished version of R
-it holds.
-
-Promises are not stored as messages. A proposer's value is computed from the
-votes its majority cast below the round. For a voter that promised the round
-this equals what its promise carried, because it signs nothing lower later.
-The model lets a majority that promised a higher round stand in for one that
-promised this round. That adds behaviors and removes none, so a safety pass
-here covers the protocol. The liveness check does not lean on it: there the
-live voters promise the reserved round itself.
+One owner has a node list (a strict record whose version is the list version)
+and one other strict record R with versions 1..V. A voter is what it keeps on
+disk plus every message it ever sent. A message is never removed, so it may
+arrive late, twice, after the voter moved on, or never. A restart changes
+nothing, because nothing is kept off disk (dropping that is a mutation).
+Every interleaving is explored breadth first.
 
 Kinds of run:
-  safe   every action, every round. SPLIT and LIST-SPLIT on every state.
+  safe   every state. SPLIT and LIST-SPLIT.
   live   from every state reached without the reserved highest round, and for
          every set S of live nodes that meets the premise, some continuation
          in which only S acts ends with a member of S holding the finished
-         top version of R. S may use only its own promises, votes, records
-         and the reserved round. A failure is STUCK with its shortest trace.
-  bad    one voter of three signs anything. SPLIT is expected. The checks are
-         what must still hold.
+         top version of R. S may use only what its members keep on disk and
+         messages of the reserved round. A failure is STUCK.
+  bad    one voter signs anything. SPLIT is expected, and must be provable.
   record every candidate finished record against a literal table.
 """
 import itertools
@@ -40,15 +30,55 @@ import resource
 import sys
 import time
 from array import array
-from collections import deque
 
 import removal
 
 VERBOSE = "-v" in sys.argv
 FILTER = next((a[9:] for a in sys.argv if a.startswith("--filter=")), "")
-STATE_CAP = int(next((a[6:] for a in sys.argv if a.startswith("--cap=")), "0"))
-NEVER = 1 << 20
-PATH, MB, VOTES, CMS, LMB, LVOTES, FIN = range(7)
+
+# What each droppable rule says, and the sentence of ROUNDS.md that says it.
+RULES = {
+    "restart-rounds": (2, "a promise counts only under the list version it names"),
+    "promise-in-memory": (3, "the promised round is on disk"),
+    "vote-in-memory": (3, "the kept vote is on disk"),
+    "round-before-list": (3, "the list version is compared before the round"),
+    "torn-promise": (4, "nothing happens between reading the kept vote and writing the promise"),
+    "torn-vote": (4, "nothing happens between checking a vote and writing it"),
+    "torn-carry": (4, "nothing happens between reading what a list vote carries and writing that vote"),
+    "sign-below-promise": (5, "a voter signs nothing below its promise"),
+    "show-own-only": (5, "a promise shows a vote that was taken over"),
+    "hash-only": (5, "a vote is shown with the whole change"),
+    "below-missing": (5, "a vote is shown with the finished version below it"),
+    "minority-promises": (6, "a majority promised"),
+    "free-choice": (6, "a shown vote for the version binds the proposer"),
+    "take-lowest": (6, "it is the highest shown vote that binds"),
+    "proposer-exempt": (7, "the proposer's own vote obeys the voter's rules"),
+    "two-in-a-round": (7, "a voter signs one change for each version in a round"),
+    "vote-no-promise": (7, "signing in a round promises it"),
+    "refuse-second": (7, "a voter may sign again in a higher round"),
+    "mixed-rounds": (8, "the votes of a decision are of one round"),
+    "sole-voter-skips": (6, "a sole voter is no exception to sentence 6"),
+    "list-free-choice": (9, "a change of the list obeys sentence 6"),
+    "list-below-promise": (9, "a change of the list obeys sentence 5"),
+    "list-no-rounds": (9, "a change of the list has rounds"),
+    "list-refuse-second": (9, "a voter may sign a change of the list again in a higher round"),
+    "no-acceptance": (9, "a majority of the new list answered first"),
+    "no-freeze": (10, "a voter that signed a change signs nothing else under the old list"),
+    "carry-nothing": (10, "the vote for a change carries the kept votes"),
+    "carry-own": (10, "a vote taken over is carried like its own"),
+    "no-names": (10, "finished versions are named"),
+    "minority-change": (11, "a voter moves only with a finished change"),
+    "move-again": (11, "a voter moves once to each list version"),
+    "names-not-held": (11, "a voter moves only once it holds what the change names"),
+    "take-lower": (11, "a voter takes over the highest carried vote"),
+}
+# Not in the text. "replace-own" is the earlier wording, by which the carried vote replaces the voter's own one, "even
+# when none is carried". Both wordings pass, so the text has the one that never loses a vote.
+VARIANTS = {"replace-own"}
+CAP = int(next((a[6:] for a in sys.argv if a.startswith("--cap=")), "0"))
+PATH, P, W, FIN, LP, LW, ACC, READ, PROM, VOTES, PROPS, LPROM, LVOTES, LPROPS = range(14)
+E = frozenset()
+FRESH = ((), 0, None, 0, 0, None, False, None, E, E, E, E, E, E)
 
 
 class Capped(Exception):
@@ -59,612 +89,591 @@ def tag(msg):
     return msg.split(":")[0] if msg else ""
 
 
-class Rounds:
-    """One scenario. `m` names the one rule that is broken, or "intended"."""
+def put(v, **kw):
+    v = list(v)
+    for k, x in kw.items():
+        v[globals()[k]] = x
+    return tuple(v)
 
-    def __init__(self, nodes, base, cands=None, V=1, K=2, KL=2, vals=("x", "z"), m="intended",
-                 bad=None, bad_rounds=(), bad_can=("double", "hide", "late"), signed_promises=True,
-                 checked_proposals=True, fin=None, sym=True, safety=True):
-        self.nodes = nodes
-        self.N = len(nodes)
+
+class Rounds:
+    """One scenario. `drop` is the set of rules left out."""
+
+    def __init__(self, nodes, base, cands=None, V=1, K=2, KL=1, vals=("x", "z"), drop=(), fin=True, accept=False,
+                 premise="majorities", bad=None, can=(), safety=True, lost=()):
+        self.nodes, self.N = nodes, len(nodes)
         ix = {c: i for i, c in enumerate(nodes)}
         self.base = frozenset(ix[c] for c in base)
-        self.cands = {L: tuple(frozenset(ix[c] for c in cand) for cand in cs) for L, cs in (cands or {}).items()}
-        self.V, self.K, self.KL, self.vals, self.m = V, K, KL, vals, m
+        self.cands = {L: tuple(frozenset(ix[c] for c in c1) for c1 in cs) for L, cs in (cands or {}).items()}
+        self.V, self.K, self.KL, self.vals, self.drop = V, K, KL, vals, frozenset(drop)
+        assert self.drop <= RULES.keys() | VARIANTS, self.drop - RULES.keys()
+        self.fin, self.accept, self.prem, self.safety = fin, accept, premise, safety
         self.bad = None if bad is None else ix[bad]
-        self.bad_rounds = frozenset(bad_rounds)
-        self.signed_promises, self.checked_proposals = signed_promises, checked_proposals
-        # What the dishonest voter does. double: it signs two values in one round, as voter or as proposer.
-        # late: it signs in a round below one it promised, or under a list it signed a change of.
-        # hide: its promise, or its vote for a change of the list, leaves out a vote it cast.
-        # invent: it signs a value in a round it owns with no promises behind it, and shows it in a promise.
-        self.bad_can = frozenset(bad_can)
-        self.safety = safety
-        self.maxL = 1 + len(self.cands)
-        # Without `fin` no node tracks finished versions: voters go on signing a finished version, which adds
-        # behaviors. Used for one-version safety runs, where finished versions gate nothing else.
-        self.fin = V > 1 if fin is None else fin
-        # Nodes that sit on exactly the same lists are interchangeable. A safety run sorts them.
+        self.can = frozenset(can)
+        self.lost = frozenset(ix[c] for c in lost)
         sig = {}
         for i in range(self.N):
-            if i != self.bad and not (m in ("forgot-vote", "forgot-promise") and i == 0):
+            if i != self.bad:
                 sig.setdefault((i in self.base,) + tuple(i in c for L in sorted(self.cands) for c in self.cands[L]),
                                []).append(i)
-        self.classes = [g for g in sig.values() if len(g) > 1] if sym else []
-        # later[L]: nodes named by any candidate list above version L. Others need not learn a change.
+        self.classes = [g for g in sig.values() if len(g) > 1]
         self.later = {L: frozenset().union(*(c for LL, cs in self.cands.items() if LL > L for c in cs))
-                      for L in range(1, self.maxL + 1)}
+                      for L in range(1, len(self.cands) + 2)}
         self._q = {}
-        self._chosen = (None, None)
-        self.init = (tuple(((), (1, 0), frozenset(), (), 0, frozenset(), 0) for _ in range(self.N)),
-                     frozenset(), frozenset(), frozenset())
-
-    # ---- small helpers -------------------------------------------------------------------------
-    def canon(self, s):
-        """Sort interchangeable nodes. Every check counts signers and never names one."""
-        if not self.classes:
-            return s
-        voters = list(s[0])
-        for g in self.classes:
-            for i, vs in zip(g, sorted((voters[i] for i in g), key=hash)):
-                voters[i] = vs
-        return (tuple(voters),) + s[1:]
+        self.init = (FRESH,) * self.N
 
     def name(self, group):
         return "".join(self.nodes[i] for i in sorted(group))
 
     def content(self, path, L):
-        return self.base if L == 1 else self.cands[L][path[L - 2]]
+        return self.base if L == 1 else self.cands[L][path[L - 2][0]]
 
     def quorums(self, content):
-        got = self._q.get(content)
-        if got is None:
-            members = sorted(content)
-            got = [frozenset(c) for c in itertools.combinations(members, len(members) // 2 + 1)]
-            self._q[content] = got
-        return got
+        if content not in self._q:
+            c = sorted(content)
+            self._q[content] = [frozenset(q) for q in itertools.combinations(c, len(c) // 2 + 1)]
+        return self._q[content]
 
-    def kr(self, L):
-        return self.K[L] if isinstance(self.K, dict) else self.K
-
-    def rr(self, L, phase):
-        k = self.kr(L)
+    def rounds(self, K, L, phase):
+        k = K.get(L, 1) if isinstance(K, dict) else K
+        if isinstance(k, tuple):            # these rounds only
+            return k
         return (k,) if phase == "top" else range(1, k) if phase == "base" else range(1, k + 1)
 
-    def rl(self, phase):
-        k = self.KL
-        return (k,) if phase == "top" else range(1, k) if phase == "base" else range(1, k + 1)
-
-    def key(self, w):
-        """Order of two votes on one record: version, then list version, then round."""
-        if self.m == "round-before-list":
+    # ---- sentence 3: the order of votes, and the kept vote ---------------------------------------
+    def pos(self, w):
+        if w is None:
+            return (0, 0, 0)
+        if "round-before-list" in self.drop:
             return (w[0], w[2], w[1])
-        return (w[0], w[1], w[2])
+        return w[:3]
 
-    def best(self, ws):
-        ws = [w for w in ws if w is not None]
+    def high(self, ws):
+        """The highest of some votes. Two values at one place exist only when a rule is broken or a voter lies.
+        Either may then be taken, so the caller gets all of them."""
+        ws = {w for w in ws if w is not None}
         if not ws:
+            return [None]
+        pick = min if "take-lowest" in self.drop else max
+        top = self.pos(pick(ws, key=self.pos))
+        return sorted(w for w in ws if self.pos(w) == top)
+
+    def may_sign(self, v, w):
+        """Sentence 7, the part about the voter's own disk."""
+        _, L, n, _ = w
+        kept = v[W]
+        if n < v[P] and "sign-below-promise" not in self.drop:
+            return False
+        if v[FIN] >= w[0]:
+            return False
+        if "refuse-second" in self.drop and kept and kept[0] == w[0]:
+            return False
+        if "two-in-a-round" in self.drop:
+            return w not in v[VOTES]
+        return not kept or w[:3] != kept[:3]
+
+    def signed(self, v, w):
+        """The voter's disk after it signed w. The finished version below came with the proposal."""
+        fin = max(v[FIN], w[0] - 1) if self.fin and "below-missing" not in self.drop else v[FIN]
+        p = v[P] if "vote-no-promise" in self.drop else max(v[P], w[2])
+        return put(v, W=w, P=p, FIN=fin, VOTES=v[VOTES] | {w})
+
+    def shows(self, v):
+        """Sentence 5: the kept vote."""
+        if "show-own-only" in self.drop and v[W] and v[W] not in v[VOTES]:
             return None
-        if self.m == "adopt-lowest":
-            return min(ws, key=lambda w: (self.key(w), w[3]))
-        return max(ws, key=lambda w: (self.key(w), w[3]))
+        return v[W]
 
-    def top(self, ws):
-        """The highest vote. Two values in one round only exist when a rule is broken or a voter is
-        dishonest. The tie is then settled by the value's name, so that the result does not depend on
-        which node is listed first."""
-        ws = [w for w in ws if w is not None]
-        return max(ws, key=lambda w: (self.key(w), w[3])) if ws else None
+    def carries(self, v):
+        """Sentence 10: the kept vote if its version is not finished here, and the name of the newest finished one."""
+        w = v[W]
+        if "carry-nothing" in self.drop:
+            return None, 0
+        if "carry-own" in self.drop and w and w not in v[VOTES]:
+            w = max(v[VOTES], key=self.pos, default=None)
+        if w and v[FIN] < w[0]:
+            return w, 0
+        return None, 0 if "no-names" in self.drop else v[FIN]
 
-    def latest(self, vs):
-        """A voter's latest vote on R. The vote it took over at a change of the list replaces its own older one."""
-        if self.m == "carry-own-only":
-            return self.top(vs[VOTES])
-        return self.top([w for w in vs[VOTES] if w[1] == len(vs[PATH]) + 1] + list(vs[CMS][-1:]))
-
-    def snap(self, vs):
-        """What a vote for a change of the list carries."""
-        w = self.latest(vs)
-        if self.m == "carry-open-only" and w is not None and vs[FIN] >= w[0]:
-            return None
-        return w
-
-    def report(self, vs, L, n):
-        """What a promise for round n under list L carries: the latest vote below that round."""
-        if self.m == "report-own-only":
-            return self.top([w for w in vs[VOTES] if (w[1], w[2]) < (L, n)])
-        return self.top([w for w in vs[VOTES] if w[1] == L and w[2] < n] + list(vs[CMS][L - 2:L - 1] if L > 1 else ()))
-
-    def below(self, w, fin):
-        """A vote is always shown together with the finished version below it, so whoever signs or takes over a
-        vote for version v holds the versions under v."""
-        if w is None or not self.fin or self.m == "below-not-carried":
-            return fin
-        return max(fin, w[0] - 1)
-
-    def mask(self, group):
-        out = 0
-        for i in group:
-            out |= 1 << i
-        return out
-
-    # ---- what is decided -----------------------------------------------------------------------
-    def chosen(self, voters):
-        """(lists, records). lists: {list version: {candidate: [signer sets]}}.
-        records: [(version, list version, round, value, signers, content)]."""
-        if self._chosen[0] is voters:
-            return self._chosen[1]
-        lists = {}
-        records = []
-        contents = {1: {self.base}}
-        for L in range(1, self.maxL + 1):
-            here = set(contents.get(L, ()))
-            for vs in voters:
-                if len(vs[PATH]) >= L - 1 and L > 1:
-                    here.add(self.content(vs[PATH], L))
-            for content in here:
-                tally = {}
-                for q in content:
-                    for w in voters[q][LVOTES]:
-                        if w[0] == L:
-                            tally.setdefault((w[1], w[2]), set()).add(q)
-                for (n, c), signers in tally.items():
-                    if len(signers) * 2 > len(content):
-                        lists.setdefault(L + 1, {}).setdefault(c, []).append((n, frozenset(signers)))
-                        contents.setdefault(L + 1, set()).add(self.cands[L + 1][c])
-                tally = {}
-                for q in content:
-                    for w in voters[q][VOTES]:
-                        if w[1] == L:
-                            k = (w[0], 0, w[3]) if self.m == "mixed-rounds-decide" else (w[0], w[2], w[3])
-                            tally.setdefault(k, set()).add(q)
-                for (v, n, x), signers in tally.items():
-                    if len(signers) * 2 > len(content):
-                        records.append((v, L, n, x, frozenset(signers), content))
-        self._chosen = (voters, (lists, records))
-        return lists, records
-
-    def split(self, s):
-        lists, records = self.chosen(s[0])
-        for L, cs in lists.items():
-            if len(cs) > 1:
-                a, b = sorted(cs)[:2]
-                return (f"LIST-SPLIT: list version {L} is decided as {self.name(self.cands[L][a])} signed "
-                        f"{self.name(cs[a][0][1])} and as {self.name(self.cands[L][b])} signed {self.name(cs[b][0][1])}")
-        seen = {}
-        for v, L, n, x, signers, _ in records:
-            a = seen.setdefault(v, (x, L, n, signers))
-            if a[0] != x:
-                return (f"SPLIT: version {v} is decided as {a[0]} (list {a[1]} round {a[2]} signed {self.name(a[3])}) "
-                        f"and as {x} (list {L} round {n} signed {self.name(signers)})")
-        return None
+    # ---- what is decided -------------------------------------------------------------------------
+    def decided(self, s):
+        """({list version: {candidate}}, {(version, value): (list version, round, signers)})."""
+        lists, contents = {}, {1: {self.base}}
+        for L in sorted(self.cands):
+            tally = {}
+            for q, v in enumerate(s):
+                for w in v[LVOTES]:
+                    if w[0] == L - 1:
+                        tally.setdefault(w[1:3], set()).add(q)
+            for (n, c), qs in tally.items():
+                if any(2 * len(qs & cont) > len(cont) for cont in contents.get(L - 1, ())):
+                    lists.setdefault(L, set()).add(c)
+            here = set(lists.get(L, ()))
+            if "minority-change" in self.drop:
+                here |= {v[PATH][L - 2][0] for v in s if len(v[PATH]) >= L - 1}
+            contents[L] = {self.cands[L][c] for c in here}
+        tally = {}
+        for q, v in enumerate(s):
+            for w in v[VOTES]:
+                k = ((w[0], w[1], 0, w[3]) if "mixed-rounds" in self.drop else w)
+                tally.setdefault(k, set()).add(q)
+        out = {}
+        for (v, L, n, x), qs in tally.items():
+            for cont in contents.get(L, ()):
+                if 2 * len(qs & cont) > len(cont):
+                    out[v, x] = (L, n, qs & cont)
+        return lists, out
 
     def inv(self, s):
         if not self.safety:
             return None
-        msg = self.split(s)
-        if self.bad is None or msg is None:
-            return msg
-        # A dishonest voter: a split is expected. What must still hold is checked here.
-        for vs in voters_honest(self, s):
-            seen = {}
-            for w in vs[VOTES]:
-                if seen.setdefault(w[:3], w[3]) != w[3]:
-                    return "HONEST-DOUBLE: an honest voter signed two values in one round"
-        if not self.proof(s):
-            return "NOT-FOUND: " + msg[7:] + ", and no set of signatures proves who was at fault"
+        lists, recs = self.decided(s)
+        for L, cs in lists.items():
+            if len(cs) > 1:
+                return f"LIST-SPLIT: list version {L} is decided as " + " and as ".join(
+                    self.name(self.cands[L][c]) for c in sorted(cs))
+        seen = {}
+        for (v, x), (L, n, qs) in sorted(recs.items()):
+            if v in seen:
+                y, L1, n1, q1 = seen[v]
+                return (f"SPLIT: version {v} is decided as {y} (list {L1} round {n1} signed {self.name(q1)}) and as "
+                        f"{x} (list {L} round {n} signed {self.name(qs)})")
+            seen[v] = (x, L, n, qs)
         return None
 
     def proof(self, s):
         """Signatures that prove the dishonest voter's fault, whoever holds them."""
-        voters, _, _, dprom = s
-        mine = voters[self.bad]
-        seen = {}
-        for w in mine[VOTES]:
-            if seen.setdefault(w[:3], w[3]) != w[3]:
-                return f"its two votes in round {w[2]} of version {w[0]}"
-        for L, n, rep in dprom:
-            for w in mine[VOTES]:
-                if w[1] == L and w[2] < n and (rep is None or self.key(w) > self.key(rep)):
-                    return (f"its promise for round {n} under list {L} does not show its vote in round {w[2]} "
-                            f"under list {w[1]}")
-        for L, n, c, snap in mine[LVOTES]:
-            for w in mine[VOTES]:
-                if w[1] == L and (snap is None or self.key(w) > self.key(snap)):
-                    return f"its vote for the change of list {L} does not carry its vote in round {w[2]}"
+        b = s[self.bad]
+        for a in b[VOTES]:
+            for w in b[VOTES]:
+                if a[:3] == w[:3] and a != w:
+                    return f"its two votes at version {w[0]}, list {w[1]}, round {w[2]}"
+            for L, n, shown, _ in b[PROM]:
+                if a[1] == L and a[2] < n and self.pos(a) > self.pos(shown):
+                    return f"its promise of round {n} hides its vote of round {a[2]}"
+            for L, _, _, opened, named in b[LVOTES]:
+                if a[1] == L and self.pos(a) > self.pos(opened) and named < a[0]:
+                    return f"its vote for the change of list {L} hides its vote of round {a[2]}"
         return None
 
     # ---- steps -----------------------------------------------------------------------------------
     def succ(self, s, phase="all"):
-        """[(label, needs, state)]. `needs` is the bit set of nodes that must be alive for the step."""
-        voters, pr, pl, dprom = s
-        m, N, V, nm = self.m, self.N, self.V, self.nodes
-        out = []
-        lv = [len(vs[PATH]) + 1 for vs in voters]
-        lists, records = self.chosen(voters)
-        prd, pld = {}, {}
-        for L, n, v, x in pr:
-            prd.setdefault((L, n, v), set()).add(x)
-        for L, n, c in pl:
-            pld.setdefault((L, n), set()).add(c)
+        """[(label, nodes that must be alive, state)]."""
+        D, N, nm, out, top = self.drop, self.N, self.nodes, [], phase == "top"
+        lv = [len(v[PATH]) + 1 for v in s]
 
-        def put(i, vs):
-            return (voters[:i] + (vs,) + voters[i + 1:], pr, pl, dprom)
+        def go(label, need, i, v):
+            out.append((label, need | 1 << i, s[:i] + (v,) + s[i + 1:]))
 
-        for i in range(N):
-            path, mb, votes, cms, lmb, lvotes, fin = voters[i]
+        def mask(Q):
+            return sum(1 << q for q in Q)
+
+        virgin = not any(v[VOTES] for v in s)
+        free = self.vals[:1] if virgin else self.vals
+        for i, me in enumerate(s):
+            if i in self.lost:              # it answers once at most, and is then gone
+                if "answer" in self.can and not me[ACC]:
+                    go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=True))
+                continue
             L = lv[i]
+            mine = self.content(me[PATH], L)
             bit = 1 << i
-            mine = self.content(path, L)
-            frozen = any(w[0] == L for w in lvotes)
-            # A node learns a finished change of the list, with the votes it carries, from its signers or from
-            # any holder. A voter depends on the newest change alone.
-            if L + 1 in self.cands and i in self.later[L]:
+
+            # Any node learns a finished version, from its votes or from a holder.
+            if self.fin:
+                for v in range(me[FIN] + 1, self.V + 1):
+                    for j in range(N):
+                        if s[j][FIN] == v:
+                            go(f"{nm[i]} gets finished version {v} from {nm[j]}", 1 << j, i, put(me, FIN=v))
+                    tally = {}
+                    for q, u in enumerate(s):
+                        for w in ((u[W],) if top else u[VOTES]):
+                            if w and w[0] == v:
+                                tally.setdefault(w, set()).add(q)
+                    for w, qs in tally.items():
+                        conts = {self.content(u[PATH], w[1]) for u in s if len(u[PATH]) >= w[1] - 1}
+                        for Q in {Q for c in conts for Q in self.quorums(c) if Q <= qs}:
+                            go(f"{nm[i]} holds finished version {v}={w[3]} signed {self.name(Q)}", mask(Q), i,
+                               put(me, FIN=v))
+
+            # Sentence 11: move to the next list version.
+            for LL in {L, L - 1} if "move-again" in D and L > 1 else {L}:
+                if LL + 1 not in self.cands or i not in self.later[LL]:
+                    continue
+                found = {}
                 tally = {}
-                for q in mine:
-                    here = [w for w in voters[q][LVOTES] if w[0] == L]
-                    if phase == "top":         # a voter keeps its latest vote only
-                        here = [w for w in here if w[1] == max(u[1] for u in here)]
-                    for w in here:
-                        tally.setdefault((w[1], w[2]), {})[q] = w[3]
-                for (n, c), snaps in tally.items():
-                    groups = ([frozenset((q,)) for q in snaps] if m == "act-on-minority-change"
-                              else [Q for Q in self.quorums(mine) if Q <= snaps.keys()])
-                    for Q in groups:
-                        cm = self.best(snaps[q] for q in Q)
-                        if m == "no-carry":
-                            cm = None
-                        out.append((f"{nm[i]} holds the change to list {L + 1} = {self.name(self.cands[L + 1][c])} "
-                                    f"signed {self.name(Q)} in round {n}, takes over {cm}", bit | self.mask(Q),
-                                    put(i, (path + (c,), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes,
-                                            self.below(cm, fin)))))
-                for j in range(N):
-                    pj = voters[j][PATH]
-                    if j != i and len(pj) >= L and pj[:L - 1] == path:
-                        cm = voters[j][CMS][L - 1]
-                        out.append((f"{nm[i]} gets the change to list {L + 1} from {nm[j]}", bit | 1 << j,
-                                    put(i, (path + (pj[L - 1],), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes,
-                                            self.below(cm, fin)))))
-            # A node learns a finished version of R, and every version below it. Live nodes can hand over only
-            # what they still keep: their latest vote and the finished versions they hold.
-            for v in range(fin + 1, V + 1 if self.fin else 0):
-                needs = set()
-                for rv, rL, rn, rx, signers, content in records:
-                    if rv == v:
-                        if phase == "top":
-                            signers = {q for q in signers if rL == lv[q] and self.latest(voters[q])[:3] == (rv, rL, rn)}
-                        for Q in self.quorums(content):
-                            if Q <= signers:
-                                needs.update(bit | self.mask(Q) | 1 << k for k in range(N)
-                                             if voters[k][FIN] >= v - 1)
-                if needs:
-                    needs.update(bit | 1 << j for j in range(N) if voters[j][FIN] >= v)
-                    t = put(i, (path, mb, votes, cms, lmb, lvotes, v))
-                    out.extend((f"{nm[i]} holds finished version {v}", need, t) for need in needs)
+                here = self.content(me[PATH], LL)
+                for q in here:
+                    for w in ((s[q][LW],) if top else s[q][LVOTES]):
+                        if w and w[0] == LL:
+                            tally.setdefault(w[1:3], {}).setdefault(q, []).append(w[3:])
+                for (n, c), by in tally.items():
+                    for Q in ([frozenset((q,)) for q in by] if "minority-change" in D else self.quorums(here)):
+                        if Q <= by.keys():
+                            for pick in itertools.product(*(by[q] for q in sorted(Q))):
+                                named = max(p[1] for p in pick)
+                                took = [p[0] for p in pick]
+                                for w in took if "take-lower" in D else self.high(took):
+                                    found[c, w, named, mask(Q)] = f"signed {self.name(Q)} in round {n}"
+                if top:
+                    for j in range(N):
+                        if lv[j] > LL and s[j][PATH][:LL - 1] == me[PATH][:LL - 1]:
+                            found[s[j][PATH][LL - 1] + (1 << j,)] = f"from {nm[j]}"
+                for (c, w, named, need), how in found.items():
+                    member = i in self.cands[LL + 1][c]
+                    if member and me[FIN] < named and "names-not-held" not in D:
+                        continue
+                    if not member and LL == L:      # no voter there, so it only follows the list
+                        go(f"{nm[i]} follows to list {L + 1} {how}", need, i,
+                           put(me, PATH=me[PATH] + ((c, w, named),), P=0, LP=0, LW=None, READ=None))
+                        continue
+                    if LL < L:
+                        if me[PATH][LL - 1] != (c, w, named):
+                            continue
+                        go(f"{nm[i]} gets the change to list {L} again and applies it again", need, i,
+                           put(me, P=0, W=w, LP=0, LW=None))
+                        continue
+                    keep = w if "replace-own" in D else max((me[W], w), key=self.pos)
+                    fin = max(me[FIN], w[0] - 1) if w and self.fin and "below-missing" not in D else me[FIN]
+                    go(f"{nm[i]} moves to list {L + 1} = {self.name(self.cands[L + 1][c])} {how}, which carries {w} "
+                       f"and names version {named}", need, i,
+                       put(me, PATH=me[PATH] + ((c, w, named),), P=0, W=keep, FIN=fin, LP=0, LW=None, READ=None))
+
+            if self.accept and i in self.later[L] and not me[ACC]:
+                go(f"{nm[i]} accepts the next list", 0, i, put(me, ACC=True))
             if i not in mine:
                 continue
-            if m == "forgot-promise" and i == 0 and not frozen and mb > (L, 0):
-                out.append((f"{nm[i]} restarts and has lost its promise", bit,
-                            put(i, (path, (L, 0), votes, cms, lmb, lvotes, fin))))
             if i == self.bad:
-                # It signs in any round of any list it is on, whatever it promised or signed before.
-                virgin = not pr and not any(vs[VOTES] for vs in voters)
-                for LL in range(1, L + 1):
-                    if i not in self.content(path, LL):
+                self.lies(s, i, me, L, phase, go, free)
+            frozen = me[LW] is not None and "no-freeze" not in D
+
+            if "promise-in-memory" in D and me[P]:
+                go(f"{nm[i]} restarts without its promise", 0, i, put(me, P=0))
+            if "vote-in-memory" in D and me[W]:
+                go(f"{nm[i]} restarts without its kept vote", 0, i, put(me, W=None))
+
+            if not frozen:
+                # Sentences 4 and 5: promise a round and show the kept vote.
+                if "torn-promise" in D and me[READ] is None and self.shows(me) is None:
+                    go(f"{nm[i]} reads its kept vote for a promise", 0, i, put(me, READ=("p", self.shows(me))))
+                for n in self.rounds(self.K, L, phase):
+                    if n > me[P]:
+                        shown = self.shows(me)
+                        keep = me[READ]
+                        if keep and keep[0] == "p":
+                            shown, keep = keep[1], None
+                        go(f"{nm[i]} promises round {n} under list {L}, showing {shown} and finished {me[FIN]}", 0, i,
+                           put(me, P=n, PROM=me[PROM] | {(L, n, shown, me[FIN])}, READ=keep))
+
+                # Sentence 7: sign a proposal. The proposer signed it first.
+                if me[READ] and me[READ][0] == "v":
+                    w = me[READ][1]
+                    go(f"{nm[i]} writes and sends its vote for v{w[0]}={w[3]} in round {w[2]}", 0, i,
+                       put(self.signed(me, w), P=max(me[P], w[2]), READ=None))
+                for o, u in enumerate(s):
+                    if o == i:
                         continue
-                    todo = [(v, LL, n, x) for pL, n, v, x in pr if pL == LL and n in self.rr(LL, phase)]
-                    if "invent" in self.bad_can:
-                        # A vote nobody else sees until a promise shows it. A proposal is the proposer's own
-                        # vote, so it can only invent one in a round it owns.
-                        todo += [(v, LL, n, x) for n in self.rr(LL, phase) if n in self.bad_rounds
-                                 for v in range(1, V + 1) for x in (self.vals[:1] if virgin else self.vals)]
-                    for w in todo:
-                        if w in votes or "double" not in self.bad_can and any(u[:3] == w[:3] for u in votes):
+                    for w in u[PROPS]:
+                        if w[1] != L or w[2] not in self.rounds(self.K, L, phase) or not self.may_sign(me, w):
                             continue
-                        if "late" not in self.bad_can and ((LL, w[2]) < mb or frozen):
-                            continue
-                        out.append((f"{nm[i]} (dishonest) signs v{w[0]}={w[3]} in round {w[2]} under list {LL}",
-                                    bit, put(i, (path, max(mb, (LL, w[2])), votes | {w}, cms, lmb, lvotes, fin))))
-            # Sign a proposed value of R. Never at a version below its latest vote: it keeps only that vote,
-            # so it could not tell a second value in a round it already signed in.
-            if (not frozen or m == "no-freeze") and i != self.bad:
-                mine_latest = self.latest(voters[i])
-                floor = mine_latest[0] if mine_latest else 0
-                for pL, n, v, x in pr:
-                    if pL != L or n not in self.rr(L, phase) or fin >= v or v < floor:
-                        continue
-                    if (L, n) < mb and m != "vote-below-promise":
-                        continue
-                    if any(w[0] == v and w[1] == L and w[2] == n for w in votes):
-                        continue
-                    if m == "one-vote-per-version" and any(w[0] == v for w in votes):
-                        continue
-                    out.append((f"{nm[i]} signs v{v}={x} in round {n} under list {L}", bit,
-                                put(i, (path, max(mb, (L, n)), votes | {(v, L, n, x)}, cms, lmb, lvotes,
-                                        self.below((v, L, n, x), fin)))))
-            if L + 1 not in self.cands:
-                continue
-            # Promise a round of the list change, and sign a proposed list.
-            if m == "list-no-rounds":
-                if not frozen and phase != "top":
-                    for c in range(len(self.cands[L + 1])):
-                        out.append((f"{nm[i]} signs the change to {self.name(self.cands[L + 1][c])}", bit,
-                                    put(i, (path, max(mb, (L + 1, 0)), votes, cms, lmb,
-                                            lvotes | {(L, 1, c, self.snap(voters[i]))}, fin))))
-                continue
-            for pL, n, c in pl:
-                if pL != L or n not in self.rl(phase):
-                    continue
-                if n < lmb and m != "list-vote-below-promise":
-                    continue
-                if any(w[0] == L and w[1] == n for w in lvotes):
-                    continue
-                if m == "no-revote-list" and frozen:
-                    continue
-                snaps = [self.snap(voters[i])]
-                if i == self.bad and "hide" in self.bad_can:
-                    snaps = {None} | set(votes) | set(snaps)
-                for snap in snaps:
-                    out.append((f"{nm[i]} signs the change to {self.name(self.cands[L + 1][c])} in round {n}, "
-                                f"carrying {snap}", bit,
-                                put(i, (path, mb if m == "no-freeze" else max(mb, (L + 1, 0)), votes, cms,
-                                        max(lmb, n), lvotes | {(L, n, c, snap)}, fin))))
+                        if "torn-vote" in D and me[READ] is None:
+                            go(f"{nm[i]} checks v{w[0]}={w[3]} in round {w[2]} and has not signed yet", 0, i,
+                               put(me, READ=("v", w)))
+                        go(f"{nm[i]} signs v{w[0]}={w[3]} in round {w[2]} under list {L}", 1 << o, i,
+                           self.signed(me, w))
 
-        # A proposer collects the promises of a majority for its round and fixes the round's value.
-        # The promises and the proposal are one step. A promise alone only makes a voter refuse lower
-        # rounds, which any voter may do unasked, so a run with separate promises has the same votes.
-        fixes = {}
+                # Sentence 6: propose, with its own vote.
+                self.propose(s, i, me, L, mine, phase, go, free, mask)
 
-        def fix(t, label, *need):
-            fixes.setdefault(t, (label, set()))[1].update(need)
-
-        def bodies(Q, v, x, shown):
-            """Who must be alive to propose x. A vote travels with the change it names, so its voters suffice.
-            With votes that carry the hash alone, somebody who signed that change must still be there."""
-            if m != "hash-without-change" or not shown:
-                return [self.mask(Q)]
-            return [self.mask(Q) | 1 << h for h in range(N) if any((w[0], w[3]) == (v, x) for w in voters[h][VOTES])]
-
-        def promise(Q, L, n, slot):
-            vs2 = list(voters)
-            for q in Q:
-                if lv[q] == L and voters[q][slot] < n:
-                    vs2[q] = voters[q][:slot] + (n,) + voters[q][slot + 1:]
-            return tuple(vs2)
-
-        def own(vs2, w):
-            """A proposal is the proposer's own vote. In a round the dishonest voter owns, that is its vote.
-            None if it may not sign it."""
-            b = vs2[self.bad]
-            if w in b[VOTES]:
-                return vs2
-            if "double" not in self.bad_can and any(u[:3] == w[:3] for u in b[VOTES]):
-                return None
-            if "late" not in self.bad_can and (w[1], w[2]) < b[MB]:
-                return None
-            return vs2[:self.bad] + (b[:VOTES] + (b[VOTES] | {w},) + b[VOTES + 1:],) + vs2[self.bad + 1:]
-
-        # Values are interchangeable until one is named, so the first one named is the first in the list.
-        free = self.vals[:1] if not pr and not any(vs[VOTES] for vs in voters) else self.vals
-        for L in range(1, max(lv) + 1):
-            contents = {self.content(voters[q][PATH], L) for q in range(N) if lv[q] >= L}
-            for content in contents:
-                elig = {q for q in content if lv[q] >= L and self.content(voters[q][PATH], L) == content}
-                for n in self.rr(L, phase):
-                    owned = n in self.bad_rounds and self.bad is not None
-                    # The proposer's round decided a version. It proposes the next one with the same promises.
-                    for v in range(2, V + 1):
-                        if (L, n, v) in prd or (L, n, v - 1) not in prd:
-                            continue
-                        for x0 in prd[(L, n, v - 1)]:
-                            signers = {q for q in content if (v - 1, L, n, x0) in voters[q][VOTES]}
-                            for Q in self.quorums(content):
-                                if Q <= signers:
-                                    for x in self.vals:
-                                        fix((voters, pr | {(L, n, v, x)}, pl, dprom),
-                                            f"round {n} under list {L} goes on to propose v{v}={x}", self.mask(Q))
-                    if owned and not self.checked_proposals:
-                        for v in range(1, V + 1):
-                            for x in free:
-                                vs2 = own(voters, (v, L, n, x))
-                                if x not in prd.get((L, n, v), ()) and vs2:
-                                    fix((vs2, pr | {(L, n, v, x)}, pl, dprom),
-                                        f"{nm[self.bad]} (dishonest) proposes v{v}={x} in its round {n} under list {L}, "
-                                        f"whatever the promises say", 0)
-                        continue
-                    for Q in self.quorums(content):
-                        if not Q <= elig:
-                            continue
-                        told = [self.report(voters[q], L, n) for q in Q if q != self.bad]
-                        lies = [None]
-                        if self.bad in Q:
-                            lies = [self.report(voters[self.bad], L, n)]
-                            if "hide" in self.bad_can:
-                                lies = {None} | {w for w in voters[self.bad][VOTES] if (w[1], w[2]) < (L, n)}
-                        if m == "forgot-vote" and 0 in Q:       # node 0 restarted and lost its latest vote
-                            told = [self.report(voters[q], L, n) for q in Q if q != 0]
-                            lies = [None, self.report(voters[0], L, n)]
-                        for lie in lies:
-                            reps = [r for r in told + [lie] if r is not None]
-                            vq = max([1] + [voters[q][FIN] + 1 for q in Q] + [r[0] for r in reps])
-                            if vq > V:
-                                continue
-                            have = prd.get((L, n, vq), ())
-                            if have and m != "round-two-values" and not (owned and "double" in self.bad_can):
-                                continue
-                            at = [r for r in reps if r[0] == vq]
-                            if at and m != "round-free":
-                                # Two votes in one round with two values: the proposer may take either.
-                                high = max(self.key(r) for r in at)
-                                choices = sorted({r[3] for r in at if self.key(r) == high})
-                            else:
-                                choices = free
-                            for x in choices:
-                                if x not in have:
-                                    note = (L, n, lie) if self.bad in Q and self.signed_promises else None
-                                    vs2 = promise(Q, L, (L, n), MB)
-                                    if owned:
-                                        vs2 = own(vs2, (vq, L, n, x))
-                                        if vs2 is None:
-                                            continue
-                                    fix((vs2, pr | {(L, n, vq, x)}, pl, dprom | {note} if note else dprom),
-                                        f"{self.name(Q)} promise round {n} under list {L}"
-                                        + (f" to {nm[self.bad]} (dishonest)" if owned else "")
-                                        + f", which proposes v{vq}={x}"
-                                        + (f" ({nm[self.bad]}'s promise carried {lie})" if self.bad in Q else ""),
-                                        *bodies(Q, vq, x, at))
-        if m != "list-no-rounds":
-            for L in range(1, max(lv) + 1):
-                if L + 1 not in self.cands:
-                    continue
-                contents = {self.content(voters[q][PATH], L) for q in range(N) if lv[q] >= L}
-                for content in contents:
-                    elig = {q for q in content if lv[q] >= L and self.content(voters[q][PATH], L) == content}
-                    for n in self.rl(phase):
-                        have = pld.get((L, n), ())
-                        if have and m != "list-two-values":
-                            continue
-                        for Q in self.quorums(content):
-                            if not Q <= elig:
-                                continue
-                            prior = [w for q in Q for w in voters[q][LVOTES] if w[0] == L and w[1] < n]
-                            if prior and m != "list-round-free":
-                                choices = (max(prior, key=lambda w: w[1])[2],)
-                            else:
-                                choices = range(len(self.cands[L + 1]))
-                            for c in choices:
-                                if c not in have:
-                                    fix((promise(Q, L, n, LMB), pr, pl | {(L, n, c)}, dprom),
-                                        f"{self.name(Q)} promise round {n} of the change from list {L}, which "
-                                        f"proposes {self.name(self.cands[L + 1][c])}", self.mask(Q))
-        for t, (label, needs) in fixes.items():
-            out.extend((label, need if phase == "top" else NEVER, t) for need in needs)
+            # Sentences 9 and 10: the change of the list.
+            if L + 1 in self.cands:
+                self.change(s, i, me, L, mine, phase, go, mask)
         return out
 
-    # ---- the liveness premise ------------------------------------------------------------------
-    def premise(self, s, S, literal):
-        """Does the live set S hold the majorities the property asks for?"""
-        voters = s[0]
-        lists, _ = self.chosen(voters)
+    def propose(self, s, i, me, L, mine, phase, go, free, mask):
+        D, nm = self.drop, self.nodes
+        for n in self.rounds(self.K, L, phase):
+            if any(o != i and w[1:3] == (L, n) for o, u in enumerate(s) for w in u[PROPS]):
+                continue            # the round is another proposer's (sentence 2)
+            by = {q: [r for r in s[q][PROM] if r[1] == n and (r[0] == L or "restart-rounds" in D and r[0] < L)]
+                  for q in mine}
+            if "sole-voter-skips" in D and len(mine) == 1:
+                by[i] = [(L, n, None, me[FIN])]
+            if not by[i]:
+                continue
+            groups = [frozenset((i,))] if "minority-promises" in D else [Q for Q in self.quorums(mine) if i in Q]
+            seen = set()
+            for Q in groups:
+                for rs in itertools.product(*(by[q] for q in sorted(Q))):
+                    fin = max(me[FIN], *(r[3] for r in rs))
+                    v = fin + 1
+                    if v > self.V:
+                        continue
+                    for h in self.high(r[2] for r in rs):
+                        if h and h[0] > v:
+                            continue
+                        bound = h and h[0] == v and "free-choice" not in D
+                        for x in (h[3],) if bound else free:
+                            w = (v, L, n, x)
+                            base = put(me, FIN=fin)
+                            if w in me[PROPS]:
+                                continue
+                            if "proposer-exempt" in D:
+                                if w in me[VOTES] or any(a[:3] == w[:3] for a in me[VOTES]):
+                                    continue
+                            elif not self.may_sign(base, w):
+                                continue
+                            need = [mask(Q)]
+                            if bound and "hash-only" in D:
+                                need = [mask(Q) | 1 << j for j, u in enumerate(s)
+                                        if u[W] and (u[W][0], u[W][3]) == (v, x) and u[W] in u[VOTES]]
+                            t = self.signed(base, w)
+                            t = put(t, PROPS=me[PROPS] | {w})
+                            for m in need:
+                                if (w, m) not in seen:
+                                    seen.add((w, m))
+                                    go(f"{nm[i]} proposes and signs v{v}={x} in round {n} under list {L}, on the "
+                                       f"promises of {self.name(Q)}", m, i, t)
 
-        def holds(content):
-            return len([q for q in content if S >> q & 1]) * 2 > len(content)
+    def change(self, s, i, me, L, mine, phase, go, mask):
+        D, nm, cs = self.drop, self.nodes, self.cands[L + 1]
+        rounds = self.rounds(self.KL, L, phase)
+        if "torn-carry" in D and me[LW] is None and me[READ] is None:
+            go(f"{nm[i]} reads what its vote for a change will carry", 0, i, put(me, READ=("c",) + self.carries(me)))
 
-        cur, L = self.base, 1
-        chain = [self.base]
-        while L + 1 in lists:
-            cur = self.cands[L + 1][sorted(lists[L + 1])[0]]
-            chain.append(cur)
-            L += 1
-        if literal:
-            return holds(cur)
-        held = max(len(voters[i][PATH]) + 1 for i in range(self.N) if S >> i & 1)
-        need = chain[held - 1:]
-        for i in range(self.N):
-            if S >> i & 1:
-                li = len(voters[i][PATH]) + 1
-                if li == len(chain):        # a change it signed that is not decided yet
-                    need += [self.cands[li + 1][w[2]] for w in voters[i][LVOTES] if w[0] == li]
-        return all(holds(c) for c in need)
+        def sign(n, c, label, need, props=E):
+            if n < me[LP] and "list-below-promise" not in D or any(w[:2] == (L, n) for w in me[LVOTES]):
+                return
+            if me[LW] and (n <= me[LW][1] and "list-below-promise" not in D or "list-refuse-second" in D):
+                return
+            if self.accept and "no-acceptance" not in D and 2 * sum(s[q][ACC] for q in cs[c]) <= len(cs[c]):
+                return
+            opened, named = me[READ][1:] if me[READ] and me[READ][0] == "c" else self.carries(me)
+            w = (L, n, c, opened, named)
+            go(f"{nm[i]} {label} {self.name(cs[c])} in round {n}, carrying {opened} and naming {named}", need, i,
+               put(me, LP=max(me[LP], n), LW=w, LVOTES=me[LVOTES] | {w}, LPROPS=me[LPROPS] | props, READ=None))
 
-    def done(self, s, S):
-        return any(S >> i & 1 and s[0][i][FIN] >= self.V for i in range(self.N))
+        if len(cs) == 1 or "list-no-rounds" in D:
+            # With one candidate every proposal has the same value, so the promises could only forbid.
+            for n in (1,) if "list-no-rounds" in D else rounds:
+                if "list-no-rounds" in D and (me[LW] or phase == "top"):
+                    continue
+                for c in range(len(cs)):
+                    sign(n, c, "signs the change to", 0)
+            return
+        for n in rounds:
+            if n > me[LP]:
+                go(f"{nm[i]} promises round {n} of the change of list {L}, showing {me[LW] and me[LW][1:3]}", 0, i,
+                   put(me, LP=n, LPROM=me[LPROM] | {(L, n, me[LW] and me[LW][1:3])}))
+            owners = [o for o, u in enumerate(s) for w in u[LPROPS] if w[:2] == (L, n)]
+            for o in owners:
+                for w in s[o][LPROPS]:
+                    if w[:2] == (L, n) and o != i:
+                        sign(n, w[2], "signs the change to", 1 << o)
+            if owners:
+                continue
+            done = set()
+            for Q in self.quorums(mine):
+                rs = [r for q in Q for r in s[q][LPROM] if r[:2] == (L, n)]
+                if i not in Q or len(rs) < len(Q):
+                    continue
+                h = max((r[2] for r in rs if r[2]), default=None)
+                for c in (h[1],) if h and "list-free-choice" not in D else range(len(cs)):
+                    if (c, mask(Q)) not in done:
+                        done.add((c, mask(Q)))
+                        sign(n, c, f"proposes, on the promises of {self.name(Q)}, and signs the change to", mask(Q),
+                             frozenset(((L, n, c),)))
+
+    def lies(self, s, i, me, L, phase, go, free):
+        """What the dishonest voter may do beyond the rules. double: sign two changes in one round, as voter and as
+        proposer. late: sign below its promise or after it signed a change of the list. hide: show or carry
+        nothing. invent: show a vote it never had a right to."""
+        nm = self.nodes[i] + " (dishonest)"
+        rounds = self.rounds(self.K, L, phase)
+        for o, u in enumerate(s):
+            for w in u[PROPS]:
+                if w[1] == L and w[2] in rounds and w not in me[VOTES]:
+                    if any(a[:3] == w[:3] for a in me[VOTES]) and "double" not in self.can:
+                        continue
+                    if (w[2] < me[P] or me[LW]) and "late" not in self.can:
+                        continue
+                    go(f"{nm} signs v{w[0]}={w[3]} in round {w[2]}", 0, i,
+                       put(me, VOTES=me[VOTES] | {w}, W=max(w, me[W] or (0,)), P=max(me[P], w[2])))
+        if "double" in self.can:
+            for w in me[PROPS]:
+                for x in self.vals:
+                    a = w[:3] + (x,)
+                    if a not in me[PROPS] and a[1] == L and self.allowed(s, i, L, a):
+                        go(f"{nm} proposes v{a[0]}={x} too in its round {a[2]}", 0, i,
+                           put(me, PROPS=me[PROPS] | {a}, VOTES=me[VOTES] | {a}))
+        if "hide" in self.can and me[W]:
+            for n in rounds:
+                if n > me[P]:
+                    go(f"{nm} promises round {n} and hides its vote", 0, i,
+                       put(me, P=n, PROM=me[PROM] | {(L, n, None, 0)}))
+            if L + 1 in self.cands and not me[LW]:
+                w = (L, 1, 0, None, 0)
+                go(f"{nm} signs the change of the list and hides its vote", 0, i,
+                   put(me, LW=w, LVOTES=me[LVOTES] | {w}))
+        if "invent" in self.can:
+            for n in rounds:
+                if n > me[P]:
+                    for r in range(1, n):
+                        for x in free:
+                            go(f"{nm} promises round {n} and shows an invented vote for {x} in round {r}", 0, i,
+                               put(me, P=n, PROM=me[PROM] | {(L, n, (1, L, r, x), 0)}))
+        if "false-name" in self.can and L + 1 in self.cands and not me[LW]:
+            w = (L, 1, 0, None, self.V + 1)
+            go(f"{nm} signs the change of the list and names a version that does not exist", 0, i,
+               put(me, LW=w, LVOTES=me[LVOTES] | {w}))
+
+    def allowed(self, s, i, L, a):
+        """Do some promises for this round bear out this proposal? Every voter checks that (sentence 7)."""
+        for Q in self.quorums(self.content(s[i][PATH], L)):
+            for rs in itertools.product(*([r for r in s[q][PROM] if r[:2] == (L, a[2])] for q in sorted(Q))):
+                for h in self.high(r[2] for r in rs):
+                    if not h or h[0] < a[0] or h[0] == a[0] and h[3] == a[3]:
+                        return True
+        return False
+
+    # ---- the liveness premise --------------------------------------------------------------------
+    def premise(self, s, S):
+        alive = frozenset(i for i in range(self.N) if S >> i & 1)
+
+        def holds(c):
+            return 2 * len(alive & c) > len(c)
+        if alive & self.lost:
+            return False
+        if self.prem == "one-lost":
+            return len(alive) >= self.N - 1
+        if self.prem == "new-lost":             # the old list alone, whatever was signed
+            return self.base <= alive
+        if self.prem == "old-may-leave":        # a majority of the newest list anyone voted for, only
+            newest = max([1] + [w[0] + 1 for v in s for w in v[LVOTES]])
+            return holds(self.base if newest == 1 else self.cands[newest][0])
+        # A majority of the list that a majority in S works under, and of every later list somebody voted for.
+        conts = {1: {self.base}}
+        for v in s:
+            for w in v[LVOTES]:
+                conts.setdefault(w[0] + 1, set()).add(self.cands[w[0] + 1][w[2]])
+        at = [L for L, cs in conts.items() for c in cs
+              if 2 * len([i for i in alive & c if len(s[i][PATH]) >= L - 1]) > len(c)]
+        return bool(at) and all(holds(c) for L, cs in conts.items() if L > max(at) for c in cs)
+
+    def done(self, s):
+        """The nodes that hold the finished top version, as a bit set."""
+        return sum(1 << i for i, v in enumerate(s) if i != self.bad and v[FIN] >= self.V)
 
 
-def voters_honest(model, s):
-    return [vs for i, vs in enumerate(s[0]) if i != model.bad]
+class Space:
+    """The states of one run. A voter is numbered once and a state is one integer, so nothing is compared by hash
+    alone."""
+    BITS = 24
 
+    def __init__(self, model, sort):
+        self.m, self.sort, self.ids, self.voters = model, sort, {}, []
+        self.index, self.order, self.parent = {}, [], array("i")
+        self.add(model.init, -1)
 
-def bfs_safe(model, post=None):
-    """Every state. Returns (states, message, shortest trace)."""
-    init = model.init
-    parent = {init: None}
-    q = deque([init])
-    n = 0
-    first_split = None
+    def pack(self, s):
+        ids = []
+        for v in s:
+            k = self.ids.get(v)
+            if k is None:
+                k = self.ids[v] = len(self.voters)
+                self.voters.append(v)
+            ids.append(k)
+        if self.sort:
+            for g in self.m.classes:
+                for i, k in zip(g, sorted(ids[i] for i in g)):
+                    ids[i] = k
+        out = 0
+        for k in ids:
+            out = out << self.BITS | k
+        return out
 
-    def replay(s):
-        """The path to s, walked again from the start without sorting interchangeable nodes, so that the
-        names in the trace stay fixed. Returns (labels, the state reached)."""
-        path = [s]
-        while parent[path[-1]] is not None:
-            path.append(parent[path[-1]])
-        path.reverse()
-        cur, labels = init, []
-        for want in path[1:]:
-            lab, cur = next((lab, t) for lab, _, t in model.succ(cur) if model.canon(t) == want)
-            labels.append(lab)
+    def state(self, k):
+        x, out = self.order[k], []
+        for _ in range(self.m.N):
+            out.append(self.voters[x & (1 << self.BITS) - 1])
+            x >>= self.BITS
+        return tuple(out[::-1])
+
+    def add(self, s, parent):
+        """(number, new)."""
+        x = self.pack(s)
+        k = self.index.get(x)
+        if k is not None:
+            return k, False
+        k = self.index[x] = len(self.order)
+        self.order.append(x)
+        self.parent.append(parent)
+        if CAP and k > CAP:
+            raise Capped(k)
+        return k, True
+
+    def trace(self, k, phase=lambda k: "all"):
+        """The path to state k, walked again without sorting, so that names stay fixed. (labels, state)."""
+        path = [k]
+        while self.parent[path[-1]] >= 0:
+            path.append(self.parent[path[-1]])
+        cur, labels = self.m.init, []
+        for at, want in zip(path[:0:-1], path[-2::-1]):
+            label, cur = next((a, t) for a, _, t in self.m.succ(cur, phase(at)) if self.pack(t) == self.order[want])
+            labels.append(label)
         return labels, cur
 
-    while q:
-        s = q.popleft()
-        n += 1
-        if STATE_CAP and n > STATE_CAP:
-            raise Capped(n)
-        msg = model.inv(s)
-        if msg:
-            labels, real = replay(s)
-            return n, model.inv(real), labels
-        if model.bad is not None and model.split(s):
-            if first_split is None:
-                first_split = s
-            continue        # a split by a dishonest voter was checked above. Nothing after it matters.
-        for lab, _, t in model.succ(s):
-            t = model.canon(t)
-            if t not in parent:
-                parent[t] = s
-                q.append(t)
-    if post == "split-reachable":
-        if first_split is None:
-            return n, "NO-SPLIT: the dishonest voter never split a version", []
-        labels, real = replay(first_split)
-        return n, f"FOUND: {model.split(real)[7:]}. Proof of fault: {model.proof(real)}", labels
-    return n, None, None
 
-
-def bfs_live(model, literal=False):
-    """Safety on every state, then the liveness property. See the module text."""
-    init = model.init
-    ids = {init: 0}
-    order = [init]
-    parent = [None]
-    i = 0
-    while i < len(order):              # states reached without the reserved rounds
-        s = order[i]
-        msg = model.inv(s)
-        if msg:
-            return len(order), msg, trace_of(parent, i)
-        for lab, _, t in model.succ(s, "base"):
-            if t not in ids:
-                ids[t] = len(order)
-                order.append(t)
-                parent.append((i, lab))
-        i += 1
-        if STATE_CAP and len(order) > STATE_CAP:
-            raise Capped(len(order))
-    nbase = len(order)
-    src, dst, need = array("i"), array("i"), array("i")
-    i = 0
-    while i < len(order):              # what live nodes can do alone: the reserved rounds and learning
-        s = order[i]
-        if i >= nbase:
-            msg = model.inv(s)
+def bfs_safe(model):
+    sp = Space(model, True)
+    found, i = None, 0
+    while i < len(sp.order):
+        s = sp.state(i)
+        for _, _, t in model.succ(s):
+            k, new = sp.add(t, i)
+            if not new:
+                continue
+            msg = model.inv(t)
+            if msg and model.bad is None:
+                labels, real = sp.trace(k)
+                return len(sp.order), model.inv(real), labels
             if msg:
-                return len(order), msg, trace_of(parent, i)
-        for lab, mask, t in model.succ(s, "top"):
-            j = ids.get(t)
-            if j is None:
-                j = ids[t] = len(order)
-                order.append(t)
-                parent.append((i, lab))
-            if mask != NEVER:
+                if not model.proof(t):
+                    return len(sp.order), "NOT-FOUND: " + msg[7:] + ", and no signatures prove a fault", sp.trace(k)[0]
+                if found is None:
+                    labels, real = sp.trace(k)
+                    found = f"FOUND: {model.inv(real)[7:]}. Proof of fault: {model.proof(real)}", labels
+        i += 1
+    if model.bad is not None:
+        return (len(sp.order), *(found or ("NO-SPLIT: the dishonest voter never split a version", [])))
+    return len(sp.order), None, None
+
+
+def bfs_live(model):
+    """Safety on every state, then the liveness property. See the module text."""
+    sp = Space(model, False)
+    i, nbase = 0, None
+    src, dst, need = array("i"), array("i"), array("i")
+    while True:
+        if i == len(sp.order):
+            if nbase is not None:
+                break
+            nbase, i = i, 0
+        phase = "base" if nbase is None else "top"
+        for _, mask, t in model.succ(sp.state(i), phase):
+            k, new = sp.add(t, i)
+            if new:
+                msg = model.inv(t)
+                if msg:
+                    b = nbase if nbase is not None else 1 << 60
+                    # A base state is reached by base steps, every later one by a last run of top steps.
+                    return len(sp.order), msg, trace_live(sp, k, b)
+            if nbase is not None:
                 src.append(i)
-                dst.append(j)
+                dst.append(k)
                 need.append(mask)
         i += 1
-        if STATE_CAP and len(order) > STATE_CAP:
-            raise Capped(len(order))
-    total = len(order)
+    total = len(sp.order)
     start = array("i", bytes(4 * (total + 1)))
     for j in dst:
         start[j + 1] += 1
@@ -672,41 +681,70 @@ def bfs_live(model, literal=False):
         start[k + 1] += start[k]
     fill = array("i", start)
     rsrc, rneed = array("i", bytes(4 * len(src))), array("i", bytes(4 * len(src)))
-    for k in range(len(src)):
-        p = fill[dst[k]]
-        rsrc[p], rneed[p] = src[k], need[k]
-        fill[dst[k]] = p + 1
+    for k, j in enumerate(dst):
+        rsrc[fill[j]], rneed[fill[j]] = src[k], need[k]
+        fill[j] += 1
     del src, dst, need, fill
     worst = None
+    done = array("i", (model.done(sp.state(k)) for k in range(total)))
     for S in range(1, 1 << model.N):
         good = bytearray(total)
-        stack = [k for k in range(total) if model.done(order[k], S)]
+        stack = [k for k in range(total) if done[k] & S]
         for k in stack:
             good[k] = 1
         while stack:
             k = stack.pop()
             for p in range(start[k], start[k + 1]):
-                a = rsrc[p]
-                if not good[a] and rneed[p] & ~S == 0:
-                    good[a] = 1
-                    stack.append(a)
-        for k in range(nbase):
-            if not good[k] and (worst is None or k < worst[0]) and model.premise(order[k], S, literal):
+                if not good[rsrc[p]] and rneed[p] & ~S == 0:
+                    good[rsrc[p]] = 1
+                    stack.append(rsrc[p])
+        for k in range(nbase if worst is None else worst[0]):
+            if not good[k] and model.premise(sp.state(k), S):
                 worst = (k, S)
                 break
     if worst:
         k, S = worst
-        live = model.name(i for i in range(model.N) if S >> i & 1)
-        return total, f"STUCK: with only {live} alive, no continuation finishes the version", trace_of(parent, k)
+        return total, (f"STUCK: with only {model.name(i for i in range(model.N) if S >> i & 1)} alive, no continuation "
+                       f"finishes the version"), trace_live(sp, k, nbase)
     return total, None, None
 
 
-def trace_of(parent, k):
-    out = []
-    while parent[k] is not None:
-        k, lab = parent[k]
-        out.append(lab)
-    return out[::-1]
+def trace_live(sp, k, nbase):
+    path = [k]
+    while sp.parent[path[-1]] >= 0:
+        path.append(sp.parent[path[-1]])
+    labels = []
+    for at, want in zip(path[:0:-1], path[-2::-1]):
+        phase = "base" if want < nbase else "top"
+        labels.append(next(a for a, _, t in sp.m.succ(sp.state(at), phase) if sp.pack(t) == sp.order[want]))
+    return labels
+
+
+# =============================================================================
+# climb: how high can one hostile node push a round number? (sentence 2)
+# =============================================================================
+CLIMB_RULES = {"any-number": (2, "a voter refuses a number more than one above its own")}
+
+
+def climb(rule, voters=3, top=9, requests=6):
+    """Each voter keeps the highest number it promised. A hostile node may send `requests` requests with any number up
+    to `top`, the last one there is. LOCKED: no majority is left that could promise a higher number to an honest
+    proposer. Under the sentence every request raises one voter by at most one."""
+    first = (0,) * voters
+    seen, todo = {first: ()}, [first]
+    for s in todo:
+        free = sum(n < top for n in s)
+        if 2 * free <= voters:
+            return len(seen), f"LOCKED: the voters are at {s}, and {top} is the last number", list(seen[s])
+        if len(seen[s]) == requests:
+            continue
+        for q in range(voters):
+            for n in range(s[q] + 1, (s[q] + 1 if rule else top) + 1):
+                t = tuple(sorted(s[:q] + (n,) + s[q + 1:]))
+                if t not in seen:
+                    seen[t] = seen[s] + (f"a voter at {s[q]} promises number {n}",)
+                    todo.append(t)
+    return len(seen), None, None
 
 
 # =============================================================================
@@ -722,8 +760,18 @@ def trace_of(parent, k):
 # the new list, or accepted another list.
 R_LISTS = {1: "ABC", 2: "BCDE"}
 R_MIN_MAJ = {1: ("AB", "AC", "BC"), 2: ("BCD", "BCE", "BDE", "CDE")}      # literal
-RECORD_MUT = ("mix-rounds", "mix-hashes", "other-list", "count-non-voter", "half-counts", "no-carried",
-              "no-new-accept", "old-minority", "new-minority", "accept-other-list")
+RECORD_MUT = {
+    "mix-rounds": (8, "the votes are of one round"),
+    "mix-hashes": (8, "the votes are of one hash"),
+    "other-list": (8, "the votes are of one list version"),
+    "count-non-voter": (8, "only voters of that list count"),
+    "half-counts": (8, "a majority is more than half"),
+    "no-carried": (1, "the signature of a list vote covers what it carries"),
+    "no-new-accept": (9, "the change carries acceptances"),
+    "old-minority": (9, "a majority of the current list signed"),
+    "new-minority": (9, "the acceptances are from a majority"),
+    "accept-other-list": (9, "an acceptance names the list"),
+}
 
 
 def record_accept(L, votes, m):
@@ -797,55 +845,45 @@ def record_check(m):
 # =============================================================================
 # registry
 # =============================================================================
-
-# name -> (group, keyword arguments of Rounds, mutations run on it)
 SCENARIOS = {}
 
 
 def scenario(name, group, muts=(), **kw):
+    """muts are rule names, each dropped alone. want is the tag a run must end with, when it is not a pass."""
     SCENARIOS[name] = (group, kw, muts)
 
 
 def runs():
     """(group, scenario, rules, kind, thunk). kind: intended, mutation, or expect:<TAG>."""
-    R = []
+    out = []
     for name, (group, kw, muts) in SCENARIOS.items():
         kw = dict(kw)
-        kind = kw.pop("kind", "safe")
-        literal = kw.pop("literal", False)
-        want = kw.pop("want", None)
-        base_m = kw.pop("m", "intended")
+        search = bfs_live if kw.pop("live", False) else bfs_safe
+        want, drop = kw.pop("want", ""), kw.pop("drop", ())
 
-        def thunk(m, kw=kw, kind=kind, literal=literal):
-            model = Rounds(m=m, **kw)
-            if kind == "live":
-                return bfs_live(model, literal)
-            return bfs_safe(model, "split-reachable" if kind == "bad" else None)
-        R.append((group, name, base_m, "intended" if want is None else f"expect:{want}",
-                  lambda thunk=thunk, base_m=base_m: thunk(base_m)))
-        for m in muts:
-            R.append((group, name, m, "mutation", lambda thunk=thunk, m=m: thunk(m)))
+        def thunk(d, kw=kw, search=search):
+            return search(Rounds(drop=d, **kw))
+        out.append((group, name, "intended" if not drop else drop[0] if len(drop) == 1 else "as written",
+                    f"expect:{want}" if want or drop else "intended", lambda thunk=thunk, drop=drop: thunk(drop)))
+        out += [(group, name, m, "mutation", lambda thunk=thunk, m=m: thunk((m,))) for m in muts]
     for name, (kw, live, muts) in removal.SCENARIOS.items():
-        for m in ("intended",) + muts:
-            R.append(("removal", name, m, "intended" if m == "intended" else "mutation", lambda kw=kw, live=live, m=m:
-                      removal.check(removal.Removal(m=m, **kw), STATE_CAP, Capped, live)))
-    R.append(("record", "finished records, every signer subset", "intended", "intended", lambda: record_check("intended")))
-    for m in RECORD_MUT:
-        R.append(("record", "finished records, every signer subset", m, "mutation", lambda m=m: record_check(m)))
-    return R
+        search = bfs_live if live else bfs_safe
+        for m in (None,) + muts:
+            out.append(("removal", name, m or "intended", "mutation" if m else "intended", lambda kw=kw, search=search,
+                        m=m: search(removal.Removal(drop=(m,) if m else (), **kw))))
+    out.append(("climb", "3 voters, numbers to 9, 6 requests", "intended", "intended", lambda: climb(True)))
+    out.append(("climb", "3 voters, numbers to 9, 6 requests", "any-number", "mutation", lambda: climb(False)))
+    case = "finished records, every signer subset"
+    out.append(("record", case, "intended", "intended", lambda: record_check("intended")))
+    out += [("record", case, m, "mutation", lambda m=m: record_check(m)) for m in RECORD_MUT]
+    return out
 
 
 def main():
     only = [a for a in sys.argv[1:] if not a.startswith("-")]
-    t0 = time.time()
-    ok = True
-    caught = {}
-    times = {}
-    finds = []
+    t0, ok, caught, times = time.time(), True, {}, {}
     for group, case, rules, kind, run in runs():
-        if only and group not in only:
-            continue
-        if FILTER and FILTER not in f"{case} {rules}":
+        if only and group not in only or FILTER and FILTER not in f"{case} {rules}":
             continue
         t = time.time()
         try:
@@ -855,125 +893,120 @@ def main():
             ok = False
         dt = time.time() - t
         times[group] = times.get(group, 0) + dt
-        status = "pass" if msg is None else "ends on"
         note = ""
         if kind == "intended" and msg:
-            ok = False
-            note = "   <-- INTENDED RULE FAILS"
+            ok, note = False, "   <-- INTENDED RULE FAILS"
         if kind == "mutation":
-            caught.setdefault((group, rules), []).append((case, tag(msg)))
-        if kind.startswith("expect:"):
-            want = kind[7:]
-            finds.append((group, case, rules, f"{tag(msg) or 'passes'} (expected {want or 'passes'})"))
-            if tag(msg) != want:
-                ok = False
-                note = f"   <-- EXPECTED {want or 'pass'}"
+            caught.setdefault((group, rules), []).append(tag(msg))
+        if kind.startswith("expect:") and tag(msg) != kind[7:]:
+            ok, note = False, f"   <-- EXPECTED {kind[7:]}"
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
-        steps = f" in {len(trace)} steps" if trace else ""
-        print(f"{group:7} {case[:46]:46} {rules:26} states={n:8} {dt:6.1f}s peak={rss:4.1f}GB "
-              f"{status}{' ' + tag(msg) if msg else ''}{steps}{note}", flush=True)
-        if msg and (VERBOSE or kind == "intended" or kind.startswith("expect:")):
+        print(f"{group:8} {case[:48]:48} {rules:24} states={n:8} {dt:6.1f}s peak={rss:4.1f}GB "
+              f"{'ends on ' + tag(msg) if msg else 'pass'}{f' in {len(trace)} steps' if trace else ''}{note}", flush=True)
+        if msg and (VERBOSE or kind != "mutation"):
             print(f"      {msg}")
             for a in trace:
                 print(f"        {a}")
-    print("\nMutation table (a mutation is caught if any scenario's check fails on it)")
-    print(f"{'group':7} {'mutation':26} {'caught by':32} {'scenarios caught'}")
+    print("\nMutations. One is caught if the check fails in any scenario of its group.")
     survived = []
-    for (group, mut), res in caught.items():
-        tags = sorted({t for _, t in res if t})
-        hit = sum(1 for _, t in res if t)
-        if not tags or tags == ["CAPPED"]:
-            survived.append((group, mut))
-        print(f"{group:7} {mut:26} {', '.join(tags) or 'NOTHING -- SURVIVED':32} {hit}/{len(res)}")
-    if finds:
-        print("\nFindings (gated on the expected result)")
-        for group, case, rules, res in finds:
-            print(f"{group:7} {case[:46]:46} {rules:26} {res}")
+    for (group, m), tags in caught.items():
+        hit = [t for t in tags if t and t != "CAPPED"]
+        if not hit:
+            survived.append(f"{group}/{m}")
+        table = {"removal": removal.RULES, "record": RECORD_MUT, "climb": CLIMB_RULES}.get(group, RULES)
+        rule = table.get(m)
+        print(f"{group:8} {m:24} {', '.join(sorted(set(hit))) or 'SURVIVED':28} {len(hit)}/{len(tags)}  "
+              + (f"sentence {rule[0]}, {rule[1]}" if rule else ""))
+    if not only and not FILTER:
+        for rules, group in ((RULES, "rounds"), (removal.RULES, "removal")):
+            dropped = {m for g, m in caught if (g == "removal") == (group == "removal")}
+            unused = sorted(rules.keys() - dropped)
+            if unused:
+                ok = False
+                print(f"!!! NEVER DROPPED in {group}: {', '.join(unused)}")
     print("\nRun time per group: " + ", ".join(f"{k} {v:.1f}s" for k, v in times.items()))
-    nm = len(caught)
-    print(f"Mutations: {nm - len(survived)} of {nm} caught.")
+    print(f"Mutations: {len(caught) - len(survived)} of {len(caught)} caught.")
     if survived:
         ok = False
-        print("!!! MUTATIONS SURVIVED: " + ", ".join(f"{a}/{b}" for a, b in survived))
+        print("!!! MUTATIONS SURVIVED: " + ", ".join(survived))
     print(f"\n{'PASS' if ok else 'FAIL'}   runtime {time.time() - t0:.1f}s")
     sys.exit(0 if ok else 1)
 
 
 # ---- scenarios -----------------------------------------------------------------------------------
-# K is the number of rounds of R under each list, KL the number of rounds of each change of the list.
-# In a live run the highest of each is the reserved round.
-ROUND_MUT = ("vote-below-promise", "round-free", "round-two-values", "forgot-vote", "forgot-promise")
-ABCD = dict(nodes="ABCD", base="ABC", cands={2: ("BCD",)})
+# K is the number of rounds of R under each list, KL the number of rounds of each change of the list. In a live run the
+# highest of each is the reserved round. fin=False leaves out finished versions, so every carried vote travels whole.
+ABC = dict(nodes="ABC", base="ABC")
+SAME = dict(nodes="ABC", base="ABC", cands={2: ("ABC",)})       # a change that keeps the voters, as for a new key
+SMALL = dict(nodes="ABC", base="AB", cands={2: ("BC",)})
+SHIFT = dict(nodes="ABCD", base="ABC", cands={2: ("BCD",)})
+SWAP = dict(nodes="ABCD", base="ABC", cands={2: ("ABD",)})
+TWO_NEW = dict(nodes="ABCDE", base="ABC", cands={2: ("ADE",)})
 RIVAL = dict(nodes="ABCD", base="ABC", cands={2: ("BCD", "ABD")})
 
-scenario("3 voters, 1 version, rounds 1-4", "rounds", ROUND_MUT + ("mixed-rounds-decide",),
-         nodes="ABC", base="ABC", V=1, K=4)
-scenario("3 voters, 2 versions, rounds 1-3", "rounds", ROUND_MUT, nodes="ABC", base="ABC", V=2, K=3)
-scenario("4 voters, 1 version, rounds 1-3", "rounds", ROUND_MUT, nodes="ABCD", base="ABCD", V=1, K=3)
-scenario("5 voters, 1 version, rounds 1-3", "rounds", ROUND_MUT, nodes="ABCDE", base="ABCDE", V=1, K=3)
-scenario("1 voter, 2 versions, rounds 1-2", "rounds", (), nodes="A", base="A", V=2, K=2)
+# What the text at 92c80b90 let a literal reader do, all at once. It carried every vote and named nothing.
+OLD = ("vote-no-promise", "two-in-a-round", "proposer-exempt", "torn-promise", "torn-vote", "torn-carry", "move-again",
+       "sole-voter-skips", "restart-rounds")
+scenario("the old text, ABC", "literal", V=1, K=2, fin=False, drop=OLD, want="SPLIT", **ABC)
+scenario("the old text, ABC to BCD", "literal", V=1, K=1, fin=False, drop=OLD, want="SPLIT", **SHIFT)
+scenario("the old text, ABC to D", "literal", V=1, K=1, fin=False, drop=OLD, want="SPLIT", nodes="ABCD", base="ABC",
+         cands={2: ("D",)})
 
-scenario("ABC to BCD, R rounds 2 and 2", "change",
-         ("no-freeze", "no-carry", "adopt-lowest", "report-own-only", "round-before-list", "act-on-minority-change"),
-         V=1, K=2, KL=1, **ABCD)
-scenario("ABC to BCD, finished versions tracked", "change", ("carry-open-only",),
-         V=1, K={1: 2, 2: 1}, KL=1, fin=True, **ABCD)
-scenario("ABC to BCD, 2 versions", "change", ("no-freeze", "no-carry", "adopt-lowest", "carry-open-only"),
-         V=2, K=1, KL=1, **ABCD)
-scenario("ABC to ABCD", "change", ("no-carry",), nodes="ABCD", base="ABC", cands={2: ("ABCD",)},
-         V=1, K={1: 2, 2: 1}, KL=1)
-scenario("ABCD to ABC", "change", ("no-carry",), nodes="ABCD", base="ABCD", cands={2: ("ABC",)},
-         V=1, K={1: 2, 2: 1}, KL=1)
-scenario("A to ABC", "change", ("no-carry",), nodes="ABC", base="A", cands={2: ("ABC",)}, V=1, K=2, KL=1)
-scenario("ABC to D", "change", ("no-carry",), nodes="ABCD", base="ABC", cands={2: ("D",)}, V=1, K=2, KL=1)
+scenario("3 voters, 1 version, rounds 1-3", "rounds", (
+    "promise-in-memory", "vote-in-memory", "torn-promise", "torn-vote", "sign-below-promise", "minority-promises",
+    "free-choice", "take-lowest", "proposer-exempt", "two-in-a-round", "vote-no-promise"),
+    V=1, K=3, **ABC)
+scenario("3 voters, 1 version, rounds 1-4", "rounds", ("mixed-rounds",), V=1, K=4, fin=False, **ABC)
+scenario("3 voters, 2 versions, rounds 1-2", "rounds", ("free-choice",), V=2, K=2, **ABC)
+scenario("4 voters, 1 version, rounds 1-2", "rounds", V=1, K=2, nodes="ABCD", base="ABCD")
+scenario("5 voters, 1 version, rounds 1-2", "rounds", V=1, K=2, nodes="ABCDE", base="ABCDE")
+scenario("1 voter, 2 versions, rounds 1-2", "rounds", V=2, K=2, nodes="A", base="A")
 
-scenario("ABC to BCD or ABD, change rounds 1-2", "rival",
-         ("list-round-free", "list-vote-below-promise", "list-two-values", "no-freeze", "no-carry"),
-         V=1, K=1, KL=2, **RIVAL)
-scenario("ABC to BCD or ABD, R rounds 2 and 1", "rival", (), V=1, K={1: 2, 2: 1}, KL=2, **RIVAL)
+scenario("ABC to BCD, 1 version", "change", (
+    "restart-rounds", "torn-carry", "show-own-only", "no-freeze", "carry-nothing", "no-names", "names-not-held",
+    "minority-change", "move-again"), V=1, K=1, **SHIFT)
+scenario("ABC to ABC, 1 version", "change", ("round-before-list",), V=1, K={1: (2,), 2: 2}, fin=False, **SAME)
+scenario("ABC to BCD, own vote replaced", "change", V=1, K=1, drop=("replace-own",), **SHIFT)
+scenario("ABC to ABC, own vote replaced", "change", V=1, K={1: (2,), 2: 2}, fin=False,
+         drop=("replace-own",), **SAME)
+scenario("AB to BC, 1 version, rounds 1-2", "change", V=1, K=2, **SMALL)
+scenario("AB to BC, 2 versions", "change", ("no-names", "carry-nothing"), V=2, K=1, **SMALL)
+scenario("ABC to D", "change", ("sole-voter-skips", "take-lower"), V=1, K={1: 2, 2: 1}, nodes="ABCD", base="ABC",
+         cands={2: ("D",)})
+scenario("A to ABC", "change", ("sole-voter-skips",), V=1, K=2, nodes="ABC", base="A", cands={2: ("ABC",)})
 
-scenario("ABC to BCD to E", "chain", ("carry-own-only", "no-carry", "no-freeze"),
-         nodes="ABCDE", base="ABC", cands={2: ("BCD",), 3: ("E",)}, V=1, K=1, KL=1)
-scenario("ABC to BCD to CDE", "chain", (), nodes="ABCDE", base="ABC", cands={2: ("BCD",), 3: ("CDE",)},
-         V=1, K=1, KL=1)
+scenario("ABC to BCD or ABD, change rounds 1-2", "rival", ("list-free-choice", "list-below-promise"), V=1, K=1, KL=2,
+         fin=False, **RIVAL)
 
-scenario("ABC to BC to BCD, one voter at a time", "chain", ("no-carry",), nodes="ABCD", base="ABC",
-         cands={2: ("BC",), 3: ("BCD",)}, V=1, K=1, KL=1)
+scenario("A to B to C", "chain", ("carry-own", "carry-nothing"), V=2, K=1, nodes="ABC", base="A",
+         cands={2: ("B",), 3: ("C",)})
+scenario("AB to B to BC", "chain", V=1, K=1, nodes="ABC", base="AB", cands={2: ("B",), 3: ("BC",)})
+scenario("AB to BC to CD", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="AB", cands={2: ("BC",), 3: ("CD",)})
+scenario("ABC to BCD to D", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="ABC", cands={2: ("BCD",), 3: ("D",)})
 
-scenario("live: 3 voters, 1 version", "live", ("one-vote-per-version",),
-         kind="live", nodes="ABC", base="ABC", V=1, K=3, fin=True)
-scenario("live: 3 voters, 2 versions", "live", ("below-not-carried",), kind="live", nodes="ABC", base="ABC", V=2, K=2)
-scenario("live: 5 voters, 1 version", "live", (), kind="live", nodes="ABCDE", base="ABCDE", V=1, K=2, fin=True)
-scenario("live: ABC to BCD", "live", ("no-revote-list", "hash-without-change"), kind="live", V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
-# ABC to BCD with 2 versions passed 24 GB and was stopped. AB to BC below has the 2 versions with a change.
-scenario("live: ABC to BCD or ABD", "live", ("list-no-rounds",), kind="live", V=1, K=1, KL=3, fin=True,
-         **RIVAL)
-scenario("live: AB to BC, both lists half decided", "live", ("hash-without-change",), kind="live", nodes="ABC",
-         base="AB", cands={2: ("BC",)}, V=1, K=2, KL=2, fin=True)
-scenario("live: A to ABC, both lists half decided", "live", (), kind="live", nodes="ABC", base="A",
-         cands={2: ("ABC",)}, V=1, K=2, KL=2, fin=True)
-scenario("live: AB to BC, 2 versions", "live", ("below-not-carried",), kind="live", nodes="ABC", base="AB",
-         cands={2: ("BC",)}, V=2, K=2, KL=1)
-scenario("live: AB to BC to C, two changes", "live", (), kind="live", nodes="ABC", base="AB",
-         cands={2: ("BC",), 3: ("C",)}, V=1, K=2, KL=2, fin=True)
-scenario("live: ABC to BCD, premise as first written", "live", (), kind="live", literal=True, want="STUCK",
-         V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
+scenario("3 voters, 1 version", "live", ("refuse-second",), live=True, V=1, K=2, **ABC)
+scenario("3 voters, 2 versions", "live", ("below-missing",), live=True, V=2, K=2, **ABC)
+scenario("AB to BC, 1 version", "live", ("hash-only", "list-refuse-second"), live=True, V=1, K=2, KL=2, **SMALL)
+scenario("AB to BC, 2 versions", "live", ("below-missing",), live=True, V=2, K={1: 2, 2: 1}, KL=2, **SMALL)
+scenario("ABC to ABD, any one machine lost", "live", live=True, V=1, K={1: 2, 2: 1}, KL=2, premise="one-lost", **SWAP)
+scenario("ABC to BCD, majorities stay", "live", live=True, V=1, K={1: 2, 2: 1}, KL=2, **SHIFT)
+scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds",), live=True, V=1, K=1, KL=2, **RIVAL)
+scenario("ABC to BCD, old voters leave early", "live", live=True, V=1, K=1, KL=2, premise="old-may-leave",
+         want="STUCK", **SHIFT)
+scenario("ABC to ADE, D and E vanish", "live", live=True, V=1, K=1, KL=2, accept=True, premise="new-lost", lost="DE",
+         can=("answer",), want="STUCK", **TWO_NEW)
+scenario("ABC to ADE, D and E never answered", "live", ("no-acceptance",), live=True, V=1, K=1, KL=2, accept=True,
+         premise="new-lost", lost="DE", **TWO_NEW)
 
-# A proposal is the proposer's own vote in every bad run. Round 2 belongs to the dishonest voter C.
-BAD = dict(kind="bad", nodes="ABC", base="ABC", V=1, K=3, bad="C", bad_rounds=(2,))
-scenario("C signs twice in a round, nothing else", "bad", (), want="FOUND",
-         bad_can=("double",), signed_promises=False, **BAD)
-scenario("C hides or signs late, promises not signed", "bad", (), want="NOT-FOUND", signed_promises=False,
-         bad_can=("hide", "late"), **BAD)
-scenario("C proposes against the promises, not checked", "bad", (), want="NOT-FOUND",
-         bad_can=(), signed_promises=False, checked_proposals=False, **BAD)
-scenario("C signs twice, late, hides; promises signed", "bad", (), want="FOUND", **BAD)
-scenario("C also invents a vote; promises signed", "bad", (), want="NOT-FOUND",
-         bad_can=("double", "hide", "late", "invent"), **BAD)
-scenario("B hides votes across ABC to BCD", "bad", (), want="FOUND", kind="bad", V=1, K=1, KL=1, bad="B",
-         bad_rounds=(), **ABCD)
-scenario("live: C dishonest, A and B finish", "bad", (), kind="live", safety=False, nodes="ABC", base="ABC",
-         V=1, K=3, bad="C", bad_rounds=(2,), bad_can=("double", "hide", "late", "invent"), fin=True)
+# One dishonest voter. Every voter checks the promises behind a proposal.
+scenario("C signs or proposes twice in a round", "bad", V=1, K=2, bad="C", can=("double",), want="FOUND", **ABC)
+scenario("C also signs late and hides", "bad", V=1, K=2, bad="C", can=("double", "late", "hide"), want="FOUND", **ABC)
+scenario("C shows a vote it invented", "bad", V=1, K=2, bad="C", can=("invent",), want="NOT-FOUND", **ABC)
+scenario("B hides votes across ABC to BCD", "bad", V=1, K=1, bad="B", can=("hide",), want="FOUND", **SHIFT)
+scenario("live: C dishonest, A and B finish", "bad", live=True, safety=False, V=1, K=2, bad="C",
+         can=("double", "late", "hide", "invent"), **ABC)
+scenario("live: A names a version that is not there", "bad", live=True, safety=False, V=1, K=1, KL=2, bad="A",
+         can=("false-name",), **SHIFT)
 
 if __name__ == "__main__":
     main()

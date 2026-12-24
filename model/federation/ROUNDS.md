@@ -4,299 +4,280 @@ This file states one protocol for strict records and the model runs that back it
 [rounds.py](rounds.py) and [removal.py](removal.py). Run both with
 `python3 model/federation/rounds.py [-v] [--filter=TEXT] [group ...]`.
 
-The core is single-value Paxos for each version of each record, with the node list changed by a decision of the old
-list that carries the old voters' state (a known design, not a result of these runs). It was adapted to signed votes,
-one line of versions per record, one node list per owner, no fixed leader, and voters that may be away for days.
+The core is Paxos for each version of each record. The node list is changed by a decision of the old list that carries
+the old voters' state (a known design, not a result of these runs).
+
+**The text at 92c80b90 was not safe to build from.** The model passed because it kept rules that the sentences did not
+state. This model does what a literal reader does. Each part of a sentence is a named rule that a run can drop, every
+message is kept forever and may arrive late or twice, and a voter may be caught between reading and writing. The old
+text splits a version in 8 steps in this model (group `literal`).
 
 ## The protocol
 
-1. A vote is a voter's signature over the text `myko/vote/2`, the owner, the record (root, type, subject), the
-   record version, the list version, the round, and the hash of the proposed change.
-2. A round is a number and its proposer's node id, ordered by number and then id, so two proposers never share a
-   round, and a proposer signs one change per version in its round.
-3. Before it answers, a voter writes to disk, for each record, the highest round it has promised and its latest vote,
-   together with the whole change that vote names and the finished record of the version below it.
-4. A promise is a voter's signed answer that it will sign nothing for that record in a lower round, and it shows the
-   voter's newest finished record and its latest vote with everything kept beside it, because a hash alone cannot be
-   proposed again.
-5. Any voter of the current list may propose once a majority of that list, itself included, has promised its round,
-   and it must propose the change of the highest vote shown (by version, then list version, then round), or a change
-   of its own at the next version when no vote is shown above the newest finished version.
-6. The proposal is the proposer's own vote with the change, the finished record below it and the promises, and a voter
-   signs it when the promises bear out sentence 5, the round is not below its own promise, the version is not below
-   its latest vote or already finished, and the change is valid judged only by itself and the finished version below,
-   never by something that one voter knows and another may not.
-7. A version is decided when a majority of one list's voters signed the same version, list version, round and hash,
-   and the finished record carries exactly those votes, so a node that holds that list checks it alone.
-8. A promise covers the record and not one version, so after a decision the same proposer proposes the next version in
-   the same round without asking again.
-9. The node list is itself a strict record whose version is the list version, so its change is decided by the current
-   list's voters under these same rules, at most one of two rival changes is decided, and a proposed change also
-   carries acceptances signed by a majority of the new list's voters.
-10. A vote for a change of the list carries the voter's latest vote on every other strict record of the owner and the
-    last receipt it signed for each chain, and from then on that voter signs nothing under the old list except higher
-    rounds of the change of the list.
-11. A node acts under a new list only when it holds the finished change that made it, and for every record the highest
-    vote carried in that change then replaces its own latest vote, even when none is carried, while the carried
-    receipts bind it like its own.
-12. With one voter, its own promise and vote are the majority, so a decision costs one signature and no message.
-13. The removal of a key is a strict record with one version, decided by these rounds, whose change names the new key
-    and the last accepted entry of each branch, called the cut, and those entries travel with the change.
-14. A promise for a removal also shows the voter's receipts for that key, from that promise or a vote, own or taken
-    over, the voter signs no more receipts for that key, and a proposer free to choose takes a cut that covers every
-    receipt shown.
-15. Where a promise for a removal shows a receipt signed under the current list, votes shown from older lists do not
-    count.
+1. **Vote.** A vote is a voter's signature over the text `myko/vote/2`, the owner, the record (root, type, subject),
+   the record version, the list version, the round, the hash of the change and, for a change of the list, what sentence
+   10 makes it carry. The hash leaves the acceptances of sentence 9 out.
+2. **Round.** A round is a number and the node id of the one proposer that may use it, ordered by number and then id.
+   Numbers start again at 1 under each list version, and a voter refuses to promise a number more than one above the
+   number of its own round for that record.
+3. **Disk.** For each record a voter keeps on disk its own round, which is the highest it promised or signed in under
+   the current list, its newest finished version, and its kept vote, which is the last vote it signed or took over,
+   with the whole change that vote names and the finished version below it.
+4. **One step at a time.** A voter reads, checks and writes each promise, vote, receipt and move to a new list in one
+   transaction for the whole owner, and sends only what is already on disk.
+5. **Promise.** A promise is a voter's signed answer, for one record, one list version and one round above its own, that
+   it will sign nothing for that record under that list version in a lower round. It shows the voter's newest finished
+   version and its kept vote, both whole.
+6. **Proposal.** With promises for its round from a majority of the current list's voters, itself included, a voter may
+   propose the version after the newest finished one shown. The change must be the one named by the highest vote shown
+   for that version, by list version and then round, and is free only when no vote for it is shown. The same promises
+   serve for later versions in that round. A sole voter is no exception.
+7. **Signing.** A voter signs a proposal when the promises that travel with it bear out sentence 6, the round is not
+   below its own, it has signed no other change for that version in that round, it does not hold that version finished,
+   and the change is valid judged only by itself and the finished version below, never by something that one voter knows
+   and another may not. The proposer is bound by all of this and signs first.
+8. **Decision.** A version is decided when a majority of one list's voters signed the same version, list version, round
+   and hash, and the finished version carries those votes.
+9. **Change of the list.** The node list is a strict record whose version is the list version, so the current list's
+   voters decide its change under these same sentences. They sign it only when it carries acceptances signed by a
+   majority of the new list's voters.
+10. **What that vote carries.** A vote for a change of the list carries, for the owner's other records, each kept vote
+    whole, own or taken over, whose version the voter does not hold finished, the hash of a table that names the newest
+    finished version of every record it holds, and the receipts that bind it. From then on the voter signs nothing
+    under the old list but the change of the list in higher rounds.
+11. **Move.** A node acts only under the newest list it holds. A voter of the next list moves to it once, when it holds
+    the finished change and every finished version that its tables name, or a later one, and for each record it then
+    takes over the highest vote carried if that is higher than its own.
+12. **Receipts.** A voter signs receipts for one branch of a fork only, and carried receipts bind it like its own. A
+    branch stands when a majority of one list's voters signed receipts for it under that list version. Receipts under
+    two list versions are never added together.
+13. **Removal of a key.** It is a strict record with one version, whose change names the new key and the last accepted
+    entry of each branch, called the cut, and those entries travel with the change. A promise for it also shows the
+    receipts that bind the voter for that key, each with its list version.
+14. **Receipts and the cut.** From its first promise for a removal, or its first vote for one, own or taken over, a
+    voter signs no more receipts for that key. A proposer that is free to choose takes a cut that covers every receipt
+    shown.
+15. **Old votes.** A vote for a removal does not count in sentence 6 when a receipt shown was signed under a list
+    version newer than that vote's.
 
 What follows from them:
 
-- **Half decided records at a change.** A version that may have been decided under the old list is named by a carried
-  vote, because the two majorities share a voter. The new list finishes it with the same change. A version that no
-  carried vote names was not decided and is free.
-- **Two rival changes.** They are two values for one version of the list. A voter that signed the losing one signs
-  the winning one in a higher round.
-- **Two changes in a row.** A vote taken over at the first change is the voter's latest vote, so the second change
-  carries it on.
-- **Competing proposers.** They can keep raising the round and delay each other without end. The runs show that a
-  decision stays possible, not that every schedule reaches one. A proposer that is refused waits a random time.
-- **A record finished in two rounds.** Both finished records name the same change, and either one serves.
-- **A claim and a result for one job.** The next claim and the acceptance of a result are two values for the same next
-  version of one record, so at most one is decided. The extra promise "no later generation after a result" is then not
-  needed (inferred, not run).
+- **One voter.** Its own promise and vote are a majority, so a decision needs no message. Sentence 6 still binds it. A
+  sole voter that skips it overwrites a version decided before a change from three voters to one
+  (`sole-voter-skips`, SPLIT in 8 steps).
+- **Half decided versions at a change.** Two majorities of the old list share a voter, so a version that may have been
+  decided is carried whole or named in a table. The new list finishes a carried one with the same change. A new voter
+  that holds the named ones never votes on them again. What is neither carried nor named was not decided.
+- **Two changes in a row.** A voter moves only when it holds everything named, so its own table names it again. A vote
+  it took over is its kept vote, so it carries that on. The newest change alone is enough for a voter that was on none
+  of the lists between.
+- **Two rival changes** are two values for one version of the list. A voter that signed one may sign the other in a
+  higher round.
+- **Competing proposers** can delay each other without end. The runs show that a decision stays possible, not that
+  every schedule reaches one. A proposer that is refused waits a random time.
+- **The proposer goes offline.** Any other voter takes the next round. No voter is bound to one proposer.
+- **A claim and a result for one job** are two values for the next version of one record, so at most one is decided.
+
+## What was wrong in the text at 92c80b90
+
+Every row is a run that fails when only that correction is left out. Group and rule name it in the tables below.
+
+| fault | correction | the run without it |
+| --- | --- | --- |
+| 1. A vote in an old round hides a later one | Signing in a round raises the voter's own round (7) | `vote-no-promise`, SPLIT 11 |
+| 2. A change that arrives again erases a vote | A voter moves once to each list version (11) | `move-again`, SPLIT 12 |
+| 3. Two changes signed in one round | One change for each version in a round (7) | `two-in-a-round`, SPLIT 6 |
+| 4. The proposer signs below its own promise | The proposer is bound by sentence 7 | `proposer-exempt`, SPLIT 8 |
+| 5. A vote between reading and signing a change | One transaction (4) | `torn-carry`, SPLIT 13 |
+| 6. Receipts taken over are not carried on | "The receipts that bind it" (10) | `carry-own-receipts`, BOTH-STAND 7 |
+| 7. Receipts under two lists are added | Never added (12) | `receipts-add`, BOTH-STAND, see the table |
+| 8. A sole voter skips the check | No exception (6) | `sole-voter-skips`, SPLIT 8 |
+| 9. A round number that nobody can pass | At most one above the voter's own (2) | `any-number`, LOCKED 2 |
+
+For fault 1 one correction is enough. The kept vote can stay "the last one", because no later vote can be lower.
+
+The literal model shows five more:
+
+| fault | correction | the run without it |
+| --- | --- | --- |
+| 10. A vote signed between reading the kept vote and sending the promise | One transaction (4) | `torn-promise`, SPLIT 9 |
+| 11. A promise given between checking a proposal and signing it | One transaction (4) | `torn-vote`, SPLIT 9 |
+| 12. A promise from the old list counted under the new one, because the numbers start again | A promise names its list version (5) | `restart-rounds`, SPLIT 10 |
+| 13. "A receipt signed under the current list" misses one from the list between, across two changes | Newer than the vote (15) | `only-current-list`, MAJORITY-LOST 15 |
+| 14. A receipt signed between reading the receipts and sending the promise for a removal | One transaction (4) | `torn-receipts`, MAJORITY-LOST 7 |
+
+"Even when none is carried" is gone. A run where the carried vote replaces the voter's own, and one where the voter
+keeps the higher of the two, both pass (`replace-own` is the first). The text now has the second, which never drops a
+vote.
+
+## A round number that nobody can pass
+
+| way | what is wrong with it |
+| --- | --- |
+| A number one above the highest shown by signed promises | One dishonest voter signs a promise for any number itself. Only promises of a majority would prove anything, and they add bytes to every request |
+| Numbers without a limit | A request with a number of a megabyte is copied into every later promise, vote and finished version of that record. It needs a ceiling on size |
+| Numbers that start again with each list version | It frees the records and not the list itself, whose change is the way out. The text has it anyway, because a promise holds for one list version |
+| **At most one above the voter's own number** | **Chosen.** No proof, no ceiling, no clock, one comparison with what is on disk |
+
+A hostile node then moves one voter by one number for each request, and the voter signs and writes each time. To use
+up 64 bits at 24,000 signatures a second takes more than 20 million years (inferred from the measured signing rate). The cost is a
+voter far behind the others. A proposer asks it for each number between, or lets it sign, because a vote needs no
+promise by that voter and lifts it to the round at once. A hostile node pays as many requests as it causes.
+
+## The size of a change of the list
+
+A vote for a change carries whole only the versions that are open, which are few. The finished ones are named in a
+table of 40 bytes each, a hash of the record and a version. The signature covers the hash of the table, and the table
+travels beside the change. It is needed until a majority of the new list has moved, and no later reader of the change
+needs it. Leaving the names out splits (`no-names`, SPLIT 13 with one change, 19 with two), and so does moving without
+holding what they name (`names-not-held`, SPLIT 13).
+
+For an owner with 100,000 strict records that replaces one of three voters:
+
+| what | bytes | time |
+| --- | --- | --- |
+| Before the change, while the old list works: the new machine copies the records like any replica | about 200 MB at 2 KB each (inferred) | 200,000 signatures at 8,600 a second on one core, 23 s (rate measured on a busy machine, sum inferred), plus the transfer |
+| The change, kept in history | two votes, their open versions, two hashes of 32 bytes, the acceptances: a few KB (inferred). Before, about 200 MB for each signer | none |
+| The tables, dropped after the change | 4 MB for each old signer, 8 MB in all (measured size of 100,000 rows). Tables with the same hash are sent once | 0.6 s at 100 Mbit/s (inferred), 0.08 s to sort and hash and 0.07 s to compare (measured) |
+| What was finished since the copy | 2 KB for each such record (inferred) | none to speak of |
+
+So the new voter can vote about a second after the change is finished if it was a caught-up replica, and after about
+40 s at 100 Mbit/s if it starts with nothing (inferred). Strict records of that owner wait from the moment a majority
+of the old list signed the change until a majority of the new list has moved. Ordinary writes go on.
+
+## For the operator
+
+**Replace one machine at a time.**
+
+1. Add the new machine as a plain replica. Wait until it reports that it has caught up.
+2. Start the change. Leave every machine on, the one you retire too.
+3. Wait until a majority of the new list reports the new list version. Until then any one of the machines may fail and
+   the change still finishes (measured for three voters, A, B, C to A, B, D).
+4. Now turn the old machine off.
+
+If you replace more than one machine in one change, a majority of the old machines and a majority of the new ones must
+both stay on from step 2 until step 3 is reached. If an old machine leaves early, the change can hang. The shortest
+case is one step (measured).
+
+**If both new machines vanish half way** when A, B, C becomes A, D, E:
+
+- While fewer than a majority of the old machines have signed, the others can still decide another list, as long as a
+  majority of them is on and none of that majority has signed (inferred from sentence 6).
+- Once A and B have signed, there is no way out short of recovery keys (measured, stuck after 4 steps). The list A, D,
+  E is decided, and D and E may have acted under it unseen, so no rule can let A and B take it back. If D or E comes
+  back, the change goes on where it was.
+- Replacing one machine at a time avoids this. A and B are a majority of A, B, D without D.
+
+Sentence 9 keeps a list with machines that never existed from being signed (`no-acceptance`, STUCK 2).
 
 ## Removals
 
-**A removal is decided by the same rounds, with sentences 13 to 15 added.** Two rival cuts are two values of one
-version, so no two majority signed removals can contradict each other. Sentence 2 serves a removal unchanged. It
-supplies the one proposer per round that [FINDINGS.md](../FINDINGS.md) section 6 assumes. That section reached
-sentences 13 and 14 on its own, with one list. This model adds the change of the list.
+Two rival cuts are two values of one version, so no two removals can contradict each other. A voter must not refuse a
+cut because of its own receipts. If a cut that misses its receipt may be decided, every later round must propose that
+cut, and the voter would refuse for good (`refuse-at-vote`, STUCK). So the receipts are shown in the promise, before a
+cut is chosen.
 
-**A removal half decided when the list changes** goes on like any record. If a cut may have been decided, a carried
-vote names it, and the new voters finish that cut. If not, they are free. What is special is the receipts. The new
-voters are bound by the carried ones, so no other branch gains a majority. Two new voters may hold the change with
-different signers, one with a vote for the removal and one without. The one without may go on signing receipts. Its
-receipt under the new list proves that no cut was decided before, because a decided cut is named in every finished
-change. So the old votes no longer count (sentence 15). Without that sentence a cut from the old list drops an entry
-that a majority of the new list receipted (`old-vote-over-receipt`, MAJORITY-LOST).
+Stopping only the receipts past the cut is not enough, because the cut is not known at the promise. A proposed removal
+therefore stops receipts for that key for good at the voters that promised, so finish a removal once it is proposed. A
+voter that signed a change of the list signs no receipts until it has moved. Receipts of a signer that does not vote
+go on.
 
-A voter must not refuse a cut because of its own receipts. A receipts a2, and B signs a cut at e1 in round 1. If C is lost, every later round must
-propose e1, and A refuses it for good (`refuse-at-vote`, STUCK in 3 steps). So the receipts are shown in the promise,
-before a cut is chosen, and no voter refuses a cut for its own receipts afterward.
+Sentence 15 is safe for this reason (inferred, and the runs agree). A voter that signs a receipt under list 2 holds the
+change to list 2 and knows no vote for the removal. A cut decided under list 1 is named or carried in every finished
+change to list 2. So that receipt proves that no older vote was part of a decision.
 
-Sentence 14 costs something. A proposed removal stops receipts for that key for good at the voters that promised, so
-a removal once proposed should be finished. Sentence 10 costs something too. A voter that signed a change of the list signs no receipts until
-it holds the finished change. Receipts of a signer that does not vote go on.
-
-A majority of receipts means a majority of the voters of one list version. Receipts under two list versions are not
-added together.
+A holder that acts on a removal accepts old-key entries only up to the cut. That part is in the checker of
+[FINDINGS.md](../FINDINGS.md) section 6 and is not repeated here.
 
 ## Recovery
 
 Recovery is outside the sentences and was not modeled. A change signed by a recovery key replaces voters that are
 gone, so it cannot carry their votes. A version those voters finished, and that no new voter holds, can then be decided
-again with another change (inferred). The change should carry the latest votes of every old voter that can still be
-reached, each signed as in sentence 10 (inferred). What was decided and never seen again is a loss that no rule can
-prevent. The roadmap already holds entries that relied on a voided change for the owner. The same treatment fits an
-older finished record that turns up after a recovery (inferred, not decided here).
+again with another change (inferred). The change should carry the votes of every old voter that can still be reached,
+each as in sentence 10 (inferred).
 
 ## What a normal decision costs
 
-A round trip is one message to the voters and their answers. The counts are the fewest that decide. The proposer's
-own promise is counted, because the proposal carries it. The finished record then goes out with ordinary replication.
+A round trip is one message to the voters and their answers. The counts are the fewest that decide.
 
-| voters | first decision by a proposer on a record | next versions by the same proposer | votes in the finished record |
+| voters | first decision by a proposer on a record | next versions by the same proposer | votes in the finished version |
 | --- | --- | --- | --- |
-| 1 | no round trip, 1 signature | no round trip, 1 signature | 1 |
+| 1 | no round trip, 1 signature (its own promise goes to nobody) | no round trip, 1 signature | 1 |
 | 3 | 2 round trips, 4 signatures (2 promises, 2 votes) | 1 round trip, 2 signatures | 2 |
 | 5 | 2 round trips, 6 signatures (3 promises, 3 votes) | 1 round trip, 3 signatures | 3 |
 
-A change of the list adds one round trip and a majority of the new list's signatures, for the acceptances. Its size
-grows with the owner's strict records, because each old signer carries one latest vote for every record that has one.
-Leaving out the finished ones splits (`carry-open-only`).
+A change of the list adds one round trip and a majority of the new list's signatures, for the acceptances.
 
 ## Changes to the signed format
 
-Compared with `libs/myko/entry/src/strict.rs` on the federation branch at f4c20e35 (read from code).
+Against 92c80b90:
 
-| item today | change |
+| item | change since 92c80b90 |
 | --- | --- |
-| `Ballot` signs `myko/vote/1`, owner, root, type, subject, record version, list version, change hash | Add `round` (a number and the proposer's node id) after the list version. The text becomes `myko/vote/2` |
-| `Vote` is a voter and a signature | None |
-| `Decision` carries record version, list version, votes | Add `round`. `verify_majority` rebuilds the ballot with it, so a vote from another round fails as a bad signature |
-| `Cast` is type, subject, record version, change hash | Add list version and `round`. A voter carries one cast per record, its latest vote, where today it carries every vote it cast under the old list. A vote it took over at an earlier change counts as its latest. The whole change and the finished record below travel beside each cast, unsigned, and are checked against the hash and the votes |
-| `Outgoing` is an old voter's signature over `myko/list-change/old/1`, owner, from, list hash, voter, casts | It becomes that voter's vote on the list record. Add `round` to the signed bytes, and the last receipts it signed. Receipts are entries in the signer's own chain, so the number and id of that chain's last receipt can stand for all of them, if the new voters must hold that chain up to there (inferred) |
-| `ListProposal::incoming` signs `myko/list-change/new/1` over owner, from, list hash and every old signer's casts | The new voters sign an acceptance over owner, from and list hash only, before the old voters vote. It no longer covers the old signers' casts |
-| `ListChange` carries proposal, outgoing, incoming | Add `round`. All outgoing votes must be in that one round |
-| nothing | New `Promise`: text `myko/promise/1`, owner, record, list version, round, the voter's latest vote (record version, list version, round, change hash) or none, for a removal the last receipts for the key, voter, signature. It travels in the round's first proposal and is in no entry |
-| nothing | New state on disk per record: the promised round, the latest vote, the whole change it names, and the finished record below it |
+| Vote on a record | None. `myko/vote/2`, owner, root, type, subject, record version, list version, round, change hash. New only in words: the hash leaves out the acceptances |
+| Vote on a change of the list | It is the same text with more at the end. It carried one cast for every record. Now: the open votes only (record, version, list version, round, hash), the hash of the table of finished versions, and the receipts that bind the voter, each with its list version |
+| Table of finished versions | New, unsigned, `myko/finished-table/1`: rows of record hash and version, in order. The hash is what the vote covers |
+| Promise | The list version was there and now matters, because numbers start again. For a removal each receipt shown has its list version |
+| Receipt | None. It names its list version already (read from code), and sentences 12 and 15 need that |
+| Acceptance | None. Owner, list version, hash of the new list |
+| On disk | The voter's own round now rises with a vote. Nothing else is new |
+
+Against `libs/myko/entry/src/strict.rs` on the federation branch at f4c20e35 (read from code): `Ballot`, `Decision`
+and `ListChange` gain a round, `Outgoing` becomes the voter's vote on the list with what sentence 10 names,
+`ListProposal::incoming` signs owner, list version and list hash only, and `Promise` is new.
 
 ## Earlier rules
 
 | rule | verdict |
 | --- | --- |
-| 1. A claim and the acceptance of its result are one strict record | Stands. Not touched and not rerun here |
-| 2. A change of the list carries each old signer's votes | Changes. It carries the latest vote per record with its round and the voter's last receipts, and votes taken over at an earlier change count. Carrying only a voter's own votes splits across two changes (`carry-own-only`). Carrying only votes whose version the voter does not hold finished splits (`carry-open-only`) |
-| 3. A voter that signed a change signs nothing more under the older list | Stands (sentence 10). `no-freeze` splits |
-| 4. A forked entry stands only with receipts from a majority of voters | Stands, read as the voters of one list version. A new voter is bound by the carried receipts, or both branches end with a majority (`receipts-not-carried`, `ignore-taken-receipts`) |
-| A voter refuses a cut below an entry it receipted | Goes. It gets stuck with rounds. The promise shows the receipts and the proposer covers them (sentences 13 and 14) |
-| A voter signs no receipt after it signed a cut | Changes. Receipts stop earlier, at the promise, for the whole key |
-| New-voter rule: sign only the one possible value, wait while two are possible | Goes. A new voter takes the highest carried vote and never waits (sentence 11) |
-| One value per version under one list | Goes. A voter signs one value per round, and may sign again in a higher round |
-| Round 1 is free for every voter (`rounds` in check.py) | Goes. With one voter of three down it is stuck in 2 steps in the run made before the merge, and in 3 steps in check.py now (`round1-open`) |
-| Both majorities sign a change | Stands, reordered. The new list's majority signs an acceptance first. The old list's majority then decides. Property 1 does not need the acceptances (inferred: the model has no acceptance step) |
-| Two signatures at one version prove a fault | Changes. Two signatures in one round of one version prove it. Signing again in a higher round is normal |
+| A claim and the acceptance of its result are one strict record | Stands. Not rerun here |
+| A change of the list carries each old signer's votes | Open votes whole, finished versions by name |
+| A voter that signed a change signs nothing more under the older list | Stands (sentence 10). `no-freeze` splits |
+| A forked entry stands only with receipts from a majority of voters | Stands, for the voters of one list version |
+| A voter refuses a cut below an entry it receipted | Goes (`refuse-at-vote`) |
+| New-voter rule: sign only the one possible value, wait while two are possible | Goes (sentence 11) |
+| One value per version under one list | Goes. One value per version in one round |
+| Both majorities sign a change | The new list's majority accepts first, then the old list's majority decides |
+| Two signatures at one version prove a fault | Two in one round of one version prove it |
 
 ## Results
 
-Every number in this section is measured. The groups ran one after another under a 24 GB cap. "Steps" is the length of
-the shortest trace. `-v` prints the traces.
+The full run of the final model is in progress. Its table replaces this line.
 
-**rounds**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| 3 voters, 1 version, rounds 1-4 | 10,919 | 1 s | pass | `vote-below-promise` SPLIT 6, `round-free` SPLIT 6, `round-two-values` SPLIT 8, `forgot-vote` SPLIT 6, `forgot-promise` SPLIT 7, `mixed-rounds-decide` SPLIT 8 |
-| 3 voters, 2 versions, rounds 1-3 | 1,017,048 | 78 s | pass | `vote-below-promise` SPLIT 6, `round-free` SPLIT 6, `round-two-values` SPLIT 8, `forgot-vote` SPLIT 6, `forgot-promise` SPLIT 7 |
-| 4 voters, 1 version, rounds 1-3 | 2,332 | 0 s | pass | `vote-below-promise` SPLIT 8, `round-free` SPLIT 8, `round-two-values` SPLIT 10, `forgot-vote` pass, `forgot-promise` pass |
-| 5 voters, 1 version, rounds 1-3 | 12,430 | 2 s | pass | `vote-below-promise` SPLIT 8, `round-free` SPLIT 8, `round-two-values` SPLIT 10, `forgot-vote` SPLIT 8, `forgot-promise` SPLIT 9 |
-| 1 voter, 2 versions, rounds 1-2 | 192 | 0 s | pass | none |
-
-**change**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| ABC to BCD, R rounds 2 and 2 | 272,751 | 18 s | pass | `no-freeze` SPLIT 11, `no-carry` SPLIT 11, `adopt-lowest` SPLIT 13, `report-own-only` SPLIT 11, `round-before-list` SPLIT 15, `act-on-minority-change` SPLIT 10 |
-| ABC to BCD, finished versions tracked | 308,151 | 17 s | pass | `carry-open-only` SPLIT 12 |
-| ABC to BCD, 2 versions | 922,836 | 54 s | pass | `no-freeze` SPLIT 11, `no-carry` SPLIT 11, `adopt-lowest` SPLIT 14, `carry-open-only` SPLIT 12 |
-| ABC to ABCD | 28,109 | 1 s | pass | `no-carry` SPLIT 13 |
-| ABCD to ABC | 43,421 | 2 s | pass | `no-carry` SPLIT 13 |
-| A to ABC | 4,520 | 0 s | pass | `no-carry` SPLIT 9 |
-| ABC to D | 5,421 | 0 s | pass | `no-carry` SPLIT 9 |
-
-**rival**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| ABC to BCD or ABD, change rounds 1-2 | 347,618 | 16 s | pass | `list-round-free` LIST-SPLIT 6, `list-vote-below-promise` LIST-SPLIT 6, `list-two-values` LIST-SPLIT 8, `no-freeze` SPLIT 11, `no-carry` SPLIT 11 |
-| ABC to BCD or ABD, R rounds 2 and 1 | 5,401,939 | 288 s | pass | none |
-
-**chain**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| ABC to BCD to E | 76,485 | 4 s | pass | `carry-own-only` SPLIT 15, `no-carry` SPLIT 11, `no-freeze` SPLIT 11 |
-| ABC to BCD to CDE | 681,735 | 37 s | pass | none |
-| ABC to BC to BCD, one voter at a time | 15,988 | 1 s | pass | `no-carry` SPLIT 11 |
-
-**live**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| live: 3 voters, 1 version | 22,612 | 1 s | pass | `one-vote-per-version` STUCK 2 |
-| live: 3 voters, 2 versions | 50,931 | 2 s | pass | `below-not-carried` STUCK 5 |
-| live: 5 voters, 1 version | 172,541 | 16 s | pass | none |
-| live: AB to BC, both lists half decided | 8,853 | 0 s | pass | `hash-without-change` STUCK 6 |
-| live: AB to BC, 2 versions | 22,733 | 1 s | pass | `below-not-carried` STUCK 5 |
-| live: AB to BC to C, two changes | 282,831 | 12 s | pass | none |
-| live: A to ABC, both lists half decided | 59,618 | 2 s | pass | none |
-| live: ABC to BCD | 2,775,456 | 192 s | pass | `no-revote-list` STUCK 2, `hash-without-change` STUCK 6 |
-| live: ABC to BCD, premise as first written | 2,775,456 | 215 s | STUCK 2 | none |
-| live: ABC to BCD or ABD | 9,705,009 | 692 s | pass | `list-no-rounds` STUCK 1 |
-
-**removal**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| removal: ABC, rounds 1-3 | 1,277,325 | 29 s | pass | `refuse-at-vote` STUCK 3, `receipt-after-promise` MAJORITY-LOST 5, `cut-ignores-receipts` MAJORITY-LOST 5, `round-free` SPLIT 6, `round-two-cuts` SPLIT 8 |
-| removal: AB to BC, rounds 1-2 | 22,915 | 0 s | pass | `receipts-not-carried` pass, `ignore-taken-receipts` BOTH-STAND 8 |
-| removal: ABC to BCD, round 1 | 2,218,353 | 64 s | pass | `receipts-not-carried` BOTH-STAND 8, `ignore-taken-receipts` BOTH-STAND 8, `receipt-after-take-over` MAJORITY-LOST 9, `old-vote-over-receipt` MAJORITY-LOST 13 |
-
-**record**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| finished records, every signer subset | 183,126 | 0 s | pass | `mix-rounds` RECORD, `mix-hashes` RECORD, `other-list` RECORD, `count-non-voter` RECORD, `half-counts` RECORD, `no-carried` CHANGE-RECORD, `no-new-accept` CHANGE-RECORD, `old-minority` CHANGE-RECORD, `new-minority` CHANGE-RECORD, `accept-other-list` CHANGE-RECORD |
-
-**bad**
-
-| scenario | states | time | result | mutations, how each ends, steps |
-| --- | --- | --- | --- | --- |
-| C signs twice in a round, nothing else | 2,667 | 0 s | FOUND 4 | none |
-| C hides or signs late, promises not signed | 552 | 0 s | NOT-FOUND 5 | none |
-| C proposes against the promises, not checked | 342 | 0 s | NOT-FOUND 5 | none |
-| C signs twice, late, hides; promises signed | 25,439 | 1 s | FOUND 4 | none |
-| C also invents a vote; promises signed | 16,672 | 1 s | NOT-FOUND 7 | none |
-| B hides votes across ABC to BCD | 14,648 | 0 s | FOUND 11 | none |
-| live: C dishonest, A and B finish | 684,252 | 33 s | pass | none |
-
-Counts: 45 of 45 rule breaks (a group and a mutation) are caught, none survives. A mutation listed as "pass" in one
-scenario is caught in another one of its group.
-
-**One scenario was not completed.** Property 2 for ABC to BCD with two versions passed 24 GB and was stopped. It is not
-in the registry. AB to BC with two versions stands in for it. The cut is fair for this reason (inferred): what two
-versions add is the finished record below a vote, and that is handed over per vote, whoever the voters are. What three
-voters add is a change signed by a majority that leaves a voter out, and the one-version run covers that.
-
-### Property 1. No version is decided two ways
-
-Holds in every safety run: two versions, up to five voters, one change, two rival changes, two changes in a row, and a
-removal with receipts. A vote may stay undelivered or arrive late in all of them. A voter's state in the model is what
-it keeps on disk, so a restart changes nothing. Keeping less is a mutation (`forgot-vote`, `forgot-promise`).
-
-### Property 2. What can get stuck
-
-**Read literally, the property does not hold.** "A majority of the current list is alive" is not enough, because the
-voters that decided a change may be gone before a new voter hears of it. The shortest trace has two steps. AB promise a
-round of the change from ABC to BCD, and A signs the change. C is lost, and A and B are alive. A signs nothing more
-under the old list. A and B can finish the change, but the new list is B, C, D and only B is alive.
-
-It holds with this premise, checked from every state and for every set of live nodes: the live nodes hold a majority of
-every list from the newest finished change one of them holds up to the newest decided one, and of any undecided list
-that one of them has voted for. So the operating rule is: **do not retire an old voter until a majority of the new
-list holds the finished change.** The acceptances of sentence 9 show that the new voters answered before the old ones
-stop. They do not show that they still answer later. Where the premise fails for good, only a recovery key helps.
-
-The check says that some continuation decides. It does not say that every schedule does.
-
-### Property 3. What a finished record must carry
-
-The `record` group tries every set of signers and every way a vote can be wrong against literal tables. A record is
-refused with votes from two rounds, two hashes, or another list version, with a signer that is not a voter, and with
-exactly half. A change of the list is refused without the carried votes, without a majority of either list, and with
-an acceptance of another list. The group does not cover the added receipts field, which is under the same signature.
-
-### Property 4. One dishonest voter of three
+### One dishonest voter of three
 
 It **can** split a version. Whether that is found depends on what it did:
 
-| what it does | split | found |
-| --- | --- | --- |
-| signs two changes in one round | 4 steps | Yes, by its two votes, from the two finished records alone |
-| hides a vote in a promise, or signs below a promise | 5 steps | Yes, by its signed promise, which the proposal carries, and its vote. Without signed promises, no |
-| hides a vote in its vote for a change of the list | 11 steps | Yes, by that vote, which is in the finished change, and its older vote |
-| proposes a change of its own against the promises it was shown | Refused, because voters check the promises. Unchecked, 5 steps | Unchecked, no |
-| shows a vote it invented in a round it owns, with no promises behind it | 7 steps | No |
+| what it does | found |
+| --- | --- |
+| signs or proposes two changes in one round | Yes, by its two votes |
+| hides a vote in a promise, or signs below a promise | Yes, by its signed promise, which travels with the proposal, and its vote |
+| hides a vote in its vote for a change of the list | Yes, by that vote and its older one |
+| shows a vote it invented, with no promises behind it | No. To close it, every vote shown must come with the promises behind its round (inferred). The design already says that a majority assumes honest voters |
 
-It **cannot** decide anything alone, because every majority needs an honest voter. It cannot make an honest voter sign
-two changes in one round. It cannot stop the two honest voters from deciding. A split always shows itself to a node
-that holds both finished records. That node knows that some voter lied, and not always which one.
+It **cannot** stop the two honest voters from deciding. It cannot block a change of the list by naming a version that
+does not exist. No honest voter moves with such a change, and the other two sign the change again in a higher round.
 
-The last row stays open. To close it, every vote shown must come with the promises behind its round, and so on downward
-(inferred). The protocol does not do that, because the design already says that a majority assumes honest voters. This
-does weaken one sentence of the design: two signatures at one version no longer prove a fault. Two in one round do.
+### What is argued by hand only
+
+- Acceptances leave the hash (1), because the list vote is signed over a hash that must not change when they arrive.
+- The table hash, the size figures and the way out before a majority signed.
+- Three or more rounds together with two versions and two changes. More rounds repeat the same step (the usual
+  induction over rounds, inferred).
+- Records share only the list, so one record stands for all (inferred). Sentence 4 says "for the whole owner" because
+  the vote for a change reads all of them.
+- Recovery keys, two removals of one key, a removed key that belongs to a voter, checkpoints, and time.
 
 ### Bounds
 
-- Three voters for most runs, four and five with one version and three rounds. Two competing changes per version.
-- Rounds 1 to 4 at most. More rounds repeat the same step (inferred, the usual induction over rounds).
-- One owner, one ordinary record, versions 1 and 2. Records share only the list (inferred to be independent).
-- One change of the list with one round, or two rival changes with two rounds, or two changes with one round each. The
-  safety runs do not combine three rounds, two versions and two changes. The liveness run with rival changes has three
-  rounds of the change and one round of the record.
-- Liveness reserves the highest round for the live nodes. States that already used that round are not starting points.
-- Acceptances, bad signatures, the size of messages, and time are not modeled.
-- The removal has one key, one fork, one version. Its runs have three rounds with one list, two with AB to BC, one per
-  list with ABC to BCD (safety only), and at most one change of the list, with one round.
-- The property 4 runs have one version and three rounds, or one change and one round. A dishonest voter's receipts are
-  not modeled.
-- Not modeled: two removals of one key with different new keys, a removed key that belongs to a voter, recovery keys, checkpoints, and a claim with its result under rounds.
+- Three voters for most runs, four and five with one version and two rounds. Two competing changes per version.
+- One owner, one ordinary record, versions 1 and 2. One change of the list, two rival ones, or two in a row.
+- ABC to ABC has only round 2 under list 1. Round 1 there would only add lower votes (inferred). `fin=False` runs leave
+  finished versions out, so every vote travels whole.
+- With one candidate for a change its promises are left out, because every round then has the same value.
+- Liveness reserves the highest round for the live nodes. The check says that some continuation decides, not that every
+  schedule does. The premise is a majority of the list that a live majority works under and of every later list that
+  somebody voted for. The run for one lost machine has no premise beyond that.
+- The removal has one key, one fork, one version, and changes of the list with one round. ABC to ACD to A has no round
+  of the removal under ACD. Such a round only adds votes that bind (inferred).
+- `climb` checks sentence 2 alone, with numbers to 9. No other run has the limit of one step, so they allow more.
