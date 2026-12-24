@@ -400,17 +400,28 @@ impl History {
         self.check_claims(who)
     }
 
+    /// The entries that a node still holds whole. One that its writer forgot
+    /// can be gone, and nothing could ever explain a header of it.
+    fn whole_somewhere(&self) -> Outcome<BTreeSet<EntryId>> {
+        let mut found = BTreeSet::new();
+        for who in self.everyone() {
+            found.extend(full(&self.w, who)?);
+        }
+        Ok(found)
+    }
+
     /// Hands the relay the next few entries it lacks of one chain, each whole
     /// or as a header alone.
     fn hand(&mut self, tally: &mut Tally) -> Outcome {
-        let ids: Vec<_> = self.made.keys().copied().collect();
+        let whole = self.whole_somewhere()?;
+        let ids: Vec<_> = whole.iter().copied().collect();
         let chain = self.made[&self.dice.pick(&ids)?].header().chain();
         let node = self.w.mesh.node(self.relay)?;
         let mut line: Vec<_> = self
             .made
             .values()
             .filter(|entry| entry.header().chain() == chain)
-            .filter(|entry| !self.strays.contains(&entry.header().id()))
+            .filter(|entry| whole.contains(&entry.header().id()))
             .cloned()
             .collect();
         line.retain(|entry| matches!(node.journal().entry(&entry.header().id()), Ok(None)));
@@ -437,7 +448,30 @@ impl History {
             return Err("a lender is a principal".into());
         };
         let lent = self.lent;
-        let offers = self.offers();
+        // NOTE(ts): an offer whose acceptance was removed is spent. Accepting
+        // it again brings nothing back.
+        let mut offers = self.offers();
+        let removed: BTreeSet<_> = self
+            .made
+            .values()
+            .filter_map(|entry| match content_of(entry) {
+                Some(Content::Statement(statement)) => match *statement {
+                    Statement::Removal(removal) => {
+                        let Removed::Statement(id) = removal.removes;
+                        Some(id)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        for id in &removed {
+            if let Some(Content::Statement(statement)) = self.made.get(id).and_then(content_of)
+                && let Statement::LendingAccepted(accepted) = *statement
+            {
+                offers.retain(|offer| *offer != accepted.lending);
+            }
+        }
         if offers.is_empty() || self.dice.chance(20) {
             let now = self.w.mesh.now().0;
             let ends = self.dice.pick(&[None, None, Some(600_u64)])?;
@@ -499,11 +533,13 @@ impl History {
         let is_believed = self.is_listed(from);
         let stray = self.stray()?;
         // A node of the owner says by giving an entry that its chain counts,
-        // and nobody can explain one of the stranger.
+        // and nobody can explain one of the stranger, or of a lender whose
+        // offer nothing took up.
+        let offers = self.offers();
         let ids: Vec<_> = self
-            .made
-            .keys()
-            .filter(|id| !is_believed || !self.strays.contains(*id))
+            .whole_somewhere()?
+            .iter()
+            .filter(|id| !is_believed || !self.strays.contains(*id) && !offers.contains(id))
             .copied()
             .collect();
         let mut others = Vec::new();

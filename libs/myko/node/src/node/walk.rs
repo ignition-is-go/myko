@@ -143,6 +143,9 @@ pub struct Walk {
     blind: Spots,
     /// How many entities were followed when they were last asked for.
     followed: Option<usize>,
+    /// The chains that counted here, and what receipts named, when the
+    /// headers were last gone through.
+    named: (BTreeSet<ChainId>, BTreeSet<EntryId>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

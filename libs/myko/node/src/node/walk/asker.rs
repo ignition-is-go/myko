@@ -198,6 +198,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             labels: Labels::default(),
             placed: BTreeMap::new(),
             blind: Spots::default(),
+            named: <(BTreeSet<_>, BTreeSet<_>)>::default(),
             followed: None,
         }
     }
@@ -218,8 +219,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     return Some(self.ask_named(walk, space).encode());
                 }
                 Stage::Headers => {
-                    walk.stage = Stage::Follow;
-                    walk.followed = None;
+                    // NOTE(ts): content that came for a header can be a
+                    // receipt that names more, or a statement that lets one
+                    // more node sign. Then there is more to ask about.
+                    let named = self.named(&walk.root);
+                    if walk.named == named {
+                        walk.stage = Stage::Follow;
+                        walk.followed = None;
+                    } else {
+                        walk.queue = self.unknown_headers(&walk.root);
+                        walk.named = named;
+                    }
                 }
                 Stage::Follow => {
                     // NOTE(ts): what an entity contained shows in the entries
@@ -331,6 +341,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
+    /// The chains that count under `root`, and what receipts name.
+    fn named(&self, root: &Root) -> (BTreeSet<ChainId>, BTreeSet<EntryId>) {
+        let heads = self.engine.reported(root).map(|head| head.entry);
+        (self.told_chains(root), heads.collect())
+    }
+
     /// The headers that something wanted does not explain, and the numbers
     /// that a receipt names and this node does not hold.
     fn unknown_headers(&self, root: &Root) -> VecDeque<Item> {
@@ -359,18 +375,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 headers.add(chain, self.engine.fork_point(&chain), number, id);
             }
         }
-        let mut runs = Vec::new();
         for head in self.engine.reported(root) {
             if let Some(from) = self.unheld(head)
                 && !self.engine.is_linked(&head.entry)
                 && !spots.iter().all(|spots| self.is_told_of(spots, head))
             {
-                runs.push(Item::Run(head.chain, from, head.number));
+                headers
+                    .runs
+                    .entry(head.chain)
+                    .or_default()
+                    .push((from, head.number));
             }
         }
-        let mut items = headers.items();
-        items.extend(runs);
-        items
+        headers.items()
     }
 
     /// Every entity that was ever in a start this node wants, as far as it
@@ -549,7 +566,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if walk.after.is_none() {
             self.note_walked(walk)?;
             walk.stage = Stage::Headers;
-            walk.queue = self.unknown_headers(&walk.root);
         }
         Ok(taken)
     }
@@ -1091,6 +1107,7 @@ impl Headers {
         }
     }
 
+    /// All runs first, since a reply counts what an ask names in that order.
     fn items(self) -> VecDeque<Item> {
         self.runs
             .into_iter()
