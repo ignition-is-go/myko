@@ -39,7 +39,7 @@ pub use id::{ChainId, EntryId, KeylessId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
-    Statement,
+    Span, Statement,
 };
 pub use strict::{
     Ballot, Cast, Decision, InvalidList, ListChange, ListChangeRefused, ListProposal, ListVersion,

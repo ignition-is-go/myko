@@ -2,7 +2,8 @@
 //!
 //! A statement is content like any other. Its issuer is the key of the chain
 //! it sits in, its sequence is its number there, and its signature is the
-//! entry's own. So a statement holds only its subject, its claim and its end.
+//! entry's own. So a statement holds only its subject, its claim, its start
+//! and its end.
 //!
 //! Each kind has its own kind text, so a node that does not read one stores
 //! it and passes it on as written.
@@ -50,6 +51,8 @@ pub struct NodeKey {
 pub struct ActsFor {
     pub node: NodeId,
     pub principal: PrincipalId,
+    /// The first moment the statement is valid. `None` is no start.
+    pub not_before: Option<WallTime>,
     /// The last moment the statement is valid. `None` is no end.
     pub not_after: Option<WallTime>,
 }
@@ -61,6 +64,7 @@ pub struct Lending {
     pub lender: PrincipalId,
     pub node: NodeId,
     pub borrower: PrincipalId,
+    pub not_before: Option<WallTime>,
     pub not_after: Option<WallTime>,
 }
 
@@ -128,6 +132,7 @@ pub struct Grant {
     pub holder: Holder,
     pub access: Access,
     pub scope: Scope,
+    pub not_before: Option<WallTime>,
     pub not_after: Option<WallTime>,
 }
 
@@ -179,30 +184,82 @@ impl Removal {
     }
 }
 
-fn write_end(writer: &mut Writer, not_after: Option<WallTime>) {
-    match not_after {
-        Some(end) => writer.tag(1).u64(end.0),
-        None => writer.tag(0),
-    };
+/// When a statement is valid: from its start through its end, both
+/// included. `None` is no bound on that side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub not_before: Option<WallTime>,
+    pub not_after: Option<WallTime>,
 }
 
-fn read_end(reader: &mut Reader<'_>) -> Result<Option<WallTime>, Malformed> {
-    match reader.tag("the end")? {
-        0 => Ok(None),
-        1 => Ok(Some(WallTime(reader.u64("the end")?))),
-        tag => Err(Malformed::UnknownTag { what: "end", tag }),
+impl Span {
+    /// A statement with no start and no end.
+    pub const ALWAYS: Self = Self {
+        not_before: None,
+        not_after: None,
+    };
+
+    #[must_use]
+    pub const fn is_bounded(&self) -> bool {
+        self.not_before.is_some() || self.not_after.is_some()
+    }
+
+    /// Whether `time` is before the start.
+    #[must_use]
+    pub fn is_early(&self, time: WallTime) -> bool {
+        self.not_before.is_some_and(|start| time < start)
+    }
+
+    /// Whether `time` is after the end.
+    #[must_use]
+    pub fn is_late(&self, time: WallTime) -> bool {
+        self.not_after.is_some_and(|end| time > end)
+    }
+
+    fn write(self, writer: &mut Writer) {
+        for bound in [self.not_before, self.not_after] {
+            match bound {
+                Some(time) => writer.tag(1).u64(time.0),
+                None => writer.tag(0),
+            };
+        }
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let mut bound = |what: &'static str, field: &'static str| match reader.tag(field)? {
+            0 => Ok(None),
+            1 => Ok(Some(WallTime(reader.u64(field)?))),
+            tag => Err(Malformed::UnknownTag { what, tag }),
+        };
+        let span = Self {
+            not_before: bound("start", "the start")?,
+            not_after: bound("end", "the end")?,
+        };
+        // NOTE(ts): a span that ends before it starts says nothing, so it
+        // has no byte form.
+        match (span.not_before, span.not_after) {
+            (Some(start), Some(end)) if start > end => Err(Malformed::Invalid(
+                "a statement starts no later than it ends",
+            )),
+            _ => Ok(span),
+        }
     }
 }
 
 impl Statement {
-    /// The last moment the statement is valid. `None` is no end.
+    /// When the statement is valid. A kind with no start and no end is
+    /// always valid.
     #[must_use]
-    pub const fn not_after(&self) -> Option<WallTime> {
-        match self {
-            Self::ActsFor(acts) => acts.not_after,
-            Self::Lending(lending) => lending.not_after,
-            Self::Grant(grant) => grant.not_after,
-            Self::NodeKey(_) | Self::LendingAccepted(_) | Self::Removal(_) => None,
+    pub const fn span(&self) -> Span {
+        let (not_before, not_after) = match self {
+            Self::ActsFor(acts) => (acts.not_before, acts.not_after),
+            Self::Lending(lending) => (lending.not_before, lending.not_after),
+            Self::Grant(grant) => (grant.not_before, grant.not_after),
+            Self::NodeKey(_) | Self::LendingAccepted(_) | Self::Removal(_) => (None, None),
+        };
+        Span {
+            not_before,
+            not_after,
         }
     }
 
@@ -224,7 +281,7 @@ impl Statement {
                 writer
                     .text(&acts.node.to_string())
                     .text(&acts.principal.to_string());
-                write_end(&mut writer, acts.not_after);
+                self.span().write(&mut writer);
                 writer.finish()
             }
             Self::Lending(lending) => {
@@ -233,7 +290,7 @@ impl Statement {
                     .text(&lending.lender.to_string())
                     .text(&lending.node.to_string())
                     .text(&lending.borrower.to_string());
-                write_end(&mut writer, lending.not_after);
+                self.span().write(&mut writer);
                 writer.finish()
             }
             Self::LendingAccepted(accepted) => {
@@ -265,7 +322,7 @@ impl Statement {
                         subject.write(&mut writer);
                     }
                 }
-                write_end(&mut writer, grant.not_after);
+                self.span().write(&mut writer);
                 writer.finish()
             }
             Self::Removal(removal) => {
@@ -302,78 +359,102 @@ impl Statement {
                     }
                 },
             }),
-            ACTS_FOR => Self::ActsFor(ActsFor {
-                node: NodeId::parse(reader.text("the node")?)?,
-                principal: PrincipalId::parse(reader.text("the principal")?)?,
-                not_after: read_end(reader)?,
-            }),
-            LENDING => Self::Lending(Lending {
-                lender: PrincipalId::parse(reader.text("the lender")?)?,
-                node: NodeId::parse(reader.text("the node")?)?,
-                borrower: PrincipalId::parse(reader.text("the borrower")?)?,
-                not_after: read_end(reader)?,
-            }),
+            ACTS_FOR => {
+                let node = NodeId::parse(reader.text("the node")?)?;
+                let principal = PrincipalId::parse(reader.text("the principal")?)?;
+                let span = Span::read(reader)?;
+                Self::ActsFor(ActsFor {
+                    node,
+                    principal,
+                    not_before: span.not_before,
+                    not_after: span.not_after,
+                })
+            }
+            LENDING => {
+                let lender = PrincipalId::parse(reader.text("the lender")?)?;
+                let node = NodeId::parse(reader.text("the node")?)?;
+                let borrower = PrincipalId::parse(reader.text("the borrower")?)?;
+                let span = Span::read(reader)?;
+                Self::Lending(Lending {
+                    lender,
+                    node,
+                    borrower,
+                    not_before: span.not_before,
+                    not_after: span.not_after,
+                })
+            }
             LENDING_ACCEPTED => Self::LendingAccepted(LendingAccepted {
                 lending: EntryId::parse(reader.text("the lending")?)?,
             }),
-            GRANT => Self::Grant(Grant {
-                holder: match reader.tag("the holder")? {
-                    1 => Holder::Principal(PrincipalId::parse(reader.text("the holder")?)?),
-                    2 => Holder::Node(NodeId::parse(reader.text("the holder")?)?),
-                    tag => {
-                        return Err(Malformed::UnknownTag {
-                            what: "holder",
-                            tag,
-                        });
-                    }
-                },
-                access: match reader.tag("the access")? {
-                    1 => Access::Read,
-                    2 => Access::Write,
-                    tag => {
-                        return Err(Malformed::UnknownTag {
-                            what: "access",
-                            tag,
-                        });
-                    }
-                },
-                scope: match reader.tag("the scope")? {
-                    1 => Scope::Root,
-                    2 => Scope::Type(TypeName::read(reader)?),
-                    3 => Scope::Subject {
-                        ty: TypeName::read(reader)?,
-                        subject: Subject::read(reader)?,
-                    },
-                    tag => return Err(Malformed::UnknownTag { what: "scope", tag }),
-                },
-                not_after: read_end(reader)?,
-            }),
-            REMOVAL => {
-                let removes = match reader.tag("what is removed")? {
-                    1 => Removed::Statement(EntryId::parse(reader.text("the statement")?)?),
-                    tag => {
-                        return Err(Malformed::UnknownTag {
-                            what: "removal",
-                            tag,
-                        });
-                    }
-                };
-                let last = reader.list("the last entries", |reader| {
-                    Ok(ChainHead {
-                        chain: ChainId::parse(reader.text("a last entry's chain")?)?,
-                        number: Sequence::new(reader.u64("a last entry's number")?)
-                            .ok_or(Malformed::Invalid("chain numbers start at 1"))?,
-                        entry: EntryId::parse(reader.text("a last entry")?)?,
-                    })
-                })?;
-                strictly_ascending(
-                    &last,
-                    |head| head.chain,
-                    "last entries are ordered by chain",
-                )?;
-                Self::Removal(Removal { removes, last })
-            }
+            GRANT => Self::read_grant(reader)?,
+            REMOVAL => Self::read_removal(reader)?,
             _ => return Ok(None),
         }))
+    }
+
+    fn read_grant(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let holder = match reader.tag("the holder")? {
+            1 => Holder::Principal(PrincipalId::parse(reader.text("the holder")?)?),
+            2 => Holder::Node(NodeId::parse(reader.text("the holder")?)?),
+            tag => {
+                return Err(Malformed::UnknownTag {
+                    what: "holder",
+                    tag,
+                });
+            }
+        };
+        let access = match reader.tag("the access")? {
+            1 => Access::Read,
+            2 => Access::Write,
+            tag => {
+                return Err(Malformed::UnknownTag {
+                    what: "access",
+                    tag,
+                });
+            }
+        };
+        let scope = match reader.tag("the scope")? {
+            1 => Scope::Root,
+            2 => Scope::Type(TypeName::read(reader)?),
+            3 => Scope::Subject {
+                ty: TypeName::read(reader)?,
+                subject: Subject::read(reader)?,
+            },
+            tag => return Err(Malformed::UnknownTag { what: "scope", tag }),
+        };
+        let span = Span::read(reader)?;
+        Ok(Self::Grant(Grant {
+            holder,
+            access,
+            scope,
+            not_before: span.not_before,
+            not_after: span.not_after,
+        }))
+    }
+
+    fn read_removal(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let removes = match reader.tag("what is removed")? {
+            1 => Removed::Statement(EntryId::parse(reader.text("the statement")?)?),
+            tag => {
+                return Err(Malformed::UnknownTag {
+                    what: "removal",
+                    tag,
+                });
+            }
+        };
+        let last = reader.list("the last entries", |reader| {
+            Ok(ChainHead {
+                chain: ChainId::parse(reader.text("a last entry's chain")?)?,
+                number: Sequence::new(reader.u64("a last entry's number")?)
+                    .ok_or(Malformed::Invalid("chain numbers start at 1"))?,
+                entry: EntryId::parse(reader.text("a last entry")?)?,
+            })
+        })?;
+        strictly_ascending(
+            &last,
+            |head| head.chain,
+            "last entries are ordered by chain",
+        )?;
+        Ok(Self::Removal(Removal { removes, last }))
     }
 }

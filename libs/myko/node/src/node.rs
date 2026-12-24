@@ -4,13 +4,17 @@ use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
     EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
     Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
-    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime,
+    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
-    checks::{Owner, Weighed},
     env::Env,
+    standing::{
+        Kept, Standing,
+        engine::{Engine, Moves},
+        reference::standing,
+    },
     state::{Shown, State},
     verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
@@ -68,115 +72,113 @@ enum Target {
 
 pub struct Node<J, S> {
     identity: Identity<S>,
-    pub(crate) journal: J,
-    pub(crate) env: Env,
+    journal: J,
+    env: Env,
     starts: Starts,
-    /// The founding entry of every root this node has accepted.
-    pub(crate) roots: BTreeMap<Root, EntryId>,
-    pub(crate) frozen: BTreeSet<PublicKey>,
-    /// The highest number of each chain that was ever off the quarantined
-    /// shelf since open. A backward walk starts here and not at the
-    /// journal's top, which any key can push to any number.
-    pub(crate) reached: BTreeMap<ChainId, Sequence>,
-    /// The entries accepted by this node's clock alone, each with the last
-    /// moment its statement is valid. No trusted receipt covers them yet.
-    pub(crate) provisional: BTreeMap<EntryId, WallTime>,
-    /// A removal or a receipt this node is about to accept. The entries it
-    /// moves are judged as if it were held, so that it and they are stored
-    /// in one commit.
-    pub(crate) arriving: Option<Record>,
+    /// How every entry in the journal stands. The shelves in the journal
+    /// are a durable copy of this answer, and it is made again from the
+    /// journal at open.
+    engine: Engine,
     /// State by field, rebuilt from the journal at open.
     state: State,
+}
+
+/// A kept entry whose standing in the node, or whose shelf in the journal,
+/// is not what the standing function gives for the kept set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Disagreement {
+    pub entry: EntryId,
+    /// What the standing function gives. `None` for an entry the node
+    /// lists that the journal does not hold.
+    pub reference: Option<Standing>,
+    /// What the node answers. `None` when it does not list the entry.
+    pub node: Option<Standing>,
+    /// The shelf the entry lies on in the journal.
+    pub shelf: Option<Shelf>,
+}
+
+/// Every record of `journal`.
+fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
+    let mut records = BTreeMap::new();
+    for chain in journal.chains()? {
+        // NOTE(ts): an entry leaves quarantine only after the one before
+        // it, so nothing past the first empty number is off the set-aside
+        // list. The journal's top is no bound: a quarantined entry can
+        // claim any number. Checkpoints (unit 8) let a chain start later
+        // than 1, and then this walk starts at the cut the chain links to.
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at {
+            let found = journal.at(&chain, number)?;
+            if found.is_empty() {
+                break;
+            }
+            records.extend(
+                found
+                    .into_iter()
+                    .map(|record| (record.header().id(), record)),
+            );
+            at = number.next();
+        }
+    }
+    records.extend(
+        journal
+            .set_aside()?
+            .into_iter()
+            .map(|record| (record.header().id(), record)),
+    );
+    Ok(records.into_values().collect())
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
     /// Opens a node on its journal, and counts the start durably.
     ///
+    /// The standing of every entry is made again from the entries the
+    /// journal holds, and a shelf that differs is corrected. So a node that
+    /// stopped at any point, or whose clock moved while it was stopped,
+    /// opens as if it had never stopped.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the journal cannot be read or the start counted.
+    /// Returns an error if the journal cannot be read or written.
     pub fn open(identity: Identity<S>, mut journal: J, env: Env) -> Result<Self, JournalError> {
         let starts = journal.start()?;
-        let mut roots = BTreeMap::new();
-        for chain in journal.chains()? {
-            for record in journal.at(&chain, Sequence::FIRST)? {
-                if let (Shelf::Accepted, Some(root)) = (record.shelf, record.header().founds()) {
-                    roots.insert(root, record.header().id());
-                }
+        let records = load(&journal)?;
+        let mut engine = Engine::new(env.clock.now());
+        let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
+            .iter()
+            .filter_map(|record| Some((record.header().chain(), record.header().opening()?)))
+            .collect();
+        for record in &records {
+            if let Some(opening) = openings.get(&record.header().chain()) {
+                engine.arrive(Kept::of(record.durable(), *opening));
             }
         }
-        let mut node = Self {
+        let mut state = State::default();
+        let mut corrected = Vec::new();
+        for mut record in records {
+            let id = record.header().id();
+            let Some(shelf) = engine.standing(&id).map(Standing::shelf) else {
+                continue;
+            };
+            if record.shelf != shelf {
+                record.shelf = shelf;
+                corrected.push(record.clone());
+            }
+            if let Some((_, root)) = engine.opening(&record.header().chain()) {
+                state.index(root, &record);
+            }
+        }
+        if !corrected.is_empty() {
+            journal.commit(corrected)?;
+        }
+        Ok(Self {
             identity,
             journal,
             env,
             starts,
-            roots,
-            frozen: BTreeSet::new(),
-            reached: BTreeMap::new(),
-            provisional: BTreeMap::new(),
-            arriving: None,
-            state: State::default(),
-        };
-        for chain in node.journal.chains()? {
-            // NOTE(ts): an entry leaves quarantine only after the one before
-            // it, so nothing past the first empty number is in the state.
-            // The journal's top is no bound: a quarantined entry can claim
-            // any number. Checkpoints (unit 8) let a chain start later than
-            // 1, and then this walk starts at the cut the chain links to.
-            let mut at = Some(Sequence::FIRST);
-            while let Some(number) = at {
-                let records = node.journal.at(&chain, number)?;
-                if records.is_empty() {
-                    break;
-                }
-                for record in records {
-                    node.reindex(&record)?;
-                }
-                at = number.next();
-            }
-        }
-        for (chain, _) in node.journal.forks()? {
-            if let Some((key, _)) = node.opening(&chain)? {
-                node.frozen.insert(key);
-            }
-        }
-        node.recall()?;
-        Ok(node)
-    }
-
-    /// Finds again the entries that were accepted by this node's clock
-    /// alone. They lie past the last receipt of their chain, since a
-    /// receipt makes the ones it covers final or holds them.
-    fn recall(&mut self) -> Result<(), JournalError> {
-        let reached: Vec<(ChainId, Sequence)> = self
-            .reached
-            .iter()
-            .map(|(chain, top)| (*chain, *top))
-            .collect();
-        for (chain, top) in reached {
-            let Some((_, root)) = self.opening(&chain)? else {
-                continue;
-            };
-            let receipted = self
-                .receipted(&root, &chain)?
-                .into_iter()
-                .map(|(_, head)| head.number)
-                .max();
-            let mut at = Some(top);
-            while let Some(number) = at.filter(|number| receipted.is_none_or(|last| *number > last))
-            {
-                for record in self.journal.at(&chain, number)? {
-                    // NOTE(ts): judging it again lists it as provisional, or
-                    // holds it when its statement expired while the node
-                    // was stopped.
-                    if record.shelf == Shelf::Accepted {
-                        self.rejudge(&record)?;
-                    }
-                }
-                at = number.previous();
-            }
-        }
-        Ok(())
+            engine,
+            state,
+        })
     }
 
     /// Stops the node and hands back its journal.
@@ -205,49 +207,108 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &self.journal
     }
 
-    /// Whether this node has seen `key` sign two entries with one number.
+    /// Whether this node has seen `key` sign two entries with one number,
+    /// both off quarantine. It is a report. What a fork holds back is
+    /// decided for each chain, from the forked number up.
     #[must_use]
     pub fn is_frozen(&self, key: &PublicKey) -> bool {
-        self.frozen.contains(key)
+        self.engine.is_frozen(key)
     }
 
-    /// Whether this node accepted `entry` by its own clock alone. Such an
-    /// entry is shown as not yet final. It becomes final when a trusted
-    /// receipt covers it, and is held if its statement expires first.
+    /// Whether this node accepts `entry` for now: by its own clock alone,
+    /// or while it does not hold the entry a removal names. Such an entry
+    /// is shown as not yet final.
     #[must_use]
     pub fn is_provisional(&self, entry: &EntryId) -> bool {
-        self.provisional.contains_key(entry)
+        self.engine
+            .standing(entry)
+            .is_some_and(|standing| standing.provisional)
     }
 
-    /// What this node's checks answer for an entry it holds, judged now. It
-    /// says why a quarantined or a held entry is where it is.
+    /// How this node's checks answer for an entry it holds, as of the last
+    /// time the node read its clock. It says why a quarantined or a held
+    /// entry is where it is.
+    #[must_use]
+    pub fn standing_of(&self, entry: &EntryId) -> Option<Standing> {
+        self.engine.standing(entry).cloned()
+    }
+
+    /// The verdict of [`Node::standing_of`].
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal cannot be read.
+    /// None in this build, which answers from memory. A node that reads
+    /// its journal for the answer returns the journal's error.
     pub fn verdict_of(&self, entry: &EntryId) -> Result<Option<Verdict>, JournalError> {
-        Ok(match self.journal.entry(entry)? {
-            Some(record) => Some(self.weigh(record.durable())?.verdict),
-            None => None,
-        })
+        Ok(self.standing_of(entry).map(|standing| standing.verdict))
+    }
+
+    /// How many times this node tried an entry for admission or judged
+    /// one, since it opened. The cost of an arrival is counted by it.
+    #[must_use]
+    pub const fn judgments(&self) -> u64 {
+        self.engine.judgments()
+    }
+
+    /// Compares what the node answers, and what its journal stores, with
+    /// the standing function applied to the entries the journal holds.
+    /// A correct node returns nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal fails.
+    pub fn audit(&mut self) -> Result<Vec<Disagreement>, JournalError> {
+        self.expire()?;
+        let records = load(&self.journal)?;
+        let reference = standing(records.iter().map(Record::durable), self.env.clock.now());
+        let mut found = Vec::new();
+        for record in &records {
+            let id = record.header().id();
+            let expected = reference.get(&id);
+            let node = self.engine.standing(&id);
+            let shelved = expected.is_some_and(|expected| expected.shelf() == record.shelf);
+            if expected != node || !shelved {
+                found.push(Disagreement {
+                    entry: id,
+                    reference: expected.cloned(),
+                    node: node.cloned(),
+                    shelf: Some(record.shelf),
+                });
+            }
+        }
+        let held: BTreeSet<EntryId> = records.iter().map(|record| record.header().id()).collect();
+        for id in self.engine.ids().filter(|id| !held.contains(id)) {
+            found.push(Disagreement {
+                entry: *id,
+                reference: None,
+                node: self.engine.standing(id).cloned(),
+                shelf: None,
+            });
+        }
+        Ok(found)
     }
 
     /// The owner of `root`, when this node holds its founding.
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal cannot be read.
+    /// None in this build, which answers from memory. A node that reads
+    /// its journal for the answer returns the journal's error.
     pub fn owner_of(&self, root: &Root) -> Result<Option<PrincipalId>, JournalError> {
-        Ok(self.owner(root)?.ok().map(|owner| owner.id))
+        Ok(self.engine.owner(root).ok().map(|owner| owner.id))
     }
 
     /// The nodes this node takes as designated for `owner`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal cannot be read.
+    /// None in this build, which answers from memory. A node that reads
+    /// its journal for the answer returns the journal's error.
     pub fn designated(&self, owner: &PrincipalId) -> Result<Option<NodeList>, JournalError> {
-        Ok(self.principal(owner)?.map(|founding| founding.nodes))
+        Ok(self
+            .engine
+            .principal(owner)
+            .map(|founding| founding.nodes.clone()))
     }
 
     /// Founds a principal. Its id is the hash of the entry's header.
@@ -304,12 +365,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
-        self.change(
-            root,
-            owner.id,
-            ActsBy::Designation(ListVersion::FIRST),
-            draft,
-        )
+        self.change(root, owner, ActsBy::Designation(ListVersion::FIRST), draft)
     }
 
     /// Writes one change under `root` for `made_for`, a principal that this
@@ -338,8 +394,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// As [`Node::write`]. A node whose statement expired by its own clock
-    /// writes nothing.
+    /// As [`Node::write`]. A node whose statement has not started or has
+    /// ended by its own clock writes nothing.
     pub fn write_under(
         &mut self,
         root: Root,
@@ -347,7 +403,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         draft: Draft,
     ) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
-        self.change(root, owner.id, ActsBy::Statement(statement), draft)
+        self.change(root, owner, ActsBy::Statement(statement), draft)
     }
 
     /// Writes a statement under `root`.
@@ -357,7 +413,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node may not state it, or could not make it
     /// durable. Nothing is written then.
     pub fn state(&mut self, root: Root, statement: Statement) -> Result<Entry, WriteError> {
-        self.append(&Target::Under(root), &Content::Statement(statement))
+        self.append(
+            &Target::Under(root),
+            &Content::Statement(Box::new(statement)),
+        )
     }
 
     fn change(
@@ -428,22 +487,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
     pub fn sign_receipt(&mut self, root: Root) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
         let own = ChainId::of(&self.key(), &root);
-        let mut heads = Vec::new();
-        for chain in self.journal.chains()? {
-            if !matches!(self.opening(&chain)?, Some((_, under)) if under == root) {
-                continue;
-            }
-            let head = match self.head(&chain)? {
+        let heads = self
+            .engine
+            .chains_under(&root)
+            .into_iter()
+            .filter_map(|chain| match self.read_head(&chain) {
                 HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
                 // NOTE(ts): a signer names one entry at one number, so for a
                 // forked chain it repeats what it named before the fork.
-                HeadReading::Forked(_) => self.last_named(&own, &chain)?,
+                HeadReading::Forked(_) => self.engine.counted_head(&own, &chain),
                 HeadReading::Unknown => None,
-            };
-            heads.extend(head);
-        }
+            })
+            .collect();
         let receipt = Receipt::new(
-            owner.id,
+            owner,
             ListVersion::FIRST,
             self.identity.node,
             heads,
@@ -458,6 +515,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// Returns an error if the journal fails. A verdict is not an error.
+    /// After an error the node's memory may be ahead of its journal, and
+    /// the node is opened again.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Verdict, JournalError> {
         self.expire()?;
         let unverified = match Unverified::decode(bytes) {
@@ -467,12 +526,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let header = unverified.header();
         let known = match header.opening() {
             Some(opening) => Some(opening),
-            None => self.opening(&header.chain())?,
+            None => self.engine.opening(&header.chain()),
         };
-        let Some((key, _)) = known else {
+        let Some(opening) = known else {
             return Ok(Verdict::Refused(Refusal::UnknownChain(header.chain())));
         };
-        let verified = match unverified.verify(&key) {
+        let verified = match unverified.verify(&opening.0) {
             Ok(verified) => verified,
             Err(unsound) => return Ok(Verdict::Refused(Refusal::Unsound(unsound))),
         };
@@ -482,78 +541,81 @@ impl<J: Journal, S: Signer> Node<J, S> {
             // and never journaled. This build has no such memory yet.
             Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
         };
-        if let Some(held) = self.journal.entry(&durable.header().id())?
-            && (matches!(held.delivery(), Delivery::Full(_))
-                || matches!(durable.delivery(), Delivery::Withheld(_)))
+        let id = durable.header().id();
+        if let Some(held) = self.engine.kept(&id)
+            && (held.is_full() || matches!(durable.delivery(), Delivery::Withheld(_)))
         {
             return Ok(Verdict::Duplicate);
         }
-        let weighed = self.weigh(&durable)?;
-        self.keep(durable, &weighed)?;
-        self.settle()?;
-        Ok(weighed.verdict)
+        let kept = Kept::of(&durable, opening);
+        // NOTE(ts): an entry that is refused on arrival is not kept. A kept
+        // entry that is refused later stays, in quarantine, where it is
+        // evidence of nothing. So a node that kept it and a node that
+        // refused it show the same.
+        let would = self.engine.would(&kept);
+        if matches!(would.verdict, Verdict::Refused(_)) {
+            return Ok(would.verdict);
+        }
+        self.take(durable, kept)?;
+        Ok(self
+            .standing_of(&id)
+            .map_or(would.verdict, |standing| standing.verdict))
     }
 
-    /// Holds for the owner every provisional entry whose statement expired
-    /// by this node's clock. A node calls it as often as it shows entries.
+    /// Reads the clock, and judges again every entry whose standing the
+    /// clock decides: held when its statement ended, shown when its
+    /// statement started. A node calls it as often as it shows entries.
     ///
     /// # Errors
     ///
     /// Returns an error if the journal fails.
     pub fn expire(&mut self) -> Result<(), JournalError> {
-        let now = self.env.clock.now();
-        let due: Vec<EntryId> = self
-            .provisional
-            .iter()
-            .filter(|(_, until)| **until < now)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in due {
-            match self.journal.entry(&id)? {
-                Some(record) => {
-                    self.rejudge(&record)?;
-                }
-                None => {
-                    self.provisional.remove(&id);
-                }
-            }
-        }
-        Ok(())
+        let moves = self.engine.tick(self.env.clock.now());
+        self.commit(None, moves)
     }
 
     /// The newest entry of `chain` in this node's copy, with its standing.
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal cannot be read.
+    /// None in this build, which answers from memory. A node that reads
+    /// its journal for the answer returns the journal's error.
     pub fn head(&self, chain: &ChainId) -> Result<HeadReading, JournalError> {
-        let Some((key, root)) = self.opening(chain)? else {
-            return Ok(HeadReading::Unknown);
+        Ok(self.read_head(chain))
+    }
+
+    fn read_head(&self, chain: &ChainId) -> HeadReading {
+        let Some((key, root)) = self.engine.opening(chain) else {
+            return HeadReading::Unknown;
         };
-        let fork = self
-            .journal
-            .forks()?
-            .into_iter()
-            .find(|(forked, _)| forked == chain);
-        if let Some((_, number)) = fork {
-            return Ok(HeadReading::Forked(Fork {
+        if let Some(number) = self.engine.fork_point(chain) {
+            return HeadReading::Forked(Fork {
                 key,
                 chain: *chain,
                 number,
-            }));
+            });
         }
-        let Some(copy) = self.copy_head(chain)? else {
-            return Ok(HeadReading::Unknown);
+        let Some(copy) = self.engine.tip(chain) else {
+            return HeadReading::Unknown;
         };
-        let known = self
-            .receipted(&root, chain)?
-            .into_iter()
-            .map(|(_, head)| head)
-            .max_by_key(|head| head.number);
-        Ok(match known {
+        // NOTE(ts): the latest head each receipt signer of the root's owner
+        // named, below the fork of the signer's own chain.
+        let known = self.engine.owner(&root).ok().and_then(|owner| {
+            owner
+                .nodes
+                .members()
+                .iter()
+                .filter(|member| member.roles.signs_receipts())
+                .filter_map(|member| {
+                    self.engine
+                        .counted_head(&ChainId::of(&member.key, &root), chain)
+                })
+                .max_by_key(|head| head.number)
+        });
+        match known {
             Some(known) if known.number > copy.number => HeadReading::Behind { copy, known },
             _ => HeadReading::Current(copy),
-        })
+        }
     }
 
     /// Compares another node's head of a chain with this node's copy.
@@ -562,7 +624,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns an error if the journal cannot be read.
     pub fn compare(&self, theirs: &ChainHead) -> Result<Comparison, JournalError> {
-        let mine = match self.head(&theirs.chain)? {
+        let mine = match self.read_head(&theirs.chain) {
             HeadReading::Unknown => return Ok(Comparison::Unknown),
             HeadReading::Forked(_) => return Ok(Comparison::Diverged),
             HeadReading::Current(mine) | HeadReading::Behind { copy: mine, .. } => mine,
@@ -589,8 +651,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Group(group)
     }
 
-    fn owner_or_refuse(&self, root: &Root) -> Result<Owner, WriteError> {
-        self.owner(root)?
+    fn owner_or_refuse(&self, root: &Root) -> Result<PrincipalId, WriteError> {
+        self.engine
+            .owner(root)
+            .map(|owner| owner.id)
             .map_err(|awaiting| WriteError::NotAccepted(Verdict::Pending(awaiting)))
     }
 
@@ -604,20 +668,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
             Target::Under(root) => {
                 let chain = ChainId::of(&key, root);
-                match self.journal.top(&chain)? {
+                // NOTE(ts): a node whose own chain forked writes nothing
+                // more in it. Key replacement gives it a new key.
+                if self.engine.fork_point(&chain).is_some() {
+                    return Err(WriteError::NotAccepted(Verdict::Held));
+                }
+                match self.engine.tip(&chain) {
                     None => Place::First {
                         key,
                         opens: Opens::Under(*root),
                     },
-                    Some(top) => {
-                        let records = self.journal.at(&chain, top)?;
-                        let head = match records.as_slice() {
-                            [only] => only.header().head(),
-                            _ => None,
-                        };
-                        let head = head.ok_or(WriteError::NotAccepted(Verdict::Held))?;
-                        Place::Next(Link::after(&head).ok_or(WriteError::ChainFull)?)
-                    }
+                    Some(head) => Place::Next(Link::after(&head).ok_or(WriteError::ChainFull)?),
                 }
             }
         };
@@ -631,144 +692,61 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Placed::Durable(durable) = verified.placed() else {
             return Err(WriteError::Unbuildable("a node's own write is numbered"));
         };
+        let opening = match durable.header().opening() {
+            Some(opening) => opening,
+            None => self
+                .engine
+                .opening(&durable.header().chain())
+                .ok_or(WriteError::Unbuildable("a later entry of a chain not held"))?,
+        };
         // NOTE(ts): a node's own entry passes the checks a received one
         // does, and nothing is written unless it is accepted. A quarantined
         // entry in the node's own chain would fork it on the next write.
-        let weighed = self.weigh(&durable)?;
-        if weighed.verdict == Verdict::Accepted {
-            self.keep(durable, &weighed)?;
-            self.settle()?;
+        let kept = Kept::of(&durable, opening);
+        let would = self.engine.would(&kept);
+        if would.verdict == Verdict::Accepted {
+            self.take(durable, kept)?;
             Ok(entry)
         } else {
-            Err(WriteError::NotAccepted(weighed.verdict))
+            Err(WriteError::NotAccepted(would.verdict))
         }
     }
 
-    /// Stores `durable` on the shelf its verdict names, and freezes the key
-    /// if the entry shares its number with another.
-    fn keep(&mut self, durable: Durable, weighed: &Weighed) -> Result<(), JournalError> {
-        let Some(onto) = weighed.verdict.shelf() else {
+    /// Takes `durable` into the kept set and stores it, with every entry
+    /// it moves to another shelf, in one commit. So a node that stops in
+    /// between never shows a write past a removal.
+    fn take(&mut self, durable: Durable, kept: Kept) -> Result<(), JournalError> {
+        let moves = self.engine.arrive(kept);
+        self.commit(Some(durable), moves)
+    }
+
+    fn commit(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
+        let mut batch = Vec::new();
+        let new = arrival.as_ref().map(|durable| durable.header().id());
+        if let Some(durable) = arrival {
+            let onto = self
+                .engine
+                .standing(&durable.header().id())
+                .map_or(Shelf::Quarantined, Standing::shelf);
+            batch.push(Record::new(durable, onto));
+        }
+        for (id, onto) in moves {
+            if Some(id) != new
+                && let Some(mut record) = self.journal.entry(&id)?
+            {
+                record.shelf = onto;
+                batch.push(record);
+            }
+        }
+        if batch.is_empty() {
             return Ok(());
-        };
-        let header = durable.header().clone();
-        let number = durable.number();
-        self.place(Record::new(durable, onto), weighed.until)?;
-        let chain = header.chain();
-        if self.journal.at(&chain, number)?.len() > 1 {
-            if let Some((key, _)) = self.opening(&chain)? {
-                self.frozen.insert(key);
-            }
-            // NOTE(ts): the entries this one forked from were accepted before
-            // the fork was known, and stand now only if receipts cover them.
-            let mut at = Some(number);
-            while let Some(number) = at {
-                let records = self.journal.at(&chain, number)?;
-                if records.is_empty() {
-                    break;
-                }
-                for record in records {
-                    self.rejudge(&record)?;
-                }
-                at = number.next();
-            }
         }
-        Ok(())
-    }
-
-    /// Judges again every entry that was set aside, until nothing moves.
-    fn settle(&mut self) -> Result<(), JournalError> {
-        loop {
-            let mut moved = false;
-            for record in self.journal.set_aside()? {
-                moved |= self.rejudge(&record)?;
-            }
-            if !moved {
-                return Ok(());
-            }
-        }
-    }
-
-    /// Brings the indexes in memory in line with what `record` now is.
-    fn reindex(&mut self, record: &Record) -> Result<(), JournalError> {
-        if record.shelf != Shelf::Quarantined {
-            let number = record.number();
-            self.reached
-                .entry(record.header().chain())
-                .and_modify(|reached| *reached = number.max(*reached))
-                .or_insert(number);
-        }
-        if let Some((_, root)) = self.opening(&record.header().chain())? {
-            self.state.index(root, record);
-        }
-        Ok(())
-    }
-
-    fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
-        // NOTE(ts): an entry that was kept is never dropped by a later
-        // judgment. It stays where it was for the owner to see.
-        let weighed = self.weigh(record.durable())?;
-        let Some(onto) = weighed.verdict.shelf() else {
-            return Ok(false);
-        };
-        if onto == record.shelf {
-            self.note(record.header().id(), onto, weighed.until);
-            return Ok(false);
-        }
-        let mut moved = record.clone();
-        moved.shelf = onto;
-        self.place(moved, weighed.until)?;
-        Ok(true)
-    }
-
-    /// Stores `record` on its shelf. When it is a removal or a receipt that
-    /// is accepted, the entries it moves change shelf in the same commit, so
-    /// a node that stops in between never shows a write past a removal.
-    fn place(&mut self, record: Record, until: Option<WallTime>) -> Result<(), JournalError> {
-        let header = record.header().clone();
-        let onto = record.shelf;
-        let mut moved = Vec::new();
-        if onto == Shelf::Accepted {
-            let touched = self.touched_by(&record)?;
-            self.arriving = Some(record.clone());
-            let weighed: Result<Vec<Weighed>, JournalError> = touched
-                .iter()
-                .map(|touched| self.weigh(touched.durable()))
-                .collect();
-            self.arriving = None;
-            for (mut touched, weighed) in touched.into_iter().zip(weighed?) {
-                // NOTE(ts): an entry that was kept is never dropped, so a
-                // verdict that keeps nothing leaves it where it was.
-                if let Some(shelf) = weighed.verdict.shelf() {
-                    touched.shelf = shelf;
-                    moved.push((touched, weighed.until));
-                }
-            }
-        }
-        let mut batch = vec![record];
-        batch.extend(moved.iter().map(|(touched, _)| touched.clone()));
         self.journal.commit(batch.clone())?;
-        for stored in &batch {
-            self.reindex(stored)?;
-        }
-        self.note(header.id(), onto, until);
-        for (touched, until) in moved {
-            self.note(touched.header().id(), touched.shelf, until);
-        }
-        if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
-            self.roots.insert(root, header.id());
+        for record in &batch {
+            if let Some((_, root)) = self.engine.opening(&record.header().chain()) {
+                self.state.index(root, record);
+            }
         }
         Ok(())
-    }
-
-    /// Keeps the list of provisional entries in step with the journal.
-    fn note(&mut self, id: EntryId, onto: Shelf, until: Option<WallTime>) {
-        match (onto, until) {
-            (Shelf::Accepted, Some(until)) => {
-                self.provisional.insert(id, until);
-            }
-            _ => {
-                self.provisional.remove(&id);
-            }
-        }
     }
 }

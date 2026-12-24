@@ -1,10 +1,9 @@
 //! What a node answers when it is handed an entry.
 
 use myko_entry::{
-    ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, PrincipalId,
-    PublicKey, Root, RuleSet, Sequence, Unsound,
+    ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, NodeId,
+    PrincipalId, PublicKey, Root, RuleSet, Sequence, Unsound,
 };
-use myko_journal::Shelf;
 
 /// A part of the model this build does not have. Each is one unit of work.
 ///
@@ -57,29 +56,35 @@ pub enum Awaiting {
     /// A grant, under the entry's root, that lets this principal make the
     /// change. The entry is made for a principal that does not own the root.
     Grant(PrincipalId),
-    /// The entries after it in its chain, up to this number, which a removal
-    /// names as the last accepted. Until they arrive this node cannot tell
-    /// whether the entry is on the branch the removal accepts.
-    Successor { chain: ChainId, number: Sequence },
+    /// A statement the entry's signer may not make for itself. A node-key
+    /// statement waits for the owner's list, or an accepted statement under
+    /// the root, to name its node.
+    Naming(NodeId),
 }
 
-/// Why the statement an entry names did not allow it at its point in its
+/// Why the statement an entry rests on did not allow it at its point in its
 /// chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lapse {
-    /// The statement expired, and no trusted receipt from before the expiry
+    /// The statement ended, and no trusted receipt dated inside its span
     /// covers the entry.
     Expired { statement: EntryId },
-    /// The statement was removed, and the entry is past the last entry the
-    /// removal names for its chain. A receipt plays no part.
+    /// The statement has not started by this node's clock, and no trusted
+    /// receipt dated inside its span covers the entry.
+    NotYet { statement: EntryId },
+    /// The statement sits at or past a fork of its own chain, and receipts
+    /// from a majority of the owner's voters do not cover it.
+    SetAside { statement: EntryId },
+    /// The statement was removed, and the entry is not the entry the removal
+    /// names for its chain nor one that entry links back to. A receipt plays
+    /// no part.
     Removed {
         statement: EntryId,
         removal: EntryId,
     },
 }
 
-/// Two entries with one number in one chain. It freezes the key. It says
-/// nothing about why.
+/// Two entries with one number in one chain. It says nothing about why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fork {
     pub key: PublicKey,
@@ -168,28 +173,16 @@ pub enum Verdict {
     /// answers `Unjudged(Missing::Transient)` and is not kept: it is never
     /// journaled, and the unit that holds it in memory is not built.
     Unjudged(Missing),
-    /// Kept for the owner. Its key is frozen, and receipts from a majority of
-    /// the owner's voters do not cover it.
+    /// Kept for the owner. It sits past a fork of its chain, and receipts
+    /// from a majority of the owner's voters do not cover it.
     Held,
     /// Kept for the owner, as `Held`. This entry shares its number with
     /// another.
     Forked(Fork),
-    /// Kept for the owner, and not shown. The statement it names did not
+    /// Kept for the owner, and not shown. The statement it rests on did not
     /// allow it at its point in its chain.
     NotInForce(Lapse),
     Refused(Refusal),
-}
-
-impl Verdict {
-    /// Where an entry with this verdict is kept. `None` when it is not kept.
-    pub(crate) const fn shelf(&self) -> Option<Shelf> {
-        match self {
-            Self::Accepted | Self::Withheld => Some(Shelf::Accepted),
-            Self::Unjudged(Missing::Transient) | Self::Duplicate | Self::Refused(_) => None,
-            Self::Pending(_) | Self::Unjudged(_) => Some(Shelf::Quarantined),
-            Self::Held | Self::Forked(_) | Self::NotInForce(_) => Some(Shelf::Held),
-        }
-    }
 }
 
 /// What a node says about the newest entry of a chain it holds a copy of.

@@ -89,7 +89,7 @@ impl Sealed {
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
             other => match Statement::read(other, &mut reader)? {
-                Some(statement) => Content::Statement(statement),
+                Some(statement) => Content::Statement(Box::new(statement)),
                 None => return Ok(Opened::UnknownKind(other.to_owned())),
             },
         };
@@ -121,7 +121,7 @@ pub enum Content {
     Change(Box<Change>),
     Receipt(Receipt),
     ChangeNodes(ListChange),
-    Statement(Statement),
+    Statement(Box<Statement>),
 }
 
 impl Content {

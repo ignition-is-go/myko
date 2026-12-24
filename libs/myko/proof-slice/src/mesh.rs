@@ -8,9 +8,10 @@ use myko_entry::{
     Salt, Scope, Seen, Sequence, Signer as _, Signs, Statement, Subject, ThingId, TypeName,
     Unsigned, WallTime,
 };
-use myko_journal::{Journal as _, MemoryJournal, Shelf};
+use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
-    Clock, Draft, Entropy, Env, HeadReading, Identity, Node, Shown, Verdict, WriteError,
+    Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, Node, Shown, Verdict,
+    WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -71,6 +72,9 @@ pub struct Mesh {
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
     forged: BTreeMap<ChainId, ChainHead>,
+    /// A case that measures cost, or holds very many entries, sets this.
+    /// Every other delivery is followed by [`Mesh::audit`].
+    pub unaudited: bool,
 }
 
 impl Mesh {
@@ -165,7 +169,7 @@ impl Mesh {
         let seed = self.seat(who)?.seed;
         let node = self.open(seed, disk)?;
         self.seat_mut(who)?.node = node;
-        Ok(())
+        self.audited(who)
     }
 
     /// Starts a second node from a copy of a node's disk, with the same key.
@@ -235,14 +239,56 @@ impl Mesh {
 
     /// Hands `to` an entry with its content.
     pub fn deliver(&mut self, to: Who, entry: &Entry) -> Outcome<Verdict> {
-        let bytes = Delivery::Full(entry.clone()).encode();
-        Ok(self.node_mut(to)?.receive(&bytes)?)
+        self.deliver_bytes(to, &Delivery::Full(entry.clone()).encode())
     }
 
     /// Hands `to` an entry's header and withholds its content.
     pub fn deliver_header(&mut self, to: Who, entry: &Entry) -> Outcome<Verdict> {
-        let bytes = Delivery::Withheld(entry.header().clone()).encode();
-        Ok(self.node_mut(to)?.receive(&bytes)?)
+        self.deliver_bytes(to, &Delivery::Withheld(entry.header().clone()).encode())
+    }
+
+    /// Where the standing a node answers, or the shelf its journal stores,
+    /// differs from the standing function applied to every record on the
+    /// node's disk. A correct node gives none.
+    ///
+    /// The disk is read whole here, without the node's own loader, and the
+    /// node's own audit is added.
+    pub fn audit(&mut self, who: Who) -> Outcome<Vec<Disagreement>> {
+        let mut found = self.node_mut(who)?.audit()?;
+        let now = WallTime(self.clock.get());
+        let node = self.node(who)?;
+        let records: Vec<&Record> = node.journal().records().collect();
+        let reference = standing(records.iter().map(|record| record.durable()), now);
+        for record in records {
+            let entry = record.header().id();
+            let expected = reference.get(&entry);
+            let answered = node.standing_of(&entry);
+            let shelved = expected.is_some_and(|expected| expected.shelf() == record.shelf);
+            if (expected != answered.as_ref() || !shelved)
+                && found.iter().all(|one| one.entry != entry)
+            {
+                found.push(Disagreement {
+                    entry,
+                    reference: expected.cloned(),
+                    node: answered,
+                    shelf: Some(record.shelf),
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fails the case unless the node agrees with the standing function.
+    pub fn audited(&mut self, who: Who) -> Outcome {
+        if self.unaudited {
+            return Ok(());
+        }
+        match self.audit(who)?.as_slice() {
+            [] => Ok(()),
+            found => {
+                Err(format!("the node disagrees with the standing function: {found:#?}").into())
+            }
+        }
     }
 
     /// Passes on what `from` accepted of `chain`, in order, as a relay does.
@@ -482,7 +528,9 @@ impl Mesh {
 
     /// Hands `to` bytes as they came off the wire.
     pub fn deliver_bytes(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
-        Ok(self.node_mut(to)?.receive(bytes)?)
+        let verdict = self.node_mut(to)?.receive(bytes)?;
+        self.audited(to)?;
+        Ok(verdict)
     }
 }
 
@@ -548,6 +596,7 @@ impl Mesh {
                 ty: note(),
                 subject: Subject::Entity(scope.into()),
             },
+            not_before: None,
             not_after: None,
         };
         Ok(self.node_mut(by)?.state(root, Statement::Grant(grant))?)
@@ -565,6 +614,7 @@ impl Mesh {
             holder: Holder::Principal(to),
             access: Access::Write,
             scope: Scope::Type(ty.clone()),
+            not_before: None,
             not_after: None,
         };
         Ok(self.node_mut(by)?.state(root, Statement::Grant(grant))?)
@@ -610,6 +660,7 @@ impl Mesh {
         let acts = ActsFor {
             node: self.node(node)?.id(),
             principal: self.owner_of(by, root)?,
+            not_before: None,
             not_after: Some(expires),
         };
         Ok(self.node_mut(by)?.state(root, Statement::ActsFor(acts))?)
@@ -674,6 +725,7 @@ impl Mesh {
             lender: *lender,
             node: node.id(),
             borrower,
+            not_before: None,
             not_after: None,
         };
         Ok(self
@@ -692,7 +744,7 @@ impl Mesh {
         match self.node_mut(by)?.state(root, accepted.clone()) {
             Ok(entry) => Ok(entry),
             Err(WriteError::NotAccepted(_)) => {
-                self.forge_content(by, root, &Content::Statement(accepted))
+                self.forge_content(by, root, &Content::Statement(Box::new(accepted)))
             }
             Err(error) => Err(error.into()),
         }

@@ -9,7 +9,7 @@ use myko_entry::{
     TypeName,
 };
 use myko_journal::Shelf;
-use myko_node::{Awaiting, Draft, Missing, Verdict};
+use myko_node::{Awaiting, Draft, Verdict};
 use myko_proof_slice::{Outcome, Shown, Who, World, named, note, removal};
 
 /// A collision's members in the order they are shown. `None` is an absence.

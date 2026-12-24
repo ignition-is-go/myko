@@ -14,7 +14,7 @@ use crate::{
     key::PublicKey,
     statement::{
         Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
-        Statement,
+        Span, Statement,
     },
     subject::{EntityRef, Subject, TypeName},
 };
@@ -133,28 +133,34 @@ fn acting_vectors() -> Outcome<Vec<Vector>> {
             statement: Statement::ActsFor(ActsFor {
                 node,
                 principal: one,
+                not_before: Some(WallTime(500)),
                 not_after: Some(WallTime(1_000)),
             }),
             bytes: Spelled::kind("myko/acts-for/1")
                 .text(NODE)
                 .text(&one.to_string())
                 .tag(1)
+                .u64(500)
+                .tag(1)
                 .u64(1_000),
-            hash: "blake3:1ba9ebd540cbdb361f9d39069457b850e2b1680e56b28dc9ee374803ddb62ff8",
+            hash: "blake3:4d3315fb87a9fb909631f7cd988cfc711bd20e3c291a38b69f191b237406dd15",
         },
         Vector {
             statement: Statement::Lending(Lending {
                 lender: two,
                 node,
                 borrower: one,
+                not_before: Some(WallTime(700)),
                 not_after: None,
             }),
             bytes: Spelled::kind("myko/lending/1")
                 .text(&two.to_string())
                 .text(NODE)
                 .text(&one.to_string())
+                .tag(1)
+                .u64(700)
                 .tag(0),
-            hash: "blake3:2c0818fb55837b0d16534db97302a18d1f7c12e458bfcb5e7b84ee1f35aeedf0",
+            hash: "blake3:c2a2068ed1f03dbabe4e871693bc7d27dd33404324b018ef989bf2c2b84c54b1",
         },
         Vector {
             statement: Statement::LendingAccepted(LendingAccepted { lending: three }),
@@ -175,6 +181,7 @@ fn grant_vectors() -> Outcome<Vec<Vector>> {
                 holder: Holder::Principal(two),
                 access: Access::Write,
                 scope: Scope::Type(note()),
+                not_before: None,
                 not_after: None,
             }),
             bytes: Spelled::kind("myko/grant/1")
@@ -183,8 +190,9 @@ fn grant_vectors() -> Outcome<Vec<Vector>> {
                 .tag(2)
                 .tag(2)
                 .note()
+                .tag(0)
                 .tag(0),
-            hash: "blake3:53340f9cddf047680b1432393ca1d44b6d6760c455a4a6de20cf52c8b089d6e4",
+            hash: "blake3:1848b0928a3d227e7713a29a440001c71927f272d1380846f28c120a127aac57",
         },
         Vector {
             statement: Statement::Grant(Grant {
@@ -194,6 +202,7 @@ fn grant_vectors() -> Outcome<Vec<Vector>> {
                     ty: note(),
                     subject: Subject::Entity("note-1".into()),
                 },
+                not_before: None,
                 not_after: Some(WallTime(2_000)),
             }),
             // The subject is written as a change writes it: tag 1 and the
@@ -206,24 +215,29 @@ fn grant_vectors() -> Outcome<Vec<Vector>> {
                 .note()
                 .tag(1)
                 .text("note-1")
+                .tag(0)
                 .tag(1)
                 .u64(2_000),
-            hash: "blake3:b3ae461f8d3b2bfda1387354706abdaa5c004670f90e34c66cbb6e1b4b2d04fa",
+            hash: "blake3:f13e587e517e097cf0ffa8e1bc905ef408793dc6742bc4d887df3040236553d1",
         },
         Vector {
             statement: Statement::Grant(Grant {
                 holder: Holder::Node(node),
                 access: Access::Write,
                 scope: Scope::Root,
-                not_after: None,
+                not_before: Some(WallTime(3_000)),
+                not_after: Some(WallTime(3_000)),
             }),
             bytes: Spelled::kind("myko/grant/1")
                 .tag(2)
                 .text(NODE)
                 .tag(2)
                 .tag(1)
-                .tag(0),
-            hash: "blake3:63f0c2e9c643efa245aa5904b236eb498f94639b26fb86a34383344ad66e9646",
+                .tag(1)
+                .u64(3_000)
+                .tag(1)
+                .u64(3_000),
+            hash: "blake3:7e1abb413a19cd0004e770f4cf2d650587cd6356b5f31b0cd45dcd81d4f4e2dc",
         },
         Vector {
             statement: Statement::Removal(
@@ -253,7 +267,10 @@ fn statements() -> Outcome<Vec<Statement>> {
 }
 
 fn seal(statement: &Statement) -> Sealed {
-    Sealed::seal(&Content::Statement(statement.clone()), Salt([0; 32]))
+    Sealed::seal(
+        &Content::Statement(Box::new(statement.clone())),
+        Salt([0; 32]),
+    )
 }
 
 fn open(bytes: &[u8]) -> Result<Opened, Malformed> {
@@ -295,7 +312,7 @@ fn each_statement_kind_has_the_bytes_of_its_vector() -> Outcome {
         assert_eq!(sealed.hash().0.to_string(), vector.hash);
         assert_eq!(
             sealed.open()?,
-            Opened::Content(Content::Statement(vector.statement))
+            Opened::Content(Content::Statement(Box::new(vector.statement)))
         );
     }
     Ok(())
@@ -328,29 +345,14 @@ fn a_statement_cut_short_is_refused() -> Outcome {
 
 #[test]
 fn an_unknown_tag_in_a_statement_is_refused() -> Outcome {
-    let principal = principal('1')?.to_string();
     let entry = entry('3')?.to_string();
-    let cases: [(Vec<u8>, &'static str, u8); 10] = [
+    let cases: [(Vec<u8>, &'static str, u8); 7] = [
         (
             written("myko/node-key/1", |writer| {
                 writer.text(NODE).text(KEY).tag(2);
             }),
             "endpoint",
             2,
-        ),
-        (
-            written("myko/acts-for/1", |writer| {
-                writer.text(NODE).text(&principal).tag(2);
-            }),
-            "end",
-            2,
-        ),
-        (
-            written("myko/lending/1", |writer| {
-                writer.text(&principal).text(NODE).text(&principal).tag(9);
-            }),
-            "end",
-            9,
         ),
         (
             written("myko/grant/1", |writer| {
@@ -388,17 +390,69 @@ fn an_unknown_tag_in_a_statement_is_refused() -> Outcome {
             4,
         ),
         (
-            written("myko/grant/1", |writer| {
-                writer.tag(2).text(NODE).tag(1).tag(1).tag(2);
+            written("myko/removal/1", |writer| {
+                writer.tag(2).text(&entry).u64(0);
+            }),
+            "removal",
+            2,
+        ),
+    ];
+    for (bytes, what, tag) in cases {
+        assert_eq!(open(&bytes), Err(Malformed::UnknownTag { what, tag }));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unknown_tag_in_a_start_or_an_end_is_refused() -> Outcome {
+    let principal = principal('1')?.to_string();
+    let cases: [(Vec<u8>, &'static str, u8); 6] = [
+        (
+            written("myko/acts-for/1", |writer| {
+                writer.text(NODE).text(&principal).tag(2);
+            }),
+            "start",
+            2,
+        ),
+        (
+            written("myko/acts-for/1", |writer| {
+                writer.text(NODE).text(&principal).tag(0).tag(2);
             }),
             "end",
             2,
         ),
         (
-            written("myko/removal/1", |writer| {
-                writer.tag(2).text(&entry).u64(0);
+            written("myko/lending/1", |writer| {
+                writer.text(&principal).text(NODE).text(&principal).tag(9);
             }),
-            "removal",
+            "start",
+            9,
+        ),
+        (
+            written("myko/lending/1", |writer| {
+                writer
+                    .text(&principal)
+                    .text(NODE)
+                    .text(&principal)
+                    .tag(1)
+                    .u64(4)
+                    .tag(9);
+            }),
+            "end",
+            9,
+        ),
+        (
+            written("myko/grant/1", |writer| {
+                writer.tag(2).text(NODE).tag(1).tag(1).tag(2);
+            }),
+            "start",
+            2,
+        ),
+        (
+            written("myko/grant/1", |writer| {
+                writer.tag(2).text(NODE).tag(1).tag(1).tag(0).tag(2);
+            }),
+            "end",
             2,
         ),
     ];
@@ -470,7 +524,7 @@ fn a_removal_names_one_last_entry_for_each_chain_in_chain_order() -> Outcome {
     };
     assert_eq!(
         open(&listed(&[(low, 1), (high, 7)]))?,
-        Opened::Content(Content::Statement(Statement::Removal(removal)))
+        Opened::Content(Content::Statement(Box::new(Statement::Removal(removal))))
     );
     for unordered in [[(high, 7), (low, 1)], [(low, 1), (low, 1)]] {
         assert_eq!(
@@ -555,6 +609,7 @@ fn write_access_reads_and_read_access_does_not_write() -> Outcome {
         holder: Holder::Node(node),
         access,
         scope: Scope::Root,
+        not_before: None,
         not_after: None,
     };
     assert!(grant(Access::Write).allows(Access::Write, &note(), &entity));
@@ -564,11 +619,60 @@ fn write_access_reads_and_read_access_does_not_write() -> Outcome {
 }
 
 #[test]
-fn only_a_statement_with_an_end_has_one() -> Outcome {
-    let ends: Vec<_> = statements()?
+fn only_a_statement_with_a_start_or_an_end_has_one() -> Outcome {
+    let spans: Vec<_> = statements()?
         .iter()
-        .filter_map(Statement::not_after)
+        .map(Statement::span)
+        .filter(Span::is_bounded)
+        .map(|span| (span.not_before, span.not_after))
         .collect();
-    assert_eq!(ends, [WallTime(1_000), WallTime(2_000)]);
+    assert_eq!(
+        spans,
+        [
+            (Some(WallTime(500)), Some(WallTime(1_000))),
+            (Some(WallTime(700)), None),
+            (None, Some(WallTime(2_000))),
+            (Some(WallTime(3_000)), Some(WallTime(3_000))),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_span_includes_its_start_and_its_end() {
+    let span = Span {
+        not_before: Some(WallTime(10)),
+        not_after: Some(WallTime(20)),
+    };
+    assert!(span.is_early(WallTime(9)));
+    assert!(!span.is_early(WallTime(10)));
+    assert!(!span.is_late(WallTime(20)));
+    assert!(span.is_late(WallTime(21)));
+    assert!(!Span::ALWAYS.is_early(WallTime(0)));
+    assert!(!Span::ALWAYS.is_late(WallTime(u64::MAX)));
+    assert!(!Span::ALWAYS.is_bounded());
+}
+
+#[test]
+fn a_statement_that_ends_before_it_starts_is_refused() -> Outcome {
+    let principal = principal('1')?.to_string();
+    let spanned = |start: u64, end: u64| {
+        written("myko/acts-for/1", |writer| {
+            writer
+                .text(NODE)
+                .text(&principal)
+                .tag(1)
+                .u64(start)
+                .tag(1)
+                .u64(end);
+        })
+    };
+    assert!(matches!(open(&spanned(5, 5)), Ok(Opened::Content(_))));
+    assert_eq!(
+        open(&spanned(6, 5)),
+        Err(Malformed::Invalid(
+            "a statement starts no later than it ends"
+        ))
+    );
     Ok(())
 }

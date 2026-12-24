@@ -37,6 +37,7 @@ fn grant_to(w: &World, node: Who, access: Access, scope: Scope) -> Outcome<State
         holder: Holder::Node(w.mesh.node(node)?.id()),
         access,
         scope,
+        not_before: None,
         not_after: None,
     }))
 }
@@ -48,7 +49,7 @@ fn state(mesh: &mut Mesh, by: Who, root: Root, statement: Statement) -> Outcome<
 /// A statement signed with `by`'s key without `by`'s own checks.
 fn forged(w: &World, by: Who, root: Root, statement: Statement) -> Outcome<Entry> {
     w.mesh
-        .forge_content(by, root, &Content::Statement(statement))
+        .forge_content(by, root, &Content::Statement(Box::new(statement)))
 }
 
 /// A write `by` signs for `made_for`, naming `statement`, without `by`'s
@@ -115,6 +116,7 @@ fn a_statement_for_an_owner_is_signed_by_one_of_its_designated_nodes() -> Outcom
     let acts = Statement::ActsFor(ActsFor {
         node: w.mesh.node(guest)?.id(),
         principal: w.owner,
+        not_before: None,
         not_after: None,
     });
     let grant = grant_to(&w, guest, Access::Write, Scope::Root)?;
@@ -142,6 +144,7 @@ fn an_acts_for_statement_names_the_owner_of_the_root_it_sits_under() -> Outcome 
     let acts = Statement::ActsFor(ActsFor {
         node: w.mesh.node(guest)?.id(),
         principal: other,
+        not_before: None,
         not_after: None,
     });
     let misplaced = forged(&w, granter, w.project, acts.clone())?;
@@ -208,6 +211,7 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
             lender: w.owner,
             node: w.mesh.node(node)?.id(),
             borrower,
+            not_before: None,
             not_after: None,
         }))
     };
@@ -611,6 +615,7 @@ fn a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant() -> O
             holder: Holder::Principal(person),
             access: Access::Read,
             scope: Scope::Root,
+            not_before: None,
             not_after: None,
         }),
     )?;
@@ -787,9 +792,77 @@ fn a_first_key_states_its_own_node_id_and_no_other() -> Outcome {
         );
         assert_eq!(w.mesh.shelf(receiver, &entry)?, Some(Shelf::Quarantined));
     }
-    let own = state(&mut w.mesh, guest, w.project, stated(guest_id, guest_key))?;
-    assert_eq!(w.mesh.deliver(granter, &own)?, Verdict::Accepted);
-    assert_eq!(w.mesh.shelf(guest, &own)?, Some(Shelf::Accepted));
+    // A node on the owner's list states its own key.
+    let own = state(&mut w.mesh, granter, w.project, stated(other_id, other_key))?;
+    assert_eq!(w.mesh.deliver(peer, &own)?, Verdict::Accepted);
+    assert_eq!(w.mesh.shelf(granter, &own)?, Some(Shelf::Accepted));
+    Ok(())
+}
+
+#[test]
+fn a_node_key_statement_waits_until_something_accepted_names_its_node() -> Outcome {
+    let stated = |w: &World, node: Who| -> Outcome<Statement> {
+        Ok(Statement::NodeKey(NodeKey {
+            node: w.mesh.node(node)?.id(),
+            key: w.mesh.node(node)?.key(),
+            endpoint: None,
+        }))
+    };
+    // Each way a statement under the root names a node: it acts for the
+    // owner, it holds a grant, it is lent, or its principal holds a grant.
+    for way in 0..4 {
+        let (mut w, [granter, peer, _], guest) = with_guest()?;
+        let unnamed = Verdict::Pending(Awaiting::Naming(w.mesh.node(guest)?.id()));
+        let statement = stated(&w, guest)?;
+        // Well formed, and signed by the key it states. That alone lets it
+        // into nobody's root.
+        refused_to_write(
+            w.mesh.node_mut(guest)?.state(w.project, statement.clone()),
+            &unnamed,
+        )?;
+        let early = forged(&w, guest, w.project, statement)?;
+        assert_eq!(w.mesh.deliver(peer, &early)?, unnamed);
+        assert_eq!(w.mesh.shelf(peer, &early)?, Some(Shelf::Quarantined));
+
+        let (root, naming) = match way {
+            0 => (
+                w.project,
+                vec![
+                    w.mesh
+                        .acts_for(granter, w.project, guest, WallTime(9_000))?,
+                ],
+            ),
+            1 => (
+                w.project,
+                vec![w.mesh.grant(granter, w.project, guest, "note")?],
+            ),
+            2 => {
+                // The guest's own principal lends the guest to the owner,
+                // under the owner's own root.
+                let (_, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+                let lending = w.mesh.lend(guest, w.owner)?;
+                (Root::Principal(w.owner), vec![founding, lending])
+            }
+            _ => {
+                let (theirs, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+                let grant = w.mesh.grant_type(granter, w.project, theirs, &note())?;
+                (w.project, vec![founding, grant])
+            }
+        };
+        for entry in &naming {
+            assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted, "way {way}");
+        }
+        // The statement that waited under that root left quarantine, with
+        // no second delivery. A name under one root lets it into no other.
+        let waited = w.mesh.shelf(peer, &early)?;
+        if root == w.project {
+            assert_eq!(waited, Some(Shelf::Accepted), "way {way}");
+        } else {
+            assert_eq!(waited, Some(Shelf::Quarantined), "way {way}");
+            let there = forged(&w, guest, root, stated(&w, guest)?)?;
+            assert_eq!(w.mesh.deliver(peer, &there)?, Verdict::Accepted);
+        }
+    }
     Ok(())
 }
 
@@ -863,7 +936,7 @@ fn nothing_stands_in_a_chain_a_removal_does_not_name() -> Outcome {
 }
 
 #[test]
-fn an_entry_waits_while_the_chain_up_to_the_named_entry_is_missing() -> Outcome {
+fn an_entry_stands_for_now_until_the_entry_a_removal_names_arrives() -> Outcome {
     let (mut w, [granter, peer, _], guest) = with_guest()?;
     let grant = w.mesh.grant(granter, w.project, guest, "note")?;
     let mut writes = Vec::new();
@@ -880,23 +953,27 @@ fn an_entry_waits_while_the_chain_up_to_the_named_entry_is_missing() -> Outcome 
     for entry in [&grant, &removal] {
         assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted);
     }
-    // The node cannot walk back from the named entry yet, so it cannot tell
-    // whether this one is on the branch the removal accepts.
-    assert_eq!(
-        w.mesh.deliver(peer, first)?,
-        Verdict::Pending(Awaiting::Successor {
-            chain: first.header().chain(),
-            number: head_of(third)?.number,
-        })
-    );
-    w.mesh.deliver(peer, second)?;
-    assert_eq!(w.mesh.shelf(peer, first)?, Some(Shelf::Quarantined));
-    w.mesh.deliver(peer, third)?;
-    w.mesh.deliver(peer, fourth)?;
+    // The node does not hold the named entry, so it cannot walk back from
+    // it. An entry at or below the named number stands for now.
+    for early in [first, second] {
+        assert_eq!(w.mesh.deliver(peer, early)?, Verdict::Accepted);
+        assert!(w.mesh.node(peer)?.is_provisional(&early.header().id()));
+        assert!(w.mesh.visible(peer, w.project, early)?);
+    }
+    assert_eq!(w.mesh.deliver(peer, third)?, Verdict::Accepted);
     for stands in [first, second, third] {
         assert_eq!(w.mesh.shelf(peer, stands)?, Some(Shelf::Accepted));
+        assert!(!w.mesh.node(peer)?.is_provisional(&stands.header().id()));
     }
+    assert_eq!(
+        w.mesh.deliver(peer, fourth)?,
+        Verdict::NotInForce(Lapse::Removed {
+            statement: grant.header().id(),
+            removal: removal.header().id(),
+        })
+    );
     assert_eq!(w.mesh.shelf(peer, fourth)?, Some(Shelf::Held));
+    assert_eq!(w.mesh.audit(peer)?, []);
     Ok(())
 }
 
@@ -1353,7 +1430,7 @@ fn a_removal_on_a_branch_that_does_not_stand_cuts_nothing() -> Outcome {
     let removal = w.mesh.forge_at(
         granter,
         Place::Next(after),
-        &Content::Statement(removal_of(&grant, &[])?),
+        &Content::Statement(Box::new(removal_of(&grant, &[])?)),
     )?;
     for entry in [&grant, &shown] {
         assert_eq!(w.mesh.deliver(peer, entry)?, Verdict::Accepted);
