@@ -1260,8 +1260,8 @@ FORK_SCEN = ((1, True, False, FULL, 2, True), (2, True, False, FULL, 2, False), 
 # Findings: a rule set, some checks off, and the check the run must end on ("" means it must pass).
 FORK_FIND = {(3, True, False, CHAIN, 1): (("receipt-under-cut", ""), ("removal-minority~FREEZE", "NEW-KEY"),
                                           ("removal-needs-both~FREEZE", "REMOVAL")),
-             (2, True, False, FORK, 2): (("receipt-same-branch", ""),
-                                         ("cut-unheld~CUT-HELD", "")),
+             (2, True, False, FULL, 2): (("receipt-same-branch", ""),),
+             (2, True, False, FORK, 2): (("cut-unheld~CUT-HELD", ""),),
              (2, False, False, FULL, 2): (("alt-hold-both~FLIP", ""), ("one-receipt~HOLD", "AT-MOST-ONE")),
              (3, False, False, FORK, 2): (("alt-hold-both~FLIP", ""),),
              (4, False, False, FORK, 2): (("alt-hold-both~FLIP", ""),)}
