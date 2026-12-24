@@ -6,9 +6,9 @@ use std::{
 };
 
 use myko_entry::{
-    Ask, ChainHead, ChainId, Edit, EntityRef, EntryId, Extent, Part, Placing, PublicKey, Reply,
-    Root, Scope, Seen, Sequence, Signer, Spots, Statement, Subject, Unverified, encode_labels,
-    newest_digest, note_name,
+    Ask, ChainHead, ChainId, Counts, Edit, EntityRef, EntryId, Extent, Part, Placing, PublicKey,
+    Reply, Root, Scope, Seen, Sequence, Signer, Spots, Statement, Subject, Unverified,
+    encode_labels, newest_digest, note_name,
 };
 use myko_journal::{Journal, JournalError};
 
@@ -186,7 +186,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 Stage::Entries
             },
             after: None,
+            is_bounded: false,
             until: None,
+            skipped: false,
+            pace: None,
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
             strange: BTreeSet::new(),
@@ -240,14 +243,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         walk.stage = Stage::Rests;
                         walk.queue = self.rests(&walk.root, &followed);
                         if walk.queue.is_empty() {
-                            walk.stage = Stage::Done(End::Through);
+                            walk.stage = Stage::Done(walk.outcome());
                         }
                     } else {
                         walk.followed = Some(followed.len());
                         walk.queue = self.to_follow(walk, &followed);
                     }
                 }
-                Stage::Rests => walk.stage = Stage::Done(End::Through),
+                Stage::Rests => walk.stage = Stage::Done(walk.outcome()),
             }
         }
     }
@@ -259,9 +262,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut tips = Vec::new();
         let mut size = 0_usize;
         let mut last = None;
-        let mut until = walk.until;
         for chain in chains {
-            if Some(chain) <= walk.after || until.flatten().is_some_and(|until| chain > until) {
+            if Some(chain) <= walk.after || walk.until.is_some_and(|until| chain > until) {
                 continue;
             }
             let mut ids: BTreeSet<_> = walk
@@ -274,21 +276,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
             size = size.saturating_add(ids.len().saturating_mul(2).saturating_mul(ID_BYTES));
             // NOTE(ts): an ask that listed every chain could be too long to
             // send, so it is of as many as there is room for.
-            if until.is_none() && last.is_some() && size > space {
-                until = Some(last);
+            let is_full = !tips.is_empty() && size > space;
+            if is_full && !walk.is_bounded {
+                walk.until = last;
                 break;
             }
             tips.extend(ids.into_iter().map(|id| (chain, id)));
             last = Some(chain);
         }
-        let until = until.flatten();
-        walk.until = Some(until);
+        walk.is_bounded = true;
         walk.parts = self.walks.asked_parts(&root);
         Ask::Entries {
             root,
             bare: self.engine.owner(&root).is_err(),
             after: walk.after,
-            until,
+            until: walk.until,
             tips,
             parts: walk.parts.clone(),
         }
@@ -307,7 +309,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 Item::Lacks(_) | Item::Rests(_) => true,
             };
             size = size.saturating_add(if is_new { ID_BYTES } else { RUN_BYTES });
-            if !walk.asked.is_empty() && size > space {
+            let is_enough = walk.pace.is_some_and(|pace| walk.asked.len() >= pace);
+            if !walk.asked.is_empty() && (size > space || is_enough) {
                 break;
             }
             match item {
@@ -510,13 +513,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         heads: &[ChainHead],
         more: bool,
     ) -> Result<Vec<Taken>, JournalError> {
+        let listed = self.told_chains(&walk.root);
         let (taken, new) = self.take_entries(walk, entries)?;
         let told = self.told_chains(&walk.root);
         let shares = self.note_shared(walk, &taken);
         let mut further = shares || !new.is_empty();
-        // NOTE(ts): it held these and did not list them, since nothing it
-        // holds names their signer. Listed, they are not given again.
-        for one in taken.iter().filter(|one| !told.contains(&one.chain)) {
+        // NOTE(ts): it can hold these and not have listed them, when nothing
+        // it held named their signer. Listed, they are not given again.
+        for one in taken.iter().filter(|one| !listed.contains(&one.chain)) {
             further |= walk.strange.insert(one.chain);
         }
         // NOTE(ts): anyone can sign entries under a root without end, and a
@@ -540,9 +544,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 let is_next = last > walk.after
                     && walk
                         .until
-                        .flatten()
                         .is_none_or(|until| last.is_some_and(|last| last <= until));
                 if is_next {
+                    walk.skipped = true;
                     walk.after = last;
                 } else {
                     walk.stage = Stage::Done(End::BrokenOff);
@@ -553,8 +557,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if self.look_back(walk, heads) {
             return Ok(taken);
         }
+        // NOTE(ts): what it did not take of a chain can be of any part.
         let walked: BTreeSet<Part> = walked
             .iter()
+            .filter(|_| !walk.skipped)
             .filter_map(|place| walk.parts.get(usize::try_from(*place).ok()?))
             .cloned()
             .collect();
@@ -562,7 +568,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Some(before) => before.intersection(&walked).cloned().collect(),
             None => walked,
         });
-        walk.after = walk.until.take().flatten();
+        walk.is_bounded = false;
+        walk.after = walk.until.take();
         if walk.after.is_none() {
             self.note_walked(walk)?;
             walk.stage = Stage::Headers;
@@ -707,8 +714,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &mut self,
         walk: &mut Walk,
         by: &[ChainHead],
-        outside: &[(u64, Vec<(u64, u64)>)],
-        labels: &[(Option<Placing>, Vec<(u64, u64)>)],
+        outside: &[(u64, Counts)],
+        labels: &[(Option<Placing>, Counts)],
     ) -> Result<(), JournalError> {
         let root = walk.root;
         let believed = self.engine.lists(&root, &walk.source);
@@ -994,6 +1001,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
 }
 
 impl Walk {
+    /// How a walk ends that came to the end of what it asks.
+    const fn outcome(&self) -> End {
+        if self.skipped {
+            End::BrokenOff
+        } else {
+            End::Through
+        }
+    }
+
     /// Drops the first `done` entries of what was asked, as the source counts
     /// them. The walk goes over each once, whatever the source says, so it
     /// ends.
@@ -1002,6 +1018,15 @@ impl Walk {
             self.stage = Stage::Done(End::BrokenOff);
             return;
         }
+        let was = self.queue.len();
+        self.drop_done(done);
+        // NOTE(ts): what a reply has no room for is named again in the next
+        // ask. So that names about twice as much as this one got through.
+        let past = was.saturating_sub(self.queue.len());
+        self.pace = Some(past.saturating_add(1).saturating_mul(2));
+    }
+
+    fn drop_done(&mut self, done: u64) {
         let mut left = done;
         for _ in 0..self.asked.len() {
             let Some(item) = self.queue.front_mut() else {

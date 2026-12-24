@@ -32,6 +32,10 @@ pub struct Labels {
     pub(super) unread: Vec<(Option<Placing>, Spots)>,
 }
 
+/// Which entity a header changes and where it places it. `None` for one that
+/// changes no entity.
+pub struct Label<T>(pub Option<T>);
+
 impl Labels {
     fn knows(&self, kept: &Kept, fork: Option<Sequence>) -> bool {
         if fork.is_none_or(|fork| kept.number < fork) {
@@ -41,20 +45,21 @@ impl Labels {
         }
     }
 
-    /// What the header does. `None` when nobody said. `Some(None)` when it
-    /// changes no entity.
-    pub fn label(&self, kept: &Kept, fork: Option<Sequence>) -> Option<Option<&Placing>> {
+    /// What the header does. `None` when nobody said.
+    pub fn label(&self, kept: &Kept, fork: Option<Sequence>) -> Option<Label<&Placing>> {
         if !self.knows(kept, fork) {
             return None;
         }
         if fork.is_some_and(|fork| kept.number >= fork) {
-            return Some(self.past.get(&kept.id).map(|placing| &**placing));
+            return Some(Label(self.past.get(&kept.id).map(|placing| &**placing)));
         }
         let run = self
             .at
             .get(&kept.chain)
             .and_then(|runs| runs.range(..=kept.number).next_back());
-        Some(run.and_then(|(_, (end, placing))| (*end >= kept.number).then_some(&**placing)))
+        Some(Label(run.and_then(|(_, (end, placing))| {
+            (*end >= kept.number).then_some(&**placing)
+        })))
     }
 
     /// Takes in what is said of these entries. The runs of one that changes
@@ -130,7 +135,7 @@ impl Facts<'_> {
                 .labels
                 .and_then(|labels| labels.label(kept, fork))
                 .is_some_and(|label| {
-                    label.is_none_or(|placing| {
+                    label.0.is_none_or(|placing| {
                         self.entities
                             .as_ref()
                             .is_some_and(|entities| !entities.contains(&placing.entity))

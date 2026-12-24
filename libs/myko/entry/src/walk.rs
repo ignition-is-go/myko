@@ -509,6 +509,9 @@ pub enum Ask {
     },
 }
 
+/// Runs of what an ask names, each from its first count to its last.
+pub type Counts = Vec<(u64, u64)>;
+
 /// What a source answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
@@ -534,10 +537,10 @@ pub enum Reply {
         /// They say something to an asker that has the same one there.
         by: Vec<ChainHead>,
         /// For a part, by its place in the ask, the entries outside it.
-        outside: Vec<(u64, Vec<(u64, u64)>)>,
+        outside: Vec<(u64, Counts)>,
         /// Which entity the entries change, and `None` for those that change
         /// none.
-        labels: Vec<(Option<Placing>, Vec<(u64, u64)>)>,
+        labels: Vec<(Option<Placing>, Counts)>,
         /// How many entries were looked at. At least one.
         done: u64,
     },

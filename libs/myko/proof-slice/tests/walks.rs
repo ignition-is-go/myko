@@ -139,7 +139,7 @@ fn reply(w: &mut World, from: Who, to: Who, ask: &Ask, space: usize) -> Outcome<
 fn deliveries(reply: &[u8]) -> Outcome<Vec<Vec<u8>>> {
     Ok(match Reply::decode(reply)? {
         Reply::Entries { entries, .. } | Reply::Named { entries, .. } => entries,
-        _ => Vec::new(),
+        Reply::Nothing => Vec::new(),
     })
 }
 
@@ -447,7 +447,7 @@ fn a_chain_given_by_the_owner_counts_though_its_signer_is_not_named() -> Outcome
     let count = runs.iter().map(|(_, runs)| runs.len()).sum::<usize>();
     assert_eq!((runs.len(), count), (1, 1));
     let held = [grant.header().chain(), first.header().chain()];
-    assert_eq!(held[1], runs[0].0);
+    assert_eq!(runs.first().map(|(chain, _)| chain), held.last());
     node.take_reply(&mut walking, &all_outside(2, 2, vec![head_of(&first)?]))?;
     assert_eq!(whole(&w, guest, &grant)?, Some(false));
     assert_eq!(gaps(&w, guest, &one("a"))?, []);
@@ -1719,7 +1719,10 @@ fn an_entry_of_another_root_is_answered_as_one_that_is_not_held() -> Outcome {
         of_one.push(reply(&mut w, a, who, &run.ask(root, &parts), ROOM)?);
         replies.push(of_one);
     }
-    assert_eq!(replies[0], replies[1]);
+    let [of_hidden, of_unknown] = replies.as_slice() else {
+        return Err("two ids were asked about".into());
+    };
+    assert_eq!(of_hidden, of_unknown);
     let numbers = Numbers(chains[1]).ask(root, &parts);
     let Reply::Named { by, .. } = Reply::decode(&reply(&mut w, a, who, &numbers, ROOM)?)? else {
         return Err("it does not answer".into());

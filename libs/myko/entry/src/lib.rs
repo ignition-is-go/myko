@@ -50,6 +50,6 @@ pub use strict::{
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};
 pub use walk::{
-    Ask, Extent, Part, Placing, Reply, Spots, decode_labels, encode_labels, newest_digest,
+    Ask, Counts, Extent, Part, Placing, Reply, Spots, decode_labels, encode_labels, newest_digest,
     note_name,
 };

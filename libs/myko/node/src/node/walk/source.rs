@@ -10,12 +10,16 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Ask, ChainHead, ChainId, Delivery, EntityRef, EntryId, Holder, NodeId, Part, Placing,
-    PublicKey, Reply, Root, Scope, Sequence, Signer, Statement, Subject,
+    ActsBy, Ask, ChainHead, ChainId, Counts, Delivery, EntityRef, EntryId, Holder, NodeId, Part,
+    Placing, PublicKey, Reply, Root, Scope, Sequence, Signer, Statement, Subject,
 };
 use myko_journal::{Journal, JournalError};
 
-use super::{change_of, facts::Facts, is_of, may_read};
+use super::{
+    change_of,
+    facts::{Facts, Label},
+    is_of, may_read,
+};
 use crate::{
     node::Node,
     standing::{Body, Kept},
@@ -51,6 +55,8 @@ impl Served {
 
 /// Which part of an ask a reply can speak of the entries of.
 struct Window {
+    /// The asker lacks the foundings of the root.
+    bare: bool,
     after: Option<ChainId>,
     until: Option<ChainId>,
 }
@@ -61,11 +67,11 @@ enum Said {
     Whole(EntryId, Vec<u8>),
     /// The parts it is outside of, by their place in the ask, and which
     /// entity it changes, when the source knows and was asked that.
-    Of(Vec<u64>, Option<Option<Placing>>),
+    Of(Vec<u64>, Option<Label<Placing>>),
 }
 
 /// Runs of counts that say one thing each.
-struct Tallied<K>(BTreeMap<K, Vec<(u64, u64)>>);
+struct Tallied<K>(BTreeMap<K, Counts>);
 
 impl<K: Ord> Tallied<K> {
     /// Notes `key` of the entry counted `at`. Answers how many more runs that
@@ -236,10 +242,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 ..
             } => {
                 let window = Window {
+                    bare: *bare,
                     after: *after,
                     until: *until,
                 };
-                self.give(&root, &to, *bare, &window, tips, &served(parts), space)
+                self.give(&root, &to, &window, tips, &served(parts), space)
             }
             Ask::Named {
                 parts,
@@ -456,7 +463,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &self,
         root: &Root,
         asker: &Asker<'_>,
-        bare: bool,
         window: &Window,
         tips: &[(ChainId, EntryId)],
         parts: &[Served],
@@ -472,7 +478,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut page = Page::new(space);
         let mut heads = Vec::new();
         let mut more = false;
-        if bare {
+        if window.bare {
             // NOTE(ts): both, whatever the room. An asker that has the one
             // without the other can judge nothing, and asks the same again.
             for id in self.engine.foundings(root) {
@@ -712,7 +718,7 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
                     .sum();
                 let names = label.as_ref().map_or(0, |label| {
                     self.labels
-                        .costs(label, self.done)
+                        .costs(&label.0, self.done)
                         .saturating_mul(NAME_BYTES)
                 });
                 // NOTE(ts): a byte for each entry that was looked at, so that
@@ -729,7 +735,7 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
                     self.outside.add(part, self.done);
                 }
                 if let Some(label) = label {
-                    self.labels.add(label, self.done);
+                    self.labels.add(label.0, self.done);
                 }
             }
         }
@@ -739,10 +745,10 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
 
     fn say(&self, kept: &Kept) -> Result<Said, JournalError> {
         if kept.is_full() && self.node.is_for(kept, self.to, self.parts) {
-            return Ok(match self.node.journal.entry(&kept.id)? {
-                Some(record) => Said::Whole(kept.id, record.durable().stored_bytes()),
-                None => Said::Of(Vec::new(), None),
-            });
+            let record = self.node.journal.entry(&kept.id)?;
+            return Ok(record.map_or(Said::Of(Vec::new(), None), |record| {
+                Said::Whole(kept.id, record.durable().stored_bytes())
+            }));
         }
         // NOTE(ts): it says nothing of an entry that it cannot read itself,
         // or that may be about the asker.
@@ -767,14 +773,14 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
         let label = if !self.places {
             None
         } else if kept.is_full() {
-            Some(self.node.placing(kept))
+            Some(Label(self.node.placing(kept)))
         } else {
             self.node
                 .walks
                 .labels
                 .get(&self.root)
                 .and_then(|labels| labels.label(kept, fork))
-                .map(Option::<&Placing>::cloned)
+                .map(|label| Label(label.0.cloned()))
         };
         Ok(Said::Of(outside, label))
     }

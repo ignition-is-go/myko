@@ -112,9 +112,16 @@ pub struct Walk {
     stage: Stage,
     /// The chains up to this one were asked for.
     after: Option<ChainId>,
-    /// The last chain of the current ask, once it is chosen. `Some(None)` is
-    /// up to the last there is.
-    until: Option<Option<ChainId>>,
+    /// Whether the last chain of the current ask is chosen.
+    is_bounded: bool,
+    /// That chain. `None` is up to the last there is.
+    until: Option<ChainId>,
+    /// Whether the asker did not take what the source gave of a chain, and
+    /// went on with the next one.
+    skipped: bool,
+    /// How many of the queue the next ask names at the most, by what the last
+    /// reply got through.
+    pace: Option<usize>,
     /// The entries to list for a chain of which the source knew no entry
     /// this node listed: older ones too, and at last none.
     known: BTreeMap<ChainId, Vec<EntryId>>,
@@ -566,8 +573,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn note(&mut self, notes: Vec<Note>, then: impl FnOnce(&mut Self)) -> Result<(), JournalError> {
         self.running()?;
         if !notes.is_empty() {
-            let noted = self.journal.note(notes);
-            self.or_stop(noted)?;
+            let result = self.journal.note(notes);
+            self.or_stop(result)?;
         }
         then(self);
         Ok(())

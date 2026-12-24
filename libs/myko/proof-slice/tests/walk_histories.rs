@@ -72,6 +72,38 @@ impl Dice {
     }
 }
 
+/// One walk that a history makes.
+struct Trip {
+    from: Who,
+    to: Who,
+    /// The replies after which it is cut.
+    most: usize,
+    room: usize,
+    lies: bool,
+}
+
+/// Drops, turns around and adds deliveries.
+fn change_entries<'a>(
+    entries: &mut Vec<Vec<u8>>,
+    others: impl Iterator<Item = &'a Entry>,
+    dice: &mut Dice,
+) {
+    if dice.chance(30) {
+        entries.truncate(dice.below(entries.len().saturating_add(1)));
+    }
+    if dice.chance(20) {
+        entries.reverse();
+    }
+    for entry in others {
+        if dice.chance(20) {
+            entries.push(Delivery::Withheld(entry.header().clone()).encode());
+        }
+    }
+    if dice.chance(10) {
+        entries.push(vec![1, 2, 3]);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Tally {
     histories: u64,
@@ -415,7 +447,8 @@ impl History {
     fn hand(&mut self, tally: &mut Tally) -> Outcome {
         let whole = self.whole_somewhere()?;
         let ids: Vec<_> = whole.iter().copied().collect();
-        let chain = self.made[&self.dice.pick(&ids)?].header().chain();
+        let picked = self.dice.pick(&ids)?;
+        let chain = self.made_as(&picked)?.header().chain();
         let node = self.w.mesh.node(self.relay)?;
         let mut line: Vec<_> = self
             .made
@@ -426,7 +459,7 @@ impl History {
             .collect();
         line.retain(|entry| matches!(node.journal().entry(&entry.header().id()), Ok(None)));
         line.sort_by_key(|entry| entry.header().number());
-        let skip = if self.dice.chance(10) { 1 } else { 0 };
+        let skip = usize::from(self.dice.chance(10));
         let most = self.dice.pick(&[1, 2, 5])?;
         for entry in line.iter().skip(skip).take(most) {
             let relay = self.relay;
@@ -527,6 +560,10 @@ impl History {
         Ok(entry)
     }
 
+    fn made_as(&self, id: &EntryId) -> Outcome<&Entry> {
+        Ok(self.made.get(id).ok_or("an entry nobody made")?)
+    }
+
     /// One reply to `to`, changed on its way. A node of the owner is believed
     /// about what a header hides, so it lies about the rest alone.
     fn lie(&mut self, walk: &mut Walk, from: Who, to: Who, room: usize) -> Outcome<Option<usize>> {
@@ -544,7 +581,10 @@ impl History {
             .collect();
         let mut others = Vec::new();
         for _ in 0..3 {
-            others.push(self.made[&self.dice.pick(&ids)?].clone());
+            others.push({
+                let id = self.dice.pick(&ids)?;
+                self.made_as(&id)?.clone()
+            });
         }
         let parts = [self.part()?, self.part()?];
         let dice = &mut self.dice;
@@ -559,25 +599,7 @@ impl History {
                 chain: heads.first().map_or(ChainId::LEAST, |head| head.chain),
                 entry: EntryId::LEAST,
             };
-            let change = |entries: &mut Vec<Vec<u8>>, dice: &mut Dice| {
-                let was = entries.len();
-                if dice.chance(30) {
-                    entries.truncate(dice.below(was.saturating_add(1)));
-                }
-                if dice.chance(20) {
-                    entries.reverse();
-                }
-                let stray = [&stray].into_iter().filter(|_| !is_believed);
-                for entry in others.iter().chain(stray) {
-                    if dice.chance(20) {
-                        entries.push(Delivery::Withheld(entry.header().clone()).encode());
-                    }
-                }
-                if dice.chance(10) {
-                    entries.push(vec![1, 2, 3]);
-                }
-                entries.len() < was
-            };
+            let stray = (!is_believed).then_some(&stray);
             match reply {
                 Reply::Nothing => {}
                 Reply::Entries {
@@ -586,7 +608,7 @@ impl History {
                     heads: named,
                     more,
                 } => {
-                    change(entries, dice);
+                    change_entries(entries, others.iter().chain(stray), dice);
                     if is_believed {
                         // It cannot say that it told everything and leave out
                         // some of it, so it says nothing of that.
@@ -608,7 +630,7 @@ impl History {
                     labels,
                     done,
                 } => {
-                    change(entries, dice);
+                    change_entries(entries, others.iter().chain(stray), dice);
                     if !is_believed && dice.chance(60) {
                         by.extend(heads.iter().copied().chain([invented(dice)]));
                         outside.extend((0..4).map(|part| (part, vec![(0, dice.roll() % 9)])));
@@ -991,6 +1013,38 @@ impl History {
         }
     }
 
+    /// Whether `who` can know that the chain of `entry` counts: its signer is
+    /// on the owner's list, or a statement that `who` holds names it.
+    fn counts(&self, who: Who, entry: &Entry) -> Outcome<bool> {
+        let chain = entry.header().chain();
+        for writer in self.everyone().into_iter().chain([self.relay, self.lent]) {
+            let node = self.w.mesh.node(writer)?;
+            if ChainId::of(&node.key(), &self.w.project) != chain {
+                continue;
+            }
+            let id = node.id();
+            let is_person = self.persons.contains(&writer);
+            return Ok(self.is_listed(writer)
+                || full(&self.w, who)?
+                    .iter()
+                    .filter_map(|held| self.made.get(held).and_then(content_of))
+                    .any(|content| match content {
+                        Content::Statement(statement) => {
+                            names(&statement, id)
+                                || match *statement {
+                                    Statement::Lending(lending) => lending.node == id,
+                                    Statement::Grant(grant) => {
+                                        is_person && grant.holder == Holder::Principal(self.person)
+                                    }
+                                    _ => false,
+                                }
+                        }
+                        _ => false,
+                    }));
+        }
+        Ok(false)
+    }
+
     /// Fails when `who` says an answer is complete and holds a header that
     /// hides a change of it.
     fn check_claims(&self, who: Who) -> Outcome {
@@ -1026,7 +1080,10 @@ impl History {
                 continue;
             }
             for (id, change) in &hidden {
-                if part_has(&part, change, &|start| self.ever_under(&seen, start)) {
+                let entry = self.made_as(id)?;
+                if part_has(&part, change, &|start| self.ever_under(&seen, start))
+                    && self.counts(who, entry)?
+                {
                     return Err(format!("{who:?} calls {part:?} complete and lacks {id}").into());
                 }
             }
@@ -1095,7 +1152,14 @@ impl History {
         self.note(format!("{to:?} walks {from:?}, {most} replies of {room}"));
         tally.walks = tally.walks.saturating_add(1);
         self.arm(to)?;
-        let outcome = self.walk_on(&mut walk, from, to, most, room, false, tally);
+        let trip = Trip {
+            from,
+            to,
+            most,
+            room,
+            lies: false,
+        };
+        let outcome = self.walk_on(&mut walk, &trip, tally);
         if self.reopened(to, outcome, tally)? {
             return Ok(());
         }
@@ -1111,7 +1175,14 @@ impl History {
         let (project, source) = (self.w.project, self.w.mesh.node(from)?.key());
         let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source);
         self.note(format!("{to:?} walks {from:?}, which lies, by {room}"));
-        self.walk_on(&mut walk, from, to, 2000, room, true, tally)?;
+        let trip = Trip {
+            from,
+            to,
+            most: 2000,
+            room,
+            lies: true,
+        };
+        self.walk_on(&mut walk, &trip, tally)?;
         tally.lies = tally.lies.saturating_add(1);
         if !walk.is_done() {
             return Err(format!("the walk of {to:?} from the liar {from:?} did not end").into());
@@ -1119,16 +1190,14 @@ impl History {
         Ok(())
     }
 
-    fn walk_on(
-        &mut self,
-        walk: &mut Walk,
-        from: Who,
-        to: Who,
-        most: usize,
-        room: usize,
-        lies: bool,
-        tally: &mut Tally,
-    ) -> Outcome {
+    fn walk_on(&mut self, walk: &mut Walk, trip: &Trip, tally: &mut Tally) -> Outcome {
+        let Trip {
+            from,
+            to,
+            most,
+            room,
+            lies,
+        } = *trip;
         for _ in 0..most {
             let had = full(&self.w, to)?;
             // Read first: a walk moves no statement at the source.
