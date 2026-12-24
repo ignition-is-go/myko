@@ -405,12 +405,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Ends everything. What was to be sent may rest on what was not stored,
-    /// so none of it leaves.
+    /// so none of it leaves. Closing a connection drops what waits for it.
     fn stop(&mut self, error: JournalError) {
         if self.stopped.is_some() {
             return;
         }
-        self.out.clear();
         let links: Vec<_> = self.links.keys().copied().collect();
         for link in links {
             self.close(link, Closing::Stopped);
