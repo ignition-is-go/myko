@@ -1102,7 +1102,8 @@ scenario("5 voters, 1 version", "live", live=True, V=1, K=2, nodes="ABCDE", base
 scenario("AB to BC, 1 version", "live", ("hash-only", "list-refuse-second"), live=True, V=1, K=2, KL=2, **SMALL)
 scenario("AB to BC, 2 versions", "live", live=True, V=2, K={1: 2, 2: 1}, KL=2, **SMALL)
 # Any three of A, B, C, D hold a majority of ABC and of ABD, so this run covers the loss of any one machine.
-scenario("ABC to ABD, majorities stay", "live", ("tables-dropped", "removed-not-held"), live=True, V=1, K={1: 2, 2: 1}, KL=2, **SWAP)
+scenario("ABC to ABD, majorities stay", "live", ("tables-dropped", "removed-not-held"), live=True, V=1,
+         K={1: 2, 2: 1}, KL=2, **SWAP)
 scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds", "frozen-no-promise"), live=True, V=1,
          K=1, KL=3, **RIVAL)
 scenario("AB to BC to C, majorities stay", "live", live=True, V=1, K=2, KL=2, nodes="ABC", base="AB",

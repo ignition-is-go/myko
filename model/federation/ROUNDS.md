@@ -161,8 +161,8 @@ Two rules of the text were not strong enough or were never dropped alone:
 | **At most one above the voter's own number** | **Chosen.** No proof, no ceiling, no clock, one comparison with what is on disk |
 
 A hostile node then moves one voter by one number for each request, and the voter signs and writes each time. To use
-up 64 bits at 24,000 signatures a second takes more than 20 million years (inferred from the measured signing rate). The cost is a
-voter far behind the others. A proposer asks it for each number between, or lets it sign, because a vote needs no
+up 64 bits at 24,000 signatures a second takes more than 20 million years (inferred from the measured signing rate). The cost
+is a voter far behind the others. A proposer asks it for each number between, or lets it sign, because a vote needs no
 promise by that voter and lifts it to the round at once. A hostile node pays as many requests as it causes.
 
 ## The size of a change of the list
@@ -196,13 +196,13 @@ of the old list signed the change until a majority of the new list has moved. Or
    Leave every machine on, the one you retire too.
 3. Wait until a majority of the new list reports the new list version. Until then any one of the machines may fail and
    the change still finishes (measured for three voters, A, B, C to A, B, D. Any three of the four hold both
-   majorities).
+   majorities. With the old sentence 11 this was not so, see fault 22).
 4. Now turn the old machine off. From here on any one machine of the new list may fail (measured for A, B, D, also when
    the third voter has not moved yet).
 
-**If the new machine is lost after it accepted**, the change still finishes with A and B, and the project works (measured).
-A, B, D then has no machine to spare. Keep A and B on and replace D with a second change. If A or B is lost too, nothing
-is decided until one of the lost machines is back (measured, stuck after 3 steps).
+**If the new machine is lost after it accepted**, the change still finishes with A and B, and the project works
+(measured). A, B, D then has no machine to spare. Keep A and B on and replace D with a second change. If A or B is lost
+too, nothing may be decided until one of the lost machines is back (measured, stuck after 3 steps).
 
 If you replace more than one machine in one change, a majority of the old machines and a majority of the new ones must
 both stay on from step 2 until step 3 is reached. If an old machine leaves early, the change can hang. The shortest
@@ -454,12 +454,6 @@ does not exist. No honest voter moves with such a change, and the other two sign
 - The table hash, the size figures and the way out before a majority signed.
 - Three or more rounds together with two versions and two changes were not run. More rounds repeat the same step (the usual
   induction over rounds, inferred).
-- `level.py` leaves the rounds out, and takes a raise that one voter signed as bound. Two versions of the levels are
-  raised or lowered three times, with one change of the list.
-- `restore` has three voters, one version, rounds 1 and 2 under list 1, one backup, one restore and one change of the
-  list, which is the return. A restore after an earlier change was not run. The start id makes the older change no way
-  back (inferred).
-- `removal.py` moves a voter through the lists in order.
 - Records share only the list, so one record stands for all (inferred). Sentence 4 says "for the whole owner" because
   the vote for a change reads all of them.
 - Recovery keys, two removals of one key, a removed key that belongs to a voter, checkpoints, and time.
@@ -475,8 +469,18 @@ does not exist. No honest voter moves with such a change, and the other two sign
   one round under each list. With both together the larger one was stopped after 15 minutes and is not in the registry.
   What the record adds is judged under whichever list was decided, and only one is (inferred).
 - Liveness reserves the highest round for the live nodes. The check says that some continuation decides, not that every
-  schedule does. The premise is a majority of the list that a live majority works under and of every later list that
-  somebody voted for.
+  schedule does. The premise is a live majority of the newest list that a majority of its voters moved to, alive or
+  not, and of every later list that somebody voted for.
 - The removal has one key, one fork, one version, and changes of the list with one round. ABC to ACD to A has no round
   of the removal under ACD. Such a round only adds votes that bind (inferred).
 - `climb` checks sentence 2 alone, with numbers to 9. No other run has the limit of one step, so they allow more.
+- `return` has one version and one round under each list. Where ABC changes twice it leaves finished versions out. A may
+  be away at any time, because every interleaving is searched.
+- `level.py` leaves the rounds out, and takes a raise that one voter signed as bound. It has at most three versions of
+  the levels and one change of the list.
+- `restore` has three voters, one version, rounds 1 and 2 under list 1, one backup, one restore and one change of the
+  list, which is the return. A restore after an earlier change was not run. The start id makes the older change no way
+  back (inferred).
+- In `removal.py` only a node that is not on a list passes over it. In rounds.py every node may.
+- In a safe run a node that is on no later list does not move, because it signs nothing afterwards. In a live run it
+  moves, and that is how fault 22 was found.
