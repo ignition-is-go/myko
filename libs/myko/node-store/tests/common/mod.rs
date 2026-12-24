@@ -9,7 +9,11 @@
     clippy::significant_drop_tightening
 )]
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use myko_entry::{
     Authority, Content, Delivery, Edit, FieldEdit, FieldEdits, Keypair, Opened, Payload, Root,
@@ -17,7 +21,7 @@ use myko_entry::{
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Clock, Draft, Entropy, Env, Identity, Node};
+use myko_node::{Clock, Draft, Entropy, Env, Identity, Node, Shown};
 
 pub mod note {
     use myko::prelude::*;
@@ -36,6 +40,34 @@ pub mod tag {
     #[myko_item]
     pub struct StoreTag {
         pub label: String,
+    }
+}
+
+pub mod put {
+    use myko::{
+        command::{CommandContext, CommandError, CommandHandler},
+        myko_command,
+        prelude::EventPublishing as _,
+    };
+
+    use super::note::StoreNote;
+
+    /// Writes one row, as an application's command does.
+    #[myko_command]
+    pub struct PutNote {
+        pub id: String,
+        pub title: String,
+    }
+
+    impl CommandHandler for PutNote {
+        fn execute(self, ctx: CommandContext) -> Result<(), CommandError> {
+            ctx.emit_set(&StoreNote {
+                id: self.id.as_str().into(),
+                title: self.title,
+                body: "x".repeat(220),
+                rank: 1,
+            })
+        }
     }
 }
 
@@ -77,6 +109,62 @@ pub fn changed_ids(journal: &impl Journal) -> Vec<String> {
 /// As [`changed_ids`], from the journal file of a closed store.
 pub fn ids_on_disk(folder: &Path) -> Vec<String> {
     changed_ids(&RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap())
+}
+
+/// Every field of every row that holds a collision, as a node that opens
+/// `journal` shows it: `row.field`.
+pub fn collisions(journal: impl Journal) -> Vec<String> {
+    let reader = Identity::first(Keypair::from_seed(&[9; 32]));
+    let node = Node::open(reader, journal, fixed_env()).unwrap();
+    let mut found = Vec::new();
+    for chain in node.journal().chains().unwrap() {
+        let first = node.journal().at(&chain, Sequence::FIRST).unwrap();
+        let (_, root) = first.first().unwrap().header().opening().unwrap();
+        for (ty, subject) in node.subjects(root) {
+            let Subject::Entity(id) = subject else {
+                panic!("a row is an entity");
+            };
+            for (field, shown) in node.fields(root, ty, subject) {
+                if matches!(shown, Shown::Collision(_)) {
+                    found.push(format!("{id}.{field}"));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// As [`collisions`], from the journal file of a closed store.
+pub fn collisions_on_disk(folder: &Path) -> Vec<String> {
+    collisions(RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap())
+}
+
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What `work` returns, and the lines it logged at WARN and above on this
+/// thread.
+pub fn logged<T>(work: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let log = Log::default();
+    let lines = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(move || log.clone())
+        .finish();
+    let done = tracing::subscriber::with_default(subscriber, work);
+    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+    (done, text.lines().map(str::to_owned).collect())
 }
 
 struct Fixed(u64);
@@ -181,6 +269,8 @@ pub mod held {
         latched: bool,
         /// Reads that still work before one fails.
         pub reads_left: Option<u32>,
+        /// Reads in all.
+        pub reads: u64,
         /// Records the disk took in.
         committed: usize,
         records: MemoryJournal,
@@ -244,6 +334,15 @@ pub mod held {
         pub fn committed(&self) -> usize {
             self.lock().committed
         }
+
+        pub fn reads(&self) -> u64 {
+            self.lock().reads
+        }
+
+        /// A copy of what the disk holds.
+        pub fn records(&self) -> MemoryJournal {
+            self.lock().records.clone()
+        }
     }
 
     /// Lets every held commit through when dropped, so a failed assertion
@@ -271,6 +370,7 @@ pub mod held {
             call: impl FnOnce(&MemoryJournal) -> Result<T, JournalError>,
         ) -> Result<T, JournalError> {
             let mut disk = self.control.lock();
+            disk.reads += 1;
             match &mut disk.reads_left {
                 None => {}
                 Some(0) => {
@@ -344,12 +444,22 @@ pub mod held {
     pub fn open(name: &str, options: StoreOptions) -> (Arc<NodeStore>, Arc<Control>, PathBuf) {
         let path = super::folder(name);
         let control = Arc::new(Control::default());
+        let store = open_again(&control, &path, options);
+        (store, control, path)
+    }
+
+    /// Opens a store on a disk an earlier store left, as a restart does.
+    pub fn open_again(
+        control: &Arc<Control>,
+        path: &std::path::Path,
+        options: StoreOptions,
+    ) -> Arc<NodeStore> {
         let journal = HeldJournal {
-            control: Arc::clone(&control),
+            control: Arc::clone(control),
         };
-        let reopened = Arc::clone(&control);
+        let reopened = Arc::clone(control);
         let store = NodeStore::start_reopening(
-            DataFolder::open(&path).unwrap(),
+            DataFolder::open(path).unwrap(),
             journal,
             options,
             Box::new(move || {
@@ -360,13 +470,17 @@ pub mod held {
             }),
         )
         .unwrap();
-        (Arc::new(store), control, path)
+        Arc::new(store)
     }
 
     pub fn note(id: &str) -> MEvent {
+        titled(id, id)
+    }
+
+    pub fn titled(id: &str, title: &str) -> MEvent {
         let row = StoreNote {
             id: id.into(),
-            title: id.into(),
+            title: title.into(),
             body: String::new(),
             rank: 1,
         };

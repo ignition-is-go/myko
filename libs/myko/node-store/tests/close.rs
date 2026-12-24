@@ -194,6 +194,38 @@ fn a_close_whose_last_commit_fails_returns_the_error_each_time() {
 }
 
 #[test]
+fn a_close_waits_no_longer_than_its_limit_and_counts_what_is_not_stored() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(300)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-late", options);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    control.set(|disk| disk.hold = true);
+    for id in ["n1", "n2", "n3"] {
+        persister.persist(note(id)).unwrap();
+    }
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    let late = closing.recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(
+        late.contains("3 accepted write(s) are not on the disk"),
+        "{late}"
+    );
+    assert!(
+        late.contains("MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS"),
+        "{late}"
+    );
+    assert_eq!(store.close(), Err(late));
+    assert_eq!(persister.persist(note("n4")).unwrap_err().message, CLOSED);
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
 fn a_store_dropped_without_a_close_makes_its_writes_durable() {
     let folder = common::folder("dropped");
     let store = NodeStore::open(&folder).unwrap();

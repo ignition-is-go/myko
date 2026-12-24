@@ -2,7 +2,7 @@
 //!
 //! [`NodeStore`] is what a server starts from in place of a shared log. It
 //! opens a data folder, finds or makes the node whose journal is there, and
-//! gives the server a persister, the rows the node's chain adds up to, and a
+//! gives the server a persister, the rows the node shows, and a
 //! host id that is the same on every start. Every durable write becomes a
 //! signed entry in the node's own chain.
 //!
@@ -19,6 +19,22 @@
 //! other write. Its entry sets the fields that differ, takes away the fields
 //! the new row lacks, and names the entries it replaces. Those entries stay
 //! in the chain.
+//!
+//! # Collisions
+//!
+//! A write names what the node shows as current for each field it changes, so
+//! writes of one server never collide with each other. Changes from another
+//! node that had not seen each other can. A field with a collision then loads
+//! as the change that states the greatest height, and as absent when that is a
+//! removal. The other changes stay in the journal. Each type with such rows is
+//! logged at ERROR and counted in [`Status::collisions`]. There is no way yet
+//! to look at the alternates or to choose one. A later write that changes the
+//! field names all of them, and so replaces them.
+//!
+//! # Memory
+//!
+//! The node keeps every change it holds in memory, replaced ones included.
+//! So memory grows with the number of writes, and not only of rows.
 //!
 //! # Numbers
 //!

@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use myko_entry::{ChainId, EntryId, Sequence, Starts};
+use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, MemoryJournal, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
@@ -82,21 +82,9 @@ impl<J: Journal> Grouped<J> {
         self.waiting.borrow().batch.len()
     }
 
-    /// Drops every waiting record past the first `count`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when what is left cannot be indexed.
-    pub fn keep_first(&self, count: usize) -> Result<(), JournalError> {
-        let mut waiting = self.waiting.borrow_mut();
-        if waiting.batch.len() > count {
-            waiting.batch.truncate(count);
-            let mut index = MemoryJournal::default();
-            index.commit(waiting.batch.clone())?;
-            waiting.index = index;
-        }
-        drop(waiting);
-        Ok(())
+    /// The place of the newest record that waits for a flush.
+    pub fn newest(&self) -> Option<ChainHead> {
+        self.waiting.borrow().batch.last()?.header().head()
     }
 
     fn read<T>(&self, call: impl FnOnce(&J) -> Result<T, JournalError>) -> Result<T, JournalError> {

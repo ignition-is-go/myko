@@ -18,9 +18,9 @@ use myko::{
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    Authority, ChainHead, ChainId, Content, Delivery, EntryId, FoundPrincipal, Keypair, Member,
-    Millis, NodeId, NodeList, Opened, PrincipalId, PublicKey, Roles, Root, Sequence, Signs,
-    Subject, TypeName, WallTime,
+    Authority, ChainHead, ChainId, Delivery, EntryId, FoundPrincipal, Keypair, Member, Millis,
+    NodeId, NodeList, PrincipalId, PublicKey, Roles, Root, Sequence, Signs, Subject, TypeName,
+    WallTime,
 };
 use myko_journal::{Journal, JournalError, Shelf};
 use myko_journal_redb::RedbJournal;
@@ -31,13 +31,13 @@ use uuid::Uuid;
 use crate::{
     folder::{Born, DataFolder, StartError},
     grouped::{Grouped, Reopen},
-    rows::Rows,
+    rows::Row,
 };
 
-/// How long [`Persister::flush`] waits for the disk, in seconds. 0 waits
+/// How long a flush and a close wait for the disk, in seconds. 0 waits
 /// without limit.
 pub const FLUSH_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS";
-const FLUSH_TIMEOUT_DEFAULT_SECS: u64 = 10;
+const FLUSH_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
 /// How many writes may wait for the disk before [`Persister::persist`]
 /// blocks until the store catches up. 0 or unset sets no limit.
@@ -57,6 +57,8 @@ pub struct StoreOptions {
     pub max_pending: Option<NonZeroU64>,
     /// The wait between tries to reach a disk that failed.
     pub retry_delay: Duration,
+    /// How long a flush and a close wait for the disk. `None` sets no limit.
+    pub flush_limit: Option<Duration>,
 }
 
 impl Default for StoreOptions {
@@ -64,12 +66,14 @@ impl Default for StoreOptions {
         Self {
             max_pending: None,
             retry_delay: RETRY_DELAY_DEFAULT,
+            flush_limit: Some(FLUSH_LIMIT_DEFAULT),
         }
     }
 }
 
 impl StoreOptions {
-    /// The options [`MAX_PENDING_ENV`] and [`RETRY_DELAY_ENV`] state.
+    /// The options [`MAX_PENDING_ENV`], [`RETRY_DELAY_ENV`] and
+    /// [`FLUSH_TIMEOUT_ENV`] state.
     ///
     /// # Errors
     ///
@@ -95,6 +99,7 @@ impl StoreOptions {
         Ok(Self {
             max_pending,
             retry_delay,
+            flush_limit: flush_limit()?,
         })
     }
 }
@@ -135,8 +140,8 @@ pub struct Status {
     pub committing: Duration,
     /// Writes handed over and not yet on the disk.
     pub pending: u64,
-    /// Why the store cannot reach the disk. While this is set, writes are
-    /// refused and the store keeps trying. `None` while it works.
+    /// Why the store cannot reach the disk. While this is set, writes wait
+    /// in memory and the store keeps trying. `None` while it works.
     pub failure: Option<String>,
     /// Rows left in the journal because this server registers no such type,
     /// by type. Empty until a server has loaded the rows.
@@ -144,6 +149,9 @@ pub struct Status {
     /// Rows left in the journal because they do not decode as their type, by
     /// type. Empty until a server has loaded the rows.
     pub undecodable: BTreeMap<String, u64>,
+    /// Rows that hold a collision, by type, as the last load found them.
+    /// Empty until a server has loaded the rows.
+    pub collisions: BTreeMap<String, u64>,
 }
 
 /// A server's durable store, kept as a node.
@@ -168,15 +176,26 @@ pub struct Status {
 ///
 /// # When the disk fails
 ///
-/// The store keeps every write it accepted, in order, and tries again by
-/// itself every [`StoreOptions::retry_delay`] until the journal takes them.
-/// Each try opens the journal again, because redb refuses every call after
-/// one failure until it is reopened. Until a try succeeds, `persist` returns
-/// the error and [`Status::failure`] holds it. A flush tries at once.
+/// The store goes on accepting writes, keeps them in order, and tries again
+/// by itself every [`StoreOptions::retry_delay`] until the journal takes
+/// them. Each try opens the journal again, because redb refuses every call
+/// after one failure until it is reopened. The server's Postgres persister
+/// does the same while its database is away. So the rows a server shows are
+/// the rows a restart finds once the disk is back. A process killed before
+/// that loses them.
+///
+/// The failure shows in [`Status::failure`] and in the persister's health,
+/// which the server's `GetPersistHealth` report reads: it is not healthy, and
+/// names the last error and the writes that wait. A flush tries at once.
+///
+/// A store with [`StoreOptions::max_pending`] refuses a write at the limit
+/// while the disk fails, and blocks it there while the disk is only slow. The
+/// server has shown a refused row by then, and a restart does not find it.
 ///
 /// # Stopping
 ///
-/// Call [`Self::close`] before the process ends. Dropping the store does the
+/// A server that runs on the store closes it when it stops. Any other holder
+/// calls [`Self::close`] before the process ends. Dropping the store does the
 /// same, and can only log an error. A process that exits without either, for
 /// example by `std::process::exit` or while something still holds the store,
 /// loses the writes that no commit had reached.
@@ -186,18 +205,20 @@ pub struct NodeStore {
     owner: PrincipalId,
     chain: ChainId,
     host_id: Uuid,
-    /// The rows the chain added up to at open, until a server takes them.
+    /// The rows the node showed at open, until a server takes them.
     held: Mutex<Option<Vec<Held>>>,
     left: Mutex<Left>,
     life: Mutex<Life>,
     folder: DataFolder,
 }
 
-/// One row the chain adds up to.
+/// One row the journal holds changes of.
 struct Held {
     ty: TypeName,
     id: Arc<str>,
-    row: Result<MEvent, String>,
+    /// `None` when no field shows a value.
+    row: Option<Result<MEvent, String>>,
+    collided: Vec<String>,
 }
 
 /// Rows a load left in the journal, by type.
@@ -205,6 +226,7 @@ struct Held {
 struct Left {
     unregistered: BTreeMap<String, u64>,
     undecodable: BTreeMap<String, u64>,
+    collisions: BTreeMap<String, u64>,
 }
 
 enum Life {
@@ -258,8 +280,12 @@ impl Gate {
     fn committed(&self, writes: u64) {
         let mut state = self.lock();
         state.pending = state.pending.saturating_sub(writes);
-        state.failure = None;
         drop(state);
+        self.moved.notify_all();
+    }
+
+    fn recovered(&self) {
+        self.lock().failure = None;
         self.moved.notify_all();
     }
 
@@ -297,7 +323,15 @@ struct Report {
     chain: ChainId,
     /// Whether the key file already records the chain.
     marked: bool,
-    rows: Vec<(TypeName, Arc<str>, Result<Value, String>)>,
+    rows: Vec<Found>,
+}
+
+/// One row as the node shows it.
+struct Found {
+    ty: TypeName,
+    id: Arc<str>,
+    row: Option<Result<Value, String>>,
+    collided: Vec<String>,
 }
 
 impl NodeStore {
@@ -385,7 +419,6 @@ impl NodeStore {
                 packages,
             });
         }
-        let flush_limit = flush_limit()?;
         let (key, born) = folder.identity(&journal)?;
         let mut seed = [0_u8; 32];
         getrandom::fill(&mut seed).map_err(|error| StartError::NoEntropy(error.to_string()))?;
@@ -439,10 +472,13 @@ impl NodeStore {
         let held = report
             .rows
             .into_iter()
-            .map(|(ty, id, row)| Held {
-                row: row.map(|row| MEvent::set_from_value(&ty.name, row, &source)),
-                ty,
-                id,
+            .map(|found| Held {
+                row: found
+                    .row
+                    .map(|row| row.map(|row| MEvent::set_from_value(&found.ty.name, row, &source))),
+                ty: found.ty,
+                id: found.id,
+                collided: found.collided,
             })
             .collect();
         tracing::info!(
@@ -456,7 +492,7 @@ impl NodeStore {
             persister: Arc::new(NodePersister {
                 requests,
                 health,
-                flush_limit,
+                flush_limit: options.flush_limit,
                 gate,
                 max_pending: options.max_pending,
             }),
@@ -509,6 +545,7 @@ impl NodeStore {
         let left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
         status.unregistered.clone_from(&left.unregistered);
         status.undecodable.clone_from(&left.undecodable);
+        status.collisions.clone_from(&left.collisions);
         drop(left);
         Ok(status)
     }
@@ -517,8 +554,8 @@ impl NodeStore {
     ///
     /// # Errors
     ///
-    /// Returns an error if a write since the last flush was refused, if the
-    /// disk refused the commit, or if the wait passed its limit. Returns
+    /// Returns an error if a write since the last flush cannot be an entry, if
+    /// the disk refused the commit, or if the wait passed its limit. Returns
     /// [`CLOSED`] once [`Self::close`] began.
     pub fn flush(&self) -> Result<(), String> {
         self.persister.flush()
@@ -531,14 +568,15 @@ impl NodeStore {
     /// [`CLOSED`] and does not block. A write that waits at the pending limit
     /// at that moment returns [`CLOSED`] too, and is not written.
     ///
-    /// If the disk has failed, this tries it once more. A later call returns
-    /// what the first returned.
+    /// If the disk has failed, this tries it once more. It waits as long as a
+    /// flush does, which [`FLUSH_TIMEOUT_ENV`] sets. A later call returns what
+    /// the first returned.
     ///
     /// # Errors
     ///
-    /// Returns an error if the last commit failed, with the number of writes
-    /// that are not on the disk, or if a write since the last flush was
-    /// refused. A refusal that a flush already returned is not repeated.
+    /// Returns an error if the last commit failed or the wait passed its
+    /// limit, with the number of writes that are not on the disk, or if a
+    /// write since the last flush was refused. A refusal that a flush already returned is not repeated.
     pub fn close(&self) -> Result<(), String> {
         let mut life = self.life.lock().unwrap_or_else(PoisonError::into_inner);
         let worker = match std::mem::replace(&mut *life, Life::Closed(Err(CLOSED.to_owned()))) {
@@ -553,15 +591,24 @@ impl NodeStore {
         // and nothing is behind it.
         self.persister.gate.closing.store(true, Ordering::Release);
         let mut state = self.persister.gate.lock();
-        let sent = self.persister.hand_over(&state, Request::Stop(reply));
+        let sent = self
+            .persister
+            .hand_over(&state, Request::Stop(reply))
+            .map_err(|_| Unanswered::Stopped);
         state.closed.get_or_insert(CLOSED);
         drop(state);
         self.persister.gate.moved.notify_all();
-        let stopped = sent.and_then(|()| answer.recv().unwrap_or_else(|_| Err(STOPPED.to_owned())));
-        let last = if worker.join().is_err() {
-            Err("the node store's thread panicked".to_owned())
-        } else {
-            stopped
+        let answered = sent.and_then(|()| self.persister.wait(&answer));
+        let last = match answered {
+            // NOTE(ts): the thread is left to the disk it waits on. Its
+            // commit can still land, and nothing waits for it.
+            Err(Unanswered::Late(why)) => {
+                let lost = self.persister.gate.lock().pending;
+                Err(not_stored(lost, &why))
+            }
+            _ if worker.join().is_err() => Err("the node store's thread panicked".to_owned()),
+            Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
+            Ok(answer) => answer,
         };
         *life = Life::Closed(last.clone());
         drop(life);
@@ -601,7 +648,24 @@ impl DurableStore for NodeStore {
             .ok_or("the store's rows were already handed over")?;
         let mut unregistered: BTreeMap<String, u64> = BTreeMap::new();
         let mut undecodable: BTreeMap<String, Undecodable> = BTreeMap::new();
-        for Held { ty, id, row } in &held {
+        let mut collisions: BTreeMap<String, Collided> = BTreeMap::new();
+        for held in &held {
+            let Held {
+                ty,
+                id,
+                row,
+                collided,
+            } = held;
+            if !collided.is_empty() {
+                let found = collisions.entry(ty.to_string()).or_default();
+                found.count = found.count.saturating_add(1);
+                if found.first.len() < IDS_LOGGED {
+                    found.first.push((Arc::clone(id), collided));
+                }
+            }
+            let Some(row) = row else {
+                continue;
+            };
             let outcome = match row {
                 Ok(event) => load.try_push(event),
                 Err(error) => Err(NotLoaded::Undecodable(error.clone())),
@@ -644,8 +708,22 @@ impl DurableStore for NodeStore {
                 "rows do not decode as their type; they were not loaded and stay in the journal"
             );
         }
+        for (ty, found) in &collisions {
+            tracing::error!(
+                r#type = %ty,
+                rows = found.count,
+                first_rows_and_fields = ?found.first,
+                "changes made without sight of each other collide in rows of this type; each \
+                 field shows the change that states the greatest height, and the others stay in \
+                 the journal"
+            );
+        }
         *self.left.lock().unwrap_or_else(PoisonError::into_inner) = Left {
             unregistered,
+            collisions: collisions
+                .into_iter()
+                .map(|(ty, found)| (ty, found.count))
+                .collect(),
             undecodable: undecodable
                 .into_iter()
                 .map(|(ty, found)| (ty, found.count))
@@ -653,10 +731,22 @@ impl DurableStore for NodeStore {
         };
         Ok(())
     }
+
+    fn close(&self) -> Result<(), String> {
+        Self::close(self)
+    }
 }
 
-/// How many ids of rows that do not decode the log names for each type.
+/// How many rows the log names for each type and reason.
 const IDS_LOGGED: usize = 5;
+
+/// The rows of one type that hold a collision.
+#[derive(Default)]
+struct Collided<'a> {
+    count: u64,
+    /// The first of them, each with the fields that collide.
+    first: Vec<(Arc<str>, &'a Vec<String>)>,
+}
 
 /// The rows of one type that did not decode.
 struct Undecodable {
@@ -670,6 +760,17 @@ struct Undecodable {
 pub const CLOSED: &str = "the node store is closed";
 const STOPPED: &str = "the node store has stopped";
 
+fn not_stored(writes: u64, why: &str) -> String {
+    format!("{writes} accepted write(s) are not on the disk: {why}")
+}
+
+/// Why the node's thread gave no answer.
+enum Unanswered {
+    /// The wait passed its limit.
+    Late(String),
+    Stopped,
+}
+
 impl NodePersister {
     /// Sends `request` to the node's thread, unless the store is closed. The
     /// caller holds the gate, so a close cannot begin in between.
@@ -678,6 +779,21 @@ impl NodePersister {
             return Err(why.to_owned());
         }
         self.requests.send(request).map_err(|_| STOPPED.to_owned())
+    }
+
+    /// Waits for an answer of the node's thread, up to the flush limit.
+    fn wait(&self, answer: &flume::Receiver<Answer>) -> Result<Answer, Unanswered> {
+        let Some(limit) = self.flush_limit else {
+            return answer.recv().map_err(|_| Unanswered::Stopped);
+        };
+        answer.recv_timeout(limit).map_err(|error| match error {
+            flume::RecvTimeoutError::Disconnected => Unanswered::Stopped,
+            flume::RecvTimeoutError::Timeout => Unanswered::Late(format!(
+                "the node store did not reach the disk in {} seconds (raise {FLUSH_TIMEOUT_ENV}, \
+                 or set it to 0 to wait without limit)",
+                limit.as_secs()
+            )),
+        })
     }
 
     fn refuse(&self, event: &MEvent, message: String) -> PersistError {
@@ -711,16 +827,17 @@ impl Persister for NodePersister {
                 drop(state);
                 return Err(self.refuse(&event, why.to_owned()));
             }
-            if let Some(failure) = &state.failure {
-                let message = format!(
-                    "the node store's last commit failed, and writes are refused until the store \
-                     reaches the disk, which it keeps trying: {failure}"
-                );
-                drop(state);
-                return Err(self.refuse(&event, message));
-            }
             match self.max_pending {
                 Some(max) if state.pending >= max.get() => {
+                    if let Some(failure) = &state.failure {
+                        let message = format!(
+                            "{} writes wait for a disk that fails, and {MAX_PENDING_ENV} allows \
+                             no more. The store keeps trying: {failure}",
+                            state.pending
+                        );
+                        drop(state);
+                        return Err(self.refuse(&event, message));
+                    }
                     state = self
                         .gate
                         .moved
@@ -748,16 +865,10 @@ impl Persister for NodePersister {
     fn flush(&self) -> Result<(), String> {
         let (reply, answer) = flume::bounded(1);
         self.hand_over(&*self.gate.enter()?, Request::Barrier(reply))?;
-        match self.flush_limit {
-            None => answer.recv().map_err(|_| STOPPED.to_owned())?,
-            Some(limit) => answer.recv_timeout(limit).map_err(|error| match error {
-                flume::RecvTimeoutError::Disconnected => STOPPED.to_owned(),
-                flume::RecvTimeoutError::Timeout => format!(
-                    "the node store did not reach the disk in {} seconds (raise \
-                     {FLUSH_TIMEOUT_ENV}, or set it to 0 to wait without limit)",
-                    limit.as_secs()
-                ),
-            })?,
+        match self.wait(&answer) {
+            Ok(answer) => answer,
+            Err(Unanswered::Late(why)) => Err(why),
+            Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
         }
     }
 
@@ -768,7 +879,7 @@ impl Persister for NodePersister {
 
 fn flush_limit() -> Result<Option<Duration>, StartError> {
     match number(FLUSH_TIMEOUT_ENV) {
-        Ok(None) => Ok(Some(Duration::from_secs(FLUSH_TIMEOUT_DEFAULT_SECS))),
+        Ok(None) => Ok(Some(FLUSH_LIMIT_DEFAULT)),
         Ok(Some(0)) => Ok(None),
         Ok(Some(seconds)) => Ok(Some(Duration::from_secs(seconds))),
         Err(()) => Err(StartError::TimeLimit(format!(
@@ -834,7 +945,6 @@ impl Entropy for SeededEntropy {
 struct Worker<J> {
     node: Node<Grouped<J>, Keypair>,
     owner: PrincipalId,
-    rows: Rows,
     names: HashMap<Arc<str>, TypeName>,
     health: Arc<PersistHealth>,
     gate: Arc<Gate>,
@@ -845,8 +955,8 @@ struct Worker<J> {
     retry_delay: Duration,
     /// When to try the disk again. `None` while it works.
     retry_at: Option<Instant>,
-    /// Writes accepted before the disk was known to fail, oldest first. They
-    /// are built into entries once the journal can be read again.
+    /// Writes accepted while the disk fails, oldest first. They are built
+    /// into entries once the journal can be read again.
     held: VecDeque<MEvent>,
     /// Writes taken in since the last commit that reached the disk.
     uncommitted: u64,
@@ -861,12 +971,22 @@ struct Worker<J> {
     committing: Duration,
 }
 
-/// Why one write made no entry.
+/// Entries in one commit while the store catches up after a failure. Each
+/// write looks through the entries that wait, so an outage's worth of them in
+/// one group would cost their number squared.
+const CATCH_UP_GROUP: usize = 1024;
+
+/// Why one write failed.
 enum Fault {
     /// This write cannot be an entry. Others can.
     Refused(String),
     /// The journal failed, so no write can be one until it works again.
-    Journal(String),
+    Journal {
+        error: String,
+        /// The entry was made before the journal failed. It waits for the
+        /// disk like any other, and the write is done.
+        landed: bool,
+    },
 }
 
 impl From<String> for Fault {
@@ -932,28 +1052,12 @@ impl<J: Journal> Worker<J> {
         };
         let chain = ChainId::of(&node.key(), &Root::Principal(owner));
         let (id, key) = (node.id(), node.key());
-        let (rows, head) = fold(node.journal(), &chain)?;
-        for ty in rows.types() {
-            if let Some(origin) = item_origin(&ty.name)
-                && (origin.package != ty.package.as_ref() || origin.major != ty.major)
-            {
-                return Err(StartError::TypeMoved {
-                    journal: ty.clone(),
-                    package: origin.package,
-                    name: ty.name.to_string(),
-                    major: origin.major,
-                });
-            }
-        }
-        let live = rows
-            .live()
-            .map(|(ty, id, row)| (ty.clone(), Arc::clone(id), row))
-            .collect();
+        let head = walk(node.journal(), &chain)?;
+        let rows = rows(&node, Root::Principal(owner))?;
         Ok((
             Self {
                 node,
                 owner,
-                rows,
                 names: HashMap::new(),
                 health,
                 gate,
@@ -976,7 +1080,7 @@ impl<J: Journal> Worker<J> {
                 owner,
                 chain,
                 marked,
-                rows: live,
+                rows,
             },
         ))
     }
@@ -1007,40 +1111,47 @@ impl<J: Journal> Worker<J> {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("a row of {ty} has no text id"))?
             .into();
+        let root = self.root_of(&ty, &id);
+        let subject = Subject::Entity(Arc::clone(&id));
+        let held = Row::of(self.node.fields(root, &ty, &subject));
         let edit = match event.change_type {
             MEventType::SET => {
                 let row = event
                     .item
                     .as_object()
                     .ok_or_else(|| format!("{ty} {id} is not an object"))?;
-                self.rows
-                    .set(&ty, &id, row)
-                    .map_err(|error| error.to_string())?
+                held.set(row)
+                    .map_err(|error| format!("a field of {ty} {id} is not JSON: {error}"))?
             }
-            MEventType::DEL => self.rows.remove(&ty, &id),
+            MEventType::DEL => held.remove(),
         };
         let Some(edit) = edit else {
             return Ok(());
         };
-        let entry = self
-            .node
-            .write(
-                self.root_of(&ty, &id),
-                Draft {
-                    ty: ty.clone(),
-                    subject: Subject::Entity(Arc::clone(&id)),
-                    edit: edit.clone(),
-                    authority: Authority::Relaxed,
-                },
-            )
-            .map_err(|error| match error {
-                WriteError::Journal(error) => Fault::Journal(error.to_string()),
-                error => Fault::Refused(format!("{ty} {id}: {error}")),
-            })?;
-        self.rows.apply(&ty, &id, &edit, entry.header().id());
-        self.head = entry.header().head();
-        self.entries = self.entries.saturating_add(1);
-        Ok(())
+        let waiting = self.node.journal().waiting();
+        let written = self.node.write_seen(
+            root,
+            Draft {
+                ty: ty.clone(),
+                subject,
+                edit,
+                authority: Authority::Relaxed,
+            },
+        );
+        // The node checks its journal once more after it hands the entry
+        // over, so a write that failed there has its entry all the same.
+        let landed = self.node.journal().waiting() > waiting;
+        if landed {
+            self.head = self.node.journal().newest();
+            self.entries = self.entries.saturating_add(1);
+        }
+        written.map(drop).map_err(|error| match error {
+            WriteError::Journal(error) => Fault::Journal {
+                error: error.to_string(),
+                landed,
+            },
+            error => Fault::Refused(format!("{ty} {id}: {error}")),
+        })
     }
 
     /// Takes in one accepted write: builds its entry, or holds it while the
@@ -1048,8 +1159,7 @@ impl<J: Journal> Worker<J> {
     fn take(&mut self, event: MEvent) {
         if self.retry_at.is_some() {
             self.held.push_back(event);
-        } else if let Err(error) = self.build(&event) {
-            self.held.push_front(event);
+        } else if let Err(error) = self.build(event) {
             self.stall(error);
         }
     }
@@ -1059,13 +1169,13 @@ impl<J: Journal> Worker<J> {
     ///
     /// # Errors
     ///
-    /// Returns the journal's error. The write made no entry, and can be
-    /// built again.
-    fn build(&mut self, event: &MEvent) -> Answer {
+    /// Returns the journal's error. A write that made no entry is then the
+    /// first one held.
+    fn build(&mut self, event: MEvent) -> Answer {
         let started = Instant::now();
-        let waiting = self.node.journal().waiting();
-        let outcome = self.write(event);
+        let outcome = self.write(&event);
         self.writing = self.writing.saturating_add(started.elapsed());
+        let mut answer = Ok(());
         match outcome {
             Ok(()) => self.uncommitted = self.uncommitted.saturating_add(1),
             Err(Fault::Refused(error)) => {
@@ -1074,18 +1184,23 @@ impl<J: Journal> Worker<J> {
                 let (first, count) = self.refused.take().unwrap_or((error, 0));
                 self.refused = Some((first, count.saturating_add(1)));
             }
-            Err(Fault::Journal(error)) => {
-                // The node checks its journal once more after it hands the
-                // entry over, so the entry can already wait there.
-                self.node
-                    .journal()
-                    .keep_first(waiting)
-                    .map_err(|error| error.to_string())?;
+            Err(Fault::Journal {
+                error,
+                landed: false,
+            }) => {
+                self.held.push_front(event);
                 return Err(error);
+            }
+            Err(Fault::Journal {
+                error,
+                landed: true,
+            }) => {
+                self.uncommitted = self.uncommitted.saturating_add(1);
+                answer = Err(error);
             }
         }
         self.taken = self.taken.saturating_add(1);
-        Ok(())
+        answer
     }
 
     /// Records that the journal failed, and sets the time of the next try.
@@ -1093,7 +1208,7 @@ impl<J: Journal> Worker<J> {
         tracing::error!(
             %error,
             retry_in = ?self.retry_delay,
-            "the node store could not reach the disk; it refuses writes and tries again"
+            "the node store could not reach the disk; it keeps the writes it takes and tries again"
         );
         self.retry_at = Some(
             Instant::now()
@@ -1113,12 +1228,7 @@ impl<J: Journal> Worker<J> {
                 if self.retry_at.take().is_some() {
                     tracing::info!("the node store reached the disk again");
                 }
-                if self.uncommitted > 0 {
-                    self.health.record_success_batch(self.uncommitted);
-                    self.uncommitted = 0;
-                }
-                self.gate.committed(self.taken);
-                self.taken = 0;
+                self.gate.recovered();
             }
             Err(error) => self.stall(error.clone()),
         }
@@ -1133,9 +1243,9 @@ impl<J: Journal> Worker<J> {
                 .map_err(|error| error.to_string())?;
             self.commit()?;
             while let Some(event) = self.held.pop_front() {
-                if let Err(error) = self.build(&event) {
-                    self.held.push_front(event);
-                    return Err(error);
+                self.build(event)?;
+                if self.node.journal().waiting() >= CATCH_UP_GROUP {
+                    self.commit()?;
                 }
             }
         }
@@ -1151,6 +1261,12 @@ impl<J: Journal> Worker<J> {
             self.commits = self.commits.saturating_add(1);
             self.durable = self.head.map(|head| head.entry);
         }
+        if self.uncommitted > 0 {
+            self.health.record_success_batch(self.uncommitted);
+            self.uncommitted = 0;
+        }
+        self.gate.committed(self.taken);
+        self.taken = 0;
         Ok(())
     }
 
@@ -1166,6 +1282,7 @@ impl<J: Journal> Worker<J> {
             failure: state.failure.clone(),
             unregistered: BTreeMap::new(),
             undecodable: BTreeMap::new(),
+            collisions: BTreeMap::new(),
         }
     }
 
@@ -1221,9 +1338,7 @@ impl<J: Journal> Worker<J> {
             if let Some(reply) = stop {
                 let lost = self.gate.lock().pending;
                 if lost > 0 {
-                    answer = answer.map_err(|error| {
-                        format!("{lost} accepted write(s) are not on the disk: {error}")
-                    });
+                    answer = answer.map_err(|error| not_stored(lost, &error));
                 }
                 drop(reply.send(answer));
                 return;
@@ -1235,13 +1350,49 @@ impl<J: Journal> Worker<J> {
     }
 }
 
-/// Reads `chain` from its first entry to its newest into rows, and returns
-/// them with the newest.
-fn fold<J: Journal>(journal: &J, chain: &ChainId) -> Result<(Rows, Option<ChainHead>), StartError> {
-    let mut rows = Rows::default();
+/// Every row `node` holds a change of under `root`, as it shows them.
+///
+/// # Errors
+///
+/// Refuses rows of a type that another package or major now defines.
+fn rows<J: Journal>(
+    node: &Node<Grouped<J>, Keypair>,
+    root: Root,
+) -> Result<Vec<Found>, StartError> {
+    let mut rows = Vec::new();
+    let mut last = None;
+    for (ty, subject) in node.subjects(root) {
+        if last.replace(ty) != Some(ty)
+            && let Some(origin) = item_origin(&ty.name)
+            && (origin.package != ty.package.as_ref() || origin.major != ty.major)
+        {
+            return Err(StartError::TypeMoved {
+                journal: ty.clone(),
+                package: origin.package,
+                name: ty.name.to_string(),
+                major: origin.major,
+            });
+        }
+        let Subject::Entity(id) = subject else {
+            continue;
+        };
+        let shown = Row::of(node.fields(root, ty, subject));
+        rows.push(Found {
+            ty: ty.clone(),
+            id: Arc::clone(id),
+            row: shown.value(),
+            collided: shown.collided(),
+        });
+    }
+    Ok(rows)
+}
+
+/// Checks that `chain` is whole, accepted and unforked from its first entry
+/// to its newest, and returns the newest.
+fn walk<J: Journal>(journal: &J, chain: &ChainId) -> Result<Option<ChainHead>, StartError> {
     let mut head = None;
     let Some(top) = journal.top(chain)? else {
-        return Ok((rows, head));
+        return Ok(head);
     };
     let mut at = Some(Sequence::FIRST);
     while let Some(number) = at.filter(|number| *number <= top) {
@@ -1257,18 +1408,13 @@ fn fold<J: Journal>(journal: &J, chain: &ChainId) -> Result<(Rows, Option<ChainH
         let Delivery::Full(entry) = record.delivery() else {
             return Err(broken("is held without its content"));
         };
-        let opened = entry
+        entry
             .open()
             .map_err(|error| broken(&format!("does not read: {error}")))?;
-        if let Opened::Content(Content::Change(change)) = opened
-            && let Subject::Entity(id) = &change.subject
-        {
-            rows.apply(&change.ty, id, &change.edit, record.header().id());
-        }
         head = record.header().head();
         at = number.next();
     }
-    Ok((rows, head))
+    Ok(head)
 }
 
 #[cfg(test)]

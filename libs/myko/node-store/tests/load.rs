@@ -9,11 +9,7 @@
 
 mod common;
 
-use std::{
-    io::Write,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 
 use common::note::{StoreNote, StoreNoteId};
 use myko::item::item_origin;
@@ -23,35 +19,14 @@ use myko_journal_redb::{Options, RedbJournal};
 use myko_node_store::{NodeStore, Status};
 use myko_server::MykoServer;
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Starts a server on `folder`, and returns it with the lines the load
 /// logged at WARN and above.
 fn start(folder: &Path) -> (Arc<NodeStore>, MykoServer, Vec<String>) {
     let store = Arc::new(NodeStore::open(folder).unwrap());
     let server = MykoServer::builder().with_store(store.clone()).build();
-    let log = Log::default();
-    let lines = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
-        .with_writer(move || log.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || server.load_store().unwrap());
+    let ((), lines) = common::logged(|| server.load_store().unwrap());
     assert!(server.is_ready(), "the server did not start");
-    let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
-    (store, server, text.lines().map(str::to_owned).collect())
+    (store, server, lines)
 }
 
 fn stop(store: Arc<NodeStore>, server: MykoServer) {

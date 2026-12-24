@@ -78,7 +78,7 @@ fn a_flush_does_not_return_and_nothing_is_durable_while_the_commit_is_held() {
 }
 
 #[test]
-fn a_failed_commit_fails_the_flush_and_later_writes_until_a_flush_succeeds() {
+fn while_the_disk_fails_a_flush_fails_and_every_write_waits_in_order() {
     let (store, control, path) = open("failed-commit", never_by_itself());
     let founding = control.committed();
     let persister = store.persister();
@@ -89,23 +89,53 @@ fn a_failed_commit_fails_the_flush_and_later_writes_until_a_flush_succeeds() {
     let refused = store.flush().unwrap_err();
     assert!(refused.contains("refused the commit"), "{refused}");
 
-    let refused = persister.persist(note("n2")).unwrap_err().message;
-    assert!(refused.contains("last commit failed"), "{refused}");
+    persister.persist(note("n2")).unwrap();
     assert!(store.flush().is_err(), "a flush passed on a failing disk");
-    assert!(persister.persist(note("n3")).is_err());
+    persister.persist(note("n3")).unwrap();
+    let status = store.status().unwrap();
+    assert!(status.failure.is_some());
+    assert_eq!(status.pending, 3);
     assert_eq!(control.committed(), founding);
 
     control.set(|disk| disk.fail = false);
+    // The disk works again, and nothing has reached it yet.
+    assert!(store.status().unwrap().failure.is_some());
     store.flush().unwrap();
-    assert_eq!(
-        control.committed(),
-        founding + 1,
-        "the waiting write is on the disk"
-    );
+    assert_eq!(control.ids(), ["n1", "n2", "n3"]);
+    let status = store.status().unwrap();
+    assert_eq!((status.failure, status.pending), (None, 0));
     persister.persist(note("n4")).unwrap();
     store.flush().unwrap();
-    assert_eq!(control.committed(), founding + 2);
-    assert_eq!(store.status().unwrap().pending, 0);
+    assert_eq!(control.committed(), founding + 4);
+    close(store, &path);
+}
+
+/// The store builds the entries of an outage in groups. More writes than
+/// one group holds, and none is lost or moved.
+#[test]
+fn more_writes_than_one_group_wait_out_an_outage() {
+    let (store, control, path) = open("long-outage", never_by_itself());
+    let persister = store.persister();
+    control.set(|disk| disk.fail = true);
+    persister.persist(note("first")).unwrap();
+    store.flush().unwrap_err();
+    let mut ids = vec!["first".to_owned()];
+    for number in 0..2100 {
+        let id = format!("n{number}");
+        persister.persist(note(&id)).unwrap();
+        ids.push(id);
+    }
+    let health = persister.health();
+    assert!(health.consecutive_errors.load(Ordering::SeqCst) > 0);
+    assert_eq!(health.queued.load(Ordering::SeqCst), 2101);
+    control.set(|disk| disk.fail = false);
+    let commits = store.status().unwrap().commits;
+    // Long enough for an unoptimized build to sign them all.
+    while store.flush().is_err() {}
+    assert_eq!(control.ids(), ids);
+    assert_eq!(store.status().unwrap().commits, commits + 4);
+    assert_eq!(health.queued.load(Ordering::SeqCst), 0);
+    assert_eq!(health.consecutive_errors.load(Ordering::SeqCst), 0);
     close(store, &path);
 }
 
@@ -141,20 +171,26 @@ fn past_the_pending_limit_a_write_blocks_until_the_disk_catches_up_and_none_is_l
 }
 
 #[test]
-fn a_refused_write_does_not_clear_the_failure() {
-    let (store, control, path) = open("failure-stays", never_by_itself());
+fn at_the_pending_limit_a_write_is_refused_while_the_disk_fails_and_the_failure_stays() {
+    let options = StoreOptions {
+        max_pending: NonZeroU64::new(2),
+        ..never_by_itself()
+    };
+    let (store, control, path) = open("limit-failure", options);
     let persister = store.persister();
     control.set(|disk| disk.fail = true);
     persister.persist(note("n1")).unwrap();
     store.flush().unwrap_err();
+    persister.persist(note("n2")).unwrap();
     control.set(|disk| disk.fail = false);
-    // The disk works again, and nothing has reached it yet.
-    for id in ["n2", "n3", "n4"] {
+    for id in ["n3", "n4"] {
         let refused = persister.persist(note(id)).unwrap_err().message;
-        assert!(refused.contains("last commit failed"), "{id}: {refused}");
+        assert!(refused.contains("2 writes wait"), "{id}: {refused}");
+        assert!(refused.contains("refused the commit"), "{id}: {refused}");
         assert!(store.status().unwrap().failure.is_some(), "{id}");
     }
     store.flush().unwrap();
+    assert_eq!(control.ids(), ["n1", "n2"]);
     assert_eq!(store.status().unwrap().failure, None);
     close(store, &path);
 }
@@ -189,12 +225,13 @@ fn after_a_failure_the_store_reaches_the_disk_by_itself_and_keeps_the_order() {
     let failure = status.failure.unwrap();
     assert!(failure.contains("refused the commit"), "{failure}");
     assert_eq!(status.pending, 20);
-    assert!(persister.persist(note("refused")).is_err());
+    persister.persist(note("during")).unwrap();
     assert_eq!(control.committed(), founding);
 
     // Nothing is asked of the store from here on.
     control.set(|disk| disk.fail = false);
-    control.until_committed(founding + 20);
+    control.until_committed(founding + 21);
+    let ids: Vec<_> = ids.into_iter().chain(["during".to_owned()]).collect();
     assert_eq!(control.ids(), ids, "the order changed, or a write was lost");
 
     let status = store.status().unwrap();
@@ -202,7 +239,7 @@ fn after_a_failure_the_store_reaches_the_disk_by_itself_and_keeps_the_order() {
     assert_eq!(persister.health().queued.load(Ordering::SeqCst), 0);
     persister.persist(note("after")).unwrap();
     store.flush().unwrap();
-    assert_eq!(control.committed(), founding + 21);
+    assert_eq!(control.committed(), founding + 22);
     close(store, &path);
 }
 
