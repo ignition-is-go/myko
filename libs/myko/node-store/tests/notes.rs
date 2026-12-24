@@ -10,7 +10,6 @@ use myko_entry::{ChainId, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node_store::{Grouped, NodeStore};
-use myko_server::DurableStore as _;
 
 /// What reached the disk, in order, and whether the next commit fails.
 #[derive(Default)]

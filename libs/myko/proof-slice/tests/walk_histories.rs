@@ -432,7 +432,7 @@ impl History {
         }
         let project = self.w.project;
         let node = self.w.mesh.node_mut(who)?;
-        if node.gaps(&project, &Part::All)?.is_empty() || node.want(project, []).is_ok() {
+        if node.gaps(&project, &Part::All).is_ok() || node.want(project, []).is_ok() {
             return Err(format!("{who:?} answers though its journal failed").into());
         }
         self.w.mesh.restart(who)?;
