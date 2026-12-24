@@ -552,8 +552,12 @@ fn a_value_that_its_writer_repeats_leaves_no_entry() {
             .total_count
     };
     life.edit("ann", "made", &[("a", 1), ("a", 1)]);
+    life.store.flush().unwrap();
+    let all = life.store.status().entries;
     life.edit("ann", "same", &[("a", 1)]);
     assert_eq!(entries(&life), 1);
+    // Not even the end of the transaction, which has no part.
+    assert_eq!(life.store.status().entries, all);
     assert_eq!(life.list("ann"), ["made"]);
     // The server is a writer too, and it is not the row's last one.
     for _ in 0..3 {
