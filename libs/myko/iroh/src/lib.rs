@@ -11,17 +11,18 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, Watcher as _,
+    Endpoint, EndpointAddr, EndpointId, Watcher as _,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
 };
 use myko_entry::{PublicKey, Signer};
 use myko_journal::{Journal, JournalError};
 use myko_node::Node;
-use myko_peer::{About, Event, Held, Hub, Outcome, Peer};
+use myko_peer::{About, Event, Held, Hub, Origin, Outcome, Peer};
 use tokio::{
     sync::{broadcast, oneshot, watch},
     task::JoinHandle,
@@ -44,6 +45,24 @@ pub enum Error {
     Closed,
 }
 
+/// The longest that each step of the node's thread took. While one runs, no
+/// other is done and no program's work is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    /// One piece of the program's own work.
+    pub work: Duration,
+    /// One frame of a peer.
+    pub frame: Duration,
+    /// All connections that came or went in one round.
+    pub arrivals: Duration,
+    /// What is done at each tick.
+    pub tick: Duration,
+    /// Storing what was written and making what is sent then.
+    pub release: Duration,
+    /// All of it.
+    pub round: Duration,
+}
+
 struct Dialer {
     to: watch::Sender<EndpointAddr>,
     task: JoinHandle<()>,
@@ -58,12 +77,36 @@ struct Shared<J: Journal, S: Signer> {
     /// Counts the times that every wait before a dial was ended.
     nudges: watch::Sender<u64>,
     watcher: Mutex<Option<JoinHandle<()>>>,
+    load: Mutex<Load>,
 }
 
 impl<J: Journal, S: Signer> Shared<J, S> {
     fn nudge(&self) {
         self.nudges
             .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn note_load(&self, new: &Load) {
+        let mut load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
+        *load = Load {
+            work: load.work.max(new.work),
+            frame: load.frame.max(new.frame),
+            arrivals: load.arrivals.max(new.arrivals),
+            tick: load.tick.max(new.tick),
+            release: load.release.max(new.release),
+            round: load.round.max(new.round),
+        };
+    }
+
+    async fn hub<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Hub<J, S>) -> T + Send + 'static,
+    ) -> Result<T, Error> {
+        let (sender, given) = oneshot::channel();
+        self.inbox.work(Box::new(move |hub, _| {
+            sender.send(work(hub)).ok();
+        }));
+        given.await.map_err(|_| Error::Closed)
     }
 
     /// Ends every task that dials.
@@ -145,6 +188,7 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
             dialers: Mutex::new(BTreeMap::new()),
             nudges: watch::Sender::new(0),
             watcher: Mutex::new(None),
+            load: Mutex::default(),
             endpoint,
             options,
         });
@@ -189,6 +233,7 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     ) -> Result<(), Error> {
         let to = to.into();
         self.name(peer, about).await?;
+        self.expect(peer, to.id).await?;
         let mut dialers = self
             .shared
             .dialers
@@ -213,6 +258,32 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     /// Returns an error if the node is closed.
     pub async fn name(&self, peer: PublicKey, about: About) -> Result<(), Error> {
         self.hub(move |hub| hub.name(peer, about)).await
+    }
+
+    /// Says which endpoint a named peer will dial from, so that strangers
+    /// cannot take its place while it proves its key. A peer that this node
+    /// dials needs no more than [`Peering::dial`]. For one that only dials
+    /// this node, a program keeps [`Peer::origin`] over a restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is closed.
+    pub async fn expect(&self, peer: PublicKey, endpoint: EndpointId) -> Result<(), Error> {
+        let origin = Origin(*endpoint.as_bytes());
+        self.hub(move |hub| hub.expect(peer, origin)).await
+    }
+
+    /// The longest that each step of the node's thread took since this was
+    /// last called.
+    #[must_use]
+    pub fn load(&self) -> Load {
+        std::mem::take(
+            &mut *self
+                .shared
+                .load
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Stops dialing a peer and closes the connection with it.
@@ -258,11 +329,7 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
         &self,
         work: impl FnOnce(&mut Hub<J, S>) -> T + Send + 'static,
     ) -> Result<T, Error> {
-        let (sender, given) = oneshot::channel();
-        self.shared.inbox.work(Box::new(move |hub, _| {
-            sender.send(work(hub)).ok();
-        }));
-        given.await.map_err(|_| Error::Closed)
+        self.shared.hub(work).await
     }
 
     /// Asks a peer something of a kind of the program's own. `None` when it

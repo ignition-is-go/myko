@@ -3,7 +3,13 @@
 //! Each side sends frames on the one stream that the dialer opens. A frame
 //! is its length in four bytes, the highest first, and then its bytes.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use iroh::{
     EndpointId,
@@ -11,7 +17,7 @@ use iroh::{
 };
 use myko_entry::{PublicKey, Signer};
 use myko_journal::Journal;
-use myko_peer::{Binding, Closing, LinkId};
+use myko_peer::{Binding, Closing, End, LinkId, Proved};
 use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
@@ -19,8 +25,15 @@ use tokio::{
 
 use crate::{
     Shared,
-    inbox::{Arrived, Fresh},
+    inbox::{Arrived, Fresh, Read},
 };
+
+/// Closes a connection whose other end proved no key. It is told the same
+/// whatever the cause.
+fn refuse(connection: &Connection) {
+    let why = Closing::Refused.to_string();
+    connection.close(VarInt::from_u32(1), why.as_bytes());
+}
 
 /// Runs `work` for `millis` at the most, and for as long as it takes when
 /// that is 0.
@@ -66,30 +79,43 @@ pub async fn run<J: Journal, S: Signer>(
     connection.set_max_concurrent_bi_streams(VarInt::from_u32(u32::from(!is_dialer)));
     connection.set_receive_window(VarInt::from_u32(shared.options.window_bytes));
     let Some(binding) = binding(&connection, from, to) else {
-        connection.close(VarInt::from_u32(0), b"");
-        return;
+        return refuse(&connection);
     };
+    let longest = Arc::new(AtomicUsize::new(shared.options.peer.hello_bytes));
     let (frames, waiting) = mpsc::unbounded_channel();
     let fresh = Fresh {
         connection: connection.clone(),
         binding,
         dialed,
         frames,
+        longest: Arc::clone(&longest),
     };
     let Some(id) = shared.inbox.attach(fresh) else {
-        connection.close(VarInt::from_u32(0), b"leaving");
-        return;
+        return refuse(&connection);
+    };
+    let theirs = if is_dialer {
+        End::Listener
+    } else {
+        End::Dialer
     };
     let speak = async {
         let streams = if is_dialer {
             connection.open_bi().await
         } else {
-            connection.accept_bi().await
+            tokio::select! {
+                streams = connection.accept_bi() => streams,
+                _ = connection.accept_uni() => return,
+            }
         };
         if let Ok((send, receive)) = streams {
             tokio::select! {
                 () = write(shared, id, send, waiting) => {}
-                () = read(shared, id, receive) => {}
+                () = read(shared, id, receive, &longest, (theirs, binding)) => {}
+                // NOTE(ts): what arrives on a stream that nobody reads is
+                // kept, up to a window for each. The endpoint's settings
+                // allow many streams before this node has a say.
+                _ = connection.accept_bi() => {}
+                _ = connection.accept_uni() => {}
             }
         }
     };
@@ -123,15 +149,23 @@ async fn write<J: Journal, S: Signer>(
     }
 }
 
-async fn read<J: Journal, S: Signer>(shared: &Shared<J, S>, id: LinkId, mut receive: RecvStream) {
-    let mut longest = shared.options.peer.hello_bytes;
+async fn read<J: Journal, S: Signer>(
+    shared: &Shared<J, S>,
+    id: LinkId,
+    mut receive: RecvStream,
+    longest: &AtomicUsize,
+    (from, binding): (End, Binding),
+) {
+    let mut is_first = true;
     loop {
         let mut length = [0; 4];
         if receive.read_exact(&mut length).await.is_err() {
             return;
         }
         let length = usize::try_from(u32::from_be_bytes(length)).unwrap_or(usize::MAX);
-        if length > longest {
+        // NOTE(ts): a peer may be told that it can send more while this
+        // waits, so the limit is read when a frame begins.
+        if length > longest.load(Ordering::Acquire) {
             return broke(shared, id, Closing::TooLong).await;
         }
         let mut bytes = vec![0; length];
@@ -140,14 +174,21 @@ async fn read<J: Journal, S: Signer>(shared: &Shared<J, S>, id: LinkId, mut rece
             Some(Err(_)) => return,
             None => return broke(shared, id, Closing::Silent).await,
         }
-        let (next, told) = oneshot::channel();
+        let read = if std::mem::take(&mut is_first) {
+            match Proved::read(&bytes, from, &binding) {
+                Some(proof) => Read::Proof(proof),
+                None => return broke(shared, id, Closing::Refused).await,
+            }
+        } else {
+            Read::Frame(bytes)
+        };
+        let (next, taken) = oneshot::channel();
         shared
             .inbox
-            .lane(id, |lane| lane.frame = Some(Arrived { bytes, next }));
-        match told.await {
-            Ok(most) => longest = most,
+            .lane(id, |lane| lane.frame = Some(Arrived { read, next }));
+        if taken.await.is_err() {
             // NOTE(ts): the hub closed the connection.
-            Err(_) => return std::future::pending().await,
+            return std::future::pending().await;
         }
     }
 }

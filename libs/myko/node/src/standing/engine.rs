@@ -39,6 +39,8 @@ use super::{
     Verdict, View, admit, answer, borrowed, judge, judge_force, link, owner, under,
 };
 
+use crate::verdict::Lapse;
+
 /// A question linking and permission ask whose answer can change. An entry
 /// that is not permitted is tried again when the answer to one it asked
 /// changes.
@@ -1171,21 +1173,42 @@ impl Engine {
     /// Whether the statement `id` lets its holder act now, by this node's
     /// clock and by the removals it holds.
     fn speaks_now(&self, id: &EntryId) -> bool {
+        self.force_now(id)
+            .is_some_and(|force| !matches!(force, Force::Lapsed(_)))
+    }
+
+    /// Whether a statement under `root` that was for a node with `key` was
+    /// removed or is past its end.
+    pub(crate) fn lapsed_for(&self, root: &Root, key: &PublicKey) -> bool {
+        let node = NodeId::of_first_key(key);
+        let through = Facts::listed(self.facts.listed.get(key))
+            .into_iter()
+            .flat_map(|principal| Facts::listed(self.facts.grants.get(&(*root, principal))));
+        Facts::listed(self.facts.speaking.get(&(*root, node)))
+            .into_iter()
+            .chain(through)
+            .any(|id| {
+                matches!(
+                    self.force_now(&id),
+                    Some(Force::Lapsed(Lapse::Removed { .. } | Lapse::Expired { .. }))
+                )
+            })
+    }
+
+    fn force_now(&self, id: &EntryId) -> Option<Force> {
         // NOTE(ts): asked of an entry past every number, which nothing
         // finished before and no removal names.
-        let Some(next) = self.facts.kept.get(id).map(|stated| Kept {
+        let next = self.facts.kept.get(id).map(|stated| Kept {
             number: Sequence::LAST,
             body: Body::Withheld,
             ..stated.clone()
-        }) else {
-            return false;
-        };
+        })?;
         let mut reads = Reads::default();
         let mut force = under(&self.facts, &next, id, self.now, &mut reads);
         if matches!(self.statement(id), Some(Statement::Lending(_))) {
             force = force.and(borrowed(&self.facts, &next, id, &mut reads));
         }
-        !matches!(force, Force::Lapsed(_))
+        Some(force)
     }
 
     pub(crate) fn statement(&self, id: &EntryId) -> Option<&Statement> {

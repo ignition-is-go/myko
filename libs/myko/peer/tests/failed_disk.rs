@@ -206,8 +206,8 @@ fn what_was_told_is_in_the_file_after_any_failure() -> Outcome {
         }
         let mut told = Vec::new();
         let mut written: Vec<EntryId> = Vec::new();
-        two.attach(LinkId(1), [5; 32], None, 1);
-        one.attach(LinkId(1), [5; 32], Some(key(2).public()), 1);
+        two.attach(LinkId(1), [5; 32], None, None, 1);
+        one.attach(LinkId(1), [5; 32], None, Some(key(2).public()), 1);
         disk.with(|platter| platter.left = Some(step));
         let mut runs = talk(&mut one, &mut two, &mut told);
         for value in [b"first", b"other"] {
@@ -250,8 +250,8 @@ fn what_was_told_is_in_the_file_after_any_failure() -> Outcome {
             two.local(|node| node.want(wanted, [Part::All]))??;
         }
         one.closed(LinkId(1), 1);
-        two.attach(LinkId(1), [6; 32], None, 1);
-        one.attach(LinkId(1), [6; 32], Some(key(2).public()), 1);
+        two.attach(LinkId(1), [6; 32], None, None, 1);
+        one.attach(LinkId(1), [6; 32], None, Some(key(2).public()), 1);
         assert!(talk(&mut one, &mut two, &mut told), "step {step}");
         let draft = relaxed("c", "title", b"again")?;
         two.local(|node| node.write_seen(root, draft))??;

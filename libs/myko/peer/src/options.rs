@@ -1,6 +1,6 @@
 //! What an operator can set. Nothing here is a constant of the protocol.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::PublicKey;
 
@@ -15,6 +15,24 @@ pub enum Admit {
     /// These keys, and the peers the node was told to connect to. Any other
     /// is not even told this node's key.
     Only(BTreeSet<PublicKey>),
+}
+
+/// How many asks and messages of one kind one peer may send.
+///
+/// `count` at once, and `count` in each `every_ms` from then on. An ask past that is
+/// answered with [`crate::Outcome::Later`], and a message past it is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub count: u32,
+    /// 0 is no limit.
+    pub every_ms: u64,
+}
+
+impl Limit {
+    pub const NONE: Self = Self {
+        count: 0,
+        every_ms: 0,
+    };
 }
 
 /// Limits and times. A time of 0 turns that limit off. A time is in
@@ -38,7 +56,13 @@ pub struct Options {
     pub asks: usize,
     /// How many bytes of messages that want no answer may wait for one peer.
     pub tell_bytes: usize,
-    /// How many connections may be open whose peer has proved nothing.
+    /// The limit of a kind for each peer. A kind that is not in here has the
+    /// one it was given with [`crate::Hub::on`]. Walks and news have none
+    /// until one is set here.
+    pub limits: BTreeMap<String, Limit>,
+    /// How many connections may be open that a stranger opened and that
+    /// proved nothing yet. One more takes the place of the oldest. An
+    /// endpoint of a peer that is named has a place of its own besides.
     pub strangers: usize,
     /// How many peers may be connected that are not named here and may read
     /// nothing here.
@@ -48,6 +72,10 @@ pub struct Options {
     /// How often a node walks every root again though no news came. News is
     /// not lost while a connection lives, so this is a second line.
     pub refresh_ms: u64,
+    /// At each tick, for how many pairs of a peer and a root it is looked up
+    /// whether a right began or ended by the clock. 0 is all of them. What a
+    /// peer asks is judged when it asks, whatever this says.
+    pub rights: usize,
     /// How often it is noted that a peer is still connected.
     pub seen_ms: u64,
     /// After this many walks in a row that brought nothing, news of the same
@@ -68,10 +96,12 @@ impl Default for Options {
             reply_bytes: 256 * 1024,
             asks: 8,
             tell_bytes: 1024 * 1024,
+            limits: BTreeMap::new(),
             strangers: 64,
             guests: 64,
             answer_ms: 30_000,
             refresh_ms: 60_000,
+            rights: 1000,
             seen_ms: 60_000,
             lull_after: 8,
             lull_ms: 1000,

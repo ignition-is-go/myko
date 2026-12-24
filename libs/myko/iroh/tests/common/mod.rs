@@ -20,7 +20,7 @@ use myko_entry::{
 use myko_iroh::{ALPN, Options, Peering};
 use myko_journal_redb::RedbJournal;
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
-use myko_peer::{Held, Hub};
+use myko_peer::{Held, Hub, Limit};
 use myko_proof_slice::{EVERY_ROLE, note, relaxed};
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -118,6 +118,7 @@ pub async fn start(
         )?;
         hub.on(
             "test/echo/1",
+            Limit::NONE,
             Box::new(|_, _, body: &[u8]| Ok(body.to_vec())),
         );
         Ok(hub)
@@ -252,4 +253,142 @@ pub async fn same<const N: usize>(
     }
     hashes.dedup();
     Ok(hashes.len() == 1)
+}
+
+/// What a stranger does with a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// It says nothing.
+    Silent,
+    /// It proves a key that is named nowhere.
+    Guest,
+    /// It sends a proof that is none.
+    Forged,
+}
+
+impl Way {
+    pub fn parse(text: &str) -> Outcome<Self> {
+        match text {
+            "silent" => Ok(Self::Silent),
+            "guest" => Ok(Self::Guest),
+            "forged" => Ok(Self::Forged),
+            _ => Err("no such way".into()),
+        }
+    }
+}
+
+/// An endpoint with a key of its own that a test plays by hand.
+#[derive(Clone)]
+pub struct Stranger {
+    pub endpoint: Endpoint,
+    number: u32,
+}
+
+/// A connection that was opened by hand. Dropping it closes it.
+pub struct Opened {
+    pub connection: iroh::endpoint::Connection,
+    pub send: iroh::endpoint::SendStream,
+    pub receive: iroh::endpoint::RecvStream,
+}
+
+impl Stranger {
+    pub async fn new(number: u32) -> Outcome<Self> {
+        let mut seed = [77; 32];
+        for (into, from) in seed.iter_mut().zip(number.to_be_bytes()) {
+            *into = from;
+        }
+        Self::with_key(number, SecretKey::from_bytes(&seed)).await
+    }
+
+    pub async fn with_key(number: u32, key: SecretKey) -> Outcome<Self> {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")?
+            .bind()
+            .await?;
+        Ok(Self { endpoint, number })
+    }
+
+    fn keys(&self) -> Keypair {
+        let mut seed = [78; 32];
+        for (into, from) in seed.iter_mut().zip(self.number.to_be_bytes()) {
+            *into = from;
+        }
+        Keypair::from_seed(&seed)
+    }
+
+    /// What `keys` proves itself with to `to` on `connection`.
+    pub fn proof(
+        &self,
+        connection: &iroh::endpoint::Connection,
+        to: &EndpointAddr,
+        keys: &Keypair,
+    ) -> Outcome<myko_peer::Hello> {
+        const LABEL: &[u8] = b"myko/peer/binding/1";
+        let mut secret = [0; 32];
+        connection
+            .export_keying_material(&mut secret, LABEL, b"")
+            .map_err(|_| "no secret")?;
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update(b"myko/peer/binding/1\n")
+            .update(&secret)
+            .update(self.endpoint.id().as_bytes())
+            .update(to.id.as_bytes());
+        let binding = *hasher.finalize().as_bytes();
+        let (key, run) = (keys.public(), [1; 16]);
+        let message =
+            myko_peer::Hello::signing_bytes(myko_peer::End::Dialer, &binding, &key, &run, None);
+        Ok(myko_peer::Hello {
+            key,
+            run,
+            lost: None,
+            signature: keys.sign(&message),
+        })
+    }
+
+    pub async fn open(&self, to: &EndpointAddr) -> Outcome<Opened> {
+        let connection = self.endpoint.connect(to.clone(), ALPN).await?;
+        let (send, receive) = connection.open_bi().await?;
+        Ok(Opened {
+            connection,
+            send,
+            receive,
+        })
+    }
+
+    /// Connects, does one thing and waits until it is cut off.
+    pub async fn come(&self, to: EndpointAddr, way: Way) -> Outcome {
+        let mut opened = self.open(&to).await?;
+        if way != Way::Silent {
+            let mut hello = self.proof(&opened.connection, &to, &self.keys())?;
+            if way == Way::Forged {
+                hello.run = [2; 16];
+            }
+            opened.send(&myko_peer::Frame::Hello(hello)).await?;
+        }
+        opened.connection.closed().await;
+        Ok(())
+    }
+}
+
+impl Opened {
+    pub async fn send(&mut self, frame: &myko_peer::Frame) -> Outcome {
+        let bytes = frame.encode();
+        let length = u32::try_from(bytes.len())?.to_be_bytes();
+        self.send.write_all(&length).await?;
+        self.send.write_all(&bytes).await?;
+        Ok(())
+    }
+
+    pub async fn hear(&mut self) -> Outcome<myko_peer::Frame> {
+        let mut length = [0; 4];
+        self.receive.read_exact(&mut length).await?;
+        let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(length))?];
+        self.receive.read_exact(&mut bytes).await?;
+        Ok(myko_peer::Frame::decode(&bytes)?)
+    }
 }

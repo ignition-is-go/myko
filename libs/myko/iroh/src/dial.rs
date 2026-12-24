@@ -40,13 +40,18 @@ pub async fn keep<J: Journal, S: Signer>(
     let mut wait = first;
     loop {
         let mut since = None;
+        // NOTE(ts): the node may have learned since that this peer is to be
+        // sent nothing more.
+        let Ok(is_withdrawn) = shared.hub(move |hub| hub.is_withdrawn(&peer)).await else {
+            return;
+        };
         if open.borrow_and_update().contains(&peer) {
             since = Some(Instant::now());
             let gone = open.wait_for(|open| !open.contains(&peer)).await;
             if gone.is_err() {
                 return;
             }
-        } else {
+        } else if !is_withdrawn {
             let address = to.borrow_and_update().clone();
             let connect = shared.endpoint.connect(address, ALPN);
             if let Some(Ok(connection)) = within(shared.options.dial_ms, connect).await {

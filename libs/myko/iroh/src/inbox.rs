@@ -2,14 +2,14 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::AtomicUsize},
     time::Duration,
 };
 
 use iroh::endpoint::Connection;
 use myko_entry::{PublicKey, Signer};
 use myko_journal::Journal;
-use myko_peer::{Binding, Closing, Hub, LinkId, Outcome};
+use myko_peer::{Binding, Closing, Hub, LinkId, Outcome, Proved};
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Who waits for the answer to an ask of the program's own.
@@ -23,13 +23,22 @@ pub struct Fresh {
     pub binding: Binding,
     pub dialed: Option<PublicKey>,
     pub frames: mpsc::UnboundedSender<Vec<u8>>,
+    /// How long a frame of the peer may be now.
+    pub longest: Arc<AtomicUsize>,
 }
 
-/// A frame that was read. The reader reads no further before it is told how
-/// long the next one may be.
+/// What was read. The first frame of a connection is a proof, which the
+/// reader checks, so that strangers cost the node's thread little.
+pub enum Read {
+    Proof(Proved),
+    Frame(Vec<u8>),
+}
+
+/// A frame that was read. The reader reads no further before it is told
+/// that this one was taken.
 pub struct Arrived {
-    pub bytes: Vec<u8>,
-    pub next: oneshot::Sender<usize>,
+    pub read: Read,
+    pub next: oneshot::Sender<()>,
 }
 
 /// What waits of one connection, in the order the hub must hear it.

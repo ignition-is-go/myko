@@ -1,7 +1,9 @@
 //! One node and all of its connections.
 
 mod link;
+mod meter;
 mod open;
+mod places;
 mod walks;
 
 use std::{
@@ -9,16 +11,18 @@ use std::{
     fmt,
 };
 
-use myko_entry::{PublicKey, Root, Signer, WallTime};
-use myko_journal::{Journal, JournalError};
+use myko_entry::{Part, PublicKey, Root, Signer, WallTime};
+use myko_journal::{Journal, JournalError, Record};
 use myko_node::{Build, Env, Identity, Node, Taken};
 
 use crate::{
-    frame::{Binding, End, Frame, Front, Outcome, Terms},
+    frame::{Binding, End, Frame, Front, Outcome, Proved, Terms},
     held::Held,
-    options::Options,
+    options::{Limit, Options},
 };
 use link::{Awaited, Link, Pending, Stage};
+use meter::Meters;
+use places::Known;
 
 /// The names of what two nodes ask and tell each other. A node says which it
 /// knows. An ask of any other is answered with [`Outcome::UnknownKind`], and
@@ -36,19 +40,40 @@ pub mod kind {
     pub const LIVE: &str = "myko/live/1";
 }
 
-/// One connection, as the driver counts them.
+/// One connection, as the driver counts them, upwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LinkId(pub u64);
 
-/// Why a connection is closed. Its text is what the other end is told.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// What names the other end of a connection before it proved a node's key.
+///
+/// Such as the key of an endpoint. The driver must have proved it. Whoever
+/// can take on the origin of another can cut off its connections that are
+/// not proved yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Origin(pub [u8; 32]);
+
+/// Why a connection is closed.
+///
+/// [`Event::Closed`] has the cause. The other end is told the text of what
+/// is in [`Out::Close`]. That is [`Closing::Refused`] for whoever proved no
+/// key, whatever the cause was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
 pub enum Closing {
     /// It proved no key, another key than the one dialed, or a key that is
-    /// not let in. It is not told which.
+    /// not let in.
     #[error("refused")]
     Refused,
+    /// Too many others proved nothing yet or may read nothing here.
     #[error("busy")]
     Busy,
+    /// The same endpoint opened another connection before it proved a key on
+    /// this one.
+    #[error("came again")]
+    Again,
+    /// What let the peer read here was removed or ended. It is told
+    /// [`Closing::Refused`].
+    #[error("withdrawn")]
+    Withdrawn,
     /// The two nodes dialed each other, and the other connection stays.
     #[error("connected twice")]
     Twice,
@@ -74,6 +99,9 @@ pub enum Closing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Out {
     Send(LinkId, Vec<u8>),
+    /// From now on read frames of up to this many bytes. The peer is told of
+    /// it by a frame that comes after this.
+    Longest(LinkId, usize),
     /// Close the connection, and give the text of this to the other end.
     /// Nothing sent on it before needs to arrive.
     Close(LinkId, Closing),
@@ -84,13 +112,20 @@ pub enum Out {
 pub enum Event {
     /// The peer proved this key.
     Opened { link: LinkId, peer: PublicKey },
-    /// A connection is gone. `peer` is `None` when it proved no key, and
-    /// `why` is `None` when the other end or the network closed it.
+    /// A connection is gone. `peer` is `None` when it proved no key,
+    /// `dialed` is the key that was dialed, if this node did, and `why` is
+    /// `None` when the other end or the network closed it.
     Closed {
         link: LinkId,
         peer: Option<PublicKey>,
+        dialed: Option<PublicKey>,
         why: Option<Closing>,
     },
+    /// So many connections that others opened are gone, for this cause, and
+    /// proved no key. A hub gives an [`Event::Closed`] for each. A driver
+    /// that keeps events for slow readers may gather them to this, so that
+    /// strangers do not push out the others.
+    TurnedAway { why: Option<Closing>, count: u64 },
     /// What the node holds under the root changed.
     Changed(Root),
     /// A walk brought these.
@@ -165,6 +200,9 @@ pub struct Peer {
     pub link: Option<LinkId>,
     /// Whether it was named with [`Hub::name`].
     pub named: bool,
+    /// Where it last proved its key from, when it is named. A program that
+    /// keeps this gives it to [`Hub::expect`] at the next start.
+    pub origin: Option<Origin>,
     /// When it was last connected, by the node's clock.
     pub last_seen: Option<WallTime>,
     /// The frames and bytes of this connection, both ways.
@@ -184,20 +222,26 @@ pub struct Hub<J: Journal, S: Signer> {
     run: [u8; 16],
     now: u64,
     named: BTreeMap<PublicKey, About>,
+    known: Known,
     links: BTreeMap<LinkId, Link>,
     /// The one open connection with each peer.
     open: BTreeMap<PublicKey, LinkId>,
     /// The last connection that is gone, of each named peer.
     lost: BTreeMap<PublicKey, Binding>,
     handlers: BTreeMap<String, Handler<J, S>>,
+    meters: Meters,
     /// Roots of which something was stored without an entry.
     noted: BTreeSet<Root>,
     /// How far this node is with a root. Made again when the root changes.
     fronts: BTreeMap<Root, Front>,
+    /// Whether this node lacks nothing of a part. Made again likewise.
+    sures: BTreeMap<Root, BTreeMap<Part, bool>>,
     /// Counts the times each root got an entry.
     changes: BTreeMap<Root, u64>,
     /// Counts the times what this node wants may have changed.
     wants: u64,
+    /// The last pair of which the rights were looked up at a tick.
+    looked: Option<(PublicKey, Root)>,
     saw: BTreeSet<PublicKey>,
     seen_at: u64,
     out: Vec<Out>,
@@ -237,18 +281,22 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         Ok(Self {
             node,
             journal,
+            meters: Meters::new(&options.limits),
             options,
             run,
             now: 0,
             named: BTreeMap::new(),
+            known: Known::default(),
             links: BTreeMap::new(),
             open: BTreeMap::new(),
             lost: BTreeMap::new(),
             handlers: BTreeMap::new(),
             noted: BTreeSet::new(),
             fronts: BTreeMap::new(),
+            sures: BTreeMap::new(),
             changes: BTreeMap::new(),
             wants: 0,
+            looked: None,
             saw: BTreeSet::new(),
             seen_at: 0,
             out: Vec::new(),
@@ -274,24 +322,61 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Names a peer: it is let in whatever [`Options::admit`] says, and is
-    /// asked about these roots.
+    /// asked about these roots. Called again, it replaces the roots.
+    ///
+    /// A name does not outweigh the statements this node holds. A peer that
+    /// they no longer let read a root is not asked about it, and one that
+    /// they let read nothing any more is not let in.
     pub fn name(&mut self, peer: PublicKey, about: About) {
         self.named.insert(peer, about);
+        if let Some(link) = self.open.get(&peer).copied() {
+            if let Some(origin) = self.links.get(&link).and_then(|link| link.origin) {
+                self.known.prove(peer, origin);
+            }
+            self.state_terms(link);
+        }
         self.walk_all_of(&peer);
+    }
+
+    /// Says where a named peer will come from, so that it has a place of its
+    /// own among the connections that proved nothing yet. A peer that proved
+    /// its key once has one without this, until the next start.
+    pub fn expect(&mut self, peer: PublicKey, origin: Origin) {
+        if self.named.contains_key(&peer) {
+            self.known.give(peer, origin);
+        }
+    }
+
+    /// Whether the statements this node holds let a peer read something once
+    /// and let it read nothing now. Such a peer is sent nothing, so a driver
+    /// does not dial it.
+    ///
+    /// It is not withdrawn while it is named for a root that this node is
+    /// still to learn the owner of. No statement of that root can speak for
+    /// it before then.
+    #[must_use]
+    pub fn is_withdrawn(&self, peer: &PublicKey) -> bool {
+        self.is_out(peer)
+            && !self.node.roots().iter().any(|root| {
+                self.is_named_for(root, peer) && self.is_wanted(root) && !self.is_owner_known(root)
+            })
     }
 
     /// Takes the name back and closes the connection.
     pub fn forget(&mut self, peer: &PublicKey) {
         self.named.remove(peer);
+        self.known.forget(peer);
         self.lost.remove(peer);
         if let Some(link) = self.open.get(peer) {
             self.close(*link, Closing::Leaving);
         }
     }
 
-    /// Answers asks and hears messages of one more kind. Peers are told when
-    /// they connect, so call it before the first one does.
-    pub fn on(&mut self, kind: &str, handler: Handler<J, S>) {
+    /// Answers asks and hears messages of one more kind, from each peer as
+    /// many as `limit` says, unless [`Options::limits`] says otherwise. Peers
+    /// are told when they connect, so call it before the first one does.
+    pub fn on(&mut self, kind: &str, limit: Limit, handler: Handler<J, S>) {
+        self.meters.set(kind, limit);
         self.handlers.insert(kind.to_owned(), handler);
     }
 
@@ -328,8 +413,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             self.noted.extend(self.node.roots());
             self.walk_everything();
         }
-        self.heed(&before.chains);
-        self.heed(&after.chains);
+        self.heed(before.records);
+        self.heed(after.records);
         given
     }
 
@@ -370,12 +455,24 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     key,
                     link,
                     named: self.named.contains_key(&key),
+                    origin: self.known.proved(&key),
                     last_seen: seen.get(&key).copied(),
                     sent: counts.map_or((0, 0), |link| link.sent),
                     received: counts.map_or((0, 0), |link| link.received),
                 }
             })
             .collect()
+    }
+
+    /// Of how many roots this node keeps something for its walks from a peer.
+    /// `None` when the peer is not connected.
+    #[must_use]
+    pub fn walks_of(&self, peer: &PublicKey) -> Option<usize> {
+        let link = self.links.get(self.open.get(peer)?)?;
+        match &link.stage {
+            Stage::Open(open) => Some(open.courses.len()),
+            Stage::Listening | Stage::Dialed(_) => None,
+        }
     }
 
     fn running(&self) -> Result<(), Stopped> {
@@ -393,14 +490,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         Ok(())
     }
 
-    /// Notes that something of these chains was stored.
-    fn heed(&mut self, chains: &BTreeSet<myko_entry::ChainId>) {
-        let roots: BTreeSet<Root> = chains
-            .iter()
-            .filter_map(|chain| self.node.root_of(chain))
-            .collect();
-        for root in roots {
-            self.changed(root, true);
+    /// Notes that these were stored.
+    fn heed(&mut self, records: Vec<Record>) {
+        let mut roots: BTreeMap<Root, Vec<Record>> = BTreeMap::new();
+        for record in records {
+            if let Some(root) = self.node.root_of(&record.header().chain()) {
+                roots.entry(root).or_default().push(record);
+            }
+        }
+        for (root, records) in roots {
+            self.changed(root, &records);
         }
     }
 
@@ -445,7 +544,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             self.note_seen();
             if self.store().is_ok() {
                 let stored = self.journal.take_stored();
-                self.heed(&stored.chains);
+                self.heed(stored.records);
                 self.pump();
             }
         }
@@ -508,6 +607,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         self.journal.hold();
         self.node.expire().ok();
+        self.look_again();
+        self.meters.tidy(now);
         if self.options.refresh_ms > 0 {
             self.refresh(now);
         }
@@ -593,6 +694,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         })
     }
 
+    /// Whether the hub hears a connection before those of strangers.
+    #[must_use]
+    pub fn is_familiar(&self, id: LinkId) -> bool {
+        self.links
+            .get(&id)
+            .is_some_and(|link| !matches!(link.stage, Stage::Listening))
+    }
+
     /// The longest frame to read from a connection now. A driver asks again
     /// after each frame.
     #[must_use]
@@ -621,6 +730,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Tells a peer what this node takes, when that is new to it.
     fn state_terms(&mut self, id: LinkId) {
         let terms = self.terms(id);
+        let longest = self.longest(id);
         if let Some(Link {
             stage: Stage::Open(open),
             ..
@@ -628,16 +738,32 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             && open.ours.as_ref() != Some(&terms)
         {
             open.ours = Some(terms.clone());
+            self.out.push(Out::Longest(id, longest));
             self.send(id, &Frame::Terms(terms), 0);
         }
     }
 
-    /// Ends a connection from this side.
+    /// Ends a connection from this side. Whoever proved no key is told no
+    /// cause, and neither is a peer that is not to be sent anything.
     fn close(&mut self, id: LinkId, why: Closing) {
-        self.out
-            .retain(|out| !matches!(out, Out::Send(link, _) if *link == id));
+        let is_open = matches!(
+            self.links.get(&id).map(|link| &link.stage),
+            Some(Stage::Open(_))
+        );
+        let told = if is_open && why != Closing::Withdrawn {
+            why
+        } else {
+            Closing::Refused
+        };
+        self.end(id, why, told);
+    }
+
+    fn end(&mut self, id: LinkId, why: Closing, told: Closing) {
+        self.out.retain(
+            |out| !matches!(out, Out::Send(link, _) | Out::Longest(link, _) if *link == id),
+        );
         if self.links.contains_key(&id) {
-            self.out.push(Out::Close(id, why));
+            self.out.push(Out::Close(id, told));
             self.gone(id, Some(why));
         }
     }
@@ -669,8 +795,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(link) = self.links.remove(&id) else {
             return;
         };
+        let mut dialed = None;
         let peer = match link.stage {
             Stage::Open(open) => {
+                // NOTE(ts): an untrusted one can come back with a new key.
+                if !trusted {
+                    self.meters.forget(&open.key);
+                }
                 if self.open.get(&open.key) == Some(&id) {
                     self.open.remove(&open.key);
                 }
@@ -691,11 +822,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 }
                 Some(open.key)
             }
-            Stage::Listening | Stage::Dialed(_) => None,
+            Stage::Dialed(peer) => {
+                dialed = Some(peer);
+                None
+            }
+            Stage::Listening => None,
         };
         self.events.push(Event::Closed {
             link: id,
             peer,
+            dialed,
             why,
         });
     }
@@ -712,18 +848,24 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(link) = self.links.get_mut(&id) else {
             return;
         };
-        link.count(bytes.len());
         let frame = Frame::decode(bytes);
-        self.journal.hold();
         let peer = match &link.stage {
             Stage::Open(open) => open.key,
             Stage::Listening | Stage::Dialed(_) => {
-                return match frame {
-                    Ok(Frame::Hello(hello)) => self.meet(id, &hello),
-                    _ => self.close(id, Closing::Refused),
+                let (end, binding) = (link.end, link.binding);
+                // NOTE(ts): who it says it is comes first, since that costs
+                // less to look up than a proof does to check.
+                let proof = matches!(&frame, Ok(Frame::Hello(hello)) if self.expects(id, hello))
+                    .then(|| Proved::read(bytes, end.other(), &binding))
+                    .flatten();
+                return match proof {
+                    Some(proof) => self.proved(id, proof, now),
+                    None => self.close(id, Closing::Refused),
                 };
             }
         };
+        link.count(bytes.len());
+        self.journal.hold();
         match frame {
             Err(_) | Ok(Frame::Hello(_)) => self.close(id, Closing::Garbage),
             Ok(Frame::Terms(terms)) => {
@@ -738,8 +880,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }) => self.answer(id, &peer, ask, &kind, &body),
             Ok(Frame::Answer { id: ask, outcome }) => self.answered(id, &peer, ask, outcome),
             Ok(Frame::Tell { kind, body }) => {
-                // NOTE(ts): a failure of the journal shows at the flush.
-                self.handle(&kind, &peer, &body);
+                if self.meters.pass(&kind, &peer, now).is_ok() {
+                    // NOTE(ts): a failure of the journal shows at the flush.
+                    self.handle(&kind, &peer, &body);
+                }
             }
             Ok(Frame::Unknown(_)) => {}
         }
@@ -756,10 +900,16 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return self.close(id, Closing::TooMany);
         }
         let theirs = link.frame_bytes();
+        let space = self.options.reply_bytes.min(link.reply_bytes());
+        if let Err(wait) = self.meters.pass(kind, peer, self.now) {
+            let outcome = Outcome::Later(wait);
+            return self.send(id, &Frame::Answer { id: ask, outcome }, 0);
+        }
         let given = match kind {
             kind::WALK => {
-                let space = self.options.reply_bytes.min(link.reply_bytes());
-                self.node.serve(peer, body, space).map(Some)
+                let given = self.node.serve(peer, body, space).map(Some);
+                self.answered_walk(id, body);
+                given
             }
             kind::NEWS => {
                 self.hear(id, body);
@@ -790,7 +940,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         match pending.what {
-            Awaited::News => {}
+            Awaited::News(roots) => self.take_news_answer(id, roots, &outcome),
             Awaited::Walk(root) => self.take_walk(id, peer, root, outcome),
             Awaited::Program => self.events.push(Event::Answered {
                 peer: *peer,
@@ -801,9 +951,17 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Takes on a new connection. `binding` names it to both of its ends and
-    /// to nobody else. `dialed` is the key that must be at the other end,
+    /// to nobody else. `origin` says where the other end is, if the driver
+    /// can prove that. `dialed` is the key that must be at the other end,
     /// when this node dialed it.
-    pub fn attach(&mut self, id: LinkId, binding: Binding, dialed: Option<PublicKey>, now: u64) {
+    pub fn attach(
+        &mut self,
+        id: LinkId,
+        binding: Binding,
+        origin: Option<Origin>,
+        dialed: Option<PublicKey>,
+        now: u64,
+    ) {
         self.now = now;
         let stage = dialed.map_or(Stage::Listening, Stage::Dialed);
         let end = if dialed.is_some() {
@@ -811,19 +969,18 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         } else {
             End::Listener
         };
-        let strangers = self
-            .links
-            .values()
-            .filter(|link| matches!(link.stage, Stage::Listening))
-            .count();
         self.links
-            .insert(id, Link::new(stage, binding, end, self.now));
+            .insert(id, Link::new(stage, binding, end, origin, self.now));
         if self.stopped.is_some() {
             self.close(id, Closing::Stopped);
         } else if let Some(peer) = dialed {
-            self.greet(id, end, Some(&peer));
-        } else if strangers >= self.options.strangers {
-            self.close(id, Closing::Busy);
+            if self.is_withdrawn(&peer) {
+                self.close(id, Closing::Withdrawn);
+            } else {
+                self.greet(id, end, Some(&peer));
+            }
+        } else {
+            self.seat(id);
         }
     }
 }

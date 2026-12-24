@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use myko_entry::{PublicKey, Signer, WallTime};
+use myko_entry::{PublicKey, Root, Signer, WallTime};
 use myko_journal::{Journal, JournalError, Note, Noted};
 
 use super::Node;
@@ -55,6 +55,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.journal.note(notes)?;
         self.seen.extend(peers);
         Ok(())
+    }
+
+    /// Whether the node with `key` may read nothing under `root` any more: a
+    /// statement that let it was removed or is past its end, and no other
+    /// does. One that nothing ever named was not withdrawn.
+    #[must_use]
+    pub fn is_withdrawn(&self, root: &Root, key: &PublicKey) -> bool {
+        self.engine.lapsed_for(root, key) && self.readable(root, key).is_empty()
     }
 
     /// When each peer was last connected, by this node's clock. What a peer

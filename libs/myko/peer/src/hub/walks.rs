@@ -2,19 +2,36 @@
 
 use std::collections::BTreeSet;
 
-use myko_entry::{Part, PublicKey, Root, Signer, Writer};
-use myko_journal::Journal;
+use myko_entry::{
+    Ask, Content, Delivery, Holder, NodeId, Opened, Part, PublicKey, Root, Signer, Statement,
+    Writer,
+};
+use myko_journal::{Journal, Record};
 
 use super::{
     Closing, Event, Hub, LinkId, kind,
-    link::{Awaited, Course, Link, Open, Reads, Running, Stage},
+    link::{Awaited, Course, Link, Open, Running, Stage},
 };
 use crate::frame::{Front, News, OVERHEAD, Outcome};
 
 /// The bytes one piece of news takes at the most.
 const NEWS_BYTES: usize = 160;
-/// The first wait after walks that brought nothing, in milliseconds.
-const FIRST_LULL: u64 = 10;
+
+/// What is stored whole in these. What is held as a header alone, or in a
+/// form this build does not read, is left out: nobody here can say whom it
+/// is for.
+fn contents(records: &[Record]) -> Vec<Content> {
+    records
+        .iter()
+        .filter_map(|record| match record.delivery() {
+            Delivery::Full(entry) => match entry.open().ok()? {
+                Opened::Content(content) => Some(content),
+                Opened::UnknownKind { .. } => None,
+            },
+            Delivery::Withheld(_) => None,
+        })
+        .collect()
+}
 
 impl<J: Journal, S: Signer> Hub<J, S> {
     fn opened(&mut self, id: LinkId) -> Option<&mut Open> {
@@ -24,15 +41,37 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    pub(super) fn reads(&self, root: &Root, peer: &PublicKey) -> Option<Reads> {
-        match self.node.readable(root, peer).as_slice() {
-            [] => None,
-            parts if parts.contains(&Part::All) => Some(Reads::All),
-            _ => Some(Reads::Some),
-        }
+    /// What a peer may read of a root by what this node holds now.
+    pub(super) fn reads(&self, root: &Root, peer: &PublicKey) -> Vec<Part> {
+        self.node.readable(root, peer)
     }
 
-    fn is_wanted(&self, root: &Root) -> bool {
+    pub(super) fn is_named_for(&self, root: &Root, peer: &PublicKey) -> bool {
+        self.named.get(peer).is_some_and(|about| about.covers(root))
+    }
+
+    pub(super) fn is_owner_known(&self, root: &Root) -> bool {
+        matches!(self.node.owner_of(root), Ok(Some(_)))
+    }
+
+    /// Whether a peer lost what it might read, and may read nothing now.
+    pub(super) fn is_out(&self, peer: &PublicKey) -> bool {
+        let roots = self.node.roots();
+        roots.iter().any(|root| self.node.is_withdrawn(root, peer))
+            && roots.iter().all(|root| self.reads(root, peer).is_empty())
+    }
+
+    /// Whether this node may ask the peer about a root. An ask says which
+    /// entries this node holds. So it is judged at each ask, and not by what
+    /// was so when the walk began.
+    fn may_ask(&self, root: &Root, peer: &PublicKey) -> bool {
+        !self.reads(root, peer).is_empty()
+            || self.is_named_for(root, peer)
+                && (!self.is_owner_known(root)
+                    || !self.node.is_withdrawn(root, peer) && !self.is_out(peer))
+    }
+
+    pub(super) fn is_wanted(&self, root: &Root) -> bool {
         self.node.wants(root).next().is_some()
     }
 
@@ -76,39 +115,170 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Notes that a root changed here, and works out again who may read it.
-    pub(super) fn changed(&mut self, root: Root, by_entry: bool) {
-        if by_entry {
+    /// `records` is what was stored of it. It is empty when only a note was.
+    pub(super) fn changed(&mut self, root: Root, records: &[Record]) {
+        self.fronts.remove(&root);
+        self.sures.remove(&root);
+        if !records.is_empty() {
             let count = self.changes.entry(root).or_default();
             *count = count.wrapping_add(1);
+            if !self.events.contains(&Event::Changed(root)) {
+                self.events.push(Event::Changed(root));
+            }
         }
-        self.fronts.remove(&root);
-        if by_entry && !self.events.contains(&Event::Changed(root)) {
-            self.events.push(Event::Changed(root));
-        }
+        let mut read = None;
         let open: Vec<_> = self.open.iter().map(|(key, link)| (*key, *link)).collect();
         for (peer, link) in open {
-            let reads = self.reads(&root, &peer);
-            let Some(open) = self.opened(link) else {
-                continue;
-            };
-            let had = if let Some(reads) = reads {
-                *open.news.entry(root).or_default() |= by_entry;
-                open.reads.insert(root, reads)
+            let parts = self.reads(&root, &peer);
+            let is_news = if parts.is_empty() {
+                false
+            } else if parts.contains(&Part::All) {
+                !records.is_empty()
             } else {
-                open.news.remove(&root);
-                open.told.remove(&root);
-                open.reads.remove(&root)
+                let contents = read.get_or_insert_with(|| contents(records));
+                contents.iter().any(|one| self.is_for(one, &peer, &parts))
+                    || self.is_surer(link, root, &parts)
             };
-            if had.is_some() != reads.is_some() {
-                self.state_terms(link);
-                // NOTE(ts): it may be asked now, and what it holds is news.
-                if had.is_none()
-                    && self.is_wanted(&root)
-                    && let Some(open) = self.opened(link)
-                {
-                    open.courses.entry(root).or_default().due = true;
-                }
+            self.may_read_now(link, root, parts, is_news);
+        }
+    }
+
+    /// Whether a peer that may read `parts` may read this too. Otherwise a
+    /// notice of it would tell the peer of something that it may not know.
+    fn is_for(&self, content: &Content, peer: &PublicKey, parts: &[Part]) -> bool {
+        let node = NodeId::of_first_key(peer);
+        content.is_open_evidence() || match content {
+            Content::Change(change) => parts.iter().any(
+                |part| matches!(part, Part::Of(scope) if scope.covers(&change.ty, &change.subject)),
+            ),
+            Content::Statement(statement) => match &**statement {
+                Statement::Grant(grant) => match &grant.holder {
+                    Holder::Node(holder) => *holder == node,
+                    Holder::Principal(principal) => {
+                        let list = self.node.designated(principal).ok().flatten();
+                        list.is_some_and(|list| {
+                            list.members().iter().any(|member| member.key == *peer)
+                        })
+                    }
+                },
+                Statement::ActsFor(acts) => acts.node == node,
+                Statement::Lending(lending) => lending.node == node,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The parts of what a peer may read that this node lacks nothing of. A
+    /// peer that asks is told which these are.
+    fn sure_of(&mut self, root: Root, parts: &[Part]) -> BTreeSet<Part> {
+        let known = self.sures.entry(root).or_default();
+        self.node
+            .wants(&root)
+            .filter(|want| parts.iter().any(|part| want.is_within(part)))
+            .chain(parts)
+            .filter(|part| {
+                *known
+                    .entry((*part).clone())
+                    .or_insert_with(|| self.node.gaps(&root, part).is_empty())
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether this node is sure of more than when it last answered or told
+    /// a peer that may read `parts`.
+    fn is_surer(&mut self, id: LinkId, root: Root, parts: &[Part]) -> bool {
+        let sure = self.sure_of(root, parts);
+        self.opened(id).is_some_and(|open| {
+            let before = open.sure.get(&root);
+            sure.iter()
+                .any(|part| before.is_none_or(|before| !before.contains(part)))
+        })
+    }
+
+    /// Notes what a peer may read of a root now, and that it is to hear of
+    /// the root when `is_news`.
+    fn may_read_now(&mut self, id: LinkId, root: Root, parts: Vec<Part>, is_news: bool) {
+        let is_all = parts.contains(&Part::All);
+        let Some(open) = self.opened(id) else {
+            return;
+        };
+        if parts.is_empty() {
+            // NOTE(ts): what waits for the peer was made while it might read.
+            // Closing drops that as well.
+            if open.reads.contains_key(&root) {
+                self.close(id, Closing::Withdrawn);
             }
+            return;
+        }
+        let had = open.reads.get(&root);
+        let (is_new, is_other) = (had.is_none(), had != Some(&parts));
+        if is_all || is_news || is_other {
+            *open.news.entry(root).or_default() |= is_news || is_other;
+        }
+        open.reads.insert(root, parts);
+        if is_new {
+            self.state_terms(id);
+            // NOTE(ts): it may be asked now, and what it holds is news.
+            if self.is_wanted(&root)
+                && let Some(open) = self.opened(id)
+            {
+                open.courses.entry(root).or_default().due = true;
+            }
+        }
+    }
+
+    /// Looks up what the clock may have begun or ended of the rights of the
+    /// peers that are connected, some at each tick.
+    pub(super) fn look_again(&mut self) {
+        let roots = self.node.roots();
+        let pairs = |after: Option<(PublicKey, Root)>| {
+            let peers = self.open.iter();
+            peers
+                .flat_map(|(peer, link)| roots.iter().map(move |root| (*peer, *root, *link)))
+                .filter(move |(peer, root, _)| Some((*peer, *root)) > after)
+        };
+        let all = self.open.len().saturating_mul(roots.len());
+        let most = match self.options.rights {
+            0 => all,
+            some => some.min(all),
+        };
+        let looked: Vec<_> = pairs(self.looked).chain(pairs(None)).take(most).collect();
+        self.looked = looked.last().map(|(peer, root, _)| (*peer, *root));
+        for (peer, root, link) in looked {
+            let parts = self.reads(&root, &peer);
+            let is_other = self.opened(link).is_some_and(|open| {
+                open.reads.get(&root).map_or(&[][..], Vec::as_slice) != parts.as_slice()
+            });
+            if is_other {
+                self.may_read_now(link, root, parts, false);
+            }
+        }
+    }
+
+    /// Notes what a peer was told by the answer to an ask of a walk.
+    pub(super) fn answered_walk(&mut self, id: LinkId, body: &[u8]) {
+        let is_partial = self
+            .opened(id)
+            .is_some_and(|open| open.reads.values().any(|parts| !parts.contains(&Part::All)));
+        if !is_partial {
+            return;
+        }
+        let Ok(root) = Ask::decode(body).map(|ask| *ask.root()) else {
+            return;
+        };
+        self.note_sure(id, root);
+    }
+
+    fn note_sure(&mut self, id: LinkId, root: Root) {
+        let parts = self.opened(id).and_then(|open| open.reads.get(&root));
+        let Some(parts) = parts.filter(|parts| !parts.contains(&Part::All)).cloned() else {
+            return;
+        };
+        let sure = self.sure_of(root, &parts);
+        if let Some(open) = self.opened(id) {
+            open.sure.insert(root, sure);
         }
     }
 
@@ -138,7 +308,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Sends what there is room for, on every connection.
     pub(super) fn pump(&mut self) {
         for root in std::mem::take(&mut self.noted) {
-            self.changed(root, false);
+            self.changed(root, &[]);
         }
         let open: Vec<_> = self.open.iter().map(|(key, link)| (*key, *link)).collect();
         for (peer, link) in open {
@@ -160,17 +330,25 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Stage::Open(open) = &link.stage else {
             return;
         };
-        if open.news.is_empty() || open.has_news_out() {
+        if open.news.is_empty() || open.has_news_out() || self.now < open.quiet {
             return;
         }
         let roots: Vec<_> = open
             .news
             .iter()
             .take(fit)
-            .map(|(root, by_entry)| (*root, *by_entry, open.reads.get(root).copied()))
+            .map(|(root, by_entry)| (*root, *by_entry))
             .collect();
+        let peer = open.key;
         let mut news = Vec::new();
-        for (root, by_entry, reads) in roots {
+        for (root, by_entry) in roots {
+            // NOTE(ts): the clock may have ended the right since.
+            let parts = self.reads(&root, &peer);
+            if parts.is_empty() {
+                return self.close(id, Closing::Withdrawn);
+            }
+            let is_all = parts.contains(&Part::All);
+            self.note_sure(id, root);
             let front = self.front(root);
             let Some(open) = self.opened(id) else {
                 return;
@@ -187,12 +365,29 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             if !has_it {
                 news.push(News {
                     root,
-                    front: (reads == Some(Reads::All)).then_some(front),
+                    front: is_all.then_some(front),
                 });
             }
         }
         if !news.is_empty() {
-            self.put_ask(id, kind::NEWS, News::encode_all(&news), Awaited::News);
+            let roots = news.iter().map(|one| one.root).collect();
+            let body = News::encode_all(&news);
+            self.put_ask(id, kind::NEWS, body, Awaited::News(roots));
+        }
+    }
+
+    /// Tells the news again when the peer had no time for it.
+    pub(super) fn take_news_answer(&mut self, id: LinkId, roots: Vec<Root>, outcome: &Outcome) {
+        let now = self.now;
+        if let Outcome::Later(wait) = outcome
+            && let Some(open) = self.opened(id)
+        {
+            open.quiet = now.saturating_add(*wait);
+            for root in roots {
+                if open.reads.contains_key(&root) {
+                    open.news.insert(root, true);
+                }
+            }
         }
     }
 
@@ -224,25 +419,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             {
                 continue;
             }
-            let course = open.courses.entry(root).or_default();
-            if let Some(beyond) = course.empty.checked_sub(after)
-                && !course.due
-            {
-                let wait = 1_u64
-                    .checked_shl(beyond)
-                    .unwrap_or(u64::MAX)
-                    .saturating_mul(FIRST_LULL);
-                course.after = now.saturating_add(wait.min(most));
-            }
-            course.due = true;
+            open.courses.entry(root).or_default().look(now, after, most);
         }
-    }
-
-    /// Whether this node may ask the peer about a root. An ask says which
-    /// entries this node holds.
-    fn may_ask(&self, root: &Root, peer: &PublicKey, open: &Open) -> bool {
-        open.reads.contains_key(root)
-            || self.named.get(peer).is_some_and(|about| about.covers(root))
     }
 
     fn start_walks(&mut self, id: LinkId, peer: &PublicKey) {
@@ -264,7 +442,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             let may: BTreeSet<_> = open
                 .courses
                 .iter()
-                .filter(|(root, course)| course.due && self.may_ask(root, peer, open))
+                .filter(|(root, course)| course.due && self.may_ask(root, peer))
                 .map(|(root, _)| *root)
                 .collect();
             let Some(root) = open.next_course(self.now, &may) else {
@@ -301,6 +479,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         else {
             return;
         };
+        if !self.may_ask(&root, peer) {
+            return;
+        }
+        let (now, after, most) = (self.now, self.options.lull_after, self.options.lull_ms);
         let space = self.options.reply_bytes;
         let changes = self.changes.get(&root).copied().unwrap_or(0);
         let Some(ask) = self.node.ask(&mut running.walk, space) else {
@@ -308,19 +490,23 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 // NOTE(ts): a walk ends when a reply brings nothing. This one
                 // may have, but for another peer that brought the same while
                 // it was on its way, and there may be more behind it.
-                course.due |= running.idle && running.asked != changes;
-                course.empty = if running.got {
-                    0
+                let is_cut_short = running.idle && running.asked != changes;
+                if running.got {
+                    course.empty = 0;
+                    course.stuck = None;
                 } else {
-                    course.empty.saturating_add(1)
-                };
+                    course.empty = course.empty.saturating_add(1);
+                }
+                if is_cut_short {
+                    course.look(now, after, most);
+                }
             }
             return;
         };
         running.asked = changes;
         let theirs = self.links.get(&id).map_or(0, Link::frame_bytes);
         if !super::link::fits(ask.len(), theirs) {
-            return self.stuck(peer, root, ask.len(), theirs);
+            return self.stuck(id, peer, root, ask.len(), theirs);
         }
         if self
             .put_ask(id, kind::WALK, ask, Awaited::Walk(root))
@@ -331,19 +517,29 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    fn stuck(&mut self, peer: &PublicKey, root: Root, bytes: usize, limit: usize) {
+    /// Ends a walk that cannot go on. The program hears of it once, until
+    /// a walk brings something or another size is in the way.
+    fn stuck(&mut self, id: LinkId, peer: &PublicKey, root: Root, bytes: usize, limit: usize) {
         let size = |size: usize| u64::try_from(size).unwrap_or(u64::MAX);
+        let (bytes, limit) = (size(bytes), size(limit));
+        let Some(course) = self.course(id, &root) else {
+            return;
+        };
+        course.empty = course.empty.saturating_add(1);
+        if course.stuck.replace((bytes, limit)) == Some((bytes, limit)) {
+            return;
+        }
         self.events.push(Event::Stuck {
             peer: *peer,
             root,
-            bytes: size(bytes),
-            limit: size(limit),
+            bytes,
+            limit,
         });
     }
 
     /// Takes the answer to an ask of a walk.
     pub(super) fn take_walk(&mut self, id: LinkId, peer: &PublicKey, root: Root, outcome: Outcome) {
-        let wants = self.wants;
+        let (now, wants) = (self.now, self.wants);
         let Some(course) = self.course(id, &root) else {
             return;
         };
@@ -358,11 +554,21 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let body = match outcome {
             Outcome::Body(body) => body,
-            Outcome::UnknownKind => return,
+            // NOTE(ts): it said that it knows walks, so this is a fault of
+            // its own, and it counts as a walk that brought nothing.
+            Outcome::UnknownKind => {
+                course.empty = course.empty.saturating_add(1);
+                return;
+            }
+            Outcome::Later(wait) => {
+                course.after = now.saturating_add(wait);
+                course.due = true;
+                return;
+            }
             Outcome::TooLong(bytes) => {
                 let limit = self.longest(id);
                 let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-                return self.stuck(peer, root, bytes, limit);
+                return self.stuck(id, peer, root, bytes, limit);
             }
         };
         let stored = self.journal.take_stored();
@@ -371,13 +577,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         let brought = self.journal.take_stored();
-        running.idle = !brought.notes && brought.chains.is_empty();
+        running.idle = !brought.notes && brought.records.is_empty();
         running.got |= !running.idle;
         if brought.notes {
             self.noted.insert(root);
         }
-        self.heed(&stored.chains);
-        self.heed(&brought.chains);
+        self.heed(stored.records);
+        self.heed(brought.records);
         if !taken.is_empty() {
             self.events.push(Event::Took {
                 peer: *peer,

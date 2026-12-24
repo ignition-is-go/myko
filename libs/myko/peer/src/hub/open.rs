@@ -8,7 +8,7 @@ use super::{
     link::{Link, Open, Stage},
 };
 use crate::{
-    frame::{End, Frame, Hello},
+    frame::{End, Frame, Hello, Proved},
     options::Admit,
 };
 
@@ -38,37 +38,68 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
     }
 
-    /// Takes the first frame of a connection. The end that dialed proves its
-    /// key first, and the other end says nothing before it did.
-    pub(super) fn meet(&mut self, id: LinkId, hello: &Hello) {
+    /// Whether this is the key that is to be at the other end.
+    pub(super) fn expects(&self, id: LinkId, hello: &Hello) -> bool {
+        let is_right = match self.links.get(&id).map(|link| &link.stage) {
+            Some(Stage::Dialed(expected)) => hello.key == *expected,
+            Some(Stage::Listening) => self.admits(&hello.key),
+            Some(Stage::Open(_)) | None => false,
+        };
+        is_right && hello.key != self.node.key()
+    }
+
+    /// Takes the first frame of a connection, which was read already. As
+    /// [`Hub::received`] with that frame, but for the work.
+    pub fn proved(&mut self, id: LinkId, proof: Proved, now: u64) {
+        self.now = now;
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        if self.stopped.is_some() {
+            return;
+        }
+        let proof = proof.of(link.end.other(), &link.binding);
+        match proof {
+            Some((hello, bytes)) if self.expects(id, &hello) => {
+                if let Some(link) = self.links.get_mut(&id) {
+                    link.count(bytes);
+                }
+                self.journal.hold();
+                self.meet(id, &hello);
+            }
+            _ => self.close(id, Closing::Refused),
+        }
+    }
+
+    /// Lets in a peer that proved its key. The end that dialed proves its key
+    /// first, and the other end says nothing before it did.
+    fn meet(&mut self, id: LinkId, hello: &Hello) {
         let Some(link) = self.links.get(&id) else {
             return;
         };
-        let end = link.end;
-        let is_right = match &link.stage {
-            Stage::Dialed(expected) => hello.key == *expected,
-            Stage::Listening => self.admits(&hello.key),
-            Stage::Open(_) => false,
-        };
-        if !is_right || hello.key == self.node.key() || !hello.is_proof(end.other(), &link.binding)
-        {
-            return self.close(id, Closing::Refused);
+        let (end, origin) = (link.end, link.origin);
+        if self.is_withdrawn(&hello.key) {
+            return self.close(id, Closing::Withdrawn);
         }
         if let Some(other) = self.open.get(&hello.key).copied() {
             if self.stays(other, id, hello) {
-                return self.close(id, Closing::Twice);
+                return self.end(id, Closing::Twice, Closing::Twice);
             }
             self.close(other, Closing::Replaced);
         }
         let mut open = Open::new(hello.key, hello.run);
         for root in self.node.roots() {
-            if let Some(reads) = self.reads(&root, &hello.key) {
+            let reads = self.reads(&root, &hello.key);
+            if !reads.is_empty() {
                 open.reads.insert(root, reads);
             }
         }
-        let is_guest = open.reads.is_empty() && !self.named.contains_key(&hello.key);
-        if is_guest && self.guests() >= self.options.guests {
-            return self.close(id, Closing::Busy);
+        let is_named = self.named.contains_key(&hello.key);
+        if open.reads.is_empty() && !is_named && self.guests() >= self.options.guests {
+            return self.end(id, Closing::Busy, Closing::Busy);
+        }
+        if is_named && let Some(origin) = origin {
+            self.known.prove(hello.key, origin);
         }
         if end == End::Listener {
             self.greet(id, end, Some(&hello.key));

@@ -6,157 +6,22 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Net, Outcome, TestHub, group, options, pair};
-use myko_entry::{Ask, Keypair, Part, PublicKey, Reply, Root, Signer as _, WallTime};
-use myko_peer::{
-    About, Admit, Binding, Closing, End, Event, Frame, Front, Hello, LinkId, News, Options, Out,
-    Outcome as Given, Released, Terms, kind,
+use common::{
+    Net, Outcome, TestHub, group,
+    hand::{BINDING, Hand, LINK, RUN, alone, asks, closed, frames, proof, terms, walk_of},
+    options, pair,
 };
-
-const LINK: LinkId = LinkId(5000);
-const BINDING: Binding = [3; 32];
-const RUN: [u8; 16] = [1; 16];
-
-/// A peer under a test's own control, on a link of its own.
-struct Hand {
-    keys: Keypair,
-    link: LinkId,
-    binding: Binding,
-}
-
-impl Hand {
-    fn new(name: &str) -> Self {
-        Self {
-            keys: Keypair::from_seed(&common::seed(name)),
-            link: LINK,
-            binding: BINDING,
-        }
-    }
-
-    fn proof(&self, end: End) -> Hello {
-        proof(&self.keys, end, &self.binding, RUN, None)
-    }
-
-    /// Dials the hub and proves the key.
-    fn enter(&self, hub: &mut TestHub) -> Released {
-        hub.attach(self.link, self.binding, None, 0);
-        self.give(hub, &Frame::Hello(self.proof(End::Dialer)))
-    }
-
-    /// Dials, proves the key and says what this end takes.
-    fn come(&self, hub: &mut TestHub) -> Released {
-        let mut released = self.enter(hub);
-        let more = self.give(hub, &Frame::Terms(terms()));
-        released.out.extend(more.out);
-        released.events.extend(more.events);
-        released
-    }
-
-    fn give(&self, hub: &mut TestHub, frame: &Frame) -> Released {
-        hub.received(self.link, &frame.encode(), 1);
-        let released = hub.release(1);
-        for out in &released.out {
-            if let Out::Send(link, _) = out {
-                hub.sent(*link);
-            }
-        }
-        released
-    }
-
-    fn ask(&self, hub: &mut TestHub, id: u64, kind: &str, body: Vec<u8>) -> Option<Given> {
-        let kind = kind.to_owned();
-        let released = self.give(hub, &Frame::Ask { id, kind, body });
-        frames(&released).into_iter().find_map(|frame| match frame {
-            Frame::Answer { id: of, outcome } if of == id => Some(outcome),
-            _ => None,
-        })
-    }
-}
-
-fn proof(
-    keys: &Keypair,
-    end: End,
-    binding: &Binding,
-    run: [u8; 16],
-    lost: Option<Binding>,
-) -> Hello {
-    let key = keys.public();
-    Hello {
-        key,
-        run,
-        lost,
-        signature: keys.sign(&Hello::signing_bytes(
-            end,
-            binding,
-            &key,
-            &run,
-            lost.as_ref(),
-        )),
-    }
-}
-
-fn terms() -> Terms {
-    Terms {
-        frame_bytes: 1 << 20,
-        reply_bytes: 1 << 16,
-        asks: 8,
-        kinds: vec![kind::WALK.to_owned(), kind::NEWS.to_owned()],
-    }
-}
-
-fn frames(released: &Released) -> Vec<Frame> {
-    released
-        .out
-        .iter()
-        .filter_map(|out| match out {
-            Out::Send(_, bytes) => Frame::decode(bytes).ok(),
-            Out::Close(..) => None,
-        })
-        .collect()
-}
-
-fn closed(released: &Released) -> Vec<Closing> {
-    released
-        .out
-        .iter()
-        .filter_map(|out| match out {
-            Out::Close(_, why) => Some(*why),
-            Out::Send(..) => None,
-        })
-        .collect()
-}
-
-fn asks(released: &Released) -> Vec<(u64, String, Vec<u8>)> {
-    frames(released)
-        .into_iter()
-        .filter_map(|frame| match frame {
-            Frame::Ask { id, kind, body } => Some((id, kind, body)),
-            _ => None,
-        })
-        .collect()
-}
-
-/// One node with a project that holds one note, and nobody connected.
-fn alone(options: Options) -> Outcome<(Net, Root)> {
-    let mut net = Net::default();
-    net.add("server 0", options)?;
-    net.add("server 1", common::options())?;
-    let (_, project) = net.found(&[0, 1])?;
-    net.write(0, project, "a", b"secret")?;
-    Ok((net, project))
-}
-
-fn walk_of(net: &Net, by: usize, root: Root, from: PublicKey) -> Outcome<Vec<u8>> {
-    let node = net.node(by)?;
-    let mut walk = node.walk(root, from);
-    Ok(node.ask(&mut walk, 4096).ok_or("nothing to ask")?)
-}
+use myko_entry::{Ask, Keypair, Part, Reply, Root, Signer as _, WallTime};
+use myko_peer::{
+    About, Admit, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options, Out,
+    Outcome as Given, kind,
+};
 
 #[test]
 fn a_listener_says_nothing_before_the_dialer_proved_a_key() -> Outcome {
     let (mut net, _) = alone(options())?;
     let hub = net.hub(0)?;
-    hub.attach(LINK, BINDING, None, 0);
+    hub.attach(LINK, BINDING, None, None, 0);
     assert_eq!(hub.release(0).out, []);
     // Another binding, the other end's proof, another key's signature, and
     // an ask with no proof at all.
@@ -183,7 +48,7 @@ fn a_listener_says_nothing_before_the_dialer_proved_a_key() -> Outcome {
         Frame::Unknown("myko/peer/other/1".into()),
     ];
     for frame in bad {
-        hub.attach(LINK, BINDING, None, 0);
+        hub.attach(LINK, BINDING, None, None, 0);
         let released = hand.give(hub, &frame);
         assert_eq!(
             released.out,
@@ -192,7 +57,7 @@ fn a_listener_says_nothing_before_the_dialer_proved_a_key() -> Outcome {
         );
         assert!(hub.peers().iter().all(|peer| peer.link.is_none()));
     }
-    hub.attach(LINK, BINDING, None, 0);
+    hub.attach(LINK, BINDING, None, None, 0);
     hub.received(LINK, b"garbage", 0);
     assert_eq!(hub.release(0).out, [Out::Close(LINK, Closing::Refused)]);
     // The right proof is answered.
@@ -212,18 +77,18 @@ fn a_dialer_goes_on_only_with_the_key_it_dialed() -> Outcome {
     let peer = wanted.keys.public();
     net.hub(0)?.name(peer, About::Everything);
     let hub = net.hub(0)?;
-    hub.attach(LINK, BINDING, Some(peer), 0);
+    hub.attach(LINK, BINDING, None, Some(peer), 0);
     let first = hub.release(0);
     // Its own proof and nothing else.
     assert_eq!(frames(&first).len(), 1);
     let released = other.give(hub, &Frame::Hello(other.proof(End::Listener)));
     assert_eq!(released.out, [Out::Close(LINK, Closing::Refused)]);
     // The dialer's own proof sent back to it proves nothing.
-    hub.attach(LINK, BINDING, Some(peer), 0);
+    hub.attach(LINK, BINDING, None, Some(peer), 0);
     let mine = frames(&hub.release(0)).remove(0);
     let released = other.give(hub, &mine);
     assert_eq!(released.out, [Out::Close(LINK, Closing::Refused)]);
-    hub.attach(LINK, BINDING, Some(peer), 0);
+    hub.attach(LINK, BINDING, None, Some(peer), 0);
     hub.release(0);
     let released = wanted.give(hub, &Frame::Hello(wanted.proof(End::Listener)));
     assert_eq!(closed(&released), []);
@@ -361,10 +226,10 @@ fn nothing_leaves_when_the_flush_failed() -> Outcome {
         let hub = net.hub(0)?;
         assert!(hub.stopped().is_some());
         assert!(hub.local(|_| ()).is_err());
-        assert_eq!(
-            Hand::new("server 1").enter(hub).out,
-            [Out::Close(LINK, Closing::Stopped)]
-        );
+        // Whoever comes is told no more than that it is refused.
+        let released = Hand::new("server 1").enter(hub);
+        assert_eq!(released.out, [Out::Close(LINK, Closing::Refused)]);
+        assert_eq!(closed(&released), [Closing::Stopped]);
         net.start(0)?;
         assert_eq!(net.node(0)?.gaps(&project, &Part::All), []);
     }
@@ -415,7 +280,7 @@ fn limits_hold() -> Outcome {
     let hand = Hand::new("stranger");
     let hub = net.hub(0)?;
     // Too long for a stranger, then for a guest.
-    hub.attach(LINK, BINDING, None, 0);
+    hub.attach(LINK, BINDING, None, None, 0);
     assert_eq!(hub.longest(LINK), 1024);
     hub.received(LINK, &[0; 1025], 0);
     assert_eq!(closed(&hub.release(0)), [Closing::TooLong]);
@@ -433,9 +298,11 @@ fn limits_hold() -> Outcome {
     assert_eq!(closed(&released), [Closing::Garbage]);
     // Only so many that have proved nothing.
     for number in 1..=3 {
-        hub.attach(LinkId(number), BINDING, None, 0);
+        hub.attach(LinkId(number), BINDING, None, None, 0);
     }
-    assert_eq!(hub.release(0).out, [Out::Close(LinkId(3), Closing::Busy)]);
+    let released = hub.release(0);
+    assert_eq!(released.out, [Out::Close(LinkId(1), Closing::Refused)]);
+    assert_eq!(closed(&released), [Closing::Busy]);
     hub.tick(10_000);
     assert_eq!(
         closed(&hub.release(10_000)),
@@ -493,7 +360,7 @@ fn a_silent_peer_is_cut_off_and_a_limit_of_nothing_is_none() -> Outcome {
         let hand = Hand::new("server 1");
         let hub = net.hub(0)?;
         assert!(!asks(&hand.come(hub)).is_empty());
-        hub.attach(LinkId(1), BINDING, None, 0);
+        hub.attach(LinkId(1), BINDING, None, None, 0);
         hub.tick(29_000);
         assert_eq!(closed(&hub.release(29_000)), []);
         hub.tick(1_000_000);
@@ -531,6 +398,7 @@ fn a_kind_that_is_not_known_is_refused_politely() -> Outcome {
     net.start(1)?;
     net.hub(1)?.on(
         "app/echo/1",
+        Limit::NONE,
         Box::new(|_, peer, body| Ok([body, peer.to_string().as_bytes()].concat())),
     );
     net.dial(0, 1)?;
@@ -570,6 +438,7 @@ fn what_a_handler_writes_is_stored_and_told() -> Outcome {
     net.start(1)?;
     net.hub(1)?.on(
         "app/write/1",
+        Limit::NONE,
         Box::new(move |node, _, body| {
             let id = String::from_utf8_lossy(body).into_owned();
             let draft = myko_proof_slice::relaxed(&id, "title", b"1")
@@ -660,7 +529,7 @@ fn a_peer_that_came_back_takes_the_place_of_its_old_connection() -> Outcome {
     // peer is another run, so 2 is gone there.
     let dial = |hub: &mut TestHub, number: u64, run, lost| {
         let hand = hand(number);
-        hub.attach(hand.link, hand.binding, Some(peer.public()), 0);
+        hub.attach(hand.link, hand.binding, None, Some(peer.public()), 0);
         let hello = proof(&peer, End::Listener, &hand.binding, run, lost);
         hand.give(hub, &Frame::Hello(hello))
     };
@@ -672,7 +541,7 @@ fn a_peer_that_came_back_takes_the_place_of_its_old_connection() -> Outcome {
     );
     // The same run, which lost 3. It dials back.
     let back = hand(4);
-    hub.attach(back.link, back.binding, None, 0);
+    hub.attach(back.link, back.binding, None, None, 0);
     let hello = proof(&peer, End::Dialer, &back.binding, [2; 16], Some([3; 32]));
     let released = back.give(hub, &Frame::Hello(hello));
     assert!(

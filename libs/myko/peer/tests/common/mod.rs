@@ -2,6 +2,8 @@
 
 #![allow(dead_code, clippy::missing_errors_doc)]
 
+pub mod hand;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -15,7 +17,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
-use myko_peer::{About, Closing, Event, Frame, Held, Hub, LinkId, Options, Out, Released};
+use myko_peer::{About, Closing, Event, Frame, Held, Hub, LinkId, Options, Origin, Out, Released};
 use myko_proof_slice::{EVERY_ROLE, note, relaxed};
 
 pub type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -162,6 +164,7 @@ pub struct Net {
     opened: u64,
     /// Frames delivered, by the kind that starts each.
     pub frames: BTreeMap<String, u64>,
+    /// Why each connection was closed from this side, as the node knows it.
     pub closings: Vec<(LinkId, usize, Closing)>,
     /// Every byte string that left a hub, when kept.
     pub spy: Option<Vec<(usize, Vec<u8>)>>,
@@ -333,9 +336,11 @@ impl Net {
             },
         );
         let now = self.clock.get();
-        self.hub(to)?.attach(link, binding, None, now);
+        let origin = |at: usize| Some(Origin([u8::try_from(at).unwrap_or(0); 32]));
+        self.hub(to)?.attach(link, binding, origin(from), None, now);
         self.release(to)?;
-        self.hub(from)?.attach(link, binding, Some(expected), now);
+        self.hub(from)?
+            .attach(link, binding, origin(to), Some(expected), now);
         self.release(from)?;
         Ok(link)
     }
@@ -344,6 +349,16 @@ impl Net {
     pub fn release(&mut self, at: usize) -> Outcome {
         let now = self.clock.get();
         let Released { out, events } = self.hub(at)?.release(now);
+        for event in &events {
+            if let Event::Closed {
+                link,
+                why: Some(why),
+                ..
+            } = event
+            {
+                self.closings.push((*link, at, *why));
+            }
+        }
         self.seat(at)?.events.extend(events);
         self.check_stored(at, &out)?;
         let mut closed = Vec::new();
@@ -360,10 +375,8 @@ impl Net {
                         }
                     }
                 }
-                Out::Close(link, why) => {
-                    self.closings.push((link, at, why));
-                    closed.push(link);
-                }
+                Out::Longest(..) => {}
+                Out::Close(link, _) => closed.push(link),
             }
         }
         for link in closed {

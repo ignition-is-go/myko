@@ -1,11 +1,7 @@
 //! A journal that tells the hub what was stored, holds writes back until the
 //! hub flushes them together, and refuses everything after a failure.
 
-use std::{
-    cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, Note, Noted, Record};
@@ -19,7 +15,7 @@ enum Write {
 /// What was stored since the hub last looked.
 #[derive(Debug, Default)]
 pub struct Stored {
-    pub chains: BTreeSet<ChainId>,
+    pub records: Vec<Record>,
     pub notes: bool,
 }
 
@@ -57,10 +53,9 @@ impl<J: Journal> Core<J> {
     fn write(&mut self, write: Write) -> Result<(), JournalError> {
         self.running()?;
         match &write {
-            Write::Commit(batch) | Write::Shed(batch) => self
-                .stored
-                .chains
-                .extend(batch.iter().map(|record| record.header().chain())),
+            Write::Commit(batch) | Write::Shed(batch) => {
+                self.stored.records.extend(batch.iter().cloned());
+            }
             Write::Note(_) => self.stored.notes = true,
         }
         if !self.holding {

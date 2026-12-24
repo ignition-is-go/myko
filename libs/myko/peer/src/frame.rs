@@ -51,6 +51,9 @@ pub enum Outcome {
     UnknownKind,
     /// The answer has this many bytes, which is more than the asker takes.
     TooLong(u64),
+    /// The asker sent more of this kind than it may. There is room for one
+    /// after this many milliseconds.
+    Later(u64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +113,7 @@ impl Frame {
                     Outcome::Body(body) => writer.tag(1).bytes(body),
                     Outcome::UnknownKind => writer.tag(2),
                     Outcome::TooLong(bytes) => writer.tag(3).u64(*bytes),
+                    Outcome::Later(millis) => writer.tag(4).u64(*millis),
                 };
             }
             Self::Tell { kind, body } => {
@@ -156,6 +160,7 @@ impl Frame {
                     1 => Outcome::Body(reader.bytes("the answer")?.to_vec()),
                     2 => Outcome::UnknownKind,
                     3 => Outcome::TooLong(reader.u64("the size")?),
+                    4 => Outcome::Later(reader.u64("the wait")?),
                     tag => {
                         return Err(Malformed::UnknownTag {
                             what: "outcome",
@@ -232,6 +237,38 @@ impl Hello {
     pub fn is_proof(&self, from: End, binding: &Binding) -> bool {
         let message = Self::signing_bytes(from, binding, &self.key, &self.run, self.lost.as_ref());
         self.key.verify(&message, &self.signature).is_ok()
+    }
+}
+
+/// A proof of a key that was checked. It can be made on any thread, so the
+/// one that owns the node has no work with what strangers send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proved {
+    hello: Hello,
+    from: End,
+    binding: Binding,
+    bytes: usize,
+}
+
+impl Proved {
+    /// Reads the first frame of a connection. `from` is the end that sent
+    /// it. `None` when it proves nothing.
+    #[must_use]
+    pub fn read(frame: &[u8], from: End, binding: &Binding) -> Option<Self> {
+        match Frame::decode(frame) {
+            Ok(Frame::Hello(hello)) if hello.is_proof(from, binding) => Some(Self {
+                hello,
+                from,
+                binding: *binding,
+                bytes: frame.len(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The proof, when it was made by the end `from` of `binding`.
+    pub(crate) fn of(self, from: End, binding: &Binding) -> Option<(Hello, usize)> {
+        (self.from == from && self.binding == *binding).then_some((self.hello, self.bytes))
     }
 }
 

@@ -23,9 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::{Dice, Net, Outcome, options};
 use myko_entry::{
-    Access, ActsFor, Authority, Change, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, FoundPrincipal, Grant, Holder, Millis, NodeId, NodeList, Opened, Part, Payload,
-    PrincipalId, Removal, Removed, Root, Scope, Seen, Statement, Subject, WallTime,
+    Access, ActsFor, Authority, ChainId, Change, Content, Delivery, Edit, Entry, EntryId,
+    FieldEdit, FieldEdits, FoundPrincipal, Grant, Holder, Millis, NodeId, NodeList, Opened, Part,
+    Payload, PrincipalId, Removal, Removed, Root, Scope, Seen, Statement, Subject, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{Draft, WriteError};
@@ -538,6 +538,11 @@ impl History {
         Ok(dialed)
     }
 
+    fn is_shut_out(&mut self, at: usize, peer: usize) -> Outcome<bool> {
+        let key = self.net.key(peer)?;
+        Ok(self.net.hub(at)?.is_withdrawn(&key))
+    }
+
     fn finish(&mut self, tally: &mut Tally) -> Outcome {
         for at in 0..self.net.seats.len() {
             self.net.seat(at)?.disk.0.borrow_mut().left = None;
@@ -551,8 +556,17 @@ impl History {
         }
         self.dial_missing(0)?;
         self.net.settle()?;
-        if self.net.wires.len() != Self::pairs().len() {
-            return Err(format!("{} connections are left", self.net.wires.len()).into());
+        let mut joined = 0_usize;
+        for (one, other) in Self::pairs() {
+            if self.is_shut_out(one, other)? || self.is_shut_out(other, one)? {
+                tally.add("pairs that a removal keeps apart", 1);
+            } else {
+                joined = joined.saturating_add(1);
+            }
+        }
+        if self.net.wires.len() != joined {
+            let left = self.net.wires.len();
+            return Err(format!("{left} connections are left of {joined}").into());
         }
         let whole = self.net.stored(0)?;
         for at in SERVERS {
@@ -568,7 +582,18 @@ impl History {
         }
         let made: Vec<_> = self.made.keys().copied().collect();
         for id in made {
-            if !whole.contains(&(id, true)) {
+            // A node that may read nothing any more is not asked for what it
+            // wrote before it heard of that.
+            let chain = self.made.get(&id).map(|entry| entry.header().chain());
+            let mut is_cut_off = false;
+            for at in PARTIAL {
+                let key = self.net.key(at)?;
+                is_cut_off |= chain == Some(ChainId::of(&key, &self.project))
+                    && self.net.node(0)?.readable(&self.project, &key).is_empty();
+            }
+            if !whole.contains(&(id, true)) && is_cut_off {
+                tally.add("writes that a removal cut off", 1);
+            } else if !whole.contains(&(id, true)) {
                 let answered = self.net.node(0)?.standing_of(&id);
                 self.explain(id)?;
                 return Err(format!("{id} was written and is on no server: {answered:?}").into());

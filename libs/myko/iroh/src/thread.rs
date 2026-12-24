@@ -2,26 +2,33 @@
 
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use iroh::endpoint::{Connection, VarInt};
 use myko_entry::Signer;
 use myko_journal::{Journal, JournalError};
-use myko_peer::{Event, Hub, LinkId, Out};
+use myko_peer::{Closing, Event, Hub, LinkId, Origin, Out};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    Error, Shared,
-    inbox::{Arrived, Lane, Waiting},
+    Error, Load, Shared,
+    inbox::{Arrived, Lane, Read, Waiting},
 };
 
 /// A connection as this thread holds it.
 struct Line {
     connection: Connection,
     frames: mpsc::UnboundedSender<Vec<u8>>,
+    longest: Arc<AtomicUsize>,
 }
+
+/// The frames that were taken, each with who waits to read the next.
+type Taken = Vec<(LinkId, oneshot::Sender<()>)>;
 
 struct Owner<J: Journal, S: Signer> {
     shared: Arc<Shared<J, S>>,
@@ -33,6 +40,8 @@ struct Owner<J: Journal, S: Signer> {
     waiting: Waiting,
     /// Whose frame was taken last, so that each connection gets its turn.
     last: Option<LinkId>,
+    /// How many strangers were turned away since the last tick, and why.
+    turned_away: BTreeMap<Option<Closing>, u64>,
 }
 
 /// Says that the thread is done, however it ends.
@@ -69,6 +78,7 @@ pub async fn start<J: Journal + 'static, S: Signer + 'static>(
                     lines: BTreeMap::new(),
                     waiting: Waiting::new(),
                     last: None,
+                    turned_away: BTreeMap::new(),
                 }
                 .run();
             }
@@ -91,13 +101,19 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 Duration::ZERO
             };
             let batch = self.shared.inbox.take(rest);
+            let started = Instant::now();
+            let mut load = Load::default();
+            let mut read = Taken::new();
             for (id, new) in batch.lanes {
-                self.merge(id, new);
+                self.merge(id, new, &mut read);
             }
+            load.arrivals = started.elapsed();
             for work in batch.works {
+                let started = Instant::now();
                 work(&mut self.hub, &mut self.waiting);
+                load.work = load.work.max(started.elapsed());
             }
-            let read = self.take_frames();
+            self.take_frames(&mut read, &mut load);
             self.take_ends();
             if batch.stopping {
                 self.hub.leave();
@@ -105,15 +121,21 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             if self.ticked.elapsed() >= every {
                 self.ticked = Instant::now();
                 self.hub.tick(self.now());
+                self.say_turned_away();
+                load.tick = self.ticked.elapsed();
             }
+            let released = Instant::now();
             self.release();
+            load.release = released.elapsed();
+            load.round = started.elapsed();
+            self.shared.note_load(&load);
             for (id, next) in read {
                 if self.lines.contains_key(&id) {
-                    next.send(self.hub.longest(id)).ok();
+                    next.send(()).ok();
                 }
             }
             if batch.stopping {
-                return;
+                return self.say_turned_away();
             }
         }
     }
@@ -122,16 +144,25 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn merge(&mut self, id: LinkId, new: Lane) {
+    fn merge(&mut self, id: LinkId, mut new: Lane, read: &mut Taken) {
         if let Some(fresh) = new.fresh {
+            let origin = Origin(*fresh.connection.remote_id().as_bytes());
             self.lines.insert(
                 id,
                 Line {
                     connection: fresh.connection,
                     frames: fresh.frames,
+                    longest: fresh.longest,
                 },
             );
-            self.hub.attach(id, fresh.binding, fresh.dialed, self.now());
+            let now = self.now();
+            self.hub
+                .attach(id, fresh.binding, Some(origin), fresh.dialed, now);
+            // NOTE(ts): a proof that is here already counts before the next
+            // connection asks for a place.
+            if let Some(arrived) = new.frame.take() {
+                self.hear(id, arrived, read);
+            }
         }
         for _ in 0..new.taken {
             self.hub.sent(id);
@@ -146,28 +177,46 @@ impl<J: Journal, S: Signer> Owner<J, S> {
     }
 
     /// Takes one frame of each connection that has one, for as long as a
-    /// round lasts.
-    fn take_frames(&mut self) -> Vec<(LinkId, oneshot::Sender<usize>)> {
+    /// round lasts, those of strangers last.
+    fn take_frames(&mut self, read: &mut Taken, load: &mut Load) {
         let most = Duration::from_millis(self.shared.options.round_ms);
         let started = Instant::now();
         let ready = |(id, lane): (&LinkId, &Lane)| lane.frame.is_some().then_some(*id);
         let last = self.last;
         let mut order: Vec<_> = self.lanes.iter().filter_map(ready).collect();
-        order.sort_unstable_by_key(|id| (Some(*id) <= last, *id));
-        let mut read = Vec::new();
+        order.sort_by_cached_key(|id| (!self.hub.is_familiar(*id), Some(*id) <= last, *id));
         for id in order {
             let frame = self.lanes.get_mut(&id).and_then(|lane| lane.frame.take());
-            if let Some(Arrived { bytes, next }) = frame {
-                let now = self.now();
-                self.hub.received(id, &bytes, now);
+            if let Some(arrived) = frame {
+                let started = Instant::now();
+                self.hear(id, arrived, read);
                 self.last = Some(id);
-                read.push((id, next));
+                load.frame = load.frame.max(started.elapsed());
             }
             if started.elapsed() >= most {
                 break;
             }
         }
-        read
+    }
+
+    fn hear(&mut self, id: LinkId, arrived: Arrived, read: &mut Taken) {
+        let now = self.now();
+        match arrived.read {
+            Read::Proof(proof) => self.hub.proved(id, proof, now),
+            Read::Frame(bytes) => self.hub.received(id, &bytes, now),
+        }
+        read.push((id, arrived.next));
+    }
+
+    /// Says how many strangers were turned away, in few words however many
+    /// there were.
+    fn say_turned_away(&mut self) {
+        for (why, count) in std::mem::take(&mut self.turned_away) {
+            let cause = why.map_or_else(|| "they left".to_owned(), |why| why.to_string());
+            tracing::info!(count, cause, "connections that proved no key are closed");
+            let event = Event::TurnedAway { why, count };
+            self.shared.events.send(event).ok();
+        }
     }
 
     /// Ends the connections that broke or are gone and whose last frame was
@@ -199,6 +248,11 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                         line.frames.send(bytes).ok();
                     }
                 }
+                Out::Longest(id, most) => {
+                    if let Some(line) = self.lines.get(&id) {
+                        line.longest.store(most, Ordering::Release);
+                    }
+                }
                 Out::Close(id, why) => {
                     if let Some(line) = self.lines.remove(&id) {
                         let text = why.to_string();
@@ -216,12 +270,24 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             self.shared.inbox.open.send_replace(open);
         }
         for event in released.events {
-            if let Event::Answered { peer, ask, outcome } = event {
-                if let Some(sender) = self.waiting.remove(&(peer, ask)) {
-                    sender.send(outcome).ok();
+            match event {
+                Event::Answered { peer, ask, outcome } => {
+                    if let Some(sender) = self.waiting.remove(&(peer, ask)) {
+                        sender.send(outcome).ok();
+                    }
                 }
-            } else {
-                self.shared.events.send(event).ok();
+                Event::Closed {
+                    peer: None,
+                    dialed: None,
+                    why,
+                    ..
+                } => {
+                    let count = self.turned_away.entry(why).or_default();
+                    *count = count.saturating_add(1);
+                }
+                event => {
+                    self.shared.events.send(event).ok();
+                }
             }
         }
     }

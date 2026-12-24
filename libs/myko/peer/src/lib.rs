@@ -13,7 +13,9 @@ mod held;
 mod hub;
 mod options;
 
-pub use frame::{Binding, End, Frame, Front, Hello, News, OVERHEAD, Outcome, Terms};
+pub use frame::{Binding, End, Frame, Front, Hello, News, OVERHEAD, Outcome, Proved, Terms};
 pub use held::Held;
-pub use hub::{About, Closing, Event, Handler, Hub, LinkId, Out, Peer, Released, Stopped, kind};
-pub use options::{Admit, Options};
+pub use hub::{
+    About, Closing, Event, Handler, Hub, LinkId, Origin, Out, Peer, Released, Stopped, kind,
+};
+pub use options::{Admit, Limit, Options};

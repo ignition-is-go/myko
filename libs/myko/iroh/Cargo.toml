@@ -21,6 +21,7 @@ myko-journal.workspace = true
 myko-node.workspace = true
 myko-peer.workspace = true
 thiserror = "2"
+tracing.workspace = true
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]

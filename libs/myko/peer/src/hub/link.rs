@@ -2,10 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use myko_entry::{PublicKey, Root};
+use myko_entry::{Part, PublicKey, Root};
 use myko_node::Walk;
 
+use super::Origin;
 use crate::frame::{Binding, End, Front, OVERHEAD, Terms};
+
+/// The first wait after walks that brought nothing, in milliseconds.
+const FIRST_LULL: u64 = 10;
 
 pub(super) enum Stage {
     /// Waits for the other end, which dialed, to prove a key.
@@ -18,20 +22,14 @@ pub(super) enum Stage {
 /// What an ask is about.
 pub(super) enum Awaited {
     Walk(Root),
-    News,
+    /// The roots it told of.
+    News(Vec<Root>),
     Program,
 }
 
 pub(super) struct Pending {
     pub what: Awaited,
     pub at: u64,
-}
-
-/// What a peer may read of a root by the statements held here.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Reads {
-    Some,
-    All,
 }
 
 /// The walks of one root from one peer. There is one at a time.
@@ -46,6 +44,26 @@ pub(super) struct Course {
     pub empty: u32,
     /// When the last one started.
     pub started: u64,
+    /// The bytes and the limit that the program was last told of.
+    pub stuck: Option<(u64, u64)>,
+}
+
+impl Course {
+    /// There may be something to ask for. After walks that brought nothing
+    /// the next one waits, longer each time and `most` milliseconds at the
+    /// most.
+    pub(super) fn look(&mut self, now: u64, after: u32, most: u64) {
+        if let Some(beyond) = self.empty.checked_sub(after)
+            && !self.due
+        {
+            let wait = 1_u64
+                .checked_shl(beyond)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(FIRST_LULL);
+            self.after = now.saturating_add(wait.min(most));
+        }
+        self.due = true;
+    }
 }
 
 pub(super) struct Running {
@@ -69,10 +87,16 @@ pub(super) struct Open {
     pub ours: Option<Terms>,
     pub next: u64,
     pub pending: BTreeMap<u64, Pending>,
-    /// The roots it may read.
-    pub reads: BTreeMap<Root, Reads>,
+    /// What it may read of each root, by the statements held here.
+    pub reads: BTreeMap<Root, Vec<Part>>,
+    /// The parts of what it may read of a root that this node was sure of
+    /// when it last answered or told it something. Only for a peer that may
+    /// not read all.
+    pub sure: BTreeMap<Root, BTreeSet<Part>>,
     /// The roots it is still to hear of, each with whether an entry changed.
     pub news: BTreeMap<Root, bool>,
+    /// No news before this moment, since the peer said so.
+    pub quiet: u64,
     /// What it was last told of each root, and what it last told.
     pub told: BTreeMap<Root, Front>,
     pub heard: BTreeMap<Root, Front>,
@@ -91,7 +115,9 @@ impl Open {
             next: 0,
             pending: BTreeMap::new(),
             reads: BTreeMap::new(),
+            sure: BTreeMap::new(),
             news: BTreeMap::new(),
+            quiet: 0,
             told: BTreeMap::new(),
             heard: BTreeMap::new(),
             courses: BTreeMap::new(),
@@ -102,7 +128,7 @@ impl Open {
     pub(super) fn has_news_out(&self) -> bool {
         self.pending
             .values()
-            .any(|pending| matches!(pending.what, Awaited::News))
+            .any(|pending| matches!(pending.what, Awaited::News(_)))
     }
 
     /// The next root to walk, after the last one in turn.
@@ -128,6 +154,8 @@ pub(super) struct Link {
     pub binding: Binding,
     /// Which end this node is.
     pub end: End,
+    /// Where its other end is, as far as the driver proved that.
+    pub origin: Option<Origin>,
     pub since: u64,
     waiting: VecDeque<Waiting>,
     /// The bytes that wait of messages that want no answer.
@@ -153,11 +181,18 @@ fn add(count: &mut (u64, u64), bytes: usize) {
 }
 
 impl Link {
-    pub(super) const fn new(stage: Stage, binding: Binding, end: End, since: u64) -> Self {
+    pub(super) const fn new(
+        stage: Stage,
+        binding: Binding,
+        end: End,
+        origin: Option<Origin>,
+        since: u64,
+    ) -> Self {
         Self {
             stage,
             binding,
             end,
+            origin,
             since,
             waiting: VecDeque::new(),
             told: 0,
