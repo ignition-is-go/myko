@@ -409,8 +409,25 @@ fn only_voters_take_part() -> Outcome {
         assert!(answer.send.is_empty() && answer.outcome.is_none());
     }
     let from = w.mesh.node(a)?.id();
-    let answer = w.mesh.node_mut(outsider)?.answer(from, ask)?;
+    let answer = w.mesh.node_mut(outsider)?.answer(from, ask.clone())?;
     assert!(answer.send.is_empty() && answer.outcome.is_none());
+    // Nor may a node that is no voter ask in a round of its own, or decline.
+    let stranger = w.mesh.node(outsider)?.id();
+    let term = ask.term().clone();
+    let mut own = term.clone();
+    own.round.proposer = stranger;
+    let prepare = Message::Prepare {
+        term: own,
+        motion: None,
+    };
+    let declined = Message::Declined {
+        term,
+        why: Declined::Unwilling,
+    };
+    for (to, message) in [(b, prepare), (a, declined)] {
+        let answer = w.mesh.node_mut(to)?.answer(stranger, message)?;
+        assert!(answer.send.is_empty() && answer.outcome.is_none());
+    }
     Ok(())
 }
 
