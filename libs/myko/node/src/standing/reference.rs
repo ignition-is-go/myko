@@ -197,6 +197,14 @@ impl View for Set {
             .collect()
     }
 
+    fn removals_said(&self, statement: &EntryId) -> Vec<EntryId> {
+        self.kept
+            .values()
+            .filter(|kept| kept.removes() == Some(*statement))
+            .map(|kept| kept.id)
+            .collect()
+    }
+
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
         let node = NodeId::of_first_key(key);
         let lists = |nodes: &NodeList| nodes.members().iter().any(|member| member.key == *key);

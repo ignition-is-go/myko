@@ -161,6 +161,7 @@ fn settled<'a, 'p>(
         if let Delivery::Full(whole) = entry.delivery()
             && let Some((_, under)) = openings.get(&entry.header().chain()).copied()
             && let Ok(Opened::Content(content)) = whole.open()
+            && !says_too_much(&content, providers)
             && let Some(Statement::Session(session)) = states(&content)
         {
             let key = session.terms.key;
@@ -175,12 +176,15 @@ fn settled<'a, 'p>(
         .filter_map(|entry| {
             let header = entry.header();
             let (key, root) = *openings.get(&header.chain())?;
-            let (says, malformed) = match entry.delivery() {
-                Delivery::Withheld(_) => (None, false),
+            let (says, malformed, is_header) = match entry.delivery() {
+                Delivery::Withheld(_) => (None, false, true),
                 Delivery::Full(whole) => match whole.open() {
-                    Ok(Opened::Content(content)) => (Some(content), false),
-                    Ok(_) => (None, false),
-                    Err(_) => (None, true),
+                    Ok(Opened::Content(content)) if says_too_much(&content, providers) => {
+                        (None, false, true)
+                    }
+                    Ok(Opened::Content(content)) => (Some(content), false, false),
+                    Ok(_) => (None, false, false),
+                    Err(_) => (None, true, false),
                 },
             };
             let one = One {
@@ -196,7 +200,7 @@ fn settled<'a, 'p>(
                 founds: header.founds(),
                 current_rules: header.fields().rules == RuleSet::CURRENT,
                 says,
-                is_header: matches!(entry.delivery(), Delivery::Withheld(_)),
+                is_header,
                 malformed,
             };
             Some((one.id, one))
@@ -212,6 +216,32 @@ fn settled<'a, 'p>(
     };
     set.settle();
     set
+}
+
+/// Whether the provider of a token in the entry says more in it than a
+/// sign-in needs. A node keeps the header alone of such an entry.
+fn says_too_much(content: &Content, providers: &[Provider]) -> bool {
+    let stated = states(content).and_then(|statement| match statement {
+        Statement::Session(session) => Some(&session.token),
+        _ => None,
+    });
+    let proof = match content {
+        Content::Through(through) => through.proof.as_deref(),
+        Content::Change(change) => match &change.by {
+            ActsBy::Session { proof, .. } => proof.as_deref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    stated
+        .into_iter()
+        .chain(proof.map(|proof| &proof.token))
+        .filter_map(|token| {
+            providers
+                .iter()
+                .find_map(|provider| provider.issued.get(token))
+        })
+        .any(|(_, said)| said.mail.is_some())
 }
 
 /// What does not allow an entry.
@@ -523,6 +553,25 @@ impl Set<'_> {
             }
     }
 
+    /// Whether some entry in the set, wherever it lies, withdraws this
+    /// statement, or would once a voter accepts its proof. One that needs a
+    /// voter does not stand in the way of another withdrawal.
+    fn is_withdrawn(&self, id: EntryId, judged: &One) -> bool {
+        let withdraws = |one: &One| match one.says.as_ref().and_then(states) {
+            Some(Statement::Removal(removal)) => Some(removal.removes),
+            _ => None,
+        };
+        self.all.values().any(|one| {
+            let waits = || {
+                self.owner(one.root)
+                    .is_some_and(|owner| self.lacks_a_voter(one, owner))
+            };
+            withdraws(one) == Some(Removed::Statement(id))
+                && one.id != judged.id
+                && (self.may_say(one) || withdraws(judged).is_none() && waits())
+        })
+    }
+
     fn voter_accepts(&self, id: EntryId) -> bool {
         let Some(one) = self.all.get(&id).filter(|_| self.linked.contains(&id)) else {
             return false;
@@ -547,6 +596,10 @@ impl Set<'_> {
                 && self.statement(home, id).is_some()
                 && self.removals(home, id).is_empty()
         };
+        let ended = self
+            .ended_with(home, session)
+            .iter()
+            .any(|(on, _)| self.is_withdrawn(*on, one));
         let Some((page, said)) = self.signed_in(home, proof) else {
             return false;
         };
@@ -568,6 +621,10 @@ impl Set<'_> {
             .map(|seen| seen.0.saturating_sub(seen.0 % 1000));
         (self.permitted.contains(&id) || self.lacks_a_voter(one, owner))
             && self.session_holds(session)
+            && !ended
+            && [proof.page, proof.login, proof.keys]
+                .iter()
+                .all(|on| !self.is_withdrawn(*on, one))
             && [proof.page, proof.login, proof.keys]
                 .into_iter()
                 .all(is_good)

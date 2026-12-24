@@ -15,7 +15,7 @@ use myko_entry::{
     SessionTerms, SignInPage, Signature, SignsInFor, Statement, WallTime, Writer,
 };
 
-use crate::token::{BadToken, Claims, check, names_the_person};
+use crate::token::{BadToken, Claims, check, unexpected_claim};
 
 const WELCOME: &str = "myko/page-welcome/1";
 const SAID: &str = "myko/page-said/1";
@@ -233,8 +233,10 @@ pub enum NotBegun {
     #[error("the terms name another login than the one of this account")]
     AnotherLogin,
     /// The page asks for `openid` alone, and the provider adds this anyway.
-    #[error("the token names the person: turn off the claim {claim} for this page at the provider")]
-    NamesThePerson { claim: String },
+    #[error(
+        "the token says more than a sign-in needs: turn off {claim} for this page at the provider"
+    )]
+    UnexpectedClaim { claim: String },
     #[error("the session would last longer than the page allows, or is over")]
     TooLong,
 }
@@ -357,8 +359,8 @@ pub fn begin<'a>(
     if !known.logins.contains(&terms.login) {
         return Err(NotBegun::AnotherLogin);
     }
-    if let Some(claim) = names_the_person(&token)? {
-        return Err(NotBegun::NamesThePerson { claim });
+    if let Some(claim) = unexpected_claim(&token)? {
+        return Err(NotBegun::UnexpectedClaim { claim });
     }
     let last = known.claims.issued.0.saturating_add(known.longest.0);
     if terms.not_after < now || terms.not_after.0 > last {

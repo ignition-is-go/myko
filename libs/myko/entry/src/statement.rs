@@ -16,6 +16,7 @@ use crate::{
     header::{ChainHead, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId},
     key::PublicKey,
+    level::CONTROL,
     sign_in::{IssuerKeys, Login, ProofAccepted, Session, SessionTerms, SignInPage},
     subject::{Subject, TypeName},
 };
@@ -151,9 +152,15 @@ pub struct Grant {
 }
 
 impl Grant {
+    /// Whether this lets its holder do what is `wanted`.
+    ///
+    /// A control type decides who decides. So a grant to write a whole root
+    /// does not reach one, and only a grant that names the type does.
     #[must_use]
     pub fn allows(&self, wanted: Access, ty: &TypeName, subject: &Subject) -> bool {
-        self.access.allows(wanted) && self.scope.covers(ty, subject)
+        let reaches =
+            wanted == Access::Read || self.scope != Scope::Root || &*ty.package != CONTROL;
+        self.access.allows(wanted) && reaches && self.scope.covers(ty, subject)
     }
 }
 

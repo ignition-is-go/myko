@@ -79,12 +79,13 @@ pub enum Lapse {
     /// from a majority of the owner's voters do not cover it.
     SetAside { statement: EntryId },
     /// The key of the session signed two entries with one number, under this
-    /// root or another, and receipts from a majority of the owner's voters do
-    /// not cover the entry.
+    /// root or another, and no receipt of a voter of the owner covers the
+    /// entry.
     KeyForked { session: EntryId },
     /// The statement was removed, and the entry is not the entry the removal
-    /// names for its chain nor one that entry links back to. A receipt plays
-    /// no part. Of a session it is any statement the session rests on, or
+    /// names for its chain nor one that entry links back to. No
+    /// receipt says that somebody who may not cut finished work came late. Of
+    /// a session it is any statement the session rests on, or
     /// another one of the same terms.
     Removed {
         statement: EntryId,
@@ -160,8 +161,10 @@ pub enum Refusal {
     SignInWithdrawn { statement: EntryId },
     #[error("the entry carries no proof to accept")]
     NothingToAccept,
-    #[error("the token names the person: turn off the claim {claim} for the page at the provider")]
-    NamesThePerson { claim: String },
+    #[error(
+        "the token says more than a sign-in needs: turn off {claim} for the page at the provider"
+    )]
+    UnexpectedClaim { claim: String },
     /// The token in a session is not a sign-in of the account it names, on
     /// the page it names, for these terms.
     #[error("the person did not sign in for the session: {0}")]

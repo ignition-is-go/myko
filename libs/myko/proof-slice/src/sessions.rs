@@ -415,6 +415,7 @@ impl Mesh {
             nonce: nonce(&page),
             issued: self.now(),
             person_seen,
+            mail: None,
         };
         Ok(SignIn {
             page,

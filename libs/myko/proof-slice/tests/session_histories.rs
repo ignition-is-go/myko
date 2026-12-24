@@ -514,6 +514,7 @@ impl History {
             nonce: nonce((&page_id, &login_id)),
             issued,
             person_seen: Some(WallTime(issued.0.saturating_sub(3000))),
+            mail: None,
         };
         match if careful { 40 } else { dice.below(40) } {
             0 => said.client = "another page".into(),
@@ -522,6 +523,7 @@ impl History {
             3 | 4 => said.person_seen = None,
             5 | 6 => said.person_seen = Some(WallTime(issued.0.saturating_sub(9000))),
             7 => said.person_seen = Some(WallTime(issued.0.saturating_add(1000))),
+            8 => said.mail = Some("someone@mail.example".into()),
             _ => {}
         }
         let provider = usize::from(*page.issuer != *self.issuer(0)?);

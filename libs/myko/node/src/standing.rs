@@ -151,6 +151,11 @@ impl Kept {
         let body = match durable.delivery() {
             Delivery::Withheld(_) => Body::Withheld,
             Delivery::Full(entry) => match entry.open() {
+                // A node keeps the header alone of such an entry, so every
+                // holder reads it so.
+                Ok(Opened::Content(content)) if session::breach(&content).is_some() => {
+                    Body::Withheld
+                }
                 Ok(Opened::Content(content)) => Body::Read(content),
                 Ok(Opened::UnknownKind(kind)) => Body::Unread(kind),
                 Err(malformed) => Body::Malformed(malformed),
@@ -186,6 +191,17 @@ impl Kept {
         match &self.body {
             Body::Read(Content::Statement(statement)) => Some(statement),
             Body::Read(Content::Through(through)) => Some(&through.statement),
+            _ => None,
+        }
+    }
+
+    /// The statement this entry would withdraw.
+    pub(crate) fn removes(&self) -> Option<EntryId> {
+        match self.statement()? {
+            Statement::Removal(removal) => {
+                let Removed::Statement(removed) = removal.removes;
+                Some(removed)
+            }
             _ => None,
         }
     }
@@ -257,6 +273,9 @@ pub trait View {
     fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId>;
 
     fn removals_of(&self, statement: &EntryId) -> Vec<EntryId>;
+
+    /// Every removal of a statement that is held whole, in whatever state.
+    fn removals_said(&self, statement: &EntryId) -> Vec<EntryId>;
 
     /// The head that the latest receipt below the fork of `signer` names for
     /// `chain`.

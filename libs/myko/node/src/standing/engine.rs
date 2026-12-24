@@ -122,6 +122,8 @@ struct Facts {
     /// What an owner stated of how people sign in.
     sign_ins: BTreeMap<PrincipalId, BTreeSet<EntryId>>,
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
+    /// The removals of a statement in any state, those that wait among them.
+    said_removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The receipts that name a head for a chain, by the head's number.
     receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The receipts in a signer's chain that name a head for a chain, by
@@ -469,6 +471,10 @@ impl View for Facts {
         Self::listed(self.removals.get(statement))
     }
 
+    fn removals_said(&self, statement: &EntryId) -> Vec<EntryId> {
+        Self::listed(self.said_removals.get(statement))
+    }
+
     fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
         let receipts = self.signed.get(&(*signer, *chain))?;
         let (_, latest) = match self.forks.get(signer) {
@@ -784,6 +790,24 @@ impl Engine {
         session::acceptable(&self.facts, kept, serves_sessions, now).map(|()| kept.root)
     }
 
+    /// The entries that a voter accepted on a person's proof, each with what
+    /// was withdrawn since of what the proof and its session rest on.
+    pub(crate) fn accepted_on_withdrawn(&self) -> Vec<(EntryId, Vec<EntryId>)> {
+        self.facts
+            .proofs
+            .keys()
+            .filter_map(|id| {
+                let kept = self
+                    .facts
+                    .kept
+                    .get(id)
+                    .filter(|_| self.facts.permitted.contains(id))?;
+                let withdrawn = session::withdrawn_since(&self.facts, kept);
+                (!withdrawn.is_empty()).then_some((*id, withdrawn))
+            })
+            .collect()
+    }
+
     /// Whether `chain` is of a key that forked any of its chains and signed
     /// something in a session.
     ///
@@ -832,6 +856,10 @@ impl Engine {
         self.facts.uncover(&id);
         // The entry is placed again, now with what it says.
         self.facts.in_chain.remove(&id);
+        if let Some(removed) = kept.removes() {
+            let said = &mut self.facts.said_removals;
+            said.entry(removed).or_default().insert(id);
+        }
         self.facts.kept.insert(id, kept);
         let mut queue = self.woken(&[Asked::Entry(id)]);
         queue.push(id);

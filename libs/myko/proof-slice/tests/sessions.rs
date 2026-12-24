@@ -6,12 +6,14 @@
 
 use std::sync::Arc;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use myko_entry::{
-    Access, ActsBy, CONTROL, ChainId, Content, Entry, EntryId, Grant, Holder, IssuerKeys, Keypair,
-    Login, Millis, NodeId, Place, PrincipalId, Receipt, Removal, Removed, Right, Roles, Root,
-    Scope, Session, SessionTerms, SignIn, SignInPage, Signer as _, SignsInFor, Statement, Through,
-    TypeName, WallTime,
+    Access, ActsBy, CONTROL, ChainId, Content, Delivery, Entry, EntryId, Grant, Holder, IssuerKeys,
+    Keypair, Login, Millis, NodeId, Place, PrincipalId, Receipt, Removal, Removed, Right, Roles,
+    Root, Scope, Session, SessionTerms, SignIn, SignInPage, Signer as _, SignsInFor, Statement,
+    Through, TypeName, WallTime,
 };
+use myko_journal::Journal as _;
 use myko_node::{Awaiting, Lapse, Refusal, Verdict, WriteError};
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World, head_of, note,
@@ -20,7 +22,7 @@ use myko_proof_slice::{
 };
 use myko_sign_in::{
     talk::{Connection, NotBegun, Page, Said as Says, Unheard, Welcome, begin, read_only},
-    token::{BadToken, check, names_the_person},
+    token::{BadToken, check, unexpected_claim},
 };
 use serde_json::json;
 
@@ -204,6 +206,7 @@ impl Desk {
             nonce,
             issued: self.w.mesh.now(),
             person_seen: Some(self.w.mesh.now()),
+            mail: None,
         }
     }
 
@@ -1978,7 +1981,7 @@ fn no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node() -> Outc
 }
 
 #[test]
-fn a_node_keeps_no_token_that_names_the_person() -> Outcome {
+fn a_node_keeps_no_token_that_unexpected_claim() -> Outcome {
     let desk = Desk::new()?;
     let issuer = desk.issuer(0)?;
     let token = |name: &str, value: serde_json::Value| -> Outcome<Arc<str>> {
@@ -1999,9 +2002,30 @@ fn a_node_keeps_no_token_that_names_the_person() -> Outcome {
         ("preferred_username", json!("someone")),
         ("https://one.example/Email", json!(null)),
         ("sub", json!("someone@mail.example")),
+        // Names a list of the bad would have to guess.
+        ("display_name", json!("Someone")),
+        ("displayName", json!("Someone")),
+        ("fullname", json!("Someone")),
+        ("given-name", json!("Someone")),
+        ("groups", json!(["someone@mail.example"])),
+        ("user", json!({"name": "Someone"})),
+        // A claim that is allowed, and holds what it should not.
+        ("sub", json!("Söme")),
+        ("sid", json!({"name": "Someone"})),
+        ("sid", json!("Some One")),
+        ("jti", json!("someone@mail.example")),
+        ("acr", json!("Söme")),
+        ("amr", json!("pwd")),
+        ("amr", json!(["pwd", "someone@mail.example"])),
+        ("at_hash", json!("Someone")),
+        ("c_hash", json!(7)),
+        ("nbf", json!("Someone")),
+        ("auth_time", json!("Someone")),
+        ("aud", json!({"name": "Someone"})),
+        ("aud", json!([["Someone"]])),
     ] {
         assert_eq!(
-            names_the_person(&token(claim, value)?),
+            unexpected_claim(&token(claim, value)?),
             Ok(Some(claim.to_owned()))
         );
     }
@@ -2009,9 +2033,37 @@ fn a_node_keeps_no_token_that_names_the_person() -> Outcome {
         ("auth_time", json!(100)),
         ("sid", json!("7")),
         ("aud", json!("page@clients.example")),
-        ("at_hash", json!("x")),
+        ("aud", json!(["page"])),
+        ("azp", json!("page")),
+        ("nonce", json!("digest-blake3:00")),
+        ("nbf", json!(100)),
+        ("jti", json!("7f-1")),
+        ("acr", json!("urn:one.example:silver")),
+        ("amr", json!(["pwd", "otp"])),
+        ("at_hash", json!("77QmUPtjPfzWtF2AnpK9RQ")),
+        ("c_hash", json!("LDktKdoQak3Pk0cnXxCltA")),
     ] {
-        assert_eq!(names_the_person(&token(claim, value)?), Ok(None), "{claim}");
+        assert_eq!(unexpected_claim(&token(claim, value)?), Ok(None), "{claim}");
+    }
+    // The head of a token is kept as well, and so is a claim written twice.
+    let claims = json!({"iss": *issuer, "sub": "1"});
+    let head = json!({"alg": "RS256", "typ": "JWT", "kid": "key-0", "x5t": "AbC_-9"});
+    let good = Provider::sign(0, &head, &claims)?;
+    assert_eq!(unexpected_claim(&good), Ok(None));
+    let head = json!({"alg": "RS256", "email": "someone@mail.example"});
+    let bad = Provider::sign(0, &head, &claims)?;
+    assert_eq!(unexpected_claim(&bad), Ok(Some("email".to_owned())));
+    let part = |text: &str| URL_SAFE_NO_PAD.encode(text);
+    let twice = part(r#"{"sid":"Someone","sid":"7"}"#);
+    let head = part(r#"{"alg":"RS256"}"#);
+    for form in [
+        format!("{head}.{twice}.AAAA"),
+        format!("{head}.{}.Some One", part("{}")),
+        format!("{head}.{}", part("{}")),
+        format!("{head}.{}.AAAA.AAAA", part("{}")),
+        "Some One".to_owned(),
+    ] {
+        assert_eq!(unexpected_claim(&form), Err(BadToken::Form), "{form}");
     }
     Ok(())
 }
@@ -2042,7 +2094,7 @@ fn no_session_and_no_acceptance_carries_a_name() -> Outcome {
         SLACK,
     );
     let claim = "email".to_owned();
-    assert_eq!(begun, Err(NotBegun::NamesThePerson { claim }));
+    assert_eq!(begun, Err(NotBegun::UnexpectedClaim { claim }));
     let session = Session {
         terms,
         keys: desk.keys[0],
@@ -2051,7 +2103,7 @@ fn no_session_and_no_acceptance_carries_a_name() -> Outcome {
     let (edge, home) = (desk.edge, desk.home());
     let named = |refused| {
         matches!(refused, Err(WriteError::NotAccepted(Verdict::Refused(
-            Refusal::NamesThePerson { claim }))) if claim == "email")
+            Refusal::UnexpectedClaim { claim }))) if claim == "email")
     };
     let stated = desk
         .w
@@ -2079,10 +2131,80 @@ fn no_session_and_no_acceptance_carries_a_name() -> Outcome {
     }));
     let entry = desk.said_by("good", home, None, &Content::Through(Box::new(through)))?;
     let [a, ..] = desk.voters;
-    assert_eq!(desk.w.mesh.deliver(a, &entry)?, awaits_a_voter(&entry));
+    keeps_the_header_alone(&mut desk, a, &entry)?;
     let id = entry.header().id();
-    assert!(named(desk.w.mesh.node_mut(a)?.accept_proof(&id)));
+    assert!(desk.w.mesh.node_mut(a)?.accept_proof(&id).is_err());
     Ok(())
+}
+
+/// Hands `at` an entry whose token holds a mail address.
+fn keeps_the_header_alone(desk: &mut Desk, at: Who, entry: &Entry) -> Outcome {
+    let claim = "email".to_owned();
+    let refused = Verdict::Refused(Refusal::UnexpectedClaim { claim });
+    // The second time it holds the header, and still takes no content.
+    for _ in 0..2 {
+        assert_eq!(desk.w.mesh.deliver(at, entry)?, refused);
+        let node = desk.w.mesh.node(at)?;
+        let kept = node
+            .journal()
+            .entry(&entry.header().id())?
+            .ok_or("the header")?;
+        assert!(matches!(kept.durable().delivery(), Delivery::Withheld(_)));
+        assert_eq!(desk.verdict(at, entry)?, Verdict::Withheld);
+    }
+    Ok(())
+}
+
+/// An edge that skips its own check hands out a session with a mail address,
+/// and goes on in its chain. So does a session with a control change.
+#[test]
+fn a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name() -> Outcome {
+    let mut desk = Desk::new()?;
+    let (edge, home) = (desk.edge, desk.home());
+    let [a, ..] = desk.voters;
+    let account = desk.login[0];
+    let session = owners_session(&mut desk, "third-tab")?;
+    let theirs = std::mem::replace(&mut desk.login[0], account);
+    let terms = desk.terms("tab");
+    let mut said = desk.said("sessions", terms.nonce().to_string());
+    said.mail = Some("someone@mail.example".into());
+    let named = Session {
+        token: desk.providers[0].issue(0, said)?,
+        keys: desk.keys[0],
+        terms,
+    };
+    let entry = desk.forged(edge, home, Statement::Session(named))?;
+    keeps_the_header_alone(&mut desk, a, &entry)?;
+    desk.w.mesh.restart(a)?;
+    assert_eq!(desk.verdict(a, &entry)?, Verdict::Withheld);
+
+    let good = desk.signed_in(desk.terms("other-tab"))?;
+    let next = Content::Statement(Box::new(Statement::Session(good)));
+    let after = Place::Next(myko_entry::Link::after(&head_of(&entry)?).ok_or("a full chain")?);
+    let good = desk.w.mesh.forge_at(edge, after, &next)?;
+    assert_eq!(desk.w.mesh.deliver(a, &good)?, Verdict::Accepted);
+
+    desk.login[0] = theirs;
+    let mut change = desk.change("third-tab", session, "one")?;
+    let mail = |desk: &mut Desk| -> Outcome<SignIn> {
+        let mut said = desk.said("proofs", "anything".into());
+        said.mail = Some("someone@mail.example".into());
+        Ok(SignIn {
+            page: desk.proofs[0],
+            login: desk.login[0],
+            keys: desk.keys[0],
+            token: desk.providers[0].issue(0, said)?,
+        })
+    };
+    let proof = Some(Box::new(mail(&mut desk)?));
+    change.by = ActsBy::Session {
+        session,
+        grant: None,
+        proof,
+    };
+    let content = Content::Change(Box::new(change));
+    let change = desk.said_by("third-tab", desk.w.project, None, &content)?;
+    keeps_the_header_alone(&mut desk, a, &change)
 }
 
 /// The key signs twice in one place under one root. The session is over
@@ -2733,5 +2855,236 @@ fn a_voter_that_heard_of_the_end_confirms_nothing_past_it() -> Outcome {
     let unheard = desk.w.mesh.receipt(b, project)?;
     desk.w.mesh.deliver(c, &unheard)?;
     assert_eq!(desk.verdict(c, &two)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// The withdrawal arrives before the entry it links to, or before a voter
+/// accepts its own proof. The voter holds it, and accepts nothing on it.
+#[test]
+fn a_voter_counts_a_withdrawal_that_still_waits() -> Outcome {
+    for through in [false, true] {
+        for gone in 0..4 {
+            let mut desk = Desk::new()?;
+            let session = owners_session(&mut desk, "tab")?;
+            let other = owners_session(&mut desk, "other-tab")?;
+            let (gone, refusal) = match gone {
+                0 => (session, Refusal::SessionOver),
+                1 => (desk.keys[0], Refusal::SessionOver),
+                // The login of the proof, which the session does not name.
+                at => {
+                    let statement = [desk.login[0], desk.proofs[0]][at - 2];
+                    (statement, Refusal::SignInWithdrawn { statement })
+                }
+            };
+            let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
+            let [a, b, _] = desk.voters;
+            let home = desk.home();
+            let withdrawal = Desk::removal(gone, &[])?;
+            let waiting = if through {
+                desk.through(("other-tab", other), (home, None), withdrawal, |_, said| {
+                    said.subject = "the owner".into();
+                })?
+            } else {
+                let heard = desk.state_at(b, home, a_grant_for(&desk))?;
+                desk.hear(&heard, &[a])?;
+                desk.state_at(b, home, a_grant_for(&desk))?;
+                desk.state_at(b, home, withdrawal)?
+            };
+            let before = desk.w.mesh.clone_machine(a)?;
+            assert!(matches!(
+                desk.w.mesh.deliver(a, &waiting)?,
+                Verdict::Pending(_)
+            ));
+            assert_eq!(desk.unaccepted(a, &entry)?, refusal);
+            // The same voter without it accepts.
+            desk.accept(before, &entry)?;
+        }
+    }
+    Ok(())
+}
+
+/// Anybody can sign a withdrawal that waits for good.
+#[test]
+fn a_withdrawal_by_a_stranger_stops_no_voter() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
+    let [a, ..] = desk.voters;
+    let home = desk.home();
+    let stranger = desk.w.mesh.start("stranger")?;
+    let plain = Desk::removal(desk.login[0], &[])?;
+    let plain = Content::Statement(Box::new(plain));
+    let through = Content::Through(Box::new(Through {
+        session: entry.header().id(),
+        proof: None,
+        statement: Desk::removal(desk.login[0], &[])?,
+    }));
+    let mut last: Option<Entry> = None;
+    for content in [&plain, &through] {
+        let next = match &last {
+            None => desk.w.mesh.forge_content(stranger, home, content)?,
+            Some(last) => {
+                let after = myko_entry::Link::after(&head_of(last)?).ok_or("a full chain")?;
+                desk.w
+                    .mesh
+                    .forge_at(stranger, Place::Next(after), content)?
+            }
+        };
+        desk.w.mesh.deliver(a, &next)?;
+        last = Some(next);
+    }
+    desk.accept(a, &entry)?;
+    assert_eq!(desk.verdict(a, &entry)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// One voter that had not heard is enough, so a grant stands on a sign-in
+/// that was withdrawn. The owner finds it.
+#[test]
+fn a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn() -> Outcome {
+    for gone in 0..4 {
+        let mut desk = Desk::new()?;
+        let session = owners_session(&mut desk, "tab")?;
+        let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
+        let id = entry.header().id();
+        let gone = match gone {
+            0 => session,
+            1 => desk.login[0],
+            2 => desk.keys[0],
+            _ => desk.proofs[0],
+        };
+        let [a, _, c] = desk.voters;
+        desk.accept(a, &entry)?;
+        desk.w.mesh.deliver(c, &entry)?;
+        let listed =
+            |desk: &Desk| -> Outcome<_> { Ok(desk.w.mesh.node(c)?.accepted_on_withdrawn()) };
+        assert_eq!(listed(&desk)?, []);
+        desk.state(desk.home(), Desk::removal(gone, &[])?)?;
+        assert_eq!(listed(&desk)?, [(id, vec![gone])]);
+        assert_eq!(desk.verdict(c, &entry)?, Verdict::Accepted);
+    }
+    Ok(())
+}
+
+/// The key of a session signs out after every visit. That is no reason to
+/// look at what the person said in it.
+#[test]
+fn a_sign_out_puts_nothing_on_the_list() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
+    let [a, ..] = desk.voters;
+    desk.accept(a, &entry)?;
+    let out = Content::Statement(Box::new(Desk::removal(session, &[])?));
+    let out = desk.said_by("tab", desk.home(), None, &out)?;
+    desk.w.mesh.deliver(a, &out)?;
+    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+    assert_eq!(desk.w.mesh.node(a)?.accepted_on_withdrawn(), []);
+    Ok(())
+}
+
+/// A guest holds a grant to write the whole root, and proves that they were
+/// there. A control type decides who decides, so the grant must name it.
+#[test]
+fn a_grant_of_a_whole_root_reaches_no_control_type() -> Outcome {
+    let control = TypeName::new(CONTROL, "Later", 1);
+    let subject = myko_entry::Subject::Entity("n".into());
+    for (scope, reaches) in [
+        (Scope::Root, false),
+        (Scope::Type(control.clone()), true),
+        (
+            Scope::Subject {
+                ty: control.clone(),
+                subject,
+            },
+            true,
+        ),
+    ] {
+        let mut desk = Desk::new()?;
+        let session = desk.session("tab")?;
+        let (project, person) = (desk.w.project, desk.person);
+        let grant = Statement::Grant(Grant {
+            holder: Holder::Principal(person),
+            access: Access::Write,
+            scope,
+            not_before: None,
+            not_after: None,
+        });
+        desk.grant = desk.state(project, grant)?;
+        let mut change = desk.change("tab", session, "one")?;
+        change.ty = control.clone();
+        let nonce = Content::Change(Box::new(change.clone())).proof_nonce(
+            (&desk.proofs[0], &desk.login[0]),
+            &ChainId::of(&browser("tab").public(), &project),
+            None,
+        );
+        let said = desk.said("proofs", nonce.to_string());
+        change.by = ActsBy::Session {
+            session,
+            grant: Some(desk.grant),
+            proof: Some(Box::new(SignIn {
+                page: desk.proofs[0],
+                login: desk.login[0],
+                keys: desk.keys[0],
+                token: desk.providers[0].issue(0, said)?,
+            })),
+        };
+        let entry = desk.said_by("tab", project, None, &Content::Change(Box::new(change)))?;
+        let [a, ..] = desk.voters;
+        let expected = if reaches {
+            awaits_a_voter(&entry)
+        } else {
+            Verdict::Refused(Refusal::OutsideGrant)
+        };
+        assert_eq!(desk.w.mesh.deliver(a, &entry)?, expected);
+    }
+    Ok(())
+}
+
+/// A person withdraws the login and the provider's keys through one session,
+/// before any voter is in reach. Neither keeps the other waiting.
+#[test]
+fn two_withdrawals_that_wait_do_not_stop_each_other() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let home = desk.home();
+    let mut said = Vec::new();
+    for gone in [desk.keys[1], desk.proofs[0], session] {
+        let withdrawal = Desk::removal(gone, &[])?;
+        let last = said.last().cloned();
+        let entry = desk.through(
+            ("tab", session),
+            (home, last.as_ref()),
+            withdrawal,
+            |_, said| {
+                said.subject = "the owner".into();
+            },
+        )?;
+        said.push(entry);
+    }
+    let [a, ..] = desk.voters;
+    for entry in &said {
+        desk.w.mesh.deliver(a, entry)?;
+    }
+    let grant = {
+        let last = said.last().cloned();
+        let (project, grant) = (home, a_grant_for(&desk));
+        desk.through(
+            ("tab", session),
+            (project, last.as_ref()),
+            grant,
+            |_, said| {
+                said.subject = "the owner".into();
+            },
+        )?
+    };
+    assert_eq!(desk.unaccepted(a, &grant)?, Refusal::SessionOver);
+    let [keys, proofs, session] = said.as_slice() else {
+        return Err("three withdrawals".into());
+    };
+    desk.accept(a, keys)?;
+    desk.accept(a, session)?;
+    // The session is over now, by an accepted word.
+    assert_eq!(desk.unaccepted(a, proofs)?, Refusal::SessionOver);
     Ok(())
 }

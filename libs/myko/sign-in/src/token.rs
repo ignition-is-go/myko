@@ -3,6 +3,8 @@
 //! It is `OpenID` Connect's own token, signed with RS256, which every provider
 //! must offer. The provider is never called.
 
+use std::{collections::BTreeSet, fmt};
+
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use myko_entry::{IssuerKey, IssuerKeys, Millis, WallTime};
 use rsa::{
@@ -10,7 +12,11 @@ use rsa::{
     sha2::{Digest as _, Sha256},
     traits::PublicKeyParts as _,
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, MapAccess, Visitor},
+};
+use serde_json::Value;
 
 /// RFC 7518 section 3.3: a key of 2048 bits or larger must be used.
 const SMALLEST_KEY: usize = 2048;
@@ -62,63 +68,146 @@ impl Claims {
     }
 }
 
-/// The claims that say who a person is to somebody who does not know the
-/// account: those of `OpenID` Connect Core section 5.1, and the names that
-/// common providers give the same things.
-const PERSONAL: [&str; 29] = [
-    "address",
-    "birthdate",
-    "email",
-    "email_verified",
-    "emails",
-    "family_name",
-    "first_name",
-    "full_name",
-    "gender",
-    "given_name",
-    "last_name",
-    "login",
-    "mail",
-    "middle_name",
-    "mobile",
-    "name",
-    "nickname",
-    "phone",
-    "phone_number",
-    "phone_number_verified",
-    "picture",
-    "preferred_username",
-    "profile",
-    "surname",
-    "unique_name",
-    "upn",
-    "username",
-    "verified_email",
-    "website",
+/// What a claim may hold.
+#[derive(Clone, Copy)]
+enum Holds {
+    /// Text that this side fixed, so it is compared and holds nothing else.
+    Known,
+    /// The account, as the owner's login names it: ASCII, and no mail
+    /// address.
+    Account,
+    /// An id or a class: visible ASCII, and no mail address.
+    Id,
+    Ids,
+    Time,
+    /// Half of a SHA-256 hash in base64url.
+    HalfHash,
+}
+
+/// The claims a token may hold, and there is no other. An entry is kept for
+/// good, and a token cannot be cut without breaking its signature, so a token
+/// that says anything else goes into none.
+///
+/// A list of the claims that name a person would never be whole, since a
+/// provider may call a name whatever it likes.
+const ALLOWED: [(&str, Holds); 15] = [
+    // `OpenID` Connect Core 1.0, section 2.
+    ("iss", Holds::Known),
+    ("sub", Holds::Account),
+    ("aud", Holds::Known),
+    ("azp", Holds::Known),
+    ("nonce", Holds::Known),
+    ("iat", Holds::Time),
+    ("exp", Holds::Time),
+    ("auth_time", Holds::Time),
+    ("acr", Holds::Id),
+    ("amr", Holds::Ids),
+    // `OpenID` Connect Core 1.0, sections 3.1.3.6 and 3.3.2.11.
+    ("at_hash", Holds::HalfHash),
+    ("c_hash", Holds::HalfHash),
+    // `OpenID` Connect Front-Channel Logout 1.0, section 3.
+    ("sid", Holds::Id),
+    // RFC 7519, sections 4.1.5 and 4.1.7.
+    ("nbf", Holds::Time),
+    ("jti", Holds::Id),
 ];
 
-/// The first claim in `token` that names the person, if any does. An entry
-/// is kept for good, and a token cannot be cut without breaking its
-/// signature, so such a token goes into none.
-///
-/// A claim with a prefix, as `https://example.com/email`, counts by its last
-/// part. A mail address counts in any claim, the subject among them.
+/// The header parameters a token may hold: RFC 7515, sections 4.1.1, 4.1.4 and
+/// 4.1.7 to 4.1.9.
+const ALLOWED_IN_HEAD: [(&str, Holds); 5] = [
+    ("alg", Holds::Id),
+    ("kid", Holds::Id),
+    ("x5t", Holds::Id),
+    ("x5t#S256", Holds::Id),
+    ("typ", Holds::Id),
+];
+
+impl Holds {
+    fn fits(self, value: &Value) -> bool {
+        let is_id = |value: &Value| {
+            value.as_str().is_some_and(|text| {
+                text.bytes()
+                    .all(|byte| byte.is_ascii_graphic() && byte != b'@')
+            })
+        };
+        match (self, value) {
+            (Self::Known, Value::Array(all)) => all.iter().all(Value::is_string),
+            (Self::Known, value) => value.is_string(),
+            (Self::Account, value) => value
+                .as_str()
+                .is_some_and(|text| text.is_ascii() && !text.contains('@')),
+            (Self::Id, value) => is_id(value),
+            (Self::Ids, Value::Array(all)) => all.iter().all(is_id),
+            (Self::Ids, _) => false,
+            (Self::Time, value) => value.is_u64(),
+            (Self::HalfHash, value) => value.as_str().is_some_and(|text| {
+                URL_SAFE_NO_PAD
+                    .decode(text)
+                    .is_ok_and(|hash| hash.len() == 16)
+            }),
+        }
+    }
+}
+
+/// The members of a JSON object, each as often as it is written. A map keeps
+/// one of two with one name, and would hide the other.
+struct Members(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Members {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Each;
+        impl<'de> Visitor<'de> for Each {
+            type Value = Members;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        from.deserialize_map(Each)
+    }
+}
+
+/// The first claim or header parameter in `token` that a sign-in has no use
+/// for, or that holds what it should not, if any does. Such a token may name
+/// the person, so no entry carries it. See [`ALLOWED`].
 ///
 /// # Errors
 ///
-/// Refuses what is not in the form of a token.
-pub fn names_the_person(token: &str) -> Result<Option<String>, BadToken> {
-    let payload = token.split('.').nth(1).ok_or(BadToken::Form)?;
-    let claims: serde_json::Map<String, serde_json::Value> = read(payload)?;
-    Ok(claims
-        .into_iter()
-        .find(|(claim, value)| {
-            let name = claim.rsplit(['/', ':']).next().unwrap_or(claim);
-            let is_address = value.as_str().is_some_and(|text| text.contains('@'))
-                && !matches!(claim.as_str(), "iss" | "aud" | "azp" | "nonce");
-            PERSONAL.contains(&name.to_ascii_lowercase().as_str()) || is_address
-        })
-        .map(|(claim, _)| claim))
+/// Refuses what is not in the form of a token, and one with two claims of one
+/// name.
+pub fn unexpected_claim(token: &str) -> Result<Option<String>, BadToken> {
+    let mut parts = token.split('.');
+    let (Some(head), Some(payload), Some(signature), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(BadToken::Form);
+    };
+    URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| BadToken::Form)?;
+    for (part, allowed) in [
+        (head, ALLOWED_IN_HEAD.as_slice()),
+        (payload, ALLOWED.as_slice()),
+    ] {
+        let Members(members) = read(part)?;
+        let mut seen = BTreeSet::new();
+        for (name, value) in members {
+            let holds = allowed.iter().find(|(known, _)| *known == name);
+            if holds.is_none_or(|(_, holds)| !holds.fits(&value)) {
+                return Ok(Some(name));
+            }
+            if !seen.insert(name) {
+                return Err(BadToken::Form);
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Deserialize)]

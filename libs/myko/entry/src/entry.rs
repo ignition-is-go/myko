@@ -265,6 +265,15 @@ impl Durable {
         &self.delivery
     }
 
+    /// The same entry without its content.
+    #[must_use]
+    pub fn withheld(self) -> Self {
+        Self {
+            delivery: Delivery::Withheld(self.header().clone()),
+            number: self.number,
+        }
+    }
+
     #[must_use]
     pub const fn header(&self) -> &SignedHeader {
         self.delivery.header()

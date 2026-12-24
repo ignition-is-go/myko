@@ -15,18 +15,18 @@
 //! proves nothing here. A voter judges it once, by its own clock, and the
 //! entry stands on that voter's word.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use myko_entry::{
     ActsBy, CONTROL, Content, Digest, EntryId, Login, PrincipalId, PublicKey, Removal, Root,
     Session, SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
 };
-use myko_sign_in::token::{BadToken, Claims, check, names_the_person};
+use myko_sign_in::token::{BadToken, Claims, check, unexpected_claim};
 
 use super::{
     Admission, Body, Force, Kept, NodeId, Owner, Reads, Rests, View, admit, confirmed, counts,
     designated_as, hidden_word_of, in_force, in_span, is_past_fork, leaves, link, named, owner,
-    principal, removals, votes,
+    permit, principal, removals, votes,
 };
 use crate::verdict::{Awaiting, Lapse, Refusal, Verdict};
 
@@ -244,6 +244,55 @@ pub fn is_current<V: View>(view: &V, id: &EntryId) -> bool {
         && view.removals_of(id).is_empty()
 }
 
+/// Whether this node holds a withdrawal of the statement `id` by somebody who
+/// may withdraw it, in whatever state. One may wait for the entry before it,
+/// or for a voter to accept its proof.
+///
+/// `judged` is the entry the question is asked for. When that is a withdrawal
+/// too, those that wait for a voter do not count: two of them would keep each
+/// other waiting for good, and to accept one only takes away.
+///
+/// NOTE(ts): one that waits for anything else does not count, since a stranger
+/// can sign an entry that waits for good.
+fn is_withdrawn<V: View>(view: &V, id: &EntryId, judged: &Kept) -> bool {
+    view.removals_said(id)
+        .iter()
+        .filter_map(|removal| view.kept(removal))
+        .any(|removal| match permit(view, removal) {
+            Ok(()) => removal.id != judged.id,
+            Err(Verdict::Pending(Awaiting::ProofAcceptance(_))) => judged.removes().is_none(),
+            Err(_) => false,
+        })
+}
+
+/// What was withdrawn of what the proof in `kept` and its session rest on. The
+/// session counts too, but for its own key, which only signs out.
+pub fn withdrawn_since<V: View>(view: &V, kept: &Kept) -> Vec<EntryId> {
+    let Some((id, proof)) = proof_of(kept) else {
+        return Vec::new();
+    };
+    let session = stated(view, id);
+    let signed_out = |id: &EntryId| {
+        view.removals_said(id)
+            .iter()
+            .filter_map(|removal| view.kept(removal))
+            .all(|removal| session.is_some_and(|session| removal.key == session.terms.key))
+    };
+    let mut on: Vec<EntryId> = proof
+        .into_iter()
+        .flat_map(|proof| [proof.page, proof.login, proof.keys])
+        .chain(
+            session
+                .into_iter()
+                .flat_map(|session| rests_on(*id, session)),
+        )
+        .filter(|on| is_withdrawn(view, on, kept) && !(on == id && signed_out(on)))
+        .collect();
+    on.sort_unstable();
+    on.dedup();
+    on
+}
+
 /// Whether a voter that knows what `view` holds accepts the proof in `kept`
 /// at `now`. `serves_sessions` says whether a node has a page for them.
 ///
@@ -264,11 +313,17 @@ pub fn acceptable<V: View>(
     let Some((session, Some(proof))) = proof_of(kept) else {
         return refused(Refusal::NothingToAccept);
     };
-    if !holds_now(view, session, now) {
+    let ended = view
+        .same_session(session)
+        .into_iter()
+        .filter_map(|same| Some(rests_on(same, stated(view, &same)?)))
+        .flatten()
+        .any(|on| is_withdrawn(view, &on, kept));
+    if ended || !holds_now(view, session, now) {
         return refused(Refusal::SessionOver);
     }
     for statement in [proof.page, proof.login, proof.keys] {
-        if !is_current(view, &statement) {
+        if !is_current(view, &statement) || is_withdrawn(view, &statement, kept) {
             return refused(Refusal::SignInWithdrawn { statement });
         }
     }
@@ -295,16 +350,34 @@ pub fn acceptable<V: View>(
     {
         return refused(Refusal::StaleProof);
     }
-    without_a_name(&proof.token)
+    Ok(())
 }
 
-/// Refuses a token that names its person.
-pub fn without_a_name(token: &str) -> Result<(), Verdict> {
-    match names_the_person(token) {
-        Ok(None) => Ok(()),
-        Ok(Some(claim)) => Err(Verdict::Refused(Refusal::NamesThePerson { claim })),
-        Err(bad) => Err(Verdict::Refused(Refusal::NotSignedIn(bad))),
-    }
+/// Why no node keeps `content`: a token in it says more than a sign-in needs,
+/// or is no token. Either may name a person, and an entry is kept for good.
+pub fn breach(content: &Content) -> Option<Refusal> {
+    let session = |statement: &Statement| match statement {
+        Statement::Session(session) => Some(Arc::clone(&session.token)),
+        _ => None,
+    };
+    let proof = |proof: &Option<Box<SignIn>>| proof.as_ref().map(|proof| Arc::clone(&proof.token));
+    let tokens = match content {
+        Content::Statement(statement) => [session(statement), None],
+        Content::Through(through) => [session(&through.statement), proof(&through.proof)],
+        Content::Change(change) => match &change.by {
+            ActsBy::Session { proof: with, .. } => [proof(with), None],
+            _ => return None,
+        },
+        _ => return None,
+    };
+    tokens
+        .into_iter()
+        .flatten()
+        .find_map(|token| match unexpected_claim(&token) {
+            Ok(None) => None,
+            Ok(Some(claim)) => Some(Refusal::UnexpectedClaim { claim }),
+            Err(bad) => Some(Refusal::NotSignedIn(bad)),
+        })
 }
 
 /// Who ends a session.

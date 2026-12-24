@@ -93,6 +93,8 @@ pub struct Said {
     pub issued: WallTime,
     /// When it last asked for the person.
     pub person_seen: Option<WallTime>,
+    /// An address that it adds, though no page asks for one.
+    pub mail: Option<Arc<str>>,
 }
 
 /// A provider and every token it ever issued, with the number of the key it
@@ -136,6 +138,9 @@ impl Provider {
         if let (Some(seen), Some(claims)) = (said.person_seen, claims.as_object_mut()) {
             claims.insert("auth_time".to_owned(), (seen.0 / 1000).into());
         }
+        if let (Some(mail), Some(claims)) = (&said.mail, claims.as_object_mut()) {
+            claims.insert("email".to_owned(), (**mail).into());
+        }
         let token = Self::sign(
             which,
             &json!({"alg": "RS256", "kid": format!("key-{which}")}),
@@ -174,6 +179,7 @@ impl Provider {
                 nonce: nonce.to_string(),
                 issued: now,
                 person_seen: Some(now),
+                mail: None,
             },
         )
     }

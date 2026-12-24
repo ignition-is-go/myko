@@ -6,9 +6,9 @@ use std::{
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
-    ProofAccepted, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen,
-    Sequence, SessionTerms, Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned,
+    ListVersion, Majors, MigrationId, NodeId, NodeList, Opened, Opens, Payload, Place, Placed,
+    PrincipalId, ProofAccepted, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt,
+    Seen, Sequence, SessionTerms, Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned,
     Unverified, Vote,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
@@ -568,29 +568,38 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.engine.sign_ins(owner)
     }
 
+    /// The statements and control changes that stand on a voter's acceptance
+    /// of a person's proof, where the login, the page, the provider's keys or
+    /// the session was withdrawn since. Each comes with what was withdrawn.
+    ///
+    /// They stand all the same, since one acceptance is enough. Whoever made
+    /// a bad one may have reached a voter that had not heard. So the owner
+    /// looks at these, and withdraws what it did not mean.
+    #[must_use]
+    pub fn accepted_on_withdrawn(&self) -> Vec<(EntryId, Vec<EntryId>)> {
+        self.engine.accepted_on_withdrawn()
+    }
+
     /// Writes a statement under `root`.
     ///
     /// # Errors
     ///
     /// Returns an error if this node may not state it, or could not make it
-    /// durable. Nothing is written then. Refuses a session whose token names
-    /// the person, and the acceptance of a proof that [`Node::accept_proof`]
+    /// durable. Nothing is written then. Refuses a session whose token says
+    /// more than a sign-in needs, and the acceptance of a proof that [`Node::accept_proof`]
     /// would not make.
     pub fn state(&mut self, root: Root, statement: Statement) -> Result<Entry, WriteError> {
         self.running()?;
-        let refused = match &statement {
-            Statement::Session(session) => session::without_a_name(&session.token),
-            Statement::ProofAccepted(accepted) => self
-                .engine
+        if let Statement::ProofAccepted(accepted) = &statement {
+            self.engine
                 .acceptable(&accepted.entry, self.env.clock.now())
-                .map(|_| ()),
-            _ => Ok(()),
-        };
-        refused.map_err(WriteError::NotAccepted)?;
-        self.append(
-            &Target::Under(root),
-            &Content::Statement(Box::new(statement)),
-        )
+                .map_err(WriteError::NotAccepted)?;
+        }
+        let content = Content::Statement(Box::new(statement));
+        if let Some(refusal) = session::breach(&content) {
+            return Err(WriteError::NotAccepted(Verdict::Refused(refusal)));
+        }
+        self.append(&Target::Under(root), &content)
     }
 
     /// Accepts the proof in `entry` as a voter of the owner, and says so in an
@@ -1203,6 +1212,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Takes an entry, or a withheld header, from another node.
     ///
+    /// Of an entry with a token that says more than a sign-in needs it keeps
+    /// the header alone, and says which claim it refused.
+    ///
     /// # Errors
     ///
     /// Returns an error if the journal fails. A verdict is not an error.
@@ -1232,11 +1244,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
         };
         let id = durable.header().id();
+        // NOTE(ts): what such a token says stays off this disk. The header
+        // is kept, since the entries after it link to it.
+        let breach = match durable.delivery() {
+            Delivery::Full(entry) => match entry.open() {
+                Ok(Opened::Content(content)) => session::breach(&content),
+                _ => None,
+            },
+            Delivery::Withheld(_) => None,
+        };
+        let durable = if breach.is_some() {
+            durable.withheld()
+        } else {
+            durable
+        };
         let held = self.engine.kept(&id).map(Kept::is_full);
         if held == Some(true)
             || (held.is_some() && matches!(durable.delivery(), Delivery::Withheld(_)))
         {
-            return Ok(self.again(&id));
+            return Ok(breach.map_or_else(|| self.again(&id), Verdict::Refused));
         }
         let kept = Kept::of(&durable, opening);
         // NOTE(ts): an entry with no place in its chain is not kept. One
@@ -1248,6 +1274,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Verdict::Refused(Refusal::BrokenLink));
         }
         self.take(durable, kept)?;
+        if let Some(refusal) = breach {
+            return Ok(Verdict::Refused(refusal));
+        }
         let verdict = self
             .standing_of(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
