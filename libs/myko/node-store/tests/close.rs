@@ -37,6 +37,9 @@ fn race(name: &str, max_pending: Option<NonZeroU64>) {
     let rounds: u64 = std::env::var(ROUNDS_ENV).map_or(200, |rounds| rounds.parse().unwrap());
     let options = StoreOptions {
         max_pending,
+        // The writers leave a backlog that an unoptimized build signs for
+        // longer than the default limit.
+        flush_limit: None,
         ..StoreOptions::default()
     };
     let (mut accepted, mut cut_off) = (0, 0);
