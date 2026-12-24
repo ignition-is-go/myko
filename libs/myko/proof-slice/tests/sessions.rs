@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use myko_entry::{
-    Access, ActsBy, CONTROL, ChainId, Content, Delivery, Entry, EntryId, Grant, Holder, IssuerKeys,
-    Keypair, Login, Millis, NodeId, Place, PrincipalId, Receipt, Removal, Removed, Right, Roles,
-    Root, Scope, Session, SessionTerms, SignIn, SignInPage, Signer as _, Signs, SignsInFor,
-    Statement, Through, TypeName, WallTime,
+    Access, ActsBy, CONTROL, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant, Holder,
+    IssuerKeys, Keypair, Login, Millis, NodeId, Place, Placed, PrincipalId, ProofAccepted, Receipt,
+    Removal, Removed, Right, Roles, Root, Scope, Session, SessionTerms, SignIn, SignInPage,
+    Signer as _, Signs, SignsInFor, Statement, Through, TypeName, Unverified, WallTime,
 };
 use myko_journal::Journal as _;
-use myko_node::{Awaiting, Lapse, Refusal, Verdict, WriteError};
+use myko_node::{Awaiting, Lapse, Refusal, Verdict, WriteError, standing};
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World, head_of, note,
     provider::{Provider, Said},
@@ -2189,6 +2189,29 @@ fn a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name() -> Outcome {
     keeps_the_header_alone(&mut desk, a, &entry)?;
     desk.w.mesh.restart(a)?;
     assert_eq!(desk.verdict(a, &entry)?, Verdict::Withheld);
+    // The rules read such an entry as a header, whoever kept it whole.
+    let mut set: Vec<Durable> = desk
+        .w
+        .mesh
+        .node(a)?
+        .journal()
+        .records()
+        .map(|record| record.durable().clone())
+        .collect();
+    let whole = Unverified::from(Delivery::Full(entry.clone()));
+    let key = desk.w.mesh.key(edge)?.public();
+    let Placed::Durable(whole) = whole
+        .verify(&key)
+        .map_err(|bad| format!("{bad:?}"))?
+        .placed()
+    else {
+        return Err("an entry in a chain".into());
+    };
+    set.retain(|one| one.header().id() != entry.header().id());
+    set.push(whole);
+    let said = standing(&set, desk.w.mesh.now());
+    let said = said.get(&entry.header().id()).ok_or("the entry")?;
+    assert_eq!(said.verdict, Verdict::Withheld);
 
     let good = desk.signed_in(desk.terms("other-tab"))?;
     let next = Content::Statement(Box::new(Statement::Session(good)));
@@ -3244,5 +3267,66 @@ fn a_voter_confirms_nothing_past_an_end_it_holds_in_any_form() -> Outcome {
         assert_eq!(desk.verdict(c, &one)?, Verdict::Accepted);
         assert_eq!(removed_statement(&desk, c, &two)?, session);
     }
+    Ok(())
+}
+
+/// An owner withdraws the login of the session they say it in. That is what
+/// they meant, so it is no reason to look at the withdrawal itself.
+#[test]
+fn a_withdrawal_is_not_listed_for_what_it_withdrew() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let gone = desk.login[0];
+    let withdrawal = Desk::removal(gone, &[])?;
+    let entry = desk.through(
+        ("tab", session),
+        (desk.home(), None),
+        withdrawal,
+        |_, said| {
+            said.subject = "the owner".into();
+        },
+    )?;
+    let [a, ..] = desk.voters;
+    desk.accept(a, &entry)?;
+    assert_eq!(desk.verdict(a, &entry)?, Verdict::Accepted);
+    assert_eq!(desk.w.mesh.node(a)?.accepted_on_withdrawn(), []);
+    Ok(())
+}
+
+/// Nobody accepted the statement, so it says nothing and there is nothing to
+/// look at.
+#[test]
+fn a_statement_that_waits_for_a_voter_is_not_listed() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
+    let [_, _, c] = desk.voters;
+    desk.w.mesh.deliver(c, &entry)?;
+    desk.state(desk.home(), Desk::removal(desk.keys[0], &[])?)?;
+    assert_eq!(desk.verdict(c, &entry)?, awaits_a_voter(&entry));
+    assert_eq!(desk.w.mesh.node(c)?.accepted_on_withdrawn(), []);
+    Ok(())
+}
+
+/// A voter that lies accepts what a guest may not say. The statement is
+/// refused all the same, so the owner has nothing to withdraw.
+#[test]
+fn a_refused_statement_is_not_listed_though_a_voter_accepted_it() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let project = desk.w.project;
+    let grant = a_grant_for(&desk);
+    let entry = desk.through(("tab", session), (project, None), grant, |_, _| {})?;
+    let [a, b, _] = desk.voters;
+    let accepted = Statement::ProofAccepted(ProofAccepted {
+        entry: entry.header().id(),
+    });
+    let accepted = desk.forged(b, project, accepted)?;
+    for one in [&entry, &accepted] {
+        desk.w.mesh.deliver(a, one)?;
+    }
+    desk.state(desk.home(), Desk::removal(desk.login[0], &[])?)?;
+    assert!(matches!(desk.verdict(a, &entry)?, Verdict::Refused(_)));
+    assert_eq!(desk.w.mesh.node(a)?.accepted_on_withdrawn(), []);
     Ok(())
 }

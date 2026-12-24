@@ -758,6 +758,29 @@ fn a_grant_covers_what_its_scope_names_and_no_more() {
     assert!(!one_edge.covers(&note(), &entity));
 }
 
+/// Reading a control type gives nobody a say.
+#[test]
+fn a_grant_of_a_whole_root_reads_a_control_type_and_writes_none() -> Outcome {
+    let levels = TypeName::new(CONTROL, "Levels", 1);
+    let subject = Subject::Entity("levels".into());
+    let holder = Holder::Node(NodeId::of_first_key(&PublicKey::parse(KEY)?));
+    let grant = |access, scope| Grant {
+        holder,
+        access,
+        scope,
+        not_before: None,
+        not_after: None,
+    };
+    for access in [Access::Read, Access::Write] {
+        let root = grant(access, Scope::Root);
+        assert!(root.allows(Access::Read, &levels, &subject));
+        assert!(!root.allows(Access::Write, &levels, &subject));
+    }
+    let named = grant(Access::Write, Scope::Type(levels.clone()));
+    assert!(named.allows(Access::Write, &levels, &subject));
+    Ok(())
+}
+
 #[test]
 fn write_access_reads_and_read_access_does_not_write() -> Outcome {
     assert!(Access::Write.allows(Access::Write));

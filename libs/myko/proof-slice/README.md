@@ -888,7 +888,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 339 | myko-node | A lending that nobody accepted names nobody | `a_lending_that_nobody_accepted_puts_its_chain_in_no_receipt` (`tests/standing.rs`) | yes |
 | 340 | myko-node | A writer names the grant in force that ends last | `a_writer_names_the_grant_in_force_that_ends_last` (`tests/standing.rs`) | yes |
 | 341 | myko-node | A lender's removal that names no entry leaves what a receipt covered before it | `a_lenders_removal_that_names_no_entry_leaves_finished_work` (`tests/standing.rs`) | yes |
-| 342 | myko-node | A lender's removal that names an entry ends the work there | `a_lenders_removal_that_names_an_entry_ends_the_work_there` (`tests/standing.rs`) | yes |
+| 342 | myko-node | A lender's removal that names an entry leaves what a voter of the borrower confirmed, and ends the rest there | `a_lenders_removal_that_names_an_entry_leaves_what_the_borrower_confirmed` (`tests/standing.rs`) | yes |
 | 343 | myko-node | A receipt is signed with the key the list gives its signer | `a_receipt_is_signed_with_the_key_the_list_gives_its_signer` (`tests/standing.rs`) | yes |
 | 344 | myko-node | A link into another chain is broken | `a_link_into_another_chain_is_broken` (`tests/standing.rs`) | yes |
 | 345 | myko-node | A head that no receipt signer named is not known | `a_head_that_no_receipt_signer_named_is_not_known` (`tests/standing.rs`) | yes |
@@ -975,6 +975,8 @@ Rows 600 to 609, and the reworded rows 223, 279, 356, 357 and 362, came when a r
 Rows 354 to 434 came with the first build of unit 10, Sessions. Each names what was broken, alone, in a scratch copy, and a test that then failed (measured, against that build). Rows whose test is the random histories failed no rule test. Rows 354, 362 and 404 have a rule test now.
 
 Rows 435 to 523 came when an end was made final, a voter was made to judge each proof, and a login was made to count only under the root that states it. 89 rules were broken alone against that code, with the random histories switched off. 88 made a rule test fail (measured). Among them are the nine that an earlier review found held by nothing. Seventeen passed at first, and a test was added or made stricter for each. Row 474 is the one left. A session that lists a root names its key there, so an entry nothing names is refused by the check of the session's list before a voter looks at its name (read from code).
+
+Rows 524 to 565 came when a removal was made final for sessions too, only a voter was let cut what a voter confirmed, the list of allowed claims replaced the list of bad ones, a voter was made to count withdrawals that wait, and a grant of a whole root stopped at control types. 42 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Five of them were caught only by the random histories at first, and three by nothing. Seven tests were added for those eight, and one was made stricter.
 
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
@@ -1073,10 +1075,10 @@ Rows 435 to 523 came when an end was made final, a voter was made to judge each 
 | 446 | myko-sign-in | Talk: terms that end now | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
 | 447 | myko-sign-in | Talk: the longest terms | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
 | 448 | myko-sign-in | Talk: a sign-in for reading names its page | `a_sign_in_for_reading_is_good_for_its_own_page` (`tests/sessions.rs`) |
-| 449 | myko-sign-in | A claim in capitals names the person | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 450 | myko-sign-in | A claim under a web address names the person | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 451 | myko-sign-in | A mail address in any claim names the person | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
-| 452 | myko-sign-in | An audience is no mail address | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 449 | myko-sign-in | A claim in capitals is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 450 | myko-sign-in | A claim under a web address is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 451 | myko-sign-in | A mail address in an allowed claim is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 452 | myko-sign-in | A mail address in `sub` is allowed | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
 | 453 | myko-sign-in | The last moment of the keys in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
 | 454 | myko-node | The longest session in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
 | 455 | myko-node | The key of another session | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
@@ -1131,7 +1133,7 @@ Rows 435 to 523 came when an end was made final, a voter was made to judge each 
 | 504 | myko-node | A control change with a bad proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
 | 505 | myko-node | A control change with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
 | 506 | myko-node | A statement whose acceptance is set aside | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
-| 507 | myko-node | A removal whose acceptance is set aside | `a_removal_counts_only_while_the_acceptance_of_its_proof_does` (`tests/sessions.rs`) |
+| 507 | myko-node | A removal whose acceptance is set aside counts for nothing | `a_removal_cuts_though_the_acceptance_of_its_proof_lies_past_a_fork` (`tests/sessions.rs`) |
 | 508 | myko-node | Two lapses, and a header that could undo one | `a_write_lost_twice_waits_for_nobody_who_could_undo_one` (`tests/sessions.rs`) |
 | 509 | myko-node | A header that may be the acceptance | `a_header_from_a_voter_may_be_the_acceptance_a_proof_waits_for` (`tests/sessions.rs`) |
 | 510 | myko-node | Engine: who waits for an acceptance | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
@@ -1148,6 +1150,48 @@ Rows 435 to 523 came when an end was made final, a voter was made to judge each 
 | 521 | myko-node | Node: the clock is read when asked | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
 | 522 | myko-node | Node: a voter states an acceptance unasked | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
 | 523 | myko-node | Node: a session that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| 524 | myko-node | Everybody cuts what a voter confirmed | `a_voter_that_heard_of_the_end_confirms_nothing_past_it` (`tests/sessions.rs`) |
+| 525 | myko-node | A voter leaves confirmed work too | `a_fork_anywhere_in_the_voters_chain_brings_back_nothing` (`tests/removal_is_final.rs`) |
+| 526 | myko-node | Any receipt signer confirms | `a_receipt_signer_with_no_vote_confirms_nothing_against_an_end` (`tests/sessions.rs`) |
+| 527 | myko-node | For a lender that names no entry only voters finish work | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) |
+| 528 | myko-node | An end that an edge made by stating the session again counts as the voter's | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
+| 529 | myko-node | A receipt whose signer had not seen the restated session does not count | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
+| 530 | myko-node | Session: a removal must be in force | `an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it` (`tests/sessions.rs`) |
+| 531 | myko-node | Session: other statements of the terms are not asked | `an_edge_cuts_no_confirmed_work_with_keys_the_owner_withdrew` (`tests/sessions.rs`) |
+| 532 | myko-node | Session: login withdrawal ends nothing | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 533 | myko-node | Session: keys withdrawal ends nothing | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| 534 | myko-node | Session: page withdrawal ends nothing | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 535 | myko-node | Fork of the key ends nothing | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 536 | myko-node | Fork of the key cuts confirmed work | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 537 | myko-node | Any receipt confirms below a fork | `a_receipt_signer_with_no_vote_confirms_nothing_against_a_fork` (`tests/sessions.rs`) |
+| 538 | myko-node | Receipt names entries past an end | `a_voter_that_heard_of_the_end_confirms_nothing_past_it` (`tests/sessions.rs`) |
+| 539 | myko-node | A receipt names nothing new for a chain of a session's key | `a_receipt_signer_with_no_vote_confirms_nothing_against_an_end` (`tests/sessions.rs`) |
+| 540 | myko-node | Token: receivers keep all | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| 541 | myko-node | Token: receivers read it | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| 542 | myko-node | Token: node states anything | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| 543 | myko-node | Token: proofs are not looked at | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| 544 | myko-node | Token: through proofs are not looked at | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| 545 | myko-sign-in | Token: unknown claims pass | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| 546 | myko-node | A receipt names an entry held as a header past an end | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
+| 547 | myko-sign-in | Token: the head is not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 548 | myko-sign-in | Token: signature may be text | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 549 | myko-node | Token: duplicates answer as if fine | `a_node_keeps_the_header_alone_of_an_entry_that_carries_a_name` (`tests/sessions.rs`) |
+| 550 | myko-node | Withdrawal: a waiting withdrawal does not count for the proof | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| 551 | myko-node | Withdrawal: a waiting withdrawal does not count for the session | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| 552 | myko-node | Withdrawal: one that waits for a voter does not count | `a_voter_counts_a_withdrawal_that_still_waits` (`tests/sessions.rs`) |
+| 553 | myko-node | Withdrawal: waiting withdrawals block each other | `two_withdrawals_that_wait_do_not_stop_each_other` (`tests/sessions.rs`) |
+| 554 | myko-node | Withdrawal: a stranger counts | `a_withdrawal_by_a_stranger_stops_no_voter` (`tests/sessions.rs`) |
+| 555 | myko-node | Withdrawal: a withdrawal blocks itself | `a_withdrawal_is_not_listed_for_what_it_withdrew` (`tests/sessions.rs`) |
+| 556 | myko-node | Withdrawal: the list has sign-outs | `a_sign_out_puts_nothing_on_the_list` (`tests/sessions.rs`) |
+| 557 | myko-node | Withdrawal: the list leaves the session out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
+| 558 | myko-node | Withdrawal: the list leaves the proof out | `a_node_lists_what_was_accepted_on_a_sign_in_that_is_withdrawn` (`tests/sessions.rs`) |
+| 559 | myko-node | Withdrawal: the list has what was never accepted | `a_refused_statement_is_not_listed_though_a_voter_accepted_it` (`tests/sessions.rs`) |
+| 560 | myko-entry | Grant: a root grant reaches control types | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
+| 561 | myko-entry | Grant: a named control type is not reached | `a_grant_of_a_whole_root_reaches_no_control_type` (`tests/sessions.rs`) |
+| 562 | myko-node | A receipt names entries past an end that waits for the entry before it | `a_voter_confirms_nothing_past_an_end_it_holds_in_any_form` (`tests/sessions.rs`) |
+| 563 | myko-entry | Grant: reading is cut too | `a_grant_of_a_whole_root_reads_a_control_type_and_writes_none` (entry `src/statement_rules.rs`) |
+| 564 | myko-sign-in | Token: values are not looked at | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
+| 565 | myko-sign-in | Token: two claims of one name pass | `a_node_keeps_no_token_with_a_claim_that_is_not_listed` (`tests/sessions.rs`) |
 
 `tests/session_histories.rs` makes random histories of accounts at two providers, pages, keys, sessions, writes and statements with right and wrong proofs, grants, removals, receipts and forks. Sessions are stated again with the same or another login and keys. Voters and others accept proofs, before and after what they accept. Accounts pass on, owners name somebody else in a login, and lendings are said through one. Three nodes take each history in orders of their own, a fourth never sees some of the content, and a fifth is offline until the end. One history in ten also goes to a node on redb, whose storage fails now and then. Every answer is compared with `src/plain.rs`, which asks the test provider whether it issued a token and checks no signature of one. Each node is asked as a voter to accept proofs, by its own clock. Pages then talk to the nodes, and any message may be said again anywhere.
 
