@@ -1581,3 +1581,62 @@ fn an_ask_and_a_reply_read_back_as_they_were_written() -> Outcome {
     assert!(Ask::decode(&longer).is_err());
     Ok(())
 }
+
+/// The source is a node of the owner that never walked its own part to the
+/// end, so it can vouch for little. What it holds reaches the asker all the
+/// same, in replies of any size.
+#[test]
+fn a_source_that_is_not_whole_gives_all_it_has() -> Outcome {
+    for room in [1, 500, 4_096, 65_536] {
+        let (mut w, [a, relay, asker]) = World::trio()?;
+        let unwanted = w.mesh.write(a, w.project, "b", "title", b"unwanted")?;
+        let mut wanted = Vec::new();
+        for number in 0..60_u8 {
+            wanted.push(w.mesh.write(a, w.project, "a", "title", &[number])?);
+        }
+        // It was handed these one by one, and the first as a header alone.
+        w.mesh.deliver_header(relay, &unwanted)?;
+        for entry in &wanted {
+            w.mesh.deliver(relay, entry)?;
+        }
+        want(&mut w, asker, &[one("a")])?;
+        w.mesh.walk_in(relay, asker, w.project, room)?;
+        for (number, entry) in wanted.iter().enumerate() {
+            assert_eq!(
+                whole(&w, asker, entry)?,
+                Some(true),
+                "entry {number} at room {room}"
+            );
+        }
+        assert!(!gaps(&w, asker, &one("a"))?.is_empty());
+        w.mesh.walk_in(a, asker, w.project, room)?;
+        assert_eq!(gaps(&w, asker, &one("a"))?, []);
+    }
+    Ok(())
+}
+
+/// The second source has not seen the move that the first one gave. What it
+/// lacks takes nothing away from who asks it.
+#[test]
+fn a_source_that_is_behind_undoes_nothing() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    let root = w.project;
+    let part = Part::Under(at("x"));
+    w.mesh.write_seen(a, root, &put("x", "top")?)?;
+    let old = w.mesh.write_seen(a, root, &put("m", "y")?)?;
+    want(&mut w, b, &[Part::All])?;
+    walk(&mut w, a, b)?;
+    let moved = w.mesh.write_seen(a, root, &put("m", "x")?)?;
+    want(&mut w, asker, std::slice::from_ref(&part))?;
+    walk(&mut w, a, asker)?;
+    let all = w.mesh.node(a)?.list(root, &part).value;
+    assert_eq!(all.len(), 2);
+    walk(&mut w, b, asker)?;
+    for entry in [&old, &moved] {
+        assert_eq!(whole(&w, asker, entry)?, Some(true));
+    }
+    let shown = w.mesh.node(asker)?.list(root, &part);
+    assert_eq!(shown.value, all);
+    assert!(shown.is_complete());
+    Ok(())
+}
