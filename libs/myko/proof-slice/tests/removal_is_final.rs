@@ -432,6 +432,7 @@ struct Loan {
     lent: Who,
     voters: [Who; 3],
     borrower: PrincipalId,
+    founding: Entry,
     lending: Entry,
     accepted: Entry,
     write: Entry,
@@ -486,6 +487,7 @@ impl Loan {
             lent,
             voters,
             borrower,
+            founding,
             lending,
             accepted,
             write,
@@ -624,6 +626,57 @@ fn a_receipt_on_another_branch_finishes_no_withdrawn_work() -> Outcome {
     let all: Vec<&Entry> = std::iter::once(&unaware).chain(&covers).collect();
     assert_eq!(l.verdict_after(&all)?, cut);
     assert_eq!(stands(&l.w, l.reader, &unaware)?.verdict, Verdict::Accepted);
+    Ok(())
+}
+
+/// One signer's chain forks, and its receipt finishes nothing, though a
+/// majority covers it. The receipt of
+/// another voter covers the same write, and its chain has no fork before that
+/// receipt. It may have one after. The work stays finished in every order.
+#[test]
+fn another_voters_receipt_keeps_work_finished_beside_a_fork() -> Outcome {
+    for forks_later in [false, true] {
+        let l = Loan::new()?;
+        let [first, second, third] = l.voters;
+        let removal = after(&l.w, l.lender, &l.lending, &removal_of(&l.lending, &[])?)?;
+        let covers = |by: Who| receipt_of(&l.w, by, l.borrower, &[&l.write]);
+        let saw = receipt_of(&l.w, first, l.borrower, &[&removal])?;
+        let saw = after(&l.w, first, &l.accepted, &saw)?;
+        let unaware = after(&l.w, first, &l.accepted, &covers(first)?)?;
+        let sound = receipt_of(&l.w, second, l.borrower, &[&l.write, &unaware])?;
+        let sound = l.sign(second, &sound)?;
+        let other = l.sign(third, &receipt_of(&l.w, third, l.borrower, &[&unaware])?)?;
+        let mut later = Vec::new();
+        if forks_later {
+            let names = receipt_of(&l.w, second, l.borrower, &[&l.write, &removal])?;
+            later.push(after(&l.w, second, &sound, &names)?);
+            later.push(after(&l.w, second, &sound, &accepts(&l.lending))?);
+        }
+        let cut = removed(&l.lending, &removal);
+        let mut l = l;
+        for order in every_order(&[&removal, &saw, &unaware, &sound, &other]) {
+            l.reader = l.w.mesh.start("another reader")?;
+            l.w.join(l.reader)?;
+            let founding = l.founding.clone();
+            let (lending, accepted, write) =
+                (l.lending.clone(), l.accepted.clone(), l.write.clone());
+            l.verdict_after(&[&founding, &lending, &accepted, &write])?;
+            let mut held = Vec::new();
+            for entry in order {
+                held.push(entry.header().id());
+                let verdict = l.verdict_after(&[entry])?;
+                let has = |one: &Entry| held.contains(&one.header().id());
+                if has(&sound) {
+                    assert_eq!(verdict, Verdict::Accepted);
+                } else if has(&removal) && has(&saw) {
+                    assert_eq!(verdict, cut);
+                }
+            }
+            for entry in &later {
+                assert_eq!(l.verdict_after(&[entry])?, Verdict::Accepted);
+            }
+        }
+    }
     Ok(())
 }
 
