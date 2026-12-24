@@ -28,7 +28,7 @@ pub type Outcome<T = ()> = Result<T, Failure>;
 pub type Handle = Peering<RedbJournal, Keypair>;
 pub type TestNode = Node<Held<RedbJournal>, Keypair>;
 
-struct System;
+pub struct System;
 
 impl Clock for System {
     fn now(&self) -> WallTime {
@@ -45,8 +45,10 @@ impl Entropy for System {
 }
 
 pub fn scratch() -> Outcome<tempfile::TempDir> {
-    let base = std::env::var_os("MYKO_JOURNAL_SCRATCH")
-        .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
+    let base = std::env::var_os("MYKO_JOURNAL_SCRATCH").map_or_else(
+        || PathBuf::from(option_env!("CARGO_TARGET_TMPDIR").unwrap_or(".")),
+        PathBuf::from,
+    );
     std::fs::create_dir_all(&base)?;
     Ok(tempfile::Builder::new()
         .prefix("myko-iroh-")
