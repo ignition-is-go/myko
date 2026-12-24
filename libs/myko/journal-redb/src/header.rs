@@ -254,4 +254,21 @@ mod tests {
             assert!(Header::parse(&other).is_err(), "byte {at} as {value}");
         }
     }
+
+    /// A file that ends inside the first two pages is refused before its
+    /// header is read. redb never makes one that short.
+    #[test]
+    fn a_header_that_is_too_short_is_refused() {
+        let bytes = Bytes::default();
+        put(&open(&bytes), 1).unwrap_or_else(|error| panic!("{error}"));
+        for len in [0, 9, LENGTH - 1, LENGTH, 4096, 8191] {
+            let short = Bytes(Arc::new(Mutex::new(bytes.with(|b| b[..len].to_vec()))));
+            assert!(
+                matches!(Header::read(&short), Err(OpenError::UnknownHeader(_))),
+                "{len} bytes"
+            );
+        }
+        let least = Bytes(Arc::new(Mutex::new(bytes.with(|b| b[..8192].to_vec()))));
+        assert!(Header::read(&least).is_ok());
+    }
 }

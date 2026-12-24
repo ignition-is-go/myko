@@ -114,8 +114,10 @@ pub enum OpenError {
     /// cannot tell which of its commits is the newer.
     #[error("the file's header is not one this build knows, and was not changed: {0}")]
     UnknownHeader(&'static str),
-    /// The disk failed while the journal was made durable. Nothing in it is
-    /// lost by this, and a later open tries again.
+    /// The disk failed while the journal was made durable. A later open tries
+    /// again, and finds every commit that was reported. A commit that returned
+    /// an error, or was cut off, can be found by one open and gone at the next
+    /// until an open succeeds.
     #[error("the disk failed before the journal was durable, so it was not opened: {0}")]
     NotDurable(String),
     #[error("{CACHE_ENV} is not a number of bytes")]
@@ -349,15 +351,20 @@ impl RedbJournal {
             Header::read(backend.as_ref())?.flags_of_a_newer_spare()
         };
         if let Some(flags) = newer {
+            // A process killed inside a commit, or stopped by a flush that
+            // failed, leaves pages that only the kernel holds. If the bit
+            // reached the disk before them, a power loss would leave it
+            // naming a commit with pages missing. After a failed flush the
+            // kernel counts those pages as written, and the next flush skips
+            // them, so all of them are written again. That comes before the
+            // check, so the check reads what the disk was given.
+            write_again(backend.as_ref())
+                .and_then(|()| backend.sync_data())
+                .map_err(|error| OpenError::NotDurable(error.to_string()))?;
             match inspect(&backend, options, Some(flags)) {
                 Ok(Found::Journal) => {
-                    // A process killed inside a commit leaves pages that only
-                    // the kernel holds, and the check above read them from
-                    // there. If the bit reached the disk before them, a power
-                    // loss would leave it naming a commit with pages missing.
                     backend
-                        .sync_data()
-                        .and_then(|()| backend.write(FLAGS_AT, &[flags]))
+                        .write(FLAGS_AT, &[flags])
                         .and_then(|()| backend.sync_data())
                         .map_err(|error| OpenError::NotDurable(error.to_string()))?;
                     found = Found::Journal;
@@ -545,6 +552,22 @@ fn inspect<B: StorageBackend>(
 fn read_ahead(mut file: &File) -> std::io::Result<()> {
     let mut buffer = vec![0; 1 << 20];
     while file.read(&mut buffer)? > 0 {}
+    Ok(())
+}
+
+/// Writes the storage over itself, byte for byte.
+fn write_again(backend: &impl StorageBackend) -> std::io::Result<()> {
+    let len = backend.len()?;
+    let mut buffer = vec![0; 1 << 20];
+    let mut at = 0;
+    while at < len {
+        let left = usize::try_from(len.saturating_sub(at)).unwrap_or(usize::MAX);
+        let take = left.min(buffer.len());
+        let part = buffer.get_mut(..take).unwrap_or_default();
+        backend.read(at, part)?;
+        backend.write(at, part)?;
+        at = at.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+    }
     Ok(())
 }
 

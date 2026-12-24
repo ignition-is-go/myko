@@ -276,8 +276,15 @@ struct Tally {
     failures: Vec<String>,
 }
 
-/// Runs `wanted` double crashes. With `skip_flush`, a flush that `open` makes
-/// before it writes anything does nothing, which is `open` without it.
+/// Where `open` wrote the bit that takes the newer commit, if it did.
+fn took_newer(steps: &[Step]) -> Option<usize> {
+    steps
+        .iter()
+        .position(|step| matches!(step, Step::Write(9, data) if data.len() == 1))
+}
+
+/// Runs `wanted` double crashes. With `skip_flush`, the flush that `open`
+/// makes before it writes the bit does nothing, which is `open` without it.
 fn crash_twice(run: &Run, wanted: usize, seed: u64, skip_flush: bool) -> Tally {
     let mut rng = Rng(seed);
     let mut tally = Tally::default();
@@ -294,12 +301,11 @@ fn crash_twice(run: &Run, wanted: usize, seed: u64, skip_flush: bool) -> Tally {
             .map_or(0, Sequence::get);
         let mut steps = std::mem::take(&mut *disk.steps());
         drop(journal);
-        let flushed_first = matches!(steps.first(), Some(Step::Flush));
+        let bit = took_newer(&steps);
         if skip_flush {
-            if !flushed_first {
-                continue;
-            }
-            steps.remove(0);
+            let Some(bit) = bit else { continue };
+            let skipped = steps.remove(bit - 1);
+            assert!(matches!(skipped, Step::Flush), "no flush before the bit");
         }
         let mut platter = killed.platter.clone();
         for done in 0..=steps.len() {
@@ -311,7 +317,7 @@ fn crash_twice(run: &Run, wanted: usize, seed: u64, skip_flush: bool) -> Tally {
             for _ in 0..4 {
                 let bytes = platter.after_power_loss(&mut rng);
                 tally.crashes += 1;
-                tally.on_newer += usize::from(flushed_first);
+                tally.on_newer += usize::from(bit.is_some());
                 if let Err(why) = check(run, killed, least, bytes) {
                     tally.failures.push(format!(
                         "killed at step {at} of {}, power lost after step {done} of {} of the \
@@ -412,9 +418,12 @@ fn an_open_that_cannot_flush_refuses_and_leaves_the_bit() {
         let bytes = killed.platter.after_kill();
         let disk = Noted::of(bytes.clone());
         drop(opened(disk.clone()));
-        if !matches!(disk.steps().first(), Some(Step::Flush)) {
+        let steps = disk.steps().clone();
+        let Some(bit) = took_newer(&steps) else {
             continue;
-        }
+        };
+        // The bit is on the disk before anything relies on it.
+        assert!(matches!(steps.get(bit + 1), Some(Step::Flush)));
         tried += 1;
         for flushes in 0.. {
             let now = common::Memory::of(bytes.clone());

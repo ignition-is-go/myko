@@ -8,7 +8,8 @@
 #![allow(
     clippy::panic,
     clippy::panic_in_result_fn,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
 )]
 
 mod common;
@@ -198,6 +199,24 @@ fn open_cost() {
             "{} bytes, {entries} entries, {}: open {seconds:.3} s",
             size(),
             if cold { "cold" } else { "warm" }
+        );
+        drop(journal);
+    }
+    for _ in 0..3 {
+        // As a kill inside a commit leaves it: the file names the older one.
+        let mut bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{error}"));
+        bytes[9] ^= 1;
+        std::fs::write(&path, bytes).unwrap_or_else(|error| panic!("{error}"));
+        std::fs::File::open(&path)
+            .and_then(|file| file.sync_all())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let started = Instant::now();
+        let journal =
+            RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| panic!("{error}"));
+        let seconds = started.elapsed().as_secs_f64();
+        println!(
+            "{} bytes, taking the newer commit: open {seconds:.3} s",
+            size()
         );
         drop(journal);
     }

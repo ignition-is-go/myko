@@ -52,10 +52,19 @@ repair. A batch is in the file whole when `commit` returns, or none of it is.
   one and then flips one bit to switch to it. No checksum covers that bit. If
   the file names the older commit and the newer one is whole, `open` takes the
   newer. After a kill between the two writes this keeps a whole commit that was
-  not reported. After damage to the bit it keeps one that was. `open` flushes
-  that commit before it writes the bit, and flushes the bit before the journal
-  is used. If a flush fails it refuses with `OpenError::NotDurable`, and when
-  the first one fails the bit is not touched.
+  not reported. After damage to the bit it keeps one that was. `open` writes
+  the whole file over itself and flushes it before it checks that commit and
+  writes the bit, and flushes the bit before the journal is used. If a flush
+  fails it refuses with `OpenError::NotDurable`, and when the first one fails
+  the bit is not touched. An open that finds no newer commit writes nothing
+  again.
+- **A flush that failed once.** After a failed flush Linux can count the lost
+  pages as written, so a later flush reports success without them, and they are
+  gone once the cache is (inferred, not tested on a real disk). `open` can find
+  the commit of that flush whole in the cache. Because it writes the file again
+  first, a commit it takes is on the disk. `lost_flush` simulates such a
+  kernel. In 245 runs 70 took the commit and none lost it. Without the second
+  writing, 35 of the 245 went wrong (measured).
 - **A power loss in the open that follows a kill.** `power` simulates a disk
   that keeps what was flushed and any part of the rest, in any order. It stops
   a process at every step of its commits, then cuts the power at every step of
@@ -118,6 +127,10 @@ file was dropped from the kernel's cache first:
 | 1.26 GB | 700,008 | 2.2 to 2.4 s | 1.3 to 1.4 s |
 | 2.28 GB | 836,008 | 3.0 to 3.1 s | 1.9 to 2.2 s |
 
+An open that takes the newer of two commits checks twice and writes the file
+again. With the 1.26 GB file warm that took 2.4 s, and a plain open 1.2 s
+(measured).
+
 `open_cost` in `tests/write_rate.rs` repeats the measurement.
 
 `open` first reads the file once in order. Without that, the check reads cold
@@ -163,10 +176,6 @@ half hit a file as a killed process leaves it. `flips` runs a sample of them.
   Damage that also clears redb's two-phase flag, or that hits both the flag
   that picks the commit and the newer commit itself, can open the older commit
   (read from redb 4.6.0 source).
-- **A flush that failed once.** After a failed flush Linux can count the lost
-  pages as written, so a later flush reports success without them (inferred,
-  not tested). `open` can then take a commit whose pages the disk never got. A
-  power loss after that leaves a file that is refused as damaged.
 - **A disk that lies about flush.** A disk or virtual disk that acknowledges a
   flush it did not make can lose committed data on power loss. The tests kill
   real processes, and cut the power of a simulated disk only.
