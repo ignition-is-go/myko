@@ -120,22 +120,45 @@ fn more_writes_than_one_group_wait_out_an_outage() {
     persister.persist(note("first")).unwrap();
     store.flush().unwrap_err();
     let mut ids = vec!["first".to_owned()];
-    for number in 0..2100 {
+    for number in 0..2600 {
         let id = format!("n{number}");
         persister.persist(note(&id)).unwrap();
         ids.push(id);
     }
     let health = persister.health();
     assert!(health.consecutive_errors.load(Ordering::SeqCst) > 0);
-    assert_eq!(health.queued.load(Ordering::SeqCst), 2101);
+    assert_eq!(health.queued.load(Ordering::SeqCst), 2601);
     control.set(|disk| disk.fail = false);
     let commits = store.status().unwrap().commits;
     // Long enough for an unoptimized build to sign them all.
     while store.flush().is_err() {}
     assert_eq!(control.ids(), ids);
-    assert_eq!(store.status().unwrap().commits, commits + 4);
+    assert_eq!(store.status().unwrap().commits, commits + 3);
     assert_eq!(health.queued.load(Ordering::SeqCst), 0);
     assert_eq!(health.consecutive_errors.load(Ordering::SeqCst), 0);
+    close(store, &path);
+}
+
+/// A backlog is stored step by step, so a commit does not wait for its end.
+#[test]
+fn a_backlog_reaches_the_disk_in_groups() {
+    let (store, control, path) = open("backlog", StoreOptions::default());
+    let _release = Release(Arc::clone(&control));
+    let founding = control.committed();
+    let persister = store.persister();
+    control.set(|disk| disk.hold = true);
+    persister.persist(note("first")).unwrap();
+    control.until_holds(1);
+    for number in 0..2600 {
+        persister.persist(note(&format!("n{number}"))).unwrap();
+    }
+    control.set(|disk| disk.passes = 2);
+    control.until_holds(2);
+    assert_eq!(control.committed(), founding + 1 + 2048);
+    assert_eq!(persister.health().queued.load(Ordering::SeqCst), 552);
+    control.set(|disk| disk.hold = false);
+    while store.flush().is_err() {}
+    assert_eq!(control.committed(), founding + 2601);
     close(store, &path);
 }
 

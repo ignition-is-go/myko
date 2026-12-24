@@ -576,7 +576,8 @@ impl NodeStore {
     ///
     /// Returns an error if the last commit failed or the wait passed its
     /// limit, with the number of writes that are not on the disk, or if a
-    /// write since the last flush was refused. A refusal that a flush already returned is not repeated.
+    /// write since the last flush was refused. A refusal that a flush already
+    /// returned is not repeated.
     pub fn close(&self) -> Result<(), String> {
         let mut life = self.life.lock().unwrap_or_else(PoisonError::into_inner);
         let worker = match std::mem::replace(&mut *life, Life::Closed(Err(CLOSED.to_owned()))) {
@@ -971,22 +972,17 @@ struct Worker<J> {
     committing: Duration,
 }
 
-/// Entries in one commit while the store catches up after a failure. Each
-/// write looks through the entries that wait, so an outage's worth of them in
-/// one group would cost their number squared.
-const CATCH_UP_GROUP: usize = 1024;
+/// The most entries one commit holds. A backlog reaches the disk in steps, so
+/// a close that runs out of time has stored what it could. Each write also
+/// looks through the entries that wait, which this bounds.
+const GROUP: usize = 2048;
 
 /// Why one write failed.
 enum Fault {
     /// This write cannot be an entry. Others can.
     Refused(String),
     /// The journal failed, so no write can be one until it works again.
-    Journal {
-        error: String,
-        /// The entry was made before the journal failed. It waits for the
-        /// disk like any other, and the write is done.
-        landed: bool,
-    },
+    Journal(String),
 }
 
 impl From<String> for Fault {
@@ -1138,18 +1134,15 @@ impl<J: Journal> Worker<J> {
                 authority: Authority::Relaxed,
             },
         );
-        // The node checks its journal once more after it hands the entry
-        // over, so a write that failed there has its entry all the same.
-        let landed = self.node.journal().waiting() > waiting;
-        if landed {
+        // The node reads its journal once more after it hands the entry over,
+        // so a write that failed there has its entry all the same. The state
+        // holds it too, so the write changes nothing when it is built again.
+        if self.node.journal().waiting() > waiting {
             self.head = self.node.journal().newest();
             self.entries = self.entries.saturating_add(1);
         }
         written.map(drop).map_err(|error| match error {
-            WriteError::Journal(error) => Fault::Journal {
-                error: error.to_string(),
-                landed,
-            },
+            WriteError::Journal(error) => Fault::Journal(error.to_string()),
             error => Fault::Refused(format!("{ty} {id}: {error}")),
         })
     }
@@ -1161,6 +1154,9 @@ impl<J: Journal> Worker<J> {
             self.held.push_back(event);
         } else if let Err(error) = self.build(event) {
             self.stall(error);
+        } else if self.node.journal().waiting() >= GROUP {
+            // A failure is recorded, and the entries keep waiting.
+            drop(self.settle());
         }
     }
 
@@ -1169,13 +1165,11 @@ impl<J: Journal> Worker<J> {
     ///
     /// # Errors
     ///
-    /// Returns the journal's error. A write that made no entry is then the
-    /// first one held.
+    /// Returns the journal's error. The write is then the first one held.
     fn build(&mut self, event: MEvent) -> Answer {
         let started = Instant::now();
         let outcome = self.write(&event);
         self.writing = self.writing.saturating_add(started.elapsed());
-        let mut answer = Ok(());
         match outcome {
             Ok(()) => self.uncommitted = self.uncommitted.saturating_add(1),
             Err(Fault::Refused(error)) => {
@@ -1184,23 +1178,13 @@ impl<J: Journal> Worker<J> {
                 let (first, count) = self.refused.take().unwrap_or((error, 0));
                 self.refused = Some((first, count.saturating_add(1)));
             }
-            Err(Fault::Journal {
-                error,
-                landed: false,
-            }) => {
+            Err(Fault::Journal(error)) => {
                 self.held.push_front(event);
                 return Err(error);
             }
-            Err(Fault::Journal {
-                error,
-                landed: true,
-            }) => {
-                self.uncommitted = self.uncommitted.saturating_add(1);
-                answer = Err(error);
-            }
         }
         self.taken = self.taken.saturating_add(1);
-        answer
+        Ok(())
     }
 
     /// Records that the journal failed, and sets the time of the next try.
@@ -1244,7 +1228,7 @@ impl<J: Journal> Worker<J> {
             self.commit()?;
             while let Some(event) = self.held.pop_front() {
                 self.build(event)?;
-                if self.node.journal().waiting() >= CATCH_UP_GROUP {
+                if self.node.journal().waiting() >= GROUP {
                     self.commit()?;
                 }
             }

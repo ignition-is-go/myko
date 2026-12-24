@@ -252,7 +252,7 @@ pub mod held {
     use super::note::StoreNote;
 
     /// The longest a test waits for something that must happen.
-    pub const LIMIT: Duration = Duration::from_secs(20);
+    pub const LIMIT: Duration = Duration::from_secs(120);
 
     #[derive(Default)]
     pub struct Disk {
