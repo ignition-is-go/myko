@@ -349,7 +349,6 @@ fn a_power_loss_in_the_open_after_a_kill_loses_nothing() {
         tally.on_newer,
         tally.failures.len()
     );
-    assert!(tally.on_newer > 0, "no open took the newer commit");
     assert!(
         tally.failures.is_empty(),
         "{} of {} failed, the first: {}",
@@ -357,6 +356,7 @@ fn a_power_loss_in_the_open_after_a_kill_loses_nothing() {
         tally.crashes,
         tally.failures[0]
     );
+    assert!(tally.on_newer > 0, "no open took the newer commit");
 
     // The same crashes find the fault when the flush before the bit is gone.
     let without = crash_twice(&run, wanted, seed, true);
