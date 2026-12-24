@@ -167,7 +167,8 @@ fn child() {
                 .execute(context)
                 .is_ok_and(|undone| undone.is_some())
         } else {
-            let rank = i64::try_from(step).unwrap();
+            // A value that its writer repeats would leave no transaction.
+            let rank = i64::try_from(life * 1_000_000 + step).unwrap();
             let rows: Vec<_> = (0..=step % 3)
                 .map(|row| note(&format!("r{}", (step + row) % 7), "t", rank))
                 .collect();
