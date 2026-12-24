@@ -25,4 +25,16 @@ pub trait DurableStore: Send + Sync + 'static {
     /// Returns an error when the rows cannot be read, or were handed over
     /// before.
     fn load(&self, load: &mut LogLoad) -> Result<(), String>;
+
+    /// Makes every write the persister accepted durable, and takes no more.
+    /// The server calls it once it stops serving. The store bounds its own
+    /// wait. The default does nothing, for a store whose writes are durable
+    /// when `persist` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns how many accepted writes are not durable, and why.
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
 }

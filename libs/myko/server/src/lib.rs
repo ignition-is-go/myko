@@ -263,6 +263,10 @@ impl MykoServerBuilder {
     /// [`with_host_id`](Self::with_host_id). A server given any of them as
     /// well refuses to load. Per-type persister overrides still apply.
     ///
+    /// The server closes the store when it stops serving; see
+    /// [`MykoServer::run`]. The builder's caller has nothing to do for it but
+    /// let `run` end, or drop it, before the process exits.
+    ///
     /// Not on a store yet, each refused or absent by name: the saga cursor
     /// ([`with_saga_cursor`](Self::with_saga_cursor) is refused at startup),
     /// and history, undo and replay, which answer that no provider is
@@ -511,6 +515,74 @@ pub struct MykoServer {
     saga_progress: Arc<saga_progress::SagaProgress>,
     /// The store the server starts from, when it has one.
     store: Option<StoreStart>,
+}
+
+/// Closes the server's store once the server stops serving, however it stops:
+/// a stop signal, an error, or a caller that drops the serving future.
+struct StoreStop(Option<Arc<dyn DurableStore>>);
+
+impl StoreStop {
+    fn close(&mut self) -> Result<(), String> {
+        let Some(store) = self.0.take() else {
+            return Ok(());
+        };
+        let closed = store.close();
+        match &closed {
+            Ok(()) => tracing::info!("the store is closed and holds every accepted write"),
+            Err(error) => {
+                tracing::error!(%error, "the server stopped, and its store did not close cleanly");
+            }
+        }
+        closed
+    }
+}
+
+impl Drop for StoreStop {
+    fn drop(&mut self) {
+        // Logged where it failed. There is nobody to return it to.
+        drop(self.close());
+    }
+}
+
+/// The signals that ask the process to stop.
+struct StopSignal {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignal {
+    /// Takes the signals over. The process no longer ends by itself on one.
+    #[cfg(unix)]
+    fn take() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn take() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(unix)]
+    async fn asked(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn asked(&mut self) {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 struct StoreStart {
@@ -1063,9 +1135,21 @@ impl MykoServer {
     }
 
     /// Run the server with full initialization.
+    ///
+    /// Without a store this returns only on an error. A server built with
+    /// [`with_store`](MykoServerBuilder::with_store) also stops on SIGTERM or
+    /// SIGINT (Ctrl-C elsewhere than on Unix): it closes the store, so every
+    /// write a client was answered Ok for is durable, and returns. The caller
+    /// then lets the process end. The store is closed as well when serving
+    /// ends on an error or the caller drops this future. Commands that arrive
+    /// after the close began are answered with an error. Events a client sent
+    /// into a buffered type's ingest window are never answered, and those
+    /// still in the window are not stored.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the server cannot initialize or accept connections.
+    /// Returns an error when the server cannot initialize or accept
+    /// connections, or when its store did not close cleanly.
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use tokio::net::TcpListener;
 
@@ -1295,12 +1379,31 @@ impl MykoServer {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let ready = self.ready.clone();
         let sweep_ctx = self.ctx();
+        // A server with no store leaves the signals as they are: the process
+        // ends on one at once.
+        let mut store = StoreStop(self.store.as_ref().map(|start| start.store.clone()));
+        let mut signal = self
+            .store
+            .as_ref()
+            .map(|_| StopSignal::take())
+            .transpose()?;
         // Bound tombstone retention even while the listener is otherwise idle.
         let mut cache_sweep = tokio::time::interval(CACHE_SWEEP_INTERVAL);
         cache_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let accepted = tokio::select! {
+                () = async {
+                    match &mut signal {
+                        Some(signal) => signal.asked().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::info!("asked to stop; closing the store");
+                    // Off this thread, so connections still get their answers.
+                    tokio::task::spawn_blocking(move || store.close()).await??;
+                    return Ok(());
+                }
                 accepted = listener.accept() => Some(accepted),
                 _ = cache_sweep.tick() => {
                     sweep_ctx.sweep_dead_cache_entries();
