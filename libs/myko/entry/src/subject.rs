@@ -2,7 +2,10 @@
 
 use std::{fmt, sync::Arc};
 
-use crate::bytes::{Malformed, Reader, Writer};
+use crate::{
+    bytes::{Malformed, Reader, Writer},
+    level::CONTROL,
+};
 
 /// A type's full name: the package that defines it, the type, and that
 /// package's major version.
@@ -21,6 +24,15 @@ impl TypeName {
             name: name.into(),
             major,
         }
+    }
+
+    /// Whether both name one type, whatever major each names it at. No level
+    /// governs a control type, so each of its forms is a type of its own.
+    #[must_use]
+    pub fn is_same_type(&self, other: &Self) -> bool {
+        self.package == other.package
+            && self.name == other.name
+            && (self.major == other.major || &*self.package != CONTROL)
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
@@ -50,6 +62,10 @@ pub struct EntityRef {
 }
 
 impl EntityRef {
+    fn is_same_entity(&self, other: &Self) -> bool {
+        self.id == other.id && self.ty.is_same_type(&other.ty)
+    }
+
     fn write(&self, writer: &mut Writer) {
         self.ty.write(writer);
         writer.text(&self.id);
@@ -72,6 +88,19 @@ pub enum Subject {
 }
 
 impl Subject {
+    /// Whether both name one entity or one edge, whatever major each names
+    /// the types of an edge's ends at.
+    #[must_use]
+    pub fn is_same_subject(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Entity(one), Self::Entity(two)) => one == two,
+            (Self::Edge { from, to }, Self::Edge { from: one, to: two }) => {
+                from.is_same_entity(one) && to.is_same_entity(two)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn write(&self, writer: &mut Writer) {
         match self {
             Self::Entity(id) => {

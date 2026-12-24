@@ -1,12 +1,11 @@
-use myko_entry::{Content, ListVersion, Receipt, RecordVersion, Root, TypeName, WallTime};
+use myko_entry::{Content, ListVersion, Opened, Receipt, RecordVersion, Root, TypeName, WallTime};
 use myko_journal::Shelf;
-use myko_node::{Draft, Refusal, Verdict};
+use myko_node::{Draft, Lapse, Refusal, Verdict};
 use myko_proof_slice::{EVERY_ROLE, EdgeAttempt, Outcome, World, head_of, note, relaxed};
 
 /// An owner names a borrower who did not accept. The node cannot act for that
 /// borrower
 #[test]
-#[ignore = "needs statements: the two halves of lending a node"]
 fn unwilling_borrower() -> Outcome {
     let (mut w, [lent, other]) = World::pair()?;
     let borrower_node = w.mesh.start("borrower")?;
@@ -78,7 +77,7 @@ const PROOF_ATTEMPTS: [EdgeAttempt; 5] = [
 /// under its own key with no proof, and is refused when it goes beyond that
 /// grant
 #[test]
-#[ignore = "needs sessions: fresh proofs made on a designated node's page; then statements: a standing grant"]
+#[ignore = "needs sessions: fresh proofs made on a designated node's page"]
 fn hostile_edge() -> Outcome {
     let (mut w, deciders) = World::trio()?;
     let [page, ..] = deciders;
@@ -252,7 +251,6 @@ fn edge_session_beyond_its_rights() -> Outcome {
 /// afterward reaches the same two answers. An early receipt signed by a node
 /// the owner did not designate changes nothing
 #[test]
-#[ignore = "needs statements: an acts-for statement, and its expiry judged by receipts"]
 fn late_write() -> Outcome {
     let (mut w, [granter, signer, receiver]) = World::trio()?;
     let guest = w.mesh.start("guest")?;
@@ -290,6 +288,9 @@ fn late_write() -> Outcome {
         &relaxed("note", "title", b"late")?,
         WallTime(900),
     )?;
+    let expired = Lapse::Expired {
+        statement: statement.header().id(),
+    };
     let false_receipt = w.mesh.forge_content(
         stranger,
         w.project,
@@ -305,6 +306,21 @@ fn late_write() -> Outcome {
         ),
     )?;
 
+    // The signer holds the late entry for the owner, and its next receipt
+    // names it. That receipt is trusted and covers `late`, and it was signed
+    // after the expiry. So the date of a receipt decides, not its being
+    // there.
+    assert_eq!(w.mesh.deliver(signer, &late)?, Verdict::NotInForce(expired));
+    let after_expiry = w.mesh.receipt(signer, w.project)?;
+    let named_late = match after_expiry.open()? {
+        Opened::Content(Content::Receipt(receipt)) => receipt.heads().contains(&head_of(&late)?),
+        _ => false,
+    };
+    assert!(
+        named_late,
+        "the later receipt does not cover the late entry"
+    );
+
     let long_afterward = w.mesh.start("long afterward")?;
     w.join(long_afterward)?;
     w.mesh.advance(1_000_000_000);
@@ -316,9 +332,11 @@ fn late_write() -> Outcome {
             &receipt,
             &false_receipt,
             &late,
+            &after_expiry,
         ] {
             w.mesh.deliver(node, entry)?;
         }
+        assert_eq!(w.mesh.shelf(node, &after_expiry)?, Some(Shelf::Accepted));
         // Both entries at or before the receipt's head stand, not the head
         // alone.
         assert_eq!(w.mesh.shelf(node, &earlier)?, Some(Shelf::Accepted));

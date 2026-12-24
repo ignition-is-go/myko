@@ -17,6 +17,9 @@ mod key;
 mod level;
 #[cfg(test)]
 mod rules;
+mod statement;
+#[cfg(test)]
+mod statement_rules;
 mod strict;
 mod subject;
 
@@ -36,6 +39,10 @@ pub use header::{
 pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
+pub use statement::{
+    Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
+    Span, Statement,
+};
 pub use strict::{
     Ballot, Cast, Decision, InvalidList, ListChange, ListChangeRefused, ListProposal, ListVersion,
     MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote, is_majority,

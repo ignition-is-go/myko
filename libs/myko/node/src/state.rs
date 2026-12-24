@@ -45,7 +45,10 @@ use myko_entry::{
 };
 use myko_journal::{Record, Shelf};
 
-use crate::level::{At, Rewrite};
+use crate::{
+    level::{At, Rewrite},
+    standing::Standing,
+};
 
 /// What a node shows for one field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,15 +245,21 @@ impl Contribution {
 pub struct State {
     subjects: BTreeMap<SubjectKey, SubjectState>,
     by_entry: BTreeMap<EntryId, Contribution>,
+    /// The major of each permitted change that this node holds with its
+    /// content and that does not stand. It takes no part in what is shown. A migration
+    /// reads it, to tell a source that was set aside from one not held.
+    set_aside: BTreeMap<EntryId, u32>,
 }
 
 impl State {
     /// Takes `record` into the state when it is an accepted change with its
     /// content, and takes it out otherwise. Running it twice changes nothing.
-    pub fn index(&mut self, root: Root, record: &Record) {
+    pub fn index(&mut self, root: Root, record: &Record, standing: &Standing) {
         let id = record.header().id();
         self.forget(&id);
-        if record.shelf != Shelf::Accepted {
+        // NOTE(ts): a refused change is held as its header would be, so it
+        // is no source that was set aside.
+        if !standing.is_permitted() {
             return;
         }
         let Delivery::Full(entry) = record.delivery() else {
@@ -259,8 +268,12 @@ impl State {
         let Ok(Opened::Content(Content::Change(change))) = entry.open() else {
             return;
         };
-        let key = SubjectKey::new(root, &change.ty, &change.subject);
         let major = change.ty.major;
+        if standing.shelf() == Shelf::Held {
+            self.set_aside.insert(id, major);
+            return;
+        }
+        let key = SubjectKey::new(root, &change.ty, &change.subject);
         let migrated = change.migration(&root).is_some();
         let state = self.subjects.entry(key.clone()).or_default();
         let mut contribution = Contribution {
@@ -317,6 +330,7 @@ impl State {
     }
 
     fn forget(&mut self, id: &EntryId) {
+        self.set_aside.remove(id);
         let Some(contribution) = self.by_entry.remove(id) else {
             return;
         };
@@ -575,7 +589,9 @@ impl State {
                 is_known |= self
                     .by_entry
                     .get(&named)
-                    .is_some_and(|named| named.major <= at.level);
+                    .map(|named| named.major)
+                    .or_else(|| self.set_aside.get(&named).copied())
+                    .is_some_and(|major| major <= at.level);
             }
             // NOTE(ts): a value whose source this node holds as a header
             // alone, or not at all, may still be current. It is left alone.
@@ -592,6 +608,19 @@ impl State {
         // A second migrated value of one entry is equal to the first.
         if left.is_empty() && !outdated.is_empty() {
             left.extend(sources.first());
+        }
+        // NOTE(ts): the source was set aside and nothing it replaced came back.
+        // The migrated value of it is taken back too.
+        if sources.is_empty() && !outdated.is_empty() {
+            return vec![Rewrite {
+                ty: TypeName {
+                    major: at.level,
+                    ..key.ty.clone()
+                },
+                field: field.into(),
+                value: None,
+                names: outdated,
+            }];
         }
         left.into_iter()
             .map(|source| {

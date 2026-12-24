@@ -1,10 +1,9 @@
 //! What a node answers when it is handed an entry.
 
 use myko_entry::{
-    ChainHead, ChainId, ListChangeRefused, MajorityRefused, Malformed, PublicKey, Root, RuleSet,
-    Sequence, Unsound,
+    ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, NodeId,
+    PrincipalId, PublicKey, Root, RuleSet, Sequence, Unsound,
 };
-use myko_journal::Shelf;
 
 /// A part of the model this build does not have. Each is one unit of work.
 ///
@@ -12,8 +11,6 @@ use myko_journal::Shelf;
 /// place that still waited for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Missing {
-    #[error("statements: node key, acts-for, grant and removal, and their expiry by receipt")]
-    Statements,
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
     #[error("strict commit: gathering votes between nodes, and one line of versions per record")]
@@ -52,10 +49,40 @@ pub enum Awaiting {
     Rules(RuleSet),
     /// A build that reads this kind of content.
     Reader(String),
+    /// The statement the entry names, held with its content and accepted.
+    Statement(EntryId),
+    /// A grant, under the root, that covers a change this node was asked to
+    /// write for this principal. An entry names its grant, so this is never
+    /// said of one.
+    Grant(PrincipalId),
+    /// Something accepted that names the entry's signer, whose first key
+    /// gives this node id: the owner's list, or a statement under the root.
+    Naming(NodeId),
 }
 
-/// Two entries with one number in one chain. It freezes the key. It says
-/// nothing about why.
+/// Why the statement an entry rests on did not allow it at its point in its
+/// chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lapse {
+    /// The statement ended, and no trusted receipt dated inside its span
+    /// covers the entry.
+    Expired { statement: EntryId },
+    /// The statement has not started by this node's clock, and no trusted
+    /// receipt dated inside its span covers the entry.
+    NotYet { statement: EntryId },
+    /// The statement sits at or past a fork of its own chain, and receipts
+    /// from a majority of the owner's voters do not cover it.
+    SetAside { statement: EntryId },
+    /// The statement was removed, and the entry is not the entry the removal
+    /// names for its chain nor one that entry links back to. A receipt plays
+    /// no part.
+    Removed {
+        statement: EntryId,
+        removal: EntryId,
+    },
+}
+
+/// Two entries with one number in one chain. It says nothing about why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Fork {
     pub key: PublicKey,
@@ -63,7 +90,12 @@ pub struct Fork {
     pub number: Sequence,
 }
 
-/// Why an entry is not kept at all.
+/// Why an entry is refused.
+///
+/// A node keeps no entry that it cannot place: one that is malformed or
+/// unsound, one of an unknown chain, one with a broken link. An entry whose
+/// content is refused keeps its place in its chain, as its header would, and
+/// shows nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("malformed: {0}")]
@@ -91,6 +123,18 @@ pub enum Refusal {
     StaleGeneration,
     #[error("the writer acts beyond the grant it names")]
     OutsideGrant,
+    #[error(
+        "the entry it names is not a statement of the kind this entry rests on, under this root"
+    )]
+    NotAStatement,
+    #[error("the statement names another node or another principal")]
+    NotTheStatedActor,
+    #[error("the signer is not a designated node of the principal the statement speaks for")]
+    NotTheirStatement,
+    #[error("the node lent is not a designated node of the lender")]
+    NotTheirNode,
+    #[error("the statement does not sit under a root of the principal it names")]
+    Misplaced,
     /// The change needs a fresh proof made on a designated node's page, bound
     /// to this change, and carries none that is.
     #[error("no fresh proof made on a designated node's page names the change")]
@@ -99,7 +143,10 @@ pub enum Refusal {
     OutsideSessionRights,
     #[error("the entry claims a session it was not signed by")]
     NotTheSessionKey,
-    /// The node named to act for a principal has not accepted.
+    #[error("the entry is made for a principal that does not own the root, and names no grant")]
+    NamesNoGrant,
+    /// The one refusal that an arrival can lift. The entry is kept and waits
+    /// for the borrower's half.
     #[error("the borrower has not accepted the lending")]
     NoAcceptance,
     /// A void signed after the undo window closed, as a receipt signer on the
@@ -122,9 +169,11 @@ pub enum Refusal {
 pub enum Verdict {
     /// Every check passed. The entry is held as accepted.
     Accepted,
-    /// The header continues its chain. This node does not hold the content.
+    /// The header continues its chain. This node does not hold the content,
+    /// so it says nothing of what the entry may do.
     Withheld,
-    /// Already held, with nothing new in this delivery.
+    /// Already held, with nothing new in this delivery. An entry that was
+    /// answered as refused is answered again with how it stands.
     Duplicate,
     /// Quarantined until its evidence arrives. Never displayed.
     Pending(Awaiting),
@@ -132,25 +181,16 @@ pub enum Verdict {
     /// answers `Unjudged(Missing::Transient)` and is not kept: it is never
     /// journaled, and the unit that holds it in memory is not built.
     Unjudged(Missing),
-    /// Kept for the owner. Its key is frozen, and receipts from a majority of
-    /// the owner's voters do not cover it.
+    /// Kept for the owner. It sits past a fork of its chain, and receipts
+    /// from a majority of the owner's voters do not cover it.
     Held,
     /// Kept for the owner, as `Held`. This entry shares its number with
     /// another.
     Forked(Fork),
+    /// Kept for the owner, and not shown. The statement it rests on did not
+    /// allow it at its point in its chain.
+    NotInForce(Lapse),
     Refused(Refusal),
-}
-
-impl Verdict {
-    /// Where an entry with this verdict is kept. `None` when it is not kept.
-    pub(crate) const fn shelf(&self) -> Option<Shelf> {
-        match self {
-            Self::Accepted | Self::Withheld => Some(Shelf::Accepted),
-            Self::Unjudged(Missing::Transient) | Self::Duplicate | Self::Refused(_) => None,
-            Self::Pending(_) | Self::Unjudged(_) => Some(Shelf::Quarantined),
-            Self::Held | Self::Forked(_) => Some(Shelf::Held),
-        }
-    }
 }
 
 /// What a node says about the newest entry of a chain it holds a copy of.
