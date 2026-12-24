@@ -699,6 +699,32 @@ fn a_later_change_with_the_id_of_a_transaction_is_in_its_way() {
     done(&folder, life);
 }
 
+/// A range passes over the changes of the transactions that it undoes, and
+/// over no other change that only has the id of one. The row has the value that
+/// `ann` left, so nothing else refuses.
+#[test]
+fn a_range_passes_over_no_change_that_only_has_the_id_of_a_part_of_it() {
+    for again in ["ben", "ann"] {
+        let folder = common::folder("undo-range-ids");
+        let life = Life::open(&folder);
+        life.edit("ben", "made", &[("a", 1)]);
+        life.edit("ann", "old", &[("a", 2)]);
+        life.edit("ann", "new", &[("b", 1)]);
+        life.edit(again, "new", &[("a", 3), ("a", 2)]);
+        let life = and_after_a_restart(&folder, life, |life| {
+            let refused = UndoTransactions {
+                transaction_ids: vec!["new".into(), "old".into()],
+            }
+            .execute(command(&life.server, "ann", "undo"))
+            .map(drop)
+            .unwrap_err();
+            assert!(refused.message.contains("conflicts"), "{refused:?}");
+            assert_eq!((life.value("a"), life.value("b")), (Some(2), Some(1)));
+        });
+        done(&folder, life);
+    }
+}
+
 #[test]
 fn the_id_of_an_undo_that_is_used_again_lists_nothing_again() {
     let folder = common::folder("undo-id-of-undo");

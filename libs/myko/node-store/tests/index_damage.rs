@@ -330,7 +330,7 @@ fn child() {
     let (store, server) = serve(&folder);
     work(&server, 0, 40);
     let said = Said::listen();
-    for (round, bytes) in [(0_u64, 0x00_u8), (1, 0xff), (2, 0x5a)] {
+    let damage = |bytes: u8| {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(folder.join("history.redb"))
@@ -339,7 +339,9 @@ fn child() {
         let mut file = std::io::BufWriter::new(file);
         file.write_all(&vec![bytes; usize::try_from(size).unwrap()])
             .unwrap();
-        drop(file);
+    };
+    for (round, bytes) in [(0_u64, 0x00_u8), (1, 0xff), (2, 0x5a)] {
+        damage(bytes);
         for step in 0..20 {
             let row = DamagedRow {
                 id: format!("r{}", step % ROWS).as_str().into(),
@@ -366,6 +368,20 @@ fn child() {
     }
     let now = chrono::Utc::now().to_rfc3339();
     let before = answers(&store, &now);
+    // Nobody writes, and the read of a list is what finds the damage.
+    damage(0xff);
+    let history = store.history().unwrap();
+    // Somebody who watches a list gets it once the index is there again.
+    let watched = history.undo_list_source(&"ann".into()).unwrap();
+    let until = Instant::now() + LIMIT;
+    while watched.get().page.is_none() {
+        assert!(Instant::now() < until, "a read did not have it made again");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(watched);
+    assert_eq!(answers(&store, &now), before);
+    assert!(said.rebuilds(), "nobody said so");
+    drop(history);
     drop(server);
     store.close().unwrap();
     drop(store);
