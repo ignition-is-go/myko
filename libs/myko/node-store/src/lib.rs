@@ -70,7 +70,7 @@
 //!
 //! The node keeps every change it holds in memory, replaced ones included.
 //! So memory grows with the number of writes, and not only of rows: by about
-//! 1.7 KB for each rewrite of one field (measured).
+//! 3.8 KB of resident memory for each rewrite of one field (measured).
 //!
 //! # Numbers
 //!
