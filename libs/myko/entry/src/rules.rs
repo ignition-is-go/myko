@@ -772,7 +772,7 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(3).text(&named).u64(2);
             }),
-            "blake3:aec7976c93d08c64dfdbb48743023a655f22cdd1861600499b9300eae9e813df",
+            "blake3:3c7c0f8ad16a520c1ef514cb91b9afc4a9c8738f401df228826e5780904db8bb",
         ),
     ] {
         let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)

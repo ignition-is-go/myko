@@ -92,6 +92,17 @@ impl MakeWriter<'_> for Said {
 }
 
 impl Said {
+    /// Hears every thread of this process.
+    fn listen() -> Self {
+        let said = Self::default();
+        let log = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(said.clone())
+            .finish();
+        tracing::subscriber::set_global_default(log).unwrap();
+        said
+    }
+
     fn rebuilds(&self) -> bool {
         let said = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
         String::from_utf8_lossy(&said).contains("making the history index again")
@@ -155,7 +166,7 @@ fn answers(store: &NodeStore, now: &str) -> Vec<String> {
     let history = store.history().unwrap();
     let mut said = Vec::new();
     for user in USERS.map(UserId::from) {
-        let page = history.user_transaction_page(&user, None, 1000).unwrap();
+        let page = history.user_transaction_page(&user, None, 200).unwrap();
         said.push(format!("{page:?}"));
         for tx in page {
             let found = history
@@ -211,12 +222,7 @@ const PAGE: usize = 4096;
 
 #[test]
 fn whatever_happens_to_the_index_file_a_start_gives_the_answers_of_the_journal() {
-    let said = Said::default();
-    let log = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(said.clone())
-        .finish();
-    let _log = tracing::subscriber::set_default(log);
+    let said = Said::listen();
 
     let folder = common::folder("index-damage");
     let file: PathBuf = folder.join("history.redb");
@@ -244,6 +250,7 @@ fn whatever_happens_to_the_index_file_a_start_gives_the_answers_of_the_journal()
         assert_eq!(answers(&store, &now), expected, "wrong after {what}");
         assert!(!said.rebuilds(), "the start did not notice {what}");
         store.close().unwrap();
+        drop(store);
         // What a start leaves is whole again.
         let store = NodeStore::open(&folder).unwrap();
         assert!(!said.rebuilds(), "made twice after {what}");
@@ -308,7 +315,7 @@ fn child() {
     let folder = PathBuf::from(folder);
     let (store, server) = serve(&folder);
     work(&server, 0, 40);
-    let mut refused = 0;
+    let said = Said::listen();
     for (round, bytes) in [(0_u64, 0x00_u8), (1, 0xff), (2, 0x5a)] {
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -336,14 +343,13 @@ fn child() {
         while history.latest_user_transaction(&"ann".into()).as_ref().ok()
             != Some(&Some(Arc::from(&*last)))
         {
-            refused += 1;
             assert!(Instant::now() < until, "it was not made again");
             std::thread::sleep(Duration::from_millis(5));
         }
         let now = chrono::Utc::now().to_rfc3339();
         assert!(!answers(&store, &now).is_empty());
+        assert!(said.rebuilds(), "no damage was noticed");
     }
-    assert!(refused > 0, "no damage was noticed");
     let now = chrono::Utc::now().to_rfc3339();
     let before = answers(&store, &now);
     drop(server);

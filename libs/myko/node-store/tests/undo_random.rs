@@ -794,7 +794,13 @@ impl Life {
                         let (tx, user) = (finish.transaction.to_string(), finish.user.to_string());
                         assert!(changes.iter().any(|(_, t, u)| *t == tx && *u == user));
                         // The server says it once.
-                        assert!(ends.insert((tx, user), changes.len()).is_none());
+                        let was = ends.insert((tx.clone(), user.clone()), changes.len());
+                        assert!(
+                            was.is_none(),
+                            "{tx} {user} {was:?} {} at {}",
+                            changes.len(),
+                            number.get()
+                        );
                     }
                 }
                 _ => {}

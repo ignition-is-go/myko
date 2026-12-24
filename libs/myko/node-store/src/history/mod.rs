@@ -242,6 +242,9 @@ impl History {
     /// The index in its file, checked and up to entry `head`.
     fn open_index(&self, head: u64) -> Result<Index, String> {
         let Some(mut index) = Index::open(&self.path, self.cache)? else {
+            if head > 0 {
+                tracing::info!("making the history index from the journal: there is none");
+            }
             return self.make_index();
         };
         if let Some((chain, covered, entry)) = index.head()? {
@@ -451,16 +454,16 @@ impl History {
         self.moved.notify_all();
     }
 
-    /// Whether `user` made a change with the transaction id `transaction`,
-    /// and no entry says that it is at its end.
-    pub(crate) fn is_running(
+    /// Whether an entry says that the transaction `transaction` of `user` is
+    /// at its end. `None` when no change of it is stored.
+    pub(crate) fn is_ended(
         self: &Arc<Self>,
         transaction: &str,
         user: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<bool>, String> {
         let whose = Whose { transaction, user };
         let found = self.checked(|| self.view_of_own_chain()?.transaction(whose))?;
-        Ok(matches!(found, Some((_, None))))
+        Ok(found.map(|(_, end)| end.is_some()))
     }
 
     /// Who made the last change of a row, with the empty name for no user.

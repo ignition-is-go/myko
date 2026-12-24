@@ -413,11 +413,11 @@ fn block(
 ) -> Result<(), String> {
     // By its transaction, its user, and whether it is no part of that one.
     let mut found: BTreeMap<(String, String, bool), (u64, String, String)> = BTreeMap::new();
-    for key in seed.keys.keys() {
-        let row = (&*key.item_type, &*key.item_id);
-        let Some(bounds) = rows.get(&row) else {
+    // In the order of the rows, so a list that is cut is cut the same each time.
+    for (&row, bounds) in rows {
+        if !seed.keys.contains_key(&key(row.0, row.1)) {
             continue;
-        };
+        }
         reading.view.in_the_way(whose, row, *bounds, |place| {
             let held = found
                 .entry((place.transaction, place.user, place.again))

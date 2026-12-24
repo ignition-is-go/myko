@@ -1349,6 +1349,10 @@ impl Persister for NodePersister {
     }
 }
 
+fn pair_of(finish: &Finish) -> (Arc<str>, Arc<str>) {
+    (Arc::clone(&finish.transaction), Arc::clone(&finish.user))
+}
+
 fn finish_of(tx: &str, user: &UserId) -> Finish {
     Finish {
         transaction: tx.into(),
@@ -1500,6 +1504,8 @@ struct Worker<J> {
     finishing: Vec<Finish>,
     /// The transactions of the entries that wait, each with its user.
     transactions: HashSet<(Arc<str>, Arc<str>)>,
+    /// The transactions that an entry that waits says are at their end.
+    ended: HashSet<(Arc<str>, Arc<str>)>,
     /// Who wrote each row last, of the entries that wait.
     writers: HashMap<RowName, Option<Arc<str>>>,
     /// Those who wait for a group that is built and not on the disk yet.
@@ -1668,6 +1674,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 held: VecDeque::new(),
                 finishing: Vec::new(),
                 transactions: HashSet::new(),
+                ended: HashSet::new(),
                 writers: HashMap::new(),
                 asking: Vec::new(),
                 stale: false,
@@ -1852,6 +1859,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let finishing = self.finishing.clone();
         let (made, written) = self.append(|node| node.finish(root, finishing));
         if let Some(made) = made {
+            self.ended.extend(self.finishing.iter().map(pair_of));
             self.made.push(Made::Finished(
                 made.number.get(),
                 std::mem::take(&mut self.finishing),
@@ -1872,10 +1880,16 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// nothing is said of either.
     fn end(&mut self, finish: Finish) {
         let Finish { transaction, user } = &finish;
-        let known = self
-            .transactions
-            .contains(&(Arc::clone(transaction), Arc::clone(user)))
-            || self.history.is_running(transaction, user).unwrap_or(true);
+        let pair = (Arc::clone(transaction), Arc::clone(user));
+        if self.ended.contains(&pair) {
+            return;
+        }
+        // A second end changes nothing, so it is said when nobody knows.
+        let known = match self.history.is_ended(transaction, user) {
+            Ok(Some(ended)) => !ended,
+            Ok(None) => self.transactions.contains(&pair),
+            Err(_) => true,
+        };
         if known && !self.finishing.contains(&finish) {
             self.finishing.push(finish);
         }
@@ -1928,9 +1942,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
         self.made.truncate(before.made);
         self.writers.clear();
         self.transactions.clear();
+        self.ended.clear();
         for made in &self.made {
-            let Made::Change(change) = made else {
-                continue;
+            let change = match made {
+                Made::Change(change) => change,
+                Made::Finished(_, finishes) => {
+                    self.ended.extend(finishes.iter().map(pair_of));
+                    continue;
+                }
             };
             let user = change.user_id.clone();
             if let Some(user) = &user {
@@ -2153,6 +2172,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.live.stored(head, std::mem::take(&mut self.made));
         }
         self.transactions.clear();
+        self.ended.clear();
         self.writers.clear();
         // Nothing waits now, so everything counted is on the disk.
         self.bytes = 0;

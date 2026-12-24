@@ -463,12 +463,12 @@ fn a_feed_gives_what_was_and_what_comes_and_ends_with_the_store() {
     let folder = common::folder("undo-feed");
     let (store, server) = serve(NodeStore::open(&folder).unwrap());
     let history = store.history().unwrap();
-    let edit = |id: &str, tx: &str| {
+    let edit = |id: &str, tx: &str, rank| {
         let context = command(&server, "ann", tx);
-        context.emit_set(&note(id, "one", 1)).unwrap();
+        context.emit_set(&note(id, "one", rank)).unwrap();
     };
-    edit("a", "first");
-    edit("b", "second");
+    edit("a", "first", 1);
+    edit("b", "second", 1);
     store.flush().unwrap();
     let mut all = history.subscribe_history(HistoryFilter::default()).unwrap();
     let mut one = history
@@ -492,8 +492,8 @@ fn a_feed_gives_what_was_and_what_comes_and_ends_with_the_store() {
     assert_eq!(next_rows(&mut *one), [row("second")]);
 
     let waiting = held::spawn(move || next_rows(&mut *all));
-    edit("a", "third");
-    edit("b", "fourth");
+    edit("a", "third", 2);
+    edit("b", "fourth", 2);
     store.flush().unwrap();
     let mut came = waiting.recv_timeout(LIMIT).unwrap();
     came.truncate(1);
