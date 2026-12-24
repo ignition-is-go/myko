@@ -568,11 +568,11 @@ fn a_partial_reader_hears_when_its_source_knows_more() -> Outcome {
     let source = net.dial(1, 0)?;
     loop {
         let ready = net.ready();
-        let next = ready
+        let frame = ready
             .iter()
             .find(|(link, _)| *link != source)
             .or_else(|| ready.first());
-        let Some((link, end)) = next.copied() else {
+        let Some((link, end)) = frame.copied() else {
             break;
         };
         net.step(link, end)?;

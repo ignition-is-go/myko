@@ -35,8 +35,8 @@ use myko_entry::{
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Refusal, Standing, Verdict,
-    View, admit, answer, borrowed, judge, judge_force, link, owner, under,
+    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Refusal, Standing,
+    Verdict, View, admit, answer, borrowed, judge, judge_force, link, owner, under,
 };
 
 use crate::verdict::Lapse;

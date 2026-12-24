@@ -613,7 +613,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes notes, and then lets `then` take them into memory. A node whose
     /// journal fails here is stopped, so what it answers is never ahead of
     /// what is stored, and never behind it for good.
-    pub(super) fn note(&mut self, notes: Vec<Note>, then: impl FnOnce(&mut Self)) -> Result<(), JournalError> {
+    pub(super) fn note(
+        &mut self,
+        notes: Vec<Note>,
+        then: impl FnOnce(&mut Self),
+    ) -> Result<(), JournalError> {
         self.running()?;
         if !notes.is_empty() {
             let result = self.journal.note(notes);
