@@ -193,6 +193,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
             strange: BTreeSet::new(),
+            tips: Vec::new(),
             parts: Vec::new(),
             walked: None,
             credit: self.engine.rooted(&root).count().saturating_add(1),
@@ -266,13 +267,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if Some(chain) <= walk.after || walk.until.is_some_and(|until| chain > until) {
                 continue;
             }
-            let mut ids: BTreeSet<_> = walk
-                .known
-                .get(&chain)
-                .map_or_else(|| self.engine.tips(&chain), Vec::clone)
-                .into_iter()
-                .collect();
-            ids.extend(self.newest_shared(walk, &chain));
+            let ids = self.to_list(walk, &chain);
             size = size.saturating_add(ids.len().saturating_mul(2).saturating_mul(ID_BYTES));
             // NOTE(ts): an ask that listed every chain could be too long to
             // send, so it is of as many as there is room for.
@@ -285,6 +280,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             last = Some(chain);
         }
         walk.is_bounded = true;
+        walk.tips.clone_from(&tips);
         walk.parts = self.walks.asked_parts(&root);
         Ask::Entries {
             root,
@@ -294,6 +290,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
             tips,
             parts: walk.parts.clone(),
         }
+    }
+
+    /// The entries of `chain` that this node says it has.
+    fn to_list(&self, walk: &Walk, chain: &ChainId) -> BTreeSet<EntryId> {
+        let mut ids: BTreeSet<_> = walk
+            .known
+            .get(chain)
+            .map_or_else(|| self.engine.tips(chain), Vec::clone)
+            .into_iter()
+            .collect();
+        ids.extend(self.newest_shared(walk, chain));
+        ids
+    }
+
+    /// Whether the next ask lists other entries of `chain` than the last one.
+    fn lists_anew(&self, walk: &Walk, chain: &ChainId) -> bool {
+        let is_asked = Some(*chain) > walk.after && walk.until.is_none_or(|last| *chain <= last);
+        let listed = walk.tips.iter().filter(|(of, _)| of == chain);
+        is_asked && listed.map(|(_, id)| *id).collect::<BTreeSet<_>>() != self.to_list(walk, chain)
     }
 
     /// Asks about as much of the queue as there is room to name.
@@ -513,23 +528,28 @@ impl<J: Journal, S: Signer> Node<J, S> {
         heads: &[ChainHead],
         more: bool,
     ) -> Result<Vec<Taken>, JournalError> {
-        let listed = self.told_chains(&walk.root);
         let (taken, new) = self.take_entries(walk, entries)?;
         let told = self.told_chains(&walk.root);
-        let shares = self.note_shared(walk, &taken);
-        let mut further = shares || !new.is_empty();
-        // NOTE(ts): it can hold these and not have listed them, when nothing
-        // it held named their signer. Listed, they are not given again.
-        for one in taken.iter().filter(|one| !listed.contains(&one.chain)) {
-            further |= walk.strange.insert(one.chain);
-        }
+        self.note_shared(walk, &taken);
+        // NOTE(ts): it can hold these and not have listed them, since nothing
+        // it holds names their signer. Listed, they are not given again.
+        let given: BTreeSet<_> = taken.iter().map(|one| one.chain).collect();
+        walk.strange
+            .extend(given.iter().filter(|chain| !told.contains(*chain)));
+        // NOTE(ts): a reply with nothing new still gets the walk further when
+        // the next ask lists more. Another source can have brought the same
+        // since the last one.
+        let anew: Vec<_> = given
+            .iter()
+            .filter(|chain| self.lists_anew(walk, chain))
+            .collect();
         // NOTE(ts): anyone can sign entries under a root without end, and a
         // source can hand them on as it likes. So a reply with none from a
         // chain that counts here uses up a credit, and any other gives one.
-        // What both hold is given once at the most, and costs nothing.
+        // What this node holds by now is not given again, and costs nothing.
         if new.iter().any(|chain| told.contains(chain)) {
             walk.credit = walk.credit.saturating_add(1);
-        } else if more && !shares {
+        } else if more && !anew.iter().any(|chain| told.contains(chain)) {
             let Some(left) = walk.credit.checked_sub(1) else {
                 walk.stage = Stage::Done(End::BrokenOff);
                 return Ok(taken);
@@ -537,7 +557,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walk.credit = left;
         }
         if more {
-            if !further {
+            if new.is_empty() && anew.is_empty() {
                 // It may be that this node takes none of what the source gave.
                 // It goes on with the chains after that.
                 let last = chains_of(entries).into_iter().next_back();
@@ -874,21 +894,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Notes what a source gave of a chain that is forked or of which it knew
-    /// none of the newest. Answers whether any was not noted before.
+    /// none of the newest.
     ///
     /// A source that lacks the end of one branch gives that branch from the
     /// fork on, and one reply can hold only entries this node has. The next
     /// ask lists them, so the source goes on after them.
-    fn note_shared(&self, walk: &mut Walk, taken: &[Taken]) -> bool {
-        let mut further = false;
+    fn note_shared(&self, walk: &mut Walk, taken: &[Taken]) {
         for one in taken {
             let is_apart =
                 walk.known.contains_key(&one.chain) || self.engine.fork_point(&one.chain).is_some();
             if is_apart && self.engine.is_linked(&one.entry) {
-                further |= walk.shared.entry(one.chain).or_default().insert(one.entry);
+                walk.shared.entry(one.chain).or_default().insert(one.entry);
             }
         }
-        further
     }
 
     /// The shared entries of `chain` that no other shared one comes after.

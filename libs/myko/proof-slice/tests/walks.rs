@@ -2374,3 +2374,49 @@ fn what_an_entity_contains_makes_sure_only_what_is_followed() -> Outcome {
     assert_eq!(gaps(&w, asker, &one("z"))?, [Gap::NeverWalked]);
     Ok(())
 }
+
+/// Two walks from two sources that run at once. What one brings, the other
+/// gets again while its reply was on the way. Both go on to their end.
+#[test]
+fn a_walk_goes_on_when_another_source_brought_its_page_first() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    for who in [a, b] {
+        w.mesh.node_mut(who)?.want(w.project, [Part::All])?;
+    }
+    for number in 0..30_u8 {
+        w.mesh.write(a, w.project, "a", "title", &[number])?;
+    }
+    walk_servers(&mut w, a, b)?;
+    want(&mut w, asker, &[one("a")])?;
+    let sources = [a, b];
+    let key = w.mesh.node(asker)?.key();
+    let mut walks = Vec::new();
+    for source in sources {
+        let of = w.mesh.node(source)?.key();
+        walks.push(w.mesh.node(asker)?.walk(w.project, of));
+    }
+    loop {
+        // Both are asked before either reply is taken.
+        let mut replies = Vec::new();
+        for (source, walk) in sources.iter().zip(&mut walks) {
+            let ask = w.mesh.node(asker)?.ask(walk, 1);
+            replies.push(match ask {
+                Some(ask) => Some(w.mesh.node_mut(*source)?.serve(&key, &ask, 1)?),
+                None => None,
+            });
+        }
+        if replies.iter().all(Option::is_none) {
+            break;
+        }
+        for (reply, walk) in replies.iter().zip(&mut walks) {
+            if let Some(reply) = reply {
+                w.mesh.node_mut(asker)?.take_reply(walk, reply)?;
+            }
+        }
+    }
+    for walk in &walks {
+        assert_eq!(walk.end(), Some(End::Through));
+    }
+    assert_eq!(gaps(&w, asker, &one("a"))?, []);
+    Ok(())
+}

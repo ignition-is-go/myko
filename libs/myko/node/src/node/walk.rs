@@ -130,6 +130,8 @@ pub struct Walk {
     shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
     /// Chains whose signer nothing names, that the source gave all the same.
     strange: BTreeSet<ChainId>,
+    /// The entries that the last ask listed.
+    tips: Vec<(ChainId, EntryId)>,
     /// The parts that the last ask was for.
     parts: Vec<Part>,
     /// The parts that the source knows from the founding on, by every reply
