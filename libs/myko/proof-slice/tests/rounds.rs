@@ -129,6 +129,9 @@ struct Tally {
     split_by_two_signatures: u64,
     failed_commits: [u64; 2],
     most_tries: u64,
+    widest_gap: u64,
+    /// Requests to a voter that was behind the round asked for.
+    lifts: u64,
 }
 
 impl Tally {
@@ -150,6 +153,8 @@ impl Tally {
             *sum += more;
         }
         self.most_tries = self.most_tries.max(other.most_tries);
+        self.widest_gap = self.widest_gap.max(other.widest_gap);
+        self.lifts += other.lifts;
     }
 }
 
@@ -489,6 +494,13 @@ impl History {
         wish: Option<&(u64, Motion)>,
     ) -> Outcome<Option<Learned>> {
         let known = self.paper[at][record].clone();
+        // A new try goes above the round of an open one, which becomes the
+        // node's own first.
+        let left = self
+            .tries
+            .get(&(at, record))
+            .map(|open| open.round)
+            .filter(|round| *round > known.promised);
         let label = wish.map(|(version, motion)| (*version, self.label(motion)));
         let is_willing = self.is_willing(at, wish.map(|(_, motion)| motion))?;
         let failure = self.set_to_fail(at)?;
@@ -509,6 +521,11 @@ impl History {
                 return Ok(None);
             }
             Err(WriteError::Journal(_)) if failure.is_some() => {
+                if let Some(left) = left {
+                    self.paper[at][record].promised = left;
+                    self.failed(at, record, known, failure, None)?;
+                    return Ok(None);
+                }
                 let proposes = self.tries.get(&(at, record)).map(|open| Try {
                     wish: label,
                     ..open.clone()
@@ -522,6 +539,9 @@ impl History {
         if !is_willing {
             return Err("it asks for what it would not vote for".into());
         }
+        if let Some(left) = left {
+            self.paper[at][record].promised = left;
+        }
         if self.voters.len() == 1 {
             return self.alone(record, label.as_ref(), &known, step);
         }
@@ -529,8 +549,13 @@ impl History {
             step.send.first().map(|(to, message)| (at, to, message))
         {
             let round = self.round(&term.round)?;
-            if round <= known.promised {
-                return Err(format!("round {round:?} is not above {known:?}").into());
+            if round
+                != (
+                    known.promised.max(left.unwrap_or_default()).0 + 1,
+                    self.rank[at],
+                )
+            {
+                return Err(format!("round {round:?} is not the next after {known:?}").into());
             }
             self.tries.insert(
                 (at, record),
@@ -557,7 +582,7 @@ impl History {
             }
             open.wish = label;
         }
-        self.took(at, step)
+        self.took(at, step, Some(record))
     }
 
     /// A sole voter decides at once, and sends nothing.
@@ -583,6 +608,10 @@ impl History {
             ) => {
                 let decision: &Decision = &finished.decision;
                 let round = self.round(&decision.round)?;
+                if round.0 != self.paper[0][record].promised.0 + 1 {
+                    return Err("a sole voter does not go on from its own round".into());
+                }
+                self.paper[0][record].promised = round;
                 self.signed(0, record, version, round, &change)?;
                 if self.is_true(record, finished)? != (version, change) {
                     return Err("a sole voter decided another change".into());
@@ -598,8 +627,14 @@ impl History {
     }
 
     /// Checks what a voter sent and learned, and puts it on the wire.
-    fn took(&mut self, at: usize, step: Step) -> Outcome<Option<Learned>> {
+    /// `proposes` is the record it acts on as a proposer.
+    fn took(&mut self, at: usize, step: Step, proposes: Option<usize>) -> Outcome<Option<Learned>> {
         let Step { send, outcome } = step;
+        if let (Some(record), Some(Learned::NotNext(_) | Learned::Refused(_))) =
+            (proposes, &outcome)
+        {
+            self.leaves(at, record);
+        }
         match &outcome {
             Some(Learned::Decided { finished, entry }) => {
                 let record = self.record(&finished.motion.record(self.root))?;
@@ -638,10 +673,27 @@ impl History {
                 self.proposed(at, proposal)?;
             }
             let to = self.place(&to)?;
+            if let Message::Prepare { term, .. } = &message {
+                let record = self.record(&term.record)?;
+                let round = self.round(&term.round)?;
+                let open = self.tries.get(&(at, record)).ok_or("no try is open")?;
+                if round > open.round || round.1 != self.rank[at] {
+                    return Err(format!("asks for {round:?} in {:?}", open.round).into());
+                }
+                self.tally.lifts += u64::from(round != open.round);
+            }
             let message = Message::decode(&message.encode())?;
             self.wire.push((at, to, message));
         }
         Ok(outcome)
+    }
+
+    /// A try that is over leaves its round to the node as its own.
+    fn leaves(&mut self, at: usize, record: usize) {
+        if let Some(open) = self.tries.get(&(at, record)) {
+            let page = &mut self.paper[at][record];
+            page.promised = page.promised.max(open.round);
+        }
     }
 
     /// Checks a proposal of an honest node against the page. The same one
@@ -743,11 +795,15 @@ impl History {
             Message::Declined { .. } => None,
         };
         let (sender, is_a_promise) = (self.ids[from], matches!(message, Message::Promised { .. }));
+        let is_for_a_proposer = !matches!(message, Message::Prepare { .. } | Message::Propose(_));
         let failure = self.set_to_fail(to)?;
         let answered = self.mesh.node_mut(self.voters[to])?.answer(sender, message);
         if let (Err(WriteError::Journal(_)), true) = (&answered, failure.is_some()) {
             let open = self.tries.get(&(to, record)).cloned();
             let proposes = open.filter(|_| is_a_promise);
+            if is_for_a_proposer {
+                self.leaves(to, record);
+            }
             self.failed(to, record, before, failure, proposes.as_ref())?;
             return Ok(None);
         }
@@ -762,7 +818,7 @@ impl History {
                 return Err(format!("voter {to} says {said:?}, not {expected:?}").into());
             }
         }
-        self.took(to, step)
+        self.took(to, step, is_for_a_proposer.then_some(record))
     }
 
     /// A voter's answer in the page's words.
@@ -783,7 +839,8 @@ impl History {
             ),
             Message::Voted { .. } => Says::Votes,
             Message::Declined { why, .. } => match why {
-                Declined::Promised(round) => Says::Higher(self.round(round)?),
+                Declined::At(None) => Says::At(paper::Round::default()),
+                Declined::At(Some(own)) => Says::At(self.round(own)?),
                 Declined::Finished(finished) => Says::Newest(finished.version().0),
                 Declined::Unwilling => Says::Unwilling,
             },
@@ -827,12 +884,20 @@ impl History {
                 proposer: self.ids[liar],
             },
         };
+        // It takes each voter up number by number, since no voter jumps. Now
+        // and then it asks for the highest number there is.
         for to in self.honest() {
-            let prepare = Message::Prepare {
-                term: term.clone(),
-                motion: None,
-            };
-            self.wire.push((liar, to, prepare));
+            let own = self.paper[to][record].promised.0;
+            let mut numbers: Vec<u64> = (own + 1..=highest + 1).rev().collect();
+            if self.dice.chance(20) {
+                numbers.push(u64::MAX);
+            }
+            for number in numbers {
+                let mut term = term.clone();
+                term.round.number = number;
+                let prepare = Message::Prepare { term, motion: None };
+                self.wire.push((liar, to, prepare));
+            }
         }
         let open = &mut self.lies[record];
         open.term = Some(term);
@@ -964,6 +1029,7 @@ impl History {
                 let round = self.round(&finished.decision.round)?;
                 let change = self.label(&finished.motion);
                 self.signed(at, record, version, round, &change)?;
+                self.paper[at][record].promised = round;
             }
             self.is_true(record, &finished)?;
             let page = &mut self.paper[at][record];
@@ -1259,10 +1325,14 @@ impl History {
             } else {
                 self.wish(record)?
             };
+            // Each try takes a proposer that is behind up by one number.
+            let own = live.iter().map(|at| self.paper[*at][record].promised.0);
+            let gap = own.clone().max().unwrap_or(0) - own.min().unwrap_or(0);
+            self.tally.widest_gap = self.tally.widest_gap.max(gap);
             let mut tries = 0;
             loop {
                 tries += 1;
-                if tries > 12 {
+                if tries > 6 + gap * u64::try_from(live.len())? {
                     return Err(format!("record {record} is stuck: {:?}", self.paper).into());
                 }
                 let proposer = live[self.dice.below(live.len())];

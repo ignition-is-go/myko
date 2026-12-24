@@ -126,38 +126,47 @@ impl<S: Signer> Seat<'_, S> {
         finished.verify(self.owner, term.record.root(), self.nodes, self.list)
     }
 
-    /// The round this voter promised under the list it votes under now.
-    pub fn promised_round(&self, memory: &Memory) -> Option<Round> {
+    /// This voter's own round: the highest it promised or signed in under the
+    /// list it votes under now.
+    pub fn own_round(&self, memory: &Memory) -> Option<Round> {
         memory
             .promised
             .and_then(|(list, round)| (list == self.list).then_some(round))
     }
 
-    /// Whether `round` may be asked for of a voter that keeps `memory`.
+    /// Makes `round` this voter's own, or answers with the one it has.
     ///
-    /// NOTE(ts): everything that bounds a round belongs here. Nothing stops a
-    /// lying voter yet from asking for the highest number there is. The rule
-    /// must also hold for the round a voter names when it declines, since a
-    /// proposer goes above that one.
-    fn may_ask(&self, memory: &Memory, round: Round) -> Result<(), Round> {
-        match self.promised_round(memory) {
-            Some(promised) if promised > round => Err(promised),
-            _ => Ok(()),
+    /// The number may be at most one above its own. So nobody can lift a
+    /// voter to a number that no other round can follow, and each number costs
+    /// whoever asks for it one request. A signature is under no such bound,
+    /// since the promises of a majority come with the proposal.
+    pub fn take_round(&self, memory: &Memory, round: Round) -> Result<Memory, Option<Round>> {
+        let own = self.own_round(memory);
+        let number = own.map_or(0, |own| own.number);
+        if own.is_some_and(|own| round <= own)
+            || round.number == 0
+            || round.number > number.saturating_add(1)
+        {
+            return Err(own);
         }
+        Ok(Memory {
+            promised: Some((self.list, round)),
+            ..memory.clone()
+        })
     }
 
-    /// Promises `term`, or names the higher round that was promised.
-    pub fn promise(&self, memory: &Memory, term: &Term) -> Result<(Memory, Promised), Round> {
-        self.may_ask(memory, term.round)?;
+    /// Promises `term`, or names this voter's own round.
+    pub fn promise(
+        &self,
+        memory: &Memory,
+        term: &Term,
+    ) -> Result<(Memory, Promised), Option<Round>> {
+        let kept = self.take_round(memory, term.round)?;
         let latest = memory.latest.as_ref();
         let promised = Promised {
             promise: term.promise(self.node, latest.map(|(vote, ..)| *vote), self.key),
             motion: latest.map(|(_, motion, _)| motion.clone()),
             finished: memory.finished.clone(),
-        };
-        let kept = Memory {
-            promised: Some((self.list, term.round)),
-            ..memory.clone()
         };
         Ok((kept, promised))
     }
@@ -219,11 +228,9 @@ impl<S: Signer> Seat<'_, S> {
                 newest.clone(),
             ))));
         }
-        if let Some(promised) = self
-            .promised_round(memory)
-            .filter(|promised| *promised > term.round)
-        {
-            return Err(Unsigned::Declined(Declined::Promised(promised)));
+        let own = self.own_round(memory);
+        if own.is_some_and(|own| own > term.round) {
+            return Err(Unsigned::Declined(Declined::At(own)));
         }
         term.verify_promises(self.nodes, &proposal.promises)
             .map_err(ProposalRefused::NoPromises)?;
@@ -366,8 +373,8 @@ pub struct Attempt {
     pub term: Term,
     pub wish: Option<(RecordVersion, Motion)>,
     pub since: WallTime,
-    /// The highest number a voter answered with.
-    pub highest: u64,
+    /// A voter's own round is above this one.
+    pub is_outranked: bool,
     heard: BTreeMap<NodeId, Promised>,
     promises: Vec<Promise>,
     proposal: Option<Proposal>,
@@ -377,10 +384,10 @@ pub struct Attempt {
 impl Attempt {
     pub const fn new(term: Term, wish: Option<(RecordVersion, Motion)>, since: WallTime) -> Self {
         Self {
-            highest: term.round.number,
             term,
             wish,
             since,
+            is_outranked: false,
             heard: BTreeMap::new(),
             promises: Vec::new(),
             proposal: None,
@@ -390,6 +397,11 @@ impl Attempt {
 
     pub const fn proposal(&self) -> Option<&Proposal> {
         self.proposal.as_ref()
+    }
+
+    /// Whether a promise of `voter` for this round is still of use.
+    pub fn waits_for(&self, voter: &NodeId) -> bool {
+        self.proposal.is_none() && !self.heard.contains_key(voter)
     }
 
     /// The voters that answered the last thing it asked.
@@ -452,8 +464,8 @@ impl Attempt {
     /// one version.
     pub fn holds_the_round<S: Signer>(&self, seat: &Seat<'_, S>, memory: &Memory) -> bool {
         self.term.list == seat.list
-            && self.highest == self.term.round.number
-            && seat.promised_round(memory) == Some(self.term.round)
+            && !self.is_outranked
+            && seat.own_round(memory) == Some(self.term.round)
             && self.proposal.as_ref().is_some_and(|proposal| {
                 memory
                     .finished
@@ -474,7 +486,7 @@ impl Attempt {
         if self.promises.is_empty() {
             let (_, own) = seat
                 .promise(memory, &self.term)
-                .map_err(|round| Unsigned::Declined(Declined::Promised(round)))?;
+                .map_err(|round| Unsigned::Declined(Declined::At(round)))?;
             self.promises = self.heard.values().map(|heard| heard.promise).collect();
             self.promises.push(own.promise);
         }

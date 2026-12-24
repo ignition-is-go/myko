@@ -179,6 +179,61 @@ fn refused(why: ProposalRefused) -> Result<Memory, Unsigned> {
     Err(Unsigned::Refused(why))
 }
 
+/// What a voter keeps that promised this round and signed nothing.
+fn at(number: u64, proposer: u8) -> Memory {
+    Memory {
+        promised: Some((ListVersion::FIRST, round(number, proposer))),
+        ..Memory::default()
+    }
+}
+
+/// Sentence 2. A voter takes the next number after its own, or its own number
+/// of a later proposer, and nothing else. Numbers start at 1 under each list.
+#[test]
+fn a_voter_goes_up_by_one_number_at_most() -> Outcome {
+    let nodes = list(&[A, B, C])?;
+    let key = key(A);
+    let a = on(&nodes, A, &key);
+    let second = ListVersion::FIRST.next().ok_or("a second list")?;
+    let later = Seat { list: second, ..a };
+    let (low, high) = if id(B) < id(C) { (B, C) } else { (C, B) };
+    for number in [0, 2, 3, u64::MAX] {
+        assert_eq!(
+            a.take_round(&Memory::default(), round(number, B)),
+            Err(None)
+        );
+    }
+    assert_eq!(
+        a.take_round(&Memory::default(), round(1, high)),
+        Ok(at(1, high))
+    );
+    let own = Err(Some(round(4, low)));
+    for (number, proposer) in [(6, low), (6, high), (u64::MAX, high), (4, low), (3, high)] {
+        assert_eq!(a.take_round(&at(4, low), round(number, proposer)), own);
+        let term = plain_term(number, proposer)?;
+        assert_eq!(
+            a.promise(&at(4, low), &term).err(),
+            Some(own.clone().err().flatten())
+        );
+    }
+    for (number, proposer) in [(4, high), (5, low), (5, high)] {
+        assert_eq!(
+            a.take_round(&at(4, low), round(number, proposer)),
+            Ok(at(number, proposer))
+        );
+    }
+    assert_eq!(later.take_round(&at(4, low), round(2, B)), Err(None));
+    assert!(later.take_round(&at(4, low), round(1, B)).is_ok());
+    // A vote needs no promise by this voter and is under no such bound.
+    let term = plain_term(9, B)?;
+    let proposal = forge(&term, 1, &motion("x")?, free(&term, &[B, C]))?;
+    let (memory, _) = a
+        .vote(&at(1, C), &proposal, NOW)
+        .map_err(|_| "A signs in a round far above its own")?;
+    assert_eq!(a.own_round(&memory), Some(term.round));
+    Ok(())
+}
+
 /// Trace. AB promise round 1 for x. AC promise round 2 for z. A and B sign z
 /// in round 2. B must not sign x in round 1 after that, and what it keeps
 /// is its vote for z.
@@ -203,7 +258,7 @@ fn signing_in_a_round_promises_it() -> Outcome {
     let late = forge(&one, 1, &x, free(&one, &[A, B]))?;
     assert_eq!(
         ask(&voters, B, &memory, &late)?,
-        Err(Unsigned::Declined(Declined::Promised(two.round)))
+        Err(Unsigned::Declined(Declined::At(Some(two.round))))
     );
     let three = plain_term(3, B)?;
     let (_, shown) = b.promise(&memory, &three).map_err(|_| "a higher round")?;
@@ -257,11 +312,9 @@ fn a_proposer_obeys_its_own_promise() -> Outcome {
         .map_err(|_| "B is free")?;
     assert!(attempt.promised(&a, promised));
     assert!(attempt.is_ready(&a));
-    let (memory, _) = a
-        .promise(&Memory::default(), &two)
-        .map_err(|_| "A is free")?;
+    let (memory, _) = a.promise(&at(1, C), &two).map_err(|_| "A is free")?;
     let to_propose = || (wish.0, wish.1.clone(), None);
-    let outranked = Unsigned::Declined(Declined::Promised(two.round));
+    let outranked = Unsigned::Declined(Declined::At(Some(two.round)));
     assert_eq!(
         attempt.propose(&a, &memory, to_propose(), NOW).err(),
         Some(outranked)
@@ -295,10 +348,8 @@ fn a_promise_holds_within_one_list_version() -> Outcome {
         list: second,
         ..one.clone()
     };
-    let (memory, _) = b
-        .promise(&Memory::default(), &nine)
-        .map_err(|_| "B is free")?;
-    assert_eq!(b.promise(&memory, &one).err(), Some(nine.round));
+    let (memory, _) = b.promise(&at(8, C), &nine).map_err(|_| "B is free")?;
+    assert_eq!(b.promise(&memory, &one).err(), Some(Some(nine.round)));
     let (_, promised) = b_later
         .promise(&memory, &one_later)
         .map_err(|_| "the old promise binds under the old list")?;

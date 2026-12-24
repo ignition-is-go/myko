@@ -45,9 +45,12 @@ pub enum Outcome {
     /// Nothing was put to the vote, since the version asked for is not the
     /// next one. This is the newest finished one.
     NotNext(Option<Box<Finished>>),
-    /// A voter promised this higher round. The try can still succeed with
-    /// other voters. The caller chooses when to try again, and waits a random
-    /// time so that two proposers do not keep each other from finishing.
+    /// A voter's own round is this one, which is not below the one asked
+    /// for. The try can still succeed with other voters. The caller chooses
+    /// when to try again, and waits a random time so that two proposers do not
+    /// keep each other from finishing. Each new try is one number higher, as
+    /// no voter goes further at once. So a node that is several numbers behind
+    /// tries again as many times, and needs no wait between them.
     Outranked(Round),
     /// This voter would not have the motion decided, and promised nothing.
     Unwilling(NodeId),
@@ -109,9 +112,16 @@ impl Deciding {
 
     /// What the node keeps of `record`, with the newest finished version it
     /// holds as an entry.
-    fn memory(&self, engine: &Engine, record: &RecordId) -> Memory {
+    fn memory(&self, engine: &Engine, node: &NodeId, record: &RecordId) -> Memory {
         let mut memory = self.memories.get(record).cloned().unwrap_or_default();
         memory.finished = newer(memory.finished, engine.newest_decided(record));
+        // NOTE(ts): a sole voter writes the entry and no note. Its signature
+        // there is what says which round it signed in.
+        if let Some(Finished { decision, .. }) = &memory.finished
+            && decision.votes().iter().any(|vote| vote.voter == *node)
+        {
+            memory.promised = memory.promised.max(Some((decision.list, decision.round)));
+        }
         memory
     }
 }
@@ -140,6 +150,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         motion: Motion,
         version: RecordVersion,
     ) -> Result<Step, WriteError> {
+        self.running()?;
         self.at_level(&root, &motion.ty)?;
         self.willing(&root, &motion)?;
         self.attempt(motion.record(root), Some((version, motion)))
@@ -167,6 +178,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// it reads, and one below the level the node knows. A receiver cannot
     /// check what a voter's build reads, so this is the only place that can.
     pub fn willing(&self, root: &Root, motion: &Motion) -> Result<(), LevelRefused> {
+        if self.failure.is_some() {
+            return Err(LevelRefused::Stopped);
+        }
         for (package, to) in motion.levels().iter().flat_map(Majors::get) {
             self.build.may_sign(package, *to)?;
             if let Some(at) = self.levels.of(root, package)
@@ -194,7 +208,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     pub fn answer(&mut self, from: NodeId, message: Message) -> Result<Step, WriteError> {
         self.running()?;
         let term = message.term().clone();
-        let memory = self.deciding.memory(&self.engine, &term.record);
+        let memory = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, &term.record);
         let Some(seat) = seat(&self.engine, &self.identity, &term.record.root()) else {
             return Ok(Step::default());
         };
@@ -205,14 +221,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             return Ok(Step::default());
         }
-        let is_mine = self
-            .deciding
-            .attempts
-            .get(&term.record)
-            .is_some_and(|attempt| attempt.term == term);
+        let open = self.deciding.attempts.get(&term.record);
+        let is_mine = open.is_some_and(|attempt| attempt.term == term);
+        // A voter that is behind is asked for each number up to the try's.
+        let is_below = open.is_some_and(|attempt| {
+            attempt.term.list == term.list
+                && attempt.term.round.proposer == term.round.proposer
+                && attempt.term.round.number > term.round.number
+        });
         match message {
             Message::Prepare { motion, .. } => self.asked_to_promise(from, term, &memory, motion),
             Message::Propose(proposal) => self.asked_to_vote(&memory, &proposal),
+            Message::Promised { .. } if is_below => {
+                Ok(self.lift(from, &term.record, Some(term.round)))
+            }
+            Message::Declined {
+                why: Declined::At(own),
+                ..
+            } if is_below => Ok(self.lift(from, &term.record, own)),
             _ if !is_mine => Ok(Step::default()),
             Message::Promised { promised, .. } => {
                 let is_ready =
@@ -241,15 +267,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
             Message::Declined { why, .. } => match why {
                 Declined::Unwilling => Ok(Outcome::Unwilling(from).into()),
-                Declined::Promised(round) => {
-                    if round <= term.round {
-                        return Ok(Step::default());
-                    }
-                    if let Some(attempt) = self.deciding.attempts.get_mut(&term.record) {
-                        attempt.highest = attempt.highest.max(round.number);
-                    }
-                    Ok(Outcome::Outranked(round).into())
-                }
+                Declined::At(own) => Ok(self.lift(from, &term.record, own)),
                 Declined::Finished(finished) => {
                     if finished.motion.record(term.record.root()) != term.record
                         || seat.verify(&term, &finished).is_err()
@@ -259,6 +277,38 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     self.learn(&term.record, *finished)
                 }
             },
+        }
+    }
+
+    /// Hears that the own round of `voter` is `own`. A voter behind this
+    /// node's try is asked for the number after its own, since it promises no
+    /// other. One that is not behind is why the try may fail.
+    fn lift(&mut self, voter: NodeId, record: &RecordId, own: Option<Round>) -> Step {
+        let Some(attempt) = self.deciding.attempts.get_mut(record) else {
+            return Step::default();
+        };
+        let asked = attempt.term.round;
+        match own {
+            Some(own) if own > asked => {
+                attempt.is_outranked = true;
+                Outcome::Outranked(own).into()
+            }
+            _ if !attempt.waits_for(&voter) => Step::default(),
+            // It gave this promise already, and the promise was lost or is
+            // still on its way.
+            Some(own) if own == asked => Outcome::Outranked(own).into(),
+            _ => {
+                let number = own.map_or(0, |own| own.number).saturating_add(1);
+                let term = Term {
+                    round: Round {
+                        number: number.min(asked.number),
+                        ..asked
+                    },
+                    ..attempt.term.clone()
+                };
+                let motion = attempt.wish.as_ref().map(|(_, motion)| motion.clone());
+                Step::sending(voter, Message::Prepare { term, motion })
+            }
         }
     }
 
@@ -285,7 +335,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(declined(from, term, Declined::Unwilling));
         }
         match seat.promise(memory, &term) {
-            Err(round) => Ok(declined(from, term, Declined::Promised(round))),
+            Err(own) => Ok(declined(from, term, Declined::At(own))),
             Ok((memory, promised)) => {
                 self.keep(&term.record, memory)?;
                 let promised = Box::new(promised);
@@ -335,7 +385,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// next change is decided at the version after it.
     #[must_use]
     pub fn newest(&self, record: &RecordId) -> Option<Finished> {
-        self.deciding.memory(&self.engine, record).finished
+        self.deciding
+            .memory(&self.engine, &self.identity.node, record)
+            .finished
     }
 
     /// Every version this node voted for or tried to decide that is not
@@ -358,7 +410,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     fn waits(&self, record: &RecordId) -> Option<Waiting> {
         let seat = seat(&self.engine, &self.identity, &record.root())?;
-        let memory = self.deciding.memory(&self.engine, record);
+        let memory = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, record);
         let finished = memory
             .finished
             .as_ref()
@@ -410,7 +464,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<Step, WriteError> {
         self.running()?;
         self.owner_or_refuse(&record.root())?;
-        let memory = self.deciding.memory(&self.engine, &record);
+        self.leave_round(&record)?;
+        let memory = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, &record);
         let seat = seat(&self.engine, &self.identity, &record.root())
             .filter(|seat| seat.voter(&seat.node).is_some())
             .ok_or(WriteError::NotAVoter)?;
@@ -435,15 +492,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             attempt.since = now;
             return self.propose(&record);
         }
-        let heard = self
-            .deciding
-            .attempts
-            .get(&record)
-            .map_or(0, |attempt| attempt.highest);
         let number = seat
-            .promised_round(&memory)
-            .map_or(0, |round| round.number)
-            .max(heard)
+            .own_round(&memory)
+            .map_or(0, |own| own.number)
             .checked_add(1)
             .ok_or(WriteError::RoundsUsedUp)?;
         let term = Term {
@@ -482,9 +533,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(step)
     }
 
+    /// Makes the round of an open try this node's own, if it is not yet, so
+    /// that the next try is above it.
+    fn leave_round(&mut self, record: &RecordId) -> Result<(), JournalError> {
+        let memory = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, record);
+        let taken = seat(&self.engine, &self.identity, &record.root())
+            .zip(self.deciding.attempts.get(record))
+            .filter(|(seat, attempt)| attempt.term.list == seat.list)
+            .and_then(|(seat, attempt)| seat.take_round(&memory, attempt.term.round).ok());
+        taken.map_or(Ok(()), |memory| self.keep(record, memory))
+    }
+
     /// Proposes what the promises oblige this node to, or what it wants.
     fn propose(&mut self, record: &RecordId) -> Result<Step, WriteError> {
-        let memory = self.deciding.memory(&self.engine, record);
+        let memory = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, record);
         let now = self.env.clock.now();
         let (Some(seat), Some(attempt)) = (
             seat(&self.engine, &self.identity, &record.root()),
@@ -498,17 +564,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 if let Some(newest) = newest {
                     return self.learn(record, newest);
                 }
+                self.leave_round(record)?;
                 self.deciding.attempts.remove(record);
                 return Ok(Outcome::NotNext(None).into());
             }
             Err(refused) => {
+                self.leave_round(record)?;
                 self.deciding.attempts.remove(record);
                 return Ok(Outcome::Refused(refused).into());
             }
         };
         match attempt.propose(&seat, &memory, choice, now) {
-            Err(Unsigned::Declined(Declined::Promised(round))) => {
-                Ok(Outcome::Outranked(round).into())
+            Err(Unsigned::Declined(Declined::At(own))) => {
+                Ok(own.map_or_else(Step::default, |own| Outcome::Outranked(own).into()))
             }
             Err(Unsigned::Declined(Declined::Finished(newest))) => {
                 Ok(Outcome::NotNext(Some(newest)).into())
@@ -556,21 +624,42 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Keeps a finished version another node decided, and ends the try that
-    /// it overtook.
+    /// it overtook. The round of that try becomes this node's own, so that the
+    /// next one is above it.
     fn learn(&mut self, record: &RecordId, finished: Finished) -> Result<Step, WriteError> {
-        self.remember(record, finished)?;
-        let memory = self.deciding.memory(&self.engine, record);
-        if let Some(seat) = seat(&self.engine, &self.identity, &record.root())
-            && let Some(attempt) = self.deciding.attempts.get(record)
+        let known = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, record);
+        let mut memory = Memory {
+            finished: newer(known.finished.clone(), Some(finished)),
+            ..known.clone()
+        };
+        let seat = seat(&self.engine, &self.identity, &record.root());
+        let is_over = if let (Some(seat), Some(attempt)) =
+            (seat, self.deciding.attempts.get(record))
             && !attempt.holds_the_round(&seat, &memory)
         {
+            memory = seat
+                .take_round(&memory, attempt.term.round)
+                .unwrap_or(memory);
+            true
+        } else {
+            false
+        };
+        let newest = memory.finished.clone().map(Box::new);
+        if memory != known {
+            self.keep(record, memory)?;
+        }
+        if is_over {
             self.deciding.attempts.remove(record);
         }
-        Ok(Outcome::NotNext(memory.finished.map(Box::new)).into())
+        Ok(Outcome::NotNext(newest).into())
     }
 
     fn remember(&mut self, record: &RecordId, finished: Finished) -> Result<(), JournalError> {
-        let mut memory = self.deciding.memory(&self.engine, record);
+        let mut memory = self
+            .deciding
+            .memory(&self.engine, &self.identity.node, record);
         if memory
             .finished
             .as_ref()

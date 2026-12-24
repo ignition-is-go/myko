@@ -12,8 +12,8 @@ use std::{cell::Cell, collections::VecDeque, rc::Rc};
 use myko_entry::{
     ChainId, Content, Decision, Declined, Delivery, Entry, EntryId, Finished, FoundPrincipal,
     Keypair, Link, ListVersion, Member, Message, Millis, Motion, NodeId, NodeList, Place,
-    PublicKey, Receipt, RecordId, RecordVersion, Root, Sequence, Signature, Signer, Starts,
-    WallTime,
+    PublicKey, Receipt, RecordId, RecordVersion, Root, Round, Sequence, Signature, Signer, Starts,
+    Term, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
@@ -431,10 +431,11 @@ fn only_voters_take_part() -> Outcome {
     Ok(())
 }
 
-/// A voter that promised a higher round says which. The next try is above it
-/// at once.
+/// A voter that is far above a proposer says so, and the proposer believes no
+/// number it is told. It goes up by one for each try until its number is
+/// above the voter's, also when it is stopped in between.
 #[test]
-fn a_proposer_that_was_outranked_asks_above_what_it_heard() -> Outcome {
+fn a_proposer_goes_up_by_one_number_for_each_try() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let (project, version) = (w.project, RecordVersion(1));
     let motion = Motion::from(&holds("a")?);
@@ -446,23 +447,47 @@ fn a_proposer_that_was_outranked_asks_above_what_it_heard() -> Outcome {
             .ok_or("it asks nobody")
     };
     // The third voter asks three times, and only the second hears it.
-    for _ in 0..3 {
+    for number in 1..=3 {
         let node = w.mesh.node_mut(c)?;
         let ask = asks(&node.decide(project, motion.clone(), version)?, second)?;
+        assert_eq!(ask.term().round.number, number);
         let _ = w.mesh.node_mut(b)?.answer(third, ask)?;
     }
-    let step = w
-        .mesh
-        .node_mut(a)?
-        .decide(project, motion.clone(), version)?;
-    let declined = w.mesh.node_mut(b)?.answer(first, asks(&step, second)?)?;
-    let heard = asks(&declined, first)?;
-    let step = w.mesh.node_mut(a)?.answer(second, heard)?;
-    let Some(myko_node::Outcome::Outranked(round)) = step.outcome else {
-        return Err(format!("not outranked: {step:?}").into());
-    };
-    let again = w.mesh.node_mut(a)?.decide(project, motion, version)?;
-    assert!(asks(&again, second)?.term().round > round);
+    let (mut tries, mut is_restarted) = (0, false);
+    loop {
+        tries += 1;
+        let node = w.mesh.node_mut(a)?;
+        let ask = asks(&node.decide(project, motion.clone(), version)?, second)?;
+        assert_eq!(ask.term().round.number, tries);
+        let answer = asks(&w.mesh.node_mut(b)?.answer(first, ask)?, first)?;
+        if matches!(answer, Message::Promised { .. }) {
+            break;
+        }
+        // The answer names the highest number there is. The voter lies.
+        let Message::Declined { term, .. } = answer else {
+            return Err("it declines".into());
+        };
+        let own = Round {
+            number: u64::MAX,
+            proposer: third,
+        };
+        let lie = Message::Declined {
+            term,
+            why: Declined::At(Some(own)),
+        };
+        let step = w.mesh.node_mut(a)?.answer(second, lie)?;
+        assert_eq!(step.outcome, Some(Learned::Outranked(own)));
+        assert!(step.send.is_empty());
+        if tries == 2 && !is_restarted {
+            is_restarted = true;
+            // It left round 1 when it tried again, and that is on disk.
+            w.mesh.restart(a)?;
+            tries -= 1;
+        }
+        assert!(tries < 5);
+    }
+    let is_third_above = third > first;
+    assert_eq!(tries, if is_third_above { 4 } else { 3 });
     Ok(())
 }
 
@@ -808,8 +833,132 @@ fn what_a_decision_costs() -> Outcome {
     Ok(())
 }
 
+/// The numbers of the rounds that `messages` ask for.
+fn asks(messages: &[(NodeId, Message)]) -> Vec<u64> {
+    messages
+        .iter()
+        .filter_map(|(_, message)| match message {
+            Message::Prepare { term, .. } => Some(term.round.number),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Two voters of three are up, and their own rounds have the numbers 5 and
+/// 1. The third never answers. They decide, whichever of them proposes. The
+/// one ahead asks the other for each number between, in one try. The one
+/// behind goes up by one number for each try.
+#[test]
+fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
+    for (by, tries, trips) in [(0, 1, 7), (1, 5, 6)] {
+        let mut counted = Counted::new(3)?;
+        let owner = counted.nodes[0]
+            .owner_of(&counted.root)?
+            .ok_or("the owner")?;
+        let third = counted.nodes[2].id();
+        for (at, highest) in [(0, 5), (1, 1)] {
+            for number in 1..=highest {
+                let term = Term {
+                    owner,
+                    record: record(counted.root)?,
+                    list: ListVersion::FIRST,
+                    round: Round {
+                        number,
+                        proposer: third,
+                    },
+                };
+                let prepare = Message::Prepare { term, motion: None };
+                let answer = counted.nodes[at].answer(third, prepare)?;
+                assert!(matches!(answer.send[0].1, Message::Promised { .. }));
+            }
+        }
+        let other = 1 - by;
+        let ids = [0, 1].map(|at| counted.nodes[at].id());
+        let motion = Motion::from(&holds("a")?);
+        let (mut tried, mut there_and_back, mut asked) = (0, 0, Vec::new());
+        let decided = 'tries: loop {
+            tried += 1;
+            assert!(tried <= tries, "it is not decided");
+            let mut step =
+                counted.nodes[by].decide(counted.root, motion.clone(), RecordVersion(1))?;
+            loop {
+                step.send.retain(|(to, _)| *to == ids[other]);
+                if let Some(Learned::Decided { finished, .. }) = step.outcome {
+                    break 'tries finished;
+                }
+                let Some((_, message)) = step.send.first().cloned() else {
+                    break;
+                };
+                asked.extend(asks(&step.send));
+                there_and_back += 1;
+                let answer = counted.nodes[other].answer(ids[by], message)?;
+                let (_, answer) = answer.send.into_iter().next().ok_or("no answer")?;
+                step = counted.nodes[by].answer(ids[other], answer)?;
+            }
+        };
+        assert_eq!((tried, there_and_back), (tries, trips), "proposer {by}");
+        assert_eq!(decided.motion, motion);
+        assert_eq!(decided.decision.round.number, 6);
+        let all: &[u64] = if by == 0 {
+            &[6, 2, 3, 4, 5, 6]
+        } else {
+            &[2, 3, 4, 5, 6]
+        };
+        assert_eq!(asked, all);
+    }
+    Ok(())
+}
+
+/// What a voter that lies as a proposer can cost. Each request moves one
+/// voter up by one number, for one signature and one commit. One that asks
+/// for more costs neither. An honest proposer then needs one request for
+/// each of them.
+#[test]
+fn a_lying_proposer_pays_a_request_for_each_number() -> Outcome {
+    const REQUESTS: u64 = 40;
+    let mut counted = Counted::new(3)?;
+    let owner = counted.nodes[0]
+        .owner_of(&counted.root)?
+        .ok_or("the owner")?;
+    let liar = counted.nodes[2].id();
+    let mut ask = |counted: &mut Counted, number| -> Outcome<bool> {
+        let term = Term {
+            owner,
+            record: record(counted.root)?,
+            list: ListVersion::FIRST,
+            round: Round {
+                number,
+                proposer: liar,
+            },
+        };
+        let answer = counted.nodes[0].answer(liar, Message::Prepare { term, motion: None })?;
+        Ok(matches!(answer.send[0].1, Message::Promised { .. }))
+    };
+    let (signed, commits) = (counted.signed.get(), counted.commits.get());
+    for number in [2, 1_000, u64::MAX] {
+        assert!(!ask(&mut counted, number)?);
+    }
+    assert_eq!(
+        (counted.signed.get(), counted.commits.get()),
+        (signed, commits)
+    );
+    for number in 1..=REQUESTS {
+        assert!(ask(&mut counted, number)?);
+    }
+    assert_eq!(counted.signed.get() - signed, REQUESTS);
+    assert_eq!(counted.commits.get() - commits, REQUESTS);
+    // The voter it moved proposes. Each of the 40 numbers, and the one it
+    // proposes in, takes a trip to the other voter, after one that says how
+    // far behind that voter is.
+    let cost = counted.decide(1)?;
+    assert_eq!(cost.trips, REQUESTS + 3);
+    // Both are level from there on.
+    assert_eq!(counted.decide(2)?.trips, 1);
+    Ok(())
+}
+
 /// A voter whose disk refuses a write hands out nothing, at every step, and
-/// nothing after it. What it shows an operator is what it kept before.
+/// nothing after it, to a voter or to an operator.
 #[test]
 fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
     for failing in 0..4 {
@@ -835,7 +984,6 @@ fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
             };
             counted.is_full.set(number == failing);
             let node = &mut counted.nodes[at];
-            let (waited, newest) = (node.waiting(), node.newest(&job));
             let answered = node.answer(from, message.clone());
             if number < failing {
                 let next = answered?.send.into_iter().find(|(to, _)| *to != node.id());
@@ -857,13 +1005,10 @@ fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
                 node.decide(counted.root, motion, RecordVersion(1)),
                 Err(WriteError::Journal(_))
             ));
-            // Its open tries are over, and what it kept stands.
-            assert!(node.waiting().len() <= waited.len());
-            // NOTE(ts): `Node::take` counts an entry before it is stored, so
-            // the entry of the last step still shows here.
-            if number < 3 {
-                assert_eq!(node.newest(&job), newest);
-            }
+            // It shows nothing, neither what it kept before nor what failed.
+            assert!(node.failure().is_some());
+            assert!(node.waiting().is_empty());
+            assert_eq!(node.newest(&job), None);
             break;
         }
     }

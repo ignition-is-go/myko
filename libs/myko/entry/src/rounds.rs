@@ -354,8 +354,10 @@ pub struct Proposal {
 /// Why a voter did not do what a proposer asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Declined {
-    /// It promised this higher round.
-    Promised(Round),
+    /// Its own round for this record is this one, or none yet under this
+    /// list. It signs nothing below it, and promises only a round above it
+    /// whose number is at most one more.
+    At(Option<Round>),
     /// The version asked about is finished. This is the newest one.
     Finished(Box<Finished>),
     /// It would not have this motion decided. It says so only before it
@@ -427,7 +429,9 @@ impl Message {
             Self::Declined { term, why } => {
                 term.write(writer.tag(5));
                 match why {
-                    Declined::Promised(round) => round.write(writer.tag(1)),
+                    Declined::At(round) => {
+                        write_option(writer.tag(1), round.as_ref(), Round::write);
+                    }
                     Declined::Finished(finished) => finished.write(writer.tag(2)),
                     Declined::Unwilling => {
                         writer.tag(3);
@@ -473,7 +477,7 @@ impl Message {
             5 => Self::Declined {
                 term,
                 why: match reader.tag("why it was declined")? {
-                    1 => Declined::Promised(Round::read(&mut reader)?),
+                    1 => Declined::At(read_option(&mut reader, "its own round", Round::read)?),
                     2 => Declined::Finished(Box::new(Finished::read(&mut reader)?)),
                     3 => Declined::Unwilling,
                     tag => {
@@ -499,8 +503,8 @@ impl Message {
 /// What a voter keeps on disk of one record, written before it answers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Memory {
-    /// The highest round it promised or voted in, under this version of the
-    /// node list. A promise binds under no other.
+    /// Its own round: the highest it promised or signed in, under this version
+    /// of the node list. Round numbers start again under the next one.
     pub promised: Option<(ListVersion, Round)>,
     /// Its latest vote, which is the one of the highest round, with its
     /// motion, and when the node first voted for that version, by its own

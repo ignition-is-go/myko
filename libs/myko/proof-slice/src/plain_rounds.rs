@@ -21,6 +21,7 @@ pub struct Cast {
 /// What one voter has on its page for the record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Voter {
+    /// Its own round, the highest it promised or signed in.
     pub promised: Round,
     pub cast: Option<Cast>,
     /// The newest version it knows to be finished. Zero for none.
@@ -30,8 +31,8 @@ pub struct Voter {
 /// What a voter says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Says {
-    /// It promised this higher round.
-    Higher(Round),
+    /// Its own round is this one, so it does not do what was asked.
+    At(Round),
     /// This version is finished already.
     Newest(u64),
     Unwilling,
@@ -67,8 +68,11 @@ impl Voter {
         if !is_willing {
             return Says::Unwilling;
         }
-        if round < self.promised {
-            return Says::Higher(self.promised);
+        // It goes up, and by one number at most.
+        let is_next = round.0 == self.promised.0 && round.1 > self.promised.1
+            || round.0 == self.promised.0.saturating_add(1);
+        if !is_next || round.0 == 0 {
+            return Says::At(self.promised);
         }
         self.promised = round;
         Says::Promises(self.cast.clone(), self.newest)
@@ -86,7 +90,7 @@ impl Voter {
             return Says::Newest(self.newest);
         }
         if self.promised > asked.round {
-            return Says::Higher(self.promised);
+            return Says::At(self.promised);
         }
         let has_a_majority =
             !asked.has_a_bad_promise && asked.shown.len().saturating_mul(2) > voters;

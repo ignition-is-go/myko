@@ -466,17 +466,18 @@ fn hold_to_it(folder: &Path, count: usize, said: &Said) -> Outcome {
                 let (_, message) = step.send.into_iter().next().ok_or("no answer")?;
                 Ok(message)
             };
-            if let Some(promised) = said.promised.get(&at) {
-                let Message::Declined {
-                    why: myko_entry::Declined::Promised(round),
-                    ..
-                } = ask(0)?
-                else {
-                    return Err(format!("voter {at} forgot its promise of {promised}").into());
-                };
-                assert!(round >= *promised, "voter {at} forgot {promised}");
-            }
-            let Message::Promised { promised, .. } = ask(1_000_000)? else {
+            // No round has the number 0, so the answer is the voter's own.
+            let Message::Declined {
+                why: myko_entry::Declined::At(own),
+                ..
+            } = ask(0)?
+            else {
+                return Err(format!("voter {at} promises round 0").into());
+            };
+            let promised = said.promised.get(&at).copied();
+            assert!(own >= promised, "voter {at} forgot {promised:?}");
+            let Message::Promised { promised, .. } = ask(own.map_or(0, |own| own.number) + 1)?
+            else {
                 return Err("a voter is free to promise a higher round".into());
             };
             for vote in said.votes.get(&at).into_iter().flatten() {

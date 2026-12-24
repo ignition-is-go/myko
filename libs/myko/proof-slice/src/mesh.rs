@@ -8,12 +8,12 @@ use std::{
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Authority, Ballot, CONTROL, ChainHead, ChainId, Change, Content,
-    Decision, Delivery, Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Grant,
-    Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, MajorityRefused,
-    Member, Message, Millis, Motion, NodeList, Opens, Payload, Place, PrincipalId, RecordId,
-    RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet, Salt, Scope, Seen,
-    Sequence, Signer as _, Signs, Statement, Subject, Term, ThingId, TypeName, Unsigned, Vote,
-    WallTime,
+    Decision, Declined, Delivery, Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
+    Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion,
+    MajorityRefused, Member, Message, Millis, Motion, NodeList, Opens, Payload, Place, PrincipalId,
+    RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet, Salt, Scope,
+    Seen, Sequence, Signer as _, Signs, Statement, Subject, Term, ThingId, TypeName, Unsigned,
+    Vote, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
@@ -758,21 +758,33 @@ impl Mesh {
             .ok_or("no other voter")?
             .node;
         let record = RecordId::new(ballot.root, &ballot.ty, &ballot.subject);
-        let round = Round {
-            number: 1_000,
+        let mut round = Round {
+            number: 1,
             proposer: asks,
         };
-        let term = Term {
-            owner: ballot.owner,
-            record,
-            list: ballot.list,
-            round,
-        };
-        let step = self
-            .node_mut(voter)?
-            .answer(asks, Message::Prepare { term, motion: None })?;
-        let Some((_, Message::Promised { promised, .. })) = step.send.into_iter().next() else {
-            return Ok(None);
+        let promised = loop {
+            let term = Term {
+                owner: ballot.owner,
+                record: record.clone(),
+                list: ballot.list,
+                round,
+            };
+            let step = self
+                .node_mut(voter)?
+                .answer(asks, Message::Prepare { term, motion: None })?;
+            match step.send.into_iter().next() {
+                Some((_, Message::Promised { promised, .. })) => break promised,
+                Some((
+                    _,
+                    Message::Declined {
+                        why: Declined::At(Some(own)),
+                        ..
+                    },
+                )) if own.number >= round.number => {
+                    round.number = own.number.checked_add(1).ok_or("the last round")?;
+                }
+                _ => return Ok(None),
+            }
         };
         let finished = promised
             .finished

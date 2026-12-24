@@ -1163,7 +1163,8 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         .ballot(term.owner, term.record.root(), RecordVersion(2), term.list)
         .vote(&term.round, node(1), &key(1));
     let declined = [
-        Declined::Promised(term.round),
+        Declined::At(Some(term.round)),
+        Declined::At(None),
         Declined::Finished(Box::new(below.clone())),
         Declined::Unwilling,
     ];
@@ -1226,7 +1227,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:2fd1933d013c79464d99f6804c9cf2e69caa1795102ec2ce72c24f26dd44edec"
+        "blake3:1949a8e4d4052beff26c1048b7bdc64d7e4f22bff310a8856a8691a6b3a57f00"
     );
     Ok(())
 }
