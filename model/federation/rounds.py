@@ -77,6 +77,7 @@ RULES = {
     "minority-change": (11, "a voter moves only with a finished change"),
     "move-again": (11, "a voter moves once to each list version"),
     "names-not-held": (11, "a voter moves only once it holds what the change names"),
+    "removed-not-held": (11, "a node that is not on the new list moves only once it holds what the change names"),
     "take-lower": (11, "a voter takes over the highest carried vote"),
 }
 # Not in the text. "replace-own" is the earlier wording, by which the carried vote replaces the voter's own one, "even
@@ -336,16 +337,13 @@ class Rounds:
 
             # Sentence 11: move to the next list version.
             for LL in {L, L - 1} if "move-again" in D and L > 1 else {L}:
-                if LL + 1 not in self.cands or i not in self.later[LL]:
-                    continue
+                if LL + 1 not in self.cands or phase == "all" and i not in self.later[LL]:
+                    continue        # in a safe run a node that is on no later list never signs again, moved or not
                 found = self.changes(s, me[PATH], LL, top)
                 for (c, w, named, need), how in found.items():
                     member = i in self.cands[LL + 1][c]
-                    if member and max(me[FIN], self.below(w)) < named and "names-not-held" not in D:
-                        continue
-                    if not member and LL == L:      # no voter there, so it only follows the list
-                        go(f"{nm[i]} follows to list {L + 1} {how}", need, i,
-                           put(me, PATH=me[PATH] + ((c, w, named),), P=0, LP=0, LW=None, READ=None))
+                    if max(me[FIN], self.below(w)) < named and "names-not-held" not in D and (
+                            member or "removed-not-held" not in D):
                         continue
                     if LL < L:
                         if me[PATH][LL - 1] != (c, w, named):
@@ -359,10 +357,10 @@ class Rounds:
                        f"and names version {named}", need, i,
                        put(me, PATH=me[PATH] + ((c, w, named),), P=0, W=keep, FIN=fin, LP=0, LW=None, READ=None))
                 # The newest list it holds may be two versions on. It then moves there with that change alone.
-                for c in {k[0] for k in found} if LL == L and L + 2 in self.cands and i in self.later[L + 1] else ():
+                for c in {k[0] for k in found} if LL == L and L + 2 in self.cands else ():
                     path = me[PATH] + ((c, None, -1),)
                     for (c2, w, named, need), how in self.changes(s, path, L + 1, top).items():
-                        if i in self.cands[L + 2][c2] and max(me[FIN], self.below(w)) >= named:
+                        if max(me[FIN], self.below(w)) >= named:
                             go(f"{nm[i]} moves past list {L + 1} to list {L + 2} = {self.name(self.cands[L + 2][c2])} "
                                f"{how}, which carries {w} and names version {named}", need, i,
                                put(me, PATH=path + ((c2, w, named),), P=0, W=max((me[W], w), key=self.pos),
@@ -1093,10 +1091,10 @@ BACK3 = dict(nodes="ABCD", base="ABC", cands={2: ("BCD",), 3: ("ABC",)})
 STAY3 = dict(nodes="ABCD", base="ABC", cands={2: ("ABD",), 3: ("ABC",)})
 scenario("A stays, ABC to ABD", "return", ("restart-rounds", "serves-old-list"), V=1, K=1, **SWAP)
 scenario("A leaves and returns, AB to B to AB", "return", ("restart-rounds",), V=1, K=2, **BACK2)
-scenario("A leaves and returns, ABC to BCD to ABC", "return", ("restart-rounds",), V=1, K=1, **BACK3)
-scenario("A stays through two, ABC to ABD to ABC", "return", ("restart-rounds",), V=1, K=1, **STAY3)
+scenario("A leaves and returns, ABC to BCD to ABC", "return", ("restart-rounds",), V=1, K=1, fin=False, **BACK3)
+scenario("A stays through two, ABC to ABD to ABC", "return", ("restart-rounds",), V=1, K=1, fin=False, **STAY3)
 scenario("live: A leaves and returns, AB to B to AB", "return", live=True, V=1, K=2, KL=2, **BACK2)
-scenario("live: A leaves and returns, ABC to BCD to ABC", "return", live=True, V=1, K={1: 2, 2: 1, 3: 1}, KL=1, **BACK3)
+scenario("live: A leaves and returns, ABC to BCD to ABC", "return", live=True, V=1, K={1: 2, 2: 1, 3: 1}, KL=2, **BACK3)
 
 scenario("3 voters, 1 version", "live", ("refuse-second",), live=True, V=1, K=3, **ABC)
 scenario("3 voters, 2 versions", "live", live=True, V=2, K=2, **ABC)
@@ -1104,7 +1102,7 @@ scenario("5 voters, 1 version", "live", live=True, V=1, K=2, nodes="ABCDE", base
 scenario("AB to BC, 1 version", "live", ("hash-only", "list-refuse-second"), live=True, V=1, K=2, KL=2, **SMALL)
 scenario("AB to BC, 2 versions", "live", live=True, V=2, K={1: 2, 2: 1}, KL=2, **SMALL)
 # Any three of A, B, C, D hold a majority of ABC and of ABD, so this run covers the loss of any one machine.
-scenario("ABC to ABD, majorities stay", "live", ("tables-dropped",), live=True, V=1, K={1: 2, 2: 1}, KL=2, **SWAP)
+scenario("ABC to ABD, majorities stay", "live", ("tables-dropped", "removed-not-held"), live=True, V=1, K={1: 2, 2: 1}, KL=2, **SWAP)
 scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds", "frozen-no-promise"), live=True, V=1,
          K=1, KL=3, **RIVAL)
 scenario("AB to BC to C, majorities stay", "live", live=True, V=1, K=2, KL=2, nodes="ABC", base="AB",

@@ -142,10 +142,6 @@ class Removal:
                 for (w, r, need), how in found.items():
                     if "receipts-not-carried" in D:
                         r = NONE
-                    if i not in self.lists[L]:      # no voter there, so it only follows the list
-                        go(f"{nm[i]} follows to list {L + 1} {how}", need, i,
-                           put(me, L_=L + 1, P=0, CHG=None, MOVED=me[MOVED] + ((w, r, me[CHG]),), READ=None))
-                        continue
                     keep = max((x for x in (me[W], w) if x), default=None)
                     go(f"{nm[i]} moves to list {L + 1} {how}, which carries the vote {w} and receipts up to "
                        f"{show(r[0])} of list {r[1]}", need, i,

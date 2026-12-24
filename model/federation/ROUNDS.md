@@ -18,8 +18,8 @@ text splits a version in 8 steps in this model (group `literal`).
    the record version, the list version, the round, the hash of the change and, for a change of the list, what sentence
    10 makes it carry. The hash leaves the acceptances of sentence 9 out.
 2. **Round.** A round belongs to one list version. It is a number and the node id of the one proposer that may use it,
-   ordered by number and then id. Numbers start again at 1 under each list version, and a voter refuses to promise a number more than one above the
-   number of its own round for that record.
+   ordered by number and then id. Numbers start again at 1 under each list version, and a voter refuses to promise a
+   number more than one above the number of its own round for that record.
 3. **Disk.** For each record a voter keeps on disk its own round, its newest finished version and its kept vote. Its own
    round is the highest it promised or signed in under the current list. Its kept vote is the last vote it signed or
    took over. Votes and finished versions are always kept, shown and carried whole. Whole means with the change, and
@@ -32,8 +32,8 @@ text splits a version in 8 steps in this model (group `literal`).
    version and its kept vote, both whole.
 6. **Proposal.** With promises for its round from a majority of the current list's voters, itself included, a voter may
    propose the version after the newest finished one that it holds or was shown. The change must be the one named by the
-   highest vote (11) shown for that version, and is free only when no vote for that version is shown.
-   The same promises serve for later versions in that round. A sole voter is no exception.
+   highest vote (11) shown for that version, and is free only when no vote for that version is shown. The same promises
+   serve for later versions in that round. A sole voter is no exception.
 7. **Signing.** A proposal travels with its promises and the finished version below it. A voter signs it when the
    promises bear out sentence 6, the round is not below its own, it has signed no other change for that version in that
    round, it does not hold that version finished, and the change is valid judged only by itself and the finished version
@@ -48,10 +48,11 @@ text splits a version in 8 steps in this model (group `literal`).
     whole, own or taken over, whose version the voter does not hold finished, the hash of a table that names the newest
     finished version of every record it holds, and the receipts that bind it. From then on the voter signs nothing
     under the old list but promises and votes for the change of the list.
-11. **Move.** Votes of a record are ordered by version, then list version, then round. A node acts only under the newest
-    list it holds, and may pass over a list. A voter of a newer list moves to it once, when it holds the finished change
-    and every finished version that its tables name, or a later one. For each record it then takes over the highest vote
-    carried if that is higher than its own. The tables are kept until every voter of the new list has moved.
+11. **Move.** Votes of a record are ordered by version, then list version, then round. A node acts only under the
+    newest list it moved to, and may pass over a list. A node, on the new list or not, moves to it once, when it holds
+    the finished change and every finished version that its tables name, or a later one. For each record it then takes
+    over the highest vote carried if that is higher than its own. The tables are kept until every voter of the new list
+    has moved.
 12. **Receipts.** A voter signs receipts for one branch of a fork only, and carried receipts bind it like its own. A
     branch stands when a majority of one list's voters signed receipts for it under that list version. Receipts under
     two list versions are never added together.
@@ -63,7 +64,7 @@ text splits a version in 8 steps in this model (group `literal`).
     shown.
 15. **Old votes.** A vote for a removal does not count in sentence 6 when a receipt shown was signed under a list
     version newer than that vote's.
-16. **Change of a level.** A change that raises a package to a new major is valid only with statements of readiness
+16. **Change of a level.** A change of a package's level is valid only with statements of readiness for that major
     signed by a majority of the voters of the list that the vote names. A statement names the voter, the package, the
     newest major that its build reads, and the finished version that the change follows. It counts for that change only.
     When a change was carried to a new list and lacks statements there, voters of the new list whose builds read that
@@ -80,9 +81,10 @@ What follows from them:
 - **Two changes in a row.** A voter moves only when it holds everything named, so its own table names it again. A vote
   it took over is its kept vote, so it carries that on. The newest change alone is enough for every voter, also for one
   that was on a list between and passed over it.
-- **A voter that comes back after a year.** Its old promises and votes name an older list version, so they count for
-  nothing that is still open, and no voter that moved signs for a proposal made with them (5, 11). It moves with the
-  newest change like any other voter (group `return`).
+- **A voter that comes back after a year.** The promises it gave and the ones it collected name an older list version.
+  No voter that moved signs for them or counts them (5, 11). Its kept vote ranks below every vote for that version
+  under a newer list (11).
+  It moves with the newest change like any other voter (group `return`).
 - **Two rival changes** are two values for one version of the list. A voter that signed one may sign the other in a
   higher round.
 - **Competing proposers** can delay each other without end. The runs show that a decision stays possible, not that
@@ -126,21 +128,28 @@ The final review of 88f741e8 showed that this model still kept rules which no se
 
 | what the model did, and no sentence said | now | the run without it |
 | --- | --- | --- |
-| 15. Votes were ordered by version before list version and round | Stated (11) | `version-first`, SPLIT 12 (ABC to C) and SPLIT_BCD (ABC to BCD) |
+| 15. Votes were ordered by version before list version and round | Stated (11) | `version-first`, SPLIT 12 (ABC to C) and 16 (ABC to BCD) |
 | 16. A proposal brought the finished version below it, and the voter kept that | Stated (3, 7) | `below-missing`, SPLIT 11 |
 | 17. A proposer that was shown a vote for a version above the next one waited | Dropped. With 16 no such vote is shown | It hid that `below-missing` splits. It was reported as STUCK |
 | 18. A frozen voter promised rounds of the change of the list. Sentence 10 forbade it | Stated (10) | `frozen-no-promise`, STUCK 3 |
 | 19. Old messages were kept forever, and with them the tables | Stated (11) | `tables-dropped`, STUCK 3 |
 | 20. A voter moved through every list in order | Dropped. A voter may pass over a list (11) | passes (groups `chain` and `return`) |
 | 21. A vote for a change named no finished version for a record with an open vote | Dropped. The table names every record (10) | passes |
-| 22. A round of an older list with the same number was another round | Stated (2) | not a rule that can split. Without it a voter only refuses more (inferred) |
+| 22. A voter that is not on the new list never moved, unless it was on a later one. Sentence 11 made it act under the new list as soon as it held the change | It moves like every other node, and only when it holds what the tables name (11) | `removed-not-held`, STUCK 8 |
+| 23. A round of an older list with the same number was another round | Stated (2) | not a rule that can split. Without it a voter only refuses more (inferred) |
+
+Fault 22 is new, and the review did not have it. In A, B, C to A, B, D, voters B and C decide a version and only B holds
+it finished. A and B sign the change, and the table of B names that version. C hears of the change and stops acting
+under the old list. Now B is lost. No machine that is left can show the finished version, so nobody moves, and A alone
+cannot sign the change again. With sentence 11 as it is now, C stays under the old list, and A and C sign the change
+again with the open vote of C. Whoever moved holds everything that the next one needs.
 
 Two rules of the text were not strong enough or were never dropped alone:
 
 | rule | now | the run without it |
 | --- | --- | --- |
-| 23. A and B alone met sentence 9 for A, B, D, so a mistyped D passed | Every added voter accepts (9) | `added-by-majority`, STUCK 3 |
-| 24. "A node acts only under the newest list it holds" | Unchanged (11) | `serves-old-list`, SPLIT 12 |
+| 24. A and B alone met sentence 9 for A, B, D, so a mistyped D passed | Every added voter accepts (9) | `added-by-majority`, STUCK 3 |
+| 25. A node acts only under the newest list | Dropped alone for the first time (11) | `serves-old-list`, SPLIT 12 |
 
 ## A round number that nobody can pass
 
