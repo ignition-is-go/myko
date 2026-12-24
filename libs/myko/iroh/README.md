@@ -13,7 +13,7 @@ handle.dial(peer_key, peer_address, About::Everything).await?;
 handle.with(move |node| node.write(root, draft)).await??;
 ```
 
-Give the endpoint `.transport_config(options.transport())`. Without it a connection may store 1.25 MB on each stream before this crate sees it.
+Give the endpoint `.transport_config(options.transport().build())`. Without it a connection may store 1.25 MB on each stream before this crate sees it.
 
 The program makes the endpoint. So it decides which relays, lookups and local addresses are used, and other protocols share the endpoint. This crate names none. The endpoints of the tests have no relay, no lookup and no port mapping, and are bound to this machine.
 

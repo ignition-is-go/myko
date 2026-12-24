@@ -4,7 +4,10 @@
 #![allow(dead_code, clippy::panic)]
 
 use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,6 +30,8 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 pub type Outcome<T = ()> = Result<T, Failure>;
 pub type Handle = Peering<RedbJournal, Keypair>;
 pub type TestNode = Node<Held<RedbJournal>, Keypair>;
+
+pub const SLOW: &str = "test/slow/1";
 
 pub struct System;
 
@@ -72,7 +77,7 @@ pub async fn endpoint(number: u8, port: u16) -> Outcome<Endpoint> {
 pub async fn endpoint_of(key: SecretKey, port: u16) -> Outcome<Endpoint> {
     Ok(Endpoint::builder(presets::Minimal)
         .secret_key(key)
-        .transport_config(Options::default().transport())
+        .transport_config(Options::default().transport().build())
         .relay_mode(RelayMode::Disabled)
         .portmapper_config(PortmapperConfig::Disabled)
         .clear_ip_transports()
@@ -126,6 +131,16 @@ pub async fn start(
             "test/echo/1",
             Limit::NONE,
             Box::new(|_, _, body: &[u8]| Ok(body.to_vec())),
+        );
+        // Keeps the node's thread for as many milliseconds as it is told.
+        hub.on(
+            SLOW,
+            Limit::NONE,
+            Box::new(|_, _, body: &[u8]| {
+                let millis = body.first().copied().unwrap_or(0);
+                std::thread::sleep(Duration::from_millis(u64::from(millis)));
+                Ok(Vec::new())
+            }),
         );
         Ok(hub)
     })
@@ -390,5 +405,143 @@ impl Opened {
         let mut bytes = vec![0; usize::try_from(u32::from_be_bytes(length))?];
         self.receive.read_exact(&mut bytes).await?;
         Ok(myko_peer::Frame::decode(&bytes)?)
+    }
+}
+
+/// From now on an endpoint of this process hears only what comes from these
+/// ports. Two endpoints tell each other their addresses, so without this they
+/// find a way past a proxy that delays or cuts what is between them.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn hear_only(endpoint: &Endpoint, ports: &[u16]) -> Outcome {
+    use std::os::fd::BorrowedFd;
+    // What a filter of the kernel is made of: load two bytes, go on past so
+    // many steps when they are equal, and answer how many bytes to keep.
+    const LOAD: u16 = 0x28;
+    const IS_EQUAL: u16 = 0x15;
+    const ANSWER: u16 = 0x06;
+    let mut steps = vec![socket2::SockFilter::new(LOAD, 0, 0, 0)];
+    for port in ports {
+        // The first two bytes of a datagram are the port it comes from.
+        steps.push(socket2::SockFilter::new(IS_EQUAL, 0, 1, u32::from(*port)));
+        steps.push(socket2::SockFilter::new(ANSWER, 0, 0, u32::MAX));
+    }
+    steps.push(socket2::SockFilter::new(ANSWER, 0, 0, 0));
+    let own = endpoint.bound_sockets();
+    let mut found = 0;
+    for file in std::fs::read_dir("/proc/self/fd")? {
+        let number = file?.file_name().to_string_lossy().parse()?;
+        // SAFETY: it is used only while this process, which holds the
+        // endpoint, keeps the socket. Any other file answers with an error.
+        let socket = unsafe { BorrowedFd::borrow_raw(number) };
+        let socket = socket2::SockRef::from(&socket);
+        let address = socket
+            .local_addr()
+            .ok()
+            .and_then(|address| address.as_socket());
+        let is_udp = socket
+            .r#type()
+            .is_ok_and(|kind| kind == socket2::Type::DGRAM);
+        if is_udp && address.is_some_and(|address| own.contains(&address)) {
+            socket.attach_filter(&steps)?;
+            found += 1;
+        }
+    }
+    if found == 0 {
+        return Err("the socket of the endpoint was not found".into());
+    }
+    Ok(())
+}
+
+/// Passes datagrams between an endpoint and those that dial it, each `lag`
+/// late. Ends when it is dropped.
+pub struct Lag {
+    pub port: u16,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Lag {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Reads datagrams of one socket and hands each on when it is due.
+async fn delay(
+    from: std::sync::Arc<tokio::net::UdpSocket>,
+    lag: Duration,
+    to: tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, SocketAddr, Vec<u8>)>,
+) {
+    let mut bytes = vec![0; 65536];
+    while let Ok((size, client)) = from.recv_from(&mut bytes).await {
+        let datagram = bytes.get(..size).unwrap_or_default().to_vec();
+        if to
+            .send((tokio::time::Instant::now() + lag, client, datagram))
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+impl Lag {
+    pub async fn new(target: u16, lag: Duration) -> Outcome<Self> {
+        use std::sync::Arc;
+        let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+        let port = front.local_addr()?.port();
+        let task = tokio::spawn(async move {
+            let mut tasks = tokio::task::JoinSet::new();
+            let (send, mut forth) = tokio::sync::mpsc::unbounded_channel();
+            tasks.spawn(delay(Arc::clone(&front), lag, send));
+            let mut backs: BTreeMap<SocketAddr, Arc<tokio::net::UdpSocket>> = BTreeMap::new();
+            while let Some((due, client, datagram)) = forth.recv().await {
+                tokio::time::sleep_until(due).await;
+                if !backs.contains_key(&client) {
+                    let Ok(back) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
+                        return;
+                    };
+                    let back = Arc::new(back);
+                    let (send, mut coming) = tokio::sync::mpsc::unbounded_channel();
+                    tasks.spawn(delay(Arc::clone(&back), lag, send));
+                    let front = Arc::clone(&front);
+                    tasks.spawn(async move {
+                        while let Some((due, _, datagram)) = coming.recv().await {
+                            tokio::time::sleep_until(due).await;
+                            front.send_to(&datagram, client).await.ok();
+                        }
+                    });
+                    backs.insert(client, back);
+                }
+                if let Some(back) = backs.get(&client) {
+                    back.send_to(&datagram, ("127.0.0.1", target)).await.ok();
+                }
+            }
+        });
+        Ok(Self { port, task })
+    }
+}
+
+impl Stranger {
+    /// Proves a key that is named nowhere, and asks without end for what
+    /// keeps the node's thread `millis` each time. Answers how many asks
+    /// were answered when it is cut off.
+    pub async fn pester(&self, to: EndpointAddr, millis: u8, count: &AtomicU64) -> Outcome {
+        let mut opened = self.open(&to).await?;
+        let hello = self.proof(&opened.connection, &to, &self.keys())?;
+        opened.send(&myko_peer::Frame::Hello(hello)).await?;
+        let ask = |id| myko_peer::Frame::Ask {
+            id,
+            kind: SLOW.into(),
+            body: vec![millis],
+        };
+        for id in 0..4 {
+            opened.send(&ask(id)).await?;
+        }
+        for id in 4.. {
+            while !matches!(opened.hear().await?, myko_peer::Frame::Answer { .. }) {}
+            count.fetch_add(1, Ordering::Relaxed);
+            opened.send(&ask(id)).await?;
+        }
+        Ok(())
     }
 }

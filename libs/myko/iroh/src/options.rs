@@ -1,6 +1,6 @@
 //! What an operator can set about the connections themselves.
 
-use iroh::endpoint::{QuicTransportConfig, VarInt};
+use iroh::endpoint::{QuicTransportConfig, QuicTransportConfigBuilder, VarInt};
 
 /// Limits and times, besides those of [`myko_peer::Options`]. A time is in
 /// milliseconds. A limit in time is off at 0.
@@ -52,16 +52,24 @@ impl Default for Options {
 }
 
 impl Options {
-    /// The endpoint's own defaults, with `stranger_window_bytes` for what a
+    /// To be built by the program, which can set more. The endpoint's own
+    /// defaults, with `stranger_window_bytes` for what a
     /// connection may send at first. An endpoint without this keeps up to
     /// 1.25 MB for each stream of a connection that proved nothing.
     ///
     /// Another protocol on the same endpoint has this window as well, until
     /// it sets one of its own on the connection.
     #[must_use]
-    pub fn transport(&self) -> QuicTransportConfig {
-        QuicTransportConfig::builder()
-            .receive_window(VarInt::from_u32(self.stranger_window_bytes))
-            .build()
+    pub fn transport(&self) -> QuicTransportConfigBuilder {
+        QuicTransportConfig::builder().receive_window(window(self.stranger_window_bytes))
+    }
+}
+
+/// A window of so many bytes, where 0 is no limit.
+pub fn window(bytes: u32) -> VarInt {
+    if bytes == 0 {
+        VarInt::MAX
+    } else {
+        VarInt::from_u32(bytes)
     }
 }
