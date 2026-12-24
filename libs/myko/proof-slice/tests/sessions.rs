@@ -733,6 +733,27 @@ fn a_proof_is_the_persons_own_word_for_one_statement_at_one_place() -> Outcome {
 }
 
 #[test]
+fn a_proof_is_the_word_of_the_sessions_own_person() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let home = desk.home();
+    // The owner signs in on the proof page, for a session of the person's.
+    let login = desk.account(0, desk.w.owner, "the owner")?;
+    let entry = desk.through(
+        ("tab", session),
+        (home, None),
+        Desk::removal(session, &[])?,
+        |proof, said| {
+            proof.login = login;
+            said.subject = "the owner".into();
+        },
+    )?;
+    let [a, ..] = desk.voters;
+    assert_eq!(desk.w.mesh.deliver(a, &entry)?, UNPROVEN);
+    Ok(())
+}
+
+#[test]
 fn a_proof_does_not_serve_twice() -> Outcome {
     let mut desk = Desk::new()?;
     let session = desk.session("tab")?;
@@ -766,6 +787,16 @@ fn a_proof_page_is_on_a_node_of_the_owner_with_that_role() -> Outcome {
         let node = desk.w.mesh.clone_machine(a)?;
         assert_eq!(desk.w.mesh.deliver(node, &entry)?, UNPROVEN);
     }
+    // The right node, with a page for sessions. Its provider's client asks
+    // for the person less often.
+    desk.proofs[0] = desk.a_page(0, a, false)?;
+    let entry = desk.through(
+        ("tab", session),
+        (home, None),
+        Desk::removal(session, &[])?,
+        |_, said| said.client = "sessions".into(),
+    )?;
+    assert_eq!(desk.w.mesh.deliver(a, &entry)?, UNPROVEN);
     Ok(())
 }
 
@@ -1245,5 +1276,69 @@ fn a_receipt_does_not_carry_a_write_past_the_end_of_its_session() -> Outcome {
         desk.verdict(b, &write)?,
         Verdict::NotInForce(Lapse::Expired { .. })
     ));
+    Ok(())
+}
+
+/// Anybody can found a principal and state under it that an account of their
+/// own is the owner's.
+#[test]
+fn a_session_under_another_principal_is_worth_nothing_here() -> Outcome {
+    let mut desk = Desk::new()?;
+    let (device, person, owner) = (desk.device, desk.person, desk.w.owner);
+    let theirs = Root::Principal(person);
+    let issuer = desk.issuer(0)?;
+    let node = desk.w.mesh.node(device)?.id();
+    let keys = IssuerKeys::new(
+        Arc::clone(&issuer),
+        vec![Provider::key(0)?],
+        WallTime(1_000_000),
+    )
+    .ok_or("one key")?;
+    let mut stated = Vec::new();
+    for statement in [
+        Statement::Login(Login {
+            principal: owner,
+            issuer: Arc::clone(&issuer),
+            subject: ACCOUNT.into(),
+        }),
+        Statement::IssuerKeys(keys),
+        Statement::SignInPage(SignInPage {
+            node,
+            issuer,
+            client: "sessions".into(),
+            signs_in_for: SignsInFor::Sessions {
+                longest: Millis(LONGEST),
+            },
+        }),
+    ] {
+        stated.push(desk.state_at(device, theirs, statement)?);
+    }
+    let [login, keys, page] = stated.as_slice() else {
+        return Err("three statements".into());
+    };
+    desk.login[0] = login.header().id();
+    desk.keys[0] = keys.header().id();
+    desk.page[0] = page.header().id();
+    let session = desk.signed_in(desk.terms("tab"))?;
+    let session = desk.state_at(device, theirs, Statement::Session(session))?;
+    let [a, ..] = desk.voters;
+    for entry in stated.iter().chain([&session]) {
+        desk.hear(entry, &[a])?;
+    }
+    let mut change = desk.change("tab", session.header().id(), "one")?;
+    change.made_for = owner;
+    change.by = ActsBy::Session {
+        session: session.header().id(),
+        grant: None,
+        proof: None,
+    };
+    let write = desk.said_by(
+        "tab",
+        desk.w.project,
+        None,
+        &Content::Change(Box::new(change)),
+    )?;
+    let verdict = desk.w.mesh.deliver(a, &write)?;
+    assert_eq!(verdict, Verdict::Refused(Refusal::NotAStatement));
     Ok(())
 }

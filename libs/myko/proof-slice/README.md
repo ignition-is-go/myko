@@ -2,16 +2,17 @@
 
 The proof slice is the smallest end-to-end version of the federated model. Its thirty-one failure cases gate the entry format. Nothing else is built on the format until they pass.
 
-This is the first unit of it. It holds the shape of the code and the cases as tests. Twelve cases pass. Nineteen are ignored, and each names the unit of work it waits for.
+This is the first unit of it. It holds the shape of the code and the cases as tests. Fourteen cases pass. Seventeen are ignored, and each names the unit of work it waits for.
 
 | Crate | Holds |
 | --- | --- |
 | `myko-entry` | The signed format. Ids, the one byte form of every signed value, chain links, receipts and majority proofs. It reads no clock, file or random source. |
 | `myko-journal` | The `Journal` trait, an in-memory journal, and one check of the trait's contract for every journal to run. |
 | `myko-node` | A node. One key, one journal, and the checks an entry passes before the node holds it. |
-| `myko-proof-slice` | The test mesh and the cases. |
+| `myko-sign-in` | The check of a provider's token, and what a page and the node that serves it say to each other. |
+| `myko-proof-slice` | The test mesh, a test provider and the cases. |
 
-None of the four is published.
+None of the five is published.
 
 ## Shapes
 
@@ -72,10 +73,11 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 | --- | --- |
 | `FoundPrincipal` | The first node list, the ranked recovery keys and the undo window. |
 | `FoundThing` | The owner and the type. |
-| `Change` | Writer, made-for, acting evidence, group, type, subject, the edit, the authority, an optional fresh proof and a time. |
+| `Change` | Writer, made-for, acting evidence, group, type, subject, the edit, the authority and a time. |
 | `Receipt` | Owner, list version, signer, chain heads and a time. |
 | `ChangeNodes` | A change of the owner's node list. |
-| `Statement` | One of the six statement kinds below. |
+| `Statement` | One of the ten statement kinds below. |
+| `Through` | A statement a person makes through a session: the session, a fresh proof and the statement. Kind text `myko/through-session/1`. |
 
 A node stores and passes on content of a kind it does not read. It checks the signature, keeps the entry in quarantine as it was written, and hands on the same bytes (measured, `a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read`). The entries after it in that chain do not wait for it, since the chain goes on past what a node cannot judge (read from code).
 
@@ -99,8 +101,9 @@ The first field of the acting evidence says what a change was written under. Eve
 | `Designation` | tag 1, the node list version | A node of the root's owner, for the owner. Version 1 is the founding, so an owner's own write under its own founding names the founding. |
 | `Statement` | tag 2, the statement's entry id | A node that an acts-for, a lending or a grant to that node lets write. |
 | `Grant` | tag 3, the grant's entry id, the version of the holder's node list | A node of a principal that holds a grant, for that principal. |
+| `Session` | tag 4, the session's entry id, the person's grant (tag 0, or tag 1 and its entry id), a fresh proof (tag 0, or tag 1, the entry ids of the page, the login and the issuer's keys, and the token) | The key of a session, for the person who signed in. The grant is left out only when the person owns the root. |
 
-This is change kind `myko/change/2`. A build reads no `myko/change/1`. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all three.
+This is change kind `myko/change/3`. A build reads no earlier one. `what_a_change_is_written_under_reproduces_its_vectors` holds the bytes of all four.
 
 ### Statements
 
@@ -114,6 +117,10 @@ A statement says who may act. It is an entry like any other, so it carries its o
 | `myko/lending-accepted/1` | the lending's entry id |
 | `myko/grant/1` | holder (tag 1 principal, tag 2 node), access (tag 1 read, tag 2 write), scope (tag 1 the root, tag 2 one type, tag 3 one type and one subject), start, end |
 | `myko/removal/1` | what is removed (tag 1 a statement's entry id), then one last entry for each chain, sorted by chain |
+| `myko/login/1` | principal, issuer, subject |
+| `myko/sign-in-page/1` | node id, issuer, client, what it signs in for (tag 1 sessions and the longest one in milliseconds, tag 2 proofs and the greatest age of the sign-in in milliseconds) |
+| `myko/issuer-keys/1` | issuer, the keys sorted by id (id, modulus, exponent), the last time of issue of a token they are good for |
+| `myko/session/1` | the terms (the page's entry id, the session's key, the rights as root and type in order, the end), then the entry ids of the login and the issuer's keys, and the token |
 
 A start and an end are each tag 0 for none, or tag 1 and a time. Every kind that has an end has a start, as the roadmap's statement format lists `not-before` beside `not-after`. A statement whose start is after its end has no byte form and is refused. Ids are text. Each kind has a test vector spelled field by field, and every unknown tag is refused (`entry/src/statement_rules.rs`).
 
@@ -126,6 +133,9 @@ Where a statement sits and who signs it:
 - An acceptance speaks for the borrower. A voter of the borrower signs it under the borrower's root, and it names the lending.
 - A removal is signed by a voter of the principal the removed statement speaks for. So neither side of a lending can withdraw the other's half.
 - A node key statement is signed by the key it states. It waits in quarantine until the owner's list names its node, or an accepted acts-for, lending or grant under the same root names the node or a principal whose founding lists it. Any key can write a well-formed one, so being well formed lets it into nobody's root.
+
+- A login, a sign-in page and an issuer's keys speak for the owner. A voter signs them, under the owner's own root. One set serves every thing the owner has.
+- A session is signed by the node its page names, under the owner's own root. See Sessions.
 
 One voter's signature is enough until strict commit (unit 5) asks for a majority.
 
@@ -166,6 +176,48 @@ An arrival and every entry it moves to another shelf are stored in one journal c
 The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node.
 
 A later kind of removal, such as one that retires a key after a fork, is a new tag in `Removed` with its own fields after the tag. The bytes of tag 1 do not change, and a node that does not know the new tag refuses to read it as tag 1 (measured, `an_unknown_tag_in_a_statement_is_refused`). What such a removal must carry is for unit 4 to settle.
+
+### Sessions
+
+A person with no node signs in on a page that a node serves. We call that node the edge. The rules are in `node/src/standing/session.rs`.
+
+**What is signed.** The page makes a key and fixes the terms: the page, the key, the rights and the end. The person signs in with their provider, and the hash of the terms is the nonce of that sign-in. The provider signs a token that carries the nonce. The edge states a session with the terms and the token. So every holder checks the person's own sign-in, and the edge's word is not enough. An edge that changes one field of the terms has no token for them.
+
+**What a holder needs.** The login, the page and the issuer's keys, which the owner stated, and the token. It calls nobody. The token's date must be no later than the end stated with the keys. The session must end no later than the token's date plus the longest session of the page. Both compare signed values, so every node answers the same, whatever its clock.
+
+**What a session lets the person do.** Its key signs changes for the person, of the types and under the roots the terms list. A person that does not own the root names their grant as well, and the grant is judged as for any other write. So a session is worth the smaller of its list and what the person holds.
+
+**What needs a fresh proof.** A statement, and a change of a control type. The person signs in again on a proof page, which is on a node of the owner's list with that role. The nonce is the hash of the content and its place in the chain, so a proof is good for one entry. The provider must say when it last asked for the person, and that must be no longer before the token than the page allows. So a silent sign-in proves nothing, even one that names the change.
+
+**How a session ends.**
+
+| By | How | An offline node sees it |
+| --- | --- | --- |
+| Its time | Receipts and the node's clock, as for a grant | At that time, by its own clock |
+| The browser, on signing out | A removal signed with the session's key | When the removal arrives |
+| The edge, when the provider says so | A removal by the key that signed the session | When the removal arrives |
+| The owner | A removal by a voter. Removing the login, the page or the keys ends every session that rests on it | When the removal arrives |
+| The person | A removal by a voter of the person's own list, or through another session with a proof | When the removal arrives |
+
+What was written before the end stands, by the receipt or the removal that says what was before it. Until an offline node hears of a removal it shows what a stolen session writes, and no longer than the session's end.
+
+A statement made through a session rests on its proof and not on the session. It stands after the session ends, and it is withdrawn by a removal of its own.
+
+**What a hostile edge can do.** It serves the page, so it runs in the browser while the person is signed in there. It can write what the terms list, until their end, as the person. It can ask for more than the person expects, since the provider's page shows no rights, up to what the person holds and the longest session the page's statement allows. It can hide writes and show false data. It can start a session with a silent sign-in, whenever the browser opens its page and the provider still remembers the person. It cannot start one without the provider's word for that page, last longer, make a statement, or change a control type.
+
+**Requests.** `myko_sign_in::talk` turns messages into messages and does no I/O. The node opens with its id and a random challenge. The session's key signs every message over those two and a number that only grows. A copy is refused at another node, on another connection and a second time. `Node::session` says whether a session holds at this moment.
+
+**A browser with no key.** Its sign-in has the nonce of one connection's challenge (`read_only`). It reads on that connection, and it states and writes nothing.
+
+**What the provider's keys must be.** RSA of 2048 bits or more, with RS256, which every provider must offer. A provider that rotates its keys gets a second statement, and the sessions under the first go on. A withdrawn set ends its sessions.
+
+What is left open:
+
+- A login should be unique for each account. Two voters can each state one until strict commit. `begin` lets nobody in by an account that names two people.
+- A statement of a login asks one proof. Whether a second provider needs two is not settled.
+- A provider's old key, once stolen, signs tokens dated before the end of the keys' statement. A receiver does not see that. Withdrawing the statement ends what rests on it.
+- Every holder of the owner's root reads the issuer and subject of the token.
+- A provider that never says when it asked for the person gives no fresh proofs.
 
 ### Chain link, head and receipt
 
@@ -358,12 +410,12 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | A durable journal | `Journal` and `conformance` | A journal on disk, or one for a browser. |
 | The transport | `Node::receive` and `Delivery::encode` | Nodes exchange bytes. An endpoint calls `receive`. |
 | Rule set versions | `RuleSet` | An entry under an unknown rule set is quarantined and says so. |
-| Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The six statement kinds came in this way. |
-| Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session statement is a new statement kind. |
+| Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The ten statement kinds came in this way. |
+| Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session is judged in its own module. |
 | What a removal removes | `Removed` | A statement today. Retiring a key is a new tag with its own fields. |
 | Who holds a grant | `Holder` | A principal or a node. A role is a new tag, and needs state by field to resolve. |
 | Node list versions | `ListVersion` | Today every check is against version 1. |
-| Fresh proof | `FreshProof` | The provider's token, as opaque bytes. |
+| Another way to prove a sign-in | `myko_sign_in::token::check` | A provider's token with RS256. Another algorithm is a new form of `IssuerKey`. |
 | Transient entries | `Placed::Transient`, `Transient` and `Lifetime` | A node answers `Unjudged(Missing::Transient)` and keeps nothing. Unit 7 holds them in memory. |
 | Key replacement | `Identity` | It holds the node id apart from the key. The handover that a new key's first entry carries has no shape yet. |
 | Checkpoints | `Place` and the fork rule | No place links to a cut yet. A checkpoint is final, so the fork rule must stop at the newest cut. It does not yet. |
@@ -838,7 +890,7 @@ The last column is what each body asserts of its roadmap text.
 | Keyless client | ignored | Keyless clients. | The client's entry matches the node's own write of the same change in chain and content, and reads the same value. |
 | Partial copy with local children | ignored | Walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
 | Late old-shape write | passing |  | The migrated and the old-shape values collide on the migrator and on the writer. |
-| Hostile edge | ignored | Sessions with fresh proofs. | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
+| Hostile edge | passing |  | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
 | Three-voter handover | ignored | Strict commit, then node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
 | Two separate groups | ignored | Strict commit. | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
 | Crash mid-migration | passing |  | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
@@ -851,13 +903,13 @@ The last column is what each body asserts of its roadmap text.
 | Recovery inside the undo window | ignored | Recovery. | A void inside the window restores the list and holds what relied on the theft. A void after a receipt from the earlier list's signer plus the window is refused. A receipt from the new list starts no window. A second run with the old voter gone. |
 | Designated-node change | ignored | Node list change. | Old-only and new-only entries are refused with their reason. A new voter refuses to sign when old signers leave out their votes. The list version rises, a missed version is walked, the old strict entry verifies, and a signer votes nothing under the old list. |
 | Relay hiding newest entries | passing |  | Behind, not current, once the receipt arrives. |
-| Edge session beyond its rights | ignored | Sessions. | Another project and another type are refused as outside the session's rights, though the person holds grants for both. The edge's own key is refused as not the session key. Inside the list is accepted. |
+| Edge session beyond its rights | passing |  | Another project and another type are refused as outside the session's rights, though the person holds grants for both. The edge's own key is refused as not the session key. Inside the list is accepted. |
 | Late write | passing |  | The early entry stands and the late one is held, on a receiver and a new holder long afterward, and still after a receipt signed after the expiry covers it. |
 | Minority strict write | passing |  | Refused for a minority, and accepted with a majority. |
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 12, ignored 19, failing 0 (measured). Run with `--ignored`, each of the 19 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 14, ignored 17, failing 0 (measured). Run with `--ignored`, each of the 17 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
@@ -874,7 +926,6 @@ Wrong builds that would still pass (inferred):
 - Recovery inside the undo window, both runs (Node list change and recovery). A build that starts the window from the signer's latest covering receipt passes, since `counted_head` in `node/src/standing/engine.rs` returns the latest. Add a second kept receipt after the window closes (`voting.rs:370` and `voting.rs:470`). A build that judges a void by the receiver's clock on arrival also passes; add a node that receives everything long afterward.
 - Designated-node change (Node list change). A `sign_incoming` that only checks the casts are present passes, because no voter that lacks the entries is asked (`src/unbuilt.rs:212`, `voting.rs:536`). Ask `absent` and expect `None`.
 - Restore then write (Key replacement). A build where the guard lifts once the node caught up passes. Add a `try_write` after `chain.rs:305` and expect `RolledBack`.
-- Hostile edge (Sessions). A build with no freshness check passes, because the silent proof names no change, so the check at `authority.rs:122` is the same as the one at `authority.rs:132`. Use a silent proof that names the change. A page on the list without the proof page role also passes, since all three deciders hold every role; give one decider no proof page role and make the proof there.
 - Partial copy with local children (Walks). A build with no partial rule that sweeps wherever a removal arrives passes, because the partial copy never receives a removal, so `replay.rs:403` is vacuous. Grant it `other` and deliver `removed` (`replay.rs:383`).
 - Forked chain and cloned machine (Key replacement). A build that accepts exactly the entries at the forked number passes, since both removals name those (`chain.rs:231`, `chain.rs:436`). Name `past_left` in one case.
 - Header privacy (passing, owned by the unit that gives a write its group from the command). The check is in its interim form: two rewrites from one restored disk share rules, start count and place, and their salts must differ. A salt made from the content alone still passes (measured), because the two contents differ by their random group. Once a case can fix the group, compare the two content hashes instead (`chain.rs:128` to `chain.rs:166`).
@@ -890,6 +941,10 @@ Closed by unit 1, Statements, each by strengthening the body in its own commit:
 - Removal and replay order. The second replica now receives the grant, the removal, then the writes in chain order, so a build that applies a removal only to entries it already holds fails. A write before the named one is added, so a build where only the named entry stands fails.
 - Late write. The signer now signs a receipt after the expiry that covers the late entry, and both receivers accept it. A build that takes any covering receipt, ignoring its date, fails (measured, row 233).
 - Filtered replay, Widening, Partial copy and Removal and replay order. The Statements unit places a grant and a removal on its signer's chain under the thing, as the bodies assume. No delivery moved.
+
+Closed by unit 10, Sessions, by tests of their own. The bodies did not change:
+
+- Hostile edge. The body's silent proof names no change, and all of its deciders hold every role. `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` uses a silent proof that names the change. `a_proof_page_is_on_a_node_of_the_owner_with_that_role` makes the proof on a listed node without the role (`tests/sessions.rs`).
 
 Untested before and after (inferred):
 
@@ -911,7 +966,8 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 7. Leases, work and transient entries | A lease and its generation. A claim and its result as one strict record. Lifetimes. Needs 5. | New holder, Competing workers, Crash after effect, Stale completion, Dead writer |
 | 8. Checkpoints | A cut as a strict record, a link to a cut, trimming, and a fork rule that stops at the newest cut. Needs 2 and 5. | Offline writer across a checkpoint |
 | 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
-| 10. Sessions and keyless clients | Session statements with a list of rights, fresh proofs, and a client with no key. Needs 1. | Hostile edge, Edge session beyond its rights, Keyless client |
+| 10. Sessions (built) | Sign-ins, session statements with a list of rights, and fresh proofs. Needs 1. | Hostile edge, Edge session beyond its rights |
+| 11. Keyless clients | A program with no key behind a node that signs for it. Needs 1. | Keyless client |
 
 Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. A transport calls `Node::receive`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill a node's quarantine.
 
@@ -924,9 +980,10 @@ Three more units turn no case green. A journal on disk goes behind `Journal` and
 ## Running
 
 ```sh
-cargo test -p myko-entry -p myko-journal -p myko-node -p myko-proof-slice --features ci
+cargo test -p myko-entry -p myko-journal -p myko-node -p myko-sign-in -p myko-proof-slice --features ci
 cargo test -p myko-proof-slice --features ci --test cases -- --ignored
 MYKO_HISTORIES=70000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test histories -- --nocapture
+MYKO_HISTORIES=60000 MYKO_HISTORY_THREADS=10 cargo test --release -p myko-proof-slice --features ci --test session_histories -- --nocapture
 ```
 
-The first line runs 400 random histories. The third runs as many as it is told and prints what it tried.
+The first line runs 400 random histories. The last two run as many as they are told and print what they tried.
