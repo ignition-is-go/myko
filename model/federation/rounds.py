@@ -1094,7 +1094,8 @@ scenario("A leaves and returns, AB to B to AB", "return", ("restart-rounds",), V
 scenario("A leaves and returns, ABC to BCD to ABC", "return", ("restart-rounds",), V=1, K=1, fin=False, **BACK3)
 scenario("A stays through two, ABC to ABD to ABC", "return", ("restart-rounds",), V=1, K=1, fin=False, **STAY3)
 scenario("live: A leaves and returns, AB to B to AB", "return", live=True, V=1, K=2, KL=2, **BACK2)
-scenario("live: A leaves and returns, ABC to BCD to ABC", "return", live=True, V=1, K={1: 2, 2: 1, 3: 1}, KL=2, **BACK3)
+scenario("live: A leaves and returns, ABC to BCD to ABC", "return", live=True, V=1, K={1: 2, 2: 1, 3: 1},
+         KL={1: 2, 2: 1}, **BACK3)
 
 scenario("3 voters, 1 version", "live", ("refuse-second",), live=True, V=1, K=3, **ABC)
 scenario("3 voters, 2 versions", "live", live=True, V=2, K=2, **ABC)

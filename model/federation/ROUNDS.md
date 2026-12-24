@@ -393,6 +393,7 @@ text, and three `live` runs, four `bad` runs and one `level` run show what the r
 | A leaves and returns, ABC to BCD to ABC | 6,135,627 | 885 s | pass | `restart-rounds` SPLIT 10 |
 | A stays through two, ABC to ABD to ABC | 6,135,627 | 786 s | pass | `restart-rounds` SPLIT 10 |
 | live: A leaves and returns, AB to B to AB | 6,917 | 0 s | pass | none |
+| live: A leaves and returns, ABC to BCD to ABC | 979,958 | 125 s | pass | none |
 
 **live**
 
@@ -462,7 +463,7 @@ text, and three `live` runs, four `bad` runs and one `level` run show what the r
 | --- | --- | --- | --- | --- |
 | finished records, every signer subset | 183,126 | 0 s | pass | `mix-rounds` RECORD, `mix-hashes` RECORD, `other-list` RECORD, `count-non-voter` RECORD, `half-counts` RECORD, `no-carried` CHANGE-RECORD, `no-new-accept` CHANGE-RECORD, `added-missing` CHANGE-RECORD, `old-minority` CHANGE-RECORD, `new-minority` CHANGE-RECORD, `accept-other-list` CHANGE-RECORD |
 
-79 of 79 rule breaks (a group and a rule) are caught. The runs took 8,019 s together, and no process more than 1.2 GB.
+79 of 79 rule breaks (a group and a rule) are caught. The runs took 8,144 s together, and no process more than 1.2 GB.
 
 ### One dishonest voter of three
 
@@ -507,7 +508,9 @@ does not exist. No honest voter moves with such a change, and the other two sign
 - ABC to ABD with majorities that stay was also run with two versions, once and outside the registry. It passes, with
   15,544,465 states in 2,377 s (measured).
 - `return` has one version and one round under each list. Where ABC changes twice it leaves finished versions out. A may
-  be away at any time, because every interleaving is searched.
+  be away at any time, because every interleaving is searched. In the live run over ABC to BCD to ABC the second change
+  has only the reserved round. With one round more it was stopped after about 50 minutes without a failure, which is not
+  a pass. That larger run is the one that showed fault 22 before the correction.
 - `level.py` leaves the rounds out, and takes a raise that one voter signed as bound. It has at most three versions of
   the levels and one change of the list.
 - `restore` has three voters, one version, rounds 1 and 2 under list 1, one backup, one restore and one change of the
