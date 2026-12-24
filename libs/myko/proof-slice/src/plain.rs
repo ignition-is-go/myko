@@ -189,11 +189,15 @@ impl Set {
     /// Whether two linked entries of the chain share this entry's number or
     /// a lower one.
     fn past_a_fork(&self, one: &One) -> bool {
+        self.is_split_at(one.chain, one.number)
+    }
+
+    fn is_split_at(&self, chain: ChainId, number: u64) -> bool {
         let line: Vec<&One> = self
             .linked
             .iter()
             .filter_map(|id| self.all.get(id))
-            .filter(|it| it.chain == one.chain && it.number <= one.number)
+            .filter(|it| it.chain == chain && it.number <= number)
             .collect();
         line.iter()
             .any(|a| line.iter().any(|b| a.id != b.id && a.number == b.number))
@@ -460,8 +464,8 @@ impl Set {
         receipt.heads().iter().find(|head| head.chain == chain)
     }
 
-    /// Below the fork of its chain, or covered by the first word on that
-    /// number of a majority of the owner's voters.
+    /// Below the fork of its chain, or covered by a majority of the owner's
+    /// voters, each of which speaks for the first branch it named there.
     fn counts(&self, one: &One) -> bool {
         if !self.past_a_fork(one) {
             return true;
@@ -475,17 +479,35 @@ impl Set {
             .iter()
             .filter(|member| member.roles.votes())
             .collect();
+        let line: Vec<EntryId> = self.back_from(one).iter().map(|before| before.id).collect();
         let agree = voters
             .iter()
             .filter(|voter| {
-                self.receipts(one.root)
+                let mut named: Vec<(u64, &ChainHead)> = self
+                    .receipts(one.root)
                     .filter(|(signed, _)| signed.key == voter.key && !self.past_a_fork(signed))
                     .filter_map(|(signed, receipt)| {
                         Some((signed.number, Self::head_of(receipt, one.chain)?))
                     })
-                    .filter(|(_, head)| head.number.get() >= one.number)
-                    .min_by_key(|(number, _)| *number)
-                    .is_some_and(|(_, head)| self.reaches(head, one) == Some(true))
+                    .collect();
+                named.sort_by_key(|(number, _)| *number);
+                let mut furthest = 0;
+                for (_, head) in named {
+                    let number = head.number.get();
+                    if number <= furthest {
+                        continue;
+                    }
+                    furthest = number;
+                    if number >= one.number {
+                        return self.reaches(head, one) == Some(true);
+                    }
+                    // What it named before lies past the fork, on another
+                    // branch than this entry.
+                    if self.is_split_at(one.chain, number) && !line.contains(&head.entry) {
+                        return false;
+                    }
+                }
+                false
             })
             .count();
         agree > voters.len() / 2

@@ -52,6 +52,15 @@ fn receipt_of(w: &World, by: Who, owner: PrincipalId, heads: &[&Entry]) -> Outco
     ))
 }
 
+/// The receipt `content`, by a signer that says it holds `removals`.
+fn knowing(content: &Content, removals: &[&Entry]) -> Outcome<Content> {
+    let Content::Receipt(receipt) = content else {
+        return Err("a receipt".into());
+    };
+    let named = removals.iter().map(|entry| entry.header().id()).collect();
+    Ok(Content::Receipt(receipt.clone().naming(named)))
+}
+
 fn stands(w: &World, at: Who, entry: &Entry) -> Outcome<Standing> {
     Ok(w.mesh
         .node(at)?
@@ -227,37 +236,53 @@ fn a_fork_anywhere_in_the_voters_chain_brings_back_nothing() -> Outcome {
     Ok(())
 }
 
-/// A majority covers the branch without the removal, or the one with it.
+/// A majority covers the branch without the removal, or the one with it. The
+/// first word of a voter counts, so a voter that turns to the other branch
+/// changes neither the branch that stands nor the write.
 #[test]
 fn receipts_on_either_branch_bring_back_nothing() -> Outcome {
-    let mut s = Withdrawn::new()?;
-    // The last receipt of each voter counts, and follows the earlier ones.
-    let mut covers = Vec::new();
     // The fork is at the removal, and then before it.
-    for place in [2, 1] {
+    for (place, removal_first, covers_first) in [2, 1].into_iter().flat_map(|place| {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(removal, covers)| (place, removal, covers))
+    }) {
+        let mut s = Withdrawn::new()?;
         let twin = s.twin(place)?;
-        for branch in [twin.clone(), s.removal().clone()] {
-            let [one, _, other] = s.voters;
+        let (mut branch, mut other_branch) = (twin.clone(), s.removal().clone());
+        if removal_first {
+            std::mem::swap(&mut branch, &mut other_branch);
+        }
+        let [one, _, other] = s.voters;
+        let mut words = Vec::new();
+        for named in [&branch, &other_branch] {
+            let mut covers = Vec::new();
             for by in [one, other] {
-                let receipt = receipt_of(&s.w, by, s.w.owner, &[&branch])?;
+                let receipt = receipt_of(&s.w, by, s.w.owner, &[named])?;
                 covers.push(s.w.mesh.forge_content(by, s.w.project, &receipt)?);
             }
-            let mut all = s.line.to_vec();
-            all.extend([s.write.clone(), twin.clone()]);
-            for covers_first in [false, true] {
-                let reader = s.reader()?;
-                if covers_first {
-                    s.hand(reader, &covers)?;
-                }
-                s.hand(reader, &all)?;
-                s.hand(reader, &covers)?;
-                assert_eq!(stands(&s.w, reader, &s.write)?, s.cut());
-                assert_eq!(
-                    stands(&s.w, reader, &branch)?.verdict,
-                    Verdict::Accepted,
-                    "the covered branch stands"
-                );
+            words.push(covers);
+        }
+        let mut all = s.line.to_vec();
+        all.extend([s.write.clone(), twin]);
+        let reader = s.reader()?;
+        if covers_first {
+            for covers in &words {
+                s.hand(reader, covers)?;
             }
+        }
+        s.hand(reader, &all)?;
+        for covers in &words {
+            s.hand(reader, covers)?;
+            assert_eq!(stands(&s.w, reader, &s.write)?, s.cut());
+            assert_eq!(
+                stands(&s.w, reader, &branch)?.verdict,
+                Verdict::Accepted,
+                "the branch covered first stands"
+            );
+            assert_ne!(
+                stands(&s.w, reader, &other_branch)?.verdict,
+                Verdict::Accepted
+            );
         }
     }
     Ok(())
@@ -316,7 +341,13 @@ fn a_header_of_a_forked_removal_leaves_the_write_unsettled() -> Outcome {
     let beside = stands(&s.w, reader, &write)?;
     assert_eq!(beside.verdict, Verdict::Accepted);
     assert!(!beside.is_settled());
+    // A header may still be a receipt that shows the write was finished.
     s.hand(reader, std::slice::from_ref(&removal))?;
+    let beside = stands(&s.w, reader, &write)?;
+    assert_eq!(beside.verdict, s.cut().verdict);
+    assert!(beside.lacks.is_some());
+    s.hand(reader, &line)?;
+    s.hand(reader, &[twin])?;
     assert_eq!(stands(&s.w, reader, &write)?, s.cut());
     Ok(())
 }
@@ -432,7 +463,6 @@ struct Loan {
     lent: Who,
     voters: [Who; 3],
     borrower: PrincipalId,
-    founding: Entry,
     lending: Entry,
     accepted: Entry,
     write: Entry,
@@ -487,7 +517,6 @@ impl Loan {
             lent,
             voters,
             borrower,
-            founding,
             lending,
             accepted,
             write,
@@ -603,79 +632,45 @@ fn a_removed_acceptance_is_not_given_again() -> Outcome {
 }
 
 /// A signer named the lender's removal, and a copy of its disk covers the
-/// write on a branch that never did. A majority covers that branch.
+/// write on a branch that never did. The copy is a voter that has not heard, so
+/// the work is finished, whoever covers that branch. A removal that names the
+/// last entry leaves no such window.
 #[test]
-fn a_receipt_on_another_branch_finishes_no_withdrawn_work() -> Outcome {
-    let mut l = Loan::new()?;
-    let [first, second, third] = l.voters;
-    let removal = after(&l.w, l.lender, &l.lending, &removal_of(&l.lending, &[])?)?;
-    let start = l.accepted.clone();
-    // It names the removal later on its branch than the copy covers the write
-    // on the other.
-    let idle = after(&l.w, first, &start, &accepts(&l.lending))?;
-    let saw = receipt_of(&l.w, first, l.borrower, &[&removal])?;
-    let saw = after(&l.w, first, &idle, &saw)?;
-    let unaware = receipt_of(&l.w, first, l.borrower, &[&l.write])?;
-    let unaware = after(&l.w, first, &start, &unaware)?;
-    let cut = removed(&l.lending, &removal);
-    assert_eq!(l.verdict_after(&[&removal, &idle, &saw])?, cut);
-    let mut covers = Vec::new();
-    for by in [second, third] {
-        covers.push(l.sign(by, &receipt_of(&l.w, by, l.borrower, &[&unaware])?)?);
-    }
-    let all: Vec<&Entry> = std::iter::once(&unaware).chain(&covers).collect();
-    assert_eq!(l.verdict_after(&all)?, cut);
-    assert_eq!(stands(&l.w, l.reader, &unaware)?.verdict, Verdict::Accepted);
-    Ok(())
-}
-
-/// One signer's chain forks, and its receipt finishes nothing, though a
-/// majority covers it. The receipt of
-/// another voter covers the same write, and its chain has no fork before that
-/// receipt. It may have one after. The work stays finished in every order.
-#[test]
-fn another_voters_receipt_keeps_work_finished_beside_a_fork() -> Outcome {
-    for forks_later in [false, true] {
-        let l = Loan::new()?;
+fn a_voter_that_has_not_heard_finishes_work_beside_its_fork() -> Outcome {
+    for (names, covered) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut l = Loan::new()?;
         let [first, second, third] = l.voters;
-        let removal = after(&l.w, l.lender, &l.lending, &removal_of(&l.lending, &[])?)?;
-        let covers = |by: Who| receipt_of(&l.w, by, l.borrower, &[&l.write]);
-        let saw = receipt_of(&l.w, first, l.borrower, &[&removal])?;
-        let saw = after(&l.w, first, &l.accepted, &saw)?;
-        let unaware = after(&l.w, first, &l.accepted, &covers(first)?)?;
-        let sound = receipt_of(&l.w, second, l.borrower, &[&l.write, &unaware])?;
-        let sound = l.sign(second, &sound)?;
-        let other = l.sign(third, &receipt_of(&l.w, third, l.borrower, &[&unaware])?)?;
-        let mut later = Vec::new();
-        if forks_later {
-            let names = receipt_of(&l.w, second, l.borrower, &[&l.write, &removal])?;
-            later.push(after(&l.w, second, &sound, &names)?);
-            later.push(after(&l.w, second, &sound, &accepts(&l.lending))?);
-        }
-        let cut = removed(&l.lending, &removal);
-        let mut l = l;
-        for order in every_order(&[&removal, &saw, &unaware, &sound, &other]) {
-            l.reader = l.w.mesh.start("another reader")?;
-            l.w.join(l.reader)?;
-            let founding = l.founding.clone();
-            let (lending, accepted, write) =
-                (l.lending.clone(), l.accepted.clone(), l.write.clone());
-            l.verdict_after(&[&founding, &lending, &accepted, &write])?;
-            let mut held = Vec::new();
-            for entry in order {
-                held.push(entry.header().id());
-                let verdict = l.verdict_after(&[entry])?;
-                let has = |one: &Entry| held.contains(&one.header().id());
-                if has(&sound) {
-                    assert_eq!(verdict, Verdict::Accepted);
-                } else if has(&removal) && has(&saw) {
-                    assert_eq!(verdict, cut);
-                }
-            }
-            for entry in &later {
-                assert_eq!(l.verdict_after(&[entry])?, Verdict::Accepted);
+        let start = l.accepted.clone();
+        let early = l.write.clone();
+        let mut change =
+            l.w.mesh
+                .change(l.lent, l.borrower, relaxed("note", "title", b"2")?)?;
+        change.by = ActsBy::Statement(l.lending.header().id());
+        let late = l.sign(l.lent, &Content::Change(Box::new(change)))?;
+        let last: &[&Entry] = if names { &[&early] } else { &[] };
+        let removal = after(&l.w, l.lender, &l.lending, &removal_of(&l.lending, last)?)?;
+        let knows = knowing(&receipt_of(&l.w, first, l.borrower, &[])?, &[&removal])?;
+        let knows = after(&l.w, first, &start, &knows)?;
+        let unaware = receipt_of(&l.w, first, l.borrower, &[&late])?;
+        let unaware = after(&l.w, first, &start, &unaware)?;
+        let mut all = vec![late.clone(), removal.clone(), knows, unaware.clone()];
+        if covered {
+            for by in [second, third] {
+                all.push(l.sign(by, &receipt_of(&l.w, by, l.borrower, &[&unaware])?)?);
             }
         }
+        l.verdict_after(&all.iter().collect::<Vec<_>>())?;
+        let expected = if names {
+            removed(&l.lending, &removal)
+        } else {
+            Verdict::Accepted
+        };
+        assert_eq!(stands(&l.w, l.reader, &late)?.verdict, expected);
+        assert_eq!(l.verdict_after(&[])?, Verdict::Accepted);
+        assert_eq!(
+            stands(&l.w, l.reader, &unaware)?.verdict == Verdict::Accepted,
+            covered
+        );
     }
     Ok(())
 }

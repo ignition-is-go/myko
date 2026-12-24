@@ -226,14 +226,30 @@ impl View for Set {
             .collect()
     }
 
-    fn word(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Option<ChainHead> {
+    fn words(
+        &self,
+        signer: &ChainId,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<ChainHead> {
         let fork = self.fork_point(signer);
-        self.permitted()
+        let mut said: Vec<(Sequence, ChainHead)> = self
+            .permitted()
             .filter(|kept| kept.chain == *signer && fork.is_none_or(|fork| kept.number < fork))
             .filter_map(|kept| Some((kept.number, *kept.receipt()?.head_in(chain)?)))
-            .filter(|(_, head)| head.number >= number)
-            .min_by_key(|(signed, _)| *signed)
-            .map(|(_, head)| head)
+            .collect();
+        said.sort_unstable();
+        let mut words: Vec<ChainHead> = Vec::new();
+        for (_, head) in said {
+            if words.last().is_none_or(|last| last.number < head.number) {
+                words.push(head);
+            }
+        }
+        words.retain(|head| head.number >= from);
+        let end = words.iter().position(|head| head.number >= to);
+        words.truncate(end.map_or(words.len(), |end| end.saturating_add(1)));
+        words
     }
 
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {

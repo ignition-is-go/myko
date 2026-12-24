@@ -55,6 +55,8 @@
 pub mod engine;
 pub mod reference;
 
+use std::collections::BTreeMap;
+
 use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList, Opened,
@@ -261,10 +263,17 @@ pub trait View {
     /// or that may be removals and are not in their chain.
     fn waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
 
-    /// The word of `signer` on `number` of `chain`: the head that the first
-    /// receipt in its chain names at that number or later. `None` when the
-    /// receipt lies at or past the fork of its chain.
-    fn word(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Option<ChainHead>;
+    /// What `signer` said of `chain` from the number `from` on, as far as the
+    /// first head at `to` or later. These are the heads its receipts name in
+    /// turn, below the fork of its own chain, without those that go no further
+    /// than an earlier one.
+    fn words(
+        &self,
+        signer: &ChainId,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<ChainHead>;
 
     /// The receipts that name a head for `chain` at `number` or later.
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
@@ -861,9 +870,7 @@ fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> 
     };
     let of_the_statement = waiting(speakers)
         .into_iter()
-        .filter(|removal| {
-            removal.is_hidden() || removal.removes().as_ref() == Some(under)
-        })
+        .filter(|removal| removal.is_hidden() || removal.removes().as_ref() == Some(under))
         .find_map(|removal| before_it_links(view, removal));
     if of_the_statement.is_some() || lending.is_none() {
         return of_the_statement;
@@ -1066,9 +1073,11 @@ fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether receipts from a majority of the owner's voters cover this entry.
-/// Two majorities share a voter, and the first word of a signer on a number
-/// is the one that counts, so at most one branch of a fork is covered. A later
-/// receipt of that signer that names less, or another branch, takes nothing
+///
+/// A voter speaks for one branch. That is the branch of the first head it
+/// names past the fork, as far as its later heads follow it. Two majorities
+/// share a voter, so at most one branch is covered, though every voter names
+/// both. A later receipt that names less, or another branch, takes nothing
 /// back.
 ///
 /// A receipt from a signer with no vote never counts here. If it did, adding
@@ -1079,21 +1088,39 @@ fn covered<V: View>(view: &V, kept: &Kept) -> bool {
     let Ok(owner) = owner(view, &kept.root) else {
         return false;
     };
+    let fork = view
+        .fork_point(&kept.chain)
+        .map_or(kept.number, |fork| fork.min(kept.number));
+    let line = line_from(view, kept, fork);
     let covering = owner
         .nodes
         .members()
         .iter()
         .filter(|member| member.roles.votes())
         .filter(|member| {
-            view.word(
-                &ChainId::of(&member.key, &kept.root),
-                &kept.chain,
-                kept.number,
-            )
-            .is_some_and(|head| reaches(view, &head, kept))
+            let signer = ChainId::of(&member.key, &kept.root);
+            let words = view.words(&signer, &kept.chain, fork, kept.number);
+            words.split_last().is_some_and(|(last, before)| {
+                before
+                    .iter()
+                    .all(|word| line.get(&word.number) == Some(&word.entry))
+                    && reaches(view, last, kept)
+            })
         })
         .count();
     is_majority(covering, owner.nodes.voters())
+}
+
+/// The entries before `kept` in its chain that it links back to, from the
+/// number `from` on.
+fn line_from<V: View>(view: &V, kept: &Kept, from: Sequence) -> BTreeMap<Sequence, EntryId> {
+    std::iter::successors(kept.before.as_ref(), |before| {
+        view.kept(before)?.before.as_ref()
+    })
+    .map_while(|before| view.kept(before))
+    .take_while(|before| before.number >= from)
+    .map(|before| (before.number, before.id))
+    .collect()
 }
 
 /// Whether `target` is the entry `head` names or one it links back to. A
@@ -1264,13 +1291,14 @@ fn uncut<V: View>(
     let mut force = Force::FINAL;
     let mut finishing = None;
     for (removing, removal) in removals {
-        force = force.and(match removal.last_in(&kept.chain) {
-            Some(last) => left_by(removing, removal, reach(view, Some(last), kept)),
-            None => {
+        let left = removal.last_in(&kept.chain).map_or_else(
+            || {
                 let receipts = finishing.get_or_insert_with(|| first_words(view, kept));
                 finished(view, receipts, removing, removal, reads)
-            }
-        });
+            },
+            |last| left_by(removing, removal, reach(view, Some(last), kept)),
+        );
+        force = force.and(left);
         // Nothing undoes this one, so it is the answer whatever the others
         // say.
         if force.is_cut_for_good() {

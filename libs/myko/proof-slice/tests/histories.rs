@@ -1174,6 +1174,30 @@ fn against_the_functions(
     Ok(failures)
 }
 
+/// What `node` holds, for a set that grows by one entry at a time: the entries
+/// no history made, some of the others as headers, and then all of them.
+fn one_by_one(w: &World, node: Who, entries: &[Made], dice: &mut Dice) -> Outcome<Vec<Durable>> {
+    let mut arrivals = Vec::new();
+    for record in w.mesh.node(node)?.journal().records() {
+        let id = record.header().id();
+        if entries.iter().all(|made| made.entry.header().id() != id) {
+            arrivals.push(record.durable().clone());
+        }
+    }
+    let mut order = entries.to_vec();
+    dice.shuffle(&mut order);
+    for made in &order {
+        if dice.chance(30) {
+            arrivals.push(header(made)?);
+        }
+    }
+    dice.shuffle(&mut order);
+    for made in &order {
+        arrivals.push(durable(made)?);
+    }
+    Ok(arrivals)
+}
+
 /// Runs one history. An error names what disagreed.
 fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
@@ -1240,24 +1264,7 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
 
     failures.extend(against_the_functions(&w, whole, &entries, tally)?);
     if dice.chance(50) {
-        let mut arrivals = Vec::new();
-        for record in w.mesh.node(*one)?.journal().records() {
-            let id = record.header().id();
-            if entries.iter().all(|made| made.entry.header().id() != id) {
-                arrivals.push(record.durable().clone());
-            }
-        }
-        let mut order = entries.clone();
-        dice.shuffle(&mut order);
-        for made in &order {
-            if dice.chance(30) {
-                arrivals.push(header(made)?);
-            }
-        }
-        dice.shuffle(&mut order);
-        for made in &order {
-            arrivals.push(durable(made)?);
-        }
+        let arrivals = one_by_one(&w, *one, &entries, &mut dice)?;
         let grown = grow(&arrivals, w.mesh.now());
         failures.extend(grown.wrong);
         tally.changed(&grown.changed);

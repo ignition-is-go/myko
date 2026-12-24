@@ -1341,6 +1341,27 @@ impl Lent {
         };
         receipt(&self.b.w, self.b.guest, (borrower, self.under), heads, 1)
     }
+
+    /// The borrower's receipt over `heads`, by a signer that holds
+    /// `removals`.
+    fn receipt_knowing(&self, heads: &[&Entry], removals: &[&Entry]) -> Outcome<Entry> {
+        let Root::Principal(borrower) = self.under else {
+            return Err("a principal".into());
+        };
+        let heads = heads
+            .iter()
+            .map(|entry| head_of(entry))
+            .collect::<Outcome<Vec<_>>>()?;
+        let guest = self.b.guest;
+        let signer = self.b.w.mesh.node(guest)?.id();
+        let receipt = Receipt::new(borrower, ListVersion::FIRST, signer, heads, WallTime(1))
+            .ok_or("a receipt names each chain once")?
+            .naming(removals.iter().map(|entry| entry.header().id()).collect());
+        self.b
+            .w
+            .mesh
+            .forge_content(guest, self.under, &Content::Receipt(receipt))
+    }
 }
 
 fn lent() -> Outcome<Lent> {
@@ -1624,8 +1645,8 @@ fn a_lenders_removal_that_names_no_entry_leaves_finished_work() -> Outcome {
     let open = l.write(b"open")?;
     let seen = l.receipt(&[&finished])?;
     let removal = l.withdraw(Vec::new())?;
-    // The borrower's signer saw the removal, and covers all of the chain.
-    let too_late = l.receipt(&[&open, &removal])?;
+    // The borrower's signer holds the removal, and covers all of the chain.
+    let too_late = l.receipt_knowing(&[&open], &[&removal])?;
     let [one, other] = l.b.receivers;
     let cut = Some(lapsed(Lapse::Removed {
         statement: l.lending.header().id(),

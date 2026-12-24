@@ -75,11 +75,14 @@ fn rests_on_chains(set: &Set<'_>, entry: &EntryId) -> BTreeSet<ChainId> {
         return chains;
     };
     chains.extend(set.get(&under).map(|stated| stated.header().chain()));
-    chains.extend(set.iter().filter_map(|(id, kept)| {
-        matches!(statement(set, id), Some(Statement::LendingAccepted(accepted))
-            if accepted.lending == under)
-        .then(|| kept.header().chain())
-    }));
+    chains.extend(
+        set.iter()
+            .filter(|(id, _)| {
+                matches!(statement(set, id), Some(Statement::LendingAccepted(accepted))
+                    if accepted.lending == under)
+            })
+            .map(|(_, kept)| kept.header().chain()),
+    );
     chains
 }
 
@@ -179,12 +182,36 @@ fn as_a_node_takes_them(arrivals: &[Durable]) -> Vec<&Durable> {
     taken
 }
 
+/// The entries that a fork does not hold back, though it holds back the one
+/// before. Two branches of one chain stand in part then.
+fn past_a_gap(set: &Set<'_>, stands: &BTreeMap<EntryId, Standing>) -> Vec<EntryId> {
+    let verdict = |id: &EntryId| stands.get(id).map(|standing| &standing.verdict);
+    set.iter()
+        .filter(|(id, _)| {
+            matches!(
+                verdict(id),
+                Some(Verdict::Accepted | Verdict::Withheld | Verdict::NotInForce(_))
+            )
+        })
+        .filter(|(_, kept)| match &kept.header().fields().place {
+            Place::Next(link) => matches!(
+                verdict(&link.previous()),
+                Some(Verdict::Forked(_) | Verdict::Held)
+            ),
+            Place::First { .. } | Place::Transient { .. } => false,
+        })
+        .map(|(id, _)| *id)
+        .collect()
+}
+
 /// Grows a set by `arrivals`, in order, and reads each answer at each step.
 /// One that arrives as a header may arrive again with its content.
 ///
 /// An entry that a removal cut is shown again only when a receipt says that
 /// it was finished: the receipt arrives, or an entry it waited for. Any
 /// other second entry with one number shows nothing again.
+///
+/// At most one branch of a chain stands, whole from its fork on.
 ///
 /// A settled entry is taken back only when a removal arrives, or a second
 /// entry with one number in a chain that it rests on: its own, that of a
@@ -204,7 +231,14 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
         });
         let says_receipt = matches!(content(arrival), Some(Content::Receipt(_)));
         set.insert(id, arrival);
-        for (entry, stands) in standing(set.values().copied(), now) {
+        let all: BTreeMap<EntryId, Standing> =
+            standing(set.values().copied(), now).into_iter().collect();
+        for entry in past_a_gap(&set, &all) {
+            grown
+                .wrong
+                .push(format!("{entry} stands past one that a fork holds"));
+        }
+        for (entry, stands) in all {
             match &stands.verdict {
                 Verdict::NotInForce(Lapse::Removed { removal, .. }) => {
                     cut.insert(entry, *removal);

@@ -435,6 +435,51 @@ fn receipt_heads_are_named_once_in_chain_order() -> Outcome {
 }
 
 #[test]
+fn a_receipt_names_removals_once_in_id_order() -> Outcome {
+    let mut removals = ["one removal", "another"].map(|name| EntryId(digest(name)));
+    let receipt = Receipt::new(
+        PrincipalId(digest("owner")),
+        ListVersion::FIRST,
+        node(1),
+        Vec::new(),
+        WallTime(7),
+    )
+    .ok_or("no heads")?
+    .naming([removals.as_slice(), &removals].concat());
+    removals.sort_unstable();
+    assert_eq!(receipt.removals(), removals);
+    let [low, high] = removals.map(|removal| removal.to_string());
+    let receipt = Content::Receipt(receipt);
+    // The heads, the removals and the time end the content.
+    let layout = raw(|writer| {
+        writer.u64(0).u64(2).text(&low).text(&high).u64(7);
+    });
+    let sealed = Sealed::seal(&receipt, Salt([0; 32]));
+    assert!(sealed.bytes.ends_with(&layout));
+    assert_eq!(
+        sealed.hash().0.to_string(),
+        "blake3:7ebf06d45c56fd0ca745e380f0afb884e0a24f8ce4071b5e70ca545777af035a"
+    );
+    let swapped = raw(|writer| {
+        writer.text(&high).text(&low);
+    });
+    let twice = raw(|writer| {
+        writer.text(&low).text(&low);
+    });
+    let in_order = raw(|writer| {
+        writer.text(&low).text(&high);
+    });
+    for wrong in [swapped, twice] {
+        let opened = open_edited(&receipt, |bytes| replace(bytes, &in_order, &wrong))?;
+        assert_eq!(
+            opened,
+            Err(Malformed::Invalid("removals are ordered by id"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn old_signers_and_their_votes_are_named_once_in_order() -> Outcome {
     let proposal = ListProposal {
         owner: PrincipalId(digest("owner")),

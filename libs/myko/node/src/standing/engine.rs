@@ -112,7 +112,7 @@ struct Facts {
     /// Those of a key under a root that say nothing yet: a removal that is not
     /// permitted, and an entry that is hidden and not in its chain.
     waiting: BTreeMap<(Root, PublicKey), BTreeSet<EntryId>>,
-    /// The lenders of the lendings under each root.
+    /// The lenders of the lendings under each root that somebody accepted.
     lenders: BTreeMap<Root, BTreeSet<PrincipalId>>,
     /// The questions asked since tracing began, while it is on.
     asked: RefCell<Vec<Asked>>,
@@ -231,6 +231,18 @@ impl Facts {
         }
         let further = words.partition_point(|(_, other)| other.number <= head.number);
         words.splice(after..further.max(after), [(number, head)]);
+    }
+
+    /// The words of a signer on a chain that lie below the fork of its own.
+    fn words_of(&self, signer: &ChainId, chain: &ChainId) -> &[(Sequence, ChainHead)] {
+        let words = self
+            .words
+            .get(&(*signer, *chain))
+            .map_or(&[][..], Vec::as_slice);
+        let below = self.forks.get(signer).map_or(words.len(), |fork| {
+            words.partition_point(|(signed, _)| signed < fork)
+        });
+        words.get(..below).unwrap_or_default()
     }
 
     /// Notes that content is about to take the place of a header.
@@ -353,6 +365,7 @@ impl Facts {
                     self.kept.get(&accepted.lending).and_then(Kept::statement)
                 {
                     let (node, lender) = (lending.node, lending.lender);
+                    self.lenders.entry(root).or_default().insert(lender);
                     self.name_node(root, node, changed);
                     self.name_list(root, &lender, true, changed);
                 }
@@ -365,10 +378,7 @@ impl Facts {
                 }
             }
             // A lending names nobody until the borrower accepts it.
-            Statement::Lending(lending) => {
-                self.lenders.entry(root).or_default().insert(lending.lender);
-            }
-            Statement::NodeKey(_) => {}
+            Statement::Lending(_) | Statement::NodeKey(_) => {}
         }
     }
 
@@ -432,13 +442,22 @@ impl View for Facts {
         Self::listed(self.waiting.get(&(*root, *key)))
     }
 
-    fn word(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Option<ChainHead> {
-        let words = self.words.get(&(*signer, *chain))?;
-        let at = words.partition_point(|(_, head)| head.number < number);
+    fn words(
+        &self,
+        signer: &ChainId,
+        chain: &ChainId,
+        from: Sequence,
+        to: Sequence,
+    ) -> Vec<ChainHead> {
+        let words = self.words_of(signer, chain);
+        let first = words.partition_point(|(_, head)| head.number < from);
+        let last = words.partition_point(|(_, head)| head.number < to);
         words
-            .get(at)
-            .filter(|(signed, _)| self.forks.get(signer).is_none_or(|fork| signed < fork))
+            .get(first..words.len().min(last.saturating_add(1)))
+            .into_iter()
+            .flatten()
             .map(|(_, head)| *head)
+            .collect()
     }
 
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
@@ -593,12 +612,10 @@ impl Engine {
     /// The furthest head of `chain` that `signer` named below the fork of its
     /// own chain.
     pub(crate) fn furthest_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
-        let words = self.facts.words.get(&(*signer, *chain))?;
-        let below = match self.facts.forks.get(signer) {
-            Some(fork) => words.partition_point(|(signed, _)| signed < fork),
-            None => words.len(),
-        };
-        words.get(below.checked_sub(1)?).map(|(_, head)| *head)
+        self.facts
+            .words_of(signer, chain)
+            .last()
+            .map(|(_, head)| *head)
     }
 
     /// What the next receipt in the chain `own` under `root` names as the
@@ -608,53 +625,82 @@ impl Engine {
     /// alone. Either is named too. A header is named when its key may remove
     /// something here, since it may be a removal. A name that turns out to be
     /// of something else says nothing.
+    ///
+    /// Any key can sign an entry under any root. So what a stranger signed is
+    /// left out, unless a change that waits here rests on what it signed.
     pub(crate) fn removals_to_name(&self, root: &Root, own: &ChainId) -> Vec<EntryId> {
         let Some(doubtful) = self.facts.doubtful.get(root) else {
             return Vec::new();
         };
-        let voters = |id: &PrincipalId| {
-            self.principal(id)
-                .into_iter()
-                .flat_map(|founding| founding.nodes.members())
-                .filter(|member| member.roles.votes())
-                .map(|member| member.key)
+        let Ok(owner) = self.owner(root).map(|owner| owner.id) else {
+            return Vec::new();
         };
-        let owner = self.owner(root).ok().map(|owner| owner.id);
-        let removers: BTreeSet<PublicKey> = owner
-            .iter()
+        let mut removers: BTreeSet<PublicKey> = std::iter::once(&owner)
             .chain(self.facts.lenders.get(root).into_iter().flatten())
-            .flat_map(voters)
+            .flat_map(|id| self.voters_of(id))
             .collect();
+        let rested = self.rested_on(root);
+        for id in &rested {
+            let Some(kept) = self.facts.kept.get(id) else {
+                continue;
+            };
+            removers.insert(kept.key);
+            if let Some(Statement::Lending(lending)) = kept.statement() {
+                removers.extend(self.voters_of(&lending.lender));
+            }
+        }
+        // NOTE(ts): a node whose own chain forked signs nothing more in it, so
+        // what one of its receipts names, every later one follows.
         doubtful
             .iter()
             .filter(|id| !self.facts.namings.contains_key(&(*own, **id)))
             .filter_map(|id| self.facts.kept.get(id))
-            .filter(|kept| match kept.removes() {
-                None => removers.contains(&kept.key),
-                Some(removed) => {
-                    !matches!(
-                        self.judged.get(&kept.id).map(|judged| &judged.standing.verdict),
-                        Some(Verdict::Refused(_))
-                    ) && (removers.contains(&kept.key) || self.is_rested_on(&removed))
-                }
+            .filter(|kept| {
+                let refused = matches!(
+                    self.judged
+                        .get(&kept.id)
+                        .map(|judged| &judged.standing.verdict),
+                    Some(Verdict::Refused(_))
+                );
+                let removes_what_is_rested_on = kept
+                    .removes()
+                    .is_some_and(|removed| rested.contains(&removed));
+                !refused && (removers.contains(&kept.key) || removes_what_is_rested_on)
             })
             .map(|kept| kept.id)
             .collect()
     }
 
-    /// Whether a change that is in its chain, and so may be covered by a
-    /// receipt, waits for the statement `id`.
-    fn is_rested_on(&self, id: &EntryId) -> bool {
-        self.waits
-            .get(&Asked::Entry(*id))
+    fn voters_of(&self, id: &PrincipalId) -> impl Iterator<Item = PublicKey> + '_ {
+        self.principal(id)
             .into_iter()
-            .flatten()
-            .filter(|waiting| self.facts.in_chain.contains(waiting))
-            .filter_map(|waiting| self.facts.kept.get(waiting))
-            .any(|waiting| {
-                matches!(&waiting.body, Body::Read(Content::Change(change))
-                    if super::rests_on(change) == Some(id))
+            .flat_map(|founding| founding.nodes.members())
+            .filter(|member| member.roles.votes())
+            .map(|member| member.key)
+    }
+
+    /// The statements under `root` that a change waits for which is in its
+    /// chain already, and so may be covered by a receipt.
+    fn rested_on(&self, root: &Root) -> BTreeSet<EntryId> {
+        self.waits
+            .iter()
+            .filter_map(|(asked, waiting)| match asked {
+                Asked::Entry(id) => Some((id, waiting)),
+                _ => None,
             })
+            .filter(|(id, waiting)| {
+                waiting
+                    .iter()
+                    .filter(|waiting| self.facts.in_chain.contains(waiting))
+                    .filter_map(|waiting| self.facts.kept.get(waiting))
+                    .any(|waiting| {
+                        waiting.root == *root
+                            && matches!(&waiting.body, Body::Read(Content::Change(change))
+                                if super::rests_on(change) == Some(id))
+                    })
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// The grant that `key` names when it writes one more change of `ty` and
