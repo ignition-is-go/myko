@@ -136,7 +136,9 @@ impl<S: Signer> Seat<'_, S> {
     /// Whether `round` may be asked for of a voter that keeps `memory`.
     ///
     /// NOTE(ts): everything that bounds a round belongs here. Nothing stops a
-    /// lying voter yet from asking for the highest number there is.
+    /// lying voter yet from asking for the highest number there is. The rule
+    /// must also hold for the round a voter names when it declines, since a
+    /// proposer goes above that one.
     fn may_ask(&self, memory: &Memory, round: Round) -> Result<(), Round> {
         match self.promised_round(memory) {
             Some(promised) if promised > round => Err(promised),

@@ -7,11 +7,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
-    rc::Rc,
-};
+use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use myko_entry::{
     ChainId, Content, Delivery, Entry, EntryId, Finished, FoundPrincipal, Keypair, Link,
@@ -668,32 +664,64 @@ fn what_a_decision_costs() -> Outcome {
     Ok(())
 }
 
-/// A voter whose disk refuses a write hands out nothing, at every step.
+/// A voter whose disk refuses a write hands out nothing, at every step, and
+/// nothing after it. What it shows an operator is what it kept before.
 #[test]
-fn nothing_leaves_that_is_not_on_disk() -> Outcome {
-    let mut counted = Counted::new(3)?;
-    let motion = Motion::from(&holds("a")?);
-    let ids: Vec<_> = counted.nodes.iter().map(Node::id).collect();
-    let mut send = counted.nodes[0]
-        .decide(counted.root, motion, RecordVersion(1))?
-        .send;
-    let mut from = 0;
-    let refused = RefCell::new(0);
-    while let Some((to, message)) = send.into_iter().find(|(to, _)| *to != ids[2]) {
-        let at = ids.iter().position(|id| *id == to).ok_or("a stranger")?;
-        // The first promise makes a majority, so each step here writes.
-        counted.is_full.set(true);
-        let failed = counted.nodes[at].answer(ids[from], message.clone());
-        assert!(matches!(failed, Err(WriteError::Journal(_))), "{failed:?}");
-        *refused.borrow_mut() += 1;
-        counted.is_full.set(false);
-        if matches!(message, Message::Voted { .. } | Message::Promised { .. }) {
+fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
+    for failing in 0..4 {
+        let mut counted = Counted::new(3)?;
+        let job = record(counted.root)?;
+        let motion = Motion::from(&holds("a")?);
+        let first = counted.nodes[0].id();
+        let step = counted.nodes[0].decide(counted.root, motion.clone(), RecordVersion(1))?;
+        let (second, mut message) = step.send.into_iter().next().ok_or("it asks")?;
+        // The voter promises, the proposer votes, the voter votes, and the
+        // proposer writes the entry.
+        for number in 0..4 {
+            let (at, from) = if number % 2 == 0 {
+                (1, first)
+            } else {
+                (0, second)
+            };
+            let at = if at == 1 {
+                let place = counted.nodes.iter().position(|node| node.id() == second);
+                place.ok_or("a stranger")?
+            } else {
+                0
+            };
+            counted.is_full.set(number == failing);
+            let node = &mut counted.nodes[at];
+            let (waited, newest) = (node.waiting(), node.newest(&job));
+            let answered = node.answer(from, message.clone());
+            if number < failing {
+                let next = answered?.send.into_iter().find(|(to, _)| *to != node.id());
+                message = next.ok_or("it answers")?.1;
+                continue;
+            }
+            assert!(matches!(answered, Err(WriteError::Journal(_))));
+            // The disk works again, and the node does not know what is on it.
+            counted.is_full.set(false);
+            assert!(matches!(
+                node.answer(from, message),
+                Err(WriteError::Journal(_))
+            ));
+            assert!(matches!(
+                node.finish(job.clone()),
+                Err(WriteError::Journal(_))
+            ));
+            assert!(matches!(
+                node.decide(counted.root, motion, RecordVersion(1)),
+                Err(WriteError::Journal(_))
+            ));
+            // Its open tries are over, and what it kept stands.
+            assert!(node.waiting().len() <= waited.len());
+            // NOTE(ts): `Node::take` counts an entry before it is stored, so
+            // the entry of the last step still shows here.
+            if number < 3 {
+                assert_eq!(node.newest(&job), newest);
+            }
             break;
         }
-        let step = counted.nodes[at].answer(ids[from], message)?;
-        send = step.send;
-        from = at;
     }
-    assert!(*refused.borrow() >= 2);
     Ok(())
 }

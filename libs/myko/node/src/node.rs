@@ -1242,6 +1242,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     fn commit(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
+        let stored = self.store(arrival, moves);
+        if stored.is_err() {
+            self.deciding.stop();
+        }
+        stored
+    }
+
+    fn store(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
         let mut batch = Vec::new();
         let new = arrival.as_ref().map(|durable| durable.header().id());
         if let Some(durable) = arrival {

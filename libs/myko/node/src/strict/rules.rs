@@ -408,14 +408,17 @@ fn a_voter_refuses_a_proposal_that_breaks_a_rule() -> Outcome {
     assert!(ask(&voters, C, &free_voter, &good)?.is_ok());
 
     let other_vote = forge(&term, 1, &y, Vec::new())?.vote;
-    let bs_term = plain_term(1, B)?;
+    // B signs the same change in A's round.
+    let bs_vote = x
+        .ballot(owner(), root(), RecordVersion(1), ListVersion::FIRST)
+        .vote(&term.round, id(B), &key(B));
     let not_the_proposers = [
         Proposal {
             vote: other_vote,
             ..good.clone()
         },
         Proposal {
-            vote: forge(&bs_term, 1, &x, Vec::new())?.vote,
+            vote: bs_vote,
             ..good.clone()
         },
         // D is no voter of the list.

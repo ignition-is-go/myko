@@ -12,7 +12,7 @@ mod conformance;
 mod memory;
 
 pub use conformance::conformance;
-pub use memory::MemoryJournal;
+pub use memory::{Failure, MemoryJournal};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, SignedHeader, Starts};
 
 /// Where a stored entry stands.

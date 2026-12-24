@@ -3,7 +3,9 @@
 //! One, three or five voters decide versions of three records: two notes, and
 //! the levels of a package. Rival proposers ask at any time. A message is
 //! lost, repeated, or arrives after many later ones. A node stops and starts
-//! again between any two steps, with its open tries gone. A node with a grant
+//! again between any two steps, with its open tries gone. A commit fails, with
+//! all of it on disk or none, and the node then says nothing until it is
+//! opened again. A node with a grant
 //! writes relaxed changes to the same fields, and one voter's chain may fork.
 //! In some histories one voter lies.
 //!
@@ -35,9 +37,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{Content, Control};
 use myko_entry::{
-    Decision, Declined, Entry, Finished, LatestVote, ListVersion, Majors, Message, Motion, NodeId,
-    PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion, Root, Round, Subject, Term,
+    Decision, Declined, Delivery, Entry, Finished, LatestVote, ListVersion, Majors, Message,
+    Motion, NodeId, PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion, Root, Round,
+    Subject, Term,
 };
+use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who, note,
@@ -123,6 +127,7 @@ struct Tally {
     lying: u64,
     refused_lies: u64,
     split_by_two_signatures: u64,
+    failed_commits: [u64; 2],
     most_tries: u64,
 }
 
@@ -141,6 +146,9 @@ impl Tally {
         self.lying += other.lying;
         self.refused_lies += other.refused_lies;
         self.split_by_two_signatures += other.split_by_two_signatures;
+        for (sum, more) in self.failed_commits.iter_mut().zip(other.failed_commits) {
+            *sum += more;
+        }
         self.most_tries = self.most_tries.max(other.most_tries);
     }
 }
@@ -172,6 +180,8 @@ struct History {
     values: u64,
     tally: Tally,
     is_split: bool,
+    /// Disks fail while this holds.
+    disks_fail: bool,
 }
 
 fn level_of(motion: &Motion) -> Option<u32> {
@@ -246,6 +256,7 @@ impl History {
             values: 0,
             tally,
             is_split: false,
+            disks_fail: true,
             voters,
         })
     }
@@ -480,6 +491,7 @@ impl History {
         let known = self.paper[at][record].clone();
         let label = wish.map(|(version, motion)| (*version, self.label(motion)));
         let is_willing = self.is_willing(at, wish.map(|(_, motion)| motion))?;
+        let failure = self.set_to_fail(at)?;
         let node = self.mesh.node_mut(self.voters[at])?;
         let answered = match wish {
             Some((version, motion)) => {
@@ -488,12 +500,25 @@ impl History {
             None => node.finish(self.records[record].clone()),
         };
         let step = match answered {
-            Err(WriteError::Level(_)) if !is_willing => return Ok(None),
+            Err(WriteError::Level(_)) if !is_willing => {
+                self.cannot_fail(at)?;
+                return Ok(None);
+            }
             Err(WriteError::Proposal(_)) if self.voters.len() == 1 && record == LEVELS => {
+                self.cannot_fail(at)?;
+                return Ok(None);
+            }
+            Err(WriteError::Journal(_)) if failure.is_some() => {
+                let proposes = self.tries.get(&(at, record)).map(|open| Try {
+                    wish: label,
+                    ..open.clone()
+                });
+                self.failed(at, record, known, failure, proposes.as_ref())?;
                 return Ok(None);
             }
             other => other?,
         };
+        self.cannot_fail(at)?;
         if !is_willing {
             return Err("it asks for what it would not vote for".into());
         }
@@ -660,6 +685,8 @@ impl History {
         }
         let record = self.record(&message.term().record)?;
         let round = self.round(&message.term().round)?;
+        let before = self.paper[to][record].clone();
+        let mut vote = None;
         let expected = match &message {
             Message::Prepare { motion, .. } => {
                 let is_willing = self.is_willing(to, motion.as_ref())?;
@@ -670,7 +697,7 @@ impl History {
                 let voters = self.voters.len();
                 let says = self.paper[to][record].asked_to_vote(&asked, voters);
                 if says == Says::Votes {
-                    self.signed(to, record, asked.version, round, &asked.change)?;
+                    vote = Some((asked.version, asked.change));
                 }
                 if says == Says::No {
                     if !self.is_liar(from) {
@@ -715,11 +742,20 @@ impl History {
             }
             Message::Declined { .. } => None,
         };
-        let sender = self.ids[from];
-        let step = self
-            .mesh
-            .node_mut(self.voters[to])?
-            .answer(sender, message)?;
+        let (sender, is_a_promise) = (self.ids[from], matches!(message, Message::Promised { .. }));
+        let failure = self.set_to_fail(to)?;
+        let answered = self.mesh.node_mut(self.voters[to])?.answer(sender, message);
+        if let (Err(WriteError::Journal(_)), true) = (&answered, failure.is_some()) {
+            let open = self.tries.get(&(to, record)).cloned();
+            let proposes = open.filter(|_| is_a_promise);
+            self.failed(to, record, before, failure, proposes.as_ref())?;
+            return Ok(None);
+        }
+        let step = answered?;
+        self.cannot_fail(to)?;
+        if let Some((version, change)) = vote {
+            self.signed(to, record, version, round, &change)?;
+        }
         if let Some(expected) = expected {
             let said = self.said(from, &step)?;
             if said != expected {
@@ -904,19 +940,157 @@ impl History {
 
     /// Hands a node an entry, and notes what it knows to be finished after.
     fn hand(&mut self, to: usize, entry: &Entry) -> Outcome {
-        self.mesh.deliver(self.voters[to], entry)?;
+        let failure = self.set_to_fail(to)?;
+        let bytes = Delivery::Full(entry.clone()).encode();
+        let taken = self.mesh.node_mut(self.voters[to])?.receive(&bytes);
+        if taken.is_err() && failure.is_some() {
+            let page = self.paper[to][0].clone();
+            return self.failed(to, 0, page, failure, None);
+        }
+        taken?;
+        self.cannot_fail(to)?;
+        self.knows(to)
+    }
+
+    /// Notes on the page what a node knows to be finished.
+    fn knows(&mut self, at: usize) -> Outcome {
         for record in 0..RECORDS {
-            let Some(finished) = self.newest(self.voters[to], record)? else {
+            let Some(finished) = self.newest(self.voters[at], record)? else {
                 continue;
             };
-            let (version, _) = self.is_true(record, &finished)?;
-            let page = &mut self.paper[to][record];
+            let version = finished.version().0;
+            if self.voters.len() == 1 && version > self.paper[at][record].newest {
+                // Its commit failed and was whole on disk after all.
+                let round = self.round(&finished.decision.round)?;
+                let change = self.label(&finished.motion);
+                self.signed(at, record, version, round, &change)?;
+            }
+            self.is_true(record, &finished)?;
+            let page = &mut self.paper[at][record];
             if version < page.newest {
                 return Err("a node forgot a finished version".into());
             }
             page.newest = version;
         }
         Ok(())
+    }
+
+    /// Now and then, makes a node's next commit fail.
+    fn set_to_fail(&mut self, at: usize) -> Outcome<Option<Failure>> {
+        if !self.disks_fail || !self.dice.chance(4) {
+            return Ok(None);
+        }
+        let failure = if self.dice.chance(50) {
+            Failure::Everything
+        } else {
+            Failure::Nothing
+        };
+        self.disk(at)?.fail_next(Some(failure));
+        Ok(Some(failure))
+    }
+
+    fn cannot_fail(&self, at: usize) -> Outcome {
+        self.disk(at)?.fail_next(None);
+        Ok(())
+    }
+
+    fn disk(&self, at: usize) -> Outcome<&MemoryJournal> {
+        Ok(self.mesh.node(self.voters[at])?.journal())
+    }
+
+    /// A commit of `at` failed, and its page was `before`. The node says
+    /// nothing more. Opened again, it knows what the disk holds: all of what
+    /// it was about to say, or nothing. `open` is the try it was about to
+    /// propose in.
+    fn failed(
+        &mut self,
+        at: usize,
+        record: usize,
+        before: Voter,
+        failure: Option<Failure>,
+        open: Option<&Try>,
+    ) -> Outcome {
+        self.says_nothing(at, record)?;
+        let is_stored = failure == Some(Failure::Everything);
+        self.tally.failed_commits[usize::from(is_stored)] += 1;
+        if !is_stored {
+            self.paper[at][record] = before;
+        } else if let Some(open) = open {
+            let page = &mut self.paper[at][record];
+            let shown: Vec<_> = open
+                .shown
+                .values()
+                .cloned()
+                .chain([(page.cast.clone(), page.newest)])
+                .collect();
+            if let Some((version, change)) = choice(&shown, open.wish.as_ref()) {
+                page.promised = open.round;
+                page.cast = Some(Cast {
+                    version,
+                    round: open.round,
+                    change,
+                });
+            }
+        }
+        let known = self.paper[at].clone();
+        let stored: Vec<Entry> = self
+            .disk(at)?
+            .records()
+            .filter(|record| record.shelf == Shelf::Accepted)
+            .filter_map(|record| match record.delivery() {
+                Delivery::Full(entry) => Some(entry.clone()),
+                Delivery::Withheld(_) => None,
+            })
+            .collect();
+        for entry in stored {
+            let is_new = self
+                .entries
+                .iter()
+                .all(|one| one.header().id() != entry.header().id());
+            if is_new {
+                self.entries.push(entry);
+            }
+        }
+        self.mesh.restart(self.voters[at])?;
+        self.tries.retain(|(of, _), _| *of != at);
+        self.knows(at)?;
+        if !is_stored && self.paper[at] != known {
+            return Err("a node knows what was never stored".into());
+        }
+        self.waits_as_the_page_says(at)
+    }
+
+    /// After a failed commit a node answers no voter and asks nothing.
+    fn says_nothing(&mut self, at: usize, record: usize) -> Outcome {
+        let motion = self.wish(record)?;
+        let id = self.records[record].clone();
+        let from = self.ids[(at + 1) % self.ids.len()];
+        let prepare = Message::Prepare {
+            term: Term {
+                owner: self.owner,
+                record: id.clone(),
+                list: ListVersion::FIRST,
+                round: Round {
+                    number: u64::MAX,
+                    proposer: from,
+                },
+            },
+            motion: None,
+        };
+        let version = RecordVersion(self.paper[at][record].newest + 1);
+        let root = self.root;
+        let node = self.mesh.node_mut(self.voters[at])?;
+        let answers = [
+            node.answer(from, prepare),
+            node.finish(id),
+            node.decide(root, motion, version),
+        ];
+        // It may also refuse a level before it asks anybody.
+        if answers.iter().all(Result::is_err) {
+            Ok(())
+        } else {
+            Err(format!("a node spoke after its disk failed: {answers:?}").into())
+        }
     }
 
     fn newest(&self, at: Who, record: usize) -> Outcome<Option<Finished>> {
@@ -1061,6 +1235,7 @@ impl History {
     /// From here on some majority is up and tells the truth. One of them asks
     /// for one more version of each record until it is decided.
     fn finish(&mut self) -> Outcome {
+        self.disks_fail = false;
         self.wire.clear();
         let mut live = self.honest();
         while live.len() > self.voters.len() / 2 + 1 && self.dice.chance(50) {
