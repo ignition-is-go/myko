@@ -54,6 +54,9 @@ use myko_node_store::{StoreOptions, Upgrade};
 use myko_server::MykoServer;
 use serde_json::{Value, json};
 
+/// A debug build takes a second for each, and a release build a hundredth.
+const HISTORIES: u64 = if cfg!(debug_assertions) { 40 } else { 300 };
+
 const SEED: [u8; 32] = [5; 32];
 /// A package that has rows named like a type of this build.
 const MOVED: &str = "moved-package";
@@ -729,7 +732,7 @@ fn number(env: &str, or: u64) -> u64 {
 
 #[test]
 fn no_row_is_lost_that_nobody_deleted_and_no_true_orphan_is_kept() {
-    let histories = number("MYKO_NODE_STORE_FAMILY_HISTORIES", 300);
+    let histories = number("MYKO_NODE_STORE_FAMILY_HISTORIES", HISTORIES);
     let first = number("MYKO_NODE_STORE_FAMILY_SEED", 0);
     let folder: PathBuf = common::folder(&format!("family-{first}"));
     // One key and one owner for every history. Only the journal is new.

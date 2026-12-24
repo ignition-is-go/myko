@@ -55,7 +55,13 @@ impl Unloaded {
             NotLoaded::Undecodable(_) => Stays::UntilWritten,
         };
         let mut rows = self.rows.entry(Arc::from(entity_type)).or_default();
-        rows.insert(Arc::from(id), stays);
+        // Two rows can share a name: one of this build's package that does not
+        // decode, and one of another package. The one that outlasts a write
+        // decides, in whatever order they are named.
+        let known = rows.entry(Arc::from(id)).or_insert(stays);
+        if stays == Stays::ThroughAWrite {
+            *known = stays;
+        }
         drop(rows);
         self.any.store(true, Ordering::Release);
     }
@@ -87,6 +93,14 @@ impl Unloaded {
     /// Whether the store takes no write of `entity_type`.
     pub(crate) fn is_held(&self, entity_type: &str) -> bool {
         self.any.load(Ordering::Acquire) && self.held.contains(entity_type)
+    }
+
+    /// Records that a shared log removed the row. It has one row for a name, so
+    /// none is left.
+    pub(crate) fn removed(&self, entity_type: &str, id: &str) {
+        if let Some(mut rows) = self.rows.get_mut(entity_type) {
+            rows.remove(id);
+        }
     }
 
     /// Records that a write replaced or removed the row, where it could.

@@ -233,6 +233,12 @@ fn a_tail_says_which_rows_exist_and_which_were_removed() {
     assert!(has(&ctx, CHILD, "c"));
     assert_eq!(log.all(), []);
 
+    let unknown = "NoSuchType";
+    ctx.apply_logged(&logged(unknown, json!({ "id": "u" })));
+    assert!(ctx.exists_unloaded(unknown, "u"));
+    ctx.apply_logged(&removed(unknown, "u"));
+    assert!(!ctx.exists_unloaded(unknown, "u"));
+
     ctx.apply_logged(&removed(PARENT, "p"));
     assert!(!ctx.exists_unloaded(PARENT, "p"));
     establish(&ctx);
@@ -273,17 +279,27 @@ fn a_row_of_another_package_outlives_a_write_and_a_delete_here() {
     let log = Log::default();
     let ctx = server(&log);
     let mut load = ctx.load_log();
+    let here = NotLoaded::Undecodable("a row of this package".into());
     load.leave(PARENT, "p", &NotLoaded::Unregistered);
+    // Two more names that each have a row in both packages.
+    load.leave(PARENT, "q", &NotLoaded::Unregistered);
+    load.leave(PARENT, "q", &here);
+    load.leave(PARENT, "r", &here);
+    load.leave(PARENT, "r", &NotLoaded::Unregistered);
     load.finish().expect("load");
-    let row = UrParent {
-        id: "p".into(),
-        label: String::new(),
-    };
-    ctx.set(&row).expect("set");
-    ctx.del(&row).expect("del");
-    ctx.apply_logged(&child("c", "p"));
+    for id in ["p", "q", "r"] {
+        let row = UrParent {
+            id: id.into(),
+            label: String::new(),
+        };
+        ctx.set(&row).expect("set");
+        ctx.del(&row).expect("del");
+        ctx.apply_logged(&child(id, id));
+    }
     establish(&ctx);
-    assert!(has(&ctx, CHILD, "c"));
+    for id in ["p", "q", "r"] {
+        assert!(has(&ctx, CHILD, id), "{id}");
+    }
 }
 
 #[test]

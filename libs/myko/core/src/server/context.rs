@@ -2758,7 +2758,7 @@ impl MykoServerContext {
         let unloaded = self.registry.unloaded();
         match event.change_type {
             MEventType::SET => unloaded.leave(&event.item_type, id, &why),
-            MEventType::DEL => unloaded.written(&event.item_type, id),
+            MEventType::DEL => unloaded.removed(&event.item_type, id),
         }
     }
 
