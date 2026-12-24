@@ -39,7 +39,7 @@ pub type ReadContainer = Arc<dyn Fn(&str, Option<&[u8]>) -> Option<EntityRef> + 
 /// It is one field and never two together, so one change says by itself where
 /// it places its entity, whatever else a node holds.
 #[derive(Clone)]
-pub struct Container {
+pub(crate) struct Container {
     field: Option<Arc<str>>,
     read: ReadContainer,
 }

@@ -21,10 +21,11 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, ChainId, Edit, EntryId, FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList,
-    Roles, Root, Seen, Sequence, Signer as _, Signs, Starts, Subject, TypeName, WallTime,
+    Authority, ChainId, Edit, EntryId, FieldEdit, FieldEdits, FoundPrincipal, Keypair, Member,
+    Millis, NodeId, NodeList, Part, Payload, Roles, Root, Scope, Seen, Sequence, Signer as _,
+    Signs, Starts, Subject, TypeName, WallTime,
 };
-use myko_journal::{Journal, JournalError, Note, Noted, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, WriteError};
 
@@ -341,4 +342,125 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
         back += u32::from(stored);
     }
     assert!(back > 0, "no failed write came back");
+}
+
+fn note_named(id: &str) -> Draft {
+    let edit = FieldEdit {
+        field: "title".into(),
+        value: Some(Payload::new(vec![1])),
+        seen: Seen::default(),
+    };
+    Draft {
+        ty: TypeName::new("journal-redb-test", "Note", 1),
+        subject: Subject::Entity(id.into()),
+        edit: Edit::Fields(
+            FieldEdits::new(vec![edit]).unwrap_or_else(|| panic!("the draft has a field")),
+        ),
+        authority: Authority::Relaxed,
+    }
+}
+
+fn node_on<J: Journal>(journal: J, seed: u8, count: &Rc<RefCell<u64>>) -> Node<J, Keypair> {
+    Node::open(
+        Identity::first(Keypair::from_seed(&[seed; 32])),
+        journal,
+        Build::storing().reading("journal-redb-test", 1),
+        Env {
+            clock: Box::new(Still),
+            entropy: Box::new(Counting(Rc::clone(count))),
+        },
+    )
+    .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// A node chooses what it copies, walks and stops copying. Whichever write to
+/// the disk fails, it says so and answers nothing more. Opened again it
+/// agrees with its journal, and doing the same again ends the same.
+#[test]
+fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
+    let count = Rc::new(RefCell::new(0));
+    let mut source = node_on(MemoryJournal::default(), 7, &count);
+    let members = [7, 8].map(|seed| {
+        let key = Keypair::from_seed(&[seed; 32]).public();
+        Member {
+            node: NodeId::of_first_key(&key),
+            key,
+            roles: Roles {
+                signs: Signs::Votes,
+                hosts_proof_page: false,
+            },
+        }
+    });
+    let founding = FoundPrincipal {
+        nodes: NodeList::new(members.to_vec()).unwrap_or_else(|error| panic!("{error}")),
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    };
+    let (owner, _) = source
+        .found_principal(founding)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (thing, _) = source
+        .found_thing(owner, note_named("a").ty)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let root = Root::Thing(thing);
+    source
+        .want(root, [Part::All])
+        .unwrap_or_else(|error| panic!("{error}"));
+    for id in ["a", "b", "a"] {
+        source
+            .write(root, note_named(id))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    let key = Keypair::from_seed(&[7; 32]).public();
+    let asker = Keypair::from_seed(&[8; 32]).public();
+    let part = Part::Of(Scope::Subject {
+        ty: note_named("a").ty.plain(),
+        subject: Subject::Entity("a".into()),
+    });
+    let mut copy = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), JournalError> {
+        node.want(root, [part.clone()])?;
+        let mut walk = node.walk(root, key);
+        while let Some(ask) = node.ask(&mut walk, 300) {
+            let reply = source
+                .serve(&asker, &ask, 300)
+                .unwrap_or_else(|error| panic!("{error}"));
+            node.take_reply(&mut walk, &reply)?;
+        }
+        Ok(())
+    };
+    let wholly = |node: &Node<RedbJournal, Keypair>| {
+        let shown = node.list(root, &part);
+        assert_eq!(shown.value.len(), 1);
+        assert!(shown.is_complete());
+    };
+    let mut stopped = 0;
+    let mut last = false;
+    for step in 0.. {
+        let disk = Faulty::new();
+        let mut first = node_on(opened(&disk), 8, &count);
+        disk.arm(Some(step));
+        let result = copy(&mut first).and_then(|()| first.stop_copying(root));
+        if disk.armed() {
+            assert_eq!(result, Ok(()));
+            last = true;
+        }
+        disk.arm(None);
+        if !last {
+            assert!(result.is_err(), "write {step} failed unseen");
+            assert!(first.failure().is_some());
+            assert!(!first.list(root, &part).is_complete());
+            stopped += 1;
+        }
+        drop(first);
+        let mut second = node_on(opened(&disk), 8, &count);
+        assert_eq!(second.audit(), Ok(Vec::new()), "write {step}");
+        copy(&mut second).unwrap_or_else(|error| panic!("{error}"));
+        wholly(&second);
+        drop(second);
+        wholly(&node_on(opened(&disk), 8, &count));
+        if last {
+            break;
+        }
+    }
+    assert!(stopped > 20, "only {stopped} writes failed");
 }

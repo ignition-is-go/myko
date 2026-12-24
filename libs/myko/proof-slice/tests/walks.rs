@@ -1617,3 +1617,318 @@ fn a_source_that_is_behind_undoes_nothing() -> Outcome {
     assert!(shown.is_complete());
     Ok(())
 }
+
+/// A reply counts what was asked about, and the source counts the numbers
+/// before the ids. The asker counts in the same order, or it takes what was
+/// said of one entry for another.
+#[test]
+fn what_a_reply_says_is_taken_for_the_entry_it_is_of() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    want(&mut w, b, &[one("a")])?;
+    walk(&mut w, a, b)?;
+    // Two branches on a, one of them held by b as a header alone.
+    let opens = w.mesh.write(c, w.project, "a", "title", b"one")?;
+    let start = w.mesh.snapshot(c)?;
+    let held = w.mesh.write(c, w.project, "a", "title", b"two")?;
+    w.mesh.roll_back(c, start)?;
+    let twin = w.mesh.write(c, w.project, "a", "title", b"three")?;
+    for entry in [&opens, &held, &twin] {
+        w.mesh.deliver(a, entry)?;
+        w.mesh.deliver_header(b, entry)?;
+    }
+    // A chain that b learns of from a receipt alone.
+    let writer = w.mesh.start("writer")?;
+    w.join(writer)?;
+    let grant = w.mesh.grant(a, w.project, writer, "z")?;
+    let elsewhere = {
+        let draft = relaxed("z", "title", b"one")?;
+        w.mesh.write_under(writer, &grant, w.project, &draft)?
+    };
+    w.mesh.deliver(a, &elsewhere)?;
+    w.mesh.receipt(a, w.project)?;
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &elsewhere)?, None);
+    for entry in [&opens, &held, &twin] {
+        assert_eq!(whole(&w, b, entry)?, Some(true));
+    }
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
+    Ok(())
+}
+
+/// The content of a receipt can come late in a walk, for a header that was
+/// held. What it names is asked about in the same walk.
+#[test]
+fn a_receipt_that_comes_for_a_header_is_followed_up() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    want(&mut w, b, &[one("a")])?;
+    let writer = w.mesh.start("writer")?;
+    w.join(writer)?;
+    let grant = w.mesh.grant(a, w.project, writer, "z")?;
+    walk(&mut w, a, b)?;
+    let elsewhere = {
+        let draft = relaxed("z", "title", b"one")?;
+        w.mesh.write_under(writer, &grant, w.project, &draft)?
+    };
+    w.mesh.deliver(a, &elsewhere)?;
+    let receipt = w.mesh.receipt(a, w.project)?;
+    w.mesh.deliver_header(b, &receipt)?;
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &receipt)?, Some(true));
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
+    Ok(())
+}
+
+/// Whoever knows the id of an entry of another root learns nothing by it.
+#[test]
+fn an_entry_of_another_root_is_answered_as_one_that_is_not_held() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let mine = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let who = guest(&mut w, b, "guest", &["a"])?;
+    walk_servers(&mut w, a, b)?;
+    let (root, owner) = (w.project, w.owner);
+    let (other, _) = w.mesh.node_mut(a)?.found_thing(owner, note())?;
+    let hidden = w
+        .mesh
+        .write(a, Root::Thing(other), "a", "title", b"secret")?;
+    let unknown = EntryId::parse(&format!("entry-blake3:{}", "1".repeat(64)))?;
+    let parts = [one("a")];
+    let chains = [mine.header().chain(), hidden.header().chain()];
+    let mut replies = Vec::new();
+    for id in [hidden.header().id(), unknown] {
+        let mut of_one = Vec::new();
+        for chain in chains {
+            let ask = Ask::Entries {
+                root,
+                bare: false,
+                after: None,
+                until: None,
+                tips: vec![(chain, id)],
+                parts: parts.to_vec(),
+            };
+            of_one.push(reply(&mut w, a, who, &ask, ROOM)?);
+        }
+        of_one.push(reply(
+            &mut w,
+            a,
+            who,
+            &about(root, &parts, vec![id], vec![id]),
+            ROOM,
+        )?);
+        let run = Numbers(chains[1]);
+        of_one.push(reply(&mut w, a, who, &run.ask(root, &parts), ROOM)?);
+        replies.push(of_one);
+    }
+    assert_eq!(replies[0], replies[1]);
+    let numbers = Numbers(chains[1]).ask(root, &parts);
+    let Reply::Named { by, .. } = Reply::decode(&reply(&mut w, a, who, &numbers, ROOM)?)? else {
+        return Err("it does not answer".into());
+    };
+    assert_eq!(by, []);
+    Ok(())
+}
+
+/// Numbers of a chain, asked about as a run.
+struct Numbers(ChainId);
+
+impl Numbers {
+    fn ask(&self, root: Root, parts: &[Part]) -> Ask {
+        Ask::Named {
+            root,
+            parts: parts.to_vec(),
+            places: true,
+            runs: vec![(self.0, vec![(Sequence::FIRST, Sequence::LAST)])],
+            lacks: Vec::new(),
+            rests: Vec::new(),
+        }
+    }
+}
+
+/// Anyone can sign entries under a root. Such chains cost a walk nothing.
+#[test]
+fn the_chains_of_strangers_do_not_lengthen_an_ask() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let source = w.mesh.node(a)?.key();
+    let first_ask = |w: &World| -> Outcome<(Vec<u8>, [u8; 32])> {
+        let node = w.mesh.node(b)?;
+        let mut walk = node.walk(w.project, source);
+        Ok((
+            node.ask(&mut walk, ROOM).ok_or("no ask")?,
+            node.newest(&w.project),
+        ))
+    };
+    let before = first_ask(&w)?;
+    for number in 0..5 {
+        let stranger = w.mesh.start(&format!("stranger {number}"))?;
+        let change = w
+            .mesh
+            .change(stranger, w.owner, relaxed("a", "title", b"mine")?)?;
+        let stray =
+            w.mesh
+                .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
+        w.mesh.deliver(b, &stray)?;
+        assert!(whole(&w, b, &stray)?.is_some());
+    }
+    assert_eq!(first_ask(&w)?, before);
+    Ok(())
+}
+
+/// A source can name chains without end. The asker looks back only in those
+/// it listed.
+#[test]
+fn chains_that_a_source_invents_do_not_keep_a_walk_running() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let first = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let source = w.mesh.node(a)?.key();
+    let mut invented = 0_u64;
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source);
+    let mut asks = 0_u32;
+    while let Some(ask) = node.ask(&mut walk, ROOM) {
+        asks = asks.saturating_add(1);
+        assert!(asks < 10, "the walk does not end");
+        let mut heads = Vec::new();
+        for _ in 0..1_000 {
+            invented = invented.saturating_add(1);
+            heads.push(ChainHead {
+                chain: ChainId::parse(&format!("chain-blake3:{invented:064x}"))?,
+                number: Sequence::LAST,
+                entry: first.header().id(),
+            });
+        }
+        let reply = match Ask::decode(&ask)? {
+            Ask::Entries { .. } => Reply::Entries {
+                entries: Vec::new(),
+                walked: vec![0],
+                heads,
+                more: false,
+            },
+            Ask::Named { .. } => Reply::Named {
+                entries: Vec::new(),
+                by: heads,
+                outside: Vec::new(),
+                labels: Vec::new(),
+                done: 1,
+            },
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+    }
+    assert_eq!(walk.end(), Some(End::Through));
+    Ok(())
+}
+
+/// A node that stops copying a root keeps what it has, answers with it, and
+/// takes nothing more until it is told to copy again.
+#[test]
+fn a_node_that_stops_copying_keeps_what_it_has_and_takes_no_more() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let root = w.project;
+    let first = w.mesh.write(a, root, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let who = guest(&mut w, b, "guest", &["a"])?;
+    walk_servers(&mut w, a, b)?;
+    want(&mut w, who, &[one("a"), Part::Under(at("a"))])?;
+    walk(&mut w, a, who)?;
+    let notes = w.mesh.node(who)?.journal().notes()?.len();
+    assert!(notes > 0);
+    w.mesh.node_mut(who)?.stop_copying(root)?;
+    let second = w.mesh.write(a, root, "a", "title", b"two")?;
+    for restarted in [false, true] {
+        if restarted {
+            w.mesh.restart(who)?;
+        }
+        assert!(w.mesh.node(who)?.journal().notes()?.is_empty());
+        assert_eq!(whole(&w, who, &first)?, Some(true));
+        assert_eq!(walk(&mut w, a, who)?, 0);
+        let handed = Delivery::Full(second.clone()).encode();
+        assert_eq!(
+            w.mesh.deliver_unasked(who, &handed)?,
+            Verdict::NotCopied(root)
+        );
+        assert_eq!(whole(&w, who, &second)?, None);
+        assert!(w.mesh.node(who)?.serves(&root));
+        assert_eq!(gaps(&w, who, &one("a"))?, [Gap::NeverWalked]);
+    }
+    want(&mut w, who, &[one("a")])?;
+    walk(&mut w, a, who)?;
+    assert_eq!(whole(&w, who, &second)?, Some(true));
+    assert_eq!(gaps(&w, who, &one("a"))?, []);
+    Ok(())
+}
+
+/// A walk says why it ended, and the node says what it still lacks.
+#[test]
+fn a_walk_that_ends_says_why_and_the_node_what_it_lacks() -> Outcome {
+    let (mut w, [a, b, behind]) = World::trio()?;
+    let root = w.project;
+    w.mesh.write(a, root, "a", "title", b"one")?;
+    walk_servers(&mut w, a, behind)?;
+    let second = w.mesh.write(a, root, "a", "title", b"two")?;
+    want(&mut w, b, &[one("a")])?;
+    w.mesh.deliver_header(b, &second)?;
+    let end = |w: &mut World, from: Who| -> Outcome<Option<End>> {
+        let source = w.mesh.node(from)?.key();
+        let mut walk = w.mesh.node(b)?.walk(root, source);
+        assert_eq!(walk.end(), None);
+        while w.mesh.step(&mut walk, from, b, ROOM, |_| ())?.is_some() {}
+        Ok(walk.end())
+    };
+    let stranger = w.mesh.start("stranger")?;
+    assert_eq!(end(&mut w, stranger)?, Some(End::Refused));
+    assert_eq!(end(&mut w, behind)?, Some(End::Through));
+    let lacks = Gap::Withheld {
+        chain: second.header().chain(),
+        number: second.header().number().ok_or("no number")?,
+    };
+    let missing = w.mesh.node(b)?.missing(&root);
+    assert!(missing.contains(&(one("a"), vec![lacks])), "{missing:?}");
+    assert_eq!(end(&mut w, a)?, Some(End::Through));
+    assert_eq!(w.mesh.node(b)?.missing(&root), []);
+    Ok(())
+}
+
+/// The hash of what a node has last changes with an entry and with what the
+/// node wants, and is alike on two nodes that have the same.
+#[test]
+fn two_nodes_with_the_same_newest_entries_give_the_same_hash() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let root = w.project;
+    for who in [a, b] {
+        want(&mut w, who, &[Part::All])?;
+    }
+    walk_servers(&mut w, a, b)?;
+    walk_servers(&mut w, b, a)?;
+    let of = |w: &World, who: Who| -> Outcome<[u8; 32]> { Ok(w.mesh.node(who)?.newest(&root)) };
+    let same = of(&w, a)?;
+    assert_eq!(same, of(&w, b)?);
+    let entry = w.mesh.write(a, root, "a", "title", b"one")?;
+    assert_ne!(same, of(&w, a)?);
+    w.mesh.deliver(b, &entry)?;
+    assert_eq!(of(&w, a)?, of(&w, b)?);
+    want(&mut w, b, &[one("a")])?;
+    assert_ne!(of(&w, a)?, of(&w, b)?);
+    Ok(())
+}
+
+/// A build that does not know what places a note in another cannot say what
+/// is contained in one, and says so.
+#[test]
+fn a_build_that_reads_no_container_is_never_sure_of_what_one_contains() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let blind = w.mesh.start_built("blind", Build::storing())?;
+    w.join(blind)?;
+    let everything = grant_to(&w, blind, Access::Read, Scope::Root)?;
+    w.mesh.node_mut(b)?.state(w.project, everything)?;
+    walk_servers(&mut w, b, a)?;
+    let part = Part::Under(at("a"));
+    want(&mut w, blind, &[part.clone(), one("a")])?;
+    walk(&mut w, a, blind)?;
+    assert_eq!(gaps(&w, blind, &one("a"))?, []);
+    assert_eq!(gaps(&w, blind, &part)?, [Gap::Moving(at("a"))]);
+    Ok(())
+}
