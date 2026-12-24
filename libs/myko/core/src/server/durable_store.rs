@@ -18,7 +18,9 @@ pub trait DurableStore: Send + Sync + 'static {
     /// The host id of the server on this store, the same on every start.
     fn host_id(&self) -> Uuid;
 
-    /// Hands `load` the newest state of every row the store holds.
+    /// Hands `load` the newest state of every row the store holds, and names
+    /// each row it keeps back with [`LogLoad::leave`]. A row it does neither
+    /// with counts as absent, and what belongs to it is removed.
     ///
     /// # Errors
     ///

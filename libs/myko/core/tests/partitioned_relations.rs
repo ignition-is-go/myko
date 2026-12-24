@@ -20,7 +20,7 @@ use std::{
 // The macros name `crate::` inside myko's own package, tests included.
 pub use myko::*;
 use myko::{
-    prelude::{AnyItem, Eventable},
+    prelude::{AnyItem, Eventable, ToValue as _},
     server::{
         HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
         PartitionKey, PartitionSchema, PersistError, ProposedState, RelationshipManager,
@@ -431,6 +431,32 @@ fn deleting_a_shared_parent_deletes_its_children_in_every_partition_once() {
             "{id}'s delete is logged once: {notes:?}"
         );
     }
+}
+
+/// A note whose room is not open waits outside every partition. It exists.
+#[test]
+fn a_start_keeps_the_child_of_a_parent_that_waits_for_its_partition() {
+    let _serial = SERIAL.lock();
+    let log = Log::default();
+    let root = root_logging(&log).with_partitions(schema());
+    let mut load = root.load_log();
+    let logged = |item: &dyn AnyItem| {
+        MEvent::set_from_value(item.entity_type(), item.to_value(), "another-host")
+    };
+    load.push(&logged(&room("a")));
+    load.push(&logged(&folder("f")));
+    load.push(&logged(&note("c", "n-c")));
+    load.push(&logged(&line("a", "l-a", "n-c")));
+    load.push(&logged(&line("a", "orphan", "none")));
+    let summary = load.finish().expect("load");
+    assert_eq!(summary.held.values().sum::<usize>(), 1, "{summary}");
+    RelationshipManager::new()
+        .establish_relations(&root)
+        .expect("relations");
+    let a = root.partition(&PartitionKey::new("a")).expect("room a");
+    settle(&a);
+    assert!(has(&a, PrlLine::ENTITY_NAME_STATIC, "l-a"));
+    assert!(!has(&a, PrlLine::ENTITY_NAME_STATIC, "orphan"));
 }
 
 #[test]
