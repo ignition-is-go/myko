@@ -372,3 +372,108 @@ fn a_close_on_a_disk_that_fails_and_recovers_stores_everything() {
     assert_eq!(control.ids(), ["n1", "n2", "n3"]);
     close(store, &path);
 }
+
+/// The time starts at the close, not at the last commit before it.
+#[test]
+fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_secs(2)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-idle", options);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    persister.persist(note("n1")).unwrap();
+    store.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    control.set(|disk| disk.hold = true);
+    persister.persist(note("n2")).unwrap();
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    // Longer than a close waits for the last try of a disk it gave up.
+    assert!(closing.recv_timeout(Duration::from_millis(1500)).is_err());
+    control.set(|disk| disk.hold = false);
+    assert_eq!(closing.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(control.ids(), ["n1", "n2"]);
+    close(store, &path);
+}
+
+/// The journal opens again each time, and each time it fails before the
+/// write is an entry. That stores nothing, so it is no progress.
+#[test]
+fn a_disk_that_only_opens_again_is_given_up() {
+    let options = StoreOptions {
+        retry_delay: Duration::from_millis(20),
+        flush_limit: Some(Duration::from_millis(500)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-reopens", options);
+    let release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    persister.persist(note("n1")).unwrap();
+    store.flush().unwrap();
+    control.set(|disk| {
+        disk.reads_left = Some(0);
+        // The one that looks for the newest entry.
+        disk.reads_each_open = Some(1);
+    });
+    persister.persist(note("n2")).unwrap();
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    let gave_up = closing
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the close did not give up")
+        .unwrap_err();
+    assert!(
+        gave_up.contains("1 accepted write(s) are not on the disk"),
+        "{gave_up}"
+    );
+    drop(release);
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn a_close_that_gave_up_leaves_the_disk_alone() {
+    let options = StoreOptions {
+        retry_delay: Duration::from_millis(20),
+        flush_limit: Some(Duration::from_millis(300)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-ends", options);
+    let _release = Release(Arc::clone(&control));
+    control.set(|disk| disk.fail = true);
+    store.persister().persist(note("n1")).unwrap();
+    store.close().unwrap_err();
+    let tried = control.failures();
+    assert!(tried > 1, "{tried} tries");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(control.failures(), tried, "it still tries");
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+/// What a slow commit and a disk that hangs have in common is said, because
+/// the store cannot tell them apart.
+#[test]
+fn giving_up_on_a_disk_with_no_error_says_it_may_only_be_slow() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(100)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-slow", options);
+    let _release = Release(Arc::clone(&control));
+    control.set(|disk| disk.hold = true);
+    store.persister().persist(note("n1")).unwrap();
+    let late = store.close().unwrap_err();
+    assert!(
+        late.contains("one commit may take longer than the limit"),
+        "{late}"
+    );
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}

@@ -20,6 +20,15 @@
 //! the new row lacks, and names the entries it replaces. Those entries stay
 //! in the chain.
 //!
+//! A row that is not loaded is not absent. The store names each one to the
+//! server, which removes, changes or refuses nothing for want of it: a start
+//! keeps the children of a parent that is held, that no type is registered
+//! for, or that does not decode. The parent is known by its type's name and
+//! its id, so a row that another package defines under the same name counts
+//! too. While a parent that owns its children by a list is not loaded, no
+//! child of that relation is taken for an orphan. The first start that loads
+//! every parent removes the true orphans.
+//!
 //! # Collisions
 //!
 //! A write names what the node shows as current for each field it changes, so
@@ -46,8 +55,9 @@
 //! - A program with a greater major that lacks a reader, or whose reader
 //!   refuses a value, and a program with a lower major, hold the package. Its
 //!   rows stay in the journal, the server does not get them, and a write of
-//!   its types is refused. [`Status::held`] counts them. Other packages go
-//!   on.
+//!   its types is refused. [`Status::held`] counts them, and the health
+//!   report is unhealthy and says why for as long as the store is open. Other
+//!   packages go on.
 //!
 //! A store written before levels were recorded need not open.
 //!
@@ -56,13 +66,17 @@
 //! The store keeps what it accepts and goes on by itself when the disk is
 //! back. [`NodeStore::status`] is read from memory and answers meanwhile. It
 //! gives out only what is on the disk. When writes have waited for
-//! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy.
+//! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy. It
+//! is unhealthy too while writes are stored and one still waited that long,
+//! because then they arrive faster than they are stored.
 //!
 //! # Closing
 //!
 //! [`NodeStore::close`] goes on for as long as writes reach the disk. When
 //! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
-//! lost. A server logs that at ERROR, and `MykoServer::run` returns the error.
+//! lost. One commit that takes longer than that looks the same as a disk that
+//! hangs, because a commit says nothing until it returns. So the limit must be
+//! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
 //!

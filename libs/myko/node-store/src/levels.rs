@@ -102,7 +102,21 @@ pub fn settle<J: Journal, S: Signer>(
     let mut moved = Vec::new();
     let mut held = BTreeMap::new();
     for (package, reads) in packages {
-        match node.level(&root, package) {
+        let level = node.level(&root, package);
+        if let LevelReading::At(from) = level
+            && from < *reads
+        {
+            // Said before anything is written, so that whoever finds a level
+            // raised by a process that died finds the reason too.
+            tracing::warn!(
+                package,
+                from,
+                to = reads,
+                "raising the package's level if every row can be read; this cannot be undone, \
+                 and a build of the older major holds the package's rows from then on"
+            );
+        }
+        match level {
             LevelReading::Unrecorded => {
                 raises.insert(Arc::from(*package), *reads);
             }
@@ -147,13 +161,7 @@ pub fn settle<J: Journal, S: Signer>(
     node.journal().flush()?;
     // Said only now that it is on the disk.
     for (package, from, to, changes) in moved {
-        tracing::warn!(
-            package,
-            from,
-            to,
-            changes,
-            "raised the package's level; a build of the older major holds its rows from here on"
-        );
+        tracing::warn!(package, from, to, changes, "raised the package's level");
     }
     for why in held.values() {
         tracing::error!(

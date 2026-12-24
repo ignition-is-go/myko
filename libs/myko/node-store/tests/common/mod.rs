@@ -21,7 +21,9 @@ use myko_entry::{
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Shown};
+use myko_node::{
+    Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Shown, WriteError,
+};
 
 pub mod faults;
 
@@ -272,6 +274,19 @@ pub fn fixed_env() -> Env {
     }
 }
 
+/// Makes `folder` with the key file of the node whose key is of the seed
+/// `[5; 32]`, before its first start.
+pub fn write_key(folder: &Path) {
+    std::fs::create_dir_all(folder).unwrap();
+    let file = folder.join("node.key");
+    std::fs::write(&file, format!("{}\n", "05".repeat(32))).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 /// The node of a closed store, as another build of the same application opens
 /// it, and the root its rows sit under.
 pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
@@ -297,7 +312,7 @@ pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root
 }
 
 /// Decides under `root` that `package` is at `major`.
-pub fn raise(node: &mut Node<RedbJournal, Keypair>, root: Root, package: &str, major: u32) {
+pub fn raise<J: Journal>(node: &mut Node<J, Keypair>, root: Root, package: &str, major: u32) {
     let raises = std::iter::once((package.into(), major)).collect();
     let (mut draft, record) = node.draft_levels(root, &raises).unwrap();
     let vote = node.vote(root, &draft, record).unwrap();
@@ -307,8 +322,24 @@ pub fn raise(node: &mut Node<RedbJournal, Keypair>, root: Root, package: &str, m
 
 /// Writes one row into the chain of a closed store's node, as another build
 /// of the same application could have: any type, any fields. A package with no
-/// level gets the major of `ty`.
+/// level gets the major of `ty`. It is written without sight of what the row
+/// holds, so a field that is there collides.
 pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]) {
+    write_draft(folder, ty, id, fields, Node::write);
+}
+
+/// As [`write_row`], over what the row holds.
+pub fn write_over_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]) {
+    write_draft(folder, ty, id, fields, Node::write_seen);
+}
+
+fn write_draft<T>(
+    folder: &Path,
+    ty: &TypeName,
+    id: &str,
+    fields: &[(&str, &str)],
+    write: impl FnOnce(&mut Node<RedbJournal, Keypair>, Root, Draft) -> Result<T, WriteError>,
+) {
     let build = Build::opaque().reading(&ty.package, ty.major);
     let (mut node, root) = node_of(folder, build);
     if node.level(&root, &ty.package) == LevelReading::Unrecorded {
@@ -322,7 +353,8 @@ pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]
             seen: Seen::new(Vec::new()),
         })
         .collect();
-    node.write(
+    write(
+        &mut node,
         root,
         Draft {
             ty: ty.clone(),
@@ -367,6 +399,8 @@ pub mod held {
         latched: bool,
         /// Reads that still work before one fails.
         pub reads_left: Option<u32>,
+        /// What `reads_left` is each time the journal opens again.
+        pub reads_each_open: Option<u32>,
         /// Reads in all.
         pub reads: u64,
         /// Records the disk took in.
@@ -433,6 +467,11 @@ pub mod held {
             self.lock().committed
         }
 
+        /// Commits that failed.
+        pub fn failures(&self) -> u64 {
+            self.lock().failures
+        }
+
         pub fn reads(&self) -> u64 {
             self.lock().reads
         }
@@ -452,6 +491,7 @@ pub mod held {
             self.0.set(|disk| {
                 disk.hold = false;
                 disk.fail = false;
+                disk.reads_each_open = None;
             });
         }
     }
@@ -561,7 +601,10 @@ pub mod held {
             journal,
             options,
             Box::new(move || {
-                reopened.lock().latched = false;
+                let mut disk = reopened.lock();
+                disk.latched = false;
+                disk.reads_left = disk.reads_each_open;
+                drop(disk);
                 Ok(HeldJournal {
                     control: Arc::clone(&reopened),
                 })

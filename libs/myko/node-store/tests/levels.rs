@@ -79,16 +79,9 @@ fn write(folder: &Path, major: u32, id: &str, title: &str, rank: &str) {
 /// its first start.
 fn founded_at(name: &str, major: u32) -> std::path::PathBuf {
     let folder = common::folder(name);
-    std::fs::create_dir_all(&folder).unwrap();
+    common::write_key(&folder);
     // The build starts with this build's founding, and with its own level.
     let key = Keypair::from_seed(&[5; 32]);
-    let file = folder.join("node.key");
-    std::fs::write(&file, format!("{}\n", "05".repeat(32))).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
     let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     let build = Build::opaque().reading(PACKAGE, major);
     let env = common::fixed_env();
@@ -255,6 +248,31 @@ fn a_rewrite_that_stopped_halfway_is_finished_and_nothing_of_it_shows_before() {
     stop(store, server);
     // Row `b`, and the decision.
     assert_eq!(entries(&folder), before + 2 + 1);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A build that raised the level without its rows leaves them as they were.
+#[test]
+fn a_row_left_at_the_major_before_is_not_loaded_until_it_is_written_again() {
+    let folder = founded_at("older-left", here() - 1);
+    write(&folder, here() - 1, "a", "one", "7");
+    {
+        let build = Build::opaque().reading(PACKAGE, here());
+        let (mut node, root) = common::node_of(&folder, build);
+        common::raise(&mut node, root, PACKAGE, here());
+    }
+    let (store, server, _) = start(&folder, Readers::default());
+    assert_eq!(read(&server, "a"), None, "read as if it were of this major");
+    assert_eq!(store.status().undecodable.values().sum::<u64>(), 1);
+    // The same bytes. They mean something else at another major.
+    let before = store.status().entries;
+    server.ctx().set(&note("a", "one", 7)).unwrap();
+    store.flush().unwrap();
+    assert_eq!(store.status().entries, before + 1);
+    stop(store, server);
+    let (store, server, _) = start(&folder, Readers::default());
+    assert_eq!(read(&server, "a"), Some(note("a", "one", 7)));
+    stop(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

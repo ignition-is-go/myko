@@ -13,7 +13,7 @@ use std::{
 };
 
 use myko::{
-    item::{item_origin, item_origin_conflicts},
+    item::{item_origin, item_origin_conflicts, registered_entity_types},
     server::{DurableStore, LogLoad, NotLoaded, PersistError, PersistHealth, Persister},
     wire::{MEvent, MEventType},
 };
@@ -39,6 +39,10 @@ use crate::{
 ///
 /// In seconds, and 10 when unset. Each write that is stored starts the time again, so a backlog of
 /// any size is stored on a disk that works. 0 waits without limit.
+///
+/// It must be longer than the slowest commit of the disk. A commit says
+/// nothing until it returns, so one that takes longer than this looks the same
+/// as a disk that hangs, and a close then gives up what still waits.
 pub const FLUSH_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS";
 const FLUSH_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
@@ -52,9 +56,11 @@ pub const MAX_PENDING_ENV: &str = "MYKO_NODE_STORE_MAX_PENDING";
 pub const RETRY_DELAY_ENV: &str = "MYKO_NODE_STORE_RETRY_DELAY_MS";
 const RETRY_DELAY_DEFAULT: Duration = Duration::from_secs(1);
 
-/// How long writes may wait with none stored before the store reports that it
-/// is not healthy, in seconds, as when the disk hangs. It is 10 when unset,
-/// and 0 never reports it.
+/// How long writes may wait before the store reports that it is not healthy.
+///
+/// In seconds, and 10 when unset. It counts while none is stored, as when the
+/// disk hangs, and while one waits and others are stored, as when writes arrive
+/// faster than the disk takes them. 0 never reports either.
 pub const STALL_TIMEOUT_ENV: &str = "MYKO_NODE_STORE_STALL_TIMEOUT_SECS";
 const STALL_LIMIT_DEFAULT: Duration = Duration::from_secs(10);
 
@@ -75,8 +81,8 @@ pub struct StoreOptions {
     /// How long a flush and a close wait while no write reaches the disk.
     /// `None` sets no limit.
     pub flush_limit: Option<Duration>,
-    /// How long writes may wait with none stored before the store is not
-    /// healthy. `None` sets no limit.
+    /// How long writes may wait, with none stored or behind others, before the
+    /// store is not healthy. `None` sets no limit.
     pub stall_limit: Option<Duration>,
 }
 
@@ -251,19 +257,9 @@ struct Held {
     ty: TypeName,
     id: Arc<str>,
     /// `None` when no field shows a value.
-    row: Option<Result<MEvent, Kept>>,
+    row: Option<Result<MEvent, NotLoaded>>,
     /// Each field that collides, as the log names it.
     collided: Vec<String>,
-}
-
-/// Why a row stays in the journal and is not handed to the server.
-#[derive(Debug, Clone)]
-enum Kept {
-    /// This build defines no such type.
-    Unregistered,
-    /// Its package is held.
-    Held,
-    Undecodable(String),
 }
 
 /// Rows a load left in the journal, by type.
@@ -305,6 +301,11 @@ struct Gate {
 struct GateState {
     /// Writes handed over and not yet on the disk.
     pending: u64,
+    /// Writes handed over in all.
+    accepted: u64,
+    /// Some of the writes that wait, oldest first: which one of all it is, and
+    /// when it was handed over. They tell how long writes wait.
+    marks: VecDeque<(u64, Instant)>,
     /// When writes last reached the disk.
     stored_at: Instant,
     /// What is on the disk.
@@ -316,6 +317,26 @@ struct GateState {
     /// Why nothing more is taken in. Requests are sent under this lock, so
     /// none is ever sent after this is set.
     closed: Option<&'static str>,
+}
+
+/// How far apart writes are marked, so a long backlog keeps few marks.
+const MARKED_EVERY: Duration = Duration::from_millis(100);
+
+impl GateState {
+    /// Marks the newest write, unless one was marked a moment ago.
+    fn mark(&mut self, now: Instant) {
+        let recent = self
+            .marks
+            .back()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) < MARKED_EVERY);
+        if !recent {
+            self.marks.push_back((self.accepted, now));
+        }
+    }
+
+    fn oldest(&self) -> Option<Instant> {
+        self.marks.front().map(|(_, at)| *at)
+    }
 }
 
 /// What a commit has put on the disk since the store opened.
@@ -335,6 +356,8 @@ impl Gate {
             closing: AtomicBool::new(false),
             state: Mutex::new(GateState {
                 pending: 0,
+                accepted: 0,
+                marks: VecDeque::new(),
                 stored_at: Instant::now(),
                 stored: Stored {
                     head: None,
@@ -365,10 +388,14 @@ impl Gate {
 
     /// Counts a write that was handed over.
     fn accepted(&self, state: &mut GateState) {
+        let now = Instant::now();
         if state.pending == 0 {
-            self.health.set_waiting_since(Some(Instant::now()));
+            self.health.set_waiting_since(Some(now));
         }
         state.pending = state.pending.saturating_add(1);
+        state.accepted = state.accepted.saturating_add(1);
+        state.mark(now);
+        self.health.set_oldest_since(state.oldest());
     }
 
     /// Records that `writes` more are done with, and what the disk now holds.
@@ -381,6 +408,18 @@ impl Gate {
         }
         self.health
             .set_waiting_since((state.pending > 0).then_some(state.stored_at));
+        let stored = state.accepted.saturating_sub(state.pending);
+        while state
+            .marks
+            .front()
+            .is_some_and(|(write, _)| *write <= stored)
+        {
+            state.marks.pop_front();
+        }
+        if state.pending > 0 && state.marks.is_empty() {
+            state.mark(Instant::now());
+        }
+        self.health.set_oldest_since(state.oldest());
         drop(state);
         self.moved.notify_all();
     }
@@ -442,7 +481,7 @@ struct Report {
 struct Found {
     ty: TypeName,
     id: Arc<str>,
-    row: Option<Result<Value, Kept>>,
+    row: Option<Result<Value, NotLoaded>>,
     collided: Vec<String>,
 }
 
@@ -600,6 +639,16 @@ impl NodeStore {
         if !report.marked && until == Step::Marked {
             folder.mark(&report.key, report.chain)?;
         }
+
+        // In the health for as long as the store is open: the log line of a
+        // start scrolls away, and the rows stay out of sight.
+        health.set_limited((!report.held.is_empty()).then(|| {
+            let why: Vec<_> = report.held.values().map(String::as_str).collect();
+            format!(
+                "the store holds rows back and refuses writes of their types: {}",
+                why.join("; ")
+            )
+        }));
 
         let node = report.node;
         let host_id = host_id_of(&node);
@@ -832,16 +881,17 @@ impl DurableStore for NodeStore {
             };
             let outcome = match row {
                 Ok(event) => load.try_push(event),
-                Err(Kept::Undecodable(error)) => Err(NotLoaded::Undecodable(error.clone())),
-                Err(Kept::Unregistered) => Err(NotLoaded::Unregistered),
-                Err(Kept::Held) => {
-                    let count = kept.entry(ty.to_string()).or_default();
-                    *count = count.saturating_add(1);
-                    continue;
-                }
+                Err(why) => Err(why.clone()),
             };
+            if let Err(why) = &outcome {
+                load.leave(&ty.name, id, why);
+            }
             match outcome {
                 Ok(()) => {}
+                Err(NotLoaded::Held) => {
+                    let count = kept.entry(ty.to_string()).or_default();
+                    *count = count.saturating_add(1);
+                }
                 Err(NotLoaded::Unregistered) => {
                     let count = unregistered.entry(ty.to_string()).or_default();
                     *count = count.saturating_add(1);
@@ -859,6 +909,11 @@ impl DurableStore for NodeStore {
                         found.ids.push(Arc::clone(id));
                     }
                 }
+            }
+        }
+        for ty in registered_entity_types() {
+            if item_origin(ty).is_some_and(|here| self.persister.held.contains_key(here.package)) {
+                load.hold_type(ty);
             }
         }
         log_left(&kept, &unregistered, &undecodable, &collisions);
@@ -1009,7 +1064,14 @@ impl NodePersister {
             if let Some(limit) = self.options.flush_limit
                 && idle >= limit
             {
-                let failure = failure.map_or_else(String::new, |why| format!(". The disk: {why}"));
+                let failure = failure.map_or_else(
+                    || {
+                        ". The disk returned no error. It may hang, or one commit may take longer \
+                         than the limit: the store cannot tell which"
+                            .to_owned()
+                    },
+                    |why| format!(". The disk: {why}"),
+                );
                 return Err(Unanswered::Late(format!(
                     "nothing reached the disk for {limit:?} (raise {FLUSH_TIMEOUT_ENV}, or set it \
                      to 0 to wait without limit){failure}"
@@ -1120,6 +1182,10 @@ impl Persister for NodePersister {
             Err(Unanswered::Late(why)) => Err(why),
             Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
         }
+    }
+
+    fn closed(&self) -> bool {
+        self.gate.closing.load(Ordering::Acquire)
     }
 
     fn health(&self) -> Arc<PersistHealth> {
@@ -1692,7 +1758,7 @@ fn rows<J: Journal>(
             rows.push(Found {
                 ty: plain.clone(),
                 id: Arc::clone(id),
-                row: Some(Err(Kept::Unregistered)),
+                row: Some(Err(NotLoaded::Unregistered)),
                 collided: Vec::new(),
             });
             continue;
@@ -1701,11 +1767,11 @@ fn rows<J: Journal>(
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
         let row = shown.value().map(|row| {
             if held.contains_key(&*ty.package) {
-                Err(Kept::Held)
+                Err(NotLoaded::Held)
             } else if is_here {
-                row.map_err(Kept::Undecodable)
+                row.map_err(NotLoaded::Undecodable)
             } else {
-                Err(Kept::Unregistered)
+                Err(NotLoaded::Unregistered)
             }
         });
         let collided = shown.collided();
