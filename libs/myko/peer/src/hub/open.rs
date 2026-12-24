@@ -27,7 +27,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             lost,
             signature: self.node.signer().sign(&message),
         };
-        self.send(id, &Frame::Hello(hello), 0);
+        self.hand(id, &Frame::Hello(hello));
     }
 
     fn admits(&self, key: &PublicKey) -> bool {

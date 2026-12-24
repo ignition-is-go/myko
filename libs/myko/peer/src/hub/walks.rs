@@ -33,7 +33,7 @@ fn contents(records: &[Record]) -> Vec<Content> {
 }
 
 impl<J: Journal, S: Signer> Hub<J, S> {
-    fn opened(&mut self, id: LinkId) -> Option<&mut Open> {
+    pub(super) fn opened(&mut self, id: LinkId) -> Option<&mut Open> {
         match &mut self.links.get_mut(&id)?.stage {
             Stage::Open(open) => Some(open),
             Stage::Listening | Stage::Dialed(_) => None,
@@ -84,6 +84,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(link) = self.open.get(peer).copied() else {
             return;
         };
+        // NOTE(ts): a guest may be asked nothing. A list of roots for it would
+        // be gone through each time something is sent to anybody.
+        if !self.is_trusted(link) {
+            return;
+        }
         let mut roots = Vec::new();
         for root in self.node.roots() {
             match self.or_stop(self.is_wanted(&root)) {
@@ -94,7 +99,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         if let Some(open) = self.opened(link) {
             for root in roots {
-                open.courses.entry(root).or_default().due = true;
+                let course = open.courses.entry(root).or_default();
+                course.due = true;
+                course.barred = false;
             }
         }
     }
@@ -106,12 +113,15 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    /// Marks the roots that were not walked for as long as the options say.
+    /// Marks the roots that were not walked for as long as the options say,
+    /// and has it looked up again who may be asked, which the clock decides
+    /// too.
     pub(super) fn refresh(&mut self, now: u64) {
         let every = self.options.refresh_ms;
         for link in self.links.values_mut() {
             if let Stage::Open(open) = &mut link.stage {
                 for course in open.courses.values_mut() {
+                    course.barred = false;
                     if now.saturating_sub(course.started) >= every {
                         course.due = true;
                     }
@@ -131,6 +141,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let mut read = None;
         let open: Vec<_> = self.open.iter().map(|(key, link)| (*key, *link)).collect();
         for (peer, link) in open {
+            if let Some(course) = self.course(link, &root) {
+                course.barred = false;
+            }
             let Some(parts) = self.or_stop(self.reads(&root, &peer)) else {
                 return;
             };
@@ -240,6 +253,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             *open.news.entry(root).or_default() |= is_news || is_other;
         }
         open.reads.insert(root, parts);
+        if is_other {
+            // NOTE(ts): a peer that may read something somewhere is not shut
+            // out, so it may be asked about other roots again.
+            for course in open.courses.values_mut() {
+                course.barred = false;
+            }
+        }
         if is_new {
             self.state_terms(id);
             // NOTE(ts): it may be asked now, and what it holds is news.
@@ -255,28 +275,44 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// peers that are connected, some at each tick.
     pub(super) fn look_again(&mut self) {
         let roots = self.node.roots();
-        let pairs = |after: Option<(PublicKey, Root)>| {
-            let peers = self.open.iter();
-            peers
-                .flat_map(|(peer, link)| roots.iter().map(move |root| (*peer, *root, *link)))
-                .filter(move |(peer, root, _)| Some((*peer, *root)) > after)
-        };
-        let all = self.open.len().saturating_mul(roots.len());
-        let most = match self.options.rights {
-            0 => all,
-            some => some.min(all),
-        };
-        let looked: Vec<_> = pairs(self.looked).chain(pairs(None)).take(most).collect();
-        self.looked = looked.last().map(|(peer, root, _)| (*peer, *root));
-        for (peer, root, link) in looked {
-            let Some(parts) = self.or_stop(self.reads(&root, &peer)) else {
-                return;
+        // NOTE(ts): the guests are looked up besides the others, so that many
+        // of them do not make the end of a right show later.
+        for of_guests in [false, true] {
+            let peers: Vec<_> = self
+                .open
+                .iter()
+                .filter(|(_, link)| self.is_trusted(**link) != of_guests)
+                .map(|(peer, link)| (*peer, *link))
+                .collect();
+            let [others, guests] = self.looked;
+            let last = if of_guests { guests } else { others };
+            let pairs = |after: Option<(PublicKey, Root)>| {
+                peers
+                    .iter()
+                    .flat_map(|(peer, link)| roots.iter().map(move |root| (*peer, *root, *link)))
+                    .filter(move |(peer, root, _)| Some((*peer, *root)) > after)
             };
-            let is_other = self.opened(link).is_some_and(|open| {
-                open.reads.get(&root).map_or(&[][..], Vec::as_slice) != parts.as_slice()
-            });
-            if is_other {
-                self.may_read_now(link, root, parts, false);
+            let most = peers
+                .len()
+                .saturating_mul(roots.len())
+                .min(self.options.rights);
+            let looked: Vec<_> = pairs(last).chain(pairs(None)).take(most).collect();
+            let last = looked.last().map(|(peer, root, _)| (*peer, *root));
+            self.looked = if of_guests {
+                [others, last]
+            } else {
+                [last, guests]
+            };
+            for (peer, root, link) in looked {
+                let Some(parts) = self.or_stop(self.reads(&root, &peer)) else {
+                    return;
+                };
+                let is_other = self.opened(link).is_some_and(|open| {
+                    open.reads.get(&root).map_or(&[][..], Vec::as_slice) != parts.as_slice()
+                });
+                if is_other {
+                    self.may_read_now(link, root, parts, false);
+                }
             }
         }
     }
@@ -327,6 +363,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Sends what there is room for, on every connection.
+    ///
+    /// It runs each time anything is sent, so it costs little for a peer that
+    /// has nothing to say or to hear.
     pub(super) fn pump(&mut self) {
         for root in std::mem::take(&mut self.noted) {
             self.changed(root, &[]);
@@ -335,6 +374,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         for (peer, link) in open {
             self.tell_news(link);
             self.start_walks(link, &peer);
+            if let Some(line) = self.links.get_mut(&link) {
+                line.fill(link, self.options.ahead_bytes);
+                self.loud.insert(link);
+            }
         }
     }
 
@@ -343,7 +386,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(link) = self.links.get(&id) else {
             return;
         };
-        if link.room(most) == 0 || !link.knows(kind::NEWS) {
+        if link.room(kind::NEWS, most) == 0 || !link.knows(kind::NEWS) {
             return;
         }
         let space = link.frame_bytes().saturating_sub(OVERHEAD);
@@ -351,7 +394,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Stage::Open(open) = &link.stage else {
             return;
         };
-        if open.news.is_empty() || open.has_news_out() || self.now < open.quiet {
+        // NOTE(ts): one at a time, so that what changes meanwhile is told of
+        // together.
+        let is_out = open.asked.get(kind::NEWS).is_some_and(|count| *count > 0);
+        if open.news.is_empty() || is_out || self.now < open.quiet {
             return;
         }
         let roots: Vec<_> = open
@@ -404,11 +450,21 @@ impl<J: Journal, S: Signer> Hub<J, S> {
 
     /// Tells the news again when the peer had no time for it.
     pub(super) fn take_news_answer(&mut self, id: LinkId, roots: Vec<Root>, outcome: &Outcome) {
-        let now = self.now;
-        if let Outcome::Later(wait) = outcome
-            && let Some(open) = self.opened(id)
-        {
-            open.quiet = now.saturating_add(*wait);
+        let (now, patience) = (self.now, self.options.patience());
+        let Some(open) = self.opened(id) else {
+            return;
+        };
+        let said = match outcome {
+            Outcome::Body(_) => {
+                open.refused = 0;
+                return;
+            }
+            Outcome::Later(wait) => *wait,
+            Outcome::UnknownKind | Outcome::TooLong(_) => 0,
+        };
+        open.refused = open.refused.saturating_add(1);
+        open.quiet = now.saturating_add(patience.wait(open.refused, said));
+        if matches!(outcome, Outcome::Later(_)) {
             for root in roots {
                 if open.reads.contains_key(&root) {
                     open.news.insert(root, true);
@@ -423,7 +479,6 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Ok(news) = News::decode_all(body) else {
             return self.close(id, Closing::Garbage);
         };
-        let now = self.now;
         for News { root, front } in news {
             // NOTE(ts): only of roots this node copies, so what a peer says
             // takes no memory here that this node did not ask for.
@@ -436,7 +491,6 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             let Some(mine) = self.or_stop(mine) else {
                 return;
             };
-            let (after, most) = (self.options.lull_after, self.options.lull_ms);
             let Some(open) = self.opened(id) else {
                 return;
             };
@@ -450,7 +504,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             {
                 continue;
             }
-            open.courses.entry(root).or_default().look(now, after, most);
+            open.courses.entry(root).or_default().due = true;
         }
     }
 
@@ -460,43 +514,43 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             let Some(link) = self.links.get(&id) else {
                 return;
             };
-            let Stage::Open(open) = &link.stage else {
-                return;
-            };
-            // NOTE(ts): one place stays free for news, when there is more
-            // than one.
-            let left = link.room(most);
-            let is_last = left == 1 && !open.pending.is_empty() && !open.has_news_out();
-            if left == 0 || is_last || !link.knows(kind::WALK) {
+            if link.room(kind::WALK, most) == 0 || !link.knows(kind::WALK) {
                 return;
             }
-            let due = open.courses.iter().filter(|(_, course)| course.due);
-            let may: Result<Vec<_>, _> = due
-                .map(|(root, _)| Ok((*root, self.may_ask(root, peer)?)))
-                .collect();
-            let Some(may) = self.or_stop(may) else {
+            let Some(root) = self.opened(id).and_then(|open| open.next_course(now)) else {
                 return;
             };
-            let may = may.into_iter().filter(|(_, may)| *may);
-            let may = may.map(|(root, _)| root).collect();
-            let next = self.opened(id).and_then(|open| open.next_course(now, &may));
-            let Some(root) = next else {
+            let Some(may) = self.or_stop(self.may_ask(&root, peer)) else {
                 return;
             };
+            if !may {
+                // NOTE(ts): kept as due, for when the peer may be asked.
+                if let Some(course) = self.course(id, &root) {
+                    course.barred = true;
+                }
+                continue;
+            }
+            let wants = self.wants;
             let Some(walk) = self.or_stop(self.node.walk(root, *peer)) else {
                 return;
-            };
-            let running = Running {
-                walk,
-                wants: self.wants,
-                got: false,
             };
             if let Some(open) = self.opened(id) {
                 open.last = Some(root);
                 let course = open.courses.entry(root).or_default();
-                course.due = false;
-                course.started = now;
-                course.running = Some(running);
+                match &mut course.running {
+                    // What is wanted is the same, so the walk goes on.
+                    Some(running) if running.wants == wants => running.again = false,
+                    _ => {
+                        course.due = false;
+                        course.started = now;
+                        course.running = Some(Running {
+                            walk,
+                            wants,
+                            got: false,
+                            again: false,
+                        });
+                    }
+                }
             }
             self.go_on(id, peer, root);
         }
@@ -521,19 +575,21 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(asked) = self.or_stop(self.node.ask(&mut running.walk, space)) else {
             return;
         };
+        let (now, patience) = (self.now, self.options.patience());
         let Some(ask) = asked else {
             if let Some(course) = self.course(id, &root) {
                 if running.got {
                     course.empty = 0;
                     course.stuck = None;
                 } else {
-                    course.empty = course.empty.saturating_add(1);
+                    course.brought_nothing(now, patience);
                 }
             }
             return;
         };
-        let theirs = self.links.get(&id).map_or(0, Link::frame_bytes);
-        if !super::link::fits(ask.len(), theirs) {
+        let theirs = self.links.get(&id).map_or(0, Link::whole_bytes);
+        let size = ask.len().saturating_add(kind::WALK.len());
+        if size.saturating_add(OVERHEAD) > theirs {
             return self.stuck(id, peer, root, ask.len(), theirs);
         }
         if self
@@ -550,10 +606,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     fn stuck(&mut self, id: LinkId, peer: &PublicKey, root: Root, bytes: usize, limit: usize) {
         let size = |size: usize| u64::try_from(size).unwrap_or(u64::MAX);
         let (bytes, limit) = (size(bytes), size(limit));
+        let (now, patience) = (self.now, self.options.patience());
         let Some(course) = self.course(id, &root) else {
             return;
         };
-        course.empty = course.empty.saturating_add(1);
+        course.was_refused(now, 0, patience);
         if course.stuck.replace((bytes, limit)) == Some((bytes, limit)) {
             return;
         }
@@ -568,6 +625,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Takes the answer to an ask of a walk.
     pub(super) fn take_walk(&mut self, id: LinkId, peer: &PublicKey, root: Root, outcome: Outcome) {
         let (now, wants) = (self.now, self.wants);
+        let patience = self.options.patience();
         let Some(course) = self.course(id, &root) else {
             return;
         };
@@ -581,20 +639,21 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         }
         let body = match outcome {
-            Outcome::Body(body) => body,
-            // NOTE(ts): it said that it knows walks, so this is a fault of
-            // its own, and it counts as a walk that brought nothing.
-            Outcome::UnknownKind => {
-                course.empty = course.empty.saturating_add(1);
-                return;
+            Outcome::Body(body) => {
+                course.refused = 0;
+                body
             }
+            // NOTE(ts): it said that it knows walks, so this is a fault of
+            // its own.
+            Outcome::UnknownKind => return course.was_refused(now, 0, patience),
             Outcome::Later(wait) => {
-                course.after = now.saturating_add(wait);
-                course.due = true;
+                course.was_refused(now, wait, patience);
+                running.again = true;
+                course.running = Some(running);
                 return;
             }
             Outcome::TooLong(bytes) => {
-                let limit = self.longest(id);
+                let limit = self.longest_whole(id);
                 let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
                 return self.stuck(id, peer, root, bytes, limit);
             }

@@ -89,6 +89,9 @@ impl History {
             let options = Options {
                 reply_bytes: dice.pick(&[1, 600, 2000, 20_000, 262_144])?,
                 asks: dice.pick(&[1, 2, 8])?,
+                // Small enough at times that most messages go in parts.
+                frame_bytes: dice.pick(&[2000, 8 << 20])?,
+                ahead_bytes: dice.pick(&[400, 3000, 262_144])?,
                 ..options()
             };
             net.add(name, options)?;

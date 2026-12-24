@@ -65,12 +65,8 @@ impl Places {
         self.origins.insert(peer, origins);
     }
 
-    fn has(&self, origin: Origin) -> bool {
+    pub(super) fn has(&self, origin: Origin) -> bool {
         self.known.contains_key(&origin)
-    }
-
-    pub(super) fn is_stranger(&self, id: LinkId) -> bool {
-        self.strangers.contains(&id)
     }
 
     /// A connection is gone or its peer proved a key.

@@ -93,6 +93,7 @@ pub fn proof(
 pub fn terms() -> Terms {
     Terms {
         frame_bytes: 1 << 20,
+        whole_bytes: 1 << 24,
         reply_bytes: 1 << 16,
         asks: 8,
         kinds: vec![kind::WALK.to_owned(), kind::NEWS.to_owned()],

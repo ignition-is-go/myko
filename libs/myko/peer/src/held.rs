@@ -23,6 +23,8 @@ struct Core<J> {
     failed: Option<JournalError>,
     /// Whether writes wait for [`Held::flush`].
     holding: bool,
+    /// Counts the writes that were held back.
+    held: u64,
     waiting: Vec<Write>,
     /// The newest form of each entry in `waiting`.
     over: BTreeMap<EntryId, Record>,
@@ -60,6 +62,7 @@ impl<J: Journal> Core<J> {
         if !self.holding {
             return self.store(write);
         }
+        self.held = self.held.wrapping_add(1);
         match write {
             Write::Commit(batch) => {
                 let batch: Vec<_> = batch
@@ -154,6 +157,7 @@ impl<J: Journal> Held<J> {
             journal,
             failed: None,
             holding: false,
+            held: 0,
             waiting: Vec::new(),
             over: BTreeMap::new(),
             stored: Stored::default(),
@@ -171,6 +175,10 @@ impl<J: Journal> Held<J> {
         let mut core = self.0.borrow_mut();
         core.holding = false;
         core.flush()
+    }
+
+    pub(crate) fn held(&self) -> u64 {
+        self.0.borrow().held
     }
 
     pub(crate) fn failed(&self) -> Option<JournalError> {

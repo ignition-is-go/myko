@@ -21,10 +21,11 @@ pub enum Admit {
 ///
 /// `count` at once, and `count` in each `every_ms` from then on. An ask past that is
 /// answered with [`crate::Outcome::Later`], and a message past it is dropped.
+///
+/// 0 in either of them is no limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limit {
     pub count: u32,
-    /// 0 is no limit.
     pub every_ms: u64,
 }
 
@@ -35,8 +36,36 @@ impl Limit {
     };
 }
 
-/// Limits and times. A time of 0 turns that limit off. A time is in
-/// milliseconds and a size in bytes.
+/// How the time of the thread that owns the node is shared, when more than
+/// one class of connections wants it. A class with nothing to do gives its
+/// share to the others.
+///
+/// 4 and 1 give one class four times the time of the other. A share of 0 is
+/// without limit: that class goes before every other for as long as it has
+/// something to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shares {
+    /// Peers that are named or may read something, and the endpoints they
+    /// are known to come from.
+    pub named: u32,
+    /// Connections from anywhere else that proved no key yet.
+    pub proving: u32,
+    /// Peers that proved a key, are not named and may read nothing.
+    pub guests: u32,
+}
+
+impl Default for Shares {
+    fn default() -> Self {
+        Self {
+            named: 8,
+            proving: 4,
+            guests: 1,
+        }
+    }
+}
+
+/// Limits and times. A time is in milliseconds and a size in bytes. 0 is no
+/// limit in every one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub admit: Admit,
@@ -46,13 +75,24 @@ pub struct Options {
     pub hello_ms: u64,
     /// The longest frame from a peer that is named here or may read a root.
     pub frame_bytes: usize,
-    /// The longest frame from any other peer that proved a key.
+    /// The longest frame from any other peer that proved a key, and the
+    /// longest message.
     pub guest_bytes: usize,
+    /// The longest ask, answer or message from a peer that is named here or
+    /// may read a root. One that is longer than a frame comes in parts, one
+    /// after another, so this is all that is held for one peer in parts.
+    pub whole_bytes: usize,
+    /// How many bytes for one peer the driver has at a time, besides the
+    /// frame it writes. The rest waits here, where the kinds take turns. A
+    /// message that is longer than this goes in parts, so that a short one of
+    /// another kind can go in between.
+    pub ahead_bytes: usize,
     /// The bytes of entries in one reply, whether this node gives it or asks
     /// for it. The smaller of what the two nodes say holds. A single entry
     /// that is longer goes alone.
     pub reply_bytes: usize,
-    /// How many asks one peer may have open here, and this node there.
+    /// How many asks of each kind one peer may have open here, and this node
+    /// there. The kinds take no places from each other.
     pub asks: usize,
     /// How many bytes of messages that want no answer may wait for one peer.
     pub tell_bytes: usize,
@@ -73,16 +113,23 @@ pub struct Options {
     /// not lost while a connection lives, so this is a second line.
     pub refresh_ms: u64,
     /// At each tick, for how many pairs of a peer and a root it is looked up
-    /// whether a right began or ended by the clock. 0 is all of them. What a
-    /// peer asks is judged when it asks, whatever this says.
+    /// whether a right began or ended by the clock. The guests have as many
+    /// besides. What a peer asks is judged when it asks, whatever this says.
     pub rights: usize,
     /// How often it is noted that a peer is still connected.
     pub seen_ms: u64,
-    /// After this many walks in a row that brought nothing, news of the same
-    /// root from the same peer waits.
-    pub lull_after: u32,
+    /// How long this node waits at the least before it asks a peer again for
+    /// what it was refused or told to ask later, whatever the peer said. It
+    /// doubles each time in a row. 0 leaves the wait to the peer.
+    pub again_first_ms: u64,
     /// The longest such wait.
-    pub lull_ms: u64,
+    pub again_most_ms: u64,
+    /// The longest wait that a peer can bring about by what it says.
+    pub later_ms: u64,
+    /// After this many walks of a root in a row that brought nothing, the
+    /// same waits come between the walks of it from that peer.
+    pub lull_after: u32,
+    pub shares: Shares,
 }
 
 impl Default for Options {
@@ -94,6 +141,8 @@ impl Default for Options {
             frame_bytes: 8 * 1024 * 1024,
             guest_bytes: 64 * 1024,
             reply_bytes: 256 * 1024,
+            whole_bytes: 64 * 1024 * 1024,
+            ahead_bytes: 256 * 1024,
             asks: 8,
             tell_bytes: 1024 * 1024,
             limits: BTreeMap::new(),
@@ -103,8 +152,84 @@ impl Default for Options {
             refresh_ms: 60_000,
             rights: 1000,
             seen_ms: 60_000,
+            again_first_ms: 10,
+            again_most_ms: 1000,
+            later_ms: 60_000,
             lull_after: 8,
-            lull_ms: 1000,
+            shares: Shares::default(),
         }
+    }
+}
+
+impl Options {
+    /// The same, with the largest number in place of every 0 that stands for
+    /// no limit. So nothing past this needs to know what a 0 means.
+    #[must_use]
+    pub fn without_zeros(mut self) -> Self {
+        for size in [
+            &mut self.hello_bytes,
+            &mut self.frame_bytes,
+            &mut self.guest_bytes,
+            &mut self.whole_bytes,
+            &mut self.ahead_bytes,
+            &mut self.reply_bytes,
+            &mut self.asks,
+            &mut self.tell_bytes,
+            &mut self.strangers,
+            &mut self.guests,
+            &mut self.rights,
+        ] {
+            if *size == 0 {
+                *size = usize::MAX;
+            }
+        }
+        for time in [
+            &mut self.hello_ms,
+            &mut self.answer_ms,
+            &mut self.refresh_ms,
+            &mut self.seen_ms,
+            &mut self.again_most_ms,
+            &mut self.later_ms,
+        ] {
+            if *time == 0 {
+                *time = u64::MAX;
+            }
+        }
+        if self.lull_after == 0 {
+            self.lull_after = u32::MAX;
+        }
+        self
+    }
+
+    pub(crate) const fn patience(&self) -> Patience {
+        Patience {
+            first: self.again_first_ms,
+            most: self.again_most_ms,
+            later: self.later_ms,
+            free: self.lull_after,
+        }
+    }
+}
+
+/// How long to wait before a peer is asked the same again.
+#[derive(Clone, Copy)]
+pub(crate) struct Patience {
+    first: u64,
+    most: u64,
+    later: u64,
+    /// How many walks in a row may bring nothing without a wait.
+    pub free: u32,
+}
+
+impl Patience {
+    /// The wait after it was in vain `times` times in a row, when the peer
+    /// said to wait `said`.
+    pub fn wait(self, times: u32, said: u64) -> u64 {
+        let own = 1_u64
+            .checked_shl(times.saturating_sub(1))
+            .unwrap_or(u64::MAX)
+            .saturating_mul(self.first)
+            .min(self.most);
+        own.max(said.min(self.later))
     }
 }

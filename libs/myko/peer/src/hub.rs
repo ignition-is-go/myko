@@ -16,11 +16,12 @@ use myko_journal::{Journal, JournalError, Record};
 use myko_node::{Build, Env, Identity, Node, Taken};
 
 use crate::{
-    frame::{Binding, End, Frame, Front, Outcome, Proved, Terms},
+    frame::{Binding, End, Frame, Front, OVERHEAD, Outcome, Proved, Terms},
     held::Held,
     options::{Limit, Options},
+    turns::Class,
 };
-use link::{Awaited, Link, Pending, Stage};
+use link::{Awaited, Link, Partial, Stage};
 use meter::Meters;
 use places::Places;
 
@@ -39,6 +40,10 @@ pub mod kind {
     /// Kept for values that are never stored. Not built.
     pub const LIVE: &str = "myko/live/1";
 }
+
+/// What stands for every kind that this node does not know, so that a peer
+/// gets no more places by making up more of them.
+const UNKNOWN: &str = "";
 
 /// One connection, as the driver counts them, upwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -238,11 +243,14 @@ pub struct Hub<J: Journal, S: Signer> {
     sures: BTreeMap<Root, BTreeMap<Part, bool>>,
     /// Counts the times what this node wants may have changed.
     wants: u64,
-    /// The last pair of which the rights were looked up at a tick.
-    looked: Option<(PublicKey, Root)>,
+    /// The last pair of which the rights were looked up at a tick, of guests
+    /// and of the others.
+    looked: [Option<(PublicKey, Root)>; 2],
     saw: BTreeSet<PublicKey>,
     seen_at: u64,
-    out: Vec<Out>,
+    /// The connections that the driver has something to do for.
+    loud: BTreeSet<LinkId>,
+    closings: Vec<Out>,
     events: Vec<Event>,
     stopped: Option<JournalError>,
 }
@@ -273,6 +281,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         options: Options,
         run: [u8; 16],
     ) -> Result<Self, JournalError> {
+        let options = options.without_zeros();
         let (held, journal) = Held::pair(journal);
         let node = Node::open(identity, held, build, env)?;
         journal.take_stored();
@@ -293,10 +302,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             fronts: BTreeMap::new(),
             sures: BTreeMap::new(),
             wants: 0,
-            looked: None,
+            looked: [None; 2],
             saw: BTreeSet::new(),
             seen_at: 0,
-            out: Vec::new(),
+            loud: BTreeSet::new(),
+            closings: Vec::new(),
             events: Vec::new(),
             stopped: None,
         })
@@ -307,6 +317,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         &self.node
     }
 
+    /// The options it was opened with, as [`Options::without_zeros`] gives
+    /// them.
     #[must_use]
     pub const fn options(&self) -> &Options {
         &self.options
@@ -564,21 +576,44 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         journal.into_inner()
     }
 
+    /// Counts the writes that wait for the next flush, and never back. A
+    /// driver that shares its time out can see by it whose work brought the
+    /// flush about.
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.journal.held()
+    }
+
+    /// Stores what was written. [`Hub::release`] does so as well. This is for
+    /// a driver that wants to know how long the disk took.
+    pub fn flush(&mut self) {
+        if self.stopped.is_none() {
+            self.note_seen();
+            // NOTE(ts): a failure stops everything, and `release` says so.
+            self.store().ok();
+        }
+    }
+
     /// Stores what was written, and gives out what may leave now.
     pub fn release(&mut self, now: u64) -> Released {
         self.now = now;
+        self.flush();
         if self.stopped.is_none() {
-            self.note_seen();
-            if self.store().is_ok() {
-                let stored = self.journal.take_stored();
-                self.heed(stored.records);
-                self.pump();
-            }
+            let stored = self.journal.take_stored();
+            self.heed(stored.records);
+            self.pump();
         }
         // NOTE(ts): asking reads the node and may read the journal.
         self.look_for_failure();
+        let mut out = Vec::new();
+        for id in std::mem::take(&mut self.loud) {
+            if let Some(link) = self.links.get_mut(&id) {
+                out.append(&mut link.take_out());
+            }
+        }
+        out.append(&mut self.closings);
         Released {
-            out: std::mem::take(&mut self.out),
+            out,
             events: std::mem::take(&mut self.events),
         }
     }
@@ -601,7 +636,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if self.stopped.is_some() {
             return;
         }
-        let late = |since: u64, limit: u64| limit > 0 && now.saturating_sub(since) >= limit;
+        let late = |since: u64, limit: u64| now.saturating_sub(since) >= limit;
         let mut silent = Vec::new();
         for (id, link) in &self.links {
             match &link.stage {
@@ -633,9 +668,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.or_stop(expired);
         self.look_again();
         self.meters.tidy(now);
-        if self.options.refresh_ms > 0 {
-            self.refresh(now);
-        }
+        self.refresh(now);
     }
 
     /// Notes that a peer is here, when it is one that matters. Anyone can
@@ -648,8 +681,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
 
     /// Asks a peer something of a kind of the program's own. The answer is
     /// an [`Event::Answered`] with the number this returns. `None` when the
-    /// peer is not connected, does not know the kind, takes no frame of this
-    /// length or has as many asks open as it allows.
+    /// peer is not connected, does not know the kind, takes no message of
+    /// this length or has as many asks of the kind open as it allows.
     pub fn ask(&mut self, peer: &PublicKey, kind: &str, body: Vec<u8>) -> Option<u64> {
         let link = *self.open.get(peer)?;
         self.put_ask(link, kind, body, Awaited::Program)
@@ -660,53 +693,54 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// has too much waiting already. What is taken is lost when the
     /// connection is cut.
     pub fn tell(&mut self, peer: &PublicKey, kind: &str, body: Vec<u8>) -> bool {
-        let Some(id) = self.open.get(peer).copied() else {
-            return false;
-        };
-        let most = self.options.tell_bytes;
-        let Some(link) = self.links.get_mut(&id) else {
+        let link = self.open.get(peer).and_then(|id| self.links.get_mut(id));
+        let Some(link) = link.filter(|link| link.knows(kind)) else {
             return false;
         };
         let size = body.len().saturating_add(kind.len());
-        let told = link.told.saturating_add(size);
-        if !link.knows(kind) || told > most || !link.takes(size) {
-            return false;
-        }
         let frame = Frame::Tell {
             kind: kind.to_owned(),
             body,
-        };
-        self.send(id, &frame, size);
+        }
+        .encode();
+        let told = link.told.saturating_add(size);
+        if told > self.options.tell_bytes || frame.len() > link.whole_bytes() {
+            return false;
+        }
+        link.put(kind, frame, None, size);
         true
     }
 
-    fn send(&mut self, id: LinkId, frame: &Frame, told: usize) {
-        let Some(link) = self.links.get_mut(&id) else {
-            return;
-        };
-        let bytes = frame.encode();
-        link.put(matches!(frame, Frame::Answer { .. }), told, bytes.len());
-        self.out.push(Out::Send(id, bytes));
+    /// Sends a frame of the connection itself, which waits for no turn.
+    fn hand(&mut self, id: LinkId, frame: &Frame) {
+        if let Some(link) = self.links.get_mut(&id) {
+            link.hand(id, frame);
+            self.loud.insert(id);
+        }
     }
 
     fn put_ask(&mut self, id: LinkId, kind: &str, body: Vec<u8>, what: Awaited) -> Option<u64> {
         let most = self.options.asks;
         let link = self.links.get_mut(&id)?;
-        if !link.knows(kind) || !link.takes(body.len()) || link.room(most) == 0 {
+        // NOTE(ts): the frame needs a number, and one that does not go takes
+        // none.
+        let size = body.len().saturating_add(kind.len());
+        if !link.knows(kind)
+            || size.saturating_add(OVERHEAD) > link.whole_bytes()
+            || link.room(kind, most) == 0
+        {
             return None;
         }
         let Stage::Open(open) = &mut link.stage else {
             return None;
         };
-        let ask = open.next;
-        open.next = open.next.wrapping_add(1);
-        open.pending.insert(ask, Pending { what, at: self.now });
+        let ask = open.note_ask(kind, what, self.now);
         let frame = Frame::Ask {
             id: ask,
             kind: kind.to_owned(),
             body,
         };
-        self.send(id, &frame, 0);
+        link.put(kind, frame.encode(), None, 0);
         Some(ask)
     }
 
@@ -718,12 +752,35 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         })
     }
 
-    /// Whether a connection is to be heard before those of strangers. It is
-    /// when its peer proved a key, or when it comes from where a named peer
-    /// is known to be.
+    /// Whose turn it is to wait for whom, for a connection that is attached.
     #[must_use]
-    pub fn is_familiar(&self, id: LinkId) -> bool {
-        self.links.contains_key(&id) && !self.places.is_stranger(id)
+    pub fn class(&self, id: LinkId) -> Class {
+        match self.links.get(&id) {
+            Some(link) => match &link.stage {
+                Stage::Open(_) if self.is_trusted(id) => Class::Named,
+                Stage::Open(_) => Class::Guest,
+                Stage::Dialed(_) => Class::Named,
+                Stage::Listening => self.class_of(link.origin),
+            },
+            None => Class::Proving,
+        }
+    }
+
+    /// The same for one that somebody opened to this node from there and that
+    /// is not attached yet.
+    #[must_use]
+    pub fn class_of(&self, origin: Option<Origin>) -> Class {
+        if origin.is_some_and(|origin| self.places.has(origin)) {
+            Class::Named
+        } else {
+            Class::Proving
+        }
+    }
+
+    /// Whether [`Hub::name`] was called for a peer.
+    #[must_use]
+    pub fn is_named(&self, peer: &PublicKey) -> bool {
+        self.named.contains_key(peer)
     }
 
     /// The longest frame to read from a connection now. A driver asks again
@@ -737,10 +794,21 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
+    /// The longest message in parts that is taken from a connection.
+    fn longest_whole(&self, id: LinkId) -> usize {
+        let frame = self.longest(id);
+        if self.is_trusted(id) {
+            self.options.whole_bytes.max(frame)
+        } else {
+            frame
+        }
+    }
+
     fn terms(&self, id: LinkId) -> Terms {
         let size = |size: usize| u64::try_from(size).unwrap_or(u64::MAX);
         Terms {
             frame_bytes: size(self.longest(id)),
+            whole_bytes: size(self.longest_whole(id)),
             reply_bytes: size(self.options.reply_bytes),
             asks: size(self.options.asks),
             kinds: [kind::WALK, kind::NEWS]
@@ -755,15 +823,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     fn state_terms(&mut self, id: LinkId) {
         let terms = self.terms(id);
         let longest = self.longest(id);
-        if let Some(Link {
-            stage: Stage::Open(open),
-            ..
-        }) = self.links.get_mut(&id)
+        if let Some(link) = self.links.get_mut(&id)
+            && let Stage::Open(open) = &mut link.stage
             && open.ours.as_ref() != Some(&terms)
         {
             open.ours = Some(terms.clone());
-            self.out.push(Out::Longest(id, longest));
-            self.send(id, &Frame::Terms(terms), 0);
+            link.tell_driver(Out::Longest(id, longest));
+            self.hand(id, &Frame::Terms(terms));
         }
     }
 
@@ -783,12 +849,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.end(id, why, told);
     }
 
+    /// What waits for the connection is dropped with it.
     fn end(&mut self, id: LinkId, why: Closing, told: Closing) {
-        self.out.retain(
-            |out| !matches!(out, Out::Send(link, _) | Out::Longest(link, _) if *link == id),
-        );
         if self.links.contains_key(&id) {
-            self.out.push(Out::Close(id, told));
+            self.closings.push(Out::Close(id, told));
             self.gone(id, Some(why));
         }
     }
@@ -893,43 +957,106 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         link.count(bytes.len());
         self.journal.hold();
         match frame {
-            Err(_) | Ok(Frame::Hello(_)) => self.close(id, Closing::Garbage),
-            Ok(Frame::Terms(terms)) => {
-                if let Stage::Open(open) = &mut link.stage {
+            Ok(Frame::Part {
+                answers,
+                left,
+                bytes,
+            }) => self.take_part(id, &peer, answers, left, bytes),
+            Ok(frame) => self.take_frame(id, &peer, frame),
+            Err(_) => self.close(id, Closing::Garbage),
+        }
+    }
+
+    /// Adds a part to those before it, and takes the message when it is
+    /// whole.
+    fn take_part(
+        &mut self,
+        id: LinkId,
+        peer: &PublicKey,
+        answers: Option<u64>,
+        left: u64,
+        bytes: Vec<u8>,
+    ) {
+        let (now, most) = (self.now, self.longest_whole(id));
+        let Some(open) = self.opened(id) else {
+            return;
+        };
+        // NOTE(ts): a long answer on a slow line is no silence. There is an
+        // end to it, since each part has a byte at the least.
+        let asked = answers.and_then(|ask| open.pending.get_mut(&ask));
+        if let Some(pending) = asked {
+            pending.at = now;
+        }
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let mut whole = match open.partial.take() {
+            Some(partial) if partial.left != size.saturating_add(left) => {
+                return self.close(id, Closing::Garbage);
+            }
+            Some(partial) => partial.bytes,
+            None => Vec::new(),
+        };
+        let total = u64::try_from(whole.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(size)
+            .saturating_add(left);
+        if usize::try_from(total).is_ok_and(|total| total > most) {
+            return self.close(id, Closing::TooLong);
+        }
+        if bytes.is_empty() {
+            return self.close(id, Closing::Garbage);
+        }
+        whole.extend(bytes);
+        if left > 0 {
+            open.partial = Some(Partial { bytes: whole, left });
+            return;
+        }
+        match Frame::decode(&whole) {
+            Ok(frame @ (Frame::Ask { .. } | Frame::Answer { .. } | Frame::Tell { .. })) => {
+                self.take_frame(id, peer, frame);
+            }
+            _ => self.close(id, Closing::Garbage),
+        }
+    }
+
+    fn take_frame(&mut self, id: LinkId, peer: &PublicKey, frame: Frame) {
+        match frame {
+            Frame::Hello(_) | Frame::Part { .. } => self.close(id, Closing::Garbage),
+            Frame::Terms(terms) => {
+                if let Some(open) = self.opened(id) {
                     open.terms = Some(terms);
                 }
             }
-            Ok(Frame::Ask {
+            Frame::Ask {
                 id: ask,
                 kind,
                 body,
-            }) => self.answer(id, &peer, ask, &kind, &body),
-            Ok(Frame::Answer { id: ask, outcome }) => self.answered(id, &peer, ask, outcome),
-            Ok(Frame::Tell { kind, body }) => {
-                if self.meters.pass(&kind, &peer, now).is_ok() {
+            } => self.answer(id, peer, ask, &kind, &body),
+            Frame::Answer { id: ask, outcome } => self.answered(id, peer, ask, outcome),
+            Frame::Tell { kind, body } => {
+                if self.meters.pass(&kind, peer, self.now).is_ok() {
                     // NOTE(ts): a failure of the journal shows at the flush.
-                    self.handle(&kind, &peer, &body);
+                    self.handle(&kind, peer, &body);
                 }
             }
-            Ok(Frame::Unknown(_)) => {}
+            Frame::Unknown(_) => {}
         }
     }
 
     fn answer(&mut self, id: LinkId, peer: &PublicKey, ask: u64, kind: &str, body: &[u8]) {
-        let most = self.options.asks;
+        let is_known = matches!(kind, kind::WALK | kind::NEWS) || self.handlers.contains_key(kind);
+        let place = if is_known { kind } else { UNKNOWN };
         let Some(link) = self.links.get(&id) else {
             return;
         };
         // NOTE(ts): a peer that keeps to what it was told has at most this
-        // many answers on their way, and one more ask means it does not.
-        if link.answers() >= most {
+        // many answers of a kind on their way, and one more ask means it does
+        // not.
+        if link.answers(place) >= self.options.asks {
             return self.close(id, Closing::TooMany);
         }
-        let theirs = link.frame_bytes();
         let space = self.options.reply_bytes.min(link.reply_bytes());
         if let Err(wait) = self.meters.pass(kind, peer, self.now) {
-            let outcome = Outcome::Later(wait);
-            return self.send(id, &Frame::Answer { id: ask, outcome }, 0);
+            return self.put_answer(id, place, ask, Outcome::Later(wait));
         }
         let given = match kind {
             kind::WALK => {
@@ -950,25 +1077,33 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             // NOTE(ts): the journal failed, and the flush will say so.
             Err(_) => return,
             Ok(None) => Outcome::UnknownKind,
-            Ok(Some(body)) if link::fits(body.len(), theirs) => Outcome::Body(body),
-            Ok(Some(body)) => Outcome::TooLong(u64::try_from(body.len()).unwrap_or(u64::MAX)),
+            Ok(Some(body)) => Outcome::Body(body),
         };
-        self.send(id, &Frame::Answer { id: ask, outcome }, 0);
+        self.put_answer(id, place, ask, outcome);
+    }
+
+    fn put_answer(&mut self, id: LinkId, place: &str, ask: u64, outcome: Outcome) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        let size = match &outcome {
+            Outcome::Body(body) => body.len(),
+            _ => 0,
+        };
+        let mut frame = Frame::Answer { id: ask, outcome }.encode();
+        if size > 0 && frame.len() > link.whole_bytes() {
+            let outcome = Outcome::TooLong(u64::try_from(size).unwrap_or(u64::MAX));
+            frame = Frame::Answer { id: ask, outcome }.encode();
+        }
+        link.put(place, frame, Some(ask), 0);
     }
 
     fn answered(&mut self, id: LinkId, peer: &PublicKey, ask: u64, outcome: Outcome) {
-        let Some(Link {
-            stage: Stage::Open(open),
-            ..
-        }) = self.links.get_mut(&id)
-        else {
-            return;
-        };
         // NOTE(ts): an answer that came twice, or to nothing.
-        let Some(pending) = open.pending.remove(&ask) else {
+        let Some(what) = self.opened(id).and_then(|open| open.take_ask(ask)) else {
             return;
         };
-        match pending.what {
+        match what {
             Awaited::News(roots) => self.take_news_answer(id, roots, &outcome),
             Awaited::Walk(root) => self.take_walk(id, peer, root, outcome),
             Awaited::Program => self.events.push(Event::Answered {

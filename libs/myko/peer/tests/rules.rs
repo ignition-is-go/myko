@@ -481,6 +481,8 @@ fn messages_that_want_no_answer_do_not_pile_up() -> Outcome {
     let peer = hand.keys.public();
     assert!(hub.tell(&peer, "live", vec![0; 90]));
     assert!(!hub.tell(&peer, "live", vec![0; 90]));
+    hub.release(1);
+    assert!(!hub.tell(&peer, "live", vec![0; 90]));
     hub.sent(LINK);
     assert!(hub.tell(&peer, "live", vec![0; 90]));
     Ok(())
@@ -670,6 +672,7 @@ fn lies_in_news_cost_little_and_change_nothing() -> Outcome {
 fn an_entry_too_long_for_the_peer_is_reported() -> Outcome {
     let (mut net, project) = alone(options())?;
     net.seat(1)?.options.frame_bytes = 2000;
+    net.seat(1)?.options.whole_bytes = 2000;
     net.kill(1)?;
     net.start(1)?;
     net.write(0, project, "long", &[7; 4000])?;

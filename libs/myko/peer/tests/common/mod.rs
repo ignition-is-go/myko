@@ -442,6 +442,8 @@ impl Net {
         });
         if !was_written && let Some(hub) = &mut self.seat(from)?.hub {
             hub.sent(link);
+            // The driver has room for more now.
+            self.release(from)?;
         }
         Ok(Some((to, frame)))
     }

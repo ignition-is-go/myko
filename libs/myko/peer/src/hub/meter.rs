@@ -40,7 +40,7 @@ impl Meters {
         let Some(Meter { limit, peers }) = self.0.get_mut(kind) else {
             return Ok(());
         };
-        if limit.every_ms == 0 {
+        if limit.every_ms == 0 || limit.count == 0 {
             return Ok(());
         }
         let count = u64::from(limit.count);
@@ -50,7 +50,7 @@ impl Meters {
         let room = now.saturating_add(limit.every_ms.saturating_mul(count));
         if after > room {
             let wait = after.saturating_sub(room);
-            return Err(wait.div_ceil(count.max(1)).max(1));
+            return Err(wait.div_ceil(count).max(1));
         }
         peers.insert(*peer, after);
         Ok(())

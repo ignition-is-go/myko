@@ -17,8 +17,8 @@ use myko_entry::{
     Signer as _, Statement, Subject, WallTime,
 };
 use myko_peer::{
-    About, Admit, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options, Origin, Out,
-    Outcome as Given, Proved, kind,
+    About, Admit, Class, Closing, End, Event, Frame, Front, Limit, LinkId, News, Options, Origin,
+    Out, Outcome as Given, Proved, kind,
 };
 use myko_proof_slice::note;
 
@@ -201,7 +201,7 @@ fn a_named_peer_has_a_place_that_no_stranger_takes() -> Outcome {
     hub.closed(stranger.link, 0);
     come_from(hub, 10_000, Some(origin(30)));
     crowd(hub, 10_001);
-    assert!(!hub.is_familiar(LinkId(10_000)));
+    assert_eq!(hub.class(LinkId(10_000)), Class::Proving);
     assert_eq!(hub.longest(LinkId(10_000)), 1024);
     let hand = Hand {
         link: LinkId(10_000),
@@ -215,20 +215,24 @@ fn a_named_peer_has_a_place_that_no_stranger_takes() -> Outcome {
 #[test]
 fn a_peer_that_is_connected_when_it_is_named_has_a_place() -> Outcome {
     let (mut net, _) = alone(Options {
-        strangers: 0,
+        strangers: 1,
         ..options()
     })?;
     let hand = Hand::new("server 1");
     let hub = net.hub(0)?;
-    hub.attach(LINK, BINDING, Some(origin(5)), None, 0);
+    come_from(hub, 1, Some(origin(5)));
+    come_from(hub, 2, Some(origin(6)));
     assert_eq!(closed(&hub.release(0)), [Closing::Busy]);
     // This node dialed it.
     hub.attach(LINK, BINDING, Some(origin(5)), Some(hand.keys.public()), 0);
     hand.give(hub, &Frame::Hello(hand.proof(End::Listener)));
     hub.name(hand.keys.public(), About::Everything);
     hub.closed(LINK, 0);
-    come_from(hub, 1, Some(origin(5)));
-    assert_eq!(closed(&hub.release(0)), []);
+    come_from(hub, 3, Some(origin(5)));
+    come_from(hub, 4, Some(origin(7)));
+    // Only the stranger from before made room.
+    let released = hub.release(0);
+    assert_eq!(released.out, [Out::Close(LinkId(2), Closing::Refused)]);
     Ok(())
 }
 
@@ -878,16 +882,16 @@ fn over_its_limit_a_peer_is_asked_to_come_later() -> Outcome {
     for id in 0..20 {
         assert_eq!(hand.ask(hub, id, "app/free/1", Vec::new()), given);
     }
-    let later = Some(Given::Later(50));
-    assert_eq!(hand.ask(hub, 9, "app/none/1", Vec::new()), later);
-    assert_eq!(heard.get(), 24);
+    // Nothing is no limit, in the count as in the time.
+    assert_eq!(hand.ask(hub, 9, "app/none/1", Vec::new()), given);
+    assert_eq!(heard.get(), 25);
     // A message past the limit is dropped, and the connection lives.
     let tell = Frame::Tell {
         kind: "app/two/1".into(),
         body: Vec::new(),
     };
     assert_eq!(hand.give(hub, &tell).out, []);
-    assert_eq!(heard.get(), 24);
+    assert_eq!(heard.get(), 25);
     // It is counted for the peer and not for the connection. Another peer
     // has room of its own.
     hub.closed(LINK, 1);
@@ -968,7 +972,7 @@ fn two_nodes_on_one_endpoint_do_not_shut_out_each_other() -> Outcome {
         net.cut(link)?;
     }
     let strangers = Options {
-        strangers: 0,
+        strangers: 1,
         ..options()
     };
     net.seat(0)?.options = strangers;
@@ -991,6 +995,7 @@ fn two_nodes_on_one_endpoint_do_not_shut_out_each_other() -> Outcome {
     hub.closed(LinkId(2), 0);
     hub.release(0);
     hub.attach(LinkId(3), BINDING, shared, None, 0);
+    come_from(hub, 4, Some(origin(10)));
     assert_eq!(closed(&hub.release(0)), []);
     Ok(())
 }
@@ -1105,8 +1110,8 @@ fn a_named_peer_is_no_stranger_from_its_first_byte_on() -> Outcome {
     come_from(hub, 1, Some(origin(50)));
     come_from(hub, 2, Some(origin(7)));
     // It is read before strangers, and takes the place of none.
-    assert!(hub.is_familiar(LinkId(2)));
-    assert!(!hub.is_familiar(LinkId(1)));
+    assert_eq!(hub.class(LinkId(2)), Class::Named);
+    assert_eq!(hub.class(LinkId(1)), Class::Proving);
     assert_eq!(told(&hub.release(0)), []);
     Ok(())
 }
