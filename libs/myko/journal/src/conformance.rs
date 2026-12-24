@@ -210,5 +210,57 @@ pub fn conformance<J: Journal>(
     expect(
         aside == both,
         "the entries off the accepted shelf are not listed, ordered by id",
+    )?;
+    sheds_and_notes(journal, reopen, &second, &branch)
+}
+
+/// A shed entry is a header from then on, and notes are kept by key.
+fn sheds_and_notes<J: Journal>(
+    mut journal: J,
+    reopen: impl Fn(J) -> J,
+    second: &Entry,
+    branch: &Entry,
+) -> Result<(), String> {
+    let fail = |error: crate::JournalError| error.to_string();
+    journal
+        .shed(vec![stored(second, Shelf::Accepted)?])
+        .map_err(fail)?;
+    let (first_key, second_key) = (b"one".to_vec(), b"two".to_vec());
+    journal
+        .note(vec![
+            (second_key.clone(), Some(b"b".to_vec())),
+            (first_key.clone(), Some(b"a".to_vec())),
+        ])
+        .map_err(fail)?;
+    let mut journal = reopen(journal);
+    expect(
+        journal.entry(&second.header().id()).map_err(fail)?
+            == Some(record(
+                Delivery::Withheld(second.header().clone()),
+                Shelf::Accepted,
+            )?),
+        "shedding an entry did not leave its header alone on the shelf given",
+    )?;
+    expect(
+        journal.entry(&branch.header().id()).map_err(fail)? == Some(stored(branch, Shelf::Held)?),
+        "shedding one entry changed another",
+    )?;
+    expect(
+        journal.notes().map_err(fail)?
+            == [
+                (first_key.clone(), b"a".to_vec()),
+                (second_key.clone(), b"b".to_vec()),
+            ],
+        "the notes did not survive a reopen, ordered by key",
+    )?;
+    journal
+        .note(vec![
+            (first_key, None),
+            (second_key.clone(), Some(b"c".to_vec())),
+        ])
+        .map_err(fail)?;
+    expect(
+        journal.notes().map_err(fail)? == [(second_key, b"c".to_vec())],
+        "a note was not replaced or removed",
     )
 }

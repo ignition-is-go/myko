@@ -63,6 +63,15 @@ impl Record {
         Self { durable, shelf }
     }
 
+    /// The record with its header alone.
+    #[must_use]
+    pub fn withhold(self) -> Self {
+        Self {
+            durable: self.durable.withhold(),
+            ..self
+        }
+    }
+
     #[must_use]
     pub const fn durable(&self) -> &Durable {
         &self.durable
@@ -88,6 +97,12 @@ impl Record {
 #[error("the journal failed: {0}")]
 pub struct JournalError(pub String);
 
+/// A key, and what to keep under it. `None` keeps nothing.
+pub type Note = (Vec<u8>, Option<Vec<u8>>);
+
+/// A key, and what is kept under it.
+pub type Noted = (Vec<u8>, Vec<u8>);
+
 /// Durable storage for one node. Two processes never open one journal.
 pub trait Journal {
     /// Counts one more start of the node, durably, and returns the count.
@@ -108,6 +123,29 @@ pub trait Journal {
     ///
     /// Returns an error unless the whole batch is durable.
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
+
+    /// Stores the header of every record of `batch` in place of the entry,
+    /// or none of them. It is the one call that drops content.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the whole batch is durable.
+    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
+
+    /// Stores what the node notes about itself under each key, all of it or
+    /// none. `None` removes a note. The journal does not read a note.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless every note is durable.
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError>;
+
+    /// Every note, ordered by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    fn notes(&self) -> Result<Vec<Noted>, JournalError>;
 
     /// # Errors
     ///

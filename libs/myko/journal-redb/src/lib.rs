@@ -15,6 +15,7 @@
 //! | `forks` | chain id, number | nothing; a place with two or more ids |
 //! | `set_aside` | entry id | nothing; a record off the accepted shelf |
 //! | `chains` | chain id | nothing; a chain with a stored entry |
+//! | `notes` | a key of the node's | what the node noted under it |
 //!
 //! Ids are stored in their text form. Its prefix is fixed and its hash is
 //! lowercase hexadecimal, so text order is id order.
@@ -35,7 +36,7 @@ use std::{
 };
 
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, Noted, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -49,6 +50,7 @@ const PLACES: MultimapTableDefinition<(&str, u64), &str> = MultimapTableDefiniti
 const FORKS: TableDefinition<(&str, u64), ()> = TableDefinition::new("forks");
 const SET_ASIDE: TableDefinition<&str, ()> = TableDefinition::new("set_aside");
 const CHAINS: TableDefinition<&str, ()> = TableDefinition::new("chains");
+const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 
 const FORMAT_KEY: &str = "format";
 const LAYOUT_KEY: &str = "layout";
@@ -57,8 +59,9 @@ const STARTS_KEY: &str = "starts";
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes. Layout 1 kept each chain's
-/// key in its own table and is not read.
-pub const LAYOUT: u32 = 2;
+/// key in its own table and is not read. Layout 2
+/// had no notes and is not read either.
+pub const LAYOUT: u32 = 3;
 
 /// How to open a journal. Anything left `None` takes redb's default.
 #[derive(Debug, Clone, Copy, Default)]
@@ -344,6 +347,7 @@ impl RedbJournal {
             txn.open_table(FORKS)?;
             txn.open_table(SET_ASIDE)?;
             txn.open_table(CHAINS)?;
+            txn.open_table(NOTES)?;
         }
         txn.commit()?;
         Ok(())
@@ -490,7 +494,20 @@ impl Journal for RedbJournal {
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.guarded(|| self.commit_unguarded(&batch))
+        self.guarded(|| self.commit_unguarded(&batch, true))
+    }
+
+    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        let batch: Vec<_> = batch.into_iter().map(Record::withhold).collect();
+        self.guarded(|| self.commit_unguarded(&batch, false))
+    }
+
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.guarded(|| self.note_unguarded(&notes))
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.guarded(|| self.notes_unguarded())
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -543,7 +560,37 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn commit_unguarded(&self, batch: &[Record]) -> Result<(), JournalError> {
+    fn note_unguarded(&self, notes: &[Note]) -> Result<(), JournalError> {
+        let txn = self.write().map_err(storage)?;
+        {
+            let mut table = txn.open_table(NOTES).map_err(storage)?;
+            for (key, value) in notes {
+                match value {
+                    Some(value) => table.insert(key.as_slice(), value.as_slice()),
+                    None => table.remove(key.as_slice()),
+                }
+                .map_err(storage)?;
+            }
+        }
+        txn.commit().map_err(storage)
+    }
+
+    fn notes_unguarded(&self) -> Result<Vec<Noted>, JournalError> {
+        let read = self.db.begin_read().map_err(storage)?;
+        let table = read.open_table(NOTES).map_err(storage)?;
+        table
+            .iter()
+            .map_err(storage)?
+            .map(|item| {
+                let (key, value) = item.map_err(storage)?;
+                Ok((key.value().to_vec(), value.value().to_vec()))
+            })
+            .collect()
+    }
+
+    /// Stores `batch`. With `keep` set, a header alone leaves the content of
+    /// an entry stored whole where it is, and changes only its shelf.
+    fn commit_unguarded(&self, batch: &[Record], keep: bool) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -556,17 +603,15 @@ impl RedbJournal {
                 let id = header.id().to_string();
                 let chain = header.chain().to_string();
                 let place = (chain.as_str(), record.number().get());
-                // A header alone never replaces the whole entry: the content
-                // stays, and only the shelf changes.
                 let kept = match record.delivery() {
-                    Delivery::Withheld(_) => records
+                    Delivery::Withheld(_) if keep => records
                         .get(id.as_str())
                         .map_err(storage)?
                         .map(|stored| decode_stored(&id, stored.value()))
                         .transpose()?
                         .map(|(_, durable)| durable)
                         .filter(|durable| matches!(durable.delivery(), Delivery::Full(_))),
-                    Delivery::Full(_) => None,
+                    Delivery::Withheld(_) | Delivery::Full(_) => None,
                 };
                 let durable = kept.as_ref().unwrap_or_else(|| record.durable());
                 let mut stored = vec![shelf_byte(record.shelf)];

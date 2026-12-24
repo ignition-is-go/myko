@@ -15,7 +15,7 @@ use myko_entry::{
     Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _,
     Signs, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record, Shelf};
 use myko_node::{
     Awaiting, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Refusal, Verdict, WriteError,
 };
@@ -493,6 +493,18 @@ impl Journal for Failing {
 
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         self.inner.forks()
+    }
+
+    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.inner.shed(batch)
+    }
+
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.inner.note(notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.inner.notes()
     }
 
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
