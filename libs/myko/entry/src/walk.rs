@@ -1,10 +1,12 @@
 //! What two nodes say to each other when one copies from the other.
 //!
-//! A node asks for parts of one root. A reply carries deliveries, and says
-//! how far the source holds the asked parts whole. None of this is signed.
-//! The connection says who sent it.
+//! A node asks for the entries of one root that it lacks, and then about the
+//! headers it cannot explain. A reply carries deliveries, and says of single
+//! entries that they are outside a part, or which entity they change. That is
+//! as true later as it was then, whatever the source had not seen. None of
+//! this is signed. The connection says who sent it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
@@ -19,13 +21,12 @@ use crate::{
 
 const ENTRIES: &str = "myko/walk/ask-entries/1";
 const NAMED: &str = "myko/walk/ask-named/1";
-const MEMBERS: &str = "myko/walk/ask-members/1";
 const NOTHING: &str = "myko/walk/nothing/1";
 const GIVES: &str = "myko/walk/entries/1";
 const ANSWERS: &str = "myko/walk/named/1";
-const LISTS: &str = "myko/walk/members/1";
 const EXTENT: &str = "myko/walk/extent/1";
-const REFS: &str = "myko/walk/refs/1";
+const LABELS: &str = "myko/walk/labels/1";
+const NEWEST: &str = "myko/walk/newest/1";
 const PARTS: &str = "myko/walk/parts/1";
 
 /// A part of what one root holds: what a node copies, and what it may read.
@@ -243,43 +244,118 @@ fn read_refs(reader: &mut Reader<'_>) -> Result<BTreeSet<EntityRef>, Malformed> 
     Ok(refs.into_iter().collect())
 }
 
-/// The bytes of several sets of entities, as a node stores them.
-#[must_use]
-pub fn encode_refs(sets: &[&BTreeSet<EntityRef>]) -> Vec<u8> {
-    let mut writer = Writer::new(REFS);
-    writer.list(sets, |writer, set| write_refs(writer, set));
-    writer.finish()
+/// Entries that something is known of: runs of numbers in a chain, and single
+/// ids for those past a fork, where a number says nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spots {
+    runs: BTreeMap<ChainId, BTreeMap<Sequence, Sequence>>,
+    ids: BTreeSet<EntryId>,
 }
 
-/// Reads what [`encode_refs`] wrote.
+impl Spots {
+    /// The last number of the run that `number` of `chain` is in.
+    #[must_use]
+    pub fn run_end(&self, chain: &ChainId, number: Sequence) -> Option<Sequence> {
+        let (_, end) = self.runs.get(chain)?.range(..=number).next_back()?;
+        (*end >= number).then_some(*end)
+    }
+
+    #[must_use]
+    pub fn has_id(&self, id: &EntryId) -> bool {
+        self.ids.contains(id)
+    }
+
+    /// Adds the numbers `from` to `to` of `chain`. `joins` says whether there
+    /// is nothing to tell apart between two numbers, so that the runs that
+    /// end and start there are one.
+    pub fn add_run(
+        &mut self,
+        chain: ChainId,
+        from: Sequence,
+        to: Sequence,
+        joins: impl Fn(Sequence, Sequence) -> bool,
+    ) {
+        if from > to {
+            return;
+        }
+        let runs = self.runs.entry(chain).or_default();
+        let (mut from, mut to) = (from, to);
+        let is_one = |end: Sequence, start: Sequence| {
+            end >= start || end.next() == Some(start) || joins(end, start)
+        };
+        while let Some((start, end)) = runs.range(..=from).next_back().map(|(a, b)| (*a, *b)) {
+            if !is_one(end, from) {
+                break;
+            }
+            runs.remove(&start);
+            (from, to) = (start, to.max(end));
+        }
+        while let Some((start, end)) = runs.range(from..).next().map(|(a, b)| (*a, *b)) {
+            if !is_one(to, start) {
+                break;
+            }
+            runs.remove(&start);
+            to = to.max(end);
+        }
+        runs.insert(from, to);
+    }
+
+    pub fn add_id(&mut self, id: EntryId) {
+        self.ids.insert(id);
+    }
+
+    /// Every run, by chain and number.
+    pub fn runs(&self) -> impl Iterator<Item = (ChainId, Sequence, Sequence)> + '_ {
+        self.runs
+            .iter()
+            .flat_map(|(chain, runs)| runs.iter().map(|(from, to)| (*chain, *from, *to)))
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &EntryId> {
+        self.ids.iter()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty() && self.ids.is_empty()
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        let runs: Vec<_> = self.runs.iter().collect();
+        writer.list(&runs, |writer, (chain, runs)| {
+            let runs: Vec<_> = runs.iter().map(|(from, to)| (*from, *to)).collect();
+            writer.text(&chain.to_string());
+            write_runs(writer, &runs);
+        });
+        let ids: Vec<_> = self.ids.iter().copied().collect();
+        write_ids(writer, &ids);
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let runs = reader.list("the chains", |reader| {
+            Ok((
+                read_chain(reader)?,
+                read_runs(reader)?.into_iter().collect(),
+            ))
+        })?;
+        let ids = reader.list("the entries", read_entry)?;
+        Ok(Self {
+            runs: runs.into_iter().collect(),
+            ids: ids.into_iter().collect(),
+        })
+    }
+}
+
+/// What a node knows of the headers it holds, for one part of a root.
 ///
-/// # Errors
-///
-/// Refuses bytes in any other form.
-pub fn decode_refs(bytes: &[u8]) -> Result<Vec<BTreeSet<EntityRef>>, Malformed> {
-    let mut reader = Reader::new(bytes, REFS)?;
-    let sets = reader.list("the sets", read_refs)?;
-    reader.finish()?;
-    Ok(sets)
-}
-
-/// The hash by which two nodes compare what each finds contained in an
-/// entity.
-#[must_use]
-pub fn members_digest(members: &BTreeSet<EntityRef>) -> Digest {
-    Digest::of("myko/walk/members/1", &encode_refs(&[members]))
-}
-
-/// How far a node knows a part of a root.
+/// Each header is noted by itself, so nothing here says that a source had
+/// seen everything, and nothing that is learned later takes any of it back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Extent {
-    /// For each chain, the number up to which a source that held the part
-    /// whole gave everything of it. A header at or below it is of something
-    /// outside the part.
-    pub upto: std::collections::BTreeMap<ChainId, Sequence>,
-    /// Withheld entries past that number that are known to be outside.
-    pub outside: BTreeSet<EntryId>,
-    /// Whether a source that held the part whole ever gave all of it.
+    /// The entries that a source of the owner said are outside the part.
+    pub outside: Spots,
+    /// Whether the node walked a source of the owner to its end that had
+    /// done the same, back to the one that founded the root.
     pub walked: bool,
 }
 
@@ -287,16 +363,7 @@ impl Extent {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new(EXTENT);
-        let upto: Vec<_> = self.upto.iter().collect();
-        let outside: Vec<_> = self.outside.iter().collect();
-        writer
-            .tag(u8::from(self.walked))
-            .list(&upto, |writer, (chain, number)| {
-                writer.text(&chain.to_string()).u64(number.get());
-            })
-            .list(&outside, |writer, id| {
-                writer.text(&id.to_string());
-            });
+        self.outside.write(writer.tag(u8::from(self.walked)));
         writer.finish()
     }
 
@@ -308,67 +375,137 @@ impl Extent {
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
         let mut reader = Reader::new(bytes, EXTENT)?;
         let walked = read_flag(&mut reader, "whether it was walked")?;
-        let upto = reader.list("the chains", |reader| {
-            Ok((read_chain(reader)?, read_number(reader)?))
-        })?;
-        let outside = reader.list("the entries outside", read_entry)?;
+        let outside = Spots::read(&mut reader)?;
         reader.finish()?;
-        Ok(Self {
-            upto: upto.into_iter().collect(),
-            outside: outside.into_iter().collect(),
-            walked,
-        })
+        Ok(Self { outside, walked })
     }
 }
 
-/// One part an asker wants, and how much of it the asker has.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Wanted {
-    pub part: Part,
-    /// What the asker takes to be contained in the start of a
-    /// [`Part::Under`], by [`members_digest`].
-    pub members: Option<Digest>,
-    /// Whether the asker still lacks the history of some of those members, so
-    /// what it has of the part is not of all of them.
-    pub joining: bool,
-    /// Whether the asker has the part up to its newest entry in every chain
-    /// that `upto` does not list. Otherwise it has nothing of those chains.
-    pub rest: bool,
-    /// The chains the asker has the part of up to a number. `None` is from
-    /// the start.
-    pub upto: Vec<(ChainId, Option<Sequence>)>,
+/// What a change does to where things are: the entity it is of, and the one
+/// it places that entity in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Placing {
+    pub entity: EntityRef,
+    pub into: Option<EntityRef>,
+    /// Whether the build that read the change knows what the entity's type is
+    /// contained in. When it does not, `into` says nothing.
+    pub is_known: bool,
+}
+
+impl Placing {
+    fn write(what: Option<&Self>, writer: &mut Writer) {
+        let Some(placing) = what else {
+            writer.tag(0);
+            return;
+        };
+        let has_container = match (&placing.into, placing.is_known) {
+            (_, false) => 1,
+            (None, true) => 2,
+            (Some(_), true) => 3,
+        };
+        placing.entity.write(writer.tag(has_container));
+        if let (Some(into), true) = (&placing.into, placing.is_known) {
+            into.write(writer);
+        }
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Option<Self>, Malformed> {
+        let tag = reader.tag("what it places")?;
+        if tag == 0 {
+            return Ok(None);
+        }
+        if tag > 3 {
+            return Err(Malformed::UnknownTag {
+                what: "placing",
+                tag,
+            });
+        }
+        Ok(Some(Self {
+            entity: EntityRef::read(reader)?.plain(),
+            into: if tag == 3 {
+                Some(EntityRef::read(reader)?.plain())
+            } else {
+                None
+            },
+            is_known: tag > 1,
+        }))
+    }
+}
+
+/// The bytes of what is known of each of these entries, as a node stores it.
+#[must_use]
+pub fn encode_labels(labels: &[(Option<Placing>, Spots)]) -> Vec<u8> {
+    let mut writer = Writer::new(LABELS);
+    writer.list(labels, |writer, (what, at)| {
+        Placing::write(what.as_ref(), writer);
+        at.write(writer);
+    });
+    writer.finish()
+}
+
+/// Reads what [`encode_labels`] wrote.
+///
+/// # Errors
+///
+/// Refuses bytes in any other form.
+pub fn decode_labels(bytes: &[u8]) -> Result<Vec<(Option<Placing>, Spots)>, Malformed> {
+    let mut reader = Reader::new(bytes, LABELS)?;
+    let labels = reader.list("the labels", |reader| {
+        Ok((Placing::read(reader)?, Spots::read(reader)?))
+    })?;
+    reader.finish()?;
+    Ok(labels)
+}
+
+/// One hash of the newest entries a node holds and the parts it wants. Two
+/// nodes with the same one have no newer entry for each other.
+#[must_use]
+pub fn newest_digest(tips: &[(ChainId, EntryId)], parts: &BTreeSet<Part>) -> [u8; 32] {
+    let mut writer = Writer::new(NEWEST);
+    write_tips(&mut writer, tips);
+    writer.bytes(&Part::encode_all(parts));
+    *Digest::of(NEWEST, &writer.finish()).as_bytes()
+}
+
+/// The name a note is kept by, which is a hash of what it says.
+#[must_use]
+pub fn note_name(bytes: &[u8]) -> [u8; 32] {
+    *Digest::of(LABELS, bytes).as_bytes()
 }
 
 /// What a node asks another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ask {
-    /// The entries of `root` the asker lacks.
+    /// The entries that come after the newest ones the asker has.
     Entries {
         root: Root,
         /// The asker does not hold the foundings that say who owns the root.
         bare: bool,
+        /// The ask is of the chains past this one.
+        after: Option<ChainId>,
+        /// The last chain the ask is of. `None` is up to the last there is.
+        until: Option<ChainId>,
         /// The newest entry the asker has of each chain, one for each branch.
         /// For a chain of which the source knew none, entries further back.
         tips: Vec<(ChainId, EntryId)>,
-        parts: Vec<Wanted>,
+        parts: Vec<Part>,
     },
-    /// Entries by id.
+    /// Entries the asker holds and lacks something of. The numbers of the
+    /// runs, then the ids of `lacks` and then those of `rests` are counted
+    /// from 0, and the reply speaks of an entry by that count.
     Named {
         root: Root,
-        /// The parts, and for a [`Part::Under`] what the asker finds in it.
-        parts: Vec<(Part, Option<Digest>)>,
-        /// Entries the asker holds as headers, and cannot tell whether they
-        /// are of the parts.
+        parts: Vec<Part>,
+        /// Whether the asker is to be told which entity each entry changes.
+        places: bool,
+        /// Numbers that the asker holds a header of, or that a receipt names,
+        /// and that may be of a part.
+        runs: Vec<(ChainId, Vec<(Sequence, Sequence)>)>,
+        /// The same past a fork, by id.
         lacks: Vec<EntryId>,
-        /// Changes the asker holds and cannot judge. It asks for what each
-        /// rests on.
+        /// Entries the asker holds whole and cannot judge. It asks for what
+        /// each rests on.
         rests: Vec<EntryId>,
-    },
-    /// What is contained in `start`, past `after`.
-    Members {
-        root: Root,
-        start: EntityRef,
-        after: Option<EntityRef>,
     },
 }
 
@@ -382,13 +519,9 @@ pub enum Reply {
     Entries {
         /// Deliveries, each as [`crate::Delivery::encode`] gives it.
         entries: Vec<Vec<u8>>,
-        /// The asked parts that the source holds whole.
-        whole: Vec<Part>,
-        /// With this reply the asker has everything of those parts up to
-        /// these entries.
-        upto: Vec<ChainHead>,
-        /// The asked starts in which the source finds other members.
-        moved: Vec<EntityRef>,
+        /// The asked parts, by their place in the ask, that the source knows
+        /// from the founding of the root on.
+        walked: Vec<u64>,
         /// The source's newest entries of the chains of which it knows no
         /// entry the asker listed.
         heads: Vec<ChainHead>,
@@ -397,17 +530,16 @@ pub enum Reply {
     },
     Named {
         entries: Vec<Vec<u8>>,
-        /// The asked parts that `outside` speaks of.
-        of: Vec<Part>,
-        /// The named entries that are in none of those parts.
-        outside: Vec<EntryId>,
-        /// How many of the ids were looked at, of those it lacks and then of
-        /// those it cannot judge. At least one.
+        /// The last entry of each chain that the counts of numbers speak of.
+        /// They say something to an asker that has the same one there.
+        by: Vec<ChainHead>,
+        /// For a part, by its place in the ask, the entries outside it.
+        outside: Vec<(u64, Vec<(u64, u64)>)>,
+        /// Which entity the entries change, and `None` for those that change
+        /// none.
+        labels: Vec<(Option<Placing>, Vec<(u64, u64)>)>,
+        /// How many entries were looked at. At least one.
         done: u64,
-    },
-    Members {
-        members: Vec<EntityRef>,
-        more: bool,
     },
 }
 
@@ -437,6 +569,56 @@ fn write_ids(writer: &mut Writer, ids: &[EntryId]) {
     });
 }
 
+fn write_tips(writer: &mut Writer, tips: &[(ChainId, EntryId)]) {
+    writer.list(tips, |writer, (chain, entry)| {
+        writer.text(&chain.to_string()).text(&entry.to_string());
+    });
+}
+
+fn write_runs(writer: &mut Writer, runs: &[(Sequence, Sequence)]) {
+    writer.list(runs, |writer, (from, to)| {
+        writer.u64(from.get()).u64(to.get());
+    });
+}
+
+fn read_runs(reader: &mut Reader<'_>) -> Result<Vec<(Sequence, Sequence)>, Malformed> {
+    reader.list("the runs", |reader| {
+        let run = (read_number(reader)?, read_number(reader)?);
+        if run.0 <= run.1 {
+            Ok(run)
+        } else {
+            Err(Malformed::Invalid("a run ends where it starts or later"))
+        }
+    })
+}
+
+fn write_counts(writer: &mut Writer, counts: &[(u64, u64)]) {
+    writer.list(counts, |writer, (from, to)| {
+        writer.u64(*from).u64(*to);
+    });
+}
+
+fn read_counts(reader: &mut Reader<'_>) -> Result<Vec<(u64, u64)>, Malformed> {
+    reader.list("the counts", |reader| {
+        Ok((reader.u64("a count")?, reader.u64("a count")?))
+    })
+}
+
+fn write_chain(writer: &mut Writer, chain: Option<&ChainId>) {
+    match chain {
+        Some(chain) => writer.tag(1).text(&chain.to_string()),
+        None => writer.tag(0),
+    };
+}
+
+fn read_bound(reader: &mut Reader<'_>) -> Result<Option<ChainId>, Malformed> {
+    Ok(if read_flag(reader, "whether a chain bounds it")? {
+        Some(read_chain(reader)?)
+    } else {
+        None
+    })
+}
+
 fn write_heads(writer: &mut Writer, heads: &[ChainHead]) {
     writer.list(heads, |writer, head| {
         writer
@@ -456,28 +638,11 @@ fn read_heads(reader: &mut Reader<'_>) -> Result<Vec<ChainHead>, Malformed> {
     })
 }
 
-fn write_digest(writer: &mut Writer, digest: Option<&Digest>) {
-    match digest {
-        Some(digest) => writer.tag(1).text(&digest.to_string()),
-        None => writer.tag(0),
-    };
-}
-
-fn read_digest(reader: &mut Reader<'_>) -> Result<Option<Digest>, Malformed> {
-    Ok(if read_flag(reader, "whether members are named")? {
-        Some(Digest::parse(reader.text("the members")?)?)
-    } else {
-        None
-    })
-}
-
 impl Ask {
     #[must_use]
     pub const fn root(&self) -> &Root {
         match self {
-            Self::Entries { root, .. } | Self::Named { root, .. } | Self::Members { root, .. } => {
-                root
-            }
+            Self::Entries { root, .. } | Self::Named { root, .. } => root,
         }
     }
 
@@ -487,57 +652,38 @@ impl Ask {
             Self::Entries {
                 root,
                 bare,
+                after,
+                until,
                 tips,
                 parts,
             } => {
                 let mut writer = Writer::new(ENTRIES);
-                writer
-                    .text(&root.to_string())
-                    .tag(u8::from(*bare))
-                    .list(tips, |writer, (chain, entry)| {
-                        writer.text(&chain.to_string()).text(&entry.to_string());
-                    })
-                    .list(parts, |writer, wanted| {
-                        wanted.part.write(writer);
-                        write_digest(writer, wanted.members.as_ref());
-                        writer
-                            .tag(u8::from(wanted.joining))
-                            .tag(u8::from(wanted.rest))
-                            .list(&wanted.upto, |writer, (chain, number)| {
-                                writer
-                                    .text(&chain.to_string())
-                                    .u64(number.map_or(0, Sequence::get));
-                            });
-                    });
+                writer.text(&root.to_string()).tag(u8::from(*bare));
+                write_chain(&mut writer, after.as_ref());
+                write_chain(&mut writer, until.as_ref());
+                write_tips(&mut writer, tips);
+                writer.list(parts, |writer, part| part.write(writer));
                 writer.finish()
             }
             Self::Named {
                 root,
                 parts,
+                places,
+                runs,
                 lacks,
                 rests,
             } => {
                 let mut writer = Writer::new(NAMED);
                 writer
                     .text(&root.to_string())
-                    .list(parts, |writer, (part, members)| {
-                        part.write(writer);
-                        write_digest(writer, members.as_ref());
+                    .list(parts, |writer, part| part.write(writer))
+                    .tag(u8::from(*places))
+                    .list(runs, |writer, (chain, runs)| {
+                        writer.text(&chain.to_string());
+                        write_runs(writer, runs);
                     });
                 write_ids(&mut writer, lacks);
                 write_ids(&mut writer, rests);
-                writer.finish()
-            }
-            Self::Members { root, start, after } => {
-                let mut writer = Writer::new(MEMBERS);
-                writer.text(&root.to_string());
-                start.write(&mut writer);
-                match after {
-                    Some(after) => after.write(writer.tag(1)),
-                    None => {
-                        writer.tag(0);
-                    }
-                }
                 writer.finish()
             }
         }
@@ -555,37 +701,22 @@ impl Ask {
             ENTRIES => Self::Entries {
                 root: root(&mut reader)?,
                 bare: read_flag(&mut reader, "whether the foundings are missing")?,
+                after: read_bound(&mut reader)?,
+                until: read_bound(&mut reader)?,
                 tips: reader.list("the tips", |reader| {
                     Ok((read_chain(reader)?, read_entry(reader)?))
                 })?,
-                parts: reader.list("the parts", |reader| {
-                    Ok(Wanted {
-                        part: Part::read(reader)?,
-                        members: read_digest(reader)?,
-                        joining: read_flag(reader, "whether members are joining")?,
-                        rest: read_flag(reader, "whether the rest is held")?,
-                        upto: reader.list("the chains", |reader| {
-                            Ok((read_chain(reader)?, Sequence::new(reader.u64("a number")?)))
-                        })?,
-                    })
-                })?,
+                parts: reader.list("the parts", Part::read)?,
             },
             NAMED => Self::Named {
                 root: root(&mut reader)?,
-                parts: reader.list("the parts", |reader| {
-                    Ok((Part::read(reader)?, read_digest(reader)?))
+                parts: reader.list("the parts", Part::read)?,
+                places: read_flag(&mut reader, "whether to say what is changed")?,
+                runs: reader.list("the chains", |reader| {
+                    Ok((read_chain(reader)?, read_runs(reader)?))
                 })?,
                 lacks: reader.list("the entries it lacks", read_entry)?,
                 rests: reader.list("the entries it cannot judge", read_entry)?,
-            },
-            MEMBERS => Self::Members {
-                root: root(&mut reader)?,
-                start: EntityRef::read(&mut reader)?.plain(),
-                after: if read_flag(&mut reader, "whether it resumes")? {
-                    Some(EntityRef::read(&mut reader)?)
-                } else {
-                    None
-                },
             },
             _ => return Err(Malformed::Invalid("an ask of a known kind")),
         };
@@ -606,39 +737,37 @@ impl Reply {
             Self::Nothing => Writer::new(NOTHING).finish(),
             Self::Entries {
                 entries,
-                whole,
-                upto,
-                moved,
+                walked,
                 heads,
                 more,
             } => {
                 let mut writer = Writer::new(GIVES);
                 deliveries(&mut writer, entries);
-                writer.list(whole, |writer, part| part.write(writer));
-                write_heads(&mut writer, upto);
-                writer.list(moved, |writer, start| start.write(writer));
+                writer.list(walked, |writer, part| {
+                    writer.u64(*part);
+                });
                 write_heads(&mut writer, heads);
                 writer.tag(u8::from(*more));
                 writer.finish()
             }
             Self::Named {
                 entries,
-                of,
+                by,
                 outside,
+                labels,
                 done,
             } => {
                 let mut writer = Writer::new(ANSWERS);
                 deliveries(&mut writer, entries);
-                writer.list(of, |writer, part| part.write(writer));
-                write_ids(&mut writer, outside);
+                write_heads(&mut writer, by);
+                writer.list(outside, |writer, (part, counts)| {
+                    write_counts(writer.u64(*part), counts);
+                });
+                writer.list(labels, |writer, (what, counts)| {
+                    Placing::write(what.as_ref(), writer);
+                    write_counts(writer, counts);
+                });
                 writer.u64(*done);
-                writer.finish()
-            }
-            Self::Members { members, more } => {
-                let mut writer = Writer::new(LISTS);
-                writer
-                    .list(members, |writer, one| one.write(writer))
-                    .tag(u8::from(*more));
                 writer.finish()
             }
         }
@@ -660,25 +789,55 @@ impl Reply {
             NOTHING => Self::Nothing,
             GIVES => Self::Entries {
                 entries: deliveries(&mut reader)?,
-                whole: reader.list("the parts", Part::read)?,
-                upto: read_heads(&mut reader)?,
-                moved: reader.list("the starts", EntityRef::read)?,
+                walked: reader.list("the parts", |reader| reader.u64("a part"))?,
                 heads: read_heads(&mut reader)?,
                 more: read_flag(&mut reader, "whether there is more")?,
             },
             ANSWERS => Self::Named {
                 entries: deliveries(&mut reader)?,
-                of: reader.list("the parts", Part::read)?,
-                outside: reader.list("the entries outside", read_entry)?,
+                by: read_heads(&mut reader)?,
+                outside: reader.list("the parts", |reader| {
+                    Ok((reader.u64("a part")?, read_counts(reader)?))
+                })?,
+                labels: reader.list("the labels", |reader| {
+                    Ok((Placing::read(reader)?, read_counts(reader)?))
+                })?,
                 done: reader.u64("how many were looked at")?,
-            },
-            LISTS => Self::Members {
-                members: reader.list("the members", EntityRef::read)?,
-                more: read_flag(&mut reader, "whether there is more")?,
             },
             _ => return Err(Malformed::Invalid("a reply of a known kind")),
         };
         reader.finish()?;
         Ok(reply)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(number: u64) -> Sequence {
+        Sequence::new(number).unwrap_or(Sequence::FIRST)
+    }
+
+    /// Runs that touch or lie over each other are one, and two that something
+    /// lies between stay two.
+    #[test]
+    fn runs_join_only_where_nothing_lies_between() {
+        let chain = ChainId::LEAST;
+        let mut spots = Spots::default();
+        let apart = |_, _| false;
+        for (from, to) in [(5, 6), (10, 12), (7, 7), (1, 2), (11, 20)] {
+            spots.add_run(chain, at(from), at(to), apart);
+        }
+        let runs = |spots: &Spots| -> Vec<_> {
+            spots.runs().map(|(_, a, b)| (a.get(), b.get())).collect()
+        };
+        assert_eq!(runs(&spots), [(1, 2), (5, 7), (10, 20)]);
+        assert_eq!(spots.run_end(&chain, at(6)), Some(at(7)));
+        assert_eq!(spots.run_end(&chain, at(8)), None);
+        spots.add_run(chain, at(9), at(9), |from, to| (from, to) == (at(7), at(9)));
+        assert_eq!(runs(&spots), [(1, 2), (5, 20)]);
+        spots.add_run(chain, at(1), at(30), apart);
+        assert_eq!(runs(&spots), [(1, 30)]);
     }
 }

@@ -210,9 +210,6 @@ impl Journal for Noting {
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         self.inner.forks()
     }
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.inner.shed(batch)
-    }
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
         self.inner.note(notes)
     }

@@ -62,13 +62,6 @@ impl Journal for MemoryJournal {
         Ok(())
     }
 
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        for record in &batch {
-            self.records.remove(&record.header().id());
-        }
-        self.commit(batch.into_iter().map(Record::withhold).collect())
-    }
-
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
         for (key, value) in notes {
             match value {

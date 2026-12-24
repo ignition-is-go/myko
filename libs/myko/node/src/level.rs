@@ -14,8 +14,8 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, Content, Control, Delivery, EntityRef, Entry, EntryId, MigrationId, NodeId, Opened,
-    RecordVersion, Root, TypeName,
+    Authority, Content, Control, Delivery, Edit, EntityRef, Entry, EntryId, MigrationId, NodeId,
+    Opened, RecordVersion, Root, TypeName,
 };
 use myko_journal::Record;
 
@@ -28,12 +28,47 @@ use crate::standing::Standing;
 pub type Upgrade = Arc<dyn Fn(&TypeName, &str, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Reads which entity one entity of a type is contained in, from its id and
-/// from its fields as the node shows them.
+/// from the value of one field, or `None` when the field has none.
 ///
 /// It must be pure, and every node that follows the containment must answer
 /// alike. An entity it gives `None` for is contained in nothing.
-pub type Container =
-    Arc<dyn Fn(&str, &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<EntityRef> + Send + Sync>;
+pub type ReadContainer = Arc<dyn Fn(&str, Option<&[u8]>) -> Option<EntityRef> + Send + Sync>;
+
+/// How a build tells what an entity of one type is contained in.
+///
+/// It is one field and never two together, so one change says by itself where
+/// it places its entity, whatever else a node holds.
+#[derive(Clone)]
+pub struct Container {
+    field: Option<Arc<str>>,
+    read: ReadContainer,
+}
+
+impl Container {
+    pub(crate) fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+
+    /// What the entity is contained in when the field has this value.
+    pub(crate) fn of(&self, id: &str, value: Option<&[u8]>) -> Option<EntityRef> {
+        (self.read)(id, value).map(|container| container.plain())
+    }
+
+    /// What `edit` places the entity in. A change that takes the value away
+    /// places it where its id alone does.
+    pub(crate) fn set_by(&self, id: &str, edit: &Edit) -> Option<EntityRef> {
+        let Edit::Fields(fields) = edit else {
+            return None;
+        };
+        let value = fields
+            .edits()
+            .iter()
+            .find(|edit| Some(&*edit.field) == self.field())?
+            .value
+            .as_ref()?;
+        self.of(id, Some(value.as_bytes()))
+    }
+}
 
 /// A type by its package and its name, whatever its major.
 type TypeKey = (Arc<str>, Arc<str>);
@@ -143,10 +178,15 @@ impl Build {
     }
 
     /// This build with the function that says what an entity of `ty` is
-    /// contained in. It goes to a copy with the entity it is contained in,
-    /// and is removed when that entity is.
+    /// contained in, from its id and from the value of `field` if it goes by
+    /// one. It goes to a copy with the entity it is contained in, and is
+    /// removed when that entity is.
     #[must_use]
-    pub fn contained(mut self, ty: &TypeName, container: Container) -> Self {
+    pub fn contained(mut self, ty: &TypeName, field: Option<&str>, read: ReadContainer) -> Self {
+        let container = Container {
+            field: field.map(Into::into),
+            read,
+        };
         self.containers
             .insert((Arc::clone(&ty.package), Arc::clone(&ty.name)), container);
         self

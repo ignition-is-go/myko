@@ -1,10 +1,14 @@
 //! Random histories of nodes that copy parts of a root from each other.
 //!
 //! In each, the owner's nodes, two nodes with statements of their own, two
-//! nodes of a person with a grant and a phone of the owner write, remove,
-//! grant, withdraw, sign receipts, raise a level and fork, while every node
-//! walks any other in pieces, is stopped in the middle, and changes what it
-//! wants.
+//! nodes of a person with a grant and a phone of the owner write, move
+//! things, remove, grant, withdraw, sign receipts, raise a level and fork.
+//! Every node walks any other in pieces, is stopped in the middle, loses a
+//! commit, changes what it wants and stops copying. One node of the owner
+//! never walks and is handed single entries, some as headers alone. Sources
+//! lie: a node of the owner about how much there is, and any other about
+//! everything. In every third history the root is the owner's own, and a
+//! node is lent to it.
 //!
 //! After each reply two things are checked with what the harness knows and
 //! no node does. A node that says an answer is complete holds no header that
@@ -14,7 +18,9 @@
 //! At the end every node walks the owner's nodes. What it then holds and
 //! answers is compared with a plain reading of its scope: the changes of the
 //! whole set that its parts cover, and nothing else for a node that started
-//! with nothing.
+//! with nothing. What an entity contains is read twice. What is shown there
+//! is what is in it now, and what is held is that and all that was ever
+//! placed in it.
 //!
 //! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as
 //! in the histories of standing.
@@ -24,18 +30,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Authority, Change, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, Grant, Holder, NodeId, Opened, Part, Payload, PrincipalId, Removal, Removed, Roles,
-    Root, Scope, Seen, Statement, Subject, TypeName, WallTime,
+    Access, ActsBy, ActsFor, Ask, Authority, ChainHead, ChainId, Change, Content, Delivery, Edit,
+    Entry, EntryId, FieldEdit, FieldEdits, Grant, Holder, Lending, LendingAccepted, NodeId, Opened,
+    Part, Payload, Placing, PrincipalId, Removal, Removed, Reply, Roles, Root, Scope, Seen,
+    Sequence, Statement, Subject, TypeName, WallTime,
 };
-use myko_journal::Shelf;
+use myko_journal::{Journal as _, Shelf};
 use myko_node::{Draft, Gap, Shown, Walk, WriteError};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
 
 const DEFAULT_HISTORIES: u64 = 300;
 const NOTES: [&str; 7] = ["x", "x/a", "x/a/b", "y", "y/a", "y/b", "z"];
 const FIELDS: [&str; 2] = ["title", "body"];
-const ROOMS: [usize; 5] = [1, 400, 1500, 5000, 200_000];
+const ROOMS: [usize; 6] = [1, 90, 400, 1500, 5000, 200_000];
 
 struct Dice(u64);
 
@@ -80,6 +87,11 @@ struct Tally {
     withheld: u64,
     moved: u64,
     swept: u64,
+    lies: u64,
+    failed: u64,
+    stopped: u64,
+    handed: u64,
+    lent: u64,
 }
 
 impl Tally {
@@ -98,6 +110,11 @@ impl Tally {
             (&mut self.withheld, other.withheld),
             (&mut self.moved, other.moved),
             (&mut self.swept, other.swept),
+            (&mut self.lies, other.lies),
+            (&mut self.failed, other.failed),
+            (&mut self.stopped, other.stopped),
+            (&mut self.handed, other.handed),
+            (&mut self.lent, other.lent),
         ] {
             *mine = mine.saturating_add(theirs);
         }
@@ -114,6 +131,16 @@ struct History {
     /// Both nodes of one person.
     persons: [Who; 2],
     person: PrincipalId,
+    /// A node of the owner that never walks. It is handed entries.
+    relay: Who,
+    /// A node of somebody else, lent to the owner in some histories.
+    lent: Who,
+    /// The root of whom it is of, when it can be lent.
+    lender: Option<Root>,
+    /// Nobody names it, and it signs all the same.
+    stranger: Who,
+    /// What the stranger signed. It counts for nothing.
+    strays: BTreeSet<EntryId>,
     /// Every entry any node made, whole, with the root it sits under.
     made: BTreeMap<EntryId, Entry>,
     trace: Vec<String>,
@@ -194,11 +221,12 @@ fn part_has(part: &Part, change: &Change, under: &dyn Fn(&str) -> BTreeSet<Strin
 
 impl History {
     fn new(seed: u64) -> Outcome<Self> {
-        let (mut w, [a, b, c, phone]) = World::with([
+        let (mut w, [a, b, c, phone, relay]) = World::with([
             ("a", EVERY_ROLE),
             ("b", EVERY_ROLE),
             ("c", EVERY_ROLE),
             ("phone", Roles::default()),
+            ("relay", Roles::default()),
         ])?;
         let guests = [w.mesh.start("guest")?, w.mesh.start("other")?];
         let persons = [w.mesh.start("person")?, w.mesh.start("tablet")?];
@@ -209,9 +237,30 @@ impl History {
         for who in [a, b, c, persons[1]] {
             w.mesh.deliver(who, &founding)?;
         }
+        let lent = w.mesh.start("lent")?;
+        let (lender, lender_founding) = w.mesh.found_principal(lent, &[(lent, EVERY_ROLE)])?;
+        let stranger = w.mesh.start("stranger")?;
+        w.join(stranger)?;
+        let mut dice = Dice(seed);
+        let is_lending = dice.chance(33);
+        let mut level = None;
+        if is_lending {
+            w.join(lent)?;
+            w.project = Root::Principal(w.owner);
+            let package = note().package;
+            level = Some(w.mesh.raise(a, w.project, &[(&*package, 1)])?);
+            // One of the owner's nodes was told of the lender.
+            w.mesh.node_mut(a)?.want(Root::Principal(lender), [])?;
+            w.mesh.deliver(a, &lender_founding)?;
+        }
         let mut history = Self {
             made: BTreeMap::new(),
-            dice: Dice(seed),
+            relay,
+            lent,
+            lender: is_lending.then_some(Root::Principal(lender)),
+            stranger,
+            strays: BTreeSet::new(),
+            dice,
             servers: [a, b, c],
             phone,
             guests,
@@ -220,7 +269,14 @@ impl History {
             trace: Vec::new(),
             w,
         };
-        for entry in history.w.foundings.clone().into_iter().chain([founding]) {
+        for entry in history
+            .w
+            .foundings
+            .clone()
+            .into_iter()
+            .chain([founding, lender_founding])
+            .chain(level)
+        {
             history.made.insert(entry.header().id(), entry);
         }
         let project = history.w.project;
@@ -231,19 +287,28 @@ impl History {
                 .node_mut(server)?
                 .want(project, [Part::All])?;
         }
-        for who in history.partial() {
+        for who in history.partial().into_iter().chain([relay]) {
             history.rescope(who)?;
         }
         Ok(history)
     }
 
-    const fn partial(&self) -> [Who; 5] {
+    /// Those that copy some parts.
+    fn partial(&self) -> Vec<Who> {
         let ([one, other], [person, tablet]) = (self.guests, self.persons);
         [self.phone, one, other, person, tablet]
+            .into_iter()
+            .chain(self.lender.map(|_| self.lent))
+            .collect()
     }
 
+    /// Those that write and walk.
     fn everyone(&self) -> Vec<Who> {
         self.servers.into_iter().chain(self.partial()).collect()
+    }
+
+    fn is_listed(&self, who: Who) -> bool {
+        self.servers.contains(&who) || who == self.phone || who == self.relay
     }
 
     fn note(&mut self, what: String) {
@@ -277,6 +342,270 @@ impl History {
         self.check_claims(who)
     }
 
+    /// As [`History::rescope`], and now and then the journal fails.
+    fn rescope_failing(&mut self, who: Who, tally: &mut Tally) -> Outcome {
+        self.arm(who)?;
+        let outcome = self.rescope(who);
+        self.reopened(who, outcome, tally).map(|_| ())
+    }
+
+    /// Now and then has the journal of `who` fail in one of its next commits.
+    fn arm(&mut self, who: Who) -> Outcome {
+        if self.dice.chance(8) {
+            let works = u32::try_from(self.dice.below(5))?;
+            let stored = self.dice.chance(50);
+            self.note(format!(
+                "{who:?} loses its commit {works}, stored: {stored}"
+            ));
+            self.w.mesh.fail_after(who, Some(works), stored)?;
+        }
+        Ok(())
+    }
+
+    /// Opens a node again whose journal failed. Answers whether it had. Any
+    /// other failure is one of the history.
+    fn reopened(&mut self, who: Who, outcome: Outcome, tally: &mut Tally) -> Outcome<bool> {
+        self.w.mesh.fail_after(who, None, false)?;
+        if self.w.mesh.node(who)?.failure().is_none() {
+            return outcome.map(|()| false);
+        }
+        if outcome.is_ok() {
+            return Err(format!("{who:?} went on though its journal failed").into());
+        }
+        let project = self.w.project;
+        let node = self.w.mesh.node_mut(who)?;
+        if node.gaps(&project, &Part::All).is_empty() || node.want(project, []).is_ok() {
+            return Err(format!("{who:?} answers though its journal failed").into());
+        }
+        self.w.mesh.restart(who)?;
+        tally.failed = tally.failed.saturating_add(1);
+        self.check_claims(who)?;
+        Ok(true)
+    }
+
+    fn stop(&mut self, who: Who, tally: &mut Tally) -> Outcome {
+        self.note(format!("{who:?} stops copying"));
+        let project = self.w.project;
+        let had = full(&self.w, who)?;
+        self.arm(who)?;
+        let outcome = match self.w.mesh.node_mut(who)?.stop_copying(project) {
+            Ok(()) => self.w.mesh.audited(who),
+            Err(error) => Err(error.into()),
+        };
+        self.reopened(who, outcome, tally)?;
+        if full(&self.w, who)? != had {
+            return Err(format!("{who:?} lost content when it stopped copying").into());
+        }
+        tally.stopped = tally.stopped.saturating_add(1);
+        self.check_claims(who)
+    }
+
+    /// Hands the relay the next few entries it lacks of one chain, each whole
+    /// or as a header alone.
+    fn hand(&mut self, tally: &mut Tally) -> Outcome {
+        let ids: Vec<_> = self.made.keys().copied().collect();
+        let chain = self.made[&self.dice.pick(&ids)?].header().chain();
+        let node = self.w.mesh.node(self.relay)?;
+        let mut line: Vec<_> = self
+            .made
+            .values()
+            .filter(|entry| entry.header().chain() == chain)
+            .filter(|entry| !self.strays.contains(&entry.header().id()))
+            .cloned()
+            .collect();
+        line.retain(|entry| matches!(node.journal().entry(&entry.header().id()), Ok(None)));
+        line.sort_by_key(|entry| entry.header().number());
+        let skip = if self.dice.chance(10) { 1 } else { 0 };
+        let most = self.dice.pick(&[1, 2, 5])?;
+        for entry in line.iter().skip(skip).take(most) {
+            let relay = self.relay;
+            if self.dice.chance(60) {
+                self.w.mesh.deliver(relay, entry)?;
+            } else {
+                self.w.mesh.deliver_header(relay, entry)?;
+            }
+            self.note(format!("the relay is handed {}", entry.header().id()));
+            tally.handed = tally.handed.saturating_add(1);
+        }
+        self.check_claims(self.relay)
+    }
+
+    /// Offers the lent node to the owner, or has the owner accept an offer.
+    fn lend(&mut self, lender: Root, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let (Root::Principal(lender), owner) = (lender, self.w.owner) else {
+            return Err("a lender is a principal".into());
+        };
+        let lent = self.lent;
+        let offers = self.offers();
+        if offers.is_empty() || self.dice.chance(20) {
+            let now = self.w.mesh.now().0;
+            let ends = self.dice.pick(&[None, None, Some(600_u64)])?;
+            let lending = Statement::Lending(Lending {
+                lender,
+                node: self.w.mesh.node(lent)?.id(),
+                borrower: owner,
+                not_before: None,
+                not_after: ends.map(|after| WallTime(now.saturating_add(after))),
+            });
+            let made = self.w.mesh.node_mut(lent)?.state(project, lending);
+            self.keep(lent, made)?;
+            return self.walk(lent, self.servers[0], 9, 1500, tally);
+        }
+        let accepted = Statement::LendingAccepted(LendingAccepted {
+            lending: self.dice.pick(&offers)?,
+        });
+        let by = if self.dice.chance(70) {
+            self.servers[0]
+        } else {
+            self.dice.pick(&self.servers.clone())?
+        };
+        let made = self.w.mesh.node_mut(by)?.state(project, accepted);
+        if self.keep(by, made)?.is_some() {
+            tally.lent = tally.lent.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn offers(&self) -> Vec<EntryId> {
+        self.made
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(content_of(entry), Some(Content::Statement(statement))
+                    if matches!(*statement, Statement::Lending(_)))
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// A change signed by one that nothing names.
+    fn stray(&mut self) -> Outcome<Entry> {
+        let draft = self.draft()?;
+        let mut change = self.w.mesh.change(self.stranger, self.w.owner, draft)?;
+        change.by = ActsBy::Statement(EntryId::LEAST);
+        let content = Content::Change(Box::new(change));
+        let entry = self
+            .w
+            .mesh
+            .forge_content(self.stranger, self.w.project, &content)?;
+        self.strays.insert(entry.header().id());
+        self.made.insert(entry.header().id(), entry.clone());
+        Ok(entry)
+    }
+
+    /// One reply to `to`, changed on its way. A node of the owner is believed
+    /// about what a header hides, so it lies about the rest alone.
+    fn lie(&mut self, walk: &mut Walk, from: Who, to: Who, room: usize) -> Outcome<Option<usize>> {
+        let is_believed = self.is_listed(from);
+        let stray = self.stray()?;
+        // A node of the owner says by giving an entry that its chain counts,
+        // and nobody can explain one of the stranger.
+        let ids: Vec<_> = self
+            .made
+            .keys()
+            .filter(|id| !is_believed || !self.strays.contains(*id))
+            .copied()
+            .collect();
+        let mut others = Vec::new();
+        for _ in 0..3 {
+            others.push(self.made[&self.dice.pick(&ids)?].clone());
+        }
+        let parts = [self.part()?, self.part()?];
+        let dice = &mut self.dice;
+        let lie = |_: &Ask, reply: &mut Reply| {
+            let heads: Vec<_> = others
+                .iter()
+                .chain([&stray])
+                .filter_map(|entry| entry.header().head())
+                .collect();
+            let invented = |dice: &mut Dice| ChainHead {
+                number: Sequence::new(dice.roll()).unwrap_or(Sequence::LAST),
+                chain: heads.first().map_or(ChainId::LEAST, |head| head.chain),
+                entry: EntryId::LEAST,
+            };
+            let change = |entries: &mut Vec<Vec<u8>>, dice: &mut Dice| {
+                let was = entries.len();
+                if dice.chance(30) {
+                    entries.truncate(dice.below(was.saturating_add(1)));
+                }
+                if dice.chance(20) {
+                    entries.reverse();
+                }
+                let stray = [&stray].into_iter().filter(|_| !is_believed);
+                for entry in others.iter().chain(stray) {
+                    if dice.chance(20) {
+                        entries.push(Delivery::Withheld(entry.header().clone()).encode());
+                    }
+                }
+                if dice.chance(10) {
+                    entries.push(vec![1, 2, 3]);
+                }
+                entries.len() < was
+            };
+            match reply {
+                Reply::Nothing => {}
+                Reply::Entries {
+                    entries,
+                    walked,
+                    heads: named,
+                    more,
+                } => {
+                    change(entries, dice);
+                    if is_believed {
+                        // It cannot say that it told everything and leave out
+                        // some of it, so it says nothing of that.
+                        walked.clear();
+                    } else if dice.chance(50) {
+                        *walked = (0..5).collect();
+                    }
+                    if dice.chance(40) {
+                        *more = dice.chance(50);
+                    }
+                    if dice.chance(40) {
+                        named.extend(heads.iter().copied().chain([invented(dice)]));
+                    }
+                }
+                Reply::Named {
+                    entries,
+                    by,
+                    outside,
+                    labels,
+                    done,
+                } => {
+                    change(entries, dice);
+                    if !is_believed && dice.chance(60) {
+                        by.extend(heads.iter().copied().chain([invented(dice)]));
+                        outside.extend((0..4).map(|part| (part, vec![(0, dice.roll() % 9)])));
+                    }
+                    if !is_believed && dice.chance(60) {
+                        labels.push((None, vec![(0, dice.roll() % 4)]));
+                        for part in &parts {
+                            if let Part::Under(start) = part {
+                                let placing = Placing {
+                                    entity: start.plain(),
+                                    into: Some(note_ref("z").plain()),
+                                    is_known: dice.chance(80),
+                                };
+                                labels.push((Some(placing), vec![(dice.roll() % 3, 5)]));
+                            }
+                        }
+                    }
+                    if dice.chance(30) {
+                        *done = dice.pick(&[1, 2, u64::MAX]).unwrap_or(1);
+                    }
+                    if is_believed && dice.chance(20) {
+                        by.clear();
+                    }
+                }
+            }
+        };
+        let taken = self
+            .w
+            .mesh
+            .step_changed(walk, from, to, room, |_| (), lie)?;
+        Ok(taken.map(|taken| taken.len()))
+    }
+
     fn draft(&mut self) -> Outcome<Draft> {
         let id = self.dice.pick(&NOTES)?;
         if self.dice.chance(12) {
@@ -293,11 +622,11 @@ impl History {
         }
         let edit = match self.dice.below(10) {
             0 => Edit::Remove(Seen::default()),
-            1 | 2 => {
+            1..=3 => {
                 let above = self.dice.pick(&["x", "y", "x/a", "z"])?;
                 Self::set("in", Some(above.as_bytes()))?
             }
-            3 => Self::set("in", None)?,
+            4 => Self::set("in", None)?,
             _ => {
                 let value = self.dice.below(1000).to_string();
                 let field = self.dice.pick(&FIELDS)?;
@@ -364,7 +693,14 @@ impl History {
             draft.ty.major = level;
         }
         let person = self.person;
-        let made = if self.persons.contains(&by) {
+        let made = if by == self.lent {
+            let offers = self.offers();
+            if offers.is_empty() {
+                return Ok(None);
+            }
+            let under = self.dice.pick(&offers)?;
+            self.w.mesh.node_mut(by)?.write_under(project, under, draft)
+        } else if self.persons.contains(&by) {
             self.w.mesh.node_mut(by)?.write_for(project, person, draft)
         } else if self.guests.contains(&by) {
             let statements = self.statements_of(by)?;
@@ -478,13 +814,15 @@ impl History {
     /// the source shows as accepted, the statements that name `who`, less
     /// those that a removal it shows names and those out of their time.
     fn may_read(&self, source: Who, who: Who) -> Outcome<Vec<Part>> {
-        if self.servers.contains(&who) || who == self.phone {
+        if self.is_listed(who) {
             return Ok(vec![Part::All]);
         }
         let id = self.w.mesh.node(who)?.id();
         let node = self.w.mesh.node(source)?;
         let mut parts = Vec::new();
         let mut gone = BTreeSet::new();
+        // Each acceptance, with the offer it takes up.
+        let mut taken_up = Vec::new();
         let now = self.w.mesh.now();
         for record in node.journal().records() {
             let (Shelf::Accepted, Delivery::Full(entry)) = (record.shelf, record.delivery()) else {
@@ -515,13 +853,26 @@ impl History {
                 {
                     Part::All
                 }
+                Statement::LendingAccepted(accepted) => {
+                    taken_up.push((entry.header().id(), accepted.lending));
+                    continue;
+                }
+                Statement::Lending(lending)
+                    if lending.node == id && lending.not_after.is_none_or(|end| now <= end) =>
+                {
+                    Part::All
+                }
                 _ => continue,
             };
             parts.push((entry.header().id(), part));
         }
+        let is_offer = self.offers();
+        taken_up.retain(|(id, _)| !gone.contains(id));
+        let speaks =
+            |id: &EntryId| !is_offer.contains(id) || taken_up.iter().any(|(_, offer)| offer == id);
         Ok(parts
             .into_iter()
-            .filter(|(id, _)| !gone.contains(id))
+            .filter(|(id, _)| !gone.contains(id) && speaks(id))
             .map(|(_, part)| part.plain())
             .collect())
     }
@@ -567,13 +918,55 @@ impl History {
         }
     }
 
+    /// All that the changes among `ids` ever placed in `start`, whether or not
+    /// they stand and whoever holds what they say.
+    fn ever_under(&self, ids: &BTreeSet<EntryId>, start: &str) -> BTreeSet<String> {
+        let mut placed: BTreeSet<(String, String)> = BTreeSet::new();
+        for id in ids.difference(&self.strays) {
+            let Some(change) = self.made.get(id).and_then(change_of) else {
+                continue;
+            };
+            let Subject::Entity(entity) = &change.subject else {
+                continue;
+            };
+            if let Some((above, _)) = entity.rsplit_once('/') {
+                placed.insert((entity.to_string(), above.to_owned()));
+            }
+            if let Edit::Fields(edits) = &change.edit {
+                for edit in edits.edits().iter().filter(|edit| &*edit.field == "in") {
+                    if let Some(value) = &edit.value {
+                        let above = String::from_utf8_lossy(value.as_bytes()).into_owned();
+                        placed.insert((entity.to_string(), above));
+                    }
+                }
+            }
+        }
+        let mut found = BTreeSet::from([start.to_owned()]);
+        loop {
+            let before = found.len();
+            for (id, above) in &placed {
+                if found.contains(above) {
+                    found.insert(id.clone());
+                }
+            }
+            if found.len() == before {
+                return found;
+            }
+        }
+    }
+
     /// Fails when `who` says an answer is complete and holds a header that
     /// hides a change of it.
     fn check_claims(&self, who: Who) -> Outcome {
         let node = self.w.mesh.node(who)?;
         let project = self.w.project;
         let mut hidden = Vec::new();
+        let mut seen = BTreeSet::new();
         for record in node.journal().records() {
+            seen.insert(record.header().id());
+            if self.strays.contains(&record.header().id()) {
+                continue;
+            }
             if let Delivery::Withheld(header) = record.delivery()
                 && let Some(entry) = self.made.get(&header.id())
                 && let Some(change) = change_of(entry)
@@ -591,12 +984,13 @@ impl History {
             .map(Part::Of)
             .collect();
         parts.push(Part::All);
+        parts.extend(["x", "y", "x/a"].map(|id| Part::Under(note_ref(id))));
         for part in parts {
             if !node.gaps(&project, &part).is_empty() {
                 continue;
             }
             for (id, change) in &hidden {
-                if part_has(&part, change, &|_| BTreeSet::new()) {
+                if part_has(&part, change, &|start| self.ever_under(&seen, start)) {
                     return Err(format!("{who:?} calls {part:?} complete and lacks {id}").into());
                 }
             }
@@ -622,6 +1016,9 @@ impl History {
             let entry = self.made.get(given).ok_or("an entry nobody made")?;
             let allowed = match content_of(entry) {
                 Some(Content::Change(change)) => {
+                    if self.strays.contains(given) {
+                        continue;
+                    }
                     let evidence = &*change.ty.package == myko_entry::CONTROL
                         && !change.ty.name.contains("reads");
                     evidence
@@ -637,6 +1034,7 @@ impl History {
                             || matches!(statement, Statement::Grant(grant)
                                 if grant.holder == Holder::Principal(self.person)
                                     && self.persons.contains(&to))
+                            || matches!(statement, Statement::Lending(lending) if lending.node == id)
                             || bases.contains(given)
                     }
                 },
@@ -660,19 +1058,10 @@ impl History {
         let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source);
         self.note(format!("{to:?} walks {from:?}, {most} replies of {room}"));
         tally.walks = tally.walks.saturating_add(1);
-        for _ in 0..most {
-            let had = full(&self.w, to)?;
-            // Read first: a walk moves no statement at the source.
-            let may = self.may_read(from, to)?;
-            let Some(taken) = self.w.mesh.step(&mut walk, from, to, room, |_| ())? else {
-                return Ok(());
-            };
-            tally.replies = tally.replies.saturating_add(1);
-            if may.is_empty() && !taken.is_empty() {
-                return Err(format!("{from:?} answered {to:?}, which may read nothing").into());
-            }
-            self.check_given(from, to, &had, &may)?;
-            self.check_claims(to)?;
+        self.arm(to)?;
+        let outcome = self.walk_on(&mut walk, from, to, most, room, false, tally);
+        if self.reopened(to, outcome, tally)? {
+            return Ok(());
         }
         if !walk.is_done() {
             tally.cut_walks = tally.cut_walks.saturating_add(1);
@@ -680,12 +1069,62 @@ impl History {
         Ok(())
     }
 
+    /// One walk from a source that lies, to its end.
+    fn walk_lied_to(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
+        let room = self.dice.pick(&ROOMS)?;
+        let (project, source) = (self.w.project, self.w.mesh.node(from)?.key());
+        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source);
+        self.note(format!("{to:?} walks {from:?}, which lies, by {room}"));
+        self.walk_on(&mut walk, from, to, 2000, room, true, tally)?;
+        tally.lies = tally.lies.saturating_add(1);
+        if !walk.is_done() {
+            return Err(format!("the walk of {to:?} from the liar {from:?} did not end").into());
+        }
+        Ok(())
+    }
+
+    fn walk_on(
+        &mut self,
+        walk: &mut Walk,
+        from: Who,
+        to: Who,
+        most: usize,
+        room: usize,
+        lies: bool,
+        tally: &mut Tally,
+    ) -> Outcome {
+        for _ in 0..most {
+            let had = full(&self.w, to)?;
+            // Read first: a walk moves no statement at the source.
+            let may = self.may_read(from, to)?;
+            let taken = if lies {
+                self.lie(walk, from, to, room)?
+            } else {
+                let taken = self.w.mesh.step(walk, from, to, room, |_| ())?;
+                taken.map(|taken| taken.len())
+            };
+            let Some(taken) = taken else {
+                return Ok(());
+            };
+            tally.replies = tally.replies.saturating_add(1);
+            if may.is_empty() && taken > 0 {
+                return Err(format!("{from:?} answered {to:?}, which may read nothing").into());
+            }
+            self.check_given(from, to, &had, &may)?;
+            self.check_claims(to)?;
+        }
+        Ok(())
+    }
+
     /// A walk to its end. It fails when that takes more replies than any
     /// history here can need.
     fn walk_whole(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
-        let room = self.dice.pick(&[300, 3000, 200_000])?;
-        let cut = tally.cut_walks;
+        let room = self.dice.pick(&[1, 300, 3000, 3000, 200_000, 200_000])?;
+        let (cut, failed) = (tally.cut_walks, tally.failed);
         self.walk(from, to, 3000, room, tally)?;
+        if tally.failed != failed {
+            return self.walk_whole(from, to, tally);
+        }
         if tally.cut_walks != cut {
             return Err(format!("the walk of {to:?} from {from:?} did not end").into());
         }
@@ -710,7 +1149,7 @@ impl History {
             48..=50 => self.fork(tally)?,
             51..=55 => {
                 let who = self.dice.pick(&self.partial())?;
-                self.rescope(who)?;
+                self.rescope_failing(who, tally)?;
                 tally.rescoped = tally.rescoped.saturating_add(1);
             }
             56..=59 => {
@@ -728,6 +1167,24 @@ impl History {
                 }
             }
             62..=65 => self.sweep(tally)?,
+            66..=69 => self.hand(tally)?,
+            70 => {
+                let who = self.dice.pick(&self.partial())?;
+                self.stop(who, tally)?;
+            }
+            71..=75 if self.lender.is_some() => {
+                let lender = self.lender.ok_or("no lender")?;
+                self.lend(lender, tally)?;
+            }
+            76..=78 => {
+                if self.dice.chance(50) {
+                    self.walk(self.relay, one, 50, 1500, tally)?;
+                } else {
+                    let room = self.dice.pick(&ROOMS)?;
+                    self.walk(self.relay, one, 5, room, tally)?;
+                }
+            }
+            79..=81 if one != other => self.walk_lied_to(one, other, tally)?,
             _ if one != other => {
                 let most = self.dice.pick(&[1, 2, 3, 5, 50])?;
                 let room = self.dice.pick(&ROOMS)?;
@@ -810,7 +1267,7 @@ impl History {
                 .map(|who| Ok(full(&self.w, *who)?.len()))
                 .collect::<Outcome<_>>()?;
             for to in self.servers {
-                for from in self.everyone() {
+                for from in self.everyone().into_iter().chain([self.relay]) {
                     if from != to {
                         self.walk_whole(from, to, tally)?;
                     }
@@ -867,11 +1324,11 @@ impl History {
         let (node, reference) = (self.w.mesh.node(who)?, self.w.mesh.node(whole)?);
         let (mine, theirs) = (full(&self.w, who)?, full(&self.w, whole)?);
         let wants: Vec<Part> = node.wants(&project).cloned().collect();
-        let mut contents = BTreeMap::new();
-        for id in NOTES {
-            contents.insert(id.to_owned(), self.under(whole, id)?);
-        }
-        let under = |id: &str| contents.get(id).cloned().unwrap_or_default();
+        let ever: BTreeMap<_, _> = NOTES
+            .iter()
+            .map(|id| (*id, self.ever_under(&theirs, id)))
+            .collect();
+        let under = |id: &str| ever.get(id).cloned().unwrap_or_default();
         let granted =
             |part: &Part| match part {
                 Part::All => may.contains(&Part::All),
@@ -915,6 +1372,15 @@ impl History {
             );
             one.sort();
             other.sort();
+            if let Part::Under(start) = part {
+                let plain = self.under(whole, &start.id)?;
+                let is_plain = one.iter().all(
+                    |(_, subject)| matches!(subject, Subject::Entity(id) if plain.contains(&**id)),
+                );
+                if !is_plain {
+                    return Err(format!("{who:?} lists {one:?} in {part:?}, of {plain:?}").into());
+                }
+            }
             if one != other {
                 return Err(format!("{who:?} lists {one:?} in {part:?} and not {other:?}").into());
             }
@@ -953,8 +1419,16 @@ impl History {
         self.settle(tally)?;
         let [a, b, c] = self.servers;
         for other in [b, c] {
-            if full(&self.w, a)? != full(&self.w, other)? {
-                return Err(format!("{a:?} and {other:?} walked the same and differ").into());
+            let (one, two) = (full(&self.w, a)?, full(&self.w, other)?);
+            // An offer that nobody took up names a chain that nothing names, so
+            // it stays with the node that asked for it.
+            let offers: BTreeSet<_> = self.offers().into_iter().collect();
+            if let Some(id) = one
+                .symmetric_difference(&two)
+                .find(|id| !offers.contains(*id))
+            {
+                let what = self.made.get(id).and_then(content_of);
+                return Err(format!("{a:?} and {other:?} differ in {id}: {what:?}").into());
             }
         }
         for server in self.servers {
@@ -963,8 +1437,9 @@ impl History {
                 return Err(format!("{server:?} is not sure of everything: {gaps:?}").into());
             }
         }
-        for who in self.partial() {
-            if self.dice.chance(30) {
+        for who in self.partial().into_iter().chain([self.relay]) {
+            let wants = self.w.mesh.node(who)?.wants(&self.w.project).count();
+            if wants == 0 || self.dice.chance(30) {
                 self.rescope(who)?;
                 tally.moved = tally.moved.saturating_add(1);
             }
@@ -1007,7 +1482,8 @@ impl History {
 
     /// Where the cast has `who`.
     fn seat_of(&mut self, who: Who) -> Outcome<&mut Who> {
-        std::iter::once(&mut self.phone)
+        [&mut self.phone, &mut self.relay, &mut self.lent]
+            .into_iter()
             .chain(&mut self.guests)
             .chain(&mut self.persons)
             .find(|seat| **seat == who)
@@ -1122,6 +1598,11 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("values compared", tally.compared),
         ("headers", tally.withheld),
         ("sweeps", tally.swept),
+        ("lies", tally.lies),
+        ("failed commits", tally.failed),
+        ("stops", tally.stopped),
+        ("entries handed over", tally.handed),
+        ("lendings", tally.lent),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
     }

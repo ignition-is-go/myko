@@ -124,14 +124,6 @@ pub trait Journal {
     /// Returns an error unless the whole batch is durable.
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
 
-    /// Stores the header of every record of `batch` in place of the entry,
-    /// or none of them. It is the one call that drops content.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless the whole batch is durable.
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
-
     /// Stores what the node notes about itself under each key, all of it or
     /// none. `None` removes a note. The journal does not read a note.
     ///

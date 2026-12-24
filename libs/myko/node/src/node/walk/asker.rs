@@ -2,19 +2,19 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
 };
 
 use myko_entry::{
-    Ask, ChainHead, ChainId, Digest, Edit, EntityRef, EntryId, Extent, Part, PublicKey, Reply,
-    Root, Seen, Sequence, Signer, Statement, Subject, Unverified, Wanted, encode_refs,
-    members_digest,
+    Ask, ChainHead, ChainId, Edit, EntityRef, EntryId, Extent, Part, Placing, PublicKey, Reply,
+    Root, Scope, Seen, Sequence, Signer, Spots, Statement, Subject, Unverified, encode_labels,
+    newest_digest, note_name,
 };
-use myko_journal::{Journal, JournalError, Note, Record};
+use myko_journal::{Journal, JournalError};
 
 use super::{
-    BATCH, EXTENT, GIVEN, Held, ID_BYTES, MEMBERS, Name, Stage, Taken, WANTS, Walk, at_major,
-    change_of, extents_of, is_of, note_key, notes_of,
+    EXTENT, End, GIVEN, Item, LABELS, Stage, Taken, WANTS, Walk, at_major, change_of,
+    facts::Labels, is_of, note_key,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -22,13 +22,12 @@ use crate::{
     verdict::{Awaiting, Refusal, Verdict},
 };
 
-/// One part an asker asks for, with how far it knows it.
-struct Span<'a> {
-    part: Part,
-    extent: &'a Extent,
-    members: Option<Digest>,
-    joining: bool,
-}
+/// About the bytes an id takes in an ask, with its length.
+const ID_BYTES: usize = 85;
+/// The bytes a run of numbers takes in an ask.
+const RUN_BYTES: usize = 16;
+
+type Run = (Sequence, Sequence);
 
 impl<J: Journal, S: Signer> Node<J, S> {
     /// The parts of `root` this node copies.
@@ -40,211 +39,138 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// it keeps what it is handed under `root` and asks for nothing. Before
     /// the first call it keeps nothing under a root that it did not found.
     ///
-    /// The next walk fetches what a wider set lacks. A narrower one drops the
-    /// content of what is outside, and keeps every header, so chains,
-    /// receipts and forks are checked as before. It keeps the content of
-    /// every entry that no source on the owner's list is known to hold.
+    /// The next walk fetches what a wider set lacks. A narrower one asks for
+    /// less from now on, and keeps the content that is held. No node can tell
+    /// yet whether another one would still have it.
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal fails.
+    /// Returns an error if the journal fails. The node is stopped then, as
+    /// [`Node::failure`] says.
     pub fn want(
         &mut self,
         root: Root,
         parts: impl IntoIterator<Item = Part>,
     ) -> Result<(), JournalError> {
+        self.running()?;
         let wants: BTreeSet<_> = parts
             .into_iter()
             .map(|part| part.plain())
             .filter(|part| *part != Part::Evidence)
             .collect();
-        let mut new: BTreeMap<Part, Held> = BTreeMap::new();
+        let mut held = BTreeMap::new();
+        let mut unlabeled = Spots::default();
         for part in wants.iter().chain([&Part::Evidence]) {
-            if self.walks.parts(&root).any(|(held, _)| held == part) {
-                continue;
-            }
-            // A piece of a part this node copies is known as far as that is.
-            let wider = self
-                .walks
-                .parts(&root)
-                .find(|(held, _)| part.is_within(held) && self.walks.is_wanted(&root, held));
-            let held = wider.map_or_else(Held::default, |(_, wider)| Held {
-                extent: wider.extent.clone(),
-                members: match part {
-                    Part::Under(start) => self.tree.under(root, start).these.clone(),
-                    _ => BTreeSet::new(),
-                },
-                ..Held::default()
-            });
-            new.insert(part.clone(), held);
-        }
-        self.walks.held.entry(root).or_default().extend(new);
-        self.walks.wants.insert(root, wants.clone());
-        let mut notes = vec![(note_key(&root, WANTS, None), Some(Part::encode_all(&wants)))];
-        for (part, held) in self.walks.parts(&root) {
-            notes.extend(notes_of(&root, part, held));
-        }
-        self.journal.note(notes)?;
-        self.narrow(root)
-    }
-
-    /// Finishes every narrowing that a stop cut short.
-    pub(in crate::node) fn finish_narrowing(&mut self) -> Result<(), JournalError> {
-        let roots: Vec<_> = self.walks.held.keys().copied().collect();
-        for root in roots {
-            self.narrow(root)?;
-        }
-        Ok(())
-    }
-
-    /// Drops the content this node copied under `root` and no longer wants.
-    ///
-    /// What is noted first is enough to go on after a stop: a part that is
-    /// kept and not wanted, or an entity that is leaving, still has content
-    /// to drop.
-    fn narrow(&mut self, root: Root) -> Result<(), JournalError> {
-        let mut dropped = Vec::new();
-        let mut gone: BTreeSet<EntryId> = BTreeSet::new();
-        let live = |part: &Part| self.walks.is_wanted(&root, part);
-        let is_kept = |kept: &Kept| {
-            self.walks
-                .parts(&root)
-                .filter(|(part, _)| live(part))
-                .any(|(part, held)| {
-                    let coming = held.batch.as_ref().map(|(these, _)| these);
-                    is_of(kept, part, &held.members)
-                        || [Some(&held.joining), coming]
-                            .into_iter()
-                            .flatten()
-                            .any(|these| is_of(kept, &Part::These(these.clone()), these))
-                })
-        };
-        for (part, held) in self.walks.parts(&root) {
-            let going = if live(part) {
-                if held.leaving.is_empty() {
+            let mut extent = Extent {
+                walked: self.facts(&root, part).walked,
+                ..Extent::default()
+            };
+            for (around, known) in self.walks.parts(&root) {
+                if !part.is_within(around) {
                     continue;
                 }
-                Part::These(held.leaving.clone())
-            } else {
-                dropped.push(part.clone());
-                part.clone()
-            };
-            for chain in self.engine.rooted(&root) {
-                let Some(floor) = self.floor(chain, &held.extent) else {
-                    continue;
+                // NOTE(ts): what is outside a part is outside every piece of
+                // it. Of what is contained in an entity no entry is known to
+                // be outside for good, but what changes no entity is.
+                let into = if matches!(part, Part::Under(_)) {
+                    &mut unlabeled
+                } else {
+                    &mut extent.outside
                 };
-                gone.extend(
-                    self.walks
-                        .line_of(&self.engine, &root, &going, &held.members, *chain, None)
-                        .take_while(|(number, _)| *number <= floor)
-                        .filter_map(|(_, id)| self.engine.kept(&id))
-                        .filter(|kept| !is_kept(kept) && change_of(kept).is_some())
-                        .map(|kept| kept.id),
-                );
+                self.add_all(into, &known.outside);
             }
+            held.insert(part.clone(), extent);
         }
-        if dropped.is_empty()
-            && self
-                .walks
-                .parts(&root)
-                .all(|(_, held)| held.leaving.is_empty())
-        {
-            return Ok(());
-        }
-        self.explain(&root, &gone)?;
-        self.shed(&gone)?;
-        let held = self.walks.held.entry(root).or_default();
-        let mut notes = Vec::new();
-        for part in &dropped {
-            held.remove(part);
-            notes.extend(
-                [EXTENT, BATCH, MEMBERS].map(|kind| (note_key(&root, kind, Some(part)), None)),
-            );
-        }
-        for (part, held) in held {
-            if !held.leaving.is_empty() {
-                held.leaving.clear();
-                notes.extend(notes_of(&root, part, held));
-            }
-        }
-        self.journal.note(notes)
-    }
-
-    /// Notes, for every part that stays, that these entries are outside. This
-    /// node still holds them whole, so it knows.
-    fn explain(&mut self, root: &Root, ids: &BTreeSet<EntryId>) -> Result<(), JournalError> {
-        let mut found: Vec<(Part, bool, EntryId)> = Vec::new();
-        for (part, held) in self.walks.parts(root) {
-            for (batch, extent) in [
-                (false, Some(&held.extent)),
-                (true, held.batch.as_ref().map(|(_, extent)| extent)),
-            ] {
-                let Some(extent) = extent else { continue };
-                found.extend(
-                    ids.iter()
-                        .filter_map(|id| self.engine.kept(id))
-                        .filter(|kept| !self.explains(extent, &kept.chain, kept.number, &kept.id))
-                        .map(|kept| (part.clone(), batch, kept.id)),
-                );
-            }
-        }
-        let held = self.walks.held.entry(*root).or_default();
-        let mut changed = BTreeSet::new();
-        for (part, batch, id) in found {
-            if let Some(held) = held.get_mut(&part) {
-                let extent = match held.batch.as_mut().filter(|_| batch) {
-                    Some((_, extent)) => extent,
-                    None => &mut held.extent,
-                };
-                extent.outside.insert(id);
-                changed.insert(part);
-            }
-        }
-        self.save(root, &changed, extents_of)
-    }
-
-    fn save(
-        &mut self,
-        root: &Root,
-        parts: &BTreeSet<Part>,
-        notes: fn(&Root, &Part, &Held) -> Vec<Note>,
-    ) -> Result<(), JournalError> {
-        let notes: Vec<_> = self
+        let was: BTreeSet<_> = self
             .walks
-            .parts(root)
-            .filter(|(part, _)| parts.contains(*part))
-            .flat_map(|(part, held)| notes(root, part, held))
+            .parts(&root)
+            .map(|(part, _)| part.clone())
             .collect();
-        if notes.is_empty() {
-            return Ok(());
+        for (part, extent) in self.walks.parts(&root) {
+            if wants.iter().any(|want| part.is_within(want)) {
+                held.entry(part.clone()).or_insert_with(|| extent.clone());
+            }
         }
-        self.journal.note(notes)
+        let mut notes = vec![(note_key(&root, WANTS, None), Some(Part::encode_all(&wants)))];
+        for part in was.iter().filter(|part| !held.contains_key(*part)) {
+            notes.push((note_key(&root, EXTENT, Some(part)), None));
+        }
+        for (part, extent) in &held {
+            notes.push((note_key(&root, EXTENT, Some(part)), Some(extent.encode())));
+        }
+        let labels = if unlabeled.is_empty() {
+            Vec::new()
+        } else {
+            vec![(None, unlabeled)]
+        };
+        notes.extend(label_note(&root, &labels));
+        self.note(notes, |node| {
+            node.walks.wants.insert(root, wants);
+            node.walks.held.insert(root, held);
+            node.keep_labels(root, &labels);
+        })
     }
 
-    /// Drops the content of these changes and keeps their headers.
-    fn shed(&mut self, ids: &BTreeSet<EntryId>) -> Result<(), JournalError> {
-        let mut moves = Vec::new();
-        for id in ids {
-            if let Some(kept) = self.engine.kept(id) {
-                self.walks.unlist(kept);
-            }
-            moves.extend(self.engine.shed(id));
-            self.refused.remove(id);
+    /// Has this node copy nothing more of `root`, and take nothing that it is
+    /// handed of it. It keeps what it holds, and still answers whoever asks.
+    /// [`Node::want`] has it go on.
+    ///
+    /// Of a root that this node founded it goes on to take what it is handed,
+    /// since there it may be the only one that does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::want`].
+    pub fn stop_copying(&mut self, root: Root) -> Result<(), JournalError> {
+        let mut keys = vec![note_key(&root, WANTS, None)];
+        for (part, _) in self.walks.parts(&root) {
+            keys.push(note_key(&root, EXTENT, Some(part)));
         }
-        let mut batch = Vec::new();
-        for id in ids {
-            if let (Some(record), Some(standing)) =
-                (self.journal.entry(id)?, self.engine.standing(id))
-            {
-                batch.push(Record::new(record.durable().clone(), standing.shelf()).withhold());
-            }
+        for chain in self.walks.given.get(&root).into_iter().flatten() {
+            keys.push(given_key(&root, *chain));
         }
-        if !batch.is_empty() {
-            self.journal.shed(batch.clone())?;
+        if let Some(labels) = self.walks.labels.get(&root) {
+            keys.extend(labels.notes.iter().cloned());
         }
-        self.reindex(&batch);
-        moves.retain(|(id, _)| !ids.contains(id));
-        self.commit(None, moves)
+        let notes = keys.into_iter().map(|key| (key, None)).collect();
+        self.note(notes, |node| {
+            node.walks.wants.remove(&root);
+            node.walks.held.remove(&root);
+            node.walks.given.remove(&root);
+            node.walks.labels.remove(&root);
+        })
+    }
+
+    /// One hash of the parts of `root` this node wants and of its newest
+    /// entries there. Two nodes that give the same one have no newer entry
+    /// for each other. One of them can still hold content that the other has
+    /// a header of.
+    #[must_use]
+    pub fn newest(&self, root: &Root) -> [u8; 32] {
+        let tips: Vec<_> = self
+            .told_chains(root)
+            .into_iter()
+            .flat_map(|chain| {
+                self.engine
+                    .tips(&chain)
+                    .into_iter()
+                    .map(move |id| (chain, id))
+            })
+            .collect();
+        let none = BTreeSet::new();
+        newest_digest(&tips, self.walks.wants.get(root).unwrap_or(&none))
+    }
+
+    /// Adds what `from` has to `into`.
+    fn add_all(&self, into: &mut Spots, from: &Spots) {
+        for (chain, first, last) in from.runs() {
+            into.add_run(chain, first, last, |end, start| {
+                self.joins(&chain, end, start)
+            });
+        }
+        for id in from.ids() {
+            into.add_id(*id);
+        }
     }
 
     /// Starts a walk of what this node wants of `root` from the node that
@@ -255,233 +181,264 @@ impl<J: Journal, S: Signer> Node<J, S> {
             root,
             source,
             stage: if self.walks.wants.get(&root).is_none_or(BTreeSet::is_empty) {
-                Stage::Done
+                Stage::Done(End::Through)
             } else {
                 Stage::Entries
             },
+            after: None,
+            until: None,
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
-            refreshed: BTreeSet::new(),
-            queue: Vec::new(),
-            listing: BTreeSet::new(),
-            named: Vec::new(),
-            after: None,
-            space: 0,
+            strange: BTreeSet::new(),
+            parts: Vec::new(),
+            walked: None,
+            credit: self.engine.rooted(&root).count().saturating_add(1),
+            queue: VecDeque::new(),
+            asked: Vec::new(),
+            labels: Labels::default(),
+            placed: BTreeMap::new(),
+            blind: Spots::default(),
+            followed: None,
         }
     }
 
-    /// The parts this node copies of `root`, with how far it knows each.
-    fn spans(&self, root: &Root) -> Vec<Span<'_>> {
-        self.walks
-            .parts(root)
-            .filter(|(part, _)| self.walks.is_wanted(root, part))
-            .flat_map(|(part, held)| {
-                held.spans(part).map(|(part, extent)| {
-                    let is_under = matches!(part, Part::Under(_));
-                    Span {
-                        members: is_under.then(|| members_digest(&held.found())),
-                        joining: is_under && !held.is_settled(),
-                        part,
-                        extent,
-                    }
-                })
-            })
-            .collect()
-    }
-
-    fn wanted(&self, root: &Root, span: Span<'_>) -> Wanted {
-        let mut behind = Vec::new();
-        let mut ahead = Vec::new();
-        for chain in self.engine.rooted(root) {
-            let front = self.front(chain, span.extent);
-            if front < self.last_unforked(chain) {
-                behind.push((*chain, front));
-            }
-            if front.is_some() {
-                ahead.push((*chain, front));
-            }
-        }
-        let rest = behind.len() <= ahead.len();
-        Wanted {
-            part: span.part,
-            members: span.members,
-            joining: span.joining,
-            rest,
-            upto: if rest { behind } else { ahead },
-        }
-    }
-
-    /// The next thing to ask the source, for a reply of about `space` bytes of
-    /// entries. `None` when the walk is done.
+    /// The next thing to ask the source, for a reply of about `space` bytes.
+    /// The ask itself takes about as many at the most, and always names
+    /// something. `None` when the walk is done, and then [`Walk::end`] says
+    /// why.
     pub fn ask(&self, walk: &mut Walk, space: usize) -> Option<Vec<u8>> {
-        walk.space = space;
-        let root = walk.root;
-        let ask = match walk.stage {
-            Stage::Done => return None,
-            Stage::Entries => {
-                let believed = self.engine.lists(&root, &walk.source);
-                let bare = self.engine.owner(&root).is_err();
-                let mut tips = Vec::new();
-                for chain in self.engine.rooted(&root) {
-                    let known = walk.known.get(chain);
-                    let mut ids: BTreeSet<_> = known
-                        .map_or_else(|| self.engine.tips(chain), Vec::clone)
-                        .into_iter()
-                        .collect();
-                    ids.extend(self.newest_shared(walk, chain));
-                    tips.extend(ids.into_iter().map(|id| (*chain, id)));
+        if self.failure.is_some() {
+            walk.stage = Stage::Done(End::BrokenOff);
+        }
+        loop {
+            match walk.stage {
+                Stage::Done(_) => return None,
+                Stage::Entries => return Some(self.ask_entries(walk, space).encode()),
+                Stage::Headers | Stage::Follow | Stage::Rests if !walk.queue.is_empty() => {
+                    return Some(self.ask_named(walk, space).encode());
                 }
-                Ask::Entries {
-                    root,
-                    bare,
-                    tips,
-                    parts: self
-                        .spans(&root)
-                        .into_iter()
-                        .map(|span| {
-                            // NOTE(ts): what a source that is not believed
-                            // gives leaves a part as unsure as it was, so it
-                            // would give it again on every walk. It is asked
-                            // by id for what is lacking instead.
-                            if believed || bare {
-                                self.wanted(&root, span)
-                            } else {
-                                Wanted {
-                                    part: span.part,
-                                    members: span.members,
-                                    joining: span.joining,
-                                    rest: true,
-                                    upto: Vec::new(),
-                                }
-                            }
-                        })
-                        .collect(),
+                Stage::Headers => {
+                    walk.stage = Stage::Follow;
+                    walk.followed = None;
                 }
+                Stage::Follow => {
+                    // NOTE(ts): what an entity contained shows in the entries
+                    // of what was contained there, so each time more is
+                    // followed there is more to ask for.
+                    let followed = self.followed(walk);
+                    if walk.followed == Some(followed.len()) {
+                        walk.stage = Stage::Rests;
+                        walk.queue = self.rests(&walk.root, &followed);
+                        if walk.queue.is_empty() {
+                            walk.stage = Stage::Done(End::Through);
+                        }
+                    } else {
+                        walk.followed = Some(followed.len());
+                        walk.queue = self.to_follow(walk, &followed);
+                    }
+                }
+                Stage::Rests => walk.stage = Stage::Done(End::Through),
             }
-            Stage::Members => Ask::Members {
-                root,
-                start: walk.queue.last()?.clone(),
-                after: walk.listing.last().cloned(),
-            },
-            Stage::Named => {
-                walk.named = self.names(&root, walk.after, space);
-                if walk.named.is_empty() {
-                    walk.stage = Stage::Done;
-                    return None;
-                }
-                let ids = |rests: bool| {
-                    walk.named
-                        .iter()
-                        .filter(|name| name.rests == rests)
-                        .map(|name| name.entry)
-                        .collect()
-                };
-                Ask::Named {
-                    root,
-                    parts: self
-                        .spans(&root)
-                        .into_iter()
-                        .map(|span| (span.part, span.members))
-                        .collect(),
-                    lacks: ids(false),
-                    rests: ids(true),
-                }
-            }
-        };
-        Some(ask.encode())
+        }
     }
 
-    /// The entries to name to a source, past `after`: the headers that some
-    /// part does not explain, with the entries that show something in a start
-    /// where the last source did not, then the changes and the grants that wait for
-    /// what they rest on.
-    fn names(&self, root: &Root, after: Option<Name>, space: usize) -> Vec<Name> {
-        let spans = self.spans(root);
-        let limit = space.checked_div(ID_BYTES).unwrap_or(1).max(1);
-        let lacks = self.engine.rooted(root).flat_map(|chain| {
-            let least = spans
-                .iter()
-                .map(|span| self.floor(chain, span.extent))
-                .min()
-                .flatten();
-            let spans = &spans;
-            self.engine
-                .withheld(chain, least)
-                .filter(move |(number, id)| {
-                    spans
-                        .iter()
-                        .any(|span| !self.explains(span.extent, chain, *number, id))
-                })
-                .map(|(number, entry)| Name {
-                    rests: false,
-                    chain: *chain,
-                    number,
-                    entry,
-                })
-        });
-        let members: BTreeSet<_> = self
-            .walks
-            .parts(root)
-            .flat_map(|(_, held)| &held.members)
-            .cloned()
-            .collect();
-        let rests = self.engine.rooted(root).flat_map(|chain| {
-            let mut waiting: Vec<_> = self
-                .engine
-                .unjudged(chain)
-                .filter_map(|id| self.engine.kept(id))
-                .filter(|kept| {
-                    let is_offer = matches!(kept.statement(), Some(Statement::Lending(_)));
-                    (is_offer || change_of(kept).is_some())
-                        && self.engine.is_linked(&kept.id)
-                        && waits_for_basis(
-                            self.engine
-                                .standing(&kept.id)
-                                .map(|now| now.verdict)
-                                .as_ref(),
-                        )
-                        && (is_offer || spans.iter().any(|span| is_of(kept, &span.part, &members)))
-                })
-                .map(|kept| Name {
-                    rests: true,
-                    chain: *chain,
-                    number: kept.number,
-                    entry: kept.id,
-                })
+    fn ask_entries(&self, walk: &mut Walk, space: usize) -> Ask {
+        let root = walk.root;
+        let mut chains = self.told_chains(&root);
+        chains.extend(&walk.strange);
+        let mut tips = Vec::new();
+        let mut size = 0_usize;
+        let mut last = None;
+        let mut until = walk.until;
+        for chain in chains {
+            if Some(chain) <= walk.after || until.flatten().is_some_and(|until| chain > until) {
+                continue;
+            }
+            let mut ids: BTreeSet<_> = walk
+                .known
+                .get(&chain)
+                .map_or_else(|| self.engine.tips(&chain), Vec::clone)
+                .into_iter()
                 .collect();
-            waiting.sort_unstable();
-            waiting
-        });
-        let grants = self.engine.unlisted(root).into_iter().filter_map(|id| {
-            let kept = self.engine.kept(&id)?;
-            Some(Name {
-                rests: true,
-                chain: kept.chain,
-                number: kept.number,
-                entry: id,
-            })
-        });
-        let mut rests: Vec<_> = rests.chain(grants).collect();
-        rests.sort_unstable();
-        // NOTE(ts): an entry can stand past a fork, where no number explains
-        // it. The source says by its id that it is outside.
-        let moved = self.walks.parts(root).flat_map(|(part, held)| match part {
-            Part::Under(start) => self.moved_by(root, start, held),
-            _ => Vec::new(),
-        });
-        let is_next = |name: &Name| Some(*name) > after;
-        let mut names: BTreeSet<_> = moved
-            .map(|(_, (chain, number, entry))| Name {
-                rests: false,
-                chain,
-                number,
-                entry,
-            })
-            .filter(is_next)
+            ids.extend(self.newest_shared(walk, &chain));
+            size = size.saturating_add(ids.len().saturating_mul(2).saturating_mul(ID_BYTES));
+            // NOTE(ts): an ask that listed every chain could be too long to
+            // send, so it is of as many as there is room for.
+            if until.is_none() && last.is_some() && size > space {
+                until = Some(last);
+                break;
+            }
+            tips.extend(ids.into_iter().map(|id| (chain, id)));
+            last = Some(chain);
+        }
+        let until = until.flatten();
+        walk.until = Some(until);
+        walk.parts = self.walks.asked_parts(&root);
+        Ask::Entries {
+            root,
+            bare: self.engine.owner(&root).is_err(),
+            after: walk.after,
+            until,
+            tips,
+            parts: walk.parts.clone(),
+        }
+    }
+
+    /// Asks about as much of the queue as there is room to name.
+    fn ask_named(&self, walk: &mut Walk, space: usize) -> Ask {
+        let root = walk.root;
+        let mut size = 0_usize;
+        let mut runs: Vec<(ChainId, Vec<Run>)> = Vec::new();
+        let (mut lacks, mut rests) = (Vec::new(), Vec::new());
+        walk.asked.clear();
+        for item in &walk.queue {
+            let is_new = match item {
+                Item::Run(chain, ..) => runs.last().is_none_or(|(of, _)| of != chain),
+                Item::Lacks(_) | Item::Rests(_) => true,
+            };
+            size = size.saturating_add(if is_new { ID_BYTES } else { RUN_BYTES });
+            if !walk.asked.is_empty() && size > space {
+                break;
+            }
+            match item {
+                Item::Run(chain, from, to) => match runs.last_mut().filter(|(of, _)| of == chain) {
+                    Some((_, runs)) => runs.push((*from, *to)),
+                    None => runs.push((*chain, vec![(*from, *to)])),
+                },
+                Item::Lacks(id) => lacks.push(*id),
+                Item::Rests(id) => rests.push(*id),
+            }
+            walk.asked.push(*item);
+        }
+        let mut parts = self.walks.asked_parts(&root);
+        let is_under = parts.iter().any(|part| matches!(part, Part::Under(_)));
+        match walk.stage {
+            // NOTE(ts): these are known to be of what is followed, so the
+            // asker asks for the entries themselves. It may read every entity
+            // or it could not ask what one contains.
+            Stage::Follow => parts = vec![Part::Of(Scope::Root)],
+            Stage::Rests if is_under => parts.push(Part::Of(Scope::Root)),
+            _ => {}
+        }
+        walk.parts = parts;
+        Ask::Named {
+            root,
+            parts: walk.parts.clone(),
+            places: is_under && walk.stage == Stage::Headers,
+            runs,
+            lacks,
+            rests,
+        }
+    }
+
+    /// The headers that something wanted does not explain, and the numbers
+    /// that a receipt names and this node does not hold.
+    fn unknown_headers(&self, root: &Root) -> VecDeque<Item> {
+        let parts = self.walks.asked_parts(root);
+        let facts: Vec<_> = parts
+            .iter()
+            .map(|part| (part, self.facts(root, part)))
             .collect();
-        names.extend(lacks.filter(is_next).take(limit));
-        names.extend(rests.into_iter().filter(is_next).take(limit));
-        names.into_iter().take(limit).collect()
+        let spots: Vec<_> = facts.iter().map(|(_, facts)| facts.spots()).collect();
+        let mut headers = Headers::default();
+        for chain in &self.told_chains(root) {
+            let fork = self.engine.fork_point(chain);
+            for spots in &spots {
+                for (number, id) in self.unexplained(spots, chain) {
+                    headers.add(*chain, fork, number, id);
+                }
+            }
+        }
+        // NOTE(ts): what is contained in an entity is asked for by itself,
+        // once all that is followed is known.
+        for (_, facts) in facts
+            .iter()
+            .filter(|(part, _)| !matches!(part, Part::Under(_)))
+        {
+            for (_, (chain, number, id)) in self.lacking_of(facts) {
+                headers.add(chain, self.engine.fork_point(&chain), number, id);
+            }
+        }
+        let mut runs = Vec::new();
+        for head in self.engine.reported(root) {
+            if let Some(from) = self.unheld(head)
+                && !self.engine.is_linked(&head.entry)
+                && !spots.iter().all(|spots| self.is_told_of(spots, head))
+            {
+                runs.push(Item::Run(head.chain, from, head.number));
+            }
+        }
+        let mut items = headers.items();
+        items.extend(runs);
+        items
+    }
+
+    /// Every entity that was ever in a start this node wants, as far as it
+    /// knows or this source said.
+    fn followed(&self, walk: &Walk) -> BTreeSet<EntityRef> {
+        let mut left: Vec<_> = self
+            .wants(&walk.root)
+            .filter_map(|part| match part {
+                Part::Under(start) => Some(start.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut found = BTreeSet::new();
+        while let Some(entity) = left.pop() {
+            if found.contains(&entity) {
+                continue;
+            }
+            left.extend(self.tree.ever_in(walk.root, &entity).cloned());
+            left.extend(walk.placed.get(&entity).into_iter().flatten().cloned());
+            found.insert(entity);
+        }
+        found
+    }
+
+    /// The headers this node holds of these entities, by all it was told, and
+    /// those that only this node can read the place in.
+    fn to_follow(&self, walk: &Walk, followed: &BTreeSet<EntityRef>) -> VecDeque<Item> {
+        let labels = self.walks.labels.get(&walk.root);
+        let known = followed.iter().flat_map(|entity| {
+            labels
+                .into_iter()
+                .chain([&walk.labels])
+                .flat_map(|labels| self.lacking(labels, entity))
+        });
+        let mut headers = Headers::default();
+        for (chain, number, id) in known.chain(self.withheld_in(Some(&walk.blind))) {
+            headers.add(chain, self.engine.fork_point(&chain), number, id);
+        }
+        headers.items()
+    }
+
+    /// The entries that wait for what a source gives with them: the changes
+    /// that are wanted, the offers, and the grants to a principal whose nodes
+    /// are not known.
+    fn rests(&self, root: &Root, followed: &BTreeSet<EntityRef>) -> VecDeque<Item> {
+        let parts = self.walks.asked_parts(root);
+        let waits = |kept: &&Kept| {
+            let is_offer = matches!(kept.statement(), Some(Statement::Lending(_)));
+            (is_offer || change_of(kept).is_some())
+                && self.engine.is_linked(&kept.id)
+                && waits_for_basis(
+                    self.engine
+                        .standing(&kept.id)
+                        .map(|now| now.verdict)
+                        .as_ref(),
+                )
+                && (is_offer || parts.iter().any(|part| is_of(kept, part, followed)))
+        };
+        let waiting: BTreeSet<_> = self
+            .engine
+            .rooted(root)
+            .flat_map(|chain| self.engine.unjudged(chain))
+            .filter_map(|id| self.engine.kept(id))
+            .filter(waits)
+            .map(|kept| kept.id)
+            .chain(self.engine.unlisted(root))
+            .collect();
+        waiting.into_iter().map(Item::Rests).collect()
     }
 
     /// Takes a reply to what [`Node::ask`] last gave for this walk.
@@ -495,151 +452,148 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk: &mut Walk,
         reply: &[u8],
     ) -> Result<Vec<Taken>, JournalError> {
+        self.running()?;
         match (walk.stage, Reply::decode(reply)) {
-            (Stage::Entries, Ok(reply @ Reply::Entries { .. })) => self.take_page(walk, reply),
-            (Stage::Members, Ok(Reply::Members { members, more })) => {
-                self.take_members(walk, members, more)?;
-                Ok(Vec::new())
+            (
+                Stage::Entries,
+                Ok(Reply::Entries {
+                    entries,
+                    walked,
+                    heads,
+                    more,
+                }),
+            ) => self.take_page(walk, &entries, &walked, &heads, more),
+            (
+                Stage::Headers | Stage::Follow | Stage::Rests,
+                Ok(Reply::Named {
+                    entries,
+                    by,
+                    outside,
+                    labels,
+                    done,
+                }),
+            ) => {
+                let (taken, _) = self.take_entries(walk, &entries)?;
+                self.take_facts(walk, &by, &outside, &labels)?;
+                walk.go_past(done);
+                Ok(taken)
             }
-            (Stage::Named, Ok(reply @ Reply::Named { .. })) => self.take_named(walk, reply),
             _ => {
-                walk.stage = Stage::Done;
+                walk.stage = Stage::Done(End::Refused);
                 Ok(Vec::new())
             }
         }
     }
 
-    fn take_page(&mut self, walk: &mut Walk, reply: Reply) -> Result<Vec<Taken>, JournalError> {
-        let Reply::Entries {
-            entries,
-            whole,
-            upto,
-            moved,
-            heads,
-            more,
-        } = reply
-        else {
-            return Ok(Vec::new());
-        };
-        let (taken, mut further) = self.take_entries(walk, &entries)?;
-        further |= self.note_shared(walk, &taken);
-        let believed = self.engine.lists(&walk.root, &walk.source);
-        if believed {
-            further |= self.note_upto(&walk.root, &whole, &upto)?;
-            for start in moved {
-                let part = Part::Under(start.clone());
-                if self.walks.parts(&walk.root).any(|(held, _)| *held == part)
-                    && walk.refreshed.insert(start.clone())
-                {
-                    walk.queue.push(start);
-                }
-            }
+    fn take_page(
+        &mut self,
+        walk: &mut Walk,
+        entries: &[Vec<u8>],
+        walked: &[u64],
+        heads: &[ChainHead],
+        more: bool,
+    ) -> Result<Vec<Taken>, JournalError> {
+        let (taken, new) = self.take_entries(walk, entries)?;
+        let told = self.told_chains(&walk.root);
+        let shares = self.note_shared(walk, &taken);
+        let mut further = shares || !new.is_empty();
+        // NOTE(ts): it held these and did not list them, since nothing it
+        // holds names their signer. Listed, they are not given again.
+        for one in taken.iter().filter(|one| !told.contains(&one.chain)) {
+            further |= walk.strange.insert(one.chain);
         }
-        if !walk.queue.is_empty() {
-            walk.listing.clear();
-            walk.stage = Stage::Members;
-            return Ok(taken);
+        // NOTE(ts): anyone can sign entries under a root without end, and a
+        // source can hand them on as it likes. So a reply with none from a
+        // chain that counts here uses up a credit, and any other gives one.
+        // What both hold is given once at the most, and costs nothing.
+        if new.iter().any(|chain| told.contains(chain)) {
+            walk.credit = walk.credit.saturating_add(1);
+        } else if more && !shares {
+            let Some(left) = walk.credit.checked_sub(1) else {
+                walk.stage = Stage::Done(End::BrokenOff);
+                return Ok(taken);
+            };
+            walk.credit = left;
         }
         if more {
             if !further {
-                walk.stage = Stage::Done;
+                // It may be that this node takes none of what the source gave.
+                // It goes on with the chains after that.
+                let last = chains_of(entries).into_iter().next_back();
+                let is_next = last > walk.after
+                    && walk
+                        .until
+                        .flatten()
+                        .is_none_or(|until| last.is_some_and(|last| last <= until));
+                if is_next {
+                    walk.after = last;
+                } else {
+                    walk.stage = Stage::Done(End::BrokenOff);
+                }
             }
             return Ok(taken);
         }
+        if self.look_back(walk, heads) {
+            return Ok(taken);
+        }
+        let walked: BTreeSet<Part> = walked
+            .iter()
+            .filter_map(|place| walk.parts.get(usize::try_from(*place).ok()?))
+            .cloned()
+            .collect();
+        walk.walked = Some(match walk.walked.take() {
+            Some(before) => before.intersection(&walked).cloned().collect(),
+            None => walked,
+        });
+        walk.after = walk.until.take().flatten();
+        if walk.after.is_none() {
+            self.note_walked(walk)?;
+            walk.stage = Stage::Headers;
+            walk.queue = self.unknown_headers(&walk.root);
+        }
+        Ok(taken)
+    }
+
+    /// Goes further back in the chains of which the source knew no entry that
+    /// was listed, when it has one that this node does not. Answers whether
+    /// there is one to ask again for.
+    fn look_back(&self, walk: &mut Walk, heads: &[ChainHead]) -> bool {
         let mut again = false;
+        let mut of: BTreeMap<ChainId, bool> = BTreeMap::new();
         for head in heads {
-            let known = match walk.known.get(&head.chain) {
-                None if self.engine.is_linked(&head.entry) => {
-                    let mut known = self.engine.tips(&head.chain);
-                    known.push(head.entry);
-                    known
-                }
-                None => self.further_back(&head.chain),
+            *of.entry(head.chain).or_default() |= !self.engine.is_linked(&head.entry);
+        }
+        let mut told = self.told_chains(&walk.root);
+        told.extend(&walk.strange);
+        // NOTE(ts): only of chains that were listed. The source could name
+        // others without end.
+        for chain in of
+            .into_iter()
+            .filter(|(chain, is_new)| *is_new && told.contains(chain))
+            .map(|(chain, _)| chain)
+        {
+            let known = match walk.known.get(&chain) {
+                None => self.further_back(&chain),
                 // The two chains differ from their first entry on.
                 Some(known) if !known.is_empty() => Vec::new(),
                 Some(_) => continue,
             };
-            walk.known.insert(head.chain, known);
+            walk.known.insert(chain, known);
             again = true;
         }
-        if !again && believed {
-            again = self.settle(&walk.root, &whole, walk.space)?;
-        }
-        if !again {
-            walk.stage = Stage::Named;
-        }
-        Ok(taken)
+        again
     }
 
-    fn take_members(
-        &mut self,
-        walk: &mut Walk,
-        members: Vec<EntityRef>,
-        more: bool,
-    ) -> Result<(), JournalError> {
-        let last = walk.listing.last().cloned();
-        let new: Vec<_> = members
-            .into_iter()
-            .map(|one| one.plain())
-            .filter(|one| Some(one) > last.as_ref())
-            .collect();
-        let further = !new.is_empty();
-        walk.listing.extend(new);
-        if more && further {
-            return Ok(());
-        }
-        if let Some(start) = walk.queue.pop() {
-            let found = std::mem::take(&mut walk.listing);
-            if !more {
-                self.note_members(&walk.root, start, found, walk.space)?;
-            }
-        }
-        if walk.queue.is_empty() {
-            walk.stage = Stage::Entries;
-        }
-        Ok(())
-    }
-
-    fn take_named(&mut self, walk: &mut Walk, reply: Reply) -> Result<Vec<Taken>, JournalError> {
-        let Reply::Named {
-            entries,
-            of,
-            outside,
-            done,
-        } = reply
-        else {
-            return Ok(Vec::new());
-        };
-        let (taken, _) = self.take_entries(walk, &entries)?;
-        if self.engine.lists(&walk.root, &walk.source) {
-            let named: BTreeSet<_> = walk.named.iter().map(|name| name.entry).collect();
-            let outside: Vec<_> = outside
-                .into_iter()
-                .filter(|id| named.contains(id))
-                .collect();
-            self.note_outside(&walk.root, &of, &outside)?;
-        }
-        // NOTE(ts): the walk goes over the names once, whatever the
-        // source says, so it ends.
-        let done = usize::try_from(done).unwrap_or(usize::MAX);
-        let last = done.min(walk.named.len()).checked_sub(1);
-        match last.and_then(|last| walk.named.get(last)) {
-            Some(last) => walk.after = Some(*last),
-            None => walk.stage = Stage::Done,
-        }
-        Ok(taken)
-    }
-
-    /// Takes the entries of a reply. Answers how each stands, and whether any
-    /// was new.
+    /// Takes the entries of a reply. Answers how each stands, and the chains
+    /// of those that were new.
     fn take_entries(
         &mut self,
         walk: &Walk,
         entries: &[Vec<u8>],
-    ) -> Result<(Vec<Taken>, bool), JournalError> {
+    ) -> Result<(Vec<Taken>, BTreeSet<ChainId>), JournalError> {
         let root = &walk.root;
         let mut all = Vec::new();
-        let mut further = false;
+        let mut new = BTreeSet::new();
         for bytes in entries {
             let Ok(unverified) = Unverified::decode(bytes) else {
                 continue;
@@ -667,7 +621,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
             let was = self.engine.kept(&entry).map(Kept::is_full);
             let verdict = self.receive(bytes)?;
-            further |= self.engine.kept(&entry).map(Kept::is_full) != was;
+            if self.engine.kept(&entry).map(Kept::is_full) != was {
+                new.insert(chain);
+            }
             all.push(Taken {
                 entry,
                 chain,
@@ -675,219 +631,223 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 verdict,
             });
         }
-        Ok((all, further))
+        Ok((all, new))
     }
 
     /// Notes a chain that a source that is believed gives an entry of.
     fn note_given(&mut self, root: &Root, chain: ChainId) -> Result<(), JournalError> {
-        if self.walks.given.entry(*root).or_default().insert(chain) {
-            let mut key = note_key(root, GIVEN, None);
-            key.extend(chain.to_string().into_bytes());
-            self.journal.note(vec![(key, Some(Vec::new()))])?;
+        let given = self.walks.given.get(root);
+        if given.is_some_and(|given| given.contains(&chain)) {
+            return Ok(());
+        }
+        let root = *root;
+        self.note(vec![(given_key(&root, chain), Some(Vec::new()))], |node| {
+            node.walks.given.entry(root).or_default().insert(chain);
+        })
+    }
+
+    /// Notes that a source that is believed was asked for all it has. It knew
+    /// the parts in `walked` from the founding on, so now this node does.
+    fn note_walked(&mut self, walk: &Walk) -> Result<(), JournalError> {
+        if !self.engine.lists(&walk.root, &walk.source) {
+            return Ok(());
+        }
+        let changed: BTreeMap<Part, Extent> = self
+            .walks
+            .parts(&walk.root)
+            .filter(|(part, extent)| {
+                !extent.walked
+                    && walk
+                        .walked
+                        .as_ref()
+                        .is_some_and(|walked| walked.contains(*part))
+            })
+            .map(|(part, extent)| {
+                let mut extent = extent.clone();
+                extent.walked = true;
+                (part.clone(), extent)
+            })
+            .collect();
+        self.note_extents(walk.root, changed)
+    }
+
+    fn note_extents(
+        &mut self,
+        root: Root,
+        changed: BTreeMap<Part, Extent>,
+    ) -> Result<(), JournalError> {
+        let notes = changed
+            .iter()
+            .map(|(part, extent)| (note_key(&root, EXTENT, Some(part)), Some(extent.encode())))
+            .collect();
+        self.note(notes, |node| {
+            node.walks.held.entry(root).or_default().extend(changed);
+        })
+    }
+
+    /// Takes what a source says of the entries it was asked about. A source
+    /// that is not believed only helps to ask it for more.
+    fn take_facts(
+        &mut self,
+        walk: &mut Walk,
+        by: &[ChainHead],
+        outside: &[(u64, Vec<(u64, u64)>)],
+        labels: &[(Option<Placing>, Vec<(u64, u64)>)],
+    ) -> Result<(), JournalError> {
+        let root = walk.root;
+        let believed = self.engine.lists(&root, &walk.source);
+        let mut agreed: BTreeMap<ChainId, Sequence> = BTreeMap::new();
+        for head in by.iter().filter(|head| self.agrees(&root, head)) {
+            let upto = agreed.entry(head.chain).or_insert(head.number);
+            *upto = head.number.max(*upto);
+        }
+        let asked = Asked::new(&walk.asked, &agreed);
+        if believed {
+            let mut changed: BTreeMap<Part, Extent> = BTreeMap::new();
+            for (place, counts) in outside {
+                let part = usize::try_from(*place)
+                    .ok()
+                    .and_then(|place| walk.parts.get(place))
+                    .filter(|part| !matches!(part, Part::Under(_)));
+                let Some((part, extent)) =
+                    part.and_then(|part| self.walks.held.get(&root)?.get_key_value(part))
+                else {
+                    continue;
+                };
+                let extent = changed
+                    .entry(part.clone())
+                    .or_insert_with(|| extent.clone());
+                for item in asked.items(counts) {
+                    match item {
+                        Item::Run(chain, from, to) => {
+                            extent.outside.add_run(chain, from, to, |end, start| {
+                                self.joins(&chain, end, start)
+                            });
+                        }
+                        Item::Lacks(id) => extent.outside.add_id(id),
+                        Item::Rests(_) => {}
+                    }
+                }
+            }
+            changed.retain(|part, extent| {
+                self.walks.held.get(&root).and_then(|held| held.get(part)) != Some(extent)
+            });
+            self.note_extents(root, changed)?;
+        }
+        let mut new = Vec::new();
+        for (what, counts) in labels {
+            let at = self.unlabeled(walk, believed, what.is_some(), asked.items(counts));
+            if at.is_empty() {
+                continue;
+            }
+            if self.is_blind(what.as_ref()) {
+                self.add_all(&mut walk.blind, &at);
+            } else {
+                new.push((what.clone(), at));
+            }
+        }
+        if believed {
+            let notes = label_note(&root, &new).into_iter().collect();
+            return self.note(notes, |node| node.keep_labels(root, &new));
+        }
+        for (what, at) in &new {
+            walk.labels.take(what.as_ref(), at, |chain, end, start| {
+                self.joins(chain, end, start)
+            });
+            if let Some(placing) = what {
+                let by_id = self.placed_by_id(&placing.entity);
+                for into in by_id.iter().chain(&placing.into) {
+                    walk.placed
+                        .entry(into.clone())
+                        .or_default()
+                        .insert(placing.entity.clone());
+                }
+            }
         }
         Ok(())
     }
 
-    /// Notes how far a source that is believed gave everything of the parts
-    /// it holds whole. Answers whether that is further than before.
-    fn note_upto(
-        &mut self,
-        root: &Root,
-        whole: &[Part],
-        upto: &[ChainHead],
-    ) -> Result<bool, JournalError> {
-        let sure: Vec<_> = upto
-            .iter()
-            .filter(|head| {
-                self.engine.last(&head.chain).is_none()
-                    || self.engine.is_linked(&head.entry)
-                        && self.engine.kept(&head.entry).is_some_and(|kept| {
-                            (kept.chain, kept.number) == (head.chain, head.number)
-                        })
-            })
-            .collect();
-        let mut changed = BTreeSet::new();
-        for (part, held) in self.walks.held.entry(*root).or_default() {
-            let whole_batch = |these: &BTreeSet<EntityRef>| {
-                whole
-                    .iter()
-                    .any(|part| matches!(part, Part::These(one) if one == these))
-            };
-            let batch = held
-                .batch
-                .as_mut()
-                .filter(|(these, _)| whole_batch(these))
-                .map(|(_, extent)| extent);
-            let extent = whole.contains(part).then_some(&mut held.extent);
-            for extent in [extent, batch].into_iter().flatten() {
-                for head in &sure {
-                    let was = extent.upto.get(&head.chain).copied();
-                    if was < Some(head.number) {
-                        extent.upto.insert(head.chain, head.number);
-                        changed.insert(part.clone());
+    /// Whether what a source says by number, of a chain up to this entry,
+    /// says something here: both hold the same one, or a receipt that this
+    /// node holds names it.
+    fn agrees(&self, root: &Root, head: &ChainHead) -> bool {
+        let is_held = self.engine.is_linked(&head.entry)
+            && self
+                .engine
+                .kept(&head.entry)
+                .is_some_and(|kept| (kept.chain, kept.number) == (head.chain, head.number));
+        is_held || self.engine.reported(root).any(|named| named == head)
+    }
+
+    /// Whether `what` was read by a build that does not know what the entity
+    /// is contained in, and this one does. It says too little here then.
+    pub(super) fn is_blind(&self, what: Option<&Placing>) -> bool {
+        what.is_some_and(|placing| {
+            !placing.is_known && self.build.container(&placing.entity.ty).is_some()
+        })
+    }
+
+    /// Of these entries, those that nothing was said of before. For what
+    /// changes an entity that is the headers alone, each by itself.
+    fn unlabeled(&self, walk: &Walk, believed: bool, is_exact: bool, items: Vec<Item>) -> Spots {
+        let labels = if believed {
+            self.walks.labels.get(&walk.root)
+        } else {
+            Some(&walk.labels)
+        };
+        let is_known = |kept: &Kept| {
+            let fork = self.engine.fork_point(&kept.chain);
+            labels.is_some_and(|labels| labels.label(kept, fork).is_some())
+        };
+        let mut found = Spots::default();
+        for item in items {
+            match item {
+                Item::Run(chain, from, to) if is_exact => {
+                    let mut one = Spots::default();
+                    one.add_run(chain, from, to, |_, _| false);
+                    for (chain, number, id) in self.withheld_in(Some(&one)) {
+                        if self.engine.kept(&id).is_some_and(|kept| !is_known(kept)) {
+                            found.add_run(chain, number, number, |_, _| false);
+                        }
                     }
                 }
-            }
-        }
-        self.save(root, &changed, extents_of)?;
-        Ok(!changed.is_empty())
-    }
-
-    fn note_outside(
-        &mut self,
-        root: &Root,
-        of: &[Part],
-        outside: &[EntryId],
-    ) -> Result<(), JournalError> {
-        let mut changed = BTreeSet::new();
-        for (part, held) in self.walks.held.entry(*root).or_default() {
-            if of.contains(part) {
-                held.extent.outside.extend(outside);
-                changed.insert(part.clone());
-            }
-            if let Some((these, extent)) = &mut held.batch
-                && of
-                    .iter()
-                    .any(|part| matches!(part, Part::These(one) if one == these))
-            {
-                extent.outside.extend(outside);
-                changed.insert(part.clone());
-            }
-        }
-        if outside.is_empty() {
-            return Ok(());
-        }
-        self.tidy(root, &changed);
-        self.save(root, &changed, extents_of)
-    }
-
-    /// Forgets the ids outside a part that its numbers explain as well.
-    fn tidy(&mut self, root: &Root, parts: &BTreeSet<Part>) {
-        let mut spare: Vec<(Part, EntryId)> = Vec::new();
-        for (part, held) in self
-            .walks
-            .parts(root)
-            .filter(|(part, _)| parts.contains(*part))
-        {
-            for id in &held.extent.outside {
-                let explained = self.engine.kept(id).is_some_and(|kept| {
-                    kept.is_full() && !matches!(part, Part::Under(_))
-                        || Some(kept.number) <= self.floor(&kept.chain, &held.extent)
-                });
-                if explained {
-                    spare.push((part.clone(), *id));
+                Item::Run(chain, from, to) => found.add_run(chain, from, to, |_, _| false),
+                Item::Lacks(id) => {
+                    if self
+                        .engine
+                        .kept(&id)
+                        .is_some_and(|kept| !kept.is_full() && !is_known(kept))
+                    {
+                        found.add_id(id);
+                    }
                 }
+                Item::Rests(_) => {}
             }
         }
-        let held = self.walks.held.entry(*root).or_default();
-        for (part, id) in spare {
-            if let Some(held) = held.get_mut(&part) {
-                held.extent.outside.remove(&id);
-            }
-        }
+        found
     }
 
-    /// Notes that a source that is believed was walked to its end. Answers
-    /// whether there is more to ask it, for members that are still to come.
-    fn settle(&mut self, root: &Root, whole: &[Part], space: usize) -> Result<bool, JournalError> {
-        let mut changed = BTreeSet::new();
-        let mut again = false;
-        let wants = self.walks.wants.get(root).cloned().unwrap_or_default();
-        let held = self.walks.held.entry(*root).or_default();
-        for (part, held) in &mut *held {
-            if !whole.contains(part) {
-                continue;
-            }
-            if !held.extent.walked {
-                held.extent.walked = true;
-                changed.insert(part.clone());
-            }
-            let joined = held.batch.take_if(|(these, _)| {
-                whole
-                    .iter()
-                    .any(|part| matches!(part, Part::These(one) if one == these))
+    /// Takes labels that are noted into memory.
+    fn keep_labels(&mut self, root: Root, labels: &[(Option<Placing>, Spots)]) {
+        if labels.is_empty() {
+            return;
+        }
+        self.take_labels(root, labels);
+        let key = label_key(&root, &encode_labels(labels));
+        self.walks.labels.entry(root).or_default().notes.insert(key);
+    }
+
+    pub(super) fn take_labels(&mut self, root: Root, labels: &[(Option<Placing>, Spots)]) {
+        let engine = &self.engine;
+        let into = self.walks.labels.entry(root).or_default();
+        for (what, at) in labels {
+            into.take(what.as_ref(), at, |chain, end, start| {
+                super::facts::joins(engine, chain, end, start)
             });
-            if let Some((these, extent)) = joined {
-                held.join(these, &extent);
-                held.next_batch(space);
-                again |= held.batch.is_some();
-                changed.insert(part.clone());
-            }
         }
-        // A part that a wanted one covers is no longer of use on its own.
-        let covered: Vec<_> = held
-            .keys()
-            .filter(|part| {
-                **part != Part::Evidence
-                    && !wants.contains(*part)
-                    && whole
-                        .iter()
-                        .any(|whole| wants.contains(whole) && part.is_within(whole))
-            })
-            .cloned()
-            .collect();
-        for part in &covered {
-            held.remove(part);
+        for placing in labels.iter().filter_map(|(what, _)| what.as_ref()) {
+            self.follow(root, placing);
         }
-        let gone: Vec<Note> = covered
-            .iter()
-            .flat_map(|part| {
-                [EXTENT, BATCH, MEMBERS].map(|kind| (note_key(root, kind, Some(part)), None))
-            })
-            .collect();
-        if !gone.is_empty() {
-            self.journal.note(gone)?;
-        }
-        self.tidy(root, &changed);
-        self.save(root, &changed, notes_of)?;
-        Ok(again)
-    }
-
-    /// Notes what a source that is believed finds contained in `start`.
-    fn note_members(
-        &mut self,
-        root: &Root,
-        start: EntityRef,
-        found: BTreeSet<EntityRef>,
-        space: usize,
-    ) -> Result<(), JournalError> {
-        let part = Part::Under(start);
-        let Some(held) = self.walks.held.entry(*root).or_default().get_mut(&part) else {
-            return Ok(());
-        };
-        if held.members.is_empty() && held.is_settled() && !held.extent.walked {
-            // NOTE(ts): what was noted as outside was outside of a part with
-            // nothing in it.
-            held.members = found;
-            held.extent = Extent::default();
-        } else {
-            let mut old = std::mem::take(&mut held.members);
-            held.members = old.intersection(&found).cloned().collect();
-            if let Some((these, extent)) = held.batch.take() {
-                let stay: BTreeSet<_> = these.intersection(&found).cloned().collect();
-                old.extend(these);
-                if !stay.is_empty() {
-                    held.batch = Some((stay, extent));
-                }
-            }
-            old.append(&mut held.joining);
-            held.joining = found
-                .iter()
-                .filter(|one| {
-                    let coming = held
-                        .batch
-                        .as_ref()
-                        .is_some_and(|(these, _)| these.contains(*one));
-                    !held.members.contains(*one) && !coming
-                })
-                .cloned()
-                .collect();
-            held.leaving.extend(old.difference(&found).cloned());
-            held.leaving.retain(|one| !found.contains(one));
-            held.next_batch(space);
-        }
-        self.save(root, &BTreeSet::from([part]), notes_of)?;
-        self.narrow(*root)
     }
 
     /// Notes what a source gave of a chain that is forked or of which it knew
@@ -949,44 +909,6 @@ const fn waits_for_basis(verdict: Option<&Verdict>) -> bool {
             ) | Verdict::Refused(Refusal::NoAcceptance)
         )
     )
-}
-
-impl Held {
-    /// Takes members whose history is held in. What is known of all members
-    /// is what is known of both.
-    fn join(&mut self, these: BTreeSet<EntityRef>, extent: &Extent) {
-        self.members.extend(these);
-        let mut upto = BTreeMap::new();
-        for (chain, number) in &self.extent.upto {
-            if let Some(other) = extent.upto.get(chain) {
-                upto.insert(*chain, *number.min(other));
-            }
-        }
-        self.extent.upto = upto;
-        self.extent.outside.retain(|id| extent.outside.contains(id));
-    }
-
-    /// Takes as many of the members still to come as there is room to name,
-    /// so an ask is no longer than the reply it wants.
-    fn next_batch(&mut self, space: usize) {
-        if self.batch.is_some() {
-            return;
-        }
-        let mut left = space;
-        let mut these = BTreeSet::new();
-        while let Some(one) = self.joining.pop_first() {
-            let size = encode_refs(&[&BTreeSet::from([one.clone()])]).len();
-            if !these.is_empty() && size > left {
-                self.joining.insert(one);
-                break;
-            }
-            left = left.saturating_sub(size);
-            these.insert(one);
-        }
-        if !these.is_empty() {
-            self.batch = Some((these, Extent::default()));
-        }
-    }
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -1053,4 +975,180 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .is_removed(root, &entity.ty, &Subject::Entity(entity.id.clone()), at)
         })
     }
+}
+
+impl Walk {
+    /// Drops the first `done` entries of what was asked, as the source counts
+    /// them. The walk goes over each once, whatever the source says, so it
+    /// ends.
+    fn go_past(&mut self, done: u64) {
+        if done == 0 {
+            self.stage = Stage::Done(End::BrokenOff);
+            return;
+        }
+        let mut left = done;
+        for _ in 0..self.asked.len() {
+            let Some(item) = self.queue.front_mut() else {
+                return;
+            };
+            let size = item.size();
+            if left < size {
+                if let Item::Run(_, from, _) = item {
+                    *from = Sequence::new(from.get().saturating_add(left)).unwrap_or(*from);
+                }
+                return;
+            }
+            self.queue.pop_front();
+            left = left.saturating_sub(size);
+            if left == 0 {
+                return;
+            }
+        }
+    }
+}
+
+impl Item {
+    /// How many entries it names.
+    const fn size(self) -> u64 {
+        match self {
+            Self::Run(_, from, to) => to.get().saturating_sub(from.get()).saturating_add(1),
+            Self::Lacks(_) | Self::Rests(_) => 1,
+        }
+    }
+}
+
+/// What was asked, by the counts a reply speaks in.
+struct Asked<'a> {
+    /// Each item with the count of its first entry.
+    items: Vec<(u64, Item)>,
+    /// The last number of each chain that the source and this node agree on.
+    agreed: &'a BTreeMap<ChainId, Sequence>,
+}
+
+impl<'a> Asked<'a> {
+    fn new(asked: &[Item], agreed: &'a BTreeMap<ChainId, Sequence>) -> Self {
+        let mut count = 0_u64;
+        let items = asked
+            .iter()
+            .map(|item| {
+                let first = count;
+                count = count.saturating_add(item.size());
+                (first, *item)
+            })
+            .collect();
+        Self { items, agreed }
+    }
+
+    /// The entries with these counts, as far as they can be told.
+    fn items(&self, counts: &[(u64, u64)]) -> Vec<Item> {
+        let mut found = Vec::new();
+        for (from, to) in counts {
+            let start = self
+                .items
+                .partition_point(|(first, _)| first <= from)
+                .saturating_sub(1);
+            for (first, item) in self.items.iter().skip(start) {
+                if first > to {
+                    break;
+                }
+                let last = first.saturating_add(item.size().saturating_sub(1));
+                let (one, other) = ((*from).max(*first), (*to).min(last));
+                if one > other {
+                    continue;
+                }
+                let Item::Run(chain, base, _) = item else {
+                    found.push(*item);
+                    continue;
+                };
+                let number = |count: u64| {
+                    Sequence::new(base.get().saturating_add(count.saturating_sub(*first)))
+                };
+                if let (Some(from), Some(to), Some(agreed)) =
+                    (number(one), number(other), self.agreed.get(chain))
+                    && from <= *agreed
+                {
+                    found.push(Item::Run(*chain, from, to.min(*agreed)));
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Headers to ask about.
+#[derive(Default)]
+struct Headers {
+    runs: BTreeMap<ChainId, Vec<Run>>,
+    past: BTreeSet<EntryId>,
+}
+
+impl Headers {
+    fn add(&mut self, chain: ChainId, fork: Option<Sequence>, number: Sequence, id: EntryId) {
+        if fork.is_some_and(|fork| number >= fork) {
+            self.past.insert(id);
+        } else {
+            push(self.runs.entry(chain).or_default(), number);
+        }
+    }
+
+    fn items(self) -> VecDeque<Item> {
+        self.runs
+            .into_iter()
+            .flat_map(|(chain, runs)| {
+                joined(runs)
+                    .into_iter()
+                    .map(move |(from, to)| Item::Run(chain, from, to))
+            })
+            .chain(self.past.into_iter().map(Item::Lacks))
+            .collect()
+    }
+}
+
+/// Adds a number to runs that it mostly comes after.
+fn push(runs: &mut Vec<Run>, number: Sequence) {
+    match runs.last_mut() {
+        Some((_, end)) if end.next() == Some(number) => *end = number,
+        _ => runs.push((number, number)),
+    }
+}
+
+/// These runs in order, with none that touches another.
+fn joined(mut runs: Vec<Run>) -> Vec<Run> {
+    runs.sort_unstable();
+    let mut found: Vec<Run> = Vec::new();
+    for (from, to) in runs {
+        match found.last_mut() {
+            Some((_, end)) if *end >= from || end.next() == Some(from) => *end = to.max(*end),
+            _ => found.push((from, to)),
+        }
+    }
+    found
+}
+
+/// The chains of these deliveries, whether or not they are taken.
+fn chains_of(entries: &[Vec<u8>]) -> BTreeSet<ChainId> {
+    entries
+        .iter()
+        .filter_map(|bytes| Unverified::decode(bytes).ok())
+        .map(|unverified| unverified.header().chain())
+        .collect()
+}
+
+fn given_key(root: &Root, chain: ChainId) -> Vec<u8> {
+    let mut key = note_key(root, GIVEN, None);
+    key.extend(chain.to_string().into_bytes());
+    key
+}
+
+fn label_key(root: &Root, bytes: &[u8]) -> Vec<u8> {
+    let mut key = note_key(root, LABELS, None);
+    key.extend(note_name(bytes));
+    key
+}
+
+fn label_note(root: &Root, labels: &[(Option<Placing>, Spots)]) -> Option<myko_journal::Note> {
+    (!labels.is_empty()).then(|| {
+        let bytes = encode_labels(labels);
+        (label_key(root, &bytes), Some(bytes))
+    })
 }

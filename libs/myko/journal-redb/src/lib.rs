@@ -671,11 +671,6 @@ impl Journal for RedbJournal {
         self.writing(|| self.commit_unguarded(&batch, true))
     }
 
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        let batch: Vec<_> = batch.into_iter().map(Record::withhold).collect();
-        self.writing(|| self.commit_unguarded(&batch, false))
-    }
-
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
         self.writing(|| self.note_unguarded(&notes))
     }

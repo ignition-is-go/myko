@@ -1059,28 +1059,6 @@ impl Engine {
         self.judged.insert(id, judged);
     }
 
-    /// Drops the content of a change and keeps its header. No other entry is
-    /// judged by what a change says, so nothing that was permitted for its
-    /// sake stays behind.
-    pub(crate) fn shed(&mut self, id: &EntryId) -> Moves {
-        let Some(kept) = self.facts.kept.get(id) else {
-            return Vec::new();
-        };
-        let header = Kept {
-            body: Body::Withheld,
-            ..kept.clone()
-        };
-        self.facts.permitted.remove(id);
-        if self.facts.linked.contains(id) {
-            self.facts
-                .withheld
-                .entry(header.chain)
-                .or_default()
-                .insert((header.number, *id));
-        }
-        self.arrive(header)
-    }
-
     /// The root's permitted founding, and the founding of its owner.
     pub(crate) fn foundings(&self, root: &Root) -> Vec<EntryId> {
         let owner = self.owner(root).map(|owner| Root::Principal(owner.id));
@@ -1130,11 +1108,11 @@ impl Engine {
     }
 
     /// The entries held as headers alone in `chain` past `after`, by number.
-    pub(crate) fn withheld(
-        &self,
+    pub(crate) fn withheld<'a>(
+        &'a self,
         chain: &ChainId,
         after: Option<Sequence>,
-    ) -> impl Iterator<Item = (Sequence, EntryId)> + '_ {
+    ) -> impl Iterator<Item = (Sequence, EntryId)> + use<'a> {
         // NOTE(ts): every id with the number after the last one comes after
         // this, since no id is less than the least.
         let from = after.map_or(Some(Sequence::FIRST), Sequence::next);

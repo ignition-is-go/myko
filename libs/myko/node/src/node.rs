@@ -221,7 +221,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             failure: None,
         };
         node.reindex(&records);
-        node.finish_narrowing()?;
+        node.read_labels();
         Ok(node)
     }
 
@@ -1484,6 +1484,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     if kept.is_change_of(&levels) {
                         releveled.insert(root);
                     }
+                    // NOTE(ts): whatever its standing is. That can change,
+                    // and what the entry says does not.
+                    if let Some(placing) = self.placing(kept) {
+                        self.follow(root, &placing);
+                    }
                 }
             }
         }
@@ -1522,13 +1527,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): an entity whose every change was taken back is contained
         // in nothing, as on a node that never accepted one.
         self.state.current(root, &entity.ty, &subject, "", at)?;
-        let value = |field: &str| {
+        let value = read.field().and_then(|field| {
             self.state
                 .current(root, &entity.ty, &subject, field, at)?
                 .into_iter()
                 .filter_map(|alternate| alternate.value)
                 .min()
-        };
-        read(&entity.id, &value).map(|container| container.plain())
+        });
+        read.of(&entity.id, value.as_deref())
     }
 }
