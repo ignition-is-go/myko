@@ -28,7 +28,7 @@ use std::{
 
 use myko_entry::{Delivery, Sequence};
 use myko_journal::{Journal, Record, Shelf};
-use myko_journal_redb::{CACHE_ENV, Options, RedbJournal};
+use myko_journal_redb::{CACHE_ENV, OpenError, Options, RedbJournal};
 
 const FILE: &str = "MYKO_JOURNAL_MEMORY_FILE";
 const ENTRIES: &str = "MYKO_JOURNAL_OPEN_ENTRIES";
@@ -186,6 +186,76 @@ fn child_opens_and_reads() {
     );
 }
 
+#[test]
+#[ignore = "run by the tests here as a child process"]
+fn child_is_refused_the_layout() {
+    let Some(path) = file() else { return };
+    let refused = RedbJournal::open(&path, Options::default());
+    assert!(
+        matches!(refused, Err(OpenError::UnknownLayout { found: 9 })),
+        "{refused:?}"
+    );
+}
+
+#[test]
+#[ignore = "run by the tests here as a child process"]
+fn child_opens_with_its_own_cache_size() {
+    let Some(path) = file() else { return };
+    let set = std::env::var(CACHE_ENV);
+    assert_eq!(set.as_deref(), Ok("not a number"));
+    let refused = RedbJournal::open(&path, Options::default());
+    assert!(
+        matches!(refused, Err(OpenError::BadCacheSetting)),
+        "{refused:?}"
+    );
+    let options = Options {
+        cache_size: Some(1 << 20),
+    };
+    RedbJournal::open(&path, options).unwrap_or_else(|error| panic!("{error}"));
+}
+
+/// The environment is read only when the caller sets no cache size.
+#[test]
+fn the_option_comes_before_the_environment() {
+    let dir = common::scratch();
+    let path = dir.path().join("small.redb");
+    drop(opened(&path));
+    let setting = format!("{CACHE_ENV}=not a number");
+    let status = run(
+        &["env", &setting],
+        "child_opens_with_its_own_cache_size",
+        &path,
+        None,
+    );
+    assert!(status.success(), "{status}");
+}
+
+/// With nothing set, a journal larger than the default cache is read whole in
+/// memory that redb's own default overruns.
+#[test]
+fn the_default_cache_is_bounded() {
+    let dir = common::scratch();
+    let path = dir.path().join("large.redb");
+    fill(&path, 200, Some(1 << 20), 1);
+    let limited = [
+        "sh",
+        "-c",
+        "ulimit -c 0; ulimit -d 131072; exec \"$0\" \"$@\"",
+    ];
+    let status = run(&limited, "child_opens_and_reads", &path, None);
+    assert!(status.success(), "{status}");
+    let status = run(&limited, "child_opens_and_reads", &path, Some(LARGE));
+    assert!(!status.success(), "a cache of 1 GiB fits in 128 MB");
+}
+
+fn name_layout_9(path: &Path) -> Result<(), redb::Error> {
+    let txn = redb::Database::create(path)?.begin_write()?;
+    txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))?
+        .insert("layout", 9_u32.to_be_bytes().as_slice())?;
+    txn.commit()?;
+    Ok(())
+}
+
 /// The child may allocate 64 MB, and its cache is 16 MB. The same child with
 /// redb's own default cache runs out, so the limit does count.
 #[test]
@@ -204,6 +274,12 @@ fn a_journal_larger_than_the_memory_limit_opens() {
     assert!(status.success(), "{status}");
     let status = run(&limited, "child_opens_and_reads", &path, Some(LARGE));
     assert!(!status.success(), "a cache of 1 GiB fits in 64 MB");
+    // The check at open reads every page too, but takes a small cache of its
+    // own whatever the journal is given. A layout this build does not know is
+    // refused once the check is done, so nothing else reads the file here.
+    name_layout_9(&path).unwrap_or_else(|error| panic!("{error}"));
+    let status = run(&limited, "child_is_refused_the_layout", &path, Some(LARGE));
+    assert!(status.success(), "the check at open: {status}");
 }
 
 fn wanted() -> u64 {
