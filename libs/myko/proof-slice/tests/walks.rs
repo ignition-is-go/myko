@@ -1783,7 +1783,7 @@ fn the_chains_of_strangers_do_not_lengthen_an_ask() -> Outcome {
 #[test]
 fn chains_that_a_source_invents_do_not_keep_a_walk_running() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
-    let first = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
     walk_servers(&mut w, a, b)?;
     let source = w.mesh.node(a)?.key();
     let mut invented = 0_u64;
@@ -1799,7 +1799,7 @@ fn chains_that_a_source_invents_do_not_keep_a_walk_running() -> Outcome {
             heads.push(ChainHead {
                 chain: ChainId::parse(&format!("chain-blake3:{invented:064x}"))?,
                 number: Sequence::LAST,
-                entry: first.header().id(),
+                entry: EntryId::parse(&format!("entry-blake3:{invented:064x}"))?,
             });
         }
         let reply = match Ask::decode(&ask)? {
@@ -1933,5 +1933,145 @@ fn a_build_that_reads_no_container_is_never_sure_of_what_one_contains() -> Outco
     walk(&mut w, a, blind)?;
     assert_eq!(gaps(&w, blind, &one("a"))?, []);
     assert_eq!(gaps(&w, blind, &part)?, [Gap::Moving(at("a"))]);
+    Ok(())
+}
+
+/// What is known of a part holds for each part inside it, with no new walk.
+#[test]
+fn what_is_known_of_a_part_stays_known_when_the_parts_change() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let secret = grant_to(&w, asker, Access::Read, Scope::Root)?;
+    w.mesh.node_mut(b)?.state(w.project, secret)?;
+    walk_servers(&mut w, b, a)?;
+    w.mesh.write(a, w.project, "b", "title", b"one")?;
+    want(&mut w, asker, &[one("a")])?;
+    walk(&mut w, a, asker)?;
+    assert_eq!(gaps(&w, asker, &one("a"))?, []);
+    // Wider: the part inside is as sure as it was.
+    want(&mut w, asker, &[notes()])?;
+    assert_eq!(gaps(&w, asker, &one("a"))?, []);
+    assert!(!gaps(&w, asker, &notes())?.is_empty());
+    walk(&mut w, a, asker)?;
+    assert_eq!(gaps(&w, asker, &notes())?, []);
+    // Narrower: what was outside the wide part is outside the narrow one.
+    want(&mut w, asker, &[one("b")])?;
+    assert_eq!(gaps(&w, asker, &one("b"))?, []);
+    Ok(())
+}
+
+/// Anyone can sign as many entries as they like. A source that hands them on
+/// one by one, and always says that there is more, is left.
+#[test]
+fn a_source_that_hands_on_strangers_without_end_is_left() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let liar = guest(&mut w, b, "liar", &["a"])?;
+    let mut strays = Vec::new();
+    for number in 0..40 {
+        let stranger = w.mesh.start(&format!("stranger {number}"))?;
+        let change = w
+            .mesh
+            .change(stranger, w.owner, relaxed("a", "title", b"mine")?)?;
+        let stray =
+            w.mesh
+                .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
+        strays.push(Delivery::Full(stray).encode());
+    }
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source);
+    let mut asks = 0_usize;
+    for stray in strays {
+        if node.ask(&mut walk, ROOM).is_none() {
+            break;
+        }
+        asks = asks.saturating_add(1);
+        let reply = Reply::Entries {
+            entries: vec![stray],
+            walked: Vec::new(),
+            heads: Vec::new(),
+            more: true,
+        };
+        node.take_reply(&mut walk, &reply.encode())?;
+    }
+    assert_eq!(walk.end(), Some(End::BrokenOff));
+    assert!(asks < 10, "{asks} replies were taken");
+    Ok(())
+}
+
+/// A source that has more, and whose entries this node does not take, does
+/// not count as walked. The node cannot tell what it left out.
+#[test]
+fn a_walk_that_passed_over_a_chain_makes_no_part_sure() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    w.mesh.write(a, w.project, "a", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    let owner = w.owner;
+    let (other, _) = w.mesh.node_mut(a)?.found_thing(owner, note())?;
+    let elsewhere = w.mesh.write(a, Root::Thing(other), "a", "title", b"one")?;
+    want(&mut w, asker, &[one("a")])?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(asker)?.walk(w.project, source);
+    let foreign = Delivery::Full(elsewhere).encode();
+    let passed = |_: &Ask, reply: &mut Reply| {
+        *reply = Reply::Entries {
+            entries: vec![foreign],
+            walked: vec![0, 1],
+            heads: Vec::new(),
+            more: true,
+        };
+    };
+    w.mesh
+        .step_changed(&mut walk, a, asker, ROOM, |_| (), passed)?;
+    while w
+        .mesh
+        .step_changed(
+            &mut walk,
+            a,
+            asker,
+            ROOM,
+            |_| (),
+            |ask, reply| {
+                if let (Ask::Entries { .. }, Reply::Entries { walked, .. }) = (ask, reply) {
+                    *walked = vec![0, 1];
+                }
+            },
+        )?
+        .is_some()
+    {}
+    assert_eq!(walk.end(), Some(End::BrokenOff));
+    assert!(gaps(&w, asker, &one("a"))?.contains(&Gap::NeverWalked));
+    Ok(())
+}
+
+/// With more chains than an ask has room for, the asks go through them a few
+/// at a time, and each is about as long as the room.
+#[test]
+fn an_ask_lists_as_many_chains_as_there_is_room_for() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    for number in 0..12 {
+        let writer = w.mesh.start(&format!("writer {number}"))?;
+        w.join(writer)?;
+        let grant = w.mesh.grant(a, w.project, writer, "a")?;
+        let draft = relaxed("a", "title", b"one")?;
+        let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+        w.mesh.deliver(a, &entry)?;
+    }
+    walk_servers(&mut w, a, b)?;
+    let last = w.mesh.write(a, w.project, "a", "title", b"two")?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(b)?.walk(w.project, source);
+    let mut lengths = Vec::new();
+    while w
+        .mesh
+        .step(&mut walk, a, b, 700, |ask| lengths.push(ask.encode().len()))?
+        .is_some()
+    {}
+    assert!(lengths.len() >= 4, "{lengths:?}");
+    assert!(lengths.iter().all(|length| *length < 1_400), "{lengths:?}");
+    assert_eq!(whole(&w, b, &last)?, Some(true));
+    assert_eq!(gaps(&w, b, &Part::All)?, []);
     Ok(())
 }

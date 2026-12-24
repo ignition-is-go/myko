@@ -213,7 +213,6 @@ top(chain)           the highest number stored
 chains()
 forks()              every place that holds more than one entry
 set_aside()          every record that is not on the accepted shelf
-shed(batch)          drop the content of these entries, and keep their headers
 note(notes)          keep, replace or remove small values by key, all or none
 notes()              every note, ordered by key
 ```
@@ -360,7 +359,10 @@ walk(root, source)         start a walk from the node with that key
 ask(walk, space)           the next ask, or nothing when the walk is done
 serve(asker, ask, space)   the source's reply, of about that many bytes
 take_reply(walk, reply)    take what it brought
-gaps(root, part)           what this node knows it lacks
+gaps(root, part)           what this node knows it lacks of one part
+missing(root)              the same for each part that it wants
+newest(root)               one hash of its newest entries and of what it wants
+stop_copying(root)         take nothing more, and keep what is held
 ```
 
 A part is everything, the open evidence, a scope as a grant has it, or an entity with all it contains. A server, a phone and a browser differ in their parts and in nothing else.
@@ -375,11 +377,36 @@ The founding of a principal comes in without a call to `want` in three cases: a 
 
 **What an outsider learns.** One reply, `Nothing`, answers for a root that does not exist, that the source does not hold or may not serve, that the asker may not read, and for an ask that is malformed. A reader of a part learns from headers how many entries each chain has and when a key started again. It learns no subject, type or reader. A part it was not granted is left out of the reply in the same way as one that does not exist.
 
-**How a node knows that its copy is complete.** For each part and each chain it keeps the number up to which a source gave everything of the part, and the ids past that number that a source said are outside. A header that neither explains may hide a change, and is a gap. So is an entry that a receipt names and the node lacks, one it cannot judge, and an entity that moved in and whose history is still to come. No number explains an entry past a fork, so the node names such an entry to the source and is told whether it is outside. An answer with no gap is complete as of the last source walked. Only a node on the owner's list is believed about what a header hides. Entries from anyone carry their own proof.
+**How a node knows that its copy is complete.** Each answer is as of the entries the node holds. A header that it holds without its content may hide a change. So the node keeps two facts of each such header: that it is outside a part, or which entity it changes and where it places it. Both are about one signed entry and stay true whatever happens later. A header that neither explains is a gap. So is an entry that a receipt names and the node lacks, and one it cannot judge. No number explains an entry past a fork, so there each fact names the entry by its id. Only a node on the owner's list is believed about what a header hides. Entries from anyone carry their own proof. An answer with no gap holds all that comes before any entry the node knows of. What no source it walked had seen, it cannot name.
+
+**No source is taken to be current.** An earlier version of Walks took a node of the owner to have seen everything. A review showed two faults of that. A source that lacked one entry gave nothing of a part, and a source that was behind had an asker drop what was newer. The premise stood in eight places, and each is gone:
+
+- A source gave an entity's members only when its own copy was whole.
+- A source said up to which number it had given a part whole.
+- A source said that its members were different, and the asker took its list.
+- The asker noted such a number, and a list of members with a version that only went forward.
+- The asker noted as outside what the source did not name.
+- The asker dropped what had moved out by the source's list.
+- A narrowing dropped content because the source was known to have had it.
+- An asker's own newer move was a gap until a source agreed with it.
+
+Now a source answers from the entries it holds, entry by entry. It does not say how far it is, and the asker does not need to know. For each chain that a statement by number is about, the source names its own entry at the last number, at about 200 bytes. The asker takes the statement only up to an entry that both hold, or that a receipt names. Below a fork a chain is one line, so both then speak of the same entries.
+
+**An entity that moves.** Five rules hold in whatever order the moves are seen.
+
+1. A node that wants what an entity contains follows every entity that any entry it knows of ever placed in it, at any depth.
+2. It fetches the whole history of each and goes on fetching after it moved out.
+3. It decides what is contained now from its own entries, and takes no source's opinion.
+4. A source says of each other entry which entity it changes and where it places it, and that stays true whatever the source has not seen.
+5. The answer is complete when every header is explained and every followed entity's history is held.
+
+What moved out goes on costing its changes. A build that does not know what places an entity in another cannot answer what one contains, and always has a gap there.
+
+**How a walk ends.** From a source that holds something the asker lacks and may read, each walk brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over. `Through` is that the source was asked for all that is lacking, and `Node::missing` names what it did not give. `Refused` is that the source answers nothing of the root. `BrokenOff` is that it brought too little for what it was asked, or gave entries the node does not take. A walk goes over each header once, and over the headers again only when a new receipt or signer came to light. A page that says there is more and brings nothing of a chain that counts uses up a credit. There are as many credits as chains and one more, and each page that brings such an entry gives one back. So a source that lies cannot keep a walk running with what anyone can sign. It cannot make an answer complete either, since only a node of the owner is believed.
 
 **A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
 
-**A part that changes.** A wider part fetches the content of headers the node has already. A narrower one first notes what it does, then drops content and keeps every header. A stop in between is finished at the next start. A node keeps the content of an entry that no node of the owner is known to have. Containment is read from the state. When an entity moves, the source says that the members differ, the asker lists them again, fetches the history of what moved in and drops what moved out.
+**A part that changes.** A wider part fetches the content of headers the node has already. A narrower one asks for less from then on and drops nothing, since no node can tell yet how many others keep a copy. `Node::stop_copying` ends the copying of a root, forgets what was noted of it and keeps every entry. To drop content needs a role that says who keeps it, and unit 8, Trimming, brings that.
 
 **A sweep** removes what a removed entity contained, at any depth. It runs only on a node of the owner, and only where the node has no gap for the container and for the entity in it.
 
@@ -387,7 +414,7 @@ The founding of a principal comes in without a call to `want` in three cases: a 
 
 A quarantine limit goes with one rule. An entry that a walk brings from a node on the owner's list needs no room. Such a source gives only chains that something named there, and the asker may not be shown what names them. Without the rule a node with a narrow part refuses the headers of such a chain, cannot check what follows them, and is never complete. In a scratch copy that kept nothing of a signer that nothing names, 8,000 histories passed with the rule. With a note of each refused entry in its place, 17 of 4,000 failed (measured). An entry refused outside a walk leaves no trace, and the next walk brings it from the first of its chain on, since an ask lists what the node holds.
 
-A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more.
+A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `Node::newest` is what two nodes compare to learn whether a new walk can bring newer entries. The first ask of a walk does not serve for that, since it is of as many chains as fit in the room.
 
 #### What a walk costs
 
@@ -401,6 +428,16 @@ Counted at 100 and at 1,000 entries held besides, with the same counts at both (
 | One subject more in the parts | 1 | 1 | 1 | 0 |
 | An entity with two entries moves in | 3 | 3 | 3 | 0 |
 | It moves out | 3 | 1 | 1 | 2 |
+
+One asker that lacked 1,000,000 entries of one chain, over 1,000 notes, in replies of 1 MiB (measured once, both nodes in one process on journals in memory, `MYKO_BEHIND=1000000` with `tests/walk_behind.rs`). The source took 5.1 GiB to hold them.
+
+| What it wants | Replies | Bytes asked | Bytes given | Time | Of that at the source | Memory of the asker at the end |
+| --- | --- | --- | --- | --- | --- | --- |
+| Everything | 821 | 252 kB | 868 MB | 72 s | 3.8 s | 5.1 GiB |
+| One note | 446 | 176 kB | 474 MB | 73 s | 8.4 s | 2.9 GiB |
+| What one note contains, 101 notes | 656 | 4.5 MB | 538 MB | 82 s | 7.8 s | 3.2 GiB |
+
+Both sides grow in line with the entries from 30,000 on (measured at 30,000, 100,000 and 1,000,000). An asker of one note holds a header of every entry in the chain, and those are most of its memory.
 
 An ask that claims to have nothing, or a number no chain has, costs the source one reply of the space given. Finding what to give also takes steps in memory. They are bounded by what the asker may read and asks for again.
 
@@ -460,8 +497,13 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A node key statement is accepted only from the key it states.** A later key for the same node id answers `Unjudged(Missing::KeyReplacement)`, and so does the removal of a node key.
 - **A grant has no role as holder.** The roadmap's Grant row says "This principal may read or write this thing and what it contains". The scope of one subject comes from the case bodies, not from that row.
 - **A grant covers one subject and not what it contains.** The roadmap says "Access follows edges" and that a grant on a project covers what the project contains. The scopes built here are a root, a type and a subject. A walk of what an entity contains needs the right to every entity of the root. A scope that follows containment has to say who may move something into it.
-- **Two nodes that each vouch for the other can both let go.** A node drops content once a node of the owner is known to have had it. Two partial copies can each learn that from the other and both narrow, and then nobody holds it. A rule for how many copies stay is not built. One entry written on one of two nodes, copied by the other, was held whole by neither after both narrowed (measured).
-- **A walk lists the newest entry of every chain.** An ask grows with the number of chains under the root, and with the members a batch names. It does not grow with entries.
+- **Nothing drops content.** A node that narrows or stops copying keeps all it held. Dropping comes with roles that say who keeps a copy.
+- **A walk lists the newest entry of every chain that counts.** That is about 170 bytes a chain. An ask is of as many chains as fit in the room and the next one goes on after them. It does not grow with entries. A chain whose signer nothing names is not listed.
+- **A walk that is always cut before its last window never reaches the later chains.** A transport that gives each walk fewer replies than there are windows has to know that.
+- **A node of the owner is trusted about two things.** They are what a header hides, and which chains count. One that gives the header of a stranger's entry leaves a gap that no honest source explains.
+- **An authorized writer can keep a walk running.** It can sign new valid entries as fast as it is asked, and each is one that the asker wants.
+- **An offer that nobody took up stays with the node that heard it.** No walk tells another node of the borrower about the lender's chain before the offer is accepted, save when a node of the owner gives it.
+- **Builds that disagree on what places an entity give different answers.** A label is taken from a build that knows the type, and nothing compares the two readings.
 - **A copy of a part serves no guest whose grant it was not shown.** Grants are given to their holder and to who copies everything. Any other node holds them as headers, so it answers that guest with nothing.
 - **A write that names a grant the node does not hold waits in quarantine.** It is never shown. A write for a principal that names no grant is refused.
 
