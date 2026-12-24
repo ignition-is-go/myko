@@ -1133,7 +1133,29 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
         "migration-blake3:d2e85ba8770a0d037e4eb25be96caee5cdca37998c339241f0b368324c4a900d"
     );
     assert_eq!(MigrationId::parse(&id.to_string())?, id);
-    assert_eq!(Some(id.group().0.as_slice()), id.0.as_bytes().get(..16));
+    let source = |name: &str| EntryId(digest(name));
+    let made_from = |field: &str, sources: &[&str]| {
+        FieldEdits::new(vec![FieldEdit {
+            field: field.into(),
+            value: Some(Payload::new(b"any".as_slice())),
+            seen: Seen::new(sources.iter().map(|name| source(name)).collect()),
+        }])
+        .ok_or("one field")
+    };
+    let one = id.group(&made_from("title", &["first"])?);
+    assert_eq!(
+        crate::bytes::hex(&one.0),
+        "d88c20cb034a853b167ca8a0695115a8"
+    );
+    let later = MigrationId::of(&root, "package-one", 3);
+    for other in [
+        later.group(&made_from("title", &["first"])?),
+        id.group(&made_from("title", &["second"])?),
+        id.group(&made_from("title", &["first", "second"])?),
+        id.group(&made_from("body", &["first"])?),
+    ] {
+        assert_ne!(other, one);
+    }
     for other in [
         MigrationId::of(&root, "package-one", 3),
         MigrationId::of(&root, "package-two", 2),

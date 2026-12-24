@@ -5,7 +5,7 @@ use myko_entry::{
     Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Keypair, Lifetime, Link,
     ListVersion, Member, Millis, NodeList, Opens, Payload, Place, PrincipalId, RecordVersion,
     Roles, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer as _, Signs, Subject, ThingId,
-    TypeName, Unsigned, WallTime,
+    TypeName, Unsigned, WallTime, is_majority,
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
 use myko_node::{
@@ -56,6 +56,12 @@ impl Entropy for Seeded {
 /// A control type, unrelated to any field name, that every node is built to
 /// read except one started with [`Mesh::start_reading`].
 const LATER_CONTROL: &str = "retention-policy@1";
+
+/// What the programs of the cases state that they read, for the nodes that
+/// hand values out as bytes: each package, up to this major.
+const STATED: [(&str, u32); 2] = [(NOTES, 9), ("proof-slice-lamps", 9)];
+
+const NOTES: &str = "proof-slice-notes";
 
 struct Seat {
     seed: [u8; 32],
@@ -118,9 +124,14 @@ impl Mesh {
 
     /// Starts a node with an empty journal. Its key comes from its name.
     ///
-    /// It hands values out as bytes, so no level is above it.
+    /// It hands values out as bytes, so no level is above it. It states that
+    /// the case reads the majors in [`STATED`], so it may sign those.
     pub fn start(&mut self, name: &str) -> Outcome<Who> {
-        self.start_built(name, Build::opaque().controlled_by(LATER_CONTROL))
+        let build = STATED.into_iter().fold(
+            Build::opaque().controlled_by(LATER_CONTROL),
+            |build, (package, newest)| build.reading(package, newest),
+        );
+        self.start_built(name, build)
     }
 
     /// As `start`, for a node whose program is `build`.
@@ -545,10 +556,12 @@ impl Mesh {
         Ok(self.node(at)?.serves(&root))
     }
 
-    /// `draft` written by `by` as `record`, with the votes of every voter of
-    /// the root's owner that is a node of this mesh.
+    /// `draft` written by `by` as `record`, with the vote of every voter of
+    /// the root's owner that is a node of this mesh and does not refuse.
+    ///
+    /// Fails with a voter's reason when too few vote.
     // NOTE(ts): strict commit (unit 5) gathers votes between nodes. Until
-    // then the mesh signs for the voters, as every strict case here does.
+    // then the mesh asks each voter, and the voter's own checks answer.
     pub fn write_decided(
         &mut self,
         by: Who,
@@ -561,17 +574,25 @@ impl Mesh {
             .owner_of(&root)?
             .ok_or("the root's owner is not held")?;
         let list = node.designated(&owner)?.ok_or("the owner is not held")?;
-        let voters: Vec<Who> = self
-            .seats
-            .iter()
-            .enumerate()
-            .filter(|(_, seat)| {
-                list.member(&seat.node.id())
-                    .is_some_and(|member| member.roles.votes() && member.key == seat.node.key())
-            })
-            .map(|(at, _)| Who(at))
-            .collect();
-        draft.authority = self.decide(owner, root, &draft, record, &voters)?;
+        let mut votes = Vec::new();
+        let mut reason = None;
+        for seat in &self.seats {
+            if list
+                .member(&seat.node.id())
+                .is_some_and(|member| member.roles.votes() && member.key == seat.node.key())
+            {
+                match seat.node.vote(root, &draft, record) {
+                    Ok(vote) => votes.push(vote),
+                    Err(refused) => reason = Some(refused),
+                }
+            }
+        }
+        if let Some(refused) = reason
+            && !is_majority(votes.len(), list.voters())
+        {
+            return Err(refused.into());
+        }
+        draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, votes));
         Ok(self.node_mut(by)?.write(root, draft)?)
     }
 
@@ -600,8 +621,16 @@ impl Mesh {
 
     /// Migrates and raises every package that each designated node said it
     /// can read at a higher major. `None` when there is none.
+    ///
+    /// It counts designated nodes only, so it is for tests. A product that
+    /// did this would hold every other holder that reads less.
     pub fn raise_when_ready(&mut self, by: Who, root: Root) -> Outcome<Option<Entry>> {
-        let ready = self.node(by)?.ready(&root)?;
+        let ready: BTreeMap<_, _> = self
+            .node(by)?
+            .ready(&root)?
+            .into_iter()
+            .filter_map(|(package, ready)| Some((package, ready.to?)))
+            .collect();
         if ready.is_empty() {
             return Ok(None);
         }
@@ -681,7 +710,7 @@ pub fn head_of(entry: &Entry) -> Outcome<ChainHead> {
 /// The type every case writes, in a package no real application defines.
 #[must_use]
 pub fn note() -> TypeName {
-    TypeName::new("proof-slice-notes", "Note", 1)
+    TypeName::new(NOTES, "Note", 1)
 }
 
 /// A relaxed change that sets one field of one note.

@@ -6,16 +6,16 @@ use std::{
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, MigrationId, NodeId, NodeList, Opened, Opens, Payload, Place, Placed,
-    PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence,
-    Signer, Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
+    ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
+    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
+    Starts, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
     checks::Owner,
     env::Env,
-    level::{Build, LevelReading, LevelRefused, Levels, Migration},
+    level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
     state::{Shown, State},
     verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
@@ -261,7 +261,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
         if &*draft.ty.package != CONTROL {
-            let level = self.readable_level(&root, &draft.ty.package)?;
+            let level = self.readable_level(&root, &draft.ty.package)?.level;
             if draft.ty.major != level {
                 return Err(LevelRefused::NotAtLevel {
                     ty: draft.ty,
@@ -308,18 +308,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Draft {
             ty, subject, edit, ..
         } = &draft;
-        let level = self.state_level(&root, ty);
-        draft.edit = edit.clone().map_seen(|field, _| match (field, level) {
+        let at = self.state_level(&root, ty);
+        draft.edit = edit.clone().map_seen(|field, _| match (field, at) {
             (_, None) => Seen::default(),
-            (Some(field), Some(level)) => Seen::new(
+            (Some(field), Some(at)) => Seen::new(
                 self.state
-                    .current(root, ty, subject, field, level)
+                    .current(root, ty, subject, field, at)
                     .into_iter()
                     .flatten()
                     .map(|alternate| alternate.entry)
                     .collect(),
             ),
-            (None, Some(level)) => self.state.seen_by_removal(root, ty, subject, level),
+            (None, Some(at)) => self.state.seen_by_removal(root, ty, subject, at),
         });
         self.write(root, draft)
     }
@@ -328,35 +328,36 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// the root's level. The major in `ty` plays no part.
     #[must_use]
     pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
-        let Some(level) = self.state_level(&root, ty) else {
+        let Some(at) = self.state_level(&root, ty) else {
             return Shown::Unknown;
         };
+        let level = at.level;
         if &*ty.package != CONTROL
             && let Err(reads) = self.build.reads(&ty.package, level)
         {
             return Shown::NeedsNewer { reads, level };
         }
-        self.state.shown(root, ty, subject, field, level)
+        self.state.shown(root, ty, subject, field, at)
     }
 
     /// The level state of `ty` is read at. No level governs a control type,
     /// and each of its forms is a type of its own.
-    fn state_level(&self, root: &Root, ty: &TypeName) -> Option<u32> {
+    fn state_level(&self, root: &Root, ty: &TypeName) -> Option<At<'_>> {
         if &*ty.package == CONTROL {
-            Some(ty.major)
+            Some(At::form(ty.major))
         } else {
             self.levels.of(root, &ty.package)
         }
     }
 
     /// The root's level for `package`, when this build can write there.
-    fn readable_level(&self, root: &Root, package: &Arc<str>) -> Result<u32, LevelRefused> {
-        let level = self
+    fn readable_level(&self, root: &Root, package: &Arc<str>) -> Result<At<'_>, LevelRefused> {
+        let at = self
             .levels
             .of(root, package)
             .ok_or_else(|| LevelRefused::Unrecorded(Arc::clone(package)))?;
-        self.can_read(package, level)?;
-        Ok(level)
+        self.can_read(package, at.level)?;
+        Ok(at)
     }
 
     fn can_read(&self, package: &Arc<str>, level: u32) -> Result<(), LevelRefused> {
@@ -373,7 +374,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// defines.
     #[must_use]
     pub fn level(&self, root: &Root, package: &str) -> LevelReading {
-        let Some(level) = self.levels.of(root, package) else {
+        let Some(At { level, .. }) = self.levels.of(root, package) else {
             return LevelReading::Unrecorded;
         };
         match self.build.reads(package, level) {
@@ -419,11 +420,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn state_reads(&mut self, root: Root) -> Result<Option<Entry>, WriteError> {
-        let Some(packages) = self.build.packages() else {
-            return Ok(None);
-        };
         let id = self.identity.node;
-        let unsaid: BTreeMap<_, _> = packages
+        let unsaid: BTreeMap<_, _> = self
+            .build
+            .packages()
             .iter()
             .filter(|(package, newest)| self.said_reads(root, &id, package) != Some(**newest))
             .map(|(package, newest)| (Arc::clone(package), *newest))
@@ -449,21 +449,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn said_reads(&self, root: Root, node: &NodeId, package: &str) -> Option<u32> {
         let (ty, subject) = Control::reads(node);
         self.state
-            .current(root, &ty, &subject, package, ty.major)?
+            .current(root, &ty, &subject, package, At::form(ty.major))?
             .into_iter()
             .filter_map(|said| <[u8; 4]>::try_from(said.value?).ok())
             .map(u32::from_be_bytes)
             .min()
     }
 
-    /// The packages every designated node of `root` is ready to raise, with
-    /// the greatest major all of them read. A node that has not said what it
-    /// reads is not ready.
+    /// For each package with a level under `root`, whether it can rise and
+    /// which designated nodes are in the way. A node that has not said what
+    /// it reads is in the way.
+    ///
+    /// It counts designated nodes and no other holder.
     ///
     /// # Errors
     ///
     /// Returns an error if the journal cannot be read.
-    pub fn ready(&self, root: &Root) -> Result<BTreeMap<Arc<str>, u32>, JournalError> {
+    pub fn ready(&self, root: &Root) -> Result<BTreeMap<Arc<str>, Readiness>, JournalError> {
         let Ok(owner) = self.owner(root)? else {
             return Ok(BTreeMap::new());
         };
@@ -471,13 +473,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .levels
             .all(root)
             .into_iter()
-            .filter_map(|(package, level)| {
-                let mut least = None;
-                for member in owner.nodes.members() {
-                    let said = self.said_reads(*root, &member.node, &package)?;
-                    least = Some(least.map_or(said, |least: u32| least.min(said)));
-                }
-                least.filter(|to| *to > level).map(|to| (package, to))
+            .map(|(package, level)| {
+                let said = owner
+                    .nodes
+                    .members()
+                    .iter()
+                    .map(|member| {
+                        let reads = self.said_reads(*root, &member.node, &package);
+                        (member.node, reads)
+                    })
+                    .collect();
+                (package, Readiness::of(level, said))
             })
             .collect())
     }
@@ -487,7 +493,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// It can stop at any point and be run again, by this node or another
     /// that holds what it wrote. It then writes what is left, and answers
-    /// with the same migration. Once the level is `to` it writes nothing.
+    /// with the same migration.
+    ///
+    /// Once the level is `to`, it writes the values that arrived since in an
+    /// older shape, each in a field that has no value in the new one. One that
+    /// arrived beside a value in the new shape is left for a person to settle.
     ///
     /// # Errors
     ///
@@ -496,16 +506,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// not be written. Those before it stand.
     pub fn migrate(&mut self, root: Root, package: &str, to: u32) -> Result<Migration, WriteError> {
         let package: Arc<str> = package.into();
-        let level = self.readable_level(&root, &package)?;
+        let at = self.readable_level(&root, &package)?;
         self.can_read(&package, to)?;
         let id = MigrationId::of(&root, &package, to);
-        if to > level {
-            for draft in self.rewrites(root, &package, level, to, id.group())? {
-                self.change(root, draft, id.group())?;
+        if to >= at.level {
+            for (draft, group) in self.rewrites(root, &package, at, to)? {
+                self.change(root, draft, group)?;
             }
         }
         let mut values = Vec::new();
-        for entry in self.state.of_group(root, id.group()) {
+        for entry in self.state.of_migration(root, &package, to) {
             if let Some(record) = self.journal.entry(&entry)?
                 && let Delivery::Full(entry) = record.delivery()
             {
@@ -521,19 +531,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
         })
     }
 
-    /// The changes a migration has left to write. One change holds one value
-    /// for each field of a subject. A field with several concurrent values
-    /// takes several.
+    /// The changes a migration has left to write, each with its id. One change
+    /// holds one value for each field of a subject. A field with several
+    /// concurrent values takes several.
     fn rewrites(
         &self,
         root: Root,
         package: &Arc<str>,
-        level: u32,
+        at: At<'_>,
         to: u32,
-        group: Group,
-    ) -> Result<Vec<Draft>, LevelRefused> {
+    ) -> Result<Vec<(Draft, Group)>, LevelRefused> {
+        let id = MigrationId::of(&root, package, to);
         let mut drafts = Vec::new();
-        for (ty, subject, rewrites) in self.state.unmigrated(root, package, level, to, group) {
+        for (ty, subject, rewrites) in self.state.unmigrated(root, package, at, to) {
             let subject = self.subject_at(&root, subject, package, to);
             let mut rounds: Vec<(BTreeSet<Box<str>>, Vec<FieldEdit>)> = Vec::new();
             for rewrite in rewrites {
@@ -561,14 +571,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 rounds
                     .into_iter()
                     .filter_map(|(_, edits)| FieldEdits::new(edits))
-                    .map(|edits| Draft {
-                        ty: TypeName {
-                            major: to,
-                            ..ty.clone()
-                        },
-                        subject: subject.clone(),
-                        edit: Edit::Fields(edits),
-                        authority: Authority::Relaxed,
+                    .map(|edits| {
+                        let group = id.group(&edits);
+                        let draft = Draft {
+                            ty: TypeName {
+                                major: to,
+                                ..ty.clone()
+                            },
+                            subject: subject.clone(),
+                            edit: Edit::Fields(edits),
+                            authority: Authority::Relaxed,
+                        };
+                        (draft, group)
                     }),
             );
         }
@@ -589,7 +603,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ty.major = if &*ty.package == package {
                 to
             } else {
-                self.levels.of(root, &ty.package).unwrap_or(ty.major)
+                self.levels
+                    .of(root, &ty.package)
+                    .map_or(ty.major, |at| at.level)
             };
         }
         Subject::Edge { from, to: end }
@@ -600,20 +616,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn unpublished(&self, root: Root) -> Vec<(Arc<str>, u32)> {
         self.state
-            .written_at(root)
+            .migrations(root)
             .into_iter()
             .filter(|(package, major)| {
                 self.levels
                     .of(&root, package)
-                    .is_some_and(|level| *major > level)
-                    && self.has_begun(root, package, *major)
+                    .is_some_and(|at| *major > at.level)
             })
             .collect()
-    }
-
-    fn has_begun(&self, root: Root, package: &str, to: u32) -> bool {
-        let group = MigrationId::of(&root, package, to).group();
-        !self.state.of_group(root, group).is_empty()
     }
 
     /// The one change that raises each of these packages, and the version of
@@ -633,23 +643,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<(Draft, RecordVersion), LevelRefused> {
         let mut after = self.levels.all(&root);
         for (package, to) in raises {
-            self.can_read(package, *to)?;
-            if let Some(level) = after.insert(Arc::clone(package), *to) {
-                if *to <= level {
+            self.build.may_sign(package, *to)?;
+            after.insert(Arc::clone(package), *to);
+            if let Some(at) = self.levels.of(&root, package) {
+                if *to <= at.level {
                     return Err(LevelRefused::NotARaise {
                         package: Arc::clone(package),
-                        level,
+                        level: at.level,
                     });
                 }
-                let group = MigrationId::of(&root, package, *to).group();
-                let migrates =
-                    self.build.upgrades(package, level) || self.has_begun(root, package, *to);
-                if migrates
-                    && !self
-                        .state
-                        .unmigrated(root, package, level, *to, group)
-                        .is_empty()
-                {
+                let migrates = self.build.upgrades(package, at.level)
+                    || !self.state.of_migration(root, package, *to).is_empty();
+                if migrates && !self.state.unmigrated(root, package, at, *to).is_empty() {
                     return Err(LevelRefused::Unmigrated {
                         package: Arc::clone(package),
                         to: *to,
@@ -673,6 +678,40 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
             self.levels.next_record(&root),
         ))
+    }
+
+    /// This node's vote for `draft` as `record` of its subject. It counts when
+    /// the node is a voter of the root's owner.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a level that this build does not read, or does not state that
+    /// it reads. A receiver cannot check what a voter's build reads, so this
+    /// is the only place that can.
+    pub fn vote(
+        &self,
+        root: Root,
+        draft: &Draft,
+        record: RecordVersion,
+    ) -> Result<Vote, WriteError> {
+        let owner = self.owner_or_refuse(&root)?;
+        if draft.ty == Control::levels().0 {
+            let majors = Majors::read(&draft.edit).map_err(|_| LevelRefused::NothingToRaise)?;
+            for (package, major) in majors.get() {
+                self.build.may_sign(package, *major)?;
+            }
+        }
+        Ok(draft
+            .edit
+            .ballot(
+                owner.id,
+                root,
+                &draft.ty,
+                &draft.subject,
+                record,
+                ListVersion::FIRST,
+            )
+            .vote(self.identity.node, &self.identity.key))
     }
 
     /// Signs a receipt for every chain head this node holds under `root`.
@@ -931,40 +970,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         if let Some((key, root)) = self.opening(&record.header().chain())? {
             self.state.index(root, record);
-            self.index_level(&key, root, record)?;
-        }
-        Ok(())
-    }
-
-    /// Takes in what `record` says of the root's levels.
-    ///
-    /// A decision counts once it leaves quarantine, and still counts when its
-    /// carrier's key forks later. The voters made it, not the carrier. So a
-    /// level never goes down.
-    fn index_level(
-        &mut self,
-        key: &PublicKey,
-        root: Root,
-        record: &Record,
-    ) -> Result<(), JournalError> {
-        let (true, Delivery::Full(entry)) = (record.shelf != Shelf::Quarantined, record.delivery())
-        else {
-            return Ok(());
-        };
-        let Ok(Opened::Content(content)) = entry.open() else {
-            return Ok(());
-        };
-        match &content {
-            Content::FoundThing(founding) => self.levels.found(root, &founding.ty),
-            Content::Change(change) => {
-                if let (Authority::Strict(decision), Ok(Some(control))) =
-                    (&change.authority, Control::of(change))
-                    && self.judge_content(&content, key, &root)? == Verdict::Accepted
-                {
-                    self.levels.decide(root, &control, decision.record);
-                }
-            }
-            _ => {}
+            self.levels
+                .index(root, &key, record, |owner, content, key, root| {
+                    Self::judge_for(owner, content, key, root) == Verdict::Accepted
+                });
         }
         Ok(())
     }

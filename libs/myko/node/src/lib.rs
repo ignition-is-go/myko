@@ -15,7 +15,7 @@ mod state;
 mod verdict;
 
 pub use env::{Clock, Entropy, Env};
-pub use level::{Build, LevelReading, LevelRefused, Migration, Upgrade};
+pub use level::{Build, LevelReading, LevelRefused, Migration, Readiness, Upgrade};
 pub use node::{Draft, Identity, Node, WriteError};
 pub use state::{Alternate, Shown};
 pub use verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict};

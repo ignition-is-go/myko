@@ -27,7 +27,8 @@
 //! above the level is kept and takes no part: it shows no value and replaces
 //! nothing. So a migration's values become current at one moment, when the
 //! level rises, and nothing is written then. A change in an older shape
-//! replaces nothing in a newer one.
+//! replaces nothing in a newer one. What a migration wrote for a major that
+//! was never the level takes no part at any level above it.
 //!
 //! The index lives in the node and is rebuilt from the journal at open. Each
 //! read looks at one field's writes and the subject's removals, never at a
@@ -39,12 +40,12 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Group, Height, Opened, Root, Seen,
-    Sequence, Subject, TypeName,
+    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, Root, Seen, Sequence,
+    Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 
-use crate::level::Rewrite;
+use crate::level::{At, Rewrite};
 
 /// What a node shows for one field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,23 +145,29 @@ struct Write {
     value: Option<Vec<u8>>,
     height: Height,
     major: u32,
+    /// Whether a migration wrote it.
+    migrated: bool,
 }
+
+/// One naming of an entry: where, by whom, at which major, and whether a
+/// migration did it.
+type Naming = (Scope, EntryId, u32, bool);
 
 #[derive(Debug, Default, Clone)]
 struct SubjectState {
     fields: BTreeMap<Box<str>, BTreeMap<EntryId, Write>>,
     removals: BTreeMap<EntryId, Write>,
-    /// For each named entry, where it was named, by whom, and at which major.
-    named: BTreeMap<EntryId, BTreeSet<(Scope, EntryId, u32)>>,
+    named: BTreeMap<EntryId, BTreeSet<Naming>>,
 }
 
 impl SubjectState {
-    /// Whether a change at or below `level` replaces `entry`, written at
+    /// Whether a change that takes part at `at` replaces `entry`, written at
     /// `major`, in `field`. `None` asks for one that does in every field.
-    fn replaced(&self, entry: &EntryId, major: u32, field: Option<&str>, level: u32) -> bool {
+    fn replaced(&self, entry: &EntryId, major: u32, field: Option<&str>, at: At<'_>) -> bool {
         self.named.get(entry).is_some_and(|names| {
-            names.iter().any(|(scope, _, by)| {
-                (major..=level).contains(by)
+            names.iter().any(|(scope, _, by, migrated)| {
+                *by >= major
+                    && at.takes(*by, *migrated)
                     && match scope {
                         Scope::Subject => true,
                         Scope::Field(named) => field.is_some_and(|field| &**named == field),
@@ -169,18 +176,18 @@ impl SubjectState {
         })
     }
 
-    /// Whether any change of the subject is at or below `level`.
-    fn is_known_at(&self, level: u32) -> bool {
+    /// Whether any change of the subject takes part at `at`.
+    fn is_known_at(&self, at: At<'_>) -> bool {
         self.fields
             .values()
             .flat_map(BTreeMap::values)
             .chain(self.removals.values())
-            .any(|write| write.major <= level)
+            .any(|write| at.takes(write.major, write.migrated))
     }
 
-    /// Every write and removal at or below `level` that none at or below it
+    /// Every write and removal that takes part at `at` and that no other one
     /// replaces in `field`, in a collision's order.
-    fn current(&self, field: &str, level: u32) -> Vec<Alternate> {
+    fn current(&self, field: &str, at: At<'_>) -> Vec<Alternate> {
         let mut current: Vec<_> = self
             .fields
             .get(field)
@@ -188,7 +195,8 @@ impl SubjectState {
             .flatten()
             .chain(&self.removals)
             .filter(|(id, write)| {
-                write.major <= level && !self.replaced(id, write.major, Some(field), level)
+                at.takes(write.major, write.migrated)
+                    && !self.replaced(id, write.major, Some(field), at)
             })
             .map(|(id, write)| Alternate {
                 value: write.value.clone(),
@@ -215,8 +223,18 @@ struct Contribution {
     removal: bool,
     names: Vec<(EntryId, Scope)>,
     major: u32,
-    group: Group,
+    migrated: bool,
     at: (ChainId, Sequence),
+}
+
+impl Contribution {
+    /// The entries it names in `field`.
+    fn names_in<'a>(&'a self, field: &'a str) -> impl Iterator<Item = EntryId> + 'a {
+        self.names
+            .iter()
+            .filter(move |(_, scope)| matches!(scope, Scope::Field(named) if &**named == field))
+            .map(|(named, _)| *named)
+    }
 }
 
 /// The merged state of every subject a node holds accepted changes of.
@@ -243,6 +261,7 @@ impl State {
         };
         let key = SubjectKey::new(root, &change.ty, &change.subject);
         let major = change.ty.major;
+        let migrated = change.migration(&root).is_some();
         let state = self.subjects.entry(key.clone()).or_default();
         let mut contribution = Contribution {
             key,
@@ -250,7 +269,7 @@ impl State {
             removal: false,
             names: Vec::new(),
             major,
-            group: change.group,
+            migrated,
             at: (record.header().chain(), record.number()),
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
@@ -259,7 +278,7 @@ impl State {
                     .named
                     .entry(*named)
                     .or_default()
-                    .insert((scope.clone(), id, major));
+                    .insert((scope.clone(), id, major, migrated));
                 contribution.names.push((*named, scope.clone()));
             }
         };
@@ -273,6 +292,7 @@ impl State {
                             value: edit.value.as_ref().map(|value| value.as_bytes().to_vec()),
                             height: edit.seen.height(),
                             major,
+                            migrated,
                         },
                     );
                     name(&edit.seen, Scope::Field(field.clone()), state);
@@ -286,6 +306,7 @@ impl State {
                         value: None,
                         height: seen.height(),
                         major,
+                        migrated,
                     },
                 );
                 name(seen, Scope::Subject, state);
@@ -315,7 +336,7 @@ impl State {
         }
         for (named, scope) in contribution.names {
             if let Some(names) = state.named.get_mut(&named) {
-                names.remove(&(scope, *id, contribution.major));
+                names.remove(&(scope, *id, contribution.major, contribution.migrated));
                 if names.is_empty() {
                     state.named.remove(&named);
                 }
@@ -352,20 +373,20 @@ impl State {
         }))
     }
 
-    /// The current entries of one field at `level`, in a collision's order.
-    /// `None` when no change of the subject is at or below it.
+    /// The current entries of one field at `at`, in a collision's order.
+    /// `None` when no change of the subject takes part there.
     pub fn current(
         &self,
         root: Root,
         ty: &TypeName,
         subject: &Subject,
         field: &str,
-        level: u32,
+        at: At<'_>,
     ) -> Option<Vec<Alternate>> {
         self.subjects
             .get(&SubjectKey::new(root, ty, subject))
-            .filter(|state| state.is_known_at(level))
-            .map(|state| state.current(field, level))
+            .filter(|state| state.is_known_at(at))
+            .map(|state| state.current(field, at))
     }
 
     /// What a removal of the subject names: every entry current in any
@@ -375,7 +396,7 @@ impl State {
         root: Root,
         ty: &TypeName,
         subject: &Subject,
-        level: u32,
+        at: At<'_>,
     ) -> Seen {
         let Some(state) = self.subjects.get(&SubjectKey::new(root, ty, subject)) else {
             return Seen::default();
@@ -384,7 +405,7 @@ impl State {
         for field in state.fields.keys() {
             seen.extend(
                 state
-                    .current(field, level)
+                    .current(field, at)
                     .into_iter()
                     .map(|alternate| alternate.entry),
             );
@@ -396,7 +417,8 @@ impl State {
                 .removals
                 .iter()
                 .filter(|(id, removal)| {
-                    removal.major <= level && !state.replaced(id, removal.major, None, level)
+                    at.takes(removal.major, removal.migrated)
+                        && !state.replaced(id, removal.major, None, at)
                 })
                 .map(|(id, _)| *id),
         );
@@ -409,9 +431,9 @@ impl State {
         ty: &TypeName,
         subject: &Subject,
         field: &str,
-        level: u32,
+        at: At<'_>,
     ) -> Shown {
-        let Some(current) = self.current(root, ty, subject, field, level) else {
+        let Some(current) = self.current(root, ty, subject, field, at) else {
             return Shown::Unknown;
         };
         let mut alternates: Vec<Alternate> = Vec::new();
@@ -435,7 +457,7 @@ impl State {
                 major,
                 ..
             }) => {
-                if major < level {
+                if major < at.level {
                     Shown::Older { value, major }
                 } else {
                     Shown::Value(value)
@@ -458,40 +480,48 @@ impl State {
             .flat_map(|state| state.fields.keys().map(|field| &**field))
     }
 
-    /// The entries of one group under `root`, by chain and number.
-    pub fn of_group(&self, root: Root, group: Group) -> Vec<EntryId> {
+    /// What the migration of `package` under `root` to `major` wrote, by chain
+    /// and number.
+    pub fn of_migration(&self, root: Root, package: &str, major: u32) -> Vec<EntryId> {
         let mut entries: Vec<_> = self
             .by_entry
             .iter()
-            .filter(|(_, by)| by.key.root == root && by.group == group)
+            .filter(|(_, by)| {
+                by.migrated
+                    && by.key.root == root
+                    && &*by.key.ty.package == package
+                    && by.major == major
+            })
             .map(|(id, by)| (by.at, *id))
             .collect();
         entries.sort_unstable();
         entries.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// Every package and major under `root` that changes were written at.
-    pub fn written_at(&self, root: Root) -> BTreeSet<(std::sync::Arc<str>, u32)> {
+    /// Every package and major under `root` that a migration wrote values at.
+    pub fn migrations(&self, root: Root) -> BTreeSet<(std::sync::Arc<str>, u32)> {
         self.by_entry
             .values()
-            .filter(|by| by.key.root == root)
+            .filter(|by| by.migrated && by.key.root == root)
             .map(|by| (by.key.ty.package.clone(), by.major))
             .collect()
     }
 
-    /// What a migration of `package` from `level` to `to` still has to
-    /// write, for each subject. `group` marks what it wrote so far.
+    /// What a migration of `package` from the level of `at` to `to` still has
+    /// to write, for each subject.
     ///
-    /// When nothing is left, each value current at `level` has one migrated
+    /// When nothing is left, each value current at the level has one migrated
     /// value that names it, and no migrated value is left of one that is no
     /// longer current. So a collision stays the collision it was.
+    ///
+    /// When `to` is the level itself, what is left is each value in an older
+    /// shape in a field that has none in the shape of the level.
     pub fn unmigrated(
         &self,
         root: Root,
         package: &str,
-        level: u32,
+        at: At<'_>,
         to: u32,
-        group: Group,
     ) -> Vec<(TypeName, Subject, Vec<Rewrite>)> {
         self.subjects
             .iter()
@@ -500,7 +530,7 @@ impl State {
                 let rewrites = state
                     .fields
                     .keys()
-                    .flat_map(|field| self.unmigrated_in(key, state, field, level, to, group))
+                    .flat_map(|field| self.unmigrated_in(key, state, field, at, to))
                     .collect::<Vec<_>>();
                 (key.ty.clone(), key.subject.clone(), rewrites)
             })
@@ -513,29 +543,28 @@ impl State {
         key: &SubjectKey,
         state: &SubjectState,
         field: &str,
-        level: u32,
+        at: At<'_>,
         to: u32,
-        group: Group,
     ) -> Vec<Rewrite> {
-        let sources = state.current(field, level);
+        let sources = state.current(field, at);
+        // NOTE(ts): a value that arrives beside one in the level's shape is for
+        // a person to settle, so it stays as it was written.
+        if to == at.level && sources.iter().any(|source| source.major == to) {
+            return Vec::new();
+        }
         let mut outdated = Vec::new();
         let mut migrated = BTreeSet::new();
-        for ahead in state.current(field, to) {
+        for ahead in state.current(field, at.ahead(to)) {
             let Some(by) = self
                 .by_entry
                 .get(&ahead.entry)
-                .filter(|by| by.major == to && by.group == group)
+                .filter(|by| by.major == to && by.migrated)
             else {
                 continue;
             };
-            let named = by
-                .names
-                .iter()
-                .filter(|(_, scope)| matches!(scope, Scope::Field(named) if &**named == field))
-                .map(|(named, _)| *named);
             let mut is_current = false;
             let mut is_known = true;
-            for named in named {
+            for named in by.names_in(field) {
                 if sources.iter().any(|source| source.entry == named) {
                     is_current = true;
                     migrated.insert(named);
@@ -562,6 +591,7 @@ impl State {
             .map(|source| {
                 let mut names = vec![source.entry];
                 names.extend(&outdated);
+                names.extend(self.superseded(state, field, source.entry, at.level, to));
                 Rewrite {
                     ty: TypeName {
                         major: source.major,
@@ -572,6 +602,34 @@ impl State {
                     names,
                 }
             })
+            .collect()
+    }
+
+    /// The values that migrations to majors between `level` and `to` made
+    /// from `source`. The migration to `to` takes their place.
+    fn superseded(
+        &self,
+        state: &SubjectState,
+        field: &str,
+        source: EntryId,
+        level: u32,
+        to: u32,
+    ) -> Vec<EntryId> {
+        state
+            .fields
+            .get(field)
+            .into_iter()
+            .flatten()
+            .filter(|(id, write)| {
+                write.migrated
+                    && write.major > level
+                    && write.major < to
+                    && self
+                        .by_entry
+                        .get(id)
+                        .is_some_and(|by| by.names_in(field).any(|named| named == source))
+            })
+            .map(|(id, _)| *id)
             .collect()
     }
 }

@@ -113,6 +113,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Ok(owner) => owner,
             Err(awaiting) => return Ok(Verdict::Pending(awaiting)),
         };
+        Ok(Self::judge_for(&owner, content, key, root))
+    }
+
+    /// What the owner's founding says of `content`, once it is in shape.
+    pub(crate) fn judge_for(
+        owner: &Owner,
+        content: &Content,
+        key: &PublicKey,
+        root: &Root,
+    ) -> Verdict {
         let signs_as = |node: &NodeId| {
             owner
                 .nodes
@@ -120,7 +130,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .filter(|member| member.key == *key)
                 .copied()
         };
-        Ok(match content {
+        match content {
             Content::FoundPrincipal(_) => Verdict::Accepted,
             // NOTE(ts): a founder that is not designated may hold a grant to
             // create, which this build cannot read.
@@ -167,7 +177,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     }
                 }
             },
-        })
+        }
     }
 
     /// The key and root of a chain, from its first entry.

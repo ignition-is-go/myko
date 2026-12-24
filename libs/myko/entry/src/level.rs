@@ -12,7 +12,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
-    bytes::Malformed,
+    bytes::{Malformed, Writer},
     content::{Authority, Change, Edit, FieldEdit, FieldEdits, Group, Seen},
     hash::Digest,
     id::{MigrationId, NodeId, Root},
@@ -60,7 +60,12 @@ impl Majors {
         .map(Edit::Fields)
     }
 
-    fn read(edit: &Edit) -> Result<Self, Malformed> {
+    /// The majors that `edit` states.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an edit that is not in the form [`Majors::edit`] gives.
+    pub fn read(edit: &Edit) -> Result<Self, Malformed> {
         let Edit::Fields(edits) = edit else {
             return Err(Malformed::Invalid("a stated major is never removed"));
         };
@@ -156,6 +161,17 @@ impl Change {
             .into_iter()
             .all(|(left, right)| left.package != right.package || left.major == right.major)
     }
+
+    /// The migration this change belongs to. `None` for a change that a
+    /// person or a program made. It is read from the change alone.
+    #[must_use]
+    pub fn migration(&self, root: &Root) -> Option<MigrationId> {
+        let Edit::Fields(edits) = &self.edit else {
+            return None;
+        };
+        let id = MigrationId::of(root, &self.ty.package, self.ty.major);
+        (id.group(edits) == self.group).then_some(id)
+    }
 }
 
 impl MigrationId {
@@ -169,12 +185,25 @@ impl MigrationId {
         ))
     }
 
-    /// The group of every entry the migration writes. It tells a migrated
-    /// value from one that a person or a program wrote.
+    /// The id of one change of the migration, which the change carries as its
+    /// group. It covers the migration, so the root, the package and the major
+    /// it goes to, and for each field every entry the value is made from. It
+    /// tells a migrated value from one that a person or a program wrote.
     #[must_use]
-    pub fn group(&self) -> Group {
+    pub fn group(&self, edits: &FieldEdits) -> Group {
+        let mut writer = Writer::new("myko/migration-change/1");
+        writer
+            .text(&self.to_string())
+            .list(edits.edits(), |writer, edit| {
+                writer
+                    .text(&edit.field)
+                    .list(edit.seen.entries(), |writer, entry| {
+                        writer.text(&entry.to_string());
+                    });
+            });
+        let id = Digest::of("myko/migration-change-id/1", &writer.finish());
         let mut group = [0; 16];
-        for (byte, hashed) in group.iter_mut().zip(self.0.as_bytes()) {
+        for (byte, hashed) in group.iter_mut().zip(id.as_bytes()) {
             *byte = *hashed;
         }
         Group(group)
