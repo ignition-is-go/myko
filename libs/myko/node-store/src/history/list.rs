@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use myko::{
@@ -80,8 +80,14 @@ impl Live {
             committed: Cell::new(None),
         });
         let weak = Arc::downgrade(&live);
-        let remade = live.jobs.clone();
-        history.when_remade(move || drop(remade.send(Job::Remade)));
+        // The thread holds the history, so what the history holds must not keep
+        // the thread.
+        let remade = Weak::clone(&weak);
+        history.when_remade(move || {
+            if let Some(live) = remade.upgrade() {
+                drop(live.jobs.send(Job::Remade));
+            }
+        });
         std::thread::Builder::new()
             .name("myko-node-history".to_owned())
             .spawn(move || {
