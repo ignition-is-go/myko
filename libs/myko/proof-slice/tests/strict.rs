@@ -7,7 +7,7 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, rc::Rc, sync::Arc};
 
 use myko_entry::{
     ChainId, Content, Control, Decision, Declined, Delivery, Entry, EntryId, Finished,
@@ -410,6 +410,41 @@ fn a_sole_voter_whose_chain_is_forked_decides() -> Outcome {
         w.mesh.deliver(a, &entry)?;
         assert_eq!(shown(&w, a)?, value(who));
     }
+    Ok(())
+}
+
+/// Only the voters replace what they decided. So a migration writes no new
+/// form of it, the level rises all the same, and it is shown in its old form.
+#[test]
+fn a_migration_leaves_a_decided_value_to_the_voters() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (project, package) = (w.project, note().package);
+    let build = |newest| Build::storing().reading(&package, newest);
+    w.mesh.install(
+        a,
+        build(2).upgrading(
+            &package,
+            1,
+            Arc::new(|_, _, value| Some(value.to_ascii_uppercase())),
+        ),
+    )?;
+    w.mesh.install(b, build(2))?;
+    decided(&mut w, a, &[a, b, c], "a", 1)?;
+    w.mesh.write(a, project, "other", "title", b"own")?;
+    let run = w.mesh.node_mut(a)?.migrate(project, &package, 2)?;
+    assert_eq!(run.values.len(), 1, "only the relaxed value is migrated");
+    w.mesh.raise(a, project, &[(&package, 2)])?;
+    assert_eq!(
+        shown(&w, a)?,
+        Shown::Older {
+            value: b"a".to_vec(),
+            major: 1
+        }
+    );
+    assert_eq!(
+        w.mesh.shown(a, project, "other", "title")?,
+        Shown::Value(b"OWN".to_vec())
+    );
     Ok(())
 }
 
