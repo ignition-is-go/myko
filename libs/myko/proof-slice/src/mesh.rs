@@ -1246,6 +1246,10 @@ impl Mesh {
         let mut from_start = Some(known);
         // NOTE(ts): one entry for each reply, so the walk can be cut after any.
         let space = if through.is_some() { 1 } else { ROOM };
+        // The changed ask gets this node an entry that it did not say it
+        // lacks, and it passes the chain over for that. The next walk is not
+        // changed.
+        let mut is_again = through.is_some();
         loop {
             let taken = self.step(&mut walk, from, to, space, |ask| {
                 if let Ask::Entries {
@@ -1260,6 +1264,10 @@ impl Mesh {
                 }
             })?;
             let Some(taken) = taken else {
+                if std::mem::take(&mut is_again) {
+                    walk = self.node(to)?.walk(root, source);
+                    continue;
+                }
                 return Ok(verdicts);
             };
             for one in taken.into_iter().filter(|one| one.chain == *chain) {
@@ -1267,9 +1275,6 @@ impl Mesh {
                 if through.is_some() && one.number == through {
                     return Ok(verdicts);
                 }
-            }
-            if walk.is_done() && through.is_some() {
-                walk = self.node(to)?.walk(root, source);
             }
         }
     }
