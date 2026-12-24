@@ -218,6 +218,9 @@ What is left open:
 - A provider's old key, once stolen, signs tokens dated before the end of the keys' statement. A receiver does not see that. Withdrawing the statement ends what rests on it.
 - Every holder of the owner's root reads the issuer and subject of the token.
 - A provider that never says when it asked for the person gives no fresh proofs.
+- A session founds no thing. The roadmap lets one do so when its list names the type under the owner, and a founding is signed by a designated node of the owner today.
+- The roadmap gives a run of an agent a session narrowed to that run. A session here always carries a person's sign-in, so that needs a form of its own.
+- `read_only` checks once, at the start of a connection. The server must end the connection at `Reading::until`, and when the login is withdrawn.
 
 ### Chain link, head and receipt
 

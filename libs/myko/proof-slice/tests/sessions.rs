@@ -754,6 +754,36 @@ fn a_proof_is_the_word_of_the_sessions_own_person() -> Outcome {
 }
 
 #[test]
+fn a_person_does_not_end_the_session_of_another() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let edge = desk.edge;
+    let (stranger, _) = desk.w.mesh.found_principal(edge, &[(edge, EVERY_ROLE)])?;
+    let login = desk.account(0, stranger, "a stranger")?;
+    let mut theirs = desk.signed_in(desk.terms("their-tab"))?;
+    let mut said = desk.said("sessions", theirs.terms.nonce().to_string());
+    said.subject = "a stranger".into();
+    theirs.login = login;
+    theirs.token = desk.providers[0].issue(0, said)?;
+    let home = desk.home();
+    let theirs = desk.state_at(edge, home, Statement::Session(theirs))?;
+    let [a, ..] = desk.voters;
+    desk.hear(&theirs, &[a])?;
+    let entry = desk.through(
+        ("their-tab", theirs.header().id()),
+        (home, None),
+        Desk::removal(session, &[])?,
+        |proof, said| {
+            proof.login = login;
+            said.subject = "a stranger".into();
+        },
+    )?;
+    assert_eq!(desk.w.mesh.deliver(a, &entry)?, REFUSED_STATEMENT);
+    assert!(desk.w.mesh.node(a)?.session(&session).is_some());
+    Ok(())
+}
+
+#[test]
 fn a_proof_does_not_serve_twice() -> Outcome {
     let mut desk = Desk::new()?;
     let session = desk.session("tab")?;
