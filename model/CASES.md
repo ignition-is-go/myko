@@ -13,7 +13,7 @@ Totals: 9 covered, 4 covered in part, 15 coverable, 3 not model questions.
 | 4 | Reverse replay | covered | merge "reverse replay": every delivery order, ORDER-DEPENDENT on every state, literal final view with its collision |
 | 5 | Concurrent offline edits | covered | merge "concurrent offline edits": SILENT-WIN on every state, literal final collision {N12, N21} |
 | 6 | Unwilling borrower | coverable | acts-for statements that need the borrower's acceptance. Property: no entry made for the borrower is accepted |
-| 7 | Competing workers | covered | claims: TWO-RESULTS on every state, and RESULT-STANDS shows each claim's result can stand |
+| 7 | Competing workers | covered | claims: TWO-RESULTS on every state, and RESULT-STANDS shows each claim's result can stand, and ORPHAN-RESULT that none stands without its claim |
 | 8 | Crash after effect | not a model question | the effect happens outside the system. Only the destination's deduplication by operation id can be tested, on real stores |
 | 9 | Stale completion | covered | claims: STALE-COMPLETION. Found finding 1 |
 | 10 | Mixed versions | coverable | per-root levels and node read levels. Property: no node shows two types at different levels at any point |
@@ -21,17 +21,17 @@ Totals: 9 covered, 4 covered in part, 15 coverable, 3 not model questions.
 | 12 | Partial copy with local children | covered in part | entity_edge holds the parent chain (7c, 9/7p), but its scenarios have child-only holders. Missing: a partial holder that edits the parent and sends it back, and the "no sweep ran" part |
 | 13 | Late old-shape write | coverable | the merge model with a level rise as an entry that names predecessors. Property: a collision, both values kept |
 | 14 | Hostile edge | coverable | a proof field on strict entries. Property: without a fresh proof every change is refused |
-| 15 | Three-voter handover | covered in part | claims refuses a delayed effect by generation fence (STALE-EFFECT) and handover replaces A by D with no SPLIT. Missing: a voter term distinct from a claim generation, and a check that a stale voter's own actions are refused rather than only harmless |
+| 15 | Three-voter handover | covered in part | claims refuses a delayed effect by generation fence (STALE-EFFECT) and handover replaces A by D with no SPLIT with two values at version 1. Missing: a voter term distinct from a claim generation, and a check that a stale voter's own actions are refused rather than only harmless |
 | 16 | Two separate groups | covered | claims, mutation group-local: TWO-HOLDERS |
 | 17 | Crash mid-migration | coverable | migration steps with a crash action. Property: no reader sees a mixed level |
 | 18 | Header privacy | not a model question | a property of the header bytes and the hash with a random value, tested on the format |
 | 19 | New holder | coverable | a holder takeover with state transfer. Property: never serves empty state as current |
-| 20 | Forked chain | covered in part | fork: FREEZE, HOLD, AT-MOST-ONE, NEW-KEY, FLIP on every state, KEEP-BOTH and agreement at rest, the removal's literal result, the new key under the same node id. Missing: the cause field ("neither calls it theft") is not modeled |
+| 20 | Forked chain | covered in part | fork: FREEZE, HOLD, AT-MOST-ONE, NEW-KEY, FLIP on every state, KEEP-BOTH and agreement at rest, the removal's literal result with its cut, its voter majority, and a holder that has the removal but not both branches. Missing: that the new key keeps the same node id (the model has no node ids), and the cause field ("neither calls it theft") |
 | 21 | Restore then write | coverable | the fork model with a rolled-back writer that asks a peer at start |
 | 22 | Cloned machine | coverable | the fork model with two live writers on one key |
 | 23 | Second founding | covered | founding: STRANGER and ORDER-DEPENDENT on every state, literal final ids |
 | 24 | Recovery inside the undo window | coverable | recovery keys of rank, with the window as receipts |
-| 25 | Designated-node change | covered | verify: old-only, new-only and exactly-half refused against literal majority tables, version rises by one, walk, old entry verifies on a later list. handover: the change carries each old signer's votes, and a signer of the change signs nothing more under the older list (SPLIT) |
+| 25 | Designated-node change | covered | verify: old-only, new-only and exactly-half refused against literal majority tables, version rises by one, walk, a replayed change does not roll the version back, exactly half of a new list refused, old entry verifies on a later list. handover: the change carries each old signer's votes, and a signer of the change signs nothing more under the older list, and a new voter signs only a value the carried votes make safe (SPLIT) |
 | 26 | Relay hiding newest entries | coverable | the fork model's receipts plus a relay that drops the newest entries |
 | 27 | Edge session beyond its rights | coverable | a rights list on session statements. Property: every entry outside it is refused |
 | 28 | Late write | coverable | receipts with times and an expiry. Property: same answer for a new holder reading later |
