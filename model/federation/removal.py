@@ -14,7 +14,6 @@ newest list version one of them was signed under, whether it stopped signing rec
 changes of the list, what each change it moved with carried, and every message it sent.
 """
 import itertools
-from array import array
 
 NONE = ((0, 0), 0)
 L_, P, W, HELD, STOP, CHG, MOVED, READ, PROM, VOTES, PROPS, RCPT = range(12)
@@ -159,8 +158,6 @@ class Removal:
             stopped = me[STOP] and "receipt-after-promise" not in D
             if me[W] and not ("receipt-after-take-over" in D and me[W] not in me[VOTES]):
                 stopped = True
-            if "refuse-at-vote" in D:
-                stopped = False
             if not top and not stopped:
                 bound = held[0]
                 if "ignore-taken-receipts" in D:
@@ -186,8 +183,6 @@ class Removal:
             for o, u in enumerate(s):
                 for w in u[PROPS]:
                     if o != i and w[0] == L and w[1] in self.rounds(L, phase) and self.may_sign(me, w):
-                        if "refuse-at-vote" in D and not covers(w[2], held[0]):
-                            continue
                         go(f"{nm[i]} signs the cut at {show(w[2])} in round {w[1]} under list {L}", 1 << o, i,
                            self.signed(me, w))
             self.propose(s, i, me, L, phase, go, mask)
@@ -203,6 +198,8 @@ class Removal:
     def may_sign(self, v, w):
         kept = v[W]
         if w[1] < v[P] or w in v[VOTES]:
+            return False
+        if "refuse-at-vote" in self.drop and not covers(w[2], v[HELD][0]):
             return False
         return not kept or w[:2] != kept[:2] or "two-in-a-round" in self.drop
 
@@ -227,7 +224,7 @@ class Removal:
                     votes = [w for w in votes if w[0] >= newest]
                 if votes and "free-choice" not in D:
                     cuts = (max(votes)[2],)
-                elif "cut-ignores-receipts" in D or "refuse-at-vote" in D:
+                elif "cut-ignores-receipts" in D:
                     cuts = self.cuts
                 else:
                     cuts = [c for c in self.cuts if covers(c, need)]

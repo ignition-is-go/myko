@@ -38,7 +38,7 @@ FILTER = next((a[9:] for a in sys.argv if a.startswith("--filter=")), "")
 
 # What each droppable rule says, and the sentence of ROUNDS.md that says it.
 RULES = {
-    "restart-rounds": (2, "a promise counts only under the list version it names"),
+    "restart-rounds": (5, "a promise counts only under the list version it names"),
     "promise-in-memory": (3, "the promised round is on disk"),
     "vote-in-memory": (3, "the kept vote is on disk"),
     "round-before-list": (3, "the list version is compared before the round"),
@@ -277,7 +277,6 @@ class Rounds:
                 continue
             L = lv[i]
             mine = self.content(me[PATH], L)
-            bit = 1 << i
 
             # Any node learns a finished version, from its votes or from a holder.
             if self.fin:
@@ -544,8 +543,6 @@ class Rounds:
             return 2 * len(alive & c) > len(c)
         if alive & self.lost:
             return False
-        if self.prem == "one-lost":
-            return len(alive) >= self.N - 1
         if self.prem == "new-lost":             # the old list alone, whatever was signed
             return self.base <= alive
         if self.prem == "old-may-leave":        # a majority of the newest list anyone voted for, only
@@ -850,13 +847,14 @@ SCENARIOS = {}
 
 def scenario(name, group, muts=(), **kw):
     """muts are rule names, each dropped alone. want is the tag a run must end with, when it is not a pass."""
-    SCENARIOS[name] = (group, kw, muts)
+    assert (group, name) not in SCENARIOS, name
+    SCENARIOS[group, name] = (kw, muts)
 
 
 def runs():
     """(group, scenario, rules, kind, thunk). kind: intended, mutation, or expect:<TAG>."""
     out = []
-    for name, (group, kw, muts) in SCENARIOS.items():
+    for (group, name), (kw, muts) in SCENARIOS.items():
         kw = dict(kw)
         search = bfs_live if kw.pop("live", False) else bfs_safe
         want, drop = kw.pop("want", ""), kw.pop("drop", ())
@@ -902,7 +900,8 @@ def main():
             ok, note = False, f"   <-- EXPECTED {kind[7:]}"
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6
         print(f"{group:8} {case[:48]:48} {rules:24} states={n:8} {dt:6.1f}s peak={rss:4.1f}GB "
-              f"{'ends on ' + tag(msg) if msg else 'pass'}{f' in {len(trace)} steps' if trace else ''}{note}", flush=True)
+              f"{'ends on ' + tag(msg) if msg else 'pass'}{f' in {len(trace)} steps' if trace else ''}{note}",
+              flush=True)
         if msg and (VERBOSE or kind != "mutation"):
             print(f"      {msg}")
             for a in trace:
@@ -975,6 +974,8 @@ scenario("ABC to D", "change", ("sole-voter-skips", "take-lower"), V=1, K={1: 2,
          cands={2: ("D",)})
 scenario("A to ABC", "change", ("sole-voter-skips",), V=1, K=2, nodes="ABC", base="A", cands={2: ("ABC",)})
 
+scenario("ABC to BC or AB, change rounds 1-2", "rival", V=1, K=1, KL=2, fin=False, nodes="ABC", base="ABC",
+         cands={2: ("BC", "AB")})
 scenario("ABC to BCD or ABD, change rounds 1-2", "rival", ("list-free-choice", "list-below-promise"), V=1, K=1, KL=2,
          fin=False, **RIVAL)
 
@@ -988,9 +989,10 @@ scenario("3 voters, 1 version", "live", ("refuse-second",), live=True, V=1, K=2,
 scenario("3 voters, 2 versions", "live", ("below-missing",), live=True, V=2, K=2, **ABC)
 scenario("AB to BC, 1 version", "live", ("hash-only", "list-refuse-second"), live=True, V=1, K=2, KL=2, **SMALL)
 scenario("AB to BC, 2 versions", "live", ("below-missing",), live=True, V=2, K={1: 2, 2: 1}, KL=2, **SMALL)
-scenario("ABC to ABD, any one machine lost", "live", live=True, V=1, K={1: 2, 2: 1}, KL=2, premise="one-lost", **SWAP)
-scenario("ABC to BCD, majorities stay", "live", live=True, V=1, K={1: 2, 2: 1}, KL=2, **SHIFT)
-scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds",), live=True, V=1, K=1, KL=2, **RIVAL)
+# Any three of A, B, C, D hold a majority of ABC and of ABD, so this run covers the loss of any one machine.
+scenario("ABC to ABD, majorities stay", "live", live=True, V=1, K={1: 2, 2: 1}, KL=2, **SWAP)
+scenario("ABC to BC or AB, majorities stay", "live", ("list-no-rounds",), live=True, V=1, K=1, KL=2,
+         nodes="ABC", base="ABC", cands={2: ("BC", "AB")})
 scenario("ABC to BCD, old voters leave early", "live", live=True, V=1, K=1, KL=2, premise="old-may-leave",
          want="STUCK", **SHIFT)
 scenario("ABC to ADE, D and E vanish", "live", live=True, V=1, K=1, KL=2, accept=True, premise="new-lost", lost="DE",
