@@ -24,14 +24,20 @@
 //! test then requires that the liar's two signatures are there to be found,
 //! and that no honest voter signed two.
 //!
+//! One history of ten runs on redb. A node that stops there finds what was
+//! synced and nothing after it, as after a power cut.
+//!
 //! `MYKO_ROUNDS` sets how many histories run, `MYKO_ROUNDS_THREADS` on how
-//! many threads, and `MYKO_ROUNDS_FROM` the number of the first.
+//! many threads, `MYKO_ROUNDS_FROM` the number of the first, and
+//! `MYKO_ROUNDS_REDB` that one of this many runs on redb.
 
 #![allow(
     clippy::panic_in_result_fn,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
+
+mod redb_disk;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,10 +50,11 @@ use myko_entry::{
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
 use myko_proof_slice::{
-    EVERY_ROLE, Mesh, Outcome, Who, note,
+    Disk, EVERY_ROLE, Mesh, Outcome, Who, note,
     plain_rounds::{self as paper, Cast, Proposed, Says, Voter, choice},
     relaxed,
 };
+use redb_disk::RedbDisk;
 
 /// Histories in an ordinary test run. The evidence run sets many more.
 const DEFAULT_HISTORIES: u64 = 300;
@@ -130,6 +137,7 @@ struct Tally {
     failed_commits: [u64; 2],
     most_tries: u64,
     widest_gap: u64,
+    on_redb: u64,
     /// Requests to a voter that was behind the round asked for.
     lifts: u64,
 }
@@ -155,15 +163,16 @@ impl Tally {
         self.most_tries = self.most_tries.max(other.most_tries);
         self.widest_gap = self.widest_gap.max(other.widest_gap);
         self.lifts += other.lifts;
+        self.on_redb += other.on_redb;
     }
 }
 
 /// Who signed which change of one version, in which round.
 type Votes = BTreeMap<(paper::Round, String), BTreeSet<usize>>;
 
-struct History {
+struct History<J> {
     dice: Dice,
-    mesh: Mesh,
+    mesh: Mesh<J>,
     owner: PrincipalId,
     root: Root,
     /// The voters, by place.
@@ -193,11 +202,11 @@ fn level_of(motion: &Motion) -> Option<u32> {
     motion.levels()?.get().get(LAMPS).copied()
 }
 
-impl History {
+impl<J: Disk> History<J> {
     fn new(number: u64) -> Outcome<Self> {
         let mut dice = Dice(number.wrapping_mul(0x5851_f42d_4c95_7f2d));
         let size = [1, 3, 3, 3, 5, 5][dice.below(6)];
-        let mut mesh = Mesh::new();
+        let mut mesh = Mesh::<J>::default();
         mesh.unaudited = true;
         let voters = (0..size)
             .map(|at| mesh.start(&format!("voter {at}")))
@@ -1060,7 +1069,7 @@ impl History {
         Ok(())
     }
 
-    fn disk(&self, at: usize) -> Outcome<&MemoryJournal> {
+    fn disk(&self, at: usize) -> Outcome<&J> {
         Ok(self.mesh.node(self.voters[at])?.journal())
     }
 
@@ -1099,9 +1108,11 @@ impl History {
             }
         }
         let known = self.paper[at].clone();
+        self.mesh.restart(self.voters[at])?;
         let stored: Vec<Entry> = self
             .disk(at)?
-            .records()
+            .everything()?
+            .into_iter()
             .filter(|record| record.shelf == Shelf::Accepted)
             .filter_map(|record| match record.delivery() {
                 Delivery::Full(entry) => Some(entry.clone()),
@@ -1117,7 +1128,6 @@ impl History {
                 self.entries.push(entry);
             }
         }
-        self.mesh.restart(self.voters[at])?;
         self.tries.retain(|(of, _), _| *of != at);
         self.knows(at)?;
         if !is_stored && self.paper[at] != known {
@@ -1473,13 +1483,21 @@ fn no_version_is_decided_two_ways_and_every_one_can_be_decided() -> Outcome {
     let histories = setting("MYKO_ROUNDS", DEFAULT_HISTORIES);
     let threads = setting("MYKO_ROUNDS_THREADS", 2).max(1);
     let first = setting("MYKO_ROUNDS_FROM", 0);
+    let every = setting("MYKO_ROUNDS_REDB", 10).max(1);
     let workers: Vec<_> = (0..threads)
         .map(|thread| {
             std::thread::spawn(move || {
                 let mut tally = Tally::default();
                 let mut failed = Vec::new();
                 for number in (first..first + histories).filter(|one| one % threads == thread) {
-                    match History::new(number).and_then(History::run) {
+                    let is_on_redb = number % every == every - 1;
+                    let ran = if is_on_redb {
+                        History::<RedbDisk>::new(number).and_then(History::run)
+                    } else {
+                        History::<MemoryJournal>::new(number).and_then(History::run)
+                    };
+                    tally.on_redb += u64::from(is_on_redb);
+                    match ran {
                         Ok(counted) => tally.add(&counted),
                         Err(error) => failed.push(format!("history {number}: {error}")),
                     }

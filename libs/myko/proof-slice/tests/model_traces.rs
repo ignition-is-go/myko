@@ -82,10 +82,6 @@ fn motion(value: &str) -> Outcome<Motion> {
 /// What a voter does at a step when it is not what the model does.
 type Differs = Option<String>;
 
-fn differs(what: impl Into<String>) -> Differs {
-    Some(what.into())
-}
-
 /// The voters of one record, with every message any of them sent.
 struct Run {
     mesh: Mesh,
@@ -228,7 +224,7 @@ impl Run {
                 Err(own) => {
                     let own = own.map_or(0, |own| own.number);
                     if own >= number || own >= next {
-                        return Ok(differs(format!("its own round is {own}")));
+                        return Ok(Some(format!("its own round is {own}")));
                     }
                     next = own + 1;
                     self.lifts += 1;
@@ -253,7 +249,7 @@ impl Run {
         Ok(if (vote.as_str(), finished) == (shown, newest) {
             None
         } else {
-            differs(format!("shows {vote} and {finished}"))
+            Some(format!("shows {vote} and {finished}"))
         })
     }
 
@@ -262,19 +258,18 @@ impl Run {
         // A node proposes on in a round it holds. The model asks for another.
         self.mesh.restart(self.voters[voter])?;
         loop {
-            let step = match self.wishes.get(&number).cloned() {
-                Some((version, value)) => self.mesh.node_mut(self.voters[voter])?.decide(
+            let step = if let Some((version, value)) = self.wishes.get(&number).cloned() {
+                self.mesh.node_mut(self.voters[voter])?.decide(
                     self.root,
                     motion(&value)?,
                     RecordVersion(version),
-                )?,
-                None => {
-                    let record = self.record()?;
-                    self.mesh.node_mut(self.voters[voter])?.finish(record)?
-                }
+                )?
+            } else {
+                let record = self.record()?;
+                self.mesh.node_mut(self.voters[voter])?.finish(record)?
             };
             let Some((_, Message::Prepare { term, .. })) = step.send.first() else {
-                return Ok(differs(format!("asks nobody: {:?}", step.outcome)));
+                return Ok(Some(format!("asks nobody: {:?}", step.outcome)));
             };
             if term.round.number >= number {
                 self.asked.insert(voter, term.round.number);
@@ -295,38 +290,39 @@ impl Run {
         // A node that was opened again holds no round, and asks for one.
         let goes_on = self.asked.get(&by) != Some(&number)
             || self.proposals.keys().any(|(round, ..)| *round == number);
-        let mut step = Step::default();
-        if goes_on {
+        let step = if goes_on {
             // It knows the version below from a promise, in the model.
             if self.newest(by)? + 1 < version {
                 self.learn(by, version - 1, None)?;
             }
-            step = self.mesh.node_mut(self.voters[by])?.decide(
+            self.mesh.node_mut(self.voters[by])?.decide(
                 self.root,
                 motion(value)?,
                 RecordVersion(version),
-            )?;
+            )?
         } else {
+            let mut step = Step::default();
             for voter in on.chars().map(|name| place(&name.to_string())) {
                 let voter = voter?;
                 if voter == by {
                     continue;
                 }
                 let Some(promise) = self.promises.get(&(number, voter)).cloned() else {
-                    return Ok(differs("has no such promise"));
+                    return Ok(Some("has no such promise".to_owned()));
                 };
                 step = self.answer(voter, by, &promise)?;
             }
-        }
+            step
+        };
         let Some((_, message)) = step.send.into_iter().next() else {
-            return Ok(differs(match step.outcome {
+            return Ok(Some(match step.outcome {
                 Some(Learned::Outranked(own)) => format!("its own round is {}", own.number),
                 Some(outcome) => format!("proposes nothing: {outcome:?}"),
                 None => "proposes nothing".to_owned(),
             }));
         };
         let Message::Propose(proposal) = &message else {
-            return Ok(differs(format!(
+            return Ok(Some(format!(
                 "asks for round {}",
                 message.term().round.number
             )));
@@ -365,7 +361,7 @@ impl Run {
     fn sign(&mut self, voter: usize, number: u64, version: u64, value: &str) -> Outcome<Differs> {
         let key = (number, version, value.to_owned());
         let Some(proposal) = self.proposals.get(&key).cloned() else {
-            return Ok(differs("there is no such proposal"));
+            return Ok(Some("there is no such proposal".to_owned()));
         };
         let step = self.answer(self.proposer(number)?, voter, &proposal)?;
         match step.send.into_iter().next() {
@@ -373,14 +369,14 @@ impl Run {
                 self.voted(voter, &key, vote)?;
                 Ok(None)
             }
-            Some((_, Message::Declined { why, .. })) => Ok(differs(match why {
+            Some((_, Message::Declined { why, .. })) => Ok(Some(match why {
                 Declined::At(own) => {
                     format!("its own round is {}", own.map_or(0, |own| own.number))
                 }
                 Declined::Finished(finished) => format!("holds {}", finished.version().0),
                 Declined::Unwilling => "is unwilling".to_owned(),
             })),
-            _ => Ok(differs(format!("{:?}", step.outcome))),
+            _ => Ok(Some(format!("{:?}", step.outcome))),
         }
     }
 
@@ -397,15 +393,15 @@ impl Run {
     /// proposed it, or from an entry.
     fn learn(&mut self, voter: usize, version: u64, of: Option<&str>) -> Outcome<Differs> {
         let Some((number, value)) = self.decided(version).into_iter().next() else {
-            return Ok(differs("nothing is decided"));
+            return Ok(Some("nothing is decided".to_owned()));
         };
-        let votes = self.votes[&(version, number, value.clone())].clone();
+        let cast = self.votes[&(version, number, value.clone())].clone();
         if let Some(of) = of
             && self.asked.get(&voter) == Some(&number)
         {
             for name in of.chars() {
                 let from = place(&name.to_string())?;
-                if let (true, Some(vote)) = (from != voter, votes.get(&from)) {
+                if let (true, Some(vote)) = (from != voter, cast.get(&from)) {
                     let term = self.proposals[&(number, version, value.clone())]
                         .term()
                         .clone();
@@ -427,7 +423,7 @@ impl Run {
                         RecordVersion(version),
                         ListVersion::FIRST,
                         round,
-                        votes.into_values().collect(),
+                        cast.into_values().collect(),
                     ),
                 };
                 let carrier = self.carriers[usize::try_from(version - 1)?];

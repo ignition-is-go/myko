@@ -15,7 +15,7 @@ use myko_entry::{
     Seen, Sequence, Signer as _, Signs, Statement, Subject, Term, ThingId, TypeName, Unsigned,
     Vote, WallTime,
 };
-use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
+use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
     Migration, Node, Outcome as Learned, Refusal, Shown, Standing, Step, Verdict, WriteError,
@@ -29,6 +29,39 @@ pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 use crate::unbuilt::Commit;
 
 pub type TestNode = Node<MemoryJournal, Keypair>;
+
+/// A journal a mesh can open again and read whole.
+pub trait Disk: Journal + Sized {
+    /// An empty one.
+    fn blank() -> Outcome<Self>;
+
+    /// What a node finds that starts on this disk after a power cut now.
+    fn again(&self) -> Outcome<Self>;
+
+    /// Every record on it.
+    fn everything(&self) -> Outcome<Vec<Record>>;
+
+    /// Makes the next commit fail, or takes that back.
+    fn fail_next(&self, failure: Option<Failure>);
+}
+
+impl Disk for MemoryJournal {
+    fn blank() -> Outcome<Self> {
+        Ok(Self::new())
+    }
+
+    fn again(&self) -> Outcome<Self> {
+        Ok(self.clone())
+    }
+
+    fn everything(&self) -> Outcome<Vec<Record>> {
+        Ok(self.records().cloned().collect())
+    }
+
+    fn fail_next(&self, failure: Option<Failure>) {
+        Self::fail_next(self, failure);
+    }
+}
 
 /// One node of a mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,21 +107,20 @@ const STATED: [(&str, u32); 2] = [(NOTES, 9), ("proof-slice-lamps", 9)];
 
 const NOTES: &str = "proof-slice-notes";
 
-struct Seat {
+struct Seat<J> {
     seed: [u8; 32],
     build: Build,
-    node: TestNode,
+    node: Node<J, Keypair>,
 }
 
 /// Nodes in one process, each with its own journal. Nothing moves between
 /// them unless a case delivers it, so a case decides what each node sees.
-#[derive(Default)]
-pub struct Mesh {
+pub struct Mesh<J = MemoryJournal> {
     clock: Rc<Cell<u64>>,
     /// How many nodes were opened, so each run of each node draws its own
     /// random bytes. Two copies of one machine then write different entries.
     opened: u64,
-    seats: Vec<Seat>,
+    seats: Vec<Seat<J>>,
     /// The last entry signed for each chain without its node's own checks.
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
@@ -98,13 +130,27 @@ pub struct Mesh {
     pub unaudited: bool,
 }
 
+impl<J> Default for Mesh<J> {
+    fn default() -> Self {
+        Self {
+            clock: Rc::default(),
+            opened: 0,
+            seats: Vec::new(),
+            forged: RefCell::default(),
+            unaudited: false,
+        }
+    }
+}
+
 impl Mesh {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    fn open(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<TestNode> {
+impl<J: Disk> Mesh<J> {
+    fn open(&mut self, seed: [u8; 32], journal: J, build: Build) -> Outcome<Node<J, Keypair>> {
         let mut entropy = Seeded {
             seed,
             drawn: self.opened,
@@ -126,15 +172,15 @@ impl Mesh {
         )?)
     }
 
-    fn seat(&self, who: Who) -> Outcome<&Seat> {
+    fn seat(&self, who: Who) -> Outcome<&Seat<J>> {
         Ok(self.seats.get(who.0).ok_or("no such node")?)
     }
 
-    fn seat_mut(&mut self, who: Who) -> Outcome<&mut Seat> {
+    fn seat_mut(&mut self, who: Who) -> Outcome<&mut Seat<J>> {
         Ok(self.seats.get_mut(who.0).ok_or("no such node")?)
     }
 
-    fn add(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<Who> {
+    fn add(&mut self, seed: [u8; 32], journal: J, build: Build) -> Outcome<Who> {
         let node = self.open(seed, journal, build.clone())?;
         self.seats.push(Seat { seed, build, node });
         Ok(Who(self.seats.len().saturating_sub(1)))
@@ -156,7 +202,7 @@ impl Mesh {
     pub fn start_built(&mut self, name: &str, build: Build) -> Outcome<Who> {
         self.add(
             *blake3::hash(name.as_bytes()).as_bytes(),
-            MemoryJournal::new(),
+            J::blank()?,
             build,
         )
     }
@@ -188,11 +234,11 @@ impl Mesh {
         Ok(self.seat(who)?.build.clone())
     }
 
-    pub fn node(&self, who: Who) -> Outcome<&TestNode> {
+    pub fn node(&self, who: Who) -> Outcome<&Node<J, Keypair>> {
         Ok(&self.seat(who)?.node)
     }
 
-    pub fn node_mut(&mut self, who: Who) -> Outcome<&mut TestNode> {
+    pub fn node_mut(&mut self, who: Who) -> Outcome<&mut Node<J, Keypair>> {
         Ok(&mut self.seat_mut(who)?.node)
     }
 
@@ -238,12 +284,12 @@ impl Mesh {
     }
 
     /// A copy of a node's disk as it is now.
-    pub fn snapshot(&self, who: Who) -> Outcome<MemoryJournal> {
-        Ok(self.node(who)?.journal().clone())
+    pub fn snapshot(&self, who: Who) -> Outcome<J> {
+        self.node(who)?.journal().again()
     }
 
     /// Stops a node and starts it on `disk`, as a restore from a backup does.
-    pub fn roll_back(&mut self, who: Who, disk: MemoryJournal) -> Outcome {
+    pub fn roll_back(&mut self, who: Who, disk: J) -> Outcome {
         let Seat { seed, build, .. } = self.seat(who)?;
         let (seed, build) = (*seed, build.clone());
         let node = self.open(seed, disk, build)?;
@@ -353,9 +399,9 @@ impl Mesh {
         let mut found = self.node_mut(who)?.audit()?;
         let now = WallTime(self.clock.get());
         let node = self.node(who)?;
-        let records: Vec<&Record> = node.journal().records().collect();
-        let reference = standing(records.iter().map(|record| record.durable()), now);
-        for record in records {
+        let records = node.journal().everything()?;
+        let reference = standing(records.iter().map(Record::durable), now);
+        for record in &records {
             let entry = record.header().id();
             let expected = reference.get(&entry);
             let answered = node.standing_of(&entry);
@@ -963,7 +1009,7 @@ impl Mesh {
 }
 
 /// The verbs of statements: who may write what, said by signed entries.
-impl Mesh {
+impl<J: Disk> Mesh<J> {
     fn owner_of(&self, at: Who, root: Root) -> Outcome<PrincipalId> {
         Ok(self
             .node(at)?

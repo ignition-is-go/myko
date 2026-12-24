@@ -844,10 +844,10 @@ fn asks(messages: &[(NodeId, Message)]) -> Vec<u64> {
         .collect()
 }
 
-/// Two voters of three are up, and their own rounds have the numbers 5 and
-/// 1. The third never answers. They decide, whichever of them proposes. The
-/// one ahead asks the other for each number between, in one try. The one
-/// behind goes up by one number for each try.
+/// Two voters of three are up, one with a round of number 5 and one with a
+/// round of number 1. They decide, whichever of them proposes. The one ahead
+/// asks the other for each number between, in one try. The one behind goes up
+/// by one number for each try.
 #[test]
 fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
     for (by, tries, trips) in [(0, 1, 7), (1, 5, 6)] {
@@ -921,7 +921,7 @@ fn a_lying_proposer_pays_a_request_for_each_number() -> Outcome {
         .owner_of(&counted.root)?
         .ok_or("the owner")?;
     let liar = counted.nodes[2].id();
-    let mut ask = |counted: &mut Counted, number| -> Outcome<bool> {
+    let ask = |counted: &mut Counted, number| -> Outcome<bool> {
         let term = Term {
             owner,
             record: record(counted.root)?,

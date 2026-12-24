@@ -57,7 +57,9 @@ const STARTS_KEY: &str = "starts";
 
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
-/// The table layout this build reads and writes. Layout 1 kept each chain's
+/// The table layout this build reads and writes.
+///
+/// Layout 1 kept each chain's
 /// key in its own table, and layout 2 had no notes. Layout 3 was given to two
 /// different tables of notes while they were built apart. None of them is read.
 pub const LAYOUT: u32 = 4;
