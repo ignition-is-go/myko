@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Grant,
-    Holder, Part, Reply, Root, Scope, Sequence, Statement, Subject, Wanted,
+    Holder, ListVersion, Part, Reply, Root, Scope, Sequence, Statement, Subject, Wanted,
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Build, Draft, Gap, HeadReading, Refusal, Verdict};
@@ -672,6 +672,23 @@ fn an_entry_that_was_not_named_is_not_noted_as_outside() -> Outcome {
     Ok(())
 }
 
+/// A narrowing drops changes. What says who may write and read stays whole.
+#[test]
+fn a_narrowing_keeps_every_statement() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let who = w.mesh.start("guest")?;
+    let grant = w.mesh.grant(a, w.project, who, "b")?;
+    let change = w.mesh.write(a, w.project, "b", "title", b"one")?;
+    walk_servers(&mut w, a, b)?;
+    want(&mut w, c, &[Part::All])?;
+    walk(&mut w, a, c)?;
+    walk(&mut w, b, c)?;
+    want(&mut w, c, &[one("a")])?;
+    assert_eq!(whole(&w, c, &change)?, Some(false));
+    assert_eq!(whole(&w, c, &grant)?, Some(true));
+    Ok(())
+}
+
 /// A node held an entry whole and knew what it was of. It drops the content,
 /// and still knows that the header hides nothing of what stays.
 #[test]
@@ -693,12 +710,46 @@ fn what_a_narrowing_drops_leaves_no_gap_in_what_stays() -> Outcome {
     Ok(())
 }
 
+/// Anyone can sign a change for a principal of its own. That it waits for the
+/// founding of that principal is no reason to take the founding.
+#[test]
+fn a_change_that_waits_brings_no_founding_in() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let stranger = w.mesh.start("stranger")?;
+    let other = w.mesh.start("other")?;
+    let grant = w.mesh.grant(a, w.project, other, "a")?;
+    walk_servers(&mut w, a, b)?;
+    w.join(stranger)?;
+    let every = myko_proof_slice::EVERY_ROLE;
+    let (id, founding) = w.mesh.found_principal(stranger, &[(stranger, every)])?;
+    let mut change = w
+        .mesh
+        .change(stranger, id, relaxed("a", "title", b"mine")?)?;
+    change.by = ActsBy::Grant {
+        grant: grant.header().id(),
+        list: ListVersion::FIRST,
+    };
+    let stray = w
+        .mesh
+        .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(
+        w.mesh.deliver(b, &stray)?,
+        Verdict::Pending(Awaiting::Founding(Root::Principal(id)))
+    );
+    let founding = Delivery::Full(founding).encode();
+    assert_eq!(
+        w.mesh.deliver_unasked(b, &founding)?,
+        Verdict::NotCopied(Root::Principal(id))
+    );
+    Ok(())
+}
+
 /// An offer sits under the borrower's own root, so a node that copies that
 /// root is handed offers from anyone. It takes one when a person took up the
 /// lender's invitation, which names the lender's root.
 #[test]
 fn an_offer_is_taken_only_from_a_lender_that_was_asked_for() -> Outcome {
-    let (mut w, [a, b]) = World::pair()?;
+    let (mut w, [a, b, narrow]) = World::trio()?;
     let root = Root::Principal(w.owner);
     for who in [a, b] {
         w.mesh.node_mut(who)?.want(root, [Part::All])?;
@@ -743,6 +794,11 @@ fn an_offer_is_taken_only_from_a_lender_that_was_asked_for() -> Outcome {
     let lent = w.mesh.node(*lender)?.id();
     let holders = w.mesh.node(a)?.holders(&root);
     assert!(holders.value.contains_key(&lent) && holders.is_complete());
+
+    // One that copies a single note can accept an offer too.
+    w.mesh.node_mut(narrow)?.want(root, [one("a")])?;
+    w.mesh.walk(b, narrow, root)?;
+    assert_eq!(whole(&w, narrow, offer)?, Some(true));
     Ok(())
 }
 
