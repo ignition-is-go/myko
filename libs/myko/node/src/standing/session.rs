@@ -455,6 +455,14 @@ struct End<'a> {
 /// The removals are permitted, and nothing asks whether they are in force.
 /// So a fork of the signer's chain undoes no end.
 fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<End<'a>> {
+    ends_among(view, id, |on| removals(view, on))
+}
+
+fn ends_among<'a, V: View>(
+    view: &'a V,
+    id: &EntryId,
+    removals: impl Fn(&EntryId) -> Vec<(&'a Kept, &'a Removal)>,
+) -> Vec<End<'a>> {
     let own = stated(view, id).map(|session| session.keys);
     view.same_session(id)
         .into_iter()
@@ -464,7 +472,7 @@ fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<End<'a>> {
             rests_on(same, session).map(|on| (on, since.filter(|_| on == session.keys)))
         })
         .flat_map(|(on, since)| {
-            removals(view, &on)
+            removals(&on)
                 .into_iter()
                 .map(move |removal| End { removal, since })
         })
@@ -519,12 +527,31 @@ pub fn holds<V: View>(
     force.and(in_span(view, kept, id, span, now, reads))
 }
 
+/// The removals of the statement `id` by whoever may make them, those that
+/// wait for the entry before them among these.
+///
+/// NOTE(ts): one that waits for a voter to accept its proof is left out. Old
+/// keys of a provider can prove one, and it would then keep every voter from
+/// confirming the work of the session, though each voter refuses it.
+fn heard<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
+    view.removals_said(id)
+        .into_iter()
+        .filter_map(|removal| view.kept(&removal))
+        .filter(|removal| permit(view, removal).is_ok())
+        .filter_map(|removing| match removing.statement()? {
+            Statement::Removal(removal) => Some((removing, removal)),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Whether `kept` was made in a session, past an end of it that this node
 /// holds, and no voter confirmed it before it heard of the end. An entry
 /// this node cannot read may be of any of `sessions`, those of its key.
 pub fn is_past_an_end<V: View>(view: &V, kept: &Kept, sessions: &BTreeSet<EntryId>) -> bool {
     let is_past = |session: &EntryId| {
-        ends(view, session).into_iter().any(|end| {
+        let ends = ends_among(view, session, |on| heard(view, on));
+        ends.into_iter().any(|end| {
             leaves(view, kept, end.removal, end.since, &mut Reads::default())
                 .lapse
                 .is_some()
