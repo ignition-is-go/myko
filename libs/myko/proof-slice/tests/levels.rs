@@ -218,8 +218,8 @@ fn a_level_is_the_greatest_decided_and_never_goes_down() -> Outcome {
     let Authority::Strict(decision) = change_of(&four)?.authority else {
         return Err("a level is strict".into());
     };
-    assert_eq!(decision.record, RecordVersion(2));
-    for (major, record) in [(5, 3), (6, 4), (7, 5), (8, 6)] {
+    assert_eq!(decision.record, RecordVersion(3));
+    for (major, record) in [(5, 4), (6, 5), (7, 6), (8, 7)] {
         let raised = w.mesh.raise(late, project, &[(&notes(), major)])?;
         let Authority::Strict(decision) = change_of(&raised)?.authority else {
             return Err("a level is strict".into());
@@ -690,7 +690,7 @@ fn a_node_that_cannot_read_a_control_type_stops_serving() -> Outcome {
         edit: later.edit,
         authority: Authority::Relaxed,
     };
-    let later = w.mesh.write_decided(a, project, draft, RecordVersion(1))?;
+    let later = w.mesh.write_decided(a, project, &draft, RecordVersion(1))?;
     let fresh = w.mesh.start("fresh")?;
     w.join(fresh)?;
     sync(&mut w, a, fresh)?;
@@ -1318,7 +1318,7 @@ fn a_voter_signs_only_a_level_its_build_reads() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let project = w.project;
     let to_two = raises(&[(&notes(), 2)]);
-    let (draft, record) = w.mesh.node(a)?.draft_levels(project, &to_two)?;
+    let (draft, _) = w.mesh.node(a)?.draft_levels(project, &to_two)?;
     let unstated = LevelRefused::Unstated {
         package: notes(),
         level: 2,
@@ -1346,26 +1346,26 @@ fn a_voter_signs_only_a_level_its_build_reads() -> Outcome {
             Some(refused.clone())
         );
         assert_eq!(
-            node.vote(project, &draft, record).err(),
-            Some(WriteError::Level(refused))
+            node.willing(&project, &(&draft).into()).err(),
+            Some(refused)
         );
         // It still votes on what is not a level.
         let other = set(&note(), &entity("n"), "title", Some(b"x"), &[])?;
-        assert!(node.vote(project, &other, record).is_ok());
+        assert!(node.willing(&project, &(&other).into()).is_ok());
     }
     // One package it does not read is enough.
     let both = raises(&[(LAMPS, 1), (&notes(), 2)]);
-    let (both, record) = w.mesh.node(a)?.draft_levels(project, &both)?;
+    let (both, _) = w.mesh.node(a)?.draft_levels(project, &both)?;
     w.mesh
         .install(b, Build::storing().reading(LAMPS, 1).reading(&notes(), 1))?;
     assert_eq!(
-        w.mesh.node(b)?.vote(project, &both, record).err(),
-        Some(WriteError::Level(too_new.clone()))
+        w.mesh.node(b)?.willing(&project, &(&both).into()).err(),
+        Some(too_new.clone())
     );
     for reads in [2, 3] {
         for build in [Build::opaque(), Build::storing()] {
             w.mesh.install(b, build.reading(&notes(), reads))?;
-            assert!(w.mesh.node(b)?.vote(project, &draft, record).is_ok());
+            assert!(w.mesh.node(b)?.willing(&project, &(&draft).into()).is_ok());
         }
     }
     // With two of three refusing, nothing is decided, and the reason is told.

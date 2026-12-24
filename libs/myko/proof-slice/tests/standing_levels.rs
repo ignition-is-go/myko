@@ -183,11 +183,15 @@ fn decision(
     let ballot = draft
         .edit
         .ballot(owner, root, &draft.ty, &draft.subject, record, list);
+    let round = myko_entry::Round {
+        number: 1,
+        proposer: w.mesh.node(by)?.id(),
+    };
     let votes = signers
         .iter()
-        .map(|who| Ok(ballot.vote(w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
+        .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
         .collect::<Outcome<Vec<_>>>()?;
-    draft.authority = Authority::Strict(Decision::new(record, list, votes));
+    draft.authority = Authority::Strict(Decision::new(record, list, round, votes));
     let mut change = w.mesh.change(by, owner, draft)?;
     change.by = ActsBy::Statement(id(statement));
     w.mesh

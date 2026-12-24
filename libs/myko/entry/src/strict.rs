@@ -2,10 +2,11 @@
 //!
 //! A strict record is one subject with one line of versions. A vote signs a
 //! ballot that names the record, its next version, the node list version and
-//! a hash of the change. So a voter that signs two changes at one version has
-//! proved its own fault, and every vote says which list it was cast under.
+//! a hash of the change, and with it the round it is cast in. A voter may sign
+//! again in a higher round. One that signs two changes at one version in one
+//! round has proved its own fault.
 
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{collections::BTreeSet, fmt, num::NonZeroU64};
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
@@ -43,9 +44,48 @@ impl ListVersion {
     }
 }
 
-/// The version of one strict record that a decision makes current.
+/// The version of one strict record that a decision makes current. The first
+/// is 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RecordVersion(pub u64);
+
+impl RecordVersion {
+    #[must_use]
+    pub const fn next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(version) => Some(Self(version)),
+            None => None,
+        }
+    }
+}
+
+/// A numbered attempt to decide, and the voter whose attempt it is. Rounds
+/// are ordered by number and then by proposer, so two proposers never share
+/// one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Round {
+    pub number: u64,
+    pub proposer: NodeId,
+}
+
+impl fmt::Display for Round {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "round {} of {}", self.number, self.proposer)
+    }
+}
+
+impl Round {
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        writer.u64(self.number).text(&self.proposer.to_string());
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            number: reader.u64("the round's number")?,
+            proposer: NodeId::parse(reader.text("the round's proposer")?)?,
+        })
+    }
+}
 
 /// What a designated node signs for its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -177,14 +217,20 @@ impl NodeList {
         self.0.iter().filter(|member| member.roles.votes()).count()
     }
 
-    /// Checks that a majority of this list's voters signed `ballot`.
+    /// Checks that a majority of this list's voters signed `ballot` in
+    /// `round`.
     ///
     /// # Errors
     ///
     /// Refuses a vote from a node that is not a voter, a node that votes
     /// twice, a signature that does not match, and fewer than a majority.
-    pub fn verify_majority(&self, ballot: &Ballot, votes: &[Vote]) -> Result<(), MajorityRefused> {
-        let message = ballot.signing_bytes();
+    pub fn verify_majority(
+        &self,
+        ballot: &Ballot,
+        round: &Round,
+        votes: &[Vote],
+    ) -> Result<(), MajorityRefused> {
+        let message = ballot.signing_bytes(round);
         self.tally(
             votes
                 .iter()
@@ -192,7 +238,7 @@ impl NodeList {
         )
     }
 
-    fn tally<'m>(
+    pub(crate) fn tally<'m>(
         &self,
         votes: impl IntoIterator<Item = (NodeId, &'m [u8], Signature)>,
     ) -> Result<(), MajorityRefused> {
@@ -263,10 +309,12 @@ pub enum MajorityRefused {
     BadSignature(NodeId),
     #[error("{signed} of {voters} voters signed, which is not a majority")]
     Minority { signed: usize, voters: usize },
+    #[error("the votes were cast under another version of the node list")]
+    OtherList(ListVersion),
 }
 
-/// What a voter signs: one change to one version of one record, under one
-/// version of the node list.
+/// What a voter signs, in one round: one change to one version of one
+/// record, under one version of the node list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ballot {
     pub owner: PrincipalId,
@@ -280,25 +328,24 @@ pub struct Ballot {
 
 impl Ballot {
     #[must_use]
-    pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/vote/1");
+    pub fn signing_bytes(&self, round: &Round) -> Vec<u8> {
+        let mut writer = Writer::new("myko/vote/2");
         writer
             .text(&self.owner.to_string())
             .text(&self.root.to_string());
         self.ty.write(&mut writer);
         self.subject.write(&mut writer);
-        writer
-            .u64(self.record.0)
-            .u64(self.list.get())
-            .text(&self.change.to_string());
+        writer.u64(self.record.0).u64(self.list.get());
+        round.write(&mut writer);
+        writer.text(&self.change.to_string());
         writer.finish()
     }
 
     #[must_use]
-    pub fn vote(&self, voter: NodeId, signer: &impl Signer) -> Vote {
+    pub fn vote(&self, round: &Round, voter: NodeId, signer: &impl Signer) -> Vote {
         Vote {
             voter,
-            signature: signer.sign(&self.signing_bytes()),
+            signature: signer.sign(&self.signing_bytes(round)),
         }
     }
 }
@@ -309,21 +356,27 @@ pub struct Vote {
     pub signature: Signature,
 }
 
-fn write_votes(writer: &mut Writer, votes: &[Vote]) {
-    writer.list(votes, |writer, vote| {
+impl Vote {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         writer
-            .text(&vote.voter.to_string())
-            .text(&vote.signature.to_string());
-    });
-}
+            .text(&self.voter.to_string())
+            .text(&self.signature.to_string());
+    }
 
-fn read_votes(reader: &mut Reader<'_>) -> Result<Vec<Vote>, Malformed> {
-    let votes = reader.list("the votes", |reader| {
-        Ok(Vote {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
             voter: NodeId::parse(reader.text("a voter")?)?,
             signature: Signature::parse(reader.text("a vote")?)?,
         })
-    })?;
+    }
+}
+
+fn write_votes(writer: &mut Writer, votes: &[Vote]) {
+    writer.list(votes, |writer, vote| vote.write(writer));
+}
+
+fn read_votes(reader: &mut Reader<'_>) -> Result<Vec<Vote>, Malformed> {
+    let votes = reader.list("the votes", Vote::read)?;
     // NOTE(ts): a repeated voter is ordered but not ascending, so it is
     // refused here as a second encoding of one proof.
     strictly_ascending(&votes, |vote| vote.voter, "votes are ordered by voter")?;
@@ -331,21 +384,28 @@ fn read_votes(reader: &mut Reader<'_>) -> Result<Vec<Vote>, Malformed> {
 }
 
 /// The proof a strict entry carries: the votes, the record version they
-/// decided and the node list version they were cast under.
+/// decided, and the node list version and the round they were cast in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub record: RecordVersion,
     pub list: ListVersion,
+    pub round: Round,
     votes: Vec<Vote>,
 }
 
 impl Decision {
     #[must_use]
-    pub fn new(record: RecordVersion, list: ListVersion, mut votes: Vec<Vote>) -> Self {
+    pub fn new(
+        record: RecordVersion,
+        list: ListVersion,
+        round: Round,
+        mut votes: Vec<Vote>,
+    ) -> Self {
         votes.sort_by_key(|vote| vote.voter);
         Self {
             record,
             list,
+            round,
             votes,
         }
     }
@@ -357,6 +417,7 @@ impl Decision {
 
     pub(crate) fn write(&self, writer: &mut Writer) {
         writer.u64(self.record.0).u64(self.list.get());
+        self.round.write(writer);
         write_votes(writer, &self.votes);
     }
 
@@ -364,6 +425,7 @@ impl Decision {
         Ok(Self {
             record: RecordVersion(reader.u64("the record version")?),
             list: ListVersion::read(reader)?,
+            round: Round::read(reader)?,
             votes: read_votes(reader)?,
         })
     }

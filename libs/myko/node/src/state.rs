@@ -13,6 +13,12 @@
 //! entry id, the greatest pair first, and its first member is displayed. The
 //! order decides what is displayed and never whether a collision exists.
 //!
+//! A field that the owner's voters decided belongs to them. Of the strict
+//! changes and removals that touch it, the one with the highest version of the
+//! record is current. What it names and its heights decide nothing, and no
+//! relaxed change takes part there, whatever it names and whenever it was
+//! written.
+//!
 //! State is a function of the set of accepted entries and of nothing else:
 //! the arrival order, the clock and the entries' numbers play no part. A name
 //! of an entry the node does not hold is kept, so the entry is replaced when
@@ -40,8 +46,8 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, Root, Seen, Sequence,
-    Subject, TypeName,
+    Authority, ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, RecordVersion,
+    Root, Seen, Sequence, Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 
@@ -150,6 +156,9 @@ struct Write {
     major: u32,
     /// Whether a migration wrote it.
     migrated: bool,
+    /// The version of the record that the owner's voters decided it as.
+    /// `None` for a relaxed write.
+    decided: Option<RecordVersion>,
 }
 
 /// One naming of an entry: where, by whom, at which major, and whether a
@@ -188,18 +197,37 @@ impl SubjectState {
             .any(|write| at.takes(write.major, write.migrated))
     }
 
-    /// Every write and removal that takes part at `at` and that no other one
-    /// replaces in `field`, in a collision's order.
-    fn current(&self, field: &str, at: At<'_>) -> Vec<Alternate> {
-        let mut current: Vec<_> = self
-            .fields
+    /// The writes and removals that touch `field` and take part at `at`.
+    fn writes<'a>(
+        &'a self,
+        field: &str,
+        at: At<'a>,
+    ) -> impl Iterator<Item = (&'a EntryId, &'a Write)> {
+        self.fields
             .get(field)
             .into_iter()
             .flatten()
             .chain(&self.removals)
-            .filter(|(id, write)| {
-                at.takes(write.major, write.migrated)
-                    && !self.replaced(id, write.major, Some(field), at)
+            .filter(move |(_, write)| at.takes(write.major, write.migrated))
+    }
+
+    /// The newest version at which the owner's voters decided `field`.
+    fn decided(&self, field: &str, at: At<'_>) -> Option<RecordVersion> {
+        self.writes(field, at)
+            .filter_map(|(_, write)| write.decided)
+            .max()
+    }
+
+    /// Every write and removal that takes part at `at` and that no other one
+    /// replaces in `field`, in a collision's order. Once the voters decided
+    /// the field, only the newest version they decided does.
+    fn current(&self, field: &str, at: At<'_>) -> Vec<Alternate> {
+        let decided = self.decided(field, at);
+        let mut current: Vec<_> = self
+            .writes(field, at)
+            .filter(|(id, write)| match decided {
+                Some(_) => write.decided == decided,
+                None => !self.replaced(id, write.major, Some(field), at),
             })
             .map(|(id, write)| Alternate {
                 value: write.value.clone(),
@@ -269,7 +297,13 @@ impl State {
             return;
         };
         let major = change.ty.major;
-        if standing.shelf() == Shelf::Held {
+        let decided = match &change.authority {
+            Authority::Strict(decision) => Some(decision.record),
+            Authority::Relaxed => None,
+        };
+        // NOTE(ts): the voters made a decision, whatever became of the chain
+        // or the statement of the node that carries it.
+        if decided.is_none() && standing.shelf() == Shelf::Held {
             self.set_aside.insert(id, major);
             return;
         }
@@ -306,6 +340,7 @@ impl State {
                             height: edit.seen.height(),
                             major,
                             migrated,
+                            decided,
                         },
                     );
                     name(&edit.seen, Scope::Field(field.clone()), state);
@@ -320,6 +355,7 @@ impl State {
                         height: seen.height(),
                         major,
                         migrated,
+                        decided,
                     },
                 );
                 name(seen, Scope::Subject, state);
@@ -560,6 +596,11 @@ impl State {
         at: At<'_>,
         to: u32,
     ) -> Vec<Rewrite> {
+        // NOTE(ts): only the voters replace what they decided. It is shown as
+        // it was written, and holds no level back.
+        if state.decided(field, at).is_some() {
+            return Vec::new();
+        }
         let sources = state.current(field, at);
         // NOTE(ts): only when `to` is the level. A value that arrives beside one
         // in the level's shape is for a person to settle, so it stays as it was

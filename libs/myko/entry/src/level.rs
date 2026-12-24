@@ -16,6 +16,7 @@ use crate::{
     content::{Authority, Change, Edit, FieldEdit, FieldEdits, Group, Seen},
     hash::Digest,
     id::{MigrationId, NodeId, Root},
+    rounds::Motion,
     subject::{Payload, Subject, TypeName},
 };
 
@@ -149,17 +150,61 @@ impl Control {
     }
 }
 
+fn is_at_one_level(ty: &TypeName, subject: &Subject) -> bool {
+    let Subject::Edge { from, to } = subject else {
+        return true;
+    };
+    [(ty, &from.ty), (ty, &to.ty), (&from.ty, &to.ty)]
+        .into_iter()
+        .all(|(left, right)| left.package != right.package || left.major == right.major)
+}
+
+impl Motion {
+    /// Whether every node reads an entry that carries this motion as decided.
+    /// It asks nothing that one voter knows and another may not.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a motion that names a package at two majors, one of a control
+    /// type that is not in its form, and one of what a node reads, which the
+    /// node says alone.
+    pub fn check(&self) -> Result<(), Malformed> {
+        if !is_at_one_level(&self.ty, &self.subject) {
+            return Err(Malformed::Invalid(
+                "a change names each package at one major",
+            ));
+        }
+        if &*self.ty.package != CONTROL {
+            return Ok(());
+        }
+        let (levels, record) = Control::levels();
+        if self.ty == levels {
+            if self.subject != record {
+                return Err(Malformed::Invalid("a root has one level record"));
+            }
+            return Majors::read(&self.edit).map(|_| ());
+        }
+        if &*self.ty.name == READS {
+            return Err(Malformed::Invalid("a node says only what it reads itself"));
+        }
+        Ok(())
+    }
+
+    /// The majors this motion decides, when it is one of the level record.
+    #[must_use]
+    pub fn levels(&self) -> Option<Majors> {
+        (self.ty == Control::levels().0)
+            .then(|| Majors::read(&self.edit).ok())
+            .flatten()
+    }
+}
+
 impl Change {
     /// Whether every type this change names is in one shape for each package.
     /// An edge names its own type and the types of its two ends.
     #[must_use]
     pub fn is_at_one_level(&self) -> bool {
-        let Subject::Edge { from, to } = &self.subject else {
-            return true;
-        };
-        [(&self.ty, &from.ty), (&self.ty, &to.ty), (&from.ty, &to.ty)]
-            .into_iter()
-            .all(|(left, right)| left.package != right.package || left.major == right.major)
+        is_at_one_level(&self.ty, &self.subject)
     }
 
     /// The migration this change belongs to. `None` for a change that a

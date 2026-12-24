@@ -11,9 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntryId, FoundPrincipal, Holder, ListVersion, Member, NodeId, Opened, Place, PrincipalId,
-    PublicKey, Receipt, Removal, Removed, Root, RuleSet, Statement, WallTime,
+    Access, ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery,
+    Durable, EntityRef, EntryId, FoundPrincipal, Holder, ListVersion, Member, NodeId, Opened,
+    Place, PrincipalId, PublicKey, Receipt, Removal, Removed, Root, RuleSet, Statement, Subject,
+    TypeName, WallTime,
 };
 use myko_node::{Standing, Verdict};
 
@@ -423,11 +424,45 @@ impl Set {
                     && self.principal(owner).is_some_and(|founding| {
                         founding
                             .nodes
-                            .verify_majority(&ballot, decision.votes())
+                            .verify_majority(&ballot, &decision.round, decision.votes())
                             .is_ok()
                     })
             }
         }
+    }
+
+    /// Whether an entry says again what the voters decided and later replaced,
+    /// after another entry said it first.
+    fn is_old_news(&self, one: &One, says: &Content) -> bool {
+        let Content::Change(change) = says else {
+            return false;
+        };
+        let Authority::Strict(decision) = &change.authority else {
+            return false;
+        };
+        let others: Vec<_> = self
+            .said()
+            .filter(|(other, _)| other.root == one.root)
+            .filter_map(|(other, content)| match content {
+                Content::Change(other_change) => match &other_change.authority {
+                    Authority::Strict(decision) if same_record(change, other_change) => {
+                        Some((other, other_change, decision.record))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        others
+            .iter()
+            .any(|(_, _, version)| *version > decision.record)
+            && others.iter().any(|(other, other_change, version)| {
+                *version == decision.record
+                    && (other.number, other.id) < (one.number, one.id)
+                    && other_change.ty == change.ty
+                    && other_change.subject == change.subject
+                    && other_change.edit == change.edit
+            })
     }
 
     fn acceptances(&self, root: Root, id: EntryId) -> Vec<&One> {
@@ -509,6 +544,9 @@ impl Set {
                 (true, false) => Plain::Held,
             };
         };
+        if self.is_old_news(one, says) {
+            return Plain::Refused;
+        }
         if !self.counts(one) {
             return Plain::Held;
         }
@@ -639,4 +677,24 @@ impl Set {
             None
         }
     }
+}
+
+/// Whether two strict changes are of one record: the same subject, whatever
+/// major each names a type at. The forms of a control type are types apart.
+fn same_record(one: &Change, other: &Change) -> bool {
+    let same_type = |one: &TypeName, other: &TypeName| {
+        one.package == other.package
+            && one.name == other.name
+            && (&*one.package != CONTROL || one.major == other.major)
+    };
+    let same_end =
+        |one: &EntityRef, other: &EntityRef| one.id == other.id && same_type(&one.ty, &other.ty);
+    same_type(&one.ty, &other.ty)
+        && match (&one.subject, &other.subject) {
+            (Subject::Entity(one), Subject::Entity(other)) => one == other,
+            (Subject::Edge { from, to }, Subject::Edge { from: f, to: t }) => {
+                same_end(from, f) && same_end(to, t)
+            }
+            _ => false,
+        }
 }

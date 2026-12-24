@@ -1,0 +1,518 @@
+//! Deciding one version of a strict record, by numbered rounds.
+//!
+//! This is the whole protocol: what a voter signs, and what a proposer
+//! proposes. It is single-value Paxos for each version of each record, with
+//! signed promises and votes, under one version of the node list. Everything
+//! here is a function of what a voter keeps and of one message. Nothing here
+//! stores, sends, or reads a clock.
+//!
+//! A voter's functions answer with what it must keep. The caller stores that
+//! before the answer leaves.
+
+use std::collections::BTreeMap;
+
+use myko_entry::{
+    Decision, Declined, Finished, LatestVote, ListVersion, MajorityRefused, Malformed, Member,
+    Memory, Motion, NodeId, NodeList, PrincipalId, Promise, Promised, Proposal, PublicKey,
+    RecordVersion, Round, Signer, Term, Vote, WallTime, is_majority,
+};
+
+/// Why a voter does not sign a proposal that an honest proposer never sends.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProposalRefused {
+    #[error("the proposal does not carry the vote of its round's proposer")]
+    NotTheProposers,
+    #[error("the proposal changes another record than its term names")]
+    OtherRecord,
+    #[error("no node reads the change: {0}")]
+    Unsound(Malformed),
+    #[error("the proposal does not carry the version just below its own")]
+    NotTheNextVersion,
+    #[error("the version below is not finished: {0}")]
+    BelowUnfinished(MajorityRefused),
+    #[error("no majority promised the round: {0}")]
+    NoPromises(MajorityRefused),
+    #[error("a promise shows a vote that obliges the proposer to another change")]
+    NotTheHighestVote,
+    #[error("the proposer proposes a second change in one round")]
+    SecondInRound,
+    #[error("the change lowers a level that the version below decided")]
+    LowersALevel,
+}
+
+/// Why a voter signed nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unsigned {
+    Declined(Declined),
+    Refused(ProposalRefused),
+}
+
+impl From<ProposalRefused> for Unsigned {
+    fn from(refused: ProposalRefused) -> Self {
+        Self::Refused(refused)
+    }
+}
+
+/// The version after `finished`.
+fn next(finished: Option<&Finished>) -> Option<RecordVersion> {
+    finished.map_or(RecordVersion(0), Finished::version).next()
+}
+
+/// The one with the higher version.
+pub fn newer(one: Option<Finished>, other: Option<Finished>) -> Option<Finished> {
+    match (one, other) {
+        (Some(one), Some(other)) if other.version() > one.version() => Some(other),
+        (None, other) => other,
+        (one, _) => one,
+    }
+}
+
+/// Whether `motion` may follow `below`, judged by the two alone.
+fn may_follow(motion: &Motion, below: Option<&Finished>) -> Result<(), ProposalRefused> {
+    motion.check().map_err(ProposalRefused::Unsound)?;
+    let (Some(levels), Some(before)) = (
+        motion.levels(),
+        below.and_then(|below| below.motion.levels()),
+    ) else {
+        return Ok(());
+    };
+    let lowers = levels
+        .get()
+        .iter()
+        .any(|(package, to)| before.get().get(package).is_some_and(|was| to < was));
+    if lowers {
+        Err(ProposalRefused::LowersALevel)
+    } else {
+        Ok(())
+    }
+}
+
+/// Whether the promises let the proposer propose `change` at `version`: no
+/// vote they show is at that version or above, or the highest is for it.
+fn is_borne_out(promises: &[Promise], version: RecordVersion, change: &LatestVote) -> bool {
+    promises
+        .iter()
+        .filter_map(|promise| promise.latest)
+        .max()
+        .is_none_or(|top| {
+            top.record < version || top.record == version && top.change == change.change
+        })
+}
+
+/// One voter of the owner's current list.
+#[derive(Clone, Copy)]
+pub struct Seat<'a, S> {
+    pub owner: PrincipalId,
+    pub nodes: &'a NodeList,
+    pub list: ListVersion,
+    pub node: NodeId,
+    pub key: &'a S,
+}
+
+impl<S: Signer> Seat<'_, S> {
+    pub fn voter(&self, node: &NodeId) -> Option<&Member> {
+        self.nodes
+            .member(node)
+            .filter(|member| member.roles.votes())
+    }
+
+    fn key_of(&self, node: &NodeId) -> Option<PublicKey> {
+        self.voter(node).map(|member| member.key)
+    }
+
+    /// Whether `finished` is a version of the record of `term`, decided by
+    /// this list.
+    pub fn verify(&self, term: &Term, finished: &Finished) -> Result<(), MajorityRefused> {
+        finished.verify(self.owner, term.record.root(), self.nodes, self.list)
+    }
+
+    /// The round this voter promised under the list it votes under now.
+    pub fn promised_round(&self, memory: &Memory) -> Option<Round> {
+        memory
+            .promised
+            .and_then(|(list, round)| (list == self.list).then_some(round))
+    }
+
+    /// Whether `round` may be asked for of a voter that keeps `memory`.
+    ///
+    /// NOTE(ts): everything that bounds a round belongs here. Nothing stops a
+    /// lying voter yet from asking for the highest number there is.
+    fn may_ask(&self, memory: &Memory, round: Round) -> Result<(), Round> {
+        match self.promised_round(memory) {
+            Some(promised) if promised > round => Err(promised),
+            _ => Ok(()),
+        }
+    }
+
+    /// Promises `term`, or names the higher round that was promised.
+    pub fn promise(&self, memory: &Memory, term: &Term) -> Result<(Memory, Promised), Round> {
+        self.may_ask(memory, term.round)?;
+        let latest = memory.latest.as_ref();
+        let promised = Promised {
+            promise: term.promise(self.node, latest.map(|(vote, ..)| *vote), self.key),
+            motion: latest.map(|(_, motion, _)| motion.clone()),
+            finished: memory.finished.clone(),
+        };
+        let kept = Memory {
+            promised: Some((self.list, term.round)),
+            ..memory.clone()
+        };
+        Ok((kept, promised))
+    }
+
+    /// Votes for `proposal`, or says why not.
+    pub fn vote(
+        &self,
+        memory: &Memory,
+        proposal: &Proposal,
+        now: WallTime,
+    ) -> Result<(Memory, Vote), Unsigned> {
+        self.check(memory, proposal)?;
+        let Proposal { term, record, .. } = proposal;
+        let ballot = proposal
+            .motion
+            .ballot(self.owner, term.record.root(), *record, self.list);
+        let vote = ballot.vote(&term.round, self.node, self.key);
+        Ok((self.remember(memory, proposal, now), vote))
+    }
+
+    /// Whether this voter may sign `proposal`, its own as well.
+    fn check(&self, memory: &Memory, proposal: &Proposal) -> Result<(), Unsigned> {
+        let term = &proposal.term;
+        let cast = self.cast(proposal);
+        let root = term.record.root();
+        let ballot = proposal
+            .motion
+            .ballot(self.owner, root, proposal.record, self.list);
+        let is_the_proposers = proposal.vote.voter == term.round.proposer
+            && self.key_of(&proposal.vote.voter).is_some_and(|key| {
+                key.verify(&ballot.signing_bytes(&term.round), &proposal.vote.signature)
+                    .is_ok()
+            });
+        if !is_the_proposers {
+            return Err(ProposalRefused::NotTheProposers.into());
+        }
+        if proposal.motion.record(root) != term.record {
+            return Err(ProposalRefused::OtherRecord.into());
+        }
+        let below = proposal.below.as_ref();
+        if next(below) != Some(proposal.record) {
+            return Err(ProposalRefused::NotTheNextVersion.into());
+        }
+        if let Some(below) = below {
+            if below.motion.record(root) != term.record {
+                return Err(ProposalRefused::OtherRecord.into());
+            }
+            self.verify(term, below)
+                .map_err(ProposalRefused::BelowUnfinished)?;
+        }
+        // NOTE(ts): a voter signs a version only with the one below it
+        // finished, so its latest vote is never above the version after the
+        // newest it knows finished. This also refuses every version below
+        // its latest vote.
+        if let Some(newest) = &memory.finished
+            && newest.version() >= proposal.record
+        {
+            return Err(Unsigned::Declined(Declined::Finished(Box::new(
+                newest.clone(),
+            ))));
+        }
+        if let Some(promised) = self
+            .promised_round(memory)
+            .filter(|promised| *promised > term.round)
+        {
+            return Err(Unsigned::Declined(Declined::Promised(promised)));
+        }
+        term.verify_promises(self.nodes, &proposal.promises)
+            .map_err(ProposalRefused::NoPromises)?;
+        if !is_borne_out(&proposal.promises, proposal.record, &cast) {
+            return Err(ProposalRefused::NotTheHighestVote.into());
+        }
+        if memory.latest.as_ref().is_some_and(|(latest, ..)| {
+            latest.record == cast.record
+                && latest.list == cast.list
+                && latest.round == cast.round
+                && latest.change != cast.change
+        }) {
+            return Err(ProposalRefused::SecondInRound.into());
+        }
+        may_follow(&proposal.motion, below)?;
+        Ok(())
+    }
+
+    fn cast(&self, proposal: &Proposal) -> LatestVote {
+        LatestVote {
+            record: proposal.record,
+            list: self.list,
+            round: proposal.term.round,
+            change: proposal.motion.hash(),
+        }
+    }
+
+    /// What a voter keeps once it signs `proposal`. To sign in a round is to
+    /// promise it, so no vote of a lower round ever takes this one's place.
+    fn remember(&self, memory: &Memory, proposal: &Proposal, now: WallTime) -> Memory {
+        let since = memory
+            .latest
+            .as_ref()
+            .filter(|(latest, ..)| latest.record == proposal.record)
+            .map_or(now, |(.., since)| *since);
+        Memory {
+            promised: Some((self.list, proposal.term.round)),
+            latest: Some((self.cast(proposal), proposal.motion.clone(), since)),
+            finished: newer(memory.finished.clone(), proposal.below.clone()),
+        }
+    }
+
+    /// Decides alone, as the one voter of its list. Its own vote is the
+    /// majority, so it promises nobody and tells nobody. It is bound to the
+    /// highest vote it holds as any proposer is, since a longer list that it
+    /// is left of may have decided that.
+    pub fn decide_alone(
+        &self,
+        memory: &Memory,
+        term: &Term,
+        wish: Option<&(RecordVersion, Motion)>,
+    ) -> Result<Choice<Finished>, ProposalRefused> {
+        Ok(match choose([Shown::of(memory)], wish)? {
+            Choice::Nothing(newest) => Choice::Nothing(newest),
+            Choice::Propose(version, motion, below) => {
+                let ballot = motion.ballot(self.owner, term.record.root(), version, self.list);
+                let vote = ballot.vote(&term.round, self.node, self.key);
+                let decision = Decision::new(version, self.list, term.round, vec![vote]);
+                Choice::Propose(version, Finished { motion, decision }, below)
+            }
+        })
+    }
+}
+
+/// What one voter shows a proposer.
+struct Shown<'a> {
+    latest: Option<(&'a LatestVote, &'a Motion)>,
+    finished: Option<&'a Finished>,
+}
+
+impl<'a> Shown<'a> {
+    fn of(memory: &'a Memory) -> Self {
+        Self {
+            latest: memory
+                .latest
+                .as_ref()
+                .map(|(vote, motion, _)| (vote, motion)),
+            finished: memory.finished.as_ref(),
+        }
+    }
+
+    fn by(promised: &'a Promised) -> Self {
+        Self {
+            latest: promised
+                .promise
+                .latest
+                .as_ref()
+                .zip(promised.motion.as_ref()),
+            finished: promised.finished.as_ref(),
+        }
+    }
+}
+
+/// What a proposer may propose, given what a majority showed, itself
+/// included.
+fn choose<'p>(
+    shown: impl IntoIterator<Item = Shown<'p>>,
+    wish: Option<&(RecordVersion, Motion)>,
+) -> Result<Choice, ProposalRefused> {
+    let mut newest: Option<&Finished> = None;
+    let mut top: Option<(&LatestVote, &Motion)> = None;
+    for Shown { latest, finished } in shown {
+        if finished.is_some_and(|finished| {
+            newest.is_none_or(|newest| finished.version() > newest.version())
+        }) {
+            newest = finished;
+        }
+        if latest.is_some_and(|(vote, _)| top.is_none_or(|(top, _)| vote > top)) {
+            top = latest;
+        }
+    }
+    let below = newest.cloned();
+    let Some(version) = next(newest) else {
+        return Ok(Choice::Nothing(below));
+    };
+    if let Some((_, motion)) = top.filter(|(vote, _)| vote.record == version) {
+        return Ok(Choice::Propose(version, motion.clone(), below));
+    }
+    match wish {
+        Some((wanted, motion)) if *wanted == version => {
+            may_follow(motion, newest)?;
+            Ok(Choice::Propose(version, motion.clone(), below))
+        }
+        _ => Ok(Choice::Nothing(below)),
+    }
+}
+
+/// What a proposer does with its majority.
+pub enum Choice<M = Motion> {
+    /// It proposes this at this version, over this one.
+    Propose(RecordVersion, M, Option<Finished>),
+    /// Nothing is half decided, and it wants nothing at the next version. The
+    /// newest finished version is this one.
+    Nothing(Option<Finished>),
+}
+
+/// One proposer's try to decide a version. It lives in memory: a proposer
+/// that stops starts again in a higher round.
+pub struct Attempt {
+    pub term: Term,
+    pub wish: Option<(RecordVersion, Motion)>,
+    pub since: WallTime,
+    /// The highest number a voter answered with.
+    pub highest: u64,
+    heard: BTreeMap<NodeId, Promised>,
+    promises: Vec<Promise>,
+    proposal: Option<Proposal>,
+    votes: BTreeMap<NodeId, Vote>,
+}
+
+impl Attempt {
+    pub const fn new(term: Term, wish: Option<(RecordVersion, Motion)>, since: WallTime) -> Self {
+        Self {
+            highest: term.round.number,
+            term,
+            wish,
+            since,
+            heard: BTreeMap::new(),
+            promises: Vec::new(),
+            proposal: None,
+            votes: BTreeMap::new(),
+        }
+    }
+
+    pub const fn proposal(&self) -> Option<&Proposal> {
+        self.proposal.as_ref()
+    }
+
+    /// The voters that answered the last thing it asked.
+    pub fn answered(&self) -> Vec<NodeId> {
+        if self.proposal.is_some() {
+            self.votes.keys().copied().collect()
+        } else {
+            self.heard.keys().copied().collect()
+        }
+    }
+
+    /// Takes a promise. Refuses one that is not signed for this term, or that
+    /// shows what does not hold together.
+    pub fn promised<S: Signer>(&mut self, seat: &Seat<'_, S>, promised: Promised) -> bool {
+        let Promise { voter, latest, .. } = &promised.promise;
+        let is_signed = seat
+            .key_of(voter)
+            .is_some_and(|key| self.term.is_promised(&promised.promise, &key));
+        let root = self.term.record.root();
+        let shows_its_vote = match (latest, &promised.motion) {
+            (None, None) => true,
+            (Some(latest), Some(motion)) => {
+                latest.change == motion.hash()
+                    && motion.check().is_ok()
+                    && motion.record(root) == self.term.record
+                    && next(promised.finished.as_ref()).is_some_and(|next| latest.record <= next)
+            }
+            _ => false,
+        };
+        let shows_a_finished = promised.finished.as_ref().is_none_or(|finished| {
+            finished.motion.record(root) == self.term.record
+                && seat.verify(&self.term, finished).is_ok()
+        });
+        let holds = is_signed && shows_its_vote && shows_a_finished;
+        if holds && self.proposal.is_none() {
+            self.heard.insert(*voter, promised);
+        }
+        holds
+    }
+
+    /// Whether the promises it heard are a majority with its own.
+    pub fn is_ready<S>(&self, seat: &Seat<'_, S>) -> bool {
+        self.proposal.is_none()
+            && is_majority(self.heard.len().saturating_add(1), seat.nodes.voters())
+    }
+
+    /// What to propose, given what this node keeps itself.
+    pub fn choose(&self, memory: &Memory) -> Result<Choice, ProposalRefused> {
+        choose(
+            self.heard
+                .values()
+                .map(Shown::by)
+                .chain([Shown::of(memory)]),
+            self.wish.as_ref(),
+        )
+    }
+
+    /// Whether its last proposal was decided and it can propose the next
+    /// version in the same round, since a promise covers the record and not
+    /// one version.
+    pub fn holds_the_round<S: Signer>(&self, seat: &Seat<'_, S>, memory: &Memory) -> bool {
+        self.term.list == seat.list
+            && self.highest == self.term.round.number
+            && seat.promised_round(memory) == Some(self.term.round)
+            && self.proposal.as_ref().is_some_and(|proposal| {
+                memory
+                    .finished
+                    .as_ref()
+                    .is_some_and(|finished| finished.version() >= proposal.record)
+            })
+    }
+
+    /// Proposes `motion` with this node's own vote, which obeys the checks of
+    /// any other. Answers what the node must keep before the proposal leaves.
+    pub fn propose<S: Signer>(
+        &mut self,
+        seat: &Seat<'_, S>,
+        memory: &Memory,
+        (record, motion, below): (RecordVersion, Motion, Option<Finished>),
+        now: WallTime,
+    ) -> Result<(Memory, Proposal), Unsigned> {
+        if self.promises.is_empty() {
+            let (_, own) = seat
+                .promise(memory, &self.term)
+                .map_err(|round| Unsigned::Declined(Declined::Promised(round)))?;
+            self.promises = self.heard.values().map(|heard| heard.promise).collect();
+            self.promises.push(own.promise);
+        }
+        let ballot = motion.ballot(seat.owner, self.term.record.root(), record, seat.list);
+        let vote = ballot.vote(&self.term.round, seat.node, seat.key);
+        let proposal = Proposal {
+            term: self.term.clone(),
+            record,
+            motion,
+            below,
+            promises: self.promises.clone(),
+            vote,
+        };
+        seat.check(memory, &proposal)?;
+        self.votes = BTreeMap::from([(seat.node, vote)]);
+        self.proposal = Some(proposal.clone());
+        Ok((seat.remember(memory, &proposal, now), proposal))
+    }
+
+    /// Takes a vote. Answers the finished version when it makes the majority.
+    /// `None` for a vote that is not for the proposal, or changes nothing.
+    pub fn voted<S: Signer>(&mut self, seat: &Seat<'_, S>, vote: Vote) -> Option<Finished> {
+        let Proposal { record, motion, .. } = self.proposal.as_ref()?;
+        if is_majority(self.votes.len(), seat.nodes.voters()) {
+            return None;
+        }
+        let round = self.term.round;
+        let ballot = motion.ballot(seat.owner, self.term.record.root(), *record, seat.list);
+        seat.key_of(&vote.voter)?
+            .verify(&ballot.signing_bytes(&round), &vote.signature)
+            .ok()?;
+        self.votes.insert(vote.voter, vote);
+        is_majority(self.votes.len(), seat.nodes.voters()).then(|| Finished {
+            motion: motion.clone(),
+            decision: Decision::new(
+                *record,
+                seat.list,
+                round,
+                self.votes.values().copied().collect(),
+            ),
+        })
+    }
+}

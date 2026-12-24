@@ -1,3 +1,5 @@
+mod deciding;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -8,7 +10,7 @@ use myko_entry::{
     Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
     ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
     PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
-    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
+    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -21,8 +23,12 @@ use crate::{
         reference::standing,
     },
     state::{Shown, State},
+    strict::ProposalRefused,
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
+
+pub use deciding::finished_of;
+pub use deciding::{Outcome, Step, Waiting};
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -72,6 +78,12 @@ pub enum WriteError {
     /// writer, never a receiver's verdict.
     #[error(transparent)]
     Level(#[from] LevelRefused),
+    #[error("only a voter of the root's owner proposes a strict change")]
+    NotAVoter,
+    #[error("a voter promised the highest round there is")]
+    RoundsUsedUp,
+    #[error(transparent)]
+    Proposal(#[from] ProposalRefused),
 }
 
 /// Whom a write is made for, and what lets this node make it.
@@ -106,6 +118,9 @@ pub struct Node<J, S> {
     /// The entries this node keeps and last answered as refused. The sender
     /// of one is told how it stands when it hands it over again.
     refused: BTreeSet<EntryId>,
+    /// What this node promised and voted, and the versions it tries to
+    /// decide.
+    deciding: deciding::Deciding,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -172,6 +187,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         env: Env,
     ) -> Result<Self, JournalError> {
         let starts = journal.start()?;
+        let deciding = deciding::Deciding::load(journal.notes()?)?;
         let records = load(&journal)?;
         let mut engine = Engine::new(env.clock.now());
         let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
@@ -214,6 +230,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             build,
             levels,
             refused: BTreeSet::new(),
+            deciding,
         })
     }
 
@@ -393,8 +410,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// its designated nodes. The entry is durable before this returns.
     ///
     /// The node states the height of each field, or of the removal, from the
-    /// entries the draft names there. A height in the draft is replaced. The
-    /// votes of a strict draft cover the edit with its heights.
+    /// entries the draft names there. A height in the draft is replaced. A
+    /// strict draft is written as it was voted. [`Node::decide`] makes one.
     ///
     /// The draft's type names the major its values are in, and that must be
     /// the root's level. The node never relabels a value.
@@ -517,12 +534,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The content of the change that `draft` is, as `acting` writes it.
     fn content(&self, root: Root, acting: Acting, draft: Draft, group: Group) -> Content {
-        let edit = draft.edit.map_seen(|field, seen| {
-            let height = self
-                .state
-                .height_above(root, &draft.ty, &draft.subject, field, seen);
-            seen.clone().at(height)
-        });
+        let edit = match draft.authority {
+            // The votes cover the edit with its heights.
+            Authority::Strict(_) => draft.edit,
+            Authority::Relaxed => draft.edit.map_seen(|field, seen| {
+                let height = self
+                    .state
+                    .height_above(root, &draft.ty, &draft.subject, field, seen);
+                seen.clone().at(height)
+            }),
+        };
         Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for: acting.made_for,
@@ -880,8 +901,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The one change that raises each of these packages, and the version of
-    /// the level record it takes. The owner's voters vote on it, and
-    /// [`Node::write`] writes it with their votes.
+    /// the level record it takes. [`Node::decide`] puts it to the
+    /// owner's voters.
     ///
     /// # Errors
     ///
@@ -931,40 +952,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
             self.levels.next_record(&root),
         ))
-    }
-
-    /// This node's vote for `draft` as `record` of its subject. It counts when
-    /// the node is a voter of the root's owner.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a level that this build does not read, or does not state that
-    /// it reads. A receiver cannot check what a voter's build reads, so this
-    /// is the only place that can.
-    pub fn vote(
-        &self,
-        root: Root,
-        draft: &Draft,
-        record: RecordVersion,
-    ) -> Result<Vote, WriteError> {
-        let owner = self.owner_or_refuse(&root)?;
-        if draft.ty == Control::levels().0 {
-            let majors = Majors::read(&draft.edit).map_err(|_| LevelRefused::NothingToRaise)?;
-            for (package, major) in majors.get() {
-                self.build.may_sign(package, *major)?;
-            }
-        }
-        Ok(draft
-            .edit
-            .ballot(
-                owner,
-                root,
-                &draft.ty,
-                &draft.subject,
-                record,
-                ListVersion::FIRST,
-            )
-            .vote(self.identity.node, &self.identity.key))
     }
 
     /// Signs a receipt for every chain head this node holds under `root`. A

@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PublicKey,
-    Root, Sequence, Statement, WallTime,
+    Authority, ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList,
+    PublicKey, RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
 };
 
 use super::{Admission, Kept, Standing, View, admit, answer, judge, link, principal};
@@ -114,6 +114,23 @@ impl Set {
         self.kept
             .values()
             .filter(|kept| self.permitted.contains(&kept.id))
+    }
+
+    /// The permitted entries that carry a decision of `record`.
+    fn decisions<'a>(
+        &'a self,
+        record: &'a RecordId,
+    ) -> impl Iterator<Item = (EntryId, RecordVersion)> + 'a {
+        self.permitted().filter_map(|kept| {
+            let super::Body::Read(Content::Change(change)) = &kept.body else {
+                return None;
+            };
+            let Authority::Strict(decision) = &change.authority else {
+                return None;
+            };
+            (RecordId::new(kept.root, &change.ty, &change.subject) == *record)
+                .then_some((kept.id, decision.record))
+        })
     }
 
     fn statements(&self) -> impl Iterator<Item = (&Kept, &Statement)> {
@@ -252,5 +269,16 @@ impl View for Set {
                 && kept.is_hidden()
                 && self.in_chain.contains(&kept.id)
         })
+    }
+
+    fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {
+        self.decisions(record).map(|(_, version)| version).max()
+    }
+
+    fn carriers(&self, record: &RecordId, version: RecordVersion) -> Vec<EntryId> {
+        self.decisions(record)
+            .filter(|(_, decided)| *decided == version)
+            .map(|(id, _)| id)
+            .collect()
     }
 }

@@ -15,6 +15,7 @@
 //! | `forks` | chain id, number | nothing; a place with two or more ids |
 //! | `set_aside` | entry id | nothing; a record off the accepted shelf |
 //! | `chains` | chain id | nothing; a chain with a stored entry |
+//! | `notes` | name | the note |
 //!
 //! Ids are stored in their text form. Its prefix is fixed and its hash is
 //! lowercase hexadecimal, so text order is id order.
@@ -35,7 +36,7 @@ use std::{
 };
 
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -49,6 +50,7 @@ const PLACES: MultimapTableDefinition<(&str, u64), &str> = MultimapTableDefiniti
 const FORKS: TableDefinition<(&str, u64), ()> = TableDefinition::new("forks");
 const SET_ASIDE: TableDefinition<&str, ()> = TableDefinition::new("set_aside");
 const CHAINS: TableDefinition<&str, ()> = TableDefinition::new("chains");
+const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 
 const FORMAT_KEY: &str = "format";
 const LAYOUT_KEY: &str = "layout";
@@ -57,8 +59,8 @@ const STARTS_KEY: &str = "starts";
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes. Layout 1 kept each chain's
-/// key in its own table and is not read.
-pub const LAYOUT: u32 = 2;
+/// key in its own table, and layout 2 had no notes. Neither is read.
+pub const LAYOUT: u32 = 3;
 
 /// How to open a journal. Anything left `None` takes redb's default.
 #[derive(Debug, Clone, Copy, Default)]
@@ -344,6 +346,7 @@ impl RedbJournal {
             txn.open_table(FORKS)?;
             txn.open_table(SET_ASIDE)?;
             txn.open_table(CHAINS)?;
+            txn.open_table(NOTES)?;
         }
         txn.commit()?;
         Ok(())
@@ -489,8 +492,12 @@ impl Journal for RedbJournal {
         self.guarded(|| self.start_unguarded())
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.guarded(|| self.commit_unguarded(&batch))
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.guarded(|| self.commit_unguarded(&batch, &notes))
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.guarded(|| self.notes_unguarded())
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -543,7 +550,7 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn commit_unguarded(&self, batch: &[Record]) -> Result<(), JournalError> {
+    fn commit_unguarded(&self, batch: &[Record], notes: &[Note]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -585,9 +592,30 @@ impl RedbJournal {
                     set_aside.insert(id.as_str(), ()).map_err(storage)?;
                 }
             }
+            let mut kept = txn.open_table(NOTES).map_err(storage)?;
+            for Note { name, value } in notes {
+                kept.insert(name.as_slice(), value.as_slice())
+                    .map_err(storage)?;
+            }
         }
         // Returning early above drops the transaction, which aborts it.
         txn.commit().map_err(storage)
+    }
+
+    fn notes_unguarded(&self) -> Result<Vec<Note>, JournalError> {
+        let read = self.db.begin_read().map_err(storage)?;
+        let notes = read.open_table(NOTES).map_err(storage)?;
+        notes
+            .iter()
+            .map_err(storage)?
+            .map(|item| {
+                let (name, value) = item.map_err(storage)?;
+                Ok(Note {
+                    name: name.value().to_vec(),
+                    value: value.value().to_vec(),
+                })
+            })
+            .collect()
     }
 
     fn entry_unguarded(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
