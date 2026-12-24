@@ -1,12 +1,13 @@
 # Model checks for the federation target model
 
-Two standard-library Python 3 checkers. Each one explores every interleaving of a small scenario breadth first and
+Three standard-library Python 3 checkers. Each one explores every interleaving of a small scenario breadth first and
 deduplicates states. Both run on one thread.
 
 | checker | run | runtime (measured, one thread) |
 | --- | --- | --- |
 | `entity_edge/check.py` | `python3 model/entity_edge/check.py [-v]` | 29 to 43 s |
 | `federation/check.py` | `python3 model/federation/check.py [-v] [model ...]` | see the table below |
+| `federation/rounds.py` | `python3 model/federation/rounds.py [-v] [group ...]` | about 65 min, peak 8.4 GB. See [ROUNDS.md](federation/ROUNDS.md), the protocol for strict records |
 
 ## entity_edge (carried)
 

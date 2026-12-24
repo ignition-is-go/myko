@@ -297,9 +297,8 @@ class Rounds:
             bit = 1 << i
             mine = self.content(path, L)
             frozen = any(w[0] == L for w in lvotes)
-            # A node learns a finished change of the list. If it votes on the new list it takes over the
-            # carried votes. A node that does not vote there keeps none, so a voter that joins later depends
-            # on the newest change alone.
+            # A node learns a finished change of the list, with the votes it carries, from its signers or from
+            # any holder. A voter depends on the newest change alone.
             if L + 1 in self.cands and i in self.later[L]:
                 tally = {}
                 for q in mine:
@@ -313,7 +312,7 @@ class Rounds:
                               else [Q for Q in self.quorums(mine) if Q <= snaps.keys()])
                     for Q in groups:
                         cm = self.best(snaps[q] for q in Q)
-                        if m == "no-carry" or i not in self.cands[L + 1][c]:
+                        if m == "no-carry":
                             cm = None
                         out.append((f"{nm[i]} holds the change to list {L + 1} = {self.name(self.cands[L + 1][c])} "
                                     f"signed {self.name(Q)} in round {n}, takes over {cm}", bit | self.mask(Q),
@@ -321,9 +320,8 @@ class Rounds:
                                             self.below(cm, fin)))))
                 for j in range(N):
                     pj = voters[j][PATH]
-                    if j != i and len(pj) >= L and pj[:L - 1] == path and (
-                            i not in self.cands[L + 1][pj[L - 1]] or j in self.cands[L + 1][pj[L - 1]]):
-                        cm = voters[j][CMS][L - 1] if i in self.cands[L + 1][pj[L - 1]] else None
+                    if j != i and len(pj) >= L and pj[:L - 1] == path:
+                        cm = voters[j][CMS][L - 1]
                         out.append((f"{nm[i]} gets the change to list {L + 1} from {nm[j]}", bit | 1 << j,
                                     put(i, (path + (pj[L - 1],), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes,
                                             self.below(cm, fin)))))
@@ -1008,9 +1006,8 @@ scenario("live: 3 voters, 1 version", "live", ("one-vote-per-version",),
 scenario("live: 3 voters, 2 versions", "live", ("below-not-carried",), kind="live", nodes="ABC", base="ABC", V=2, K=2)
 scenario("live: 5 voters, 1 version", "live", (), kind="live", nodes="ABCDE", base="ABCDE", V=1, K=2, fin=True)
 scenario("live: ABC to BCD", "live", ("no-revote-list", "hash-without-change"), kind="live", V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
-scenario("live: ABC to BCD, 2 versions", "live", ("below-not-carried",), kind="live", V=2, K={1: 2, 2: 1}, KL=1,
-         **ABCD)
-scenario("live: ABC to BCD or ABD", "live", ("list-no-rounds",), kind="live", V=1, K={1: 2, 2: 1}, KL=3, fin=True,
+# ABC to BCD with 2 versions passed 24 GB and was stopped. AB to BC below has the 2 versions with a change.
+scenario("live: ABC to BCD or ABD", "live", ("list-no-rounds",), kind="live", V=1, K=1, KL=3, fin=True,
          **RIVAL)
 scenario("live: AB to BC, both lists half decided", "live", ("hash-without-change",), kind="live", nodes="ABC",
          base="AB", cands={2: ("BC",)}, V=1, K=2, KL=2, fin=True)

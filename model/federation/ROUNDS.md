@@ -136,4 +136,164 @@ Compared with `libs/myko/entry/src/strict.rs` on the federation branch at f4c20e
 | Both majorities sign a change | Stands, reordered. The new list's majority signs an acceptance first. The old list's majority then decides. Property 1 does not need the acceptances (inferred: the model has no acceptance step) |
 | Two signatures at one version prove a fault | Changes. Two signatures in one round of one version prove it. Signing again in a higher round is normal |
 
-RESULTS
+## Results
+
+Every number in this section is measured. The groups ran one after another under a 24 GB cap. "Steps" is the length of
+the shortest trace. `-v` prints the traces.
+
+**rounds**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| 3 voters, 1 version, rounds 1-4 | 10,919 | 0 s | pass | `vote-below-promise` SPLIT 6, `round-free` SPLIT 6, `round-two-values` SPLIT 8, `forgot-vote` SPLIT 6, `forgot-promise` SPLIT 7, `mixed-rounds-decide` SPLIT 8 |
+| 3 voters, 2 versions, rounds 1-3 | 1,017,048 | 55 s | pass | `vote-below-promise` SPLIT 6, `round-free` SPLIT 6, `round-two-values` SPLIT 8, `forgot-vote` SPLIT 6, `forgot-promise` SPLIT 7 |
+| 4 voters, 1 version, rounds 1-3 | 2,332 | 0 s | pass | `vote-below-promise` SPLIT 8, `round-free` SPLIT 8, `round-two-values` SPLIT 10, `forgot-vote` pass, `forgot-promise` pass |
+| 5 voters, 1 version, rounds 1-3 | 12,430 | 1 s | pass | `vote-below-promise` SPLIT 8, `round-free` SPLIT 8, `round-two-values` SPLIT 10, `forgot-vote` SPLIT 8, `forgot-promise` SPLIT 9 |
+| 1 voter, 2 versions, rounds 1-2 | 192 | 0 s | pass | none |
+
+**change**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| ABC to BCD, R rounds 2 and 2 | 272,751 | 15 s | pass | `no-freeze` SPLIT 11, `no-carry` SPLIT 11, `adopt-lowest` SPLIT 13, `report-own-only` SPLIT 11, `round-before-list` SPLIT 15, `act-on-minority-change` SPLIT 10 |
+| ABC to BCD, finished versions tracked | 308,151 | 18 s | pass | `carry-open-only` SPLIT 12 |
+| ABC to BCD, 2 versions | 922,836 | 57 s | pass | `no-freeze` SPLIT 11, `no-carry` SPLIT 11, `adopt-lowest` SPLIT 14, `carry-open-only` SPLIT 12 |
+| ABC to ABCD | 28,109 | 1 s | pass | `no-carry` SPLIT 13 |
+| ABCD to ABC | 43,421 | 2 s | pass | `no-carry` SPLIT 13 |
+| A to ABC | 4,520 | 0 s | pass | `no-carry` SPLIT 9 |
+| ABC to D | 5,421 | 0 s | pass | `no-carry` SPLIT 9 |
+
+**rival**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| ABC to BCD or ABD, change rounds 1-2 | 347,618 | 16 s | pass | `list-round-free` LIST-SPLIT 6, `list-vote-below-promise` LIST-SPLIT 6, `list-two-values` LIST-SPLIT 8, `no-freeze` SPLIT 11, `no-carry` SPLIT 11 |
+| ABC to BCD or ABD, R rounds 2 and 1 | 5,401,939 | 288 s | pass | none |
+
+**chain**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| ABC to BCD to E | 76,485 | 4 s | pass | `carry-own-only` SPLIT 15, `no-carry` SPLIT 11, `no-freeze` SPLIT 11 |
+| ABC to BCD to CDE | 681,735 | 37 s | pass | none |
+| ABC to BC to BCD, one voter at a time | 15,988 | 1 s | pass | `no-carry` SPLIT 11 |
+
+**live**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| live: 3 voters, 1 version | 22,612 | 1 s | pass | `one-vote-per-version` STUCK 2 |
+| live: 3 voters, 2 versions | 50,931 | 2 s | pass | `below-not-carried` STUCK 5 |
+| live: 5 voters, 1 version | 172,541 | 16 s | pass | none |
+| live: ABC to BCD | 2,775,456 | 182 s | pass | `no-revote-list` STUCK 2, `hash-without-change` STUCK 6 |
+| live: ABC to BCD, premise as first written | 2,775,456 | 181 s | STUCK 2 | none |
+| live: AB to BC, both lists half decided | 8,853 | 0 s | pass | `hash-without-change` STUCK 6 |
+| live: AB to BC, 2 versions | 22,733 | 1 s | pass | `below-not-carried` STUCK 5 |
+| live: AB to BC to C, two changes | 282,831 | 13 s | pass | none |
+| live: A to ABC, both lists half decided | 59,618 | 3 s | pass | none |
+| live: ABC to BCD or ABD | 9,705,009 | 692 s | pass | `list-no-rounds` STUCK 1 |
+
+**removal**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| removal: ABC, rounds 1-3 | 1,277,325 | 37 s | pass | `refuse-at-vote` STUCK 3, `receipt-after-promise` MAJORITY-LOST 5, `cut-ignores-receipts` MAJORITY-LOST 5, `round-free` SPLIT 6, `round-two-cuts` SPLIT 8 |
+| removal: AB to BC, rounds 1-2 | 37,334 | 1 s | pass | `receipts-not-carried` pass, `ignore-taken-receipts` BOTH-STAND 8 |
+| removal: ABC to BCD, round 1 | 2,785,972 | 119 s | pass | `receipts-not-carried` BOTH-STAND 8, `ignore-taken-receipts` BOTH-STAND 8, `receipt-after-vote` MAJORITY-LOST 9, `old-vote-over-receipt` MAJORITY-LOST 13 |
+
+**record**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| finished records, every signer subset | 183,126 | 0 s | pass | `mix-rounds` RECORD, `mix-hashes` RECORD, `other-list` RECORD, `count-non-voter` RECORD, `half-counts` RECORD, `no-carried` CHANGE-RECORD, `no-new-accept` CHANGE-RECORD, `old-minority` CHANGE-RECORD, `new-minority` CHANGE-RECORD, `accept-other-list` CHANGE-RECORD |
+
+**bad**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| C signs twice in a round, nothing else | 2,667 | 0 s | FOUND 4 | none |
+| C hides or signs late, promises not signed | 552 | 0 s | NOT-FOUND 5 | none |
+| C proposes against the promises, not checked | 342 | 0 s | NOT-FOUND 5 | none |
+| C signs twice, late, hides; promises signed | 25,439 | 1 s | FOUND 4 | none |
+| C also invents a vote; promises signed | 16,672 | 1 s | NOT-FOUND 7 | none |
+| B hides votes across ABC to BCD | 14,648 | 0 s | FOUND 11 | none |
+| live: C dishonest, A and B finish | 684,252 | 30 s | pass | none |
+
+**old**
+
+| scenario | states | time | result | mutations, how each ends, steps |
+| --- | --- | --- | --- | --- |
+| check.py rounds, one voter down | 64,224 | 1 s | STUCK 2 | none |
+
+Counts: 45 of 45 rule breaks (a group and a mutation) are caught, none survives. A mutation listed as "pass" in one
+scenario is caught in another one of its group.
+
+**One scenario was not completed.** Property 2 for ABC to BCD with two versions passed 24 GB and was stopped. It is not
+in the registry. AB to BC with two versions stands in for it. The cut is fair for this reason (inferred): what two
+versions add is the finished record below a vote, and that is handed over per vote, whoever the voters are. What three
+voters add is a change signed by a majority that leaves a voter out, and the one-version run covers that.
+
+### Property 1. No version is decided two ways
+
+Holds in every safety run: two versions, up to five voters, one change, two rival changes, two changes in a row, and a
+removal with receipts. A vote may stay undelivered or arrive late in all of them. A voter's state in the model is what
+it keeps on disk, so a restart changes nothing. Keeping less is a mutation (`forgot-vote`, `forgot-promise`).
+
+### Property 2. What can get stuck
+
+**Read literally, the property does not hold.** "A majority of the current list is alive" is not enough, because the
+voters that decided a change may be gone before a new voter hears of it. The shortest trace has two steps. AB promise a
+round of the change from ABC to BCD, and A signs the change. C is lost, and A and B are alive. A signs nothing more
+under the old list. A and B can finish the change, but the new list is B, C, D and only B is alive.
+
+It holds with this premise, checked from every state and for every set of live nodes: the live nodes hold a majority of
+every list from the newest finished change one of them holds up to the newest decided one, and of any undecided list
+that one of them has voted for. So the operating rule is: **do not retire an old voter until a majority of the new
+list holds the finished change.** The acceptances of sentence 9 show that the new voters answered before the old ones
+stop. They do not show that they still answer later. Where the premise fails for good, only a recovery key helps.
+
+The check says that some continuation decides. It does not say that every schedule does.
+
+### Property 3. What a finished record must carry
+
+The `record` group tries every set of signers and every way a vote can be wrong against literal tables. A record is
+refused with votes from two rounds, two hashes, or another list version, with a signer that is not a voter, and with
+exactly half. A change of the list is refused without the carried votes, without a majority of either list, and with
+an acceptance of another list. The group does not cover the added receipts field, which is under the same signature.
+
+### Property 4. One dishonest voter of three
+
+It **can** split a version. Whether that is found depends on what it did:
+
+| what it does | split | found |
+| --- | --- | --- |
+| signs two changes in one round | 4 steps | Yes, by its two votes, from the two finished records alone |
+| hides a vote in a promise, or signs below a promise | 5 steps | Only by its signed promise, if the proposer kept it. Without signed promises, no |
+| hides a vote in its vote for a change of the list | 11 steps | Yes, by that vote, which is in the finished change, and its older vote |
+| proposes a change of its own against the promises it was shown | 5 steps | No |
+| shows a vote it invented in a round it owns, with no promises behind it | 7 steps | No |
+
+It **cannot** decide anything alone, because every majority needs an honest voter. It cannot make an honest voter sign
+two changes in one round. It cannot stop the two honest voters from deciding. A split always shows itself to a node
+that holds both finished records. That node knows that some voter lied, and not always which one.
+
+Proposals could carry the signed promises for every voter to check. That stops the fourth row and not the fifth. To
+stop the fifth, every vote shown must come with the promises behind its round, and so on downward (inferred). The
+protocol does neither, because the design already says that a majority assumes honest voters. This does weaken one
+sentence of the design: two signatures at one version no longer prove a fault. Two in one round do.
+
+### Bounds
+
+- Three voters for most runs, four and five with one version and three rounds. Two competing changes per version.
+- Rounds 1 to 4 at most. More rounds repeat the same step (inferred, the usual induction over rounds).
+- One owner, one ordinary record, versions 1 and 2. Records share only the list (inferred to be independent).
+- One change of the list with one round, or two rival changes with two rounds, or two changes with one round each. The
+  safety runs do not combine three rounds, two versions and two changes. The liveness run with rival changes has three
+  rounds of the change and one round of the record.
+- Liveness reserves the highest round for the live nodes. States that already used that round are not starting points.
+- Acceptances, bad signatures, the size of messages, and time are not modeled.
+- The removal has one key, one fork, one version. Its runs have three rounds with one list, two with AB to BC, one per
+  list with ABC to BCD (safety only), and at most one change of the list, with one round.
+- The property 4 runs have one version and three rounds, or one change and one round. A dishonest voter's receipts are
+  not modeled.
+- Not modeled: recovery keys, checkpoints, and a claim with its result under rounds.
