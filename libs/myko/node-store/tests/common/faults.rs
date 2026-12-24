@@ -10,7 +10,7 @@ use std::{
 };
 
 use myko_entry::{ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, Record};
+use myko_journal::{Journal, JournalError, Note, Noted, Record};
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
@@ -132,6 +132,19 @@ impl Journal for Faulty {
             self.faults.strikes(&self.faults.landed, 1000),
             "commit that landed",
         )
+    }
+
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.check(self.faults.strikes(&self.faults.commits, 1000), "note")?;
+        self.inner.note(notes)?;
+        self.check(
+            self.faults.strikes(&self.faults.landed, 1000),
+            "note that landed",
+        )
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.read(Journal::notes)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -134,6 +134,18 @@ impl<J: Journal> Grouped<J> {
         self.inner.borrow_mut().as_mut().ok_or_else(closed)?.start()
     }
 
+    /// Notes are not grouped. One can say what the node holds, so every entry
+    /// that waits is on the disk before it, and a crash in between leaves a
+    /// node that knows too little of itself and never too much.
+    fn note_down(&self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.flush()?;
+        self.inner
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(closed)?
+            .note(notes)
+    }
+
     fn take_in(&self, batch: Vec<Record>) -> Result<(), JournalError> {
         let mut waiting = self.waiting.borrow_mut();
         waiting.index.commit(batch.clone())?;
@@ -183,6 +195,14 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.take_in(batch)
     }
 
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.0.note_down(notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.0.notes()
+    }
+
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         self.0.entry(id)
     }
@@ -215,6 +235,14 @@ impl<J: Journal> Journal for Grouped<J> {
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
         self.take_in(batch)
+    }
+
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.note_down(notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.read(J::notes)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

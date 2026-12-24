@@ -49,6 +49,8 @@ use crate::{
 /// not be the whole one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Gap {
+    /// The journal failed and the node is stopped, so it knows nothing now.
+    Stopped,
     /// This node did not found the root, and walked no node of the owner to
     /// its end that did or that walked one in turn.
     NeverWalked,
@@ -413,8 +415,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Nothing under a root brings the root in. Anyone can found one, list
     /// this node's key in it and sign a grant to it, so a grant is a reason to
     /// ask a person and none to store anything.
-    #[must_use]
-    pub fn copies(&self, root: &Root) -> bool {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn copies(&self, root: &Root) -> Result<bool, JournalError> {
+        self.running()?;
+        Ok(self.is_copied(root))
+    }
+
+    pub(super) fn is_copied(&self, root: &Root) -> bool {
         self.walks.wants.contains_key(root) || self.founded(root)
     }
 
@@ -433,7 +443,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .given
             .get(&kept.root)
             .is_some_and(|given| given.contains(&kept.chain));
-        (!is_given && kept.key != self.key() && !self.copies(&lender)).then_some(lender)
+        (!is_given && kept.key != self.key() && !self.is_copied(&lender)).then_some(lender)
     }
 
     /// The chains whose entries can change an answer: those whose signer
@@ -449,6 +459,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     fn gap_set(&self, root: &Root, part: &Part) -> BTreeSet<Gap> {
         static NONE: BTreeSet<EntityRef> = BTreeSet::new();
+        if self.failure.is_some() {
+            return BTreeSet::from([Gap::Stopped]);
+        }
         let facts = self.facts(root, part);
         let mut gaps = BTreeSet::new();
         if !facts.walked {
@@ -510,8 +523,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// before any entry it holds or a receipt it holds names. That is as much
     /// as the sources it walked held, of whichever of them had more. What no
     /// source it reached had seen, no gap can name.
-    #[must_use]
-    pub fn gaps(&self, root: &Root, part: &Part) -> Vec<Gap> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn gaps(&self, root: &Root, part: &Part) -> Result<Vec<Gap>, JournalError> {
+        self.running()?;
+        Ok(self.gaps_in(root, part))
+    }
+
+    /// As [`Node::gaps`]. Of a stopped node it says that it is stopped.
+    pub(super) fn gaps_in(&self, root: &Root, part: &Part) -> Vec<Gap> {
         self.gap_set(root, &part.plain()).into_iter().collect()
     }
 
@@ -521,24 +543,37 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// A statement about this node itself that it was not given changes no
     /// answer here. [`Node::gaps`] of [`Part::Mine`] says where one can be.
-    #[must_use]
-    pub fn missing(&self, root: &Root) -> Vec<(Part, Vec<Gap>)> {
-        self.walks
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn missing(&self, root: &Root) -> Result<Vec<(Part, Vec<Gap>)>, JournalError> {
+        self.running()?;
+        Ok(self
+            .walks
             .asked_parts(root)
             .into_iter()
             .filter(|part| *part != Part::Mine)
             .map(|part| {
-                let gaps = self.gaps(root, &part);
+                let gaps = self.gaps_in(root, &part);
                 (part, gaps)
             })
             .filter(|(_, gaps)| !gaps.is_empty())
-            .collect()
+            .collect())
     }
 
     /// The entities and edges of `part` that have a value in any field, each
     /// with its type at the root's level.
-    #[must_use]
-    pub fn list(&self, root: Root, part: &Part) -> Answer<Vec<(TypeName, Subject)>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn list(
+        &self,
+        root: Root,
+        part: &Part,
+    ) -> Result<Answer<Vec<(TypeName, Subject)>>, JournalError> {
+        self.running()?;
         let part = part.plain();
         let members = match &part {
             Part::Under(start) => self.tree.under(root, start),
@@ -569,10 +604,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     .then(|| (at_major(ty, at.level), subject.clone()))
             })
             .collect();
-        Answer {
+        Ok(Answer {
             value,
-            gaps: self.gaps(&root, &part),
-        }
+            gaps: self.gaps_in(&root, &part),
+        })
     }
 
     /// Writes notes, and then lets `then` take them into memory. A node whose

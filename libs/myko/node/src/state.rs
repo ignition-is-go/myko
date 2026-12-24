@@ -471,15 +471,6 @@ impl State {
         std::mem::take(&mut self.touched)
     }
 
-    /// Every subject under `root` that this node holds an accepted change
-    /// of, each with its type at no major.
-    pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {
-        self.subjects
-            .keys()
-            .filter(move |key| key.root == root)
-            .map(|key| (&key.ty, &key.subject))
-    }
-
     /// Whether a subject has a value in any field at `at`.
     pub fn is_live(&self, root: Root, ty: &TypeName, subject: &Subject, at: At<'_>) -> bool {
         self.subjects

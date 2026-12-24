@@ -647,7 +647,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Answer<Shown> {
         Answer {
             value: self.read_shown(root, ty, subject, field),
-            gaps: self.gaps(&root, &Part::subject(ty, subject)),
+            gaps: self.gaps_in(&root, &Part::subject(ty, subject)),
         }
     }
 
@@ -857,7 +857,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// What this node lacks to know every holder of `root`.
     fn holder_gaps(&self, root: &Root) -> Vec<Gap> {
-        let mut gaps = self.gaps(root, &Part::All);
+        let mut gaps = self.gaps_in(root, &Part::All);
         gaps.extend(self.engine.unlisted(root).into_iter().map(Gap::Unjudged));
         gaps
     }
@@ -870,8 +870,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// A holder that keeps a level from rising and was silent for long shows
     /// here. A person decides about it: removing its grant takes it off this
     /// list.
-    #[must_use]
-    pub fn holders(&self, root: &Root) -> Answer<BTreeMap<NodeId, Option<WallTime>>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn holders(
+        &self,
+        root: &Root,
+    ) -> Result<Answer<BTreeMap<NodeId, Option<WallTime>>>, JournalError> {
+        self.running()?;
         let mut value: BTreeMap<_, _> = self
             .engine
             .holders(root)
@@ -899,10 +906,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 *heard = (*heard).max(Some(time));
             }
         }
-        Answer {
+        Ok(Answer {
             value,
             gaps: self.holder_gaps(root),
-        }
+        })
     }
 
     /// Writes every value of `package` under `root` as `to` has it. Nobody
@@ -1236,7 +1243,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // copy costs it no more than reading a header.
         let root = opening.1;
         if self.engine.kept(&header.id()).is_none()
-            && !self.copies(&root)
+            && !self.is_copied(&root)
             && !(header.founds() == Some(root) && self.engine.awaits_founding(&root))
         {
             return Ok(Verdict::NotCopied(root));

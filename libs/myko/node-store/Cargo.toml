@@ -28,6 +28,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 myko-server.workspace = true
+# Exact, as in `myko-journal-redb`, whose files a test changes.
+redb = "=4.6.0"
 # `#[myko_item]` derives name the crate.
 serde.workspace = true
 tokio.workspace = true

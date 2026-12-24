@@ -432,7 +432,7 @@ impl History {
         }
         let project = self.w.project;
         let node = self.w.mesh.node_mut(who)?;
-        if node.gaps(&project, &Part::All).is_empty() || node.want(project, []).is_ok() {
+        if node.gaps(&project, &Part::All)?.is_empty() || node.want(project, []).is_ok() {
             return Err(format!("{who:?} answers though its journal failed").into());
         }
         self.w.mesh.restart(who)?;
@@ -1125,7 +1125,7 @@ impl History {
         parts.push(Part::All);
         parts.extend(["x", "y", "x/a"].map(|id| Part::Under(note_ref(id))));
         for part in parts {
-            if !node.gaps(&project, &part).is_empty() {
+            if !node.gaps(&project, &part)?.is_empty() {
                 continue;
             }
             for (id, change) in &hidden {
@@ -1196,7 +1196,7 @@ impl History {
     fn walk(&mut self, from: Who, to: Who, most: usize, room: usize, tally: &mut Tally) -> Outcome {
         let project = self.w.project;
         let source = self.w.mesh.node(from)?.key();
-        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source);
+        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source)?;
         self.note(format!("{to:?} walks {from:?}, {most} replies of {room}"));
         tally.walks = tally.walks.saturating_add(1);
         self.arm(to)?;
@@ -1221,7 +1221,7 @@ impl History {
     fn walk_lied_to(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
         let room = self.dice.pick(&ROOMS)?;
         let (project, source) = (self.w.project, self.w.mesh.node(from)?.key());
-        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source);
+        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source)?;
         self.note(format!("{to:?} walks {from:?}, which lies, by {room}"));
         let trip = Trip {
             from,
@@ -1247,7 +1247,7 @@ impl History {
                 from,
                 to,
                 room: self.dice.pick(&ROOMS)?,
-                walk: self.w.mesh.node(to)?.walk(self.w.project, source),
+                walk: self.w.mesh.node(to)?.walk(self.w.project, source)?,
                 reply: None,
             };
             self.flights.push(flight);
@@ -1270,7 +1270,7 @@ impl History {
             self.check_claims(to)?;
             tally.crossed = tally.crossed.saturating_add(1);
         } else {
-            let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room) else {
+            let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room)? else {
                 return Ok(());
             };
             self.note(format!("{to:?} asks {from:?} for {room}"));
@@ -1529,7 +1529,7 @@ impl History {
         let may = self.may_read(whole, who)?;
         let (node, reference) = (self.w.mesh.node(who)?, self.w.mesh.node(whole)?);
         let (mine, theirs) = (full(&self.w, who)?, full(&self.w, whole)?);
-        let wants: Vec<Part> = node.wants(&project).cloned().collect();
+        let wants: Vec<Part> = node.wants(&project)?.cloned().collect();
         let ever: BTreeMap<_, _> = NOTES
             .iter()
             .map(|id| (*id, self.ever_under(&theirs, id)))
@@ -1549,7 +1549,7 @@ impl History {
             };
         let mut expected = BTreeSet::new();
         for part in wants.iter().filter(|part| granted(part)) {
-            let gaps = node.gaps(&project, part);
+            let gaps = node.gaps(&project, part)?;
             if !gaps.is_empty() {
                 let unjudged: Vec<_> = gaps
                     .iter()
@@ -1573,8 +1573,8 @@ impl History {
                 }
             }
             let (mut one, mut other) = (
-                node.list(project, part).value,
-                reference.list(project, part).value,
+                node.list(project, part)?.value,
+                reference.list(project, part)?.value,
             );
             one.sort();
             other.sort();
@@ -1592,7 +1592,7 @@ impl History {
             }
         }
         for part in wants.iter().filter(|part| !granted(part)) {
-            if fresh && node.gaps(&project, part).is_empty() {
+            if fresh && node.gaps(&project, part)?.is_empty() {
                 return Err(format!("{who:?} is sure of {part:?} and may not read it").into());
             }
             tally.incomplete = tally.incomplete.saturating_add(1);
@@ -1646,13 +1646,17 @@ impl History {
             }
         }
         for server in self.servers {
-            let gaps = self.w.mesh.node(server)?.gaps(&self.w.project, &Part::All);
+            let gaps = self
+                .w
+                .mesh
+                .node(server)?
+                .gaps(&self.w.project, &Part::All)?;
             if !gaps.is_empty() {
                 return Err(format!("{server:?} is not sure of everything: {gaps:?}").into());
             }
         }
         for who in self.partial().into_iter().chain([self.relay]) {
-            let wants = self.w.mesh.node(who)?.wants(&self.w.project).count();
+            let wants = self.w.mesh.node(who)?.wants(&self.w.project)?.count();
             if wants == 0 || self.dice.chance(30) {
                 self.rescope(who)?;
                 tally.moved = tally.moved.saturating_add(1);
@@ -1672,7 +1676,7 @@ impl History {
                 .w
                 .mesh
                 .node(who)?
-                .wants(&self.w.project)
+                .wants(&self.w.project)?
                 .cloned()
                 .collect();
             let project = self.w.project;

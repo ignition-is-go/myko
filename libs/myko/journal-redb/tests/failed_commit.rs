@@ -373,7 +373,7 @@ fn node_on<J: Journal>(journal: J, seed: u8, count: &Rc<RefCell<u64>>) -> Node<J
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// A node chooses what it copies, walks and stops copying. Whichever write to
+/// A node chooses what it copies, walks, narrows that and stops copying. Whichever write to
 /// the disk fails, it says so and answers nothing more. Opened again it
 /// agrees with its journal, and doing the same again ends the same.
 #[test]
@@ -418,18 +418,20 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
         subject: Subject::Entity("a".into()),
     });
     let mut copy = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), JournalError> {
-        node.want(root, [part.clone()])?;
-        let mut walk = node.walk(root, key);
-        while let Some(ask) = node.ask(&mut walk, 300) {
+        node.want(root, [Part::Of(Scope::Type(note_named("a").ty.plain()))])?;
+        let mut walk = node.walk(root, key)?;
+        while let Some(ask) = node.ask(&mut walk, 300)? {
             let reply = source
                 .serve(&asker, &ask, 300)
                 .unwrap_or_else(|error| panic!("{error}"));
             node.take_reply(&mut walk, &reply)?;
         }
-        Ok(())
+        node.want(root, [part.clone()])
     };
     let wholly = |node: &Node<RedbJournal, Keypair>| {
-        let shown = node.list(root, &part);
+        let shown = node
+            .list(root, &part)
+            .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(shown.value.len(), 1);
         assert!(shown.is_complete());
     };
@@ -448,7 +450,8 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
         if !last {
             assert!(result.is_err(), "write {step} failed unseen");
             assert!(first.failure().is_some());
-            assert!(!first.list(root, &part).is_complete());
+            assert!(first.list(root, &part).is_err());
+            assert!(first.newest(&root).is_err());
             stopped += 1;
         }
         drop(first);

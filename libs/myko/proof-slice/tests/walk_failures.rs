@@ -44,13 +44,13 @@ fn answers(w: &World, who: Who) -> Outcome<Answers> {
     let node = w.mesh.node(who)?;
     let lists = [Part::Under(at("x")), one("z"), one("m")];
     Ok((
-        node.wants(&w.project).cloned().collect(),
-        node.missing(&w.project),
+        node.wants(&w.project)?.cloned().collect(),
+        node.missing(&w.project)?,
         lists
             .iter()
-            .map(|part| node.list(w.project, part).value)
-            .collect(),
-        node.newest(&w.project),
+            .map(|part| Ok(node.list(w.project, part)?.value))
+            .collect::<Outcome<_>>()?,
+        node.newest(&w.project)?,
     ))
 }
 
@@ -84,9 +84,10 @@ fn each_commit(w: &mut World, who: Who, before: &MemoryJournal, step: &Step) -> 
             }
             assert!(taken.is_err(), "commit {works} failed unseen");
             assert!(!node.serves(&w.project));
-            assert!(!node.list(w.project, &one("z")).is_complete());
-            // It forgets what it copied, since the disk can say otherwise.
-            assert_eq!(node.wants(&w.project).count(), 0);
+            // It forgets what it copied, since the disk can say otherwise, and
+            // it says so.
+            assert!(node.list(w.project, &one("z")).is_err());
+            assert!(node.wants(&w.project).is_err());
             w.mesh.restart(who)?;
             assert_eq!(w.mesh.node_mut(who)?.audit()?, []);
             take(w, who, step)?;
@@ -144,7 +145,7 @@ fn each_commit_of_a_walk_can_fail_and_the_next_walk_ends_the_same() -> Outcome {
         assert!(kept.last().is_none_or(|last| *last <= held));
         kept.insert(held);
         if matches!(step, Step::Walk(from) if *from == a) {
-            assert_eq!(w.mesh.node(asker)?.missing(&root), []);
+            assert_eq!(w.mesh.node(asker)?.missing(&root)?, []);
         }
     }
     Ok(())

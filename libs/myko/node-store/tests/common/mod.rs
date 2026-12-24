@@ -388,7 +388,7 @@ pub mod held {
 
     use myko::{prelude::*, wire::MEvent};
     use myko_entry::{ChainId, EntryId, Sequence, Starts};
-    use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+    use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
     use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
     use super::note::StoreNote;
@@ -574,6 +574,16 @@ pub mod held {
                 return Err(JournalError("the disk said nothing more".to_owned()));
             }
             Ok(())
+        }
+
+        /// The store notes nothing itself, so a note is neither held nor
+        /// made to fail.
+        fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+            self.control.lock().records.note(notes)
+        }
+
+        fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+            self.read(MemoryJournal::notes)
         }
 
         fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

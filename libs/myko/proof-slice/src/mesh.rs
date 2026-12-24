@@ -907,7 +907,7 @@ impl Mesh {
         let node = self.node_mut(to)?;
         loop {
             match node.receive(bytes)? {
-                Verdict::NotCopied(root) if !node.copies(&root) => node.want(root, [])?,
+                Verdict::NotCopied(root) if !node.copies(&root)? => node.want(root, [])?,
                 verdict => return Ok(verdict),
             }
         }
@@ -1187,7 +1187,7 @@ impl Mesh {
         lie: impl FnOnce(&Ask, &mut Reply),
     ) -> Outcome<Option<Vec<Taken>>> {
         let asker = self.node(to)?.key();
-        let Some(bytes) = self.node(to)?.ask(walk, room) else {
+        let Some(bytes) = self.node(to)?.ask(walk, room)? else {
             return Ok(None);
         };
         let mut ask = Ask::decode(&bytes)?;
@@ -1204,7 +1204,7 @@ impl Mesh {
     /// `space` bytes.
     pub fn walk_in(&mut self, from: Who, to: Who, root: Root, space: usize) -> Outcome<Vec<Taken>> {
         let source = self.node(from)?.key();
-        let mut walk = self.node(to)?.walk(root, source);
+        let mut walk = self.node(to)?.walk(root, source)?;
         let mut all = Vec::new();
         while let Some(taken) = self.step(&mut walk, from, to, space, |_| ())? {
             all.extend(taken);
@@ -1241,7 +1241,7 @@ impl Mesh {
                 .collect(),
         };
         let source = self.node(from)?.key();
-        let mut walk = self.node(to)?.walk(root, source);
+        let mut walk = self.node(to)?.walk(root, source)?;
         let mut verdicts = Vec::new();
         let mut from_start = Some(known);
         // NOTE(ts): one entry for each reply, so the walk can be cut after any.
@@ -1265,7 +1265,7 @@ impl Mesh {
             })?;
             let Some(taken) = taken else {
                 if std::mem::take(&mut is_again) {
-                    walk = self.node(to)?.walk(root, source);
+                    walk = self.node(to)?.walk(root, source)?;
                     continue;
                 }
                 return Ok(verdicts);

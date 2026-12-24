@@ -158,12 +158,14 @@ impl Two {
         };
         two.asker.0.want(two.w.project, parts.to_vec())?;
         two.walk()?;
-        assert!(parts.iter().all(|part| two.gaps(part) == 0));
+        for part in parts {
+            assert_eq!(two.gaps(part)?, 0);
+        }
         Ok(two)
     }
 
-    fn gaps(&self, part: &Part) -> usize {
-        self.asker.0.gaps(&self.w.project, part).len()
+    fn gaps(&self, part: &Part) -> Outcome<usize> {
+        Ok(self.asker.0.gaps(&self.w.project, part)?.len())
     }
 
     fn write(&mut self, draft: Draft) -> Outcome {
@@ -179,9 +181,9 @@ impl Two {
             count.written.set(0);
             count.noted.set(0);
         }
-        let mut walk = asker.walk(self.w.project, source.key());
+        let mut walk = asker.walk(self.w.project, source.key())?;
         let (mut asks, mut asked_bytes, mut given) = (0_usize, 0_usize, 0_usize);
-        while let Some(ask) = asker.ask(&mut walk, ROOM) {
+        while let Some(ask) = asker.ask(&mut walk, ROOM)? {
             asks = asks.saturating_add(1);
             asked_bytes = asked_bytes.saturating_add(ask.len());
             let reply = source.serve(&asker.key(), &ask, ROOM)?;
@@ -243,7 +245,7 @@ fn a_walk_costs_what_is_missing_whatever_is_held() -> Outcome {
                     two.write(relaxed("one", "title", &[number])?)?;
                 }
                 let cost = two.walk()?;
-                assert_eq!(two.gaps(&part), 0);
+                assert_eq!(two.gaps(&part)?, 0);
                 assert_eq!(cost.given, usize::from(missing));
                 Ok(cost)
             })?);
@@ -266,7 +268,7 @@ fn a_wider_scope_costs_what_it_adds() -> Outcome {
             .0
             .want(two.w.project, [one("one"), one("other")])?;
         let cost = two.walk()?;
-        assert_eq!(two.gaps(&one("other")), 0);
+        assert_eq!(two.gaps(&one("other"))?, 0);
         Ok(cost)
     })?;
     assert_eq!(cost.given, 1);

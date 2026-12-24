@@ -381,7 +381,7 @@ fn a_store_a_newer_build_raised_is_held_and_left_as_it_is() {
     let (node, root) = common::node_of(&folder, newer());
     let subject = myko_entry::Subject::Entity("a".into());
     assert_eq!(
-        node.shown(root, &ty(here() + 1), &subject, "rank"),
+        node.shown(root, &ty(here() + 1), &subject, "rank").value,
         myko_node::Shown::Value(b"7".to_vec())
     );
     drop(node);

@@ -143,6 +143,8 @@ fn with_a_grant(name: &str, ends: WallTime) -> (Arc<NodeStore>, Arc<Control>, Pa
         env(),
     )
     .unwrap();
+    // A node takes nothing of a root that it was not told to copy.
+    other.want(root, []).unwrap();
     let records: Vec<Record> = mine.journal().records().cloned().collect();
     // In the order of the chain, which an id does not follow.
     for number in 1..=records.len() {
@@ -262,7 +264,8 @@ fn a_node_that_stops_in_a_write_is_opened_again_and_each_write_lands_once() {
         let ty = TypeName::new(here.package, "StoreNote", here.major);
         for id in ["mine", "n1", "n2"] {
             assert_eq!(
-                node.shown(root, &ty, &Subject::Entity(id.into()), "title"),
+                node.shown(root, &ty, &Subject::Entity(id.into()), "title")
+                    .value,
                 Shown::Value(b"\"later\"".to_vec()),
                 "{id} after {reads_each_open} reads"
             );
@@ -311,12 +314,15 @@ fn titles(records: MemoryJournal, root: Root, ids: &[&str]) -> Vec<Option<String
     let here = item_origin("StoreNote").unwrap();
     let ty = TypeName::new(here.package, "StoreNote", here.major);
     ids.iter()
-        .map(
-            |id| match node.shown(root, &ty, &Subject::Entity((*id).into()), "title") {
+        .map(|id| {
+            match node
+                .shown(root, &ty, &Subject::Entity((*id).into()), "title")
+                .value
+            {
                 Shown::Value(bytes) => Some(serde_json::from_slice(&bytes).unwrap()),
                 _ => None,
-            },
-        )
+            }
+        })
         .collect()
 }
 

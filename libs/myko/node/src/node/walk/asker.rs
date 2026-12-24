@@ -31,7 +31,16 @@ type Run = (Sequence, Sequence);
 
 impl<J: Journal, S: Signer> Node<J, S> {
     /// The parts of `root` this node copies.
-    pub fn wants(&self, root: &Root) -> impl Iterator<Item = &Part> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn wants(&self, root: &Root) -> Result<impl Iterator<Item = &Part>, JournalError> {
+        self.running()?;
+        Ok(self.wanted(root))
+    }
+
+    fn wanted(&self, root: &Root) -> impl Iterator<Item = &Part> {
         self.walks.wants.get(root).into_iter().flatten()
     }
 
@@ -145,8 +154,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// entries there. Two nodes that give the same one have no newer entry
     /// for each other. One of them can still hold content that the other has
     /// a header of.
-    #[must_use]
-    pub fn newest(&self, root: &Root) -> [u8; 32] {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. Two stopped nodes would
+    /// give the same hash, and so seem to hold the same.
+    pub fn newest(&self, root: &Root) -> Result<[u8; 32], JournalError> {
+        self.running()?;
         let tips: Vec<_> = self
             .told_chains(root)
             .into_iter()
@@ -158,7 +172,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
             .collect();
         let none = BTreeSet::new();
-        newest_digest(&tips, self.walks.wants.get(root).unwrap_or(&none))
+        Ok(newest_digest(
+            &tips,
+            self.walks.wants.get(root).unwrap_or(&none),
+        ))
     }
 
     /// Adds what `from` has to `into`.
@@ -175,9 +192,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Starts a walk of what this node wants of `root` from the node that
     /// signs with `source`. The connection must have proved that key.
-    #[must_use]
-    pub fn walk(&self, root: Root, source: PublicKey) -> Walk {
-        Walk {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. A stopped node does
+    /// not know what it wants, and a walk of nothing would end at once as
+    /// one that lacks nothing.
+    pub fn walk(&self, root: Root, source: PublicKey) -> Result<Walk, JournalError> {
+        self.running()?;
+        Ok(Walk {
             root,
             source,
             stage: if self.walks.wants.get(&root).is_none_or(BTreeSet::is_empty) {
@@ -204,23 +227,26 @@ impl<J: Journal, S: Signer> Node<J, S> {
             blind: Spots::default(),
             named: <(BTreeSet<_>, BTreeSet<_>)>::default(),
             followed: None,
-        }
+        })
     }
 
     /// The next thing to ask the source, for a reply of about `space` bytes.
     /// The ask itself takes about as many at the most, and always names
     /// something. `None` when the walk is done, and then [`Walk::end`] says
     /// why.
-    pub fn ask(&self, walk: &mut Walk, space: usize) -> Option<Vec<u8>> {
-        if self.failure.is_some() {
-            walk.stage = Stage::Done(End::BrokenOff);
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. The walk is over then
+    /// and has no end.
+    pub fn ask(&self, walk: &mut Walk, space: usize) -> Result<Option<Vec<u8>>, JournalError> {
+        self.running()?;
         loop {
             match walk.stage {
-                Stage::Done(_) => return None,
-                Stage::Entries => return Some(self.ask_entries(walk, space).encode()),
+                Stage::Done(_) => return Ok(None),
+                Stage::Entries => return Ok(Some(self.ask_entries(walk, space).encode())),
                 Stage::Headers | Stage::Follow | Stage::Rests if !walk.queue.is_empty() => {
-                    return Some(self.ask_named(walk, space).encode());
+                    return Ok(Some(self.ask_named(walk, space).encode()));
                 }
                 Stage::Headers => {
                     // NOTE(ts): content that came for a header can be a
@@ -412,7 +438,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// knows or this source said.
     fn followed(&self, walk: &Walk) -> BTreeSet<EntityRef> {
         let mut left: Vec<_> = self
-            .wants(&walk.root)
+            .wanted(&walk.root)
             .filter_map(|part| match part {
                 Part::Under(start) => Some(start.clone()),
                 _ => None,
@@ -965,6 +991,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if an entry could not be written. Those before it
     /// stand, and a second sweep goes on from there.
     pub fn sweep(&mut self, root: Root) -> Result<Vec<myko_entry::Entry>, WriteError> {
+        self.running()?;
         let mut swept = Vec::new();
         if !self.engine.lists(&root, &self.key()) {
             return Ok(swept);
@@ -1007,7 +1034,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     fn is_whole(&self, root: &Root, entity: &EntityRef) -> bool {
         let one = Part::subject(&entity.ty, &Subject::Entity(entity.id.clone()));
-        self.gaps(root, &one).is_empty()
+        self.gaps_in(root, &one).is_empty()
     }
 
     fn is_removed(&self, root: Root, entity: &EntityRef) -> bool {

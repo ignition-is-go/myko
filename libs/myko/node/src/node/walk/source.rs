@@ -150,8 +150,16 @@ impl Page {
 impl<J: Journal, S: Signer> Node<J, S> {
     /// What the node with `key` may read under `root`, by the statements that
     /// stand at this node now. Empty when it may read nothing.
-    #[must_use]
-    pub fn readable(&self, root: &Root, key: &PublicKey) -> Vec<Part> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn readable(&self, root: &Root, key: &PublicKey) -> Result<Vec<Part>, JournalError> {
+        self.running()?;
+        Ok(self.may_be_read(root, key))
+    }
+
+    fn may_be_read(&self, root: &Root, key: &PublicKey) -> Vec<Part> {
         let Ok(owner) = self.engine.owner(root) else {
             return Vec::new();
         };
@@ -207,8 +215,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if !self.serves(&root) {
             return Ok(Reply::Nothing);
         }
-        let theirs = self.readable(&root, asker);
-        let own = self.readable(&root, &self.key());
+        let theirs = self.may_be_read(&root, asker);
+        let own = self.may_be_read(&root, &self.key());
         if theirs.is_empty() {
             return Ok(Reply::Nothing);
         }

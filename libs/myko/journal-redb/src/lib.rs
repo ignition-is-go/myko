@@ -58,8 +58,8 @@ const STARTS_KEY: &str = "starts";
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes. Layout 1 kept each chain's
-/// key in its own table and is not read. Layout 2
-/// had no notes and is not read either.
+/// key in its own table and is not read. Layout 2 had no
+/// notes and is not read either.
 pub const LAYOUT: u32 = 3;
 
 /// The environment variable that sets the bytes of page cache of a journal
@@ -684,7 +684,7 @@ impl Journal for RedbJournal {
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.writing(|| self.commit_unguarded(&batch, true))
+        self.writing(|| self.commit_unguarded(&batch))
     }
 
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
@@ -761,7 +761,7 @@ impl RedbJournal {
     }
 
     fn notes_unguarded(&self) -> Result<Vec<Noted>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let table = read.open_table(NOTES).map_err(storage)?;
         table
             .iter()
@@ -773,9 +773,9 @@ impl RedbJournal {
             .collect()
     }
 
-    /// Stores `batch`. With `keep` set, a header alone leaves the content of
-    /// an entry stored whole where it is, and changes only its shelf.
-    fn commit_unguarded(&self, batch: &[Record], keep: bool) -> Result<(), JournalError> {
+    /// Stores `batch`. A header alone leaves the content of an entry stored
+    /// whole where it is, and changes only its shelf.
+    fn commit_unguarded(&self, batch: &[Record]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -789,14 +789,14 @@ impl RedbJournal {
                 let chain = header.chain().to_string();
                 let place = (chain.as_str(), record.number().get());
                 let kept = match record.delivery() {
-                    Delivery::Withheld(_) if keep => records
+                    Delivery::Withheld(_) => records
                         .get(id.as_str())
                         .map_err(storage)?
                         .map(|stored| decode_stored(&id, stored.value()))
                         .transpose()?
                         .map(|(_, durable)| durable)
                         .filter(|durable| matches!(durable.delivery(), Delivery::Full(_))),
-                    Delivery::Withheld(_) | Delivery::Full(_) => None,
+                    Delivery::Full(_) => None,
                 };
                 let durable = kept.as_ref().unwrap_or_else(|| record.durable());
                 let mut stored = vec![shelf_byte(record.shelf)];

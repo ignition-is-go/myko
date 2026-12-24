@@ -10,12 +10,12 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Delivery, Entry, EntryId, Keypair, Receipt, Removal, Removed, Root, Sequence,
-    Signer as _, Starts, Statement, WallTime,
+    ChainId, Delivery, Entry, EntryId, Keypair, Part, Receipt, Removal, Removed, Root, Scope,
+    Sequence, Signer as _, Starts, Statement, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 use myko_node::{
-    Clock, Entropy, Env, Identity, LevelReading, LevelRefused, Node, Shown, WriteError,
+    Clock, Entropy, Env, Gap, Identity, LevelReading, LevelRefused, Node, Shown, WriteError,
 };
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 
@@ -223,7 +223,7 @@ impl<'a> Bench<'a> {
         assert_eq!(node.standing_of(&id), None);
         let shown = node.shown(root, &note(), &subject, "title");
         assert_eq!(shown.value, Shown::Stopped);
-        assert!(!shown.is_complete());
+        assert_eq!(shown.gaps, [Gap::Stopped]);
         assert_eq!(node.level(&root, &note().package), LevelReading::Stopped);
         assert!(!node.serves(&root));
         assert!(node.fields(root, &note(), &subject).is_err());
@@ -236,6 +236,7 @@ impl<'a> Bench<'a> {
         assert!(node.ready(&root).is_err());
         assert!(node.held(&root).is_err());
         assert!(node.audit().is_err());
+        self.assert_no_walks(node)?;
         assert!(node.expire().is_err());
         assert_eq!(
             node.draft_levels(root, &[(note().package, 2)].into())
@@ -261,6 +262,34 @@ impl<'a> Bench<'a> {
             );
         }
         assert_eq!(self.commits.get(), asked, "the journal was asked again");
+        Ok(())
+    }
+
+    /// A stopped node knows nothing of what it copies. None of these answers
+    /// as a node does that copies nothing, lacks nothing or holds nothing.
+    fn assert_no_walks(&self, node: &mut Failing) -> Outcome {
+        let root = self.root;
+        let key = self.w.mesh.key(self.who)?.public();
+        let part = Part::Of(Scope::Root);
+        assert!(node.copies(&root).is_err());
+        assert!(node.wants(&root).is_err());
+        assert!(node.newest(&root).is_err());
+        assert!(node.gaps(&root, &part).is_err());
+        assert!(node.missing(&root).is_err());
+        assert!(node.list(root, &part).is_err());
+        assert!(node.holders(&root).is_err());
+        assert!(node.readable(&root, &key).is_err());
+        assert!(node.walk(root, key).is_err());
+        assert!(node.serve(&key, &[], 100).is_err());
+        assert!(node.want(root, [part]).is_err());
+        assert!(node.stop_copying(root).is_err());
+        assert!(node.sweep(root).is_err());
+        // A walk that was under way has no end either.
+        let mut walk = self.w.mesh.node(self.who)?.walk(root, key)?;
+        let end = walk.end();
+        assert!(node.ask(&mut walk, 100).is_err());
+        assert!(node.take_reply(&mut walk, &[]).is_err());
+        assert_eq!(walk.end(), end);
         Ok(())
     }
 

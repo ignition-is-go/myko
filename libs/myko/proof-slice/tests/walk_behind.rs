@@ -79,12 +79,12 @@ fn an_asker_far_behind_catches_up_in_replies_of_the_room_given() -> Outcome {
         let before = resident();
         let key = w.mesh.node(asker)?.key();
         w.mesh.node_mut(asker)?.want(root, [part.clone()])?;
-        let mut walk = w.mesh.node(asker)?.walk(root, source);
+        let mut walk = w.mesh.node(asker)?.walk(root, source)?;
         let (mut rounds, mut entries) = (0_u64, 0_usize);
         let (mut asked, mut given, mut most) = (0_usize, 0_usize, 0_usize);
         let mut serving = Duration::ZERO;
         let started = Instant::now();
-        while let Some(ask) = w.mesh.node(asker)?.ask(&mut walk, ROOM) {
+        while let Some(ask) = w.mesh.node(asker)?.ask(&mut walk, ROOM)? {
             let from = Instant::now();
             let reply = w.mesh.node_mut(a)?.serve(&key, &ask, ROOM)?;
             serving = serving.saturating_add(from.elapsed());
@@ -104,10 +104,10 @@ fn an_asker_far_behind_catches_up_in_replies_of_the_room_given() -> Outcome {
         );
         assert_eq!(walk.end(), Some(End::Through));
         let node = w.mesh.node(asker)?;
-        assert_eq!(node.missing(&root), []);
+        assert_eq!(node.missing(&root)?, []);
         assert_eq!(
-            node.list(root, &part).value,
-            w.mesh.node(a)?.list(root, &part).value
+            node.list(root, &part)?.value,
+            w.mesh.node(a)?.list(root, &part)?.value
         );
         assert!(most < ROOM.saturating_mul(2));
     }
