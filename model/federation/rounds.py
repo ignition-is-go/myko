@@ -61,7 +61,7 @@ class Rounds:
     """One scenario. `m` names the one rule that is broken, or "intended"."""
 
     def __init__(self, nodes, base, cands=None, V=1, K=2, KL=2, vals=("x", "z"), m="intended",
-                 bad=None, bad_rounds=(), bad_can=("double", "hide"), signed_promises=True,
+                 bad=None, bad_rounds=(), bad_can=("double", "hide", "late"), signed_promises=True,
                  checked_proposals=True, fin=None, sym=True, safety=True):
         self.nodes = nodes
         self.N = len(nodes)
@@ -72,8 +72,10 @@ class Rounds:
         self.bad = None if bad is None else ix[bad]
         self.bad_rounds = frozenset(bad_rounds)
         self.signed_promises, self.checked_proposals = signed_promises, checked_proposals
-        # What the dishonest voter does. double: it signs every value proposed in a round, whatever it promised.
-        # hide: its promise leaves out a vote. invent: it signs a value nobody proposed and shows it in a promise.
+        # What the dishonest voter does. double: it signs two values in one round, as voter or as proposer.
+        # late: it signs in a round below one it promised, or under a list it signed a change of.
+        # hide: its promise, or its vote for a change of the list, leaves out a vote it cast.
+        # invent: it signs a value in a round it owns with no promises behind it, and shows it in a promise.
         self.bad_can = frozenset(bad_can)
         self.safety = safety
         self.maxL = 1 + len(self.cands)
@@ -232,14 +234,11 @@ class Rounds:
         if self.bad is None or msg is None:
             return msg
         # A dishonest voter: a split is expected. What must still hold is checked here.
-        d = self.bad
-        _, records = self.chosen(s[0])
-        clean = {}
-        for v, L, n, x, signers, content in records:
-            if len(signers - {d}) * 2 > len(content):
-                clean.setdefault(v, set()).add(x)
-        if any(len(xs) > 1 for xs in clean.values()):
-            return "HONEST-SPLIT: two finished records conflict and neither needs the dishonest voter's signature"
+        for vs in voters_honest(self, s):
+            seen = {}
+            for w in vs[VOTES]:
+                if seen.setdefault(w[:3], w[3]) != w[3]:
+                    return "HONEST-DOUBLE: an honest voter signed two values in one round"
         if not self.proof(s):
             return "NOT-FOUND: " + msg[7:] + ", and no set of signatures proves who was at fault"
         return None
@@ -251,15 +250,16 @@ class Rounds:
         seen = {}
         for w in mine[VOTES]:
             if seen.setdefault(w[:3], w[3]) != w[3]:
-                return f"two votes in round {w[2]} of version {w[0]}"
+                return f"its two votes in round {w[2]} of version {w[0]}"
         for L, n, rep in dprom:
             for w in mine[VOTES]:
                 if (w[1], w[2]) < (L, n) and (rep is None or self.key(w) > self.key(rep)):
-                    return f"a promise for round {n} that hides its vote in round {w[2]}"
+                    return (f"its promise for round {n} under list {L} does not show its vote in round {w[2]} "
+                            f"under list {w[1]}")
         for L, n, c, snap in mine[LVOTES]:
             for w in mine[VOTES]:
                 if w[1] <= L and (snap is None or self.key(w) > self.key(snap)):
-                    return f"a vote for the list change that hides its vote in round {w[2]}"
+                    return f"its vote for the change of list {L} does not carry its vote in round {w[2]}"
         return None
 
     # ---- steps -----------------------------------------------------------------------------------
@@ -324,20 +324,26 @@ class Rounds:
                 for LL in range(1, L + 1):
                     if i not in self.content(path, LL):
                         continue
+                    todo = [(v, LL, n, x) for pL, n, v, x in pr if pL == LL and n in self.rr(LL, phase)]
                     if "invent" in self.bad_can:
-                        todo = [(v, LL, n, x) for n in self.rr(LL, phase) for v in range(1, V + 1)
-                                for x in (self.vals[:1] if virgin else self.vals)]
-                    else:
-                        todo = [(v, LL, n, x) for pL, n, v, x in pr if pL == LL and n in self.rr(LL, phase)]
+                        # A vote nobody else sees until a promise shows it. A proposal is the proposer's own
+                        # vote, so it can only invent one in a round it owns.
+                        todo += [(v, LL, n, x) for n in self.rr(LL, phase) if n in self.bad_rounds
+                                 for v in range(1, V + 1) for x in (self.vals[:1] if virgin else self.vals)]
                     for w in todo:
-                        if w not in votes and ("double" in self.bad_can or "invent" in self.bad_can
-                                               or not any(u[:3] == w[:3] for u in votes)):
-                            out.append((f"{nm[i]} (dishonest) signs v{w[0]}={w[3]} in round {w[2]} under list {LL}",
-                                        bit, put(i, (path, mb, votes | {w}, cms, lmb, lvotes, fin))))
-            # Sign a proposed value of R.
+                        if w in votes or "double" not in self.bad_can and any(u[:3] == w[:3] for u in votes):
+                            continue
+                        if "late" not in self.bad_can and ((LL, w[2]) < mb or frozen):
+                            continue
+                        out.append((f"{nm[i]} (dishonest) signs v{w[0]}={w[3]} in round {w[2]} under list {LL}",
+                                    bit, put(i, (path, max(mb, (LL, w[2])), votes | {w}, cms, lmb, lvotes, fin))))
+            # Sign a proposed value of R. Never at a version below its latest vote: it keeps only that vote,
+            # so it could not tell a second value in a round it already signed in.
             if (not frozen or m == "no-freeze") and i != self.bad:
+                mine_latest = self.latest(voters[i])
+                floor = mine_latest[0] if mine_latest else 0
                 for pL, n, v, x in pr:
-                    if pL != L or n not in self.rr(L, phase) or fin >= v:
+                    if pL != L or n not in self.rr(L, phase) or fin >= v or v < floor:
                         continue
                     if (L, n) < mb and m != "vote-below-promise":
                         continue
@@ -392,6 +398,18 @@ class Rounds:
                     vs2[q] = voters[q][:slot] + (n,) + voters[q][slot + 1:]
             return tuple(vs2)
 
+        def own(vs2, w):
+            """A proposal is the proposer's own vote. In a round the dishonest voter owns, that is its vote.
+            None if it may not sign it."""
+            b = vs2[self.bad]
+            if w in b[VOTES]:
+                return vs2
+            if "double" not in self.bad_can and any(u[:3] == w[:3] for u in b[VOTES]):
+                return None
+            if "late" not in self.bad_can and (w[1], w[2]) < b[MB]:
+                return None
+            return vs2[:self.bad] + (b[:VOTES] + (b[VOTES] | {w},) + b[VOTES + 1:],) + vs2[self.bad + 1:]
+
         # Values are interchangeable until one is named, so the first one named is the first in the list.
         free = self.vals[:1] if not pr and not any(vs[VOTES] for vs in voters) else self.vals
         for L in range(1, max(lv) + 1):
@@ -414,9 +432,11 @@ class Rounds:
                     if owned and not self.checked_proposals:
                         for v in range(1, V + 1):
                             for x in free:
-                                if x not in prd.get((L, n, v), ()):
-                                    fix((voters, pr | {(L, n, v, x)}, pl, dprom),
-                                        f"round {n} under list {L} proposes v{v}={x} with no promises shown", 0)
+                                vs2 = own(voters, (v, L, n, x))
+                                if x not in prd.get((L, n, v), ()) and vs2:
+                                    fix((vs2, pr | {(L, n, v, x)}, pl, dprom),
+                                        f"{nm[self.bad]} (dishonest) proposes v{v}={x} in its round {n} under list {L}, "
+                                        f"whatever the promises say", 0)
                         continue
                     for Q in self.quorums(content):
                         if not Q <= elig:
@@ -438,16 +458,22 @@ class Rounds:
                             if m == "need-finished-below" and vq > 1 and max(voters[q][FIN] for q in Q) < vq - 1:
                                 continue
                             have = prd.get((L, n, vq), ())
-                            if have and m != "round-two-values" and not owned:
+                            if have and m != "round-two-values" and not (owned and "double" in self.bad_can):
                                 continue
                             at = [r for r in reps if r[0] == vq]
                             choices = (self.top(at)[3],) if at and m != "round-free" else free
                             for x in choices:
                                 if x not in have:
                                     note = (L, n, lie) if self.bad in Q and self.signed_promises else None
-                                    fix((promise(Q, L, (L, n), MB), pr | {(L, n, vq, x)}, pl,
-                                         dprom | {note} if note else dprom),
-                                        f"{self.name(Q)} promise round {n} under list {L}, which proposes v{vq}={x}"
+                                    vs2 = promise(Q, L, (L, n), MB)
+                                    if owned:
+                                        vs2 = own(vs2, (vq, L, n, x))
+                                        if vs2 is None:
+                                            continue
+                                    fix((vs2, pr | {(L, n, vq, x)}, pl, dprom | {note} if note else dprom),
+                                        f"{self.name(Q)} promise round {n} under list {L}"
+                                        + (f" to {nm[self.bad]} (dishonest)" if owned else "")
+                                        + f", which proposes v{vq}={x}"
                                         + (f" ({nm[self.bad]}'s promise carried {lie})" if self.bad in Q else ""),
                                         self.mask(Q))
         if m != "list-no-rounds":
@@ -508,6 +534,10 @@ class Rounds:
         return any(S >> i & 1 and s[0][i][FIN] >= self.V for i in range(self.N))
 
 
+def voters_honest(model, s):
+    return [vs for i, vs in enumerate(s[0]) if i != model.bad]
+
+
 def bfs_safe(model, post=None):
     """Every state. Returns (states, message, shortest trace)."""
     init = model.init
@@ -515,6 +545,20 @@ def bfs_safe(model, post=None):
     q = deque([init])
     n = 0
     first_split = None
+
+    def replay(s):
+        """The path to s, walked again from the start without sorting interchangeable nodes, so that the
+        names in the trace stay fixed. Returns (labels, the state reached)."""
+        path = [s]
+        while parent[path[-1]] is not None:
+            path.append(parent[path[-1]])
+        path.reverse()
+        cur, labels = init, []
+        for want in path[1:]:
+            lab, cur = next((lab, t) for lab, _, t in model.succ(cur) if model.canon(t) == want)
+            labels.append(lab)
+        return labels, cur
+
     while q:
         s = q.popleft()
         n += 1
@@ -522,11 +566,8 @@ def bfs_safe(model, post=None):
             raise Capped(n)
         msg = model.inv(s)
         if msg:
-            out = []
-            while parent[s] is not None:
-                s, lab = parent[s]
-                out.append(lab)
-            return n, msg, out[::-1]
+            labels, real = replay(s)
+            return n, model.inv(real), labels
         if model.bad is not None and model.split(s):
             if first_split is None:
                 first_split = s
@@ -534,18 +575,13 @@ def bfs_safe(model, post=None):
         for lab, _, t in model.succ(s):
             t = model.canon(t)
             if t not in parent:
-                parent[t] = (s, lab)
+                parent[t] = s
                 q.append(t)
     if post == "split-reachable":
         if first_split is None:
             return n, "NO-SPLIT: the dishonest voter never split a version", []
-        s, out = first_split, []
-        why = model.proof(s)
-        note = model.split(s)
-        while parent[s] is not None:
-            s, lab = parent[s]
-            out.append(lab)
-        return n, f"FOUND: {note[7:]}. Proof of fault: {why}", out[::-1]
+        labels, real = replay(first_split)
+        return n, f"FOUND: {model.split(real)[7:]}. Proof of fault: {model.proof(real)}", labels
     return n, None, None
 
 
@@ -812,11 +848,7 @@ def runs():
             model = Rounds(m=m, **kw)
             if kind == "live":
                 return bfs_live(model, literal)
-            n, msg, trace = bfs_safe(model, "split-reachable" if kind == "bad" else None)
-            if msg and trace and model.classes:
-                # Interchangeable nodes were sorted, so the names in that trace shift. Run again without it.
-                _, msg, trace = bfs_safe(Rounds(m=m, sym=False, **kw), "split-reachable" if kind == "bad" else None)
-            return n, msg, trace
+            return bfs_safe(model, "split-reachable" if kind == "bad" else None)
         R.append((group, name, base_m, "intended" if want is None else f"expect:{want}",
                   lambda thunk=thunk, base_m=base_m: thunk(base_m)))
         for m in muts:
@@ -848,7 +880,7 @@ def main():
             ok = False
         dt = time.time() - t
         times[group] = times.get(group, 0) + dt
-        status = "pass" if msg is None else "FAIL"
+        status = "pass" if msg is None else "ends on"
         note = ""
         if kind == "intended" and msg:
             ok = False
@@ -893,7 +925,70 @@ def main():
 
 
 # ---- scenarios -----------------------------------------------------------------------------------
-scenario("3 voters, 2 versions, rounds 1-3", "safe", SAFE_MUT, nodes="ABC", base="ABC", V=2, K=3)
+# K is the number of rounds of R under each list, KL the number of rounds of each change of the list.
+# In a live run the highest of each is the reserved round.
+ROUND_MUT = ("vote-below-promise", "round-free", "round-two-values", "forgot-vote")
+ABCD = dict(nodes="ABCD", base="ABC", cands={2: ("BCD",)})
+RIVAL = dict(nodes="ABCD", base="ABC", cands={2: ("BCD", "ABD")})
+
+scenario("3 voters, 1 version, rounds 1-4", "rounds", ROUND_MUT + ("mixed-rounds-decide",),
+         nodes="ABC", base="ABC", V=1, K=4)
+scenario("3 voters, 2 versions, rounds 1-3", "rounds", ROUND_MUT, nodes="ABC", base="ABC", V=2, K=3)
+scenario("4 voters, 1 version, rounds 1-3", "rounds", ROUND_MUT, nodes="ABCD", base="ABCD", V=1, K=3)
+scenario("5 voters, 1 version, rounds 1-3", "rounds", ROUND_MUT, nodes="ABCDE", base="ABCDE", V=1, K=3)
+scenario("1 voter, 2 versions, rounds 1-2", "rounds", (), nodes="A", base="A", V=2, K=2)
+
+scenario("ABC to BCD, R rounds 2 and 2", "change",
+         ("no-freeze", "no-carry", "adopt-lowest", "report-own-only", "round-before-list", "act-on-minority-change"),
+         V=1, K=2, KL=1, **ABCD)
+scenario("ABC to BCD, finished versions tracked", "change", ("carry-open-only",),
+         V=1, K={1: 2, 2: 1}, KL=1, fin=True, **ABCD)
+scenario("ABC to BCD, 2 versions", "change", ("no-freeze", "no-carry", "adopt-lowest", "carry-open-only"),
+         V=2, K=1, KL=1, **ABCD)
+scenario("ABC to ABCD", "change", ("no-carry",), nodes="ABCD", base="ABC", cands={2: ("ABCD",)},
+         V=1, K={1: 2, 2: 1}, KL=1)
+scenario("ABCD to ABC", "change", ("no-carry",), nodes="ABCD", base="ABCD", cands={2: ("ABC",)},
+         V=1, K={1: 2, 2: 1}, KL=1)
+scenario("A to ABC", "change", ("no-carry",), nodes="ABC", base="A", cands={2: ("ABC",)}, V=1, K=2, KL=1)
+scenario("ABC to D", "change", ("no-carry",), nodes="ABCD", base="ABC", cands={2: ("D",)}, V=1, K=2, KL=1)
+
+scenario("ABC to BCD or ABD, change rounds 1-2", "rival",
+         ("list-round-free", "list-vote-below-promise", "list-two-values", "no-freeze", "no-carry"),
+         V=1, K=1, KL=2, **RIVAL)
+scenario("ABC to BCD or ABD, R rounds 2 and 1", "rival", (), V=1, K={1: 2, 2: 1}, KL=2, **RIVAL)
+
+scenario("ABC to BCD to E", "chain", ("carry-own-only", "no-carry", "no-freeze"),
+         nodes="ABCDE", base="ABC", cands={2: ("BCD",), 3: ("E",)}, V=1, K=1, KL=1)
+scenario("ABC to BCD to CDE", "chain", (), nodes="ABCDE", base="ABC", cands={2: ("BCD",), 3: ("CDE",)},
+         V=1, K=1, KL=1)
+
+scenario("live: 3 voters, 1 version", "live", ("one-vote-per-version",),
+         kind="live", nodes="ABC", base="ABC", V=1, K=3, fin=True)
+scenario("live: 3 voters, 2 versions", "live", (), kind="live", nodes="ABC", base="ABC", V=2, K=2)
+scenario("live: 5 voters, 1 version", "live", (), kind="live", nodes="ABCDE", base="ABCDE", V=1, K=2, fin=True)
+scenario("live: ABC to BCD", "live", ("no-revote-list",), kind="live", V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
+scenario("live: ABC to BCD, 2 versions", "live", ("need-finished-below",), kind="live", V=2, K={1: 2, 2: 1}, KL=1,
+         **ABCD)
+scenario("live: ABC to BCD or ABD", "live", ("list-no-rounds",), kind="live", V=1, K={1: 2, 2: 1}, KL=3, fin=True,
+         **RIVAL)
+scenario("live: ABC to BCD, premise as first written", "live", (), kind="live", literal=True, want="STUCK",
+         V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
+
+# A proposal is the proposer's own vote in every bad run. Round 2 belongs to the dishonest voter C.
+BAD = dict(kind="bad", nodes="ABC", base="ABC", V=1, K=3, bad="C", bad_rounds=(2,))
+scenario("C signs twice in a round, nothing else", "bad", (), want="FOUND",
+         bad_can=("double",), signed_promises=False, **BAD)
+scenario("C hides or signs late, promises not signed", "bad", (), want="NOT-FOUND", signed_promises=False,
+         bad_can=("hide", "late"), **BAD)
+scenario("C proposes against the promises, not checked", "bad", (), want="NOT-FOUND",
+         bad_can=(), signed_promises=False, checked_proposals=False, **BAD)
+scenario("C signs twice, late, hides; promises signed", "bad", (), want="FOUND", **BAD)
+scenario("C also invents a vote; promises signed", "bad", (), want="NOT-FOUND",
+         bad_can=("double", "hide", "late", "invent"), **BAD)
+scenario("B hides votes across ABC to BCD", "bad", (), want="FOUND", kind="bad", V=1, K=1, KL=1, bad="B",
+         bad_rounds=(), **ABCD)
+scenario("live: C dishonest, A and B finish", "bad", (), kind="live", safety=False, nodes="ABC", base="ABC",
+         V=1, K=3, bad="C", bad_rounds=(2,), bad_can=("double", "hide", "late", "invent"), fin=True)
 
 if __name__ == "__main__":
     main()
