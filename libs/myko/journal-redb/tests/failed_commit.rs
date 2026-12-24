@@ -26,7 +26,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
-use myko_node::{Clock, Draft, Entropy, Env, Identity, Node, WriteError};
+use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, WriteError};
 
 /// Storage that fails one step, counted from when it is armed, and works
 /// again after it.
@@ -145,6 +145,38 @@ fn a_failed_commit_leaves_the_journal_refusing_until_it_is_opened_again() {
     assert!(gone > 0, "no failed commit was gone");
 }
 
+/// As a commit, a start that fails may be in the file.
+#[test]
+fn a_failed_start_leaves_the_journal_refusing_until_it_is_opened_again() {
+    let mut failed = 0;
+    for step in 0.. {
+        let disk = Faulty::new();
+        let mut journal = opened(&disk);
+        assert_eq!(journal.start(), Ok(Starts(1)));
+        disk.arm(Some(step));
+        let result = journal.start();
+        if disk.armed() {
+            assert_eq!(result, Ok(Starts(2)));
+            break;
+        }
+        disk.arm(None);
+        assert!(result.is_err(), "step {step} failed and the start did not");
+        assert!(
+            journal.chains().is_err(),
+            "step {step}: a read was answered"
+        );
+        assert!(journal.start().is_err(), "step {step}: a start was counted");
+        drop(journal);
+        let next = opened(&disk).start();
+        assert!(
+            matches!(next, Ok(Starts(2 | 3))),
+            "step {step}: the next start is {next:?}"
+        );
+        failed += 1;
+    }
+    assert!(failed > 0, "no start failed");
+}
+
 /// A journal that notes every entry it is asked to store.
 struct Noting {
     inner: RedbJournal,
@@ -227,8 +259,14 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
                 clock: Box::new(Still),
                 entropy: Box::new(Counting(Rc::clone(&count))),
             };
-            Node::open(Identity::first(Keypair::from_seed(&[7; 32])), journal, env)
-                .unwrap_or_else(|error| panic!("{error}"))
+            let build = Build::storing().reading(&draft().ty.package, 1);
+            Node::open(
+                Identity::first(Keypair::from_seed(&[7; 32])),
+                journal,
+                build,
+                env,
+            )
+            .unwrap_or_else(|error| panic!("{error}"))
         };
         let mut first = node();
         let key = Keypair::from_seed(&[7; 32]).public();
@@ -248,7 +286,11 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
         let (owner, _) = first
             .found_principal(founding)
             .unwrap_or_else(|error| panic!("{error}"));
-        let root = Root::Principal(owner);
+        // Its founding puts the package of the draft at level 1.
+        let (thing, _) = first
+            .found_thing(owner, draft().ty)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let root = Root::Thing(thing);
         let chain = ChainId::of(&key, &root);
         first
             .write(root, draft())
