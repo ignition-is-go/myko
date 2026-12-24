@@ -1,3 +1,4 @@
+mod seen;
 pub mod walk;
 
 use std::{
@@ -115,6 +116,8 @@ pub struct Node<J, S> {
     tree: Tree,
     /// What this node copies, and how far it knows it.
     walks: Walks,
+    /// When each peer was last connected, as the transport said.
+    seen: BTreeMap<PublicKey, WallTime>,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -203,7 +206,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if !corrected.is_empty() {
             journal.commit(corrected)?;
         }
-        let walks = Walks::read(journal.notes()?)?;
+        let (seen, notes) = seen::split(journal.notes()?)?;
+        let walks = Walks::read(notes)?;
         let mut node = Self {
             identity,
             journal,
@@ -216,6 +220,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             refused: BTreeSet::new(),
             tree: Tree::default(),
             walks,
+            seen,
         };
         node.reindex(&records);
         node.finish_narrowing()?;
@@ -236,6 +241,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn key(&self) -> PublicKey {
         self.identity.key.public()
+    }
+
+    /// The key this node signs with, for a transport to prove it by. What it
+    /// signs starts with a kind of its own, so it can never pass for an entry.
+    #[must_use]
+    pub const fn signer(&self) -> &S {
+        &self.identity.key
+    }
+
+    /// The root a chain is under, when this node holds its first entry.
+    #[must_use]
+    pub fn root_of(&self, chain: &ChainId) -> Option<Root> {
+        self.engine.opening(chain).map(|(_, root)| root)
     }
 
     #[must_use]

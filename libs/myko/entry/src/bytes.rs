@@ -37,9 +37,11 @@ fn length(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Writes one value.
 pub struct Writer(Vec<u8>);
 
 impl Writer {
+    #[must_use]
     pub fn new(kind: &str) -> Self {
         let mut writer = Self(Vec::new());
         writer.text(kind);
@@ -79,17 +81,23 @@ impl Writer {
         self
     }
 
+    #[must_use]
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
 }
 
+/// Reads one value.
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
     /// Opens a value of one known kind.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn new(bytes: &'a [u8], kind: &'static str) -> Result<Self, Malformed> {
         let (found, reader) = Self::any(bytes)?;
         if found == kind {
@@ -103,6 +111,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Opens a value and says which kind it claims to be.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn any(bytes: &'a [u8]) -> Result<(&'a str, Self), Malformed> {
         let mut reader = Self { rest: bytes };
         let kind = reader.text("the kind")?;
@@ -124,27 +136,45 @@ impl<'a> Reader<'a> {
             .map_err(|_| Malformed::Truncated(what))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn text(&mut self, what: &'static str) -> Result<&'a str, Malformed> {
         std::str::from_utf8(self.bytes(what)?).map_err(|_| Malformed::NotUtf8(what))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn bytes(&mut self, what: &'static str) -> Result<&'a [u8], Malformed> {
         let len = usize::try_from(self.u64(what)?).map_err(|_| Malformed::Truncated(what))?;
         self.take(len, what)
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn tag(&mut self, what: &'static str) -> Result<u8, Malformed> {
         Ok(u8::from_be_bytes(self.array(what)?))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn u32(&mut self, what: &'static str) -> Result<u32, Malformed> {
         Ok(u32::from_be_bytes(self.array(what)?))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn u64(&mut self, what: &'static str) -> Result<u64, Malformed> {
         Ok(u64::from_be_bytes(self.array(what)?))
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub fn list<T>(
         &mut self,
         what: &'static str,
@@ -158,6 +188,9 @@ impl<'a> Reader<'a> {
         Ok(items)
     }
 
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
     pub const fn finish(self) -> Result<(), Malformed> {
         if self.rest.is_empty() {
             Ok(())

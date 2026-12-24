@@ -36,6 +36,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.walks.wants.get(root).into_iter().flatten()
     }
 
+    /// The roots this node was told to copy, or holds an entry of.
+    #[must_use]
+    pub fn roots(&self) -> BTreeSet<Root> {
+        let wanted = self.walks.wants.keys();
+        wanted.chain(self.engine.roots()).copied().collect()
+    }
+
     /// Has this node copy these parts of `root` and no others. With no part
     /// it keeps what it is handed under `root` and asks for nothing. Before
     /// the first call it keeps nothing under a root that it did not found.

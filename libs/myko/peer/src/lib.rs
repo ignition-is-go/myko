@@ -1,0 +1,19 @@
+//! What two Myko nodes say to each other, over any connection that carries
+//! frames in order.
+//!
+//! A [`Hub`] owns a node and knows its connections. It opens no socket, reads
+//! no clock and starts no thread. A driver hands it what arrived and sends
+//! what it gives back, so the same hub serves an endpoint on a server and a
+//! socket in a browser. See the README for what a driver must do.
+
+#![forbid(unsafe_code)]
+
+mod frame;
+mod held;
+mod hub;
+mod options;
+
+pub use frame::{Binding, End, Frame, Front, Hello, News, OVERHEAD, Outcome, Terms};
+pub use held::Held;
+pub use hub::{About, Closing, Event, Handler, Hub, LinkId, Out, Peer, Released, Stopped, kind};
+pub use options::{Admit, Options};

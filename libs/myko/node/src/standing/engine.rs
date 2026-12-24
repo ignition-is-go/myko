@@ -1054,6 +1054,11 @@ impl Engine {
             .collect()
     }
 
+    /// Every root with a chain under it.
+    pub(crate) fn roots(&self) -> impl Iterator<Item = &Root> {
+        self.facts.rooted.keys()
+    }
+
     /// Every chain under `root` with a linked entry.
     pub(crate) fn rooted(&self, root: &Root) -> impl Iterator<Item = &ChainId> {
         self.facts.rooted.get(root).into_iter().flatten()

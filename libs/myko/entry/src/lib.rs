@@ -24,7 +24,7 @@ mod strict;
 mod subject;
 mod walk;
 
-pub use bytes::Malformed;
+pub use bytes::{Malformed, Reader, Writer};
 pub use content::{
     ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
     FreshProof, Group, Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,

@@ -5196,6 +5196,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "myko-peer"
+version = "8.1.0"
+dependencies = [
+ "blake3",
+ "myko-entry",
+ "myko-journal",
+ "myko-node",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "myko-permissions"
 version = "8.1.0"
 dependencies = [

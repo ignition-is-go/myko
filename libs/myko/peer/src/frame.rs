@@ -1,0 +1,292 @@
+//! The frames two nodes send each other, and their one byte form.
+//!
+//! A frame starts with its kind, as every value of the entry format does. A
+//! reader that does not know the kind passes the frame over, so a later
+//! version can add one.
+
+use myko_entry::{Malformed, PublicKey, Reader, Signature, Writer};
+
+const HELLO: &str = "myko/peer/hello/1";
+const TERMS: &str = "myko/peer/terms/1";
+const ASK: &str = "myko/peer/ask/1";
+const ANSWER: &str = "myko/peer/answer/1";
+const TELL: &str = "myko/peer/tell/1";
+
+/// The bytes an ask or an answer takes besides its kind and its body, at the
+/// most.
+pub const OVERHEAD: usize = 128;
+
+/// What names one connection to both of its ends, and to nobody else.
+pub type Binding = [u8; 32];
+
+/// What one end proves its key with. It is the first frame each way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hello {
+    pub key: PublicKey,
+    /// Drawn at each start of the process.
+    pub run: [u8; 16],
+    /// The last connection with this peer that the sender knows is gone.
+    pub lost: Option<Binding>,
+    pub signature: Signature,
+}
+
+/// What a node takes from this peer. It can be sent again when it changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// The longest frame it takes.
+    pub frame_bytes: u64,
+    /// How many bytes of entries it wants in one reply.
+    pub reply_bytes: u64,
+    /// How many asks it takes before it answered the first.
+    pub asks: u64,
+    /// The kinds it answers and hears.
+    pub kinds: Vec<String>,
+}
+
+/// How an ask was answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Body(Vec<u8>),
+    /// The other end does not know the kind.
+    UnknownKind,
+    /// The answer has this many bytes, which is more than the asker takes.
+    TooLong(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Frame {
+    Hello(Hello),
+    Terms(Terms),
+    Ask {
+        id: u64,
+        kind: String,
+        body: Vec<u8>,
+    },
+    Answer {
+        id: u64,
+        outcome: Outcome,
+    },
+    /// Something that wants no answer.
+    Tell {
+        kind: String,
+        body: Vec<u8>,
+    },
+    /// A frame of a kind this version does not know.
+    Unknown(String),
+}
+
+impl Frame {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer;
+        match self {
+            Self::Hello(hello) => {
+                writer = Writer::new(HELLO);
+                writer.text(&hello.key.to_string()).bytes(&hello.run);
+                match &hello.lost {
+                    Some(lost) => writer.tag(1).bytes(lost),
+                    None => writer.tag(0),
+                };
+                writer.text(&hello.signature.to_string());
+            }
+            Self::Terms(terms) => {
+                writer = Writer::new(TERMS);
+                writer
+                    .u64(terms.frame_bytes)
+                    .u64(terms.reply_bytes)
+                    .u64(terms.asks)
+                    .list(&terms.kinds, |writer, kind| {
+                        writer.text(kind);
+                    });
+            }
+            Self::Ask { id, kind, body } => {
+                writer = Writer::new(ASK);
+                writer.u64(*id).text(kind).bytes(body);
+            }
+            Self::Answer { id, outcome } => {
+                writer = Writer::new(ANSWER);
+                writer.u64(*id);
+                match outcome {
+                    Outcome::Body(body) => writer.tag(1).bytes(body),
+                    Outcome::UnknownKind => writer.tag(2),
+                    Outcome::TooLong(bytes) => writer.tag(3).u64(*bytes),
+                };
+            }
+            Self::Tell { kind, body } => {
+                writer = Writer::new(TELL);
+                writer.text(kind).bytes(body);
+            }
+            Self::Unknown(kind) => writer = Writer::new(kind),
+        }
+        writer.finish()
+    }
+
+    /// Reads a frame off a connection.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes that are not a frame of a known kind in its one form.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let (kind, mut reader) = Reader::any(bytes)?;
+        let frame = match kind {
+            HELLO => Self::Hello(Hello {
+                key: PublicKey::parse(reader.text("the key")?)?,
+                run: fixed(&mut reader, "the run")?,
+                lost: match reader.tag("whether a connection was lost")? {
+                    0 => None,
+                    1 => Some(fixed(&mut reader, "the lost connection")?),
+                    tag => return Err(Malformed::UnknownTag { what: "lost", tag }),
+                },
+                signature: Signature::parse(reader.text("the signature")?)?,
+            }),
+            TERMS => Self::Terms(Terms {
+                frame_bytes: reader.u64("the longest frame")?,
+                reply_bytes: reader.u64("the size of a reply")?,
+                asks: reader.u64("the asks")?,
+                kinds: reader.list("the kinds", |reader| Ok(reader.text("a kind")?.to_owned()))?,
+            }),
+            ASK => Self::Ask {
+                id: reader.u64("the id")?,
+                kind: reader.text("the kind of the ask")?.to_owned(),
+                body: reader.bytes("the ask")?.to_vec(),
+            },
+            ANSWER => Self::Answer {
+                id: reader.u64("the id")?,
+                outcome: match reader.tag("the outcome")? {
+                    1 => Outcome::Body(reader.bytes("the answer")?.to_vec()),
+                    2 => Outcome::UnknownKind,
+                    3 => Outcome::TooLong(reader.u64("the size")?),
+                    tag => {
+                        return Err(Malformed::UnknownTag {
+                            what: "outcome",
+                            tag,
+                        });
+                    }
+                },
+            },
+            TELL => Self::Tell {
+                kind: reader.text("the kind of the message")?.to_owned(),
+                body: reader.bytes("the message")?.to_vec(),
+            },
+            kind => return Ok(Self::Unknown(kind.to_owned())),
+        };
+        reader.finish()?;
+        Ok(frame)
+    }
+}
+
+fn fixed<const N: usize>(
+    reader: &mut Reader<'_>,
+    what: &'static str,
+) -> Result<[u8; N], Malformed> {
+    reader
+        .bytes(what)?
+        .try_into()
+        .map_err(|_| Malformed::Truncated(what))
+}
+
+/// Which end of a connection a node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Dialer,
+    Listener,
+}
+
+impl End {
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Dialer => Self::Listener,
+            Self::Listener => Self::Dialer,
+        }
+    }
+}
+
+impl Hello {
+    /// The bytes that prove a key on one connection. They name the
+    /// connection and the end, so a proof is of no use on another one or
+    /// sent back.
+    #[must_use]
+    pub fn signing_bytes(
+        end: End,
+        binding: &Binding,
+        key: &PublicKey,
+        run: &[u8; 16],
+        lost: Option<&Binding>,
+    ) -> Vec<u8> {
+        let mut writer = Writer::new("myko/peer/proof/1");
+        writer
+            .tag(match end {
+                End::Dialer => 1,
+                End::Listener => 2,
+            })
+            .bytes(binding)
+            .text(&key.to_string())
+            .bytes(run)
+            .bytes(lost.map_or(&[], |lost| lost));
+        writer.finish()
+    }
+
+    /// Whether this is a proof of its key by the end `from` of `binding`.
+    #[must_use]
+    pub fn is_proof(&self, from: End, binding: &Binding) -> bool {
+        let message = Self::signing_bytes(from, binding, &self.key, &self.run, self.lost.as_ref());
+        self.key.verify(&message, &self.signature).is_ok()
+    }
+}
+
+/// The root names in a piece of news: what changed at the sender.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct News {
+    pub root: myko_entry::Root,
+    /// The hash of the newest entries the sender holds of each chain. Only a
+    /// peer that may read all of the root is told.
+    pub front: Option<Front>,
+}
+
+/// How far a node is with a root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Front {
+    pub hash: [u8; 32],
+    /// Whether the node knows of nothing that it lacks.
+    pub whole: bool,
+}
+
+impl News {
+    #[must_use]
+    pub fn encode_all(news: &[Self]) -> Vec<u8> {
+        let mut writer = Writer::new("myko/news/1");
+        writer.list(news, |writer, one| {
+            writer.text(&one.root.to_string());
+            match &one.front {
+                Some(front) => writer
+                    .tag(if front.whole { 2 } else { 1 })
+                    .bytes(&front.hash),
+                None => writer.tag(0),
+            };
+        });
+        writer.finish()
+    }
+
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
+    pub fn decode_all(bytes: &[u8]) -> Result<Vec<Self>, Malformed> {
+        let mut reader = Reader::new(bytes, "myko/news/1")?;
+        let news = reader.list("the news", |reader| {
+            Ok(Self {
+                root: myko_entry::Root::parse(reader.text("the root")?)?,
+                front: match reader.tag("how far the sender is")? {
+                    0 => None,
+                    tag @ (1 | 2) => Some(Front {
+                        hash: fixed(reader, "the front")?,
+                        whole: tag == 2,
+                    }),
+                    tag => return Err(Malformed::UnknownTag { what: "front", tag }),
+                },
+            })
+        })?;
+        reader.finish()?;
+        Ok(news)
+    }
+}
