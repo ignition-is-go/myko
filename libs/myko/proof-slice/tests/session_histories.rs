@@ -49,8 +49,10 @@ use myko_node::{
     WriteError, standing,
 };
 use myko_proof_slice::{
-    EVERY_ROLE, Mesh, Outcome, Who, World, head_of, note,
-    plain::{Plain, plain_with, session_holds, voter_accepts},
+    EVERY_ROLE, Mesh, Outcome, Who, World,
+    finality::given_back,
+    head_of, note,
+    plain::{Plain, accepted_on_withdrawn, plain_with, session_holds, voter_accepts},
     provider::{Provider, Said},
     relaxed,
 };
@@ -1225,6 +1227,18 @@ fn against_plain(
             failures.push(format!("{id}: plainly {plainly:?}, the node {node:?}"));
         }
     }
+    let listed: BTreeMap<_, _> = mesh
+        .node(at)?
+        .accepted_on_withdrawn()
+        .into_iter()
+        .map(|(id, on)| (id, on.into_iter().collect::<BTreeSet<_>>()))
+        .collect();
+    let plainly = accepted_on_withdrawn(&set, mesh.now(), providers);
+    if listed != plainly {
+        failures.push(format!(
+            "the list: plainly {plainly:?}, the node {listed:?}"
+        ));
+    }
     for id in sessions {
         let plainly = session_holds(&set, mesh.now(), providers, *id);
         if mesh.node(at)?.session(id).is_some() != plainly {
@@ -1485,6 +1499,28 @@ fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec
     Ok(failures)
 }
 
+/// Hands the rules the set by one entry at a time. Some come as headers first,
+/// and some as headers alone.
+fn grown(set: &[Durable], ours: &BTreeSet<EntryId>, dice: &mut Dice, now: WallTime) -> Vec<String> {
+    let (mut told, mut arrivals): (Vec<Durable>, Vec<Durable>) = set
+        .iter()
+        .cloned()
+        .partition(|one| ours.contains(&one.header().id()));
+    dice.shuffle(&mut told);
+    arrivals.extend(
+        told.iter()
+            .filter(|_| dice.chance(30))
+            .cloned()
+            .map(Durable::withheld),
+    );
+    dice.shuffle(&mut told);
+    for one in told {
+        let alone = dice.chance(8);
+        arrivals.push(if alone { one.withheld() } else { one });
+    }
+    given_back(&arrivals, now)
+}
+
 fn durable(made: &Made) -> Outcome<Durable> {
     match Unverified::from(Delivery::Full(made.entry.clone()))
         .verify(&made.key)
@@ -1655,6 +1691,10 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     }
     for at in [one, late, partial] {
         failures.extend(judge_proofs(&mut history, at, tally)?);
+    }
+    if dice.chance(50) {
+        failures.extend(grown(&set, &ours, &mut dice, now));
+        tally.count("a history grown by one entry at a time");
     }
     if seed.is_multiple_of(10) {
         failures.extend(on_redb(&history, &mut dice, tally)?);

@@ -145,6 +145,25 @@ pub fn voter_accepts<'a>(
     settled(kept, now, providers).voter_accepts(id)
 }
 
+/// The entries that a voter accepted on a sign-in or in a session, with what
+/// of either was withdrawn since.
+#[must_use]
+pub fn accepted_on_withdrawn<'a>(
+    set: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+    providers: &[Provider],
+) -> BTreeMap<EntryId, BTreeSet<EntryId>> {
+    let rules = settled(set, now, providers);
+    rules
+        .permitted
+        .iter()
+        .filter_map(|id| rules.all.get(id))
+        .filter(|one| Set::needs_a_voter(one))
+        .map(|one| (one.id, rules.withdrawn_since(one)))
+        .filter(|(_, on)| !on.is_empty())
+        .collect()
+}
+
 fn settled<'a, 'p>(
     kept: impl IntoIterator<Item = &'a Durable>,
     now: WallTime,
@@ -553,15 +572,52 @@ impl Set<'_> {
             }
     }
 
+    /// What was withdrawn of what this entry's proof and session rest on, once
+    /// a voter accepted it. The key of a session signs out after each visit,
+    /// and that is no reason to look.
+    fn withdrawn_since(&self, one: &One) -> BTreeSet<EntryId> {
+        let (session, proof) = match &one.says {
+            Some(Content::Through(through)) => (through.session, through.proof.as_deref()),
+            Some(Content::Change(change)) => match &change.by {
+                ActsBy::Session { session, proof, .. } => (*session, proof.as_deref()),
+                _ => return BTreeSet::new(),
+            },
+            _ => return BTreeSet::new(),
+        };
+        let mut on = Vec::new();
+        if let Some(proof) = proof {
+            on.extend([proof.page, proof.login, proof.keys]);
+        }
+        let mut found: BTreeSet<EntryId> = BTreeSet::new();
+        if let Some(began) = self.all.get(&session)
+            && let Some(Statement::Session(begun)) = began.says.as_ref().and_then(states)
+        {
+            on.extend([begun.terms.page, begun.terms.login, begun.keys]);
+            if self
+                .withdrawals(session, one)
+                .iter()
+                .any(|by| by.key != begun.terms.key)
+            {
+                found.insert(session);
+            }
+        }
+        found.extend(on.into_iter().filter(|on| self.is_withdrawn(*on, one)));
+        found
+    }
+
     /// Whether some entry in the set, wherever it lies, withdraws this
     /// statement, or would once a voter accepts its proof. One that needs a
     /// voter does not stand in the way of another withdrawal.
     fn is_withdrawn(&self, id: EntryId, judged: &One) -> bool {
+        !self.withdrawals(id, judged).is_empty()
+    }
+
+    fn withdrawals(&self, id: EntryId, judged: &One) -> Vec<&One> {
         let withdraws = |one: &One| match one.says.as_ref().and_then(states) {
             Some(Statement::Removal(removal)) => Some(removal.removes),
             _ => None,
         };
-        self.all.values().any(|one| {
+        let counts = |one: &&One| {
             let waits = || {
                 self.owner(one.root)
                     .is_some_and(|owner| self.lacks_a_voter(one, owner))
@@ -569,7 +625,8 @@ impl Set<'_> {
             withdraws(one) == Some(Removed::Statement(id))
                 && one.id != judged.id
                 && (self.may_say(one) || withdraws(judged).is_none() && waits())
-        })
+        };
+        self.all.values().filter(counts).collect()
     }
 
     fn voter_accepts(&self, id: EntryId) -> bool {

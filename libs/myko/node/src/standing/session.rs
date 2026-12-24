@@ -255,10 +255,18 @@ pub fn is_current<V: View>(view: &V, id: &EntryId) -> bool {
 /// NOTE(ts): one that waits for anything else does not count, since a stranger
 /// can sign an entry that waits for good.
 fn is_withdrawn<V: View>(view: &V, id: &EntryId, judged: &Kept) -> bool {
+    withdrawals(view, id, judged).next().is_some()
+}
+
+fn withdrawals<'a, V: View>(
+    view: &'a V,
+    id: &EntryId,
+    judged: &'a Kept,
+) -> impl Iterator<Item = &'a Kept> {
     view.removals_said(id)
-        .iter()
-        .filter_map(|removal| view.kept(removal))
-        .any(|removal| match permit(view, removal) {
+        .into_iter()
+        .filter_map(|removal| view.kept(&removal))
+        .filter(|removal| match permit(view, removal) {
             Ok(()) => removal.id != judged.id,
             Err(Verdict::Pending(Awaiting::ProofAcceptance(_))) => judged.removes().is_none(),
             Err(_) => false,
@@ -272,11 +280,8 @@ pub fn withdrawn_since<V: View>(view: &V, kept: &Kept) -> Vec<EntryId> {
         return Vec::new();
     };
     let session = stated(view, id);
-    let signed_out = |id: &EntryId| {
-        view.removals_said(id)
-            .iter()
-            .filter_map(|removal| view.kept(removal))
-            .all(|removal| session.is_some_and(|session| removal.key == session.terms.key))
+    let ended = |session: &Session| {
+        withdrawals(view, id, kept).any(|removal| removal.key != session.terms.key)
     };
     let mut on: Vec<EntryId> = proof
         .into_iter()
@@ -284,9 +289,10 @@ pub fn withdrawn_since<V: View>(view: &V, kept: &Kept) -> Vec<EntryId> {
         .chain(
             session
                 .into_iter()
-                .flat_map(|session| rests_on(*id, session)),
+                .flat_map(|session| [session.terms.page, session.terms.login, session.keys]),
         )
-        .filter(|on| is_withdrawn(view, on, kept) && !(on == id && signed_out(on)))
+        .filter(|on| is_withdrawn(view, on, kept))
+        .chain(session.filter(|session| ended(session)).map(|_| *id))
         .collect();
     on.sort_unstable();
     on.dedup();
