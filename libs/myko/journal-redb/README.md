@@ -68,8 +68,8 @@ repair. A batch is in the file whole when `commit` returns, or none of it is.
 - **A power loss in the open that follows a kill.** `power` simulates a disk
   that keeps what was flushed and any part of the rest, in any order. It stops
   a process at every step of its commits, then cuts the power at every step of
-  the next open. In 30,004 such double crashes every journal opened with every
-  reported batch whole (measured). Without the first flush, 96 of 30,012 did
+  the next open. In 30,016 such double crashes every journal opened with every
+  reported batch whole (measured). Without the first flush, 280 of 30,004 did
   not (measured).
 - **A header this build does not know is refused.** The crate reads redb's
   header by offset to find the newer commit. A header that is not laid out as
