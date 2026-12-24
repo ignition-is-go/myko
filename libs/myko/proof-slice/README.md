@@ -76,7 +76,7 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 | `Change` | Writer, made-for, acting evidence, group, type, subject, the edit, the authority and a time. |
 | `Receipt` | Owner, list version, signer, chain heads and a time. |
 | `ChangeNodes` | A change of the owner's node list. |
-| `Statement` | One of the ten statement kinds below. |
+| `Statement` | One of the eleven statement kinds below. |
 | `Through` | A statement a person makes through a session: the session, a fresh proof and the statement. Kind text `myko/through-session/1`. |
 
 A node stores and passes on content of a kind it does not read. It checks the signature, keeps the entry in quarantine as it was written, and hands on the same bytes (measured, `a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read`). The entries after it in that chain do not wait for it, since the chain goes on past what a node cannot judge (read from code).
@@ -119,8 +119,9 @@ A statement says who may act. It is an entry like any other, so it carries its o
 | `myko/removal/1` | what is removed (tag 1 a statement's entry id), then one last entry for each chain, sorted by chain |
 | `myko/login/1` | principal, issuer, subject |
 | `myko/sign-in-page/1` | node id, issuer, client, what it signs in for (tag 1 sessions and the longest one in milliseconds, tag 2 proofs and the greatest age of the sign-in in milliseconds) |
+| `myko/proof-accepted/1` | the entry whose proof a voter accepts |
 | `myko/issuer-keys/1` | issuer, the keys sorted by id (id, modulus, exponent), the last time of issue of a token they are good for |
-| `myko/session/1` | the terms (the page's entry id, the session's key, the rights as root and type in order, the end), then the entry ids of the login and the issuer's keys, and the token |
+| `myko/session/2` | the terms (the entry ids of the page and the login, the session's key, the rights as root and type in order, the end), then the entry id of the issuer's keys, and the token |
 
 A start and an end are each tag 0 for none, or tag 1 and a time. Every kind that has an end has a start, as the roadmap's statement format lists `not-before` beside `not-after`. A statement whose start is after its end has no byte form and is refused. Ids are text. Each kind has a test vector spelled field by field, and every unknown tag is refused (`entry/src/statement_rules.rs`).
 
@@ -136,6 +137,7 @@ Where a statement sits and who signs it:
 
 - A login, a sign-in page and an issuer's keys speak for the owner. A voter signs them, under the owner's own root. A login names the nodes of its person there, so that they can end the person's sessions. One set serves every thing the owner has.
 - A session is signed by the node its page names, under the owner's own root. See Sessions.
+- An acceptance of a proof speaks for the owner. A voter's own key signs it, under the root of the entry it names. Nobody makes one through a session, and nobody removes one.
 
 One voter's signature is enough until strict commit (unit 5) asks for a majority.
 
@@ -189,15 +191,35 @@ A later kind of removal, such as one that retires a key after a fork, is a new t
 
 A person with no node signs in on a page that a node serves. We call that node the edge. The rules are in `node/src/standing/session.rs`.
 
-**What is signed.** The page makes a key and fixes the terms: the page, the key, the rights and the end. The person signs in with their provider, and the hash of the terms is the nonce of that sign-in. The provider signs a token that carries the nonce. The edge states a session with the terms and the token. So every holder checks the person's own sign-in, and the edge's word is not enough. An edge that changes one field of the terms has no token for them.
+**What is signed.** The page makes a key and fixes the terms: the page, the login, the key, the rights and the end. The person signs in with their provider, and the hash of the terms is the nonce of that sign-in. The provider signs a token that carries the nonce. The edge states a session with the terms and the token. So every holder checks the person's own sign-in, and the edge's word is not enough. An edge that changes one field of the terms has no token for them. The login is in the terms, so a sign-in stays that person's when the account passes to somebody else.
+
+The page must know the login before it asks for the sign-in. It learns it from an earlier sign-in for reading (`read_only`), or the browser remembers it.
 
 **What a holder needs.** The login, the page and the issuer's keys, which the owner stated, and the token. It calls nobody. The token's date must be no later than the end stated with the keys. The session must end no later than the token's date plus the longest session of the page. Both compare signed values, so every node answers the same, whatever its clock.
 
 **What a session lets the person do.** Its key signs changes for the person, of the types and under the roots the terms list. A person that does not own the root names their grant as well, and the grant is judged as for any other write. So a session is worth the smaller of its list and what the person holds.
 
-**What needs a fresh proof.** A statement, and a change of a control type. The person signs in again on a proof page, which is on a node of the owner's list with that role. The nonce is the hash of the content and its place in the chain, so a proof is good for one entry. The provider must say when it last asked for the person, and that must be no longer before the token than the page allows. So a silent sign-in proves nothing, even one that names the change.
+**Nobody speaks for a principal but that principal.** An owner can state any login, with a provider of its own, and name anybody in it. So a login counts for what the person does under that owner's roots, as the owner's guest. It lets the person use the grants the owner gave them there, and end their own sessions there. It does not let them state anything for the principal it names, unless that principal is the owner itself. A lending speaks for the lender, so no session under the borrower states or removes one. The lender's own node does.
 
-**How a session ends.**
+**What needs a fresh proof.** A statement, and a change of a control type. The person signs in again on a proof page. The nonce is the hash of the content, its place in the chain, the page and the login, so a proof is good for one entry. The provider must say when it last asked for the person, and that must be no longer before the token than the page allows. So a silent sign-in proves nothing, even one that names the change.
+
+**The proof page is not on the edge.** It is on a node of the owner's list with that role, and not on the node whose page the session began on. An owner with one node cannot meet that, and is let off. A voter also refuses a proof from any node that serves a page for sessions.
+
+#### How a proof is judged
+
+A token says when it was made, and whoever holds a provider's old key can write any date. So no node judges a proof by its date alone.
+
+**What a voter does.** An entry with a proof arrives at a voter of the owner. The voter reads its own clock and what it knows at that moment. It refuses the proof when the person was last asked longer ago than the page allows, or that much ahead of its clock. It refuses when it knows that the session has ended, or that the page, the login or the provider's keys were withdrawn. Otherwise it signs a statement of its own that names the entry, `ProofAccepted`, under the same root (`Node::accept_proof`). It is asked once, when the entry arrives. An acceptance is never withdrawn. What the entry stated is, by a removal of its own.
+
+**What every other node does.** It checks what does not change: the provider's signature, the nonce, the page, the account. It reads no clock. The entry stands once the acceptance of one voter is held and in force. Until then it is kept, it answers `Pending(Awaiting::ProofAcceptance)`, and it shows nothing. The two arrive in either order.
+
+**While no voter can be reached.** The entry waits, and so does everything that rests on it. The entries after it in the chain do not wait. What the session wrote without a proof goes on as before. The interface must show the statement as not yet in force. When a voter comes back within the page's limit, it accepts. When it comes back later, it refuses, and the person signs in again and says it once more. So nothing stands late that nobody judged in time. A person who only wants to sign out needs no voter, since the session's own key ends the session.
+
+**A sole voter** accepts for itself. It serves the page, takes the entry and signs the acceptance, and nobody else is asked. While that node is off, no proof is accepted.
+
+One voter is enough, as for any statement until strict commit (unit 5). A voter that lies can accept a stale proof, and it could state the same thing itself.
+
+#### How a session ends
 
 | By | How | An offline node sees it |
 | --- | --- | --- |
@@ -206,14 +228,21 @@ A person with no node signs in on a page that a node serves. We call that node t
 | The edge, when the provider says so | A removal by the key that signed the session | When the removal arrives |
 | The owner | A removal by a voter. Removing the login, the page or the keys ends every session that rests on it | When the removal arrives |
 | The person | A removal by a voter of the person's own list, or through another session with a proof | When the removal arrives |
+| A copy of its key | Two entries with one number in any chain of the key | When the second arrives |
 
-What was written before the end stands, by the receipt or the removal that says what was before it. Until an offline node hears of a removal it shows what a stolen session writes, and no longer than the session's end.
+**Ending is final.** A session is its terms, not the entry that states them. An end counts as soon as its signer may make it. It counts past a fork of its signer's chain, where a removal of any other statement counts for nothing. It ends every statement of the same terms, held already or stated later, with the same keys of the provider or with others. A person who comes back signs in for new terms.
 
-A statement made through a session rests on its proof and not on the session. It stands after the session ends, and it is withdrawn by a removal of its own.
+**What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. A fork names nothing. After one, a write of the key stands only when receipts of a majority of the owner's voters cover it, below the fork too, and under every root. A voter that knows of the fork names no later head for any chain of that key. So what the voters had seen stands and nothing new does.
+
+Until an offline node hears of an end it shows what a stolen session writes, and no longer than the session's time.
+
+A statement made through a session rests on its proof and its acceptance, and not on the session. It stands after the session ends.
 
 **What a hostile edge can do.** It serves the page, so it runs in the browser while the person is signed in there. It can write what the terms list, until their end, as the person. It can ask for more than the person expects, since the provider's page shows no rights, up to what the person holds and the longest session the page's statement allows. It can hide writes and show false data. It can start a session with a silent sign-in, whenever the browser opens its page and the provider still remembers the person. It cannot start one without the provider's word for that page, last longer, make a statement, or change a control type.
 
-**Requests.** `myko_sign_in::talk` turns messages into messages and does no I/O. The node opens with its id and a random challenge. The session's key signs every message over those two and a number that only grows. A copy is refused at another node, on another connection and a second time. `Node::session` says whether a session holds at this moment.
+**What the token shows.** An entry is kept for good, and a token cannot be cut without breaking its signature. So the page asks the provider for `openid` alone. A node states no session and accepts no proof whose token names the person: a name, an address, a mail address, a phone number, a picture and the like. The error says which claim to turn off at the provider. Every holder of the owner's root still reads the issuer and the subject.
+
+**Requests.** `myko_sign_in::talk` turns messages into messages and does no I/O. The node opens with its id and a random challenge. The session's key signs every message over those two and a number that only grows. A copy is refused at another node, on another connection and a second time. `Node::session` says whether a session holds at this moment, by the clock as it reads now.
 
 **A browser with no key.** Its sign-in has the nonce of one connection's challenge (`read_only`). It reads on that connection, and it states and writes nothing.
 
@@ -221,12 +250,15 @@ A statement made through a session rests on its proof and not on the session. It
 
 **What the provider's keys must be.** RSA of 2048 bits or more, with RS256, which every provider must offer. A provider that rotates its keys gets a second statement, and the sessions under the first go on. A withdrawn set ends its sessions.
 
+**The chains of an ended session.** The roadmap closes them. They leave the comparison of heads at the next receipt, and the next checkpoint drops them. Neither is built. A receipt still names them, and checkpoints are unit 8.
+
 What is left open:
 
 - A login should be unique for each account. Two voters can each state one until strict commit. `begin` lets nobody in by an account that names two people.
 - A statement of a login asks one proof. Whether a second provider needs two is not settled.
-- A provider's old key, once stolen, signs tokens dated before the end of the keys' statement. A receiver does not see that. Withdrawing the statement ends what rests on it.
-- Every holder of the owner's root reads the issuer and subject of the token.
+- A provider's old key, once stolen, begins sessions with tokens dated before the end of the keys' statement. The last of them ends the longest session after that date. A proof with such a token is refused by its age. Withdrawing the statement ends what rests on it.
+- A principal that is not the owner states nothing under the owner's root through a session, not even by a login of its own root. A person who lends hardware does so from a node.
+- Whoever may end a session says where it ended. So a stolen session key can take back what the session wrote, by an end that names an early entry. It cannot add anything.
 - A provider that never says when it asked for the person gives no fresh proofs.
 - A session founds no thing. The roadmap lets one do so when its list names the type under the owner, and a founding is signed by a designated node of the owner today.
 - The roadmap gives a run of an agent a session narrowed to that run. A session here always carries a person's sign-in, so that needs a form of its own.
@@ -423,7 +455,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | A durable journal | `Journal` and `conformance` | A journal on disk, or one for a browser. |
 | The transport | `Node::receive` and `Delivery::encode` | Nodes exchange bytes. An endpoint calls `receive`. |
 | Rule set versions | `RuleSet` | An entry under an unknown rule set is quarantined and says so. |
-| Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The ten statement kinds came in this way. |
+| Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The eleven statement kinds came in this way. |
 | Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session is judged in its own module. |
 | What a removal removes | `Removed` | A statement today. Retiring a key is a new tag with its own fields. |
 | Who holds a grant | `Holder` | A principal or a node. A role is a new tag, and needs state by field to resolve. |
