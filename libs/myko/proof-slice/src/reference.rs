@@ -91,8 +91,9 @@ fn opening(held: &[Record], chain: &ChainId) -> Option<(PublicKey, Root)> {
 /// itself.
 pub type Of = (Root, TypeName, Subject);
 
-/// What every field of every subject shows, worked out from all of `held` by
-/// the rule and nothing else: a change that names another for a field takes
+/// What every field of every subject shows, worked out from all of `held`.
+///
+/// It follows the rule and nothing else: a change that names another for a field takes
 /// its place there, a removal does so in every field, and what is left is
 /// shown. A subject that a migration wrote in is left out, and so is one that
 /// is an edge or a control type.

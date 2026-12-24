@@ -37,7 +37,7 @@ use myko_entry::{
     Sequence, Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
-use myko_node::{HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
+use myko_node::{Awaiting, HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World, head_of, note,
     plain::{Plain, plain},
@@ -507,6 +507,11 @@ impl History {
         };
         let mut change = self.w.mesh.change(self.who(by)?, made_for, draft)?;
         change.by = acts_by;
+        // Now and then it names any entry as its statement, a change among
+        // them.
+        if dice.chance(6) {
+            change.by = ActsBy::Statement(dice.pick(&self.made)?.entry.header().id());
+        }
         let entry = self.sign(
             dice,
             by,
@@ -607,6 +612,11 @@ impl History {
             .iter()
             .map(|head| (head.number.get(), head.entry))
             .collect();
+        let target = if dice.chance(5) {
+            dice.pick(&self.made)?.entry
+        } else {
+            target
+        };
         let removal = Removal::new(Removed::Statement(target.header().id()), last)
             .ok_or("a removal names each chain once")?;
         let entry = self.sign(
@@ -988,9 +998,12 @@ fn contradictions(
                 || Plain::of(less) == Plain::of(more))
             // What is refused for good is refused.
             && (!matches!(&less.verdict, Verdict::Refused(_)) || less.verdict == more.verdict)
-            // Changes say nothing of other entries.
+            // Changes say nothing of other entries, but for one that is named
+            // as a statement: whether it is one is in its content.
             && (!only_changes
                 || headers.contains(&id)
+                || matches!(&less.verdict, Verdict::Pending(Awaiting::Statement(named))
+                    if headers.contains(named))
                 || less.lacks.is_some()
                 || less.verdict == more.verdict
                     && less.in_chain == more.in_chain

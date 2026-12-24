@@ -643,7 +643,7 @@ impl State {
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
             for named in seen.entries().iter().filter(|id| !on_disk.contains(id)) {
-                if let Some(names) = state.named.or_default(*named) {
+                if let Some(names) = state.named.or_default(named) {
                     names.insert((scope.clone(), id, major, migrated), ());
                 }
                 contribution.names.push((*named, scope.clone()));
@@ -660,7 +660,7 @@ impl State {
                         migrated,
                         stands: true,
                     };
-                    if let Some(held) = state.fields.or_default(Arc::clone(&field)) {
+                    if let Some(held) = state.fields.or_default(&field) {
                         held.writes.insert(id, write);
                     }
                     name(&edit.seen, Scope::Field(field.clone()), state);
@@ -887,7 +887,7 @@ impl State {
         names.retain(|(named, _)| is_whole(named));
         self.witnesses.insert(id, names.len());
         for (named, scope) in names {
-            if let Some(names) = state.named.or_default(named) {
+            if let Some(names) = state.named.or_default(&named) {
                 names.insert((scope.clone(), id, major, migrated), ());
             }
             let fields = wrote(&self.by_entry, &named, &stated.key);
@@ -1478,15 +1478,9 @@ mod tests {
             .unwrap_or(default)
     }
 
-    /// One random history of one state that leaves entries on the disk, next
-    /// to one that keeps all of them. Now and then the first is made again
-    /// from its marks, some of them with the last batch not taken in yet.
-    /// Returns how often an entry lay on the disk, and how often a subject
-    /// was read back.
-    fn compare(seed: u64) -> Outcome<(usize, usize)> {
-        let owner = PrincipalId::parse(&format!("principal-blake3:{}", "0".repeat(64)))?;
-        let root = Root::Principal(owner);
-        let mut draws = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    /// Changes to two subjects by writers that name what they see, or
+    /// anything.
+    fn written(draws: &mut Draws, seed: u64, root: Root) -> Outcome<Vec<Record>> {
         // A third of the histories have migrations, and a third one major.
         let majors = draws.below(3)?.saturating_add(1);
         let migrates = draws.below(3)? == 0;
@@ -1534,13 +1528,54 @@ mod tests {
                 }
                 FieldEdits::new(edits).map_or_else(|| Edit::Remove(Seen::default()), Edit::Fields)
             };
-            let migrated = migrates && draws.below(4)? == 0;
-            let made = record(root, subject, edit, salt, major, migrated)?;
+            let is_migration = migrates && draws.below(4)? == 0;
+            let made = record(root, subject, edit, salt, major, is_migration)?;
             if let Some(stated) = Stated::of(root, &made) {
                 written.insert(made.header().id(), &stated, &BTreeSet::new());
             }
             entries.push(made);
         }
+        Ok(entries)
+    }
+
+    fn stands(verdict: Verdict) -> Standing {
+        Standing {
+            in_chain: true,
+            verdict,
+            provisional: false,
+            lacks: None,
+        }
+    }
+
+    /// The state that a start makes from its marks.
+    fn made_again<'a>(
+        root: Root,
+        marks: &BTreeMap<EntryId, Mark>,
+        held: impl Iterator<Item = &'a Record>,
+        past: &Past<'_, MemoryJournal>,
+    ) -> Outcome<State> {
+        let mut state = State::default();
+        for (id, mark) in marks {
+            let record = past.journal.entry(id)?.ok_or("a mark of nothing")?;
+            state.restore(root, &record, *mark, marks, past)?;
+        }
+        state.restored();
+        for record in held {
+            state.put_aside(root, record, &stands(Verdict::Held));
+        }
+        Ok(state)
+    }
+
+    /// One random history of one state that leaves entries on the disk, next
+    /// to one that keeps all of them. Now and then the first is made again
+    /// from its marks, some of them with the last batch not taken in yet.
+    /// Returns how often an entry lay on the disk, and how often a subject
+    /// was read back.
+    fn compare(seed: u64) -> Outcome<(usize, usize)> {
+        let owner = PrincipalId::parse(&format!("principal-blake3:{}", "0".repeat(64)))?;
+        let root = Root::Principal(owner);
+        let mut draws = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let entries = written(&mut draws, seed, root)?;
         let mut journal = MemoryJournal::new();
         let mut judges = Accepted(root, BTreeSet::new());
         let mut state = State::default();
@@ -1573,16 +1608,11 @@ mod tests {
                 .into_values()
                 .map(|(record, was_accepted)| Moving {
                     root,
-                    standing: Standing {
-                        in_chain: true,
-                        verdict: if record.shelf == Shelf::Held {
-                            Verdict::Held
-                        } else {
-                            Verdict::Accepted
-                        },
-                        provisional: false,
-                        lacks: None,
-                    },
+                    standing: stands(if record.shelf == Shelf::Held {
+                        Verdict::Held
+                    } else {
+                        Verdict::Accepted
+                    }),
                     record,
                     was_accepted,
                 })
@@ -1606,24 +1636,10 @@ mod tests {
             if draws.below(6)? == 0 {
                 let ids = moving.iter().map(|one| one.record.header().id()).collect();
                 let past = Past::new(&journal, &judges, ids);
-                state = State::default();
-                for (id, mark) in &marks {
-                    let record = journal.entry(id)?.ok_or("a mark of nothing")?;
-                    state.restore(root, &record, *mark, &marks, &past)?;
-                }
-                state.restored();
-                for record in &entries {
-                    let id = record.header().id();
-                    if shelves.get(&id) == Some(&Shelf::Held) {
-                        let held = Standing {
-                            in_chain: true,
-                            verdict: Verdict::Held,
-                            provisional: false,
-                            lacks: None,
-                        };
-                        state.put_aside(root, record, &held);
-                    }
-                }
+                let held = entries
+                    .iter()
+                    .filter(|one| shelves.get(&one.header().id()) == Some(&Shelf::Held));
+                state = made_again(root, &marks, held, &past)?;
             }
             let folded = |state: &State| state.subjects.values().filter(|one| one.folded).count();
             let before = folded(&state);
@@ -1643,13 +1659,13 @@ mod tests {
             for one in &moving {
                 whole.index_one(one, &past, &mut Vec::new())?;
             }
-            let (folded, kept) = (
+            let (partial, kept) = (
                 answers(&state, root, &entries, &past)?,
                 answers(&whole, root, &entries, &past)?,
             );
-            if let Some((folded, kept)) = folded.iter().zip(&kept).find(|(one, two)| one != two) {
+            if let Some((partial, kept)) = partial.iter().zip(&kept).find(|(one, two)| one != two) {
                 return Err(format!(
-                    "seed {seed}, step {step}\n  folded {folded}\n  whole  {kept}"
+                    "seed {seed}, step {step}\n  folded {partial}\n  whole  {kept}"
                 )
                 .into());
             }

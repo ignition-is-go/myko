@@ -8,7 +8,7 @@ use std::{
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -144,7 +144,7 @@ impl<J: Journal> Grouped<J> {
         self.inner.borrow().as_ref().is_some_and(J::keeps_notes)
     }
 
-    fn all_notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+    fn all_notes(&self) -> Result<Vec<Noted>, JournalError> {
         let mut notes: BTreeMap<_, _> = self.read(J::notes)?.into_iter().collect();
         for (name, value) in &self.waiting.borrow().notes {
             match value {
@@ -232,7 +232,7 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.keeps()
     }
 
-    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
         self.0.all_notes()
     }
 
@@ -282,7 +282,7 @@ impl<J: Journal> Journal for Grouped<J> {
         self.keeps()
     }
 
-    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
         self.all_notes()
     }
 

@@ -53,25 +53,21 @@ impl Cold {
         (run.last >= number).then_some((*first, *run))
     }
 
-    /// The statement that the entry of `chain` with this number rests on,
-    /// when it lies in a run.
-    pub fn holds(&self, chain: &ChainId, number: Sequence) -> Option<Option<EntryId>> {
-        self.run(chain, number).map(|(_, run)| run.by)
+    /// Whether the entry of `chain` with this number lies in a run.
+    pub fn holds(&self, chain: &ChainId, number: Sequence) -> bool {
+        self.run(chain, number).is_some()
     }
 
     fn put(&mut self, chain: ChainId, first: Sequence, run: Option<Run>) {
         self.changed.insert((chain, first));
         let runs = self.runs.entry(chain).or_default();
-        match run {
-            Some(run) => {
-                runs.insert(first, run);
-            }
-            None => {
-                runs.remove(&first);
-                if runs.is_empty() {
-                    self.runs.remove(&chain);
-                }
-            }
+        if let Some(run) = run {
+            runs.insert(first, run);
+            return;
+        }
+        runs.remove(&first);
+        if runs.is_empty() {
+            self.runs.remove(&chain);
         }
     }
 
@@ -95,8 +91,8 @@ impl Cold {
         self.put(chain, first, Some(Run { last, by }));
     }
 
-    /// Takes one entry out of its run. Returns what the run rests on.
-    pub fn take(&mut self, chain: &ChainId, number: Sequence) -> Option<Option<EntryId>> {
+    /// Takes one entry out of its run. Returns the run as it was.
+    pub fn take(&mut self, chain: &ChainId, number: Sequence) -> Option<Run> {
         let (first, run) = self.run(chain, number)?;
         match number.previous().filter(|last| *last >= first) {
             Some(last) => self.put(*chain, first, Some(Run { last, by: run.by })),
@@ -105,7 +101,7 @@ impl Cold {
         if let Some(next) = number.next().filter(|next| *next <= run.last) {
             self.put(*chain, next, Some(run));
         }
-        Some(run.by)
+        Some(run)
     }
 
     /// The numbers in the runs of `chain` from `number` on.

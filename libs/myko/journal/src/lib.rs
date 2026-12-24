@@ -88,6 +88,9 @@ impl Record {
 #[error("the journal failed: {0}")]
 pub struct JournalError(pub String);
 
+/// A note as the journal keeps it: its name and its value.
+pub type Noted = (Vec<u8>, Vec<u8>);
+
 /// Something a node asks its journal to keep beside the entries, so that its
 /// next start need not read all of them. A journal never reads one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +145,7 @@ pub trait Journal {
     /// # Errors
     ///
     /// Returns an error if the journal cannot be read.
-    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
         Ok(Vec::new())
     }
 

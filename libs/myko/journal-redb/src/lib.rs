@@ -35,7 +35,7 @@ use std::{
 
 use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, Noted, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -700,7 +700,7 @@ impl Journal for RedbJournal {
         true
     }
 
-    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
         self.guarded(|| self.notes_unguarded())
     }
 
@@ -758,7 +758,7 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn notes_unguarded(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+    fn notes_unguarded(&self) -> Result<Vec<Noted>, JournalError> {
         let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let notes = match read.open_table(NOTES) {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),

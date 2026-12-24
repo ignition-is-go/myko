@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{ChainId, Durable, EntryId, PublicKey, Root, Sequence, WallTime};
-use myko_journal::{Journal, JournalError, Note, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, Noted, Record, Shelf};
 
 use crate::{
     level::Levels,
@@ -81,7 +81,7 @@ fn named(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
 
 impl Notes {
     /// `None` when there are none, or when they are not in this build's form.
-    pub fn read(notes: &[(Vec<u8>, Vec<u8>)]) -> Option<Self> {
+    pub fn read(notes: &[Noted]) -> Option<Self> {
         let mut read = Self::default();
         let mut formed = false;
         for (name, value) in notes {
@@ -258,7 +258,7 @@ pub fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
 /// Makes the memory from every entry, as if they arrived now, and notes it.
 pub fn read_all<J: Journal>(
     journal: &mut J,
-    stale: Vec<(Vec<u8>, Vec<u8>)>,
+    old: Vec<Noted>,
     now: WallTime,
 ) -> Result<Memory, JournalError> {
     let mut engine = Engine::new(now);
@@ -314,7 +314,7 @@ pub fn read_all<J: Journal>(
     }
     let mut notes = Notes::write(engine.all_marks(), state.all_marks(), []);
     let kept: BTreeSet<&[u8]> = notes.iter().map(|note| &*note.name).collect();
-    let gone: Vec<Note> = stale
+    let gone: Vec<Note> = old
         .into_iter()
         .filter(|(name, _)| !kept.contains(&**name))
         .map(|(name, _)| Note { name, value: None })

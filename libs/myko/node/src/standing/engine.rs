@@ -491,10 +491,10 @@ impl Judges for Engine {
     }
 
     fn accepts(&self, record: &Record) -> bool {
-        match self.judged.get(&record.header().id()) {
-            Some(judged) => judged.standing.shelf() == Shelf::Accepted,
-            None => self.is_cold(record),
-        }
+        self.judged.get(&record.header().id()).map_or_else(
+            || self.is_cold(record),
+            |judged| judged.standing.shelf() == Shelf::Accepted,
+        )
     }
 }
 
@@ -558,15 +558,12 @@ impl Engine {
     /// number, accepted for good.
     pub(crate) fn is_cold(&self, record: &Record) -> bool {
         !self.facts.kept.contains_key(&record.header().id())
-            && self
-                .cold
-                .holds(&record.header().chain(), record.number())
-                .is_some()
+            && self.cold.holds(&record.header().chain(), record.number())
     }
 
     /// Whether an entry of `chain` with this number was left on the disk.
     pub(crate) fn is_past(&self, chain: &ChainId, number: Sequence) -> bool {
-        self.cold.holds(chain, number).is_some()
+        self.cold.holds(chain, number)
     }
 
     /// Everything in memory and every run, for a journal that holds no marks.
@@ -591,7 +588,7 @@ impl Engine {
     /// that asked for it is done.
     fn thaw(&mut self, kept: Kept) {
         let (id, chain, number) = (kept.id, kept.chain, kept.number);
-        let Some(by) = self.cold.take(&chain, number) else {
+        let Some(run) = self.cold.take(&chain, number) else {
             return;
         };
         self.facts.kept.insert(id, kept);
@@ -605,7 +602,7 @@ impl Engine {
             .insert(id);
         self.facts.in_chain.insert(id);
         self.facts.permitted.insert(id);
-        if let Some(by) = by {
+        if let Some(by) = run.by {
             self.dependents.users.entry(by).or_default().insert(id);
         }
         self.judged.insert(id, Judged::of(true, Verdict::Accepted));
