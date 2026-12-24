@@ -2730,10 +2730,25 @@ impl MykoServerContext {
         if self.partitions().is_some() {
             if let Err(error) = self.replay([event.clone()]) {
                 tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
+                if self.parse_logged(event).is_none() {
+                    self.note_unloaded(event);
+                }
             }
             return;
         }
         self.apply_logged_item(event, true);
+    }
+
+    /// Record what a logged event that does not parse says of its row: a SET
+    /// left one this server did not load, and a DEL removed it.
+    pub(crate) fn note_unloaded(&self, event: &MEvent) {
+        let id = event.item.get("id").and_then(|id| id.as_str());
+        let unloaded = self.registry.unloaded();
+        match (event.change_type, id) {
+            (MEventType::SET, id) => unloaded.note(&event.item_type, id),
+            (MEventType::DEL, Some(id)) => unloaded.forget(&event.item_type, id),
+            (MEventType::DEL, None) => {}
+        }
     }
 
     fn apply_logged_item(&self, event: &MEvent, to_sagas: bool) {
@@ -2756,6 +2771,7 @@ impl MykoServerContext {
             // A delete whose row no longer parses into the current shape still
             // removes it: dropping the delete would resurrect the row here.
             None if event.change_type == MEventType::DEL => {
+                self.note_unloaded(event);
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
                     let registry = &self.registry;
                     registry.with_mutation(|| {
@@ -2766,6 +2782,7 @@ impl MykoServerContext {
                 }
             }
             None => {
+                self.note_unloaded(event);
                 tracing::error!(entity_type = %event.item_type, "a logged event does not parse");
             }
         }
@@ -2807,6 +2824,18 @@ impl MykoServerContext {
         let foreign: Vec<&MEvent> = group
             .iter()
             .filter(|event| event.source_id.as_deref() != Some(own.as_str()))
+            // A row of a type this server does not register is noted and not
+            // applied, so it does not split the change it is part of.
+            .filter(|event| {
+                let registered = self
+                    .handler_registry
+                    .item_parser(&event.item_type)
+                    .is_some();
+                if !registered {
+                    self.note_unloaded(event);
+                }
+                registered
+            })
             .collect();
         // Rows a partition holds go through its replay, which applies one
         // event at a time; only rows kept in the root's own store batch.
@@ -3468,6 +3497,7 @@ impl MykoServerContext {
         // `hyphae.fanout` subtree nested under one legible typed zone
         // instead of an anonymous root.
         let _span = tracing::trace_span!("myko.reduce", ty = entity_type, op = ?change).entered();
+        self.registry.unloaded().written([item]);
         match change {
             MEventType::SET => {
                 crate::server::entity_set_stats::record_set(entity_type);
@@ -3595,6 +3625,7 @@ impl MykoServerContext {
         hyphae::batch(|| -> Result<(), PersistError> {
             for (entity_type, group) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
+                self.registry.unloaded().written(group);
                 match change {
                     MEventType::SET => {
                         let mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)> =
@@ -3800,6 +3831,8 @@ impl MykoServerContext {
                 let store = self.registry.get_or_create(entity_type);
                 let mut changes =
                     Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
+                let written = type_deletes.iter().chain(type_upserts);
+                self.registry.unloaded().written(written);
                 for item in type_deletes {
                     let Some(old_value) = old_by_key
                         .get(&(item.entity_type(), item.id()))
