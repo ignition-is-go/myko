@@ -782,6 +782,7 @@ impl Counted {
         let others = self.nodes.len().div_ceil(2).saturating_sub(1);
         while !step.send.is_empty() {
             trips += 1;
+            assert!(trips < 100, "it asks without end");
             let mut answers = Vec::new();
             for (to, message) in step.send {
                 let at = self.nodes.iter().position(|node| node.id() == to);
