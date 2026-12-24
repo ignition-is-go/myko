@@ -366,6 +366,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Where a source goes on after the walk of another one, `of`.
     fn borrowed(&self, root: &Root, of: &PublicKey, bookmark: &Bookmark) -> Bookmark {
         match bookmark {
+            // No chain was passed, so this walk says for itself which parts
+            // its source knows.
+            Bookmark::Entries { after: None, .. } => Bookmark::START,
             Bookmark::Entries { after, walked, .. } => Bookmark::Entries {
                 after: *after,
                 // NOTE(ts): two sources that each gave some of the chains from

@@ -14,7 +14,7 @@ use myko_entry::{
     Scope, Seen, Signer as _, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::{MemoryJournal, Shelf};
-use myko_node::{End, Verdict};
+use myko_node::{End, Gap, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, note};
 
 const CHAINS: u16 = 1_000;
@@ -734,4 +734,32 @@ fn headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut() -> Outcome 
         }
     }
     Err("the walks never came to the end".into())
+}
+
+/// A walk that takes over a place before the first chain goes through all of
+/// it, and says so of each part, whoever was there before.
+#[test]
+fn a_place_before_the_first_chain_leaves_no_part_unsure() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [one, _]) = (s.w.project, s.sources);
+    for _ in 0..40 {
+        s.write_first(one)?;
+    }
+    let part = [Part::Of(Scope::Root)];
+    let relay = guest(&mut s.w, one, "relay")?;
+    let to = guest(&mut s.w, one, "asker")?;
+    s.w.mesh.node_mut(relay)?.want(root, part.clone())?;
+    uncut(&mut s.w, one, relay)?;
+    let signer = ChainId::of(&s.w.mesh.node(one)?.key(), &root);
+    s.w.mesh.relay(one, relay, &signer, None)?;
+    s.w.mesh.node_mut(to)?.want(root, part)?;
+    let source = s.w.mesh.node(relay)?.key();
+    let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+    window(&mut s.w, &mut walk, relay, to)?;
+    assert_eq!(of_kind(&disk(&s.w, to)?.1, b'b').len(), 1);
+    uncut(&mut s.w, one, to)?;
+    for (part, gaps) in s.w.mesh.node(to)?.missing(&root)? {
+        assert!(!gaps.contains(&Gap::NeverWalked), "{part:?}");
+    }
+    Ok(())
 }
