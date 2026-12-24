@@ -2462,3 +2462,40 @@ fn a_grant_to_a_principal_nobody_knows_yet_leaves_no_part_unsure() -> Outcome {
     }
     Ok(())
 }
+
+/// A reply is on its way while another source shows that more is contained in
+/// what is wanted. It was made for the smaller set, and it is not taken as
+/// the answer for the larger one.
+#[test]
+fn a_reply_made_before_a_move_was_known_makes_nothing_sure() -> Outcome {
+    let part = Part::Under(at("y"));
+    for next in [vec![part.clone()], vec![Part::Of(Scope::Root)]] {
+        let (mut w, [a, b, asker]) = World::trio()?;
+        want(&mut w, b, &[Part::All])?;
+        walk(&mut w, a, b)?;
+        w.mesh.write_seen(a, w.project, &put("m", "y")?)?;
+        // This source has not seen the move.
+        let title = w.mesh.write(b, w.project, "m", "title", b"one")?;
+        want(&mut w, asker, std::slice::from_ref(&part))?;
+        let (key, source) = (w.mesh.node(asker)?.key(), w.mesh.node(b)?.key());
+        let mut walking = w.mesh.node(asker)?.walk(w.project, source);
+        while let Some(ask) = w.mesh.node(asker)?.ask(&mut walking, ROOM) {
+            let reply = w.mesh.node_mut(b)?.serve(&key, &ask, ROOM)?;
+            walk(&mut w, a, asker)?;
+            w.mesh.node_mut(asker)?.take_reply(&mut walking, &reply)?;
+        }
+        let is_held = whole(&w, asker, &title)? == Some(true);
+        assert!(is_held || !gaps(&w, asker, &part)?.is_empty());
+        w.mesh.node_mut(asker)?.want(w.project, next.clone())?;
+        walk_servers(&mut w, a, b)?;
+        walk_servers(&mut w, b, a)?;
+        for wanted in &next {
+            let is_held = whole(&w, asker, &title)? == Some(true);
+            assert!(is_held || !gaps(&w, asker, wanted)?.is_empty());
+            walk(&mut w, a, asker)?;
+            assert_eq!(whole(&w, asker, &title)?, Some(true));
+            assert_eq!(gaps(&w, asker, wanted)?, []);
+        }
+    }
+    Ok(())
+}

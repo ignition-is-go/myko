@@ -82,6 +82,17 @@ struct Trip {
     lies: bool,
 }
 
+/// A walk that goes on while others do. Its replies are on their way for as
+/// long as the history likes.
+struct Flight {
+    from: Who,
+    to: Who,
+    room: usize,
+    walk: Walk,
+    /// The reply on its way, with what the asker could read when it was made.
+    reply: Option<(Vec<u8>, Vec<Part>)>,
+}
+
 /// Drops, turns around and adds deliveries.
 fn change_entries<'a>(
     entries: &mut Vec<Vec<u8>>,
@@ -124,6 +135,8 @@ struct Tally {
     stopped: u64,
     handed: u64,
     lent: u64,
+    crossed: u64,
+    unknown: u64,
 }
 
 impl Tally {
@@ -147,6 +160,8 @@ impl Tally {
             (&mut self.stopped, other.stopped),
             (&mut self.handed, other.handed),
             (&mut self.lent, other.lent),
+            (&mut self.crossed, other.crossed),
+            (&mut self.unknown, other.unknown),
         ] {
             *mine = mine.saturating_add(theirs);
         }
@@ -163,6 +178,11 @@ struct History {
     /// Both nodes of one person.
     persons: [Who; 2],
     person: PrincipalId,
+    /// A principal that the owner grants to, whose only node is the second
+    /// guest. No node of the owner knows that at first, or perhaps ever.
+    newcomer: PrincipalId,
+    newcomer_founding: Entry,
+    flights: Vec<Flight>,
     /// A node of the owner that never walks. It is handed entries.
     relay: Who,
     /// A node of somebody else, lent to the owner in some histories.
@@ -269,6 +289,9 @@ impl History {
         for who in [a, b, c, persons[1]] {
             w.mesh.deliver(who, &founding)?;
         }
+        let (newcomer, newcomer_founding) = w
+            .mesh
+            .found_principal(guests[1], &[(guests[1], EVERY_ROLE)])?;
         let lent = w.mesh.start("lent")?;
         let (lender, lender_founding) = w.mesh.found_principal(lent, &[(lent, EVERY_ROLE)])?;
         let stranger = w.mesh.start("stranger")?;
@@ -298,6 +321,9 @@ impl History {
             guests,
             persons,
             person,
+            newcomer,
+            newcomer_founding: newcomer_founding.clone(),
+            flights: Vec::new(),
             trace: Vec::new(),
             w,
         };
@@ -306,7 +332,7 @@ impl History {
             .foundings
             .clone()
             .into_iter()
-            .chain([founding, lender_founding])
+            .chain([founding, lender_founding, newcomer_founding])
             .chain(level)
         {
             history.made.insert(entry.header().id(), entry);
@@ -820,11 +846,13 @@ impl History {
                 not_after,
             }),
             kind => Statement::Grant(Grant {
-                holder: if kind < 6 {
-                    Holder::Principal(self.person)
-                } else {
-                    let guest = self.dice.pick(&self.guests.clone())?;
-                    Holder::Node(self.w.mesh.node(guest)?.id())
+                holder: match kind {
+                    3 | 4 => Holder::Principal(self.person),
+                    5 => Holder::Principal(self.newcomer),
+                    _ => {
+                        let guest = self.dice.pick(&self.guests.clone())?;
+                        Holder::Node(self.w.mesh.node(guest)?.id())
+                    }
                 },
                 access: self
                     .dice
@@ -868,6 +896,33 @@ impl History {
         Ok(())
     }
 
+    /// Whether a grant to `holder` is one to `who`, as far as `at` can tell.
+    fn is_held_by(&self, holder: &Holder, who: Who, at: Who) -> Outcome<bool> {
+        Ok(match holder {
+            Holder::Node(node) => *node == self.w.mesh.node(who)?.id(),
+            Holder::Principal(principal) if *principal == self.newcomer => {
+                self.guests[1] == who && self.knows_newcomer(at)?
+            }
+            Holder::Principal(principal) => {
+                *principal == self.person && self.persons.contains(&who)
+            }
+        })
+    }
+
+    fn knows_newcomer(&self, who: Who) -> Outcome<bool> {
+        let id = self.newcomer_founding.header().id();
+        Ok(self.w.mesh.node(who)?.journal().entry(&id)?.is_some())
+    }
+
+    /// Tells a node of the owner whose node the newcomer is.
+    fn introduce(&mut self, to: Who) -> Outcome {
+        self.note(format!("{to:?} is told of the newcomer"));
+        let node = self.w.mesh.node_mut(to)?;
+        node.want(Root::Principal(self.newcomer), [])?;
+        self.w.mesh.deliver(to, &self.newcomer_founding)?;
+        Ok(())
+    }
+
     /// The parts `who` may read at `source`, read plainly: from the entries
     /// the source shows as accepted, the statements that name `who`, less
     /// those that a removal it shows names and those out of their time.
@@ -889,12 +944,6 @@ impl History {
             let Some(Content::Statement(statement)) = content_of(entry) else {
                 continue;
             };
-            let holds = |holder: &Holder| match holder {
-                Holder::Node(node) => *node == id,
-                Holder::Principal(principal) => {
-                    *principal == self.person && self.persons.contains(&who)
-                }
-            };
             let part = match &*statement {
                 Statement::Removal(removal) => {
                     let Removed::Statement(statement) = removal.removes;
@@ -902,7 +951,8 @@ impl History {
                     continue;
                 }
                 Statement::Grant(grant)
-                    if holds(&grant.holder) && grant.not_after.is_none_or(|end| now <= end) =>
+                    if self.is_held_by(&grant.holder, who, source)?
+                        && grant.not_after.is_none_or(|end| now <= end) =>
                 {
                     Part::Of(grant.scope.clone())
                 }
@@ -1023,7 +1073,6 @@ impl History {
                 continue;
             }
             let id = node.id();
-            let is_person = self.persons.contains(&writer);
             return Ok(self.is_listed(writer)
                 || full(&self.w, who)?
                     .iter()
@@ -1034,7 +1083,7 @@ impl History {
                                 || match *statement {
                                     Statement::Lending(lending) => lending.node == id,
                                     Statement::Grant(grant) => {
-                                        is_person && grant.holder == Holder::Principal(self.person)
+                                        self.is_held_by(&grant.holder, writer, who).unwrap_or(false)
                                     }
                                     _ => false,
                                 }
@@ -1125,8 +1174,7 @@ impl History {
                         may.contains(&Part::All)
                             || names(statement, id)
                             || matches!(statement, Statement::Grant(grant)
-                                if grant.holder == Holder::Principal(self.person)
-                                    && self.persons.contains(&to))
+                                if self.is_held_by(&grant.holder, to, from)?)
                             || matches!(statement, Statement::Lending(lending) if lending.node == id)
                             || bases.contains(given)
                     }
@@ -1187,6 +1235,50 @@ impl History {
         if !walk.is_done() {
             return Err(format!("the walk of {to:?} from the liar {from:?} did not end").into());
         }
+        Ok(())
+    }
+
+    /// Asks the next thing of a walk or takes the reply to the last ask, of
+    /// one of those that are open. Any of them can be between the two.
+    fn fly(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
+        if self.flights.len() < 2 || self.flights.len() < 6 && self.dice.chance(30) {
+            let source = self.w.mesh.node(from)?.key();
+            let flight = Flight {
+                from,
+                to,
+                room: self.dice.pick(&ROOMS)?,
+                walk: self.w.mesh.node(to)?.walk(self.w.project, source),
+                reply: None,
+            };
+            self.flights.push(flight);
+        }
+        let at = self.dice.below(self.flights.len());
+        let mut flight = self.flights.swap_remove(at);
+        let Flight { from, to, room, .. } = flight;
+        let asker = self.w.mesh.node(to)?.key();
+        if let Some((reply, may)) = flight.reply.take() {
+            self.note(format!("{to:?} gets a reply of {from:?}"));
+            let had = full(&self.w, to)?;
+            self.arm(to)?;
+            let taken = self.w.mesh.node_mut(to)?;
+            let outcome = match taken.take_reply(&mut flight.walk, &reply) {
+                Ok(_) => self.w.mesh.audited(to),
+                Err(error) => Err(error.into()),
+            };
+            self.reopened(to, outcome, tally)?;
+            self.check_given(from, to, &had, &may)?;
+            self.check_claims(to)?;
+            tally.crossed = tally.crossed.saturating_add(1);
+        } else {
+            let Some(ask) = self.w.mesh.node(to)?.ask(&mut flight.walk, room) else {
+                return Ok(());
+            };
+            self.note(format!("{to:?} asks {from:?} for {room}"));
+            let may = self.may_read(from, to)?;
+            let reply = self.w.mesh.node_mut(from)?.serve(&asker, &ask, room)?;
+            flight.reply = Some((reply, may));
+        }
+        self.flights.push(flight);
         Ok(())
     }
 
@@ -1288,6 +1380,15 @@ impl History {
                     let room = self.dice.pick(&ROOMS)?;
                     self.walk(self.relay, one, 5, room, tally)?;
                 }
+            }
+            82..=91 if one != other => {
+                for _ in 0..4 {
+                    self.fly(one, other, tally)?;
+                }
+            }
+            92 => {
+                let to = self.dice.pick(&self.servers.clone())?;
+                self.introduce(to)?;
             }
             79..=81 if one != other => self.walk_lied_to(one, other, tally)?,
             _ if one != other => {
@@ -1521,7 +1622,15 @@ impl History {
     }
 
     fn finish(&mut self, tally: &mut Tally) -> Outcome {
+        self.flights.clear();
+        if self.dice.chance(50) {
+            let to = self.dice.pick(&self.servers.clone())?;
+            self.introduce(to)?;
+        }
         self.settle(tally)?;
+        if !self.knows_newcomer(self.servers[0])? {
+            tally.unknown = tally.unknown.saturating_add(1);
+        }
         let [a, b, c] = self.servers;
         for other in [b, c] {
             let (one, two) = (full(&self.w, a)?, full(&self.w, other)?);
@@ -1708,6 +1817,8 @@ fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
         ("stops", tally.stopped),
         ("entries handed over", tally.handed),
         ("lendings", tally.lent),
+        ("replies that crossed others", tally.crossed),
+        ("grants to who stayed unknown", tally.unknown),
     ] {
         assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
     }
