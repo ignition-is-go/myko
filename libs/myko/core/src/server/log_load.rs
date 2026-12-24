@@ -57,6 +57,18 @@ impl std::fmt::Display for LoadSummary {
     }
 }
 
+/// Why one row of a snapshot was not loaded. It stays in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotLoaded {
+    /// This server registers no such entity type.
+    Unregistered,
+    /// The row does not parse into the current shape of its type, for the
+    /// reason given.
+    Undecodable(String),
+    /// The store holds the row's package at a level this build does not read.
+    Held,
+}
+
 /// A snapshot being loaded into a context. Push every row, then
 /// [`finish`](Self::finish).
 pub struct LogLoad {
@@ -80,31 +92,47 @@ impl LogLoad {
     }
 
     /// Take one row of the snapshot: the latest event of one item. Only a
-    /// SET loads anything.
+    /// SET loads anything. A row that cannot be loaded is counted in the
+    /// summary.
     pub fn push(&mut self, event: &MEvent) {
+        drop(self.try_push(event));
+    }
+
+    /// As [`push`](Self::push), and says why a row was not loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the row was not loaded. The load goes on without it.
+    pub fn try_push(&mut self, event: &MEvent) -> Result<(), NotLoaded> {
         if event.change_type != MEventType::SET {
-            return;
+            return Ok(());
         }
-        let Some(item) = self.ctx.parse_logged(event) else {
+        let item = self.ctx.try_parse_logged(event).inspect_err(|why| {
+            // A row that names no id is recorded all the same: a parent like
+            // that still owns children.
+            let id = event.item.get("id").and_then(|id| id.as_str());
+            self.ctx
+                .registry
+                .unloaded()
+                .leave(&event.item_type, id.unwrap_or_default(), why);
             let count = self
                 .summary
                 .unreadable
                 .entry(Arc::clone(&event.item_type))
                 .or_default();
             *count = count.saturating_add(1);
-            return;
-        };
+        })?;
         // NOTE(ts): A host id can outlive the process that used it: a host
         // restarted with a fixed id finds its earlier run's rows under its own
         // id and holds none of them. Only a row this process already holds is
         // its own write, and its copy is at least as new as the logged one.
         if event.source_id.as_deref() == Some(self.host_id.as_str()) && self.holds(item.as_ref()) {
             self.summary.own = self.summary.own.saturating_add(1);
-            return;
+            return Ok(());
         }
         if self.ctx.places(item.entity_type()) {
             self.placed.push(item);
-            return;
+            return Ok(());
         }
         let entity_type: Arc<str> = Arc::from(item.entity_type());
         let entries = self.batches.entry(Arc::clone(&entity_type)).or_default();
@@ -113,6 +141,24 @@ impl LogLoad {
             let full = std::mem::take(entries);
             self.store(&entity_type, full);
         }
+        Ok(())
+    }
+
+    /// Say that the backend keeps the row `id` and does not hand it over. A
+    /// backend that knows a row by a key of its own says so too when
+    /// [`try_push`](Self::try_push) returns an error, because the row may not
+    /// state its id.
+    ///
+    /// The row is then not absent: no other row is removed, changed or refused
+    /// for want of it.
+    pub fn leave(&mut self, entity_type: &str, id: &str, why: &NotLoaded) {
+        self.ctx.registry.unloaded().leave(entity_type, id, why);
+    }
+
+    /// Say that the backend refuses every write of `entity_type`. Nothing is
+    /// then created of it on behalf of another row.
+    pub fn hold_type(&mut self, entity_type: &str) {
+        self.ctx.registry.unloaded().hold(entity_type);
     }
 
     /// Whether this server already holds a row with `item`'s type and id:

@@ -4,8 +4,8 @@ use std::{
 };
 
 use myko::{
-    entities::server::{GetAllServers, ServerId},
-    item::AnyItem,
+    entities::server::{GetAllServers, Server, ServerId},
+    item::{AnyItem, Eventable as _},
     relationship::iter_server_owned_registrations,
     server::{MykoServerContext, PersistError},
 };
@@ -93,8 +93,11 @@ impl ServerOwnershipManager {
                 for item in &items {
                     let current_owner = item.server_owner().unwrap_or("");
 
-                    if !current_owner.is_empty() && live_set.contains(current_owner) {
-                        continue; // healthy
+                    if !current_owner.is_empty()
+                        && (live_set.contains(current_owner)
+                            || ctx.exists_unloaded(Server::ENTITY_NAME_STATIC, current_owner))
+                    {
+                        continue; // healthy, or not known to be gone
                     }
 
                     let Some(new_owner) = Self::least_loaded(&live_ids, &counts) else {

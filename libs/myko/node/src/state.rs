@@ -30,9 +30,10 @@
 //! replaces nothing in a newer one. What a migration wrote for a major that
 //! was never the level takes no part at any level above it.
 //!
-//! The index lives in the node and is rebuilt from the journal at open. Each
-//! read looks at one field's writes and the subject's removals, never at a
-//! whole chain.
+//! The index lives in the node and is rebuilt from the journal at open. It
+//! keeps, beside every write, the ones that can still be current at some
+//! level. A read looks at those alone, so it costs the same however often a
+//! field was written.
 
 use std::{
     cmp::Reverse,
@@ -160,13 +161,92 @@ struct Write {
 type Naming = (Scope, EntryId, u32, bool);
 
 #[derive(Debug, Default, Clone)]
+struct FieldState {
+    writes: BTreeMap<EntryId, Write>,
+    /// The writes that no change replaces at every level.
+    standing: BTreeSet<EntryId>,
+}
+
+#[derive(Debug, Default, Clone)]
 struct SubjectState {
-    fields: BTreeMap<Box<str>, BTreeMap<EntryId, Write>>,
+    fields: BTreeMap<Box<str>, FieldState>,
     removals: BTreeMap<EntryId, Write>,
+    /// The removals that no change replaces in every field at every level.
+    standing: BTreeSet<EntryId>,
     named: BTreeMap<EntryId, BTreeSet<Naming>>,
 }
 
 impl SubjectState {
+    /// Whether some change replaces `entry` in `field` at every level where
+    /// `entry`, stated as `write`, takes part. One written at the same major
+    /// does, unless only it needs its major to have been published. `None`
+    /// asks for one that does in every field.
+    ///
+    /// The change that replaces it takes part wherever `entry` does, so what
+    /// this leaves out of the standing sets is never current.
+    fn settled(&self, entry: &EntryId, write: &Write, field: Option<&str>) -> bool {
+        self.named.get(entry).is_some_and(|names| {
+            names.iter().any(|(scope, _, by, migrated)| {
+                *by == write.major
+                    && (!migrated || write.migrated)
+                    && match scope {
+                        Scope::Subject => true,
+                        Scope::Field(named) => field.is_some_and(|field| &**named == field),
+                    }
+            })
+        })
+    }
+
+    /// Brings the standing sets in line for `entry` where `scope` reaches.
+    /// `fields` are the fields `entry` wrote.
+    fn settle(&mut self, entry: &EntryId, scope: &Scope, fields: &[Box<str>]) {
+        let fields = match scope {
+            Scope::Field(field) => std::slice::from_ref(field),
+            Scope::Subject => fields,
+        };
+        for field in fields {
+            let stands = self
+                .fields
+                .get(field)
+                .and_then(|held| held.writes.get(entry))
+                .is_some_and(|write| !self.settled(entry, write, Some(field)));
+            if let Some(held) = self.fields.get_mut(field) {
+                if stands {
+                    held.standing.insert(*entry);
+                } else {
+                    held.standing.remove(entry);
+                }
+            }
+        }
+        if *scope == Scope::Subject {
+            let stands = self
+                .removals
+                .get(entry)
+                .is_some_and(|removal| !self.settled(entry, removal, None));
+            if stands {
+                self.standing.insert(*entry);
+            } else {
+                self.standing.remove(entry);
+            }
+        }
+    }
+
+    /// The standing writes of `field`.
+    fn writes(&self, field: &str) -> impl Iterator<Item = (&EntryId, &Write)> {
+        self.fields.get(field).into_iter().flat_map(|held| {
+            held.standing
+                .iter()
+                .filter_map(|id| held.writes.get_key_value(id))
+        })
+    }
+
+    /// The standing removals.
+    fn removed(&self) -> impl Iterator<Item = (&EntryId, &Write)> {
+        self.standing
+            .iter()
+            .filter_map(|id| self.removals.get_key_value(id))
+    }
+
     /// Whether a change that takes part at `at` replaces `entry`, written at
     /// `major`, in `field`. `None` asks for one that does in every field.
     fn replaced(&self, entry: &EntryId, major: u32, field: Option<&str>, at: At<'_>) -> bool {
@@ -185,21 +265,18 @@ impl SubjectState {
     /// Whether any change of the subject takes part at `at`.
     fn is_known_at(&self, at: At<'_>) -> bool {
         self.fields
-            .values()
-            .flat_map(BTreeMap::values)
-            .chain(self.removals.values())
-            .any(|write| at.takes(write.major, write.migrated))
+            .keys()
+            .flat_map(|field| self.writes(field))
+            .chain(self.removed())
+            .any(|(_, write)| at.takes(write.major, write.migrated))
     }
 
     /// Every write and removal that takes part at `at` and that no other one
     /// replaces in `field`, in a collision's order.
     fn current(&self, field: &str, at: At<'_>) -> Vec<Alternate> {
         let mut current: Vec<_> = self
-            .fields
-            .get(field)
-            .into_iter()
-            .flatten()
-            .chain(&self.removals)
+            .writes(field)
+            .chain(self.removed())
             .filter(|(id, write)| {
                 at.takes(write.major, write.migrated)
                     && !self.replaced(id, write.major, Some(field), at)
@@ -213,6 +290,38 @@ impl SubjectState {
             .collect();
         current.sort_by_key(|alternate| Reverse((alternate.height, alternate.entry)));
         current
+    }
+
+    fn shown(&self, field: &str, at: At<'_>) -> Shown {
+        let mut alternates: Vec<Alternate> = Vec::new();
+        for alternate in self.current(field, at) {
+            // NOTE(ts): equal concurrent values agree, and so do two
+            // absences, so there is nothing for a person to settle. Equal
+            // bytes in two shapes may mean two things, so they do not agree.
+            if !alternates.iter().any(|listed| {
+                listed.value == alternate.value
+                    && (listed.value.is_none() || listed.major == alternate.major)
+            }) {
+                alternates.push(alternate);
+            }
+        }
+        if alternates.len() > 1 {
+            return Shown::Collision(alternates);
+        }
+        match alternates.pop() {
+            Some(Alternate {
+                value: Some(value),
+                major,
+                ..
+            }) => {
+                if major < at.level {
+                    Shown::Older { value, major }
+                } else {
+                    Shown::Value(value)
+                }
+            }
+            _ => Shown::Absent,
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -302,7 +411,8 @@ impl State {
             Edit::Fields(edits) => {
                 for edit in edits.edits() {
                     let field: Box<str> = (*edit.field).into();
-                    state.fields.entry(field.clone()).or_default().insert(
+                    let held = state.fields.entry(field.clone()).or_default();
+                    held.writes.insert(
                         id,
                         Write {
                             value: edit.value.as_ref().map(|value| value.as_bytes().to_vec()),
@@ -329,6 +439,14 @@ impl State {
                 contribution.removal = true;
             }
         }
+        for (named, scope) in &contribution.names {
+            state.settle(
+                named,
+                scope,
+                wrote(&self.by_entry, named, &contribution.key),
+            );
+        }
+        state.settle(&id, &Scope::Subject, &contribution.fields);
         self.by_entry.insert(id, contribution);
     }
 
@@ -341,23 +459,28 @@ impl State {
             return;
         };
         for field in &contribution.fields {
-            if let Some(writes) = state.fields.get_mut(field) {
-                writes.remove(id);
-                if writes.is_empty() {
+            if let Some(held) = state.fields.get_mut(field) {
+                held.writes.remove(id);
+                held.standing.remove(id);
+                if held.writes.is_empty() {
                     state.fields.remove(field);
                 }
             }
         }
         if contribution.removal {
             state.removals.remove(id);
+            state.standing.remove(id);
         }
         for (named, scope) in contribution.names {
+            let name = (scope, *id, contribution.major, contribution.migrated);
             if let Some(names) = state.named.get_mut(&named) {
-                names.remove(&(scope, *id, contribution.major, contribution.migrated));
+                names.remove(&name);
                 if names.is_empty() {
                     state.named.remove(&named);
                 }
             }
+            let fields = wrote(&self.by_entry, &named, &contribution.key);
+            state.settle(&named, &name.0, fields);
         }
         if state.is_empty() && state.named.is_empty() {
             self.subjects.remove(&contribution.key);
@@ -384,7 +507,7 @@ impl State {
                 .fields
                 .iter()
                 .filter(move |(name, _)| field.is_none_or(|field| &***name == field))
-                .map(|(_, writes)| writes)
+                .map(|(_, held)| &held.writes)
                 .chain([&state.removals])
                 .filter_map(move |writes| writes.get(id).map(|write| write.height))
         }))
@@ -400,9 +523,7 @@ impl State {
         field: &str,
         at: At<'_>,
     ) -> Option<Vec<Alternate>> {
-        self.subjects
-            .get(&SubjectKey::new(root, ty, subject))
-            .filter(|state| state.is_known_at(at))
+        self.known(root, ty, subject, at)
             .map(|state| state.current(field, at))
     }
 
@@ -431,8 +552,7 @@ impl State {
         // fields no change set after it.
         seen.extend(
             state
-                .removals
-                .iter()
+                .removed()
                 .filter(|(id, removal)| {
                     at.takes(removal.major, removal.migrated)
                         && !state.replaced(id, removal.major, None, at)
@@ -450,38 +570,49 @@ impl State {
         field: &str,
         at: At<'_>,
     ) -> Shown {
-        let Some(current) = self.current(root, ty, subject, field, at) else {
-            return Shown::Unknown;
-        };
-        let mut alternates: Vec<Alternate> = Vec::new();
-        for alternate in current {
-            // NOTE(ts): equal concurrent values agree, and so do two
-            // absences, so there is nothing for a person to settle. Equal
-            // bytes in two shapes may mean two things, so they do not agree.
-            if !alternates.iter().any(|listed| {
-                listed.value == alternate.value
-                    && (listed.value.is_none() || listed.major == alternate.major)
-            }) {
-                alternates.push(alternate);
-            }
-        }
-        if alternates.len() > 1 {
-            return Shown::Collision(alternates);
-        }
-        match alternates.pop() {
-            Some(Alternate {
-                value: Some(value),
-                major,
-                ..
-            }) => {
-                if major < at.level {
-                    Shown::Older { value, major }
-                } else {
-                    Shown::Value(value)
-                }
-            }
-            _ => Shown::Absent,
-        }
+        self.known(root, ty, subject, at)
+            .map_or(Shown::Unknown, |state| state.shown(field, at))
+    }
+
+    /// The subject's state, when a change of it takes part at `at`.
+    fn known(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        at: At<'_>,
+    ) -> Option<&SubjectState> {
+        self.subjects
+            .get(&SubjectKey::new(root, ty, subject))
+            .filter(|state| state.is_known_at(at))
+    }
+
+    /// Every field any accepted change of the subject set or deleted, in
+    /// order, with what the node shows for it at `at`.
+    pub fn fields(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        at: At<'_>,
+    ) -> impl Iterator<Item = (&str, Shown)> {
+        self.known(root, ty, subject, at)
+            .into_iter()
+            .flat_map(move |state| {
+                state
+                    .fields
+                    .keys()
+                    .map(move |field| (&**field, state.shown(field, at)))
+            })
+    }
+
+    /// Every subject the node holds an accepted change of under `root`,
+    /// removed ones included, ordered by type. The major in a type is 0.
+    pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {
+        self.subjects
+            .iter()
+            .filter(move |(key, state)| key.root == root && !state.is_empty())
+            .map(|(key, _)| (&key.ty, &key.subject))
     }
 
     /// The names of the fields this node holds of a subject.
@@ -656,7 +787,7 @@ impl State {
             .fields
             .get(field)
             .into_iter()
-            .flatten()
+            .flat_map(|held| &held.writes)
             .filter(|(id, write)| {
                 write.migrated
                     && write.major < to
@@ -667,5 +798,223 @@ impl State {
             })
             .map(|(id, _)| *id)
             .collect()
+    }
+}
+
+/// The fields `entry` wrote, when it changed the subject `key` names. A name
+/// reaches no further than its own subject.
+fn wrote<'a>(
+    by_entry: &'a BTreeMap<EntryId, Contribution>,
+    entry: &EntryId,
+    key: &SubjectKey,
+) -> &'a [Box<str>] {
+    by_entry
+        .get(entry)
+        .filter(|held| held.key == *key)
+        .map_or(&[], |held| &held.fields)
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod tests {
+    use myko_entry::{
+        ActsBy, Authority, Change, FieldEdit, FieldEdits, Group, Keypair, ListVersion, MigrationId,
+        NodeId, Opens, Payload, Place, Placed, PrincipalId, RuleSet, Salt, Signer as _, Starts,
+        Unsigned, Unverified, WallTime,
+    };
+
+    use super::*;
+    use crate::verdict::Verdict;
+
+    type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const FIELDS: [&str; 3] = ["a", "b", "c"];
+
+    /// A small generator, so a run can be repeated from its seed.
+    struct Draws(u64);
+
+    impl Draws {
+        fn below(&mut self, bound: usize) -> Outcome<usize> {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            let bound = u64::try_from(bound)?;
+            Ok(usize::try_from(
+                self.0.checked_rem(bound).ok_or("an empty range")?,
+            )?)
+        }
+
+        /// Up to two of `entries`, and now and then one nobody holds.
+        fn seen(&mut self, entries: &[Record], unheld: EntryId) -> Outcome<Seen> {
+            let mut named = Vec::new();
+            for _ in 0..self.below(3)? {
+                if !entries.is_empty() {
+                    let entry = entries.get(self.below(entries.len())?).ok_or("no entry")?;
+                    named.push(entry.header().id());
+                }
+            }
+            if self.below(8)? == 0 {
+                named.push(unheld);
+            }
+            Ok(Seen::new(named))
+        }
+    }
+
+    /// One change at `major`, made by a migration when `migrated` is set.
+    fn record(
+        root: Root,
+        subject: &str,
+        edit: Edit,
+        salt: [u8; 32],
+        major: u32,
+        migrated: bool,
+    ) -> Outcome<Record> {
+        let key = Keypair::from_seed(&[7; 32]);
+        let Root::Principal(owner) = root else {
+            return Err("the root is a principal".into());
+        };
+        let group = match &edit {
+            Edit::Fields(edits) if migrated => {
+                MigrationId::of(&root, "state-check", major).group(edits)
+            }
+            _ => Group([0; 16]),
+        };
+        let content = Content::Change(Box::new(Change {
+            writer: NodeId::of_first_key(&key.public()),
+            made_for: owner,
+            by: ActsBy::Designation(ListVersion::FIRST),
+            group,
+            ty: TypeName::new("state-check", "Note", major),
+            subject: Subject::Entity(subject.into()),
+            edit,
+            authority: Authority::Relaxed,
+            time: WallTime(0),
+        }));
+        let place = Place::First {
+            key: key.public(),
+            opens: Opens::Under(root),
+        };
+        let entry =
+            Unsigned::new(RuleSet::CURRENT, Starts(1), place, &content, Salt(salt)).sign(&key);
+        let verified = Unverified::from(Delivery::Full(entry)).verify(&key.public())?;
+        let Placed::Durable(durable) = verified.placed() else {
+            return Err("a chained entry is durable".into());
+        };
+        Ok(Record::new(durable, Shelf::Accepted))
+    }
+
+    /// The rule itself, over every write: what takes part at `at` and no
+    /// name replaces there is current.
+    fn by_the_rule(state: &SubjectState, field: &str, at: At<'_>) -> Vec<EntryId> {
+        let writes = state.fields.get(field).into_iter();
+        let mut current: Vec<_> = writes
+            .flat_map(|held| &held.writes)
+            .chain(&state.removals)
+            .filter(|(id, write)| {
+                at.takes(write.major, write.migrated)
+                    && !state.replaced(id, write.major, Some(field), at)
+            })
+            .map(|(id, write)| (write.height, *id))
+            .collect();
+        current.sort_by_key(|place| Reverse(*place));
+        current.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Every level a root can be read at here, with the majors published.
+    fn levels() -> Vec<(u32, BTreeSet<u32>)> {
+        vec![
+            (1, BTreeSet::from([1])),
+            (2, BTreeSet::from([1, 2])),
+            (3, BTreeSet::from([1, 3])),
+            (3, BTreeSet::from([1, 2, 3])),
+        ]
+    }
+
+    /// The standing sets leave out only what is current at no level. Entries
+    /// of three majors, some of them migrated, arrive, arrive again and leave
+    /// in a random order, and each read agrees with the rule each time.
+    #[test]
+    fn what_is_read_is_what_no_name_replaces_after_every_arrival_and_departure() -> Outcome {
+        let owner = PrincipalId::parse(&format!("principal-blake3:{}", "0".repeat(64)))?;
+        let root = Root::Principal(owner);
+        let mut draws = Draws(0x9e37_79b9_7f4a_7c15);
+        let levels = levels();
+        for round in 0..24_u8 {
+            let mut entries: Vec<Record> = Vec::new();
+            for number in 0..24_u8 {
+                let mut salt = [round; 32];
+                salt[0] = number;
+                let unheld = EntryId::parse(&format!("entry-blake3:{}", "0".repeat(64)))?;
+                let edit = if draws.below(4)? == 0 {
+                    Edit::Remove(draws.seen(&entries, unheld)?)
+                } else {
+                    let mut edits = Vec::new();
+                    for field in FIELDS {
+                        if draws.below(2)? == 0 {
+                            edits.push(FieldEdit {
+                                field: field.into(),
+                                value: (draws.below(4)? > 0).then(|| Payload::new(vec![number])),
+                                seen: draws.seen(&entries, unheld)?,
+                            });
+                        }
+                    }
+                    FieldEdits::new(edits)
+                        .map_or_else(|| Edit::Remove(Seen::default()), Edit::Fields)
+                };
+                let subject = if draws.below(5)? == 0 { "other" } else { "one" };
+                let major = u32::try_from(draws.below(3)?)?.saturating_add(1);
+                let migrated = draws.below(3)? == 0;
+                entries.push(record(root, subject, edit, salt, major, migrated)?);
+            }
+            let mut state = State::default();
+            for _ in 0..80 {
+                let mut moved = entries
+                    .get(draws.below(entries.len())?)
+                    .ok_or("no entry")?
+                    .clone();
+                if draws.below(3)? == 0 {
+                    moved.shelf = Shelf::Held;
+                }
+                let standing = Standing {
+                    in_chain: true,
+                    verdict: if moved.shelf == Shelf::Held {
+                        Verdict::Held
+                    } else {
+                        Verdict::Accepted
+                    },
+                    provisional: false,
+                    lacks: None,
+                };
+                state.index(root, &moved, &standing);
+                for held in state.subjects.values() {
+                    for (level, published) in &levels {
+                        let at = At {
+                            level: *level,
+                            published,
+                        };
+                        let any = held
+                            .fields
+                            .values()
+                            .flat_map(|held| held.writes.values())
+                            .chain(held.removals.values())
+                            .any(|write| at.takes(write.major, write.migrated));
+                        assert_eq!(held.is_known_at(at), any, "round {round}, level {level}");
+                        for field in FIELDS {
+                            let current: Vec<_> = held
+                                .current(field, at)
+                                .iter()
+                                .map(|alternate| alternate.entry)
+                                .collect();
+                            assert_eq!(
+                                current,
+                                by_the_rule(held, field, at),
+                                "round {round}, level {level}, {field}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }

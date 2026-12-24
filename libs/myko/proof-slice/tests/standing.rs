@@ -1666,34 +1666,51 @@ fn a_lenders_removal_that_names_no_entry_leaves_finished_work() -> Outcome {
     Ok(())
 }
 
-/// D5. A removal that names an entry says itself where the work ends, and no
-/// receipt carries a write past it.
+/// A removal that names an entry says where the work ends. The lender is not
+/// a voter of the borrower, so work past it that one of those confirmed
+/// before it heard of the removal stays.
 #[test]
-fn a_lenders_removal_that_names_an_entry_ends_the_work_there() -> Outcome {
-    let mut l = lent()?;
-    let first = l.write(b"1")?;
-    let second = l.write(b"2")?;
-    let seen = l.receipt(&[&second])?;
-    let removal = l.withdraw(vec![head_of(&first)?])?;
-    let one = l.b.receivers[0];
-    hand(
-        &mut l.b.w,
-        one,
-        &[
-            &l.founding,
-            &l.lending,
-            &l.accepted,
-            &first,
-            &second,
-            &seen,
-            &removal,
-        ],
-    )?;
-    assert_eq!(stands(&l.b.w, one, &first)?, FINAL);
-    assert!(matches!(
-        stands(&l.b.w, one, &second)?,
-        Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
-    ));
+fn a_lenders_removal_that_names_an_entry_leaves_what_the_borrower_confirmed() -> Outcome {
+    for heard in [false, true] {
+        let mut l = lent()?;
+        let first = l.write(b"1")?;
+        let second = l.write(b"2")?;
+        let seen = l.receipt(&[&second])?;
+        let removal = l.withdraw(vec![head_of(&first)?])?;
+        let seen = if heard {
+            l.receipt(&[&second, &removal])?
+        } else {
+            seen
+        };
+        let one = l.b.receivers[0];
+        hand(
+            &mut l.b.w,
+            one,
+            &[
+                &l.founding,
+                &l.lending,
+                &l.accepted,
+                &first,
+                &second,
+                &removal,
+            ],
+        )?;
+        assert_eq!(stands(&l.b.w, one, &first)?, FINAL);
+        assert!(matches!(
+            stands(&l.b.w, one, &second)?,
+            Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
+        ));
+        l.b.w.mesh.deliver(one, &seen)?;
+        let second = stands(&l.b.w, one, &second)?;
+        if heard {
+            assert!(matches!(
+                second,
+                Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
+            ));
+        } else {
+            assert_eq!(second, FINAL);
+        }
+    }
     Ok(())
 }
 

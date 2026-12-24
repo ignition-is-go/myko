@@ -214,6 +214,18 @@ fn settled<'a, 'p>(
     set
 }
 
+/// What does not allow an entry.
+#[derive(Default)]
+struct Cuts {
+    /// For each reason, whether a hidden entry could undo it. The answer
+    /// changes when all of them do.
+    lapses: Vec<bool>,
+    /// The clock, or an entry that is not held, may still cut it.
+    for_now: bool,
+    /// A hidden entry may still cut it.
+    unread: bool,
+}
+
 impl Set<'_> {
     /// Links, places and permits until nothing more changes.
     fn settle(&mut self) {
@@ -572,29 +584,34 @@ impl Set<'_> {
     }
 
     /// Every statement whose removal ends the session `id`: those of the same
-    /// terms, and what each of them names.
-    fn ended_with(&self, home: Root, id: EntryId) -> BTreeSet<EntryId> {
+    /// terms, and what each of them names. Keys that only another statement
+    /// of the terms names come with that statement.
+    fn ended_with(&self, home: Root, id: EntryId) -> Vec<(EntryId, Option<&One>)> {
         let Some(Statement::Session(session)) = self.statement(home, id) else {
-            return BTreeSet::new();
+            return Vec::new();
         };
-        self.stated(home)
-            .filter_map(|(by, statement)| match statement {
-                Statement::Session(same) if same.terms == session.terms => {
-                    Some([by.id, same.keys, same.terms.page, same.terms.login])
+        let mut with = vec![
+            (session.keys, None),
+            (session.terms.page, None),
+            (session.terms.login, None),
+        ];
+        for (by, statement) in self.stated(home) {
+            if let Statement::Session(same) = statement
+                && same.terms == session.terms
+            {
+                with.push((by.id, None));
+                if same.keys != session.keys {
+                    with.push((same.keys, Some(by)));
                 }
-                _ => None,
-            })
-            .flatten()
-            .collect()
+            }
+        }
+        with
     }
 
-    /// The removals that end the session, whether or not they are past a fork.
-    fn ends(&self, home: Root, id: EntryId) -> Vec<&Removal> {
+    fn is_ended(&self, home: Root, id: EntryId) -> bool {
         self.ended_with(home, id)
-            .into_iter()
-            .flat_map(|with| self.removals(home, with))
-            .map(|(_, removal)| removal)
-            .collect()
+            .iter()
+            .any(|(with, _)| !self.removals(home, *with).is_empty())
     }
 
     /// Whether the key signed two linked entries with one number anywhere.
@@ -612,49 +629,36 @@ impl Set<'_> {
         })
     }
 
-    /// Whether the session allows the entry. `Ok(false)` for now, and `Err`
-    /// as [`Set::leaves`] says.
+    /// What the session leaves of the entry.
     fn session_leaves(
         &self,
         one: &One,
         (home, id): (Root, EntryId),
-        (voters_hide, signers_hide, ends_hide): (bool, bool, bool),
-    ) -> Result<bool, bool> {
-        let Some(Statement::Session(session)) = self.statement(home, id) else {
-            return Err(false);
-        };
-        let mut sure = true;
-        for end in self.ends(home, id) {
-            match end.last().iter().find(|head| head.chain == one.chain) {
-                None => return Err(false),
-                Some(head) => match self.reaches(head, one) {
-                    Some(true) => {}
-                    Some(false) => return Err(false),
-                    None => sure = false,
-                },
-            }
+        session: &myko_entry::Session,
+        hidden: (bool, bool),
+        ends_hide: bool,
+    ) -> Cuts {
+        let mut cuts = Cuts::default();
+        for (with, since) in self.ended_with(home, id) {
+            self.cut_by(one, with, since, hidden, &mut cuts);
         }
-        // Each reason that could come undone, and whether something hidden
-        // could undo it. The answer changes when all of them do.
-        let mut lapses = Vec::new();
-        if self.is_copied(session.terms.key) && !self.is_covered(one) {
-            lapses.push(voters_hide);
+        let a_voter_covers = || {
+            self.owner(one.root).is_some_and(|owner| {
+                self.covering(one)
+                    .iter()
+                    .any(|(by, _)| self.votes(owner, by.key))
+            })
+        };
+        if self.is_copied(session.terms.key) && !a_voter_covers() {
+            cuts.lapses.push(hidden.0);
         }
         for on in [id, session.terms.page, session.terms.login, session.keys] {
             if !self.all.get(&on).is_some_and(|on| self.in_force(on)) {
-                lapses.push(ends_hide);
+                cuts.lapses.push(ends_hide);
             }
         }
-        match self.in_time(one, home, id) {
-            Some(true) => {}
-            Some(false) => lapses.push(signers_hide),
-            None => sure = false,
-        }
-        if lapses.is_empty() {
-            Ok(sure)
-        } else {
-            Err(lapses.iter().all(|undone| *undone))
-        }
+        self.time_cuts(one, home, id, hidden.1, &mut cuts);
+        cuts
     }
 
     /// Whose account a login names.
@@ -1040,39 +1044,40 @@ impl Set<'_> {
         let signers_hide = self.hides(one.root, owner, signs);
         // What does not allow the entry, and whether each could come undone.
         let mut lapses = Vec::new();
+        let mut take = |cuts: Cuts| {
+            for_now |= cuts.for_now;
+            unread |= cuts.unread;
+            lapses.extend(cuts.lapses);
+        };
         let rests = match says {
             Content::Change(change) => self.rests_on(one, change).unwrap_or_default(),
             _ => Vec::new(),
         };
+        let hidden = (voters_hide, signers_hide);
         for (home, under) in rests {
             if let Some(Statement::Session(session)) = self.statement(home, under) {
                 let ends_hide = self.hides_an_end(home, owner, under);
-                let hidden = (voters_hide, signers_hide, ends_hide);
-                match self.session_leaves(one, (home, under), hidden) {
-                    Ok(sure) => for_now |= !sure,
-                    Err(undone) => lapses.push(undone),
-                }
-                unread |= ends_hide || voters_hide && self.is_copied(session.terms.key);
+                let mut cuts = self.session_leaves(one, (home, under), session, hidden, ends_hide);
+                cuts.unread |= ends_hide || voters_hide && self.is_copied(session.terms.key);
+                take(cuts);
                 continue;
             }
-            unread |= voters_hide;
-            match self.leaves(one, home, under, voters_hide, signers_hide) {
-                Ok(sure) => for_now |= !sure,
-                Err(undone) => {
-                    lapses.push(undone);
-                    continue;
-                }
-            }
+            let mut cuts = self.leaves(one, home, under, hidden);
+            cuts.unread |= voters_hide;
+            take(cuts);
             let Some(Statement::Lending(lending)) = self.statement(home, under) else {
                 continue;
             };
-            unread |= signers_hide && !self.cuts_by_name(one, home, under)
-                || self.hides(one.root, lending.lender, votes);
-            match self.is_borrowed(one, under) {
-                Some(sure) if sure => {}
-                Some(_) => lapses.push(voters_hide),
-                None => for_now = true,
+            let halves = self.acceptances(one.root, under);
+            let mut cuts = Cuts::default();
+            for half in &halves {
+                self.cut_by(one, half.id, None, hidden, &mut cuts);
             }
+            if !halves.iter().any(|half| self.in_force(half)) {
+                cuts.lapses.push(voters_hide);
+            }
+            cuts.unread |= self.hides(one.root, lending.lender, votes);
+            take(cuts);
         }
         if !lapses.is_empty() {
             return down(lapses.iter().all(|undone| *undone));
@@ -1111,96 +1116,77 @@ impl Set<'_> {
             && self.acceptances(one.root, id).is_empty()
     }
 
-    /// Whether some acceptance of the lending that counts leaves the entry.
-    /// `None` when only one that rests on a missing entry does.
+    /// Adds what the removals of the statement `removed` cut of the entry.
     ///
-    /// An acceptance is cut by its own removals, and by those of another that
-    /// its signer had seen.
-    fn is_borrowed(&self, one: &One, lending: EntryId) -> Option<bool> {
-        let halves = self.acceptances(one.root, lending);
-        let left: Vec<Option<bool>> = halves
-            .iter()
-            .filter(|half| self.in_force(half))
-            .map(|half| {
-                let mut left = Some(true);
-                for of in &halves {
-                    for (signed, removal) in self.removals(one.root, of.id) {
-                        if !self.in_force(signed) || of.id != half.id && !self.saw(half, signed) {
-                            continue;
-                        }
-                        let named = removal.last().iter().find(|head| head.chain == one.chain);
-                        match named.map_or(Some(false), |head| self.reaches(head, one)) {
-                            Some(true) => {}
-                            Some(false) => return Some(false),
-                            None => left = None,
-                        }
-                    }
+    /// `since` is the entry of somebody else that let the removals reach it.
+    fn cut_by(
+        &self,
+        one: &One,
+        removed: EntryId,
+        since: Option<&One>,
+        (voters_hide, signers_hide): (bool, bool),
+        cuts: &mut Cuts,
+    ) {
+        let owner = self.owner(one.root);
+        let is_voter = |key| owner.is_some_and(|owner| self.votes(owner, key));
+        for (home, signed, removal) in self.removals_anywhere(removed) {
+            let lent = matches!(self.statement(home, removed), Some(Statement::Lending(_)));
+            let named = removal.last().iter().find(|head| head.chain == one.chain);
+            match named.map_or(Some(false), |head| self.reaches(head, one)) {
+                Some(true) => continue,
+                None => {
+                    cuts.for_now = true;
+                    continue;
                 }
-                left
-            })
-            .collect();
-        if left.contains(&Some(true)) {
-            Some(true)
-        } else if left.contains(&None) {
-            None
-        } else {
-            Some(false)
+                Some(false) => {}
+            }
+            let anybody = lent && named.is_none();
+            if !anybody && since.is_none() && is_voter(signed.key) {
+                cuts.lapses.push(false);
+                continue;
+            }
+            let hides = if anybody { signers_hide } else { voters_hide };
+            // A receipt that counts, of a signer with one branch, that had
+            // not seen all it takes to make the cut.
+            let finished = self.covering(one).iter().any(|(by, _)| {
+                (anybody || is_voter(by.key))
+                    && !self.past_a_fork(by)
+                    && !(self.saw(by, signed) && since.is_none_or(|since| self.saw(by, since)))
+            });
+            if finished {
+                cuts.unread |= hides;
+            } else {
+                cuts.lapses.push(hides);
+            }
         }
     }
 
-    /// Whether a removal of a lending that counts names no entry of the chain.
-    fn cuts_by_name(&self, one: &One, home: Root, lending: EntryId) -> bool {
-        !self
-            .removals(home, lending)
-            .iter()
-            .any(|(signed, removal)| {
-                self.in_force(signed) && !removal.last().iter().any(|head| head.chain == one.chain)
-            })
+    /// What the statement leaves of the entry: whether it is in force, what
+    /// its removals cut, and whether the entry is in its time.
+    fn leaves(&self, one: &One, home: Root, under: EntryId, hidden: (bool, bool)) -> Cuts {
+        let mut cuts = Cuts::default();
+        self.cut_by(one, under, None, hidden, &mut cuts);
+        if !self.all.get(&under).is_some_and(|it| self.in_force(it)) {
+            cuts.lapses.push(hidden.0);
+        }
+        if cuts.lapses.is_empty() {
+            self.time_cuts(one, home, under, hidden.1, &mut cuts);
+        }
+        cuts
     }
 
-    /// Whether the statement is in force, no removal of it that counts cuts
-    /// the entry, and the entry is in its time. `Ok(false)` when that is so
-    /// for now. `Err` says whether a hidden entry could undo what is not so.
-    fn leaves(
+    fn time_cuts(
         &self,
         one: &One,
         home: Root,
         under: EntryId,
-        voters_hide: bool,
         signers_hide: bool,
-    ) -> Result<bool, bool> {
-        if !self.all.get(&under).is_some_and(|it| self.in_force(it)) {
-            return Err(voters_hide);
-        }
-        let mut sure = true;
-        let lent = matches!(self.statement(home, under), Some(Statement::Lending(_)));
-        let mut cuts = Vec::new();
-        for (signed, removal) in self.removals(home, under) {
-            if !self.in_force(signed) {
-                continue;
-            }
-            let undone = self.past_a_fork(signed) && voters_hide;
-            match removal.last().iter().find(|head| head.chain == one.chain) {
-                None if lent => {
-                    if !self.was_finished(one, signed) {
-                        cuts.push(signers_hide);
-                    }
-                }
-                None => cuts.push(undone),
-                Some(head) => match self.reaches(head, one) {
-                    Some(true) => {}
-                    Some(false) => cuts.push(undone),
-                    None => sure = false,
-                },
-            }
-        }
-        if !cuts.is_empty() {
-            return Err(cuts.iter().all(|undone| *undone));
-        }
+        cuts: &mut Cuts,
+    ) {
         match self.in_time(one, home, under) {
-            Some(true) => Ok(sure),
-            Some(false) => Err(signers_hide),
-            None => Ok(false),
+            Some(true) => {}
+            Some(false) => cuts.lapses.push(signers_hide),
+            None => cuts.for_now = true,
         }
     }
 
@@ -1238,7 +1224,7 @@ impl Set<'_> {
             return false;
         };
         let home = began.root;
-        self.ends(home, id).is_empty()
+        !self.is_ended(home, id)
             && !self.is_copied(session.terms.key)
             && self.now <= session.terms.not_after
             && [id, session.terms.page, session.terms.login, session.keys]
@@ -1271,6 +1257,16 @@ impl Set<'_> {
             .collect()
     }
 
+    /// The removals of a statement, under the root it sits in.
+    fn removals_anywhere(&self, removed: EntryId) -> Vec<(Root, &One, &Removal)> {
+        self.all.get(&removed).map_or_else(Vec::new, |one| {
+            self.removals(one.root, removed)
+                .into_iter()
+                .map(|(signed, removal)| (one.root, signed, removal))
+                .collect()
+        })
+    }
+
     /// The entry and every one before it in its chain.
     fn back_from<'a>(&'a self, one: &'a One) -> Vec<&'a One> {
         let mut line = vec![one];
@@ -1293,14 +1289,6 @@ impl Set<'_> {
                         if Self::head_of(receipt, what.chain)
                             .is_some_and(|head| self.reaches(head, what) != Some(false)))
         })
-    }
-
-    /// Whether a receipt covers the entry whose signer had not seen the
-    /// removal.
-    fn was_finished(&self, one: &One, removal: &One) -> bool {
-        self.covering(one)
-            .iter()
-            .any(|(signed, _)| !self.saw(signed, removal))
     }
 
     /// Whether the entry was written in the time of `statement`. `None` when

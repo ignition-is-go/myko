@@ -738,6 +738,15 @@ impl MykoServerContext {
             .map_or_else(Vec::new, |partitions| partitions.keys())
     }
 
+    /// Whether the row exists and this server did not load it: its package is
+    /// held, its type is not registered here, or it does not decode. Such a
+    /// row is in no store and is not absent, so nothing may be removed,
+    /// changed or refused for want of it.
+    #[must_use]
+    pub fn exists_unloaded(&self, entity_type: &str, id: &str) -> bool {
+        self.registry.unloaded().has(entity_type, id)
+    }
+
     /// The partition this context belongs to. `None` for the root context.
     #[must_use]
     pub fn partition_key(&self) -> Option<&PartitionKey> {
@@ -2730,10 +2739,27 @@ impl MykoServerContext {
         if self.partitions().is_some() {
             if let Err(error) = self.replay([event.clone()]) {
                 tracing::error!(entity_type = %event.item_type, %error, "a logged event was refused");
+                self.note_unparsed(event);
             }
             return;
         }
         self.apply_logged_item(event, true);
+    }
+
+    /// Record what a logged event that does not parse says about its row: a
+    /// SET left one that this server did not load, and a DEL removed it.
+    fn note_unparsed(&self, event: &MEvent) {
+        let (Err(why), Some(id)) = (
+            self.try_parse_logged(event),
+            event.item.get("id").and_then(|id| id.as_str()),
+        ) else {
+            return;
+        };
+        let unloaded = self.registry.unloaded();
+        match event.change_type {
+            MEventType::SET => unloaded.leave(&event.item_type, id, &why),
+            MEventType::DEL => unloaded.removed(&event.item_type, id),
+        }
     }
 
     fn apply_logged_item(&self, event: &MEvent, to_sagas: bool) {
@@ -2756,6 +2782,7 @@ impl MykoServerContext {
             // A delete whose row no longer parses into the current shape still
             // removes it: dropping the delete would resurrect the row here.
             None if event.change_type == MEventType::DEL => {
+                self.note_unparsed(event);
                 if let Some(id) = event.item.get("id").and_then(|id| id.as_str()) {
                     let registry = &self.registry;
                     registry.with_mutation(|| {
@@ -2766,6 +2793,7 @@ impl MykoServerContext {
                 }
             }
             None => {
+                self.note_unparsed(event);
                 tracing::error!(entity_type = %event.item_type, "a logged event does not parse");
             }
         }
@@ -2854,8 +2882,19 @@ impl MykoServerContext {
     /// The item a logged event holds, or `None` when its type is unknown
     /// here or it does not parse into the type's current shape.
     pub(crate) fn parse_logged(&self, event: &MEvent) -> Option<Arc<dyn AnyItem>> {
-        let parse = self.handler_registry.item_parser(&event.item_type)?;
-        parse(event.item.clone()).ok()
+        self.try_parse_logged(event).ok()
+    }
+
+    pub(crate) fn try_parse_logged(
+        &self,
+        event: &MEvent,
+    ) -> Result<Arc<dyn AnyItem>, super::NotLoaded> {
+        let parse = self
+            .handler_registry
+            .item_parser(&event.item_type)
+            .ok_or(super::NotLoaded::Unregistered)?;
+        parse(event.item.clone())
+            .map_err(|error| super::NotLoaded::Undecodable(format!("{error:#}")))
     }
 
     /// Whether a loaded row of `entity_type` goes through the partition
@@ -3468,6 +3507,7 @@ impl MykoServerContext {
         // `hyphae.fanout` subtree nested under one legible typed zone
         // instead of an anonymous root.
         let _span = tracing::trace_span!("myko.reduce", ty = entity_type, op = ?change).entered();
+        self.registry.unloaded().written(entity_type, &item.id());
         match change {
             MEventType::SET => {
                 crate::server::entity_set_stats::record_set(entity_type);
@@ -3595,6 +3635,9 @@ impl MykoServerContext {
         hyphae::batch(|| -> Result<(), PersistError> {
             for (entity_type, group) in &by_type {
                 let store = self.registry.get_or_create(entity_type);
+                for item in group {
+                    self.registry.unloaded().written(entity_type, &item.id());
+                }
                 match change {
                     MEventType::SET => {
                         let mut entries: Vec<(Arc<str>, Arc<dyn AnyItem>)> =
@@ -3800,6 +3843,9 @@ impl MykoServerContext {
                 let store = self.registry.get_or_create(entity_type);
                 let mut changes =
                     Vec::with_capacity(type_deletes.len().saturating_add(type_upserts.len()));
+                for item in type_deletes.iter().chain(type_upserts) {
+                    self.registry.unloaded().written(entity_type, &item.id());
+                }
                 for item in type_deletes {
                     let Some(old_value) = old_by_key
                         .get(&(item.entity_type(), item.id()))
@@ -4065,6 +4111,15 @@ impl MykoServerContext {
 
     pub(crate) fn flush_history_writes(&self) -> Result<(), String> {
         self.persisters.flush_all()
+    }
+
+    /// Whether the backend of `entity_type` was closed on purpose, so a write
+    /// it refuses now is part of the stop.
+    #[must_use]
+    pub fn is_store_closed(&self, entity_type: &str) -> bool {
+        self.persisters
+            .resolve(entity_type)
+            .is_some_and(|backend| backend.closed())
     }
 
     pub(crate) fn require_undo_backend(&self, entity_type: &str) -> Result<(), String> {

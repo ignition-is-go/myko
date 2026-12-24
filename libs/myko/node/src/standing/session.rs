@@ -15,6 +15,8 @@
 //! proves nothing here. A voter judges it once, by its own clock, and the
 //! entry stands on that voter's word.
 
+use std::collections::BTreeSet;
+
 use myko_entry::{
     ActsBy, CONTROL, Content, Digest, EntryId, Login, PrincipalId, PublicKey, Removal, Root,
     Session, SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
@@ -22,9 +24,9 @@ use myko_entry::{
 use myko_sign_in::token::{BadToken, Claims, check, names_the_person};
 
 use super::{
-    Admission, Body, Force, Kept, NodeId, Owner, Reach, Reads, Rests, View, admit, counts, covered,
-    designated_as, hidden_word_of, in_force, in_span, is_past_fork, link, named, owner, principal,
-    reach, votes,
+    Admission, Body, Force, Kept, NodeId, Owner, Reads, Rests, View, admit, confirmed, counts,
+    designated_as, hidden_word_of, in_force, in_span, is_past_fork, leaves, link, named, owner,
+    principal, removals, votes,
 };
 use crate::verdict::{Awaiting, Lapse, Refusal, Verdict};
 
@@ -360,32 +362,42 @@ fn stated<'a, V: View>(view: &'a V, id: &EntryId) -> Option<&'a Session> {
     }
 }
 
+/// One end of a session: the removal, and the entry that made it one when the
+/// removal is of a provider's keys that only another statement of the same
+/// terms names. Whoever stated that one ended the session.
+struct End<'a> {
+    removal: (&'a Kept, &'a Removal),
+    since: Option<&'a Kept>,
+}
+
 /// Every end of the session that `id` states: the removals of any statement
 /// of its terms, and of what each of those rests on.
 ///
 /// The removals are permitted, and nothing asks whether they are in force.
 /// So a fork of the signer's chain undoes no end.
-fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
+fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<End<'a>> {
+    let own = stated(view, id).map(|session| session.keys);
     view.same_session(id)
-        .iter()
-        .filter_map(|same| Some(rests_on(*same, stated(view, same)?)))
-        .flatten()
-        .flat_map(|on| view.removals_of(&on))
-        .filter_map(|removal| {
-            let removing = view.kept(&removal)?;
-            match removing.statement()? {
-                Statement::Removal(removal) => Some((removing, removal)),
-                _ => None,
-            }
+        .into_iter()
+        .filter_map(|same| Some((same, stated(view, &same)?)))
+        .flat_map(|(same, session)| {
+            let since = view.kept(&same).filter(|_| own != Some(session.keys));
+            rests_on(same, session).map(|on| (on, since.filter(|_| on == session.keys)))
+        })
+        .flat_map(|(on, since)| {
+            removals(view, &on)
+                .into_iter()
+                .map(move |removal| End { removal, since })
         })
         .collect()
 }
 
 /// Whether the session `id` allowed `kept` at its point in its chain.
 ///
-/// Every end cuts what it does not reach. After a fork of the session's key,
-/// whatever the root, only what a majority of the voters cover stands, since
-/// a fork says nothing of which entries came before it.
+/// Every end cuts what it does not reach, but for what [`leaves`] says. After
+/// a fork of the session's key, whatever the root, only what a receipt of a
+/// voter covers stands, since a fork says nothing of which entries came
+/// before it. The entries from the fork up need a majority, as in any chain.
 pub fn holds<V: View>(
     view: &V,
     kept: &Kept,
@@ -406,25 +418,11 @@ pub fn holds<V: View>(
         rests: doubtful,
         ..Force::FINAL
     };
-    for (removing, removal) in ends(view, id) {
-        let myko_entry::Removed::Statement(statement) = removal.removes;
-        force = force.and(match reach(view, removal.last_in(&kept.chain), kept) {
-            Reach::On => Force::FINAL,
-            Reach::Unknown => Force {
-                provisional: true,
-                ..Force::FINAL
-            },
-            Reach::Off => Force::lapsed(
-                Lapse::Removed {
-                    statement,
-                    removal: removing.id,
-                },
-                Rests::NOBODY,
-            ),
-        });
+    for end in ends(view, id) {
+        force = force.and(leaves(view, kept, end.removal, end.since, reads));
     }
     if view.is_key_forked(&session.terms.key) {
-        force = force.and(if covered(view, kept) {
+        force = force.and(if confirmed(view, kept) {
             Force {
                 rests: Rests::VOTERS,
                 ..Force::FINAL
@@ -440,6 +438,26 @@ pub fn holds<V: View>(
     }
     let span = Statement::Session(session.clone()).span();
     force.and(in_span(view, kept, id, span, now, reads))
+}
+
+/// Whether `kept` was made in a session, past an end of it that this node
+/// holds, and no voter confirmed it before it heard of the end. An entry
+/// this node cannot read may be of any of `sessions`, those of its key.
+pub fn is_past_an_end<V: View>(view: &V, kept: &Kept, sessions: &BTreeSet<EntryId>) -> bool {
+    let is_past = |session: &EntryId| {
+        ends(view, session).into_iter().any(|end| {
+            leaves(view, kept, end.removal, end.since, &mut Reads::default())
+                .lapse
+                .is_some()
+        })
+    };
+    match &kept.body {
+        Body::Read(Content::Change(change)) => match &change.by {
+            ActsBy::Session { session, .. } => is_past(session),
+            _ => false,
+        },
+        _ => kept.is_hidden() && sessions.iter().any(is_past),
+    }
 }
 
 /// Whether the session `id` holds at `now`: nobody ended it, its key signed

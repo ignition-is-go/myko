@@ -1,4 +1,4 @@
-//! What a signer had seen, what a duplicate acceptance keeps, and what a node
+//! What a signer had seen, what a removed acceptance ends, and what a node
 //! says when it holds an entry as a header alone.
 
 #![allow(clippy::panic_in_result_fn)]
@@ -248,9 +248,10 @@ fn a_receipt_that_names_a_head_not_held_may_have_seen_the_removal() -> Outcome {
 }
 
 /// A signer whose chain forked saw on one branch what it did not see on the
-/// other. A receipt answers for the entries it links back to.
+/// other. A majority may cover the branch that did not, and the receipt on it
+/// finishes nothing all the same.
 #[test]
-fn what_a_signer_saw_on_another_branch_says_nothing_of_this_one() -> Outcome {
+fn a_signer_with_two_branches_finishes_no_work_a_removal_cut() -> Outcome {
     let mut l = Loan::new(None)?;
     let write = l.write(b"1")?;
     let removal = l.remove(l.lender, &l.lending, &[])?;
@@ -286,15 +287,15 @@ fn what_a_signer_saw_on_another_branch_says_nothing_of_this_one() -> Outcome {
     l.hand(&common.iter().collect::<Vec<_>>())?;
     assert_eq!(l.stands(&write)?.verdict, removed(&l.lending, &removal));
     l.hand(&covers.iter().collect::<Vec<_>>())?;
-    assert_eq!(l.stands(&write)?, FINAL);
+    assert_eq!(l.stands(&write)?.verdict, removed(&l.lending, &removal));
     Ok(())
 }
 
-/// Receipts brought a removal past a fork in force, and a later one can end
-/// that. So a header that may be such a receipt is named by what the removal
-/// cut.
+/// Receipts cover the branch that holds a removal, and later ones cover the
+/// other branch. The write stays cut, and no header it lacks could change
+/// that.
 #[test]
-fn a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it() -> Outcome {
+fn a_write_cut_past_a_fork_stays_cut_when_the_receipts_turn() -> Outcome {
     let (mut w, [granter, one, other, reader]) = World::of(["a", "b", "c", "d"])?;
     let guest = w.mesh.start("guest")?;
     w.join(guest)?;
@@ -340,42 +341,47 @@ fn a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it() -> Outco
     for entry in &turned {
         w.mesh.deliver_header(reader, entry)?;
     }
-    let lacks = stands(&w)?.ok_or("the write is kept")?;
-    assert_eq!(lacks.verdict, cut);
-    assert!(
-        turned
-            .iter()
-            .any(|entry| Some(entry.header().id()) == lacks.lacks)
-    );
+    assert_eq!(stands(&w)?, Some(standing(cut.clone(), false, None)));
     for entry in &turned {
         w.mesh.deliver(reader, entry)?;
     }
-    assert_eq!(stands(&w)?, Some(FINAL));
+    assert!(matches!(
+        w.mesh
+            .node(reader)?
+            .standing_of(&removal.header().id())
+            .map(|removal| removal.verdict),
+        Some(Verdict::Forked(_))
+    ));
+    assert_eq!(stands(&w)?, Some(standing(cut, false, None)));
     Ok(())
 }
 
-/// Removing one of two acceptances ends nothing. Removing both does.
+/// The removal of one of two acceptances ends the lending past the entry it
+/// names, in either order. Nothing tells an acceptance that was there all
+/// along from one that is signed to bring the lending back.
 #[test]
-fn the_removal_of_a_duplicate_acceptance_ends_no_lending() -> Outcome {
+fn the_removal_of_one_of_two_acceptances_ends_the_lending() -> Outcome {
     let mut l = Loan::new(None)?;
     let write = l.write(b"1")?;
+    let later = l.write(b"2")?;
     let duplicate = l.accept(l.voters[1])?;
-    let one = l.remove(l.voters[0], &l.accepted, &[])?;
+    let removal = l.remove(l.voters[0], &l.accepted, &[&write])?;
     let common = [
         l.lending.clone(),
         l.accepted.clone(),
-        duplicate.clone(),
         write.clone(),
-        one,
+        later.clone(),
+        removal.clone(),
     ];
     l.hand(&common.iter().collect::<Vec<_>>())?;
-    assert_eq!(l.stands(&write)?, FINAL);
-    let other = l.remove(l.voters[1], &duplicate, &[])?;
-    l.hand(&[&other])?;
-    assert!(matches!(
-        l.stands(&write)?.verdict,
-        Verdict::NotInForce(Lapse::Removed { .. })
-    ));
+    for entries in [&[][..], &[&duplicate]] {
+        l.hand(entries)?;
+        assert_eq!(l.stands(&write)?, FINAL);
+        assert_eq!(
+            l.stands(&later)?,
+            standing(removed(&l.accepted, &removal), false, None)
+        );
+    }
     Ok(())
 }
 

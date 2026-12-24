@@ -107,6 +107,8 @@ struct Facts {
     reaching: BTreeMap<Root, BTreeSet<EntryId>>,
     /// The keys of a person's sessions under an owner, the owner first.
     session_keys: BTreeMap<(PrincipalId, PrincipalId), BTreeSet<PublicKey>>,
+    /// The sessions of a key, whoever owns the root they are stated under.
+    keyed: BTreeMap<PublicKey, BTreeSet<EntryId>>,
     /// The acceptances of the proof in an entry.
     proofs: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The session each statement of one states.
@@ -382,6 +384,7 @@ impl Facts {
                 .or_default()
                 .insert(session.terms.key);
         }
+        self.keyed.entry(session.terms.key).or_default().insert(id);
         let terms = (root, session.terms.nonce());
         self.terms.insert(id, terms);
         self.stating.entry(terms).or_default().insert(id);
@@ -668,6 +671,41 @@ impl Engine {
         self.facts.counted_head(signer, chain)
     }
 
+    /// The last entry of `chain`, up to `head`, that the signer of the chain
+    /// `own` may confirm: it is `head`, or lies before the first entry past
+    /// an end of its session.
+    ///
+    /// NOTE(ts): an end lies under the owner's root and the writes under
+    /// others, so nobody can read from a receipt which its signer heard of
+    /// first. The signer knows, and confirms nothing past an end.
+    pub(crate) fn before_an_end(
+        &self,
+        own: &ChainId,
+        chain: &ChainId,
+        head: ChainHead,
+    ) -> Option<ChainHead> {
+        let (key, _) = self.openings.get(chain)?;
+        let mut last = self.counted_head(own, chain);
+        let Some(sessions) = self
+            .facts
+            .keyed
+            .get(key)
+            .filter(|_| last.is_none_or(|last| last.number < head.number))
+        else {
+            return Some(head);
+        };
+        let after = last.map_or(Bound::Unbounded, |last| Bound::Excluded(last.number));
+        let line = self.facts.lines.get(chain)?;
+        for (_, at) in line.range((after, Bound::Included(head.number))) {
+            let kept = self.facts.kept.get(at.first()?)?;
+            if session::is_past_an_end(&self.facts, kept, sessions) {
+                break;
+            }
+            last = Some(kept.head());
+        }
+        last
+    }
+
     /// The grant that `key` names when it writes one more change of `ty` and
     /// `subject` under `root` for `holder`: of those that allow the write,
     /// the one that ends last. When none does, one that covers it, so the
@@ -774,6 +812,16 @@ impl Engine {
     /// How `kept` would stand if it arrived now. Nothing changes.
     pub(crate) fn would(&self, kept: &Kept) -> Standing {
         answer(&self.facts, kept, &judge(&self.facts, kept, self.now))
+    }
+
+    /// The lowest number of `chain` at which an entry is linked and held as a
+    /// header alone.
+    pub(crate) fn first_withheld(&self, chain: &ChainId) -> Option<Sequence> {
+        let line = self.facts.lines.get(chain)?;
+        let withheld = |id| self.facts.kept.get(id).is_some_and(|kept| !kept.is_full());
+        line.iter()
+            .find(|(_, at)| at.iter().any(withheld))
+            .map(|(number, _)| *number)
     }
 
     /// Takes one entry into the kept set, or its content when the node held
