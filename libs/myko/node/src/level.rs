@@ -245,11 +245,16 @@ pub enum LevelReading {
     /// Neither the root's founding nor a decision names the package, so it
     /// has no level yet. Nothing of it is shown or written.
     Unrecorded,
+    /// The node's journal failed, so the node answers nothing until it is
+    /// opened again.
+    Stopped,
 }
 
 /// Why a node did not write a value, a migration or a level.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LevelRefused {
+    #[error("the node's journal failed. Open the node again first")]
+    Stopped,
     #[error("the root records no level for the package {0}. Decide one first")]
     Unrecorded(Arc<str>),
     #[error("the root is at level {level} and the change is of {ty}. A node writes at the level")]

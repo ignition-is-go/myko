@@ -115,7 +115,9 @@ fn check(w: &World, who: Who, newest: Option<u32>) -> Outcome {
                         assert!(alternate.major <= level);
                     }
                 }
-                Shown::NeedsNewer { .. } => return Err("this build reads the level".into()),
+                Shown::NeedsNewer { .. } | Shown::Stopped => {
+                    return Err("this build reads the level".into());
+                }
             }
         }
     }
@@ -363,7 +365,7 @@ fn agreed(w: &World, who: Who) -> Outcome<Option<u32>> {
     let level = reference::level(&held, &w.project, &package);
     let read = match node.level(&w.project, &package) {
         LevelReading::At(level) => Some(level),
-        LevelReading::Unrecorded => None,
+        LevelReading::Unrecorded | LevelReading::Stopped => None,
         other => return Err(format!("this build reads every level: {other:?}").into()),
     };
     assert_eq!(read, level);

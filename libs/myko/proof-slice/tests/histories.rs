@@ -1006,7 +1006,7 @@ fn check_level(w: &World, at: Who) -> Outcome {
     let read = match node.level(&w.project, &note().package) {
         LevelReading::At(level) | LevelReading::Held { root: level, .. } => Some(level),
         LevelReading::NotLinked { root } => Some(root),
-        LevelReading::Unrecorded => None,
+        LevelReading::Unrecorded | LevelReading::Stopped => None,
     };
     if read == expected {
         Ok(())

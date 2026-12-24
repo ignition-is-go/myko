@@ -65,7 +65,7 @@ fn level(w: &World, who: Who) -> Outcome<LevelReading> {
     let raw = match read {
         LevelReading::At(level) | LevelReading::Held { root: level, .. } => Some(level),
         LevelReading::NotLinked { root } => Some(root),
-        LevelReading::Unrecorded => None,
+        LevelReading::Unrecorded | LevelReading::Stopped => None,
     };
     assert_eq!(raw, expected);
     Ok(read)

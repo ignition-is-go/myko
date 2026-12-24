@@ -167,6 +167,8 @@ An entry whose signer nothing names is tried once as it arrives and is in no rec
 
 A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
 
+**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every call that can fail returns the journal's error, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
+
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
 The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node. `tests/lendings.rs` does the same for lendings alone, with duplicate acceptances, receipts that forget, forks and headers.
@@ -800,6 +802,13 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 364 | myko-node | An entry with a broken link is not kept, and one that waited for the entry it names is judged when that arrives | `an_entry_with_a_broken_link_is_not_kept` (`tests/seen.rs`) | yes |
 | 365 | myko-node | The list of held entries leaves quarantine out | `the_held_list_leaves_quarantine_out` (`tests/seen.rs`) | yes |
 | 366 | myko-node | Content of a kind the build does not read is content the node lacks | `content_of_an_unknown_kind_is_content_the_node_lacks` (`tests/rules.rs`) | yes |
+| 367 | myko-node | A node whose journal failed forgets what it holds, answers nothing and asks the journal nothing more | `a_received_entry_that_is_not_stored_is_not_answered_for` (`tests/journal_failure.rs`) | yes |
+| 368 | myko-node | That holds for a statement that moves a write | `a_statement_that_is_not_stored_lets_nothing_in` (`tests/journal_failure.rs`) | yes |
+| 369 | myko-node | That holds for a receipt | `a_receipt_that_is_not_stored_settles_nothing` (`tests/journal_failure.rs`) | yes |
+| 370 | myko-node | That holds for a removal | `a_removal_that_is_not_stored_cuts_nothing` (`tests/journal_failure.rs`) | yes |
+| 371 | myko-node | That holds for a level decision | `a_level_decision_that_is_not_stored_raises_nothing` (`tests/journal_failure.rs`) | yes |
+| 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
+| 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -831,6 +840,8 @@ Histories 0 to 279,999 ended with no disagreement, in one run of 70,000 and one 
 Rows 331 to 335 came when Statements and Levels were joined. Six breaks were made, one at a time, and each made its named test fail (measured). Three more tests in `tests/standing_levels.rs` hold what follows from rules above: a grant of one type migrates no other, a type grant covers no level decision, and a replaced value comes back at its own height when its replacement is held.
 
 Rows 336 to 353, and the reworded rows among 61 to 330, came when structure and permission were separated. 71 rules were then broken alone against that code, with the random histories switched off. 70 made a rule test fail (measured). The one left is the check that a node writes nothing more in its own forked chain. It is a second guard, since the entry would be held and a node keeps no own write that is held (measured, no test and none of 400 histories tells them apart).
+
+Rows 354 to 373 came from a second review, from the lead's answer to it and from a journal that failed. 38 breaks were made one at a time, and each made its named test fail (measured). `tests/journal_failure.rs` fails each step in three ways: the commit is lost, the commit is stored and still returns an error, or the read of a record to move fails.
 
 After that change histories 0 to 119,999 ended with no disagreement (measured). 82,337 held a fork, and they made 20,670,144 deliveries, 827,315 restarts and 551,139 restarts on a stale disk. A fourth node is never given the content of some entries, and a fifth joins last and is given each entry once. No answer of the fourth contradicted a full holder.
 
