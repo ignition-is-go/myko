@@ -209,6 +209,8 @@ A statement made through a session rests on its proof and not on the session. It
 
 **A browser with no key.** Its sign-in has the nonce of one connection's challenge (`read_only`). It reads on that connection, and it states and writes nothing.
 
+**What a browser stores.** One with a key keeps the key, which the page must make so that it cannot be exported, and its journal. The journal is not encrypted. So somebody with the browser's profile reads everything the journal holds, before any sign-in, and can write with the key until the session ends. The page must delete the journal at sign-out, once another node holds its last entries. One without a key keeps nothing. In both the provider's own cookie may still sign the person in with no question, which starts a new session and proves no change. None of this is enforced here, since it is the page's part (inferred).
+
 **What the provider's keys must be.** RSA of 2048 bits or more, with RS256, which every provider must offer. A provider that rotates its keys gets a second statement, and the sessions under the first go on. A withdrawn set ends its sessions.
 
 What is left open:
@@ -873,6 +875,94 @@ After that change histories 0 to 119,999 ended with no disagreement (measured). 
 `tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
+
+Rows 354 to 434 came with unit 10, Sessions. Each names what was broken, alone, in a scratch copy, and a test that then failed (measured). Rows whose test is the random histories failed no rule test. `edge_session_beyond_its_rights` should also hold row 354 (read from code).
+
+| # | Crate | What was broken | What failed |
+| --- | --- | --- | --- |
+| 354 | myko-node | Session key not checked | the random histories (`tests/session_histories.rs`) |
+| 355 | myko-node | Session of any root | `a_session_under_another_principal_is_worth_nothing_here` (`tests/sessions.rs`) |
+| 356 | myko-node | Page keys of another issuer | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 357 | myko-node | Login of another provider | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 358 | myko-node | Login of another account | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 359 | myko-node | A proofs page begins sessions | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 360 | myko-node | Any node signs a session | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 361 | myko-node | Session of any length | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 362 | myko-node | Length off by one | the random histories (`tests/session_histories.rs`) |
+| 363 | myko-node | Missing proof is fine | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| 364 | myko-node | Sessions page proves | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| 365 | myko-node | Proof page role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| 366 | myko-node | Proof page off the list | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| 367 | myko-node | Proof of another person | `a_proof_is_the_word_of_the_sessions_own_person` (`tests/sessions.rs`) |
+| 368 | myko-node | Silent proof | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 369 | myko-node | Proof after the end | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 370 | myko-node | Anyone ends by key | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
+| 371 | myko-node | Any person ends | `a_person_does_not_end_the_session_of_another` (`tests/sessions.rs`) |
+| 372 | myko-node | Person may not end through a session | `a_proof_does_not_serve_twice` (`tests/sessions.rs`) |
+| 373 | myko-node | No sign-out | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
+| 374 | myko-node | Edge may not end | `the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else` (`tests/sessions.rs`) |
+| 375 | myko-node | Owner may not end | `an_offline_node_shows_a_stolen_sessions_writes_until_it_hears_of_the_end` (`tests/sessions.rs`) |
+| 376 | myko-node | Does not rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 377 | myko-node | Does not rest on the login | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| 378 | myko-node | Does not rest on the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 379 | myko-node | Hidden edge | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional` (`tests/sessions.rs`) |
+| 380 | myko-node | Hidden person | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional` (`tests/sessions.rs`) |
+| 381 | myko-node | Hidden owner | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional` (`tests/sessions.rs`) |
+| 382 | myko-node | Sessions hide nothing | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional` (`tests/sessions.rs`) |
+| 383 | myko-node | Through reaches any root | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
+| 384 | myko-node | Through without a proof | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| 385 | myko-node | Through speaks for all | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
+| 386 | myko-node | Sign-in statements anywhere | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 387 | myko-node | Anyone states logins | `a_person_says_in_a_session_only_what_is_theirs_to_say` (`tests/sessions.rs`) |
+| 388 | myko-node | Session sign-in not checked | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 389 | myko-node | Writer is not the session key | `a_change_in_a_session_names_the_browser_and_its_person` (`tests/sessions.rs`) |
+| 390 | myko-node | Made for another | `a_change_in_a_session_names_the_browser_and_its_person` (`tests/sessions.rs`) |
+| 391 | myko-node | Control needs no proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| 392 | myko-node | Types beyond the rights | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| 393 | myko-node | No grant needed | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| 394 | myko-node | Grant of another person | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| 395 | myko-node | Grant scope in a session | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| 396 | myko-node | Grant withdrawn, session goes on | `a_session_is_never_worth_more_than_its_list_or_than_the_person` (`tests/sessions.rs`) |
+| 397 | myko-node | Session never lapses | `a_receipt_does_not_carry_a_write_past_the_end_of_its_session` (`tests/sessions.rs`) |
+| 398 | myko-node | Not refused at once | `a_session_opens_the_chains_of_its_key` (`tests/sessions.rs`) |
+| 399 | myko-node | Session opens no chain | `a_session_opens_the_chains_of_its_key` (`tests/sessions.rs`) |
+| 400 | myko-node | Engine: forked session holds | `a_session_whose_key_signed_two_things_in_one_place_holds_no_more` (`tests/sessions.rs`) |
+| 401 | myko-node | Engine: ended session holds | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 402 | myko-node | Engine: withdrawn logins listed | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| 403 | myko-node | Engine: unpermitted session holds | the random histories (`tests/session_histories.rs`) |
+| 404 | myko-node | Engine: dependents of the session's parts | the random histories (`tests/session_histories.rs`) |
+| 405 | myko-node | Login names nobody | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional` (`tests/sessions.rs`) |
+| 406 | myko-sign-in | Algorithm | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 407 | myko-sign-in | Critical extensions | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 408 | myko-sign-in | No key id, several keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 409 | myko-sign-in | Signature | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 410 | myko-sign-in | Small keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 411 | myko-sign-in | Issuer in the token | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 412 | myko-sign-in | Audience | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 413 | myko-sign-in | Authorized party | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 414 | myko-sign-in | Several audiences | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 415 | myko-sign-in | Nonce | `a_page_without_a_key_reads_on_the_one_connection_it_signed_in_for` (`tests/sessions.rs`) |
+| 416 | myko-sign-in | Stale keys | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
+| 417 | myko-sign-in | Person seen when | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 418 | myko-sign-in | Talk: elsewhere | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| 419 | myko-sign-in | Talk: repeated | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| 420 | myko-sign-in | Talk: signature | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| 421 | myko-sign-in | Talk: any node's page | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 422 | myko-sign-in | Talk: expired token | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 423 | myko-sign-in | Talk: token ahead | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 424 | myko-sign-in | Talk: account of several | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| 425 | myko-sign-in | Talk: old keys begin | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
+| 426 | myko-sign-in | Talk: too long | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 427 | myko-sign-in | Talk: over already | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 428 | myko-sign-in | Talk: connection nonce | `a_page_without_a_key_reads_on_the_one_connection_it_signed_in_for` (`tests/sessions.rs`) |
+| 429 | myko-entry | Entry: nonce covers the place | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| 430 | myko-entry | Entry: nonce covers the content | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| 431 | myko-entry | Entry: rights by major | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
+| 432 | myko-entry | Entry: rights at any root | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
+| 433 | myko-entry | Entry: rights ordered | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
+| 434 | myko-entry | Entry: session has no end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) |
+
+`tests/session_histories.rs` makes random histories of accounts at two providers, pages, keys, sessions, writes and statements with right and wrong proofs, grants, removals, receipts and forks. Three nodes take each in orders of their own, a fourth never sees some of the content, and a fifth is offline until the end. Every answer is compared with `src/plain.rs`, which asks the test provider whether it issued a token and checks no signature of one. Pages then talk to the nodes, and any message may be said again anywhere. Histories 0 to 59,999 ended with no disagreement (measured), in 24,578,380 deliveries, 248,168 restarts and 644,760 messages.
 
 ## The cases
 
