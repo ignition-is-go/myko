@@ -11,7 +11,7 @@ use myko_entry::{
     Holder, Part, Reply, Root, Scope, Sequence, Statement, Subject, Wanted,
 };
 use myko_journal::Journal as _;
-use myko_node::{Awaiting, Build, Draft, Gap, HeadReading, Verdict};
+use myko_node::{Awaiting, Build, Draft, Gap, HeadReading, Refusal, Verdict};
 use myko_proof_slice::{Outcome, Shown, Who, World, head_of, named, note, relaxed, removal};
 
 const ROOM: usize = 16_384;
@@ -498,6 +498,140 @@ fn a_source_can_make_a_node_store_only_what_it_asked_for() -> Outcome {
 
 /// Every reply of a source that lies about how far it is, or how much there
 /// is, ends the walk or gets it further.
+/// Anyone can found a root, list any node in it and sign that node a grant.
+/// None of it is a reason to store a byte.
+#[test]
+fn a_root_that_nobody_asked_for_costs_a_node_nothing() -> Outcome {
+    let (mut w, [_, b]) = World::pair()?;
+    let stranger = w.mesh.start("stranger")?;
+    let every = myko_proof_slice::EVERY_ROLE;
+    let (theirs, founding) = w
+        .mesh
+        .found_principal(stranger, &[(stranger, every), (b, every)])?;
+    let (thing, named_b) = w.mesh.found_thing(stranger, theirs, &note())?;
+    let thing = Root::Thing(thing);
+    let grant = w.mesh.grant(stranger, thing, b, "a")?;
+    let write = w.mesh.write(stranger, thing, "a", "title", b"spam")?;
+    // An entry under a root b does copy, which speaks for the stranger.
+    w.join(stranger)?;
+    let beside = w
+        .mesh
+        .write_under(stranger, &grant, w.project, &put("a", "b")?)?;
+    w.mesh.deliver(b, &beside)?;
+
+    let before = w.mesh.snapshot(b)?;
+    let mut all = vec![founding, named_b, grant, write];
+    for _ in 0..2 {
+        for entry in &all {
+            for delivery in [
+                Delivery::Full(entry.clone()),
+                Delivery::Withheld(entry.header().clone()),
+            ] {
+                let verdict = w.mesh.deliver_unasked(b, &delivery.encode())?;
+                assert!(
+                    matches!(
+                        verdict,
+                        Verdict::NotCopied(_) | Verdict::Refused(Refusal::UnknownChain(_))
+                    ),
+                    "{verdict:?}"
+                );
+            }
+        }
+        all.reverse();
+    }
+    let count = |disk: &myko_journal::MemoryJournal| disk.records().count();
+    let after = w.mesh.snapshot(b)?;
+    assert_eq!(count(&after), count(&before));
+    assert_eq!(after.notes()?, before.notes()?);
+
+    // Told to copy it, the node does, and still does after a restart.
+    w.mesh.node_mut(b)?.want(thing, [Part::All])?;
+    w.mesh.restart(b)?;
+    w.mesh.walk(stranger, b, thing)?;
+    assert!(w.mesh.node(b)?.gaps(&thing, &Part::All).is_empty());
+    Ok(())
+}
+
+/// A source gives what it holds from the first entry on. One that this node
+/// had no place for is not in its journal, so it is noted, and no number the
+/// source states covers it.
+#[test]
+fn an_entry_this_node_did_not_keep_is_a_gap_until_it_is_given_again() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let root = w.project;
+    for who in [a, b, c] {
+        want(&mut w, who, &[Part::All])?;
+    }
+    walk(&mut w, a, b)?;
+    walk(&mut w, a, c)?;
+    w.mesh.write(a, root, "a", "title", b"first")?;
+    let waits = w.mesh.write(a, root, "a", "title", b"second")?;
+    w.mesh.write(c, root, "b", "title", b"first")?;
+    let unknown = w.mesh.write(c, root, "b", "title", b"second")?;
+    walk(&mut w, c, a)?;
+    // The first is kept, and waits for the one before it. The second is of a
+    // chain this node holds nothing of, so nothing says who signed it.
+    for (lost, kept, gap) in [
+        (&waits, Some(true), Gap::Unjudged(waits.header().id())),
+        (&unknown, None, Gap::Behind(head_of(&unknown)?)),
+    ] {
+        let source = w.mesh.node(a)?.key();
+        let mut walking = w.mesh.node(b)?.walk(root, source);
+        w.mesh.node(b)?.ask(&mut walking, ROOM).ok_or("no ask")?;
+        let head = head_of(lost)?;
+        let cut = Reply::Entries {
+            entries: vec![Delivery::Full(lost.clone()).encode()],
+            whole: vec![Part::All, Part::Evidence],
+            upto: vec![head],
+            moved: Vec::new(),
+            heads: Vec::new(),
+            more: false,
+        };
+        w.mesh
+            .node_mut(b)?
+            .take_reply(&mut walking, &cut.encode())?;
+        assert_eq!(whole(&w, b, lost)?, kept);
+        for _ in 0..2 {
+            assert!(gaps(&w, b, &Part::All)?.contains(&gap));
+            w.mesh.restart(b)?;
+        }
+    }
+    walk(&mut w, a, b)?;
+    assert_eq!(gaps(&w, b, &Part::All)?, []);
+    Ok(())
+}
+
+/// The statement that names a signer comes before what that signer wrote.
+#[test]
+fn the_owners_chains_are_given_before_those_they_name() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let root = w.project;
+    let mut theirs = BTreeSet::new();
+    for number in 0..6 {
+        let id = format!("n{number}");
+        let who = guest(&mut w, a, &format!("guest {number}"), &[&id])?;
+        want(&mut w, who, &[one(&id)])?;
+        walk(&mut w, a, who)?;
+        w.mesh.node_mut(who)?.state_reads(root)?;
+        want(&mut w, a, &[Part::All])?;
+        walk(&mut w, who, a)?;
+        theirs.insert(ChainId::of(&w.mesh.node(who)?.key(), &root));
+    }
+    let given = deliveries(&reply(
+        &mut w,
+        a,
+        b,
+        &entries(root, &[Part::All]),
+        ROOM * 4,
+    )?)?;
+    let order: Vec<bool> = given
+        .iter()
+        .map(|bytes| Ok(theirs.contains(&myko_entry::Unverified::decode(bytes)?.header().chain())))
+        .collect::<Outcome<_>>()?;
+    assert!(order.contains(&true) && order.is_sorted(), "{order:?}");
+    Ok(())
+}
+
 #[test]
 fn a_walk_from_a_source_that_repeats_itself_ends() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;

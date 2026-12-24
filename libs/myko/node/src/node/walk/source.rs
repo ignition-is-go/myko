@@ -433,8 +433,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
             }
         }
+        // NOTE(ts): the owner's nodes first. Their statements name every other
+        // signer, and an asker may have no room for an entry whose signer
+        // nothing names yet.
         let relevant = self.relevant(root, &served, &listed);
-        for chain in &relevant {
+        let (first, then): (Vec<_>, Vec<_>) = relevant.iter().partition(|chain| {
+            self.engine
+                .opening(chain)
+                .is_some_and(|(key, _)| self.engine.lists(root, &key))
+        });
+        for chain in first.into_iter().chain(then) {
             if !page.has_room() {
                 more = true;
                 break;

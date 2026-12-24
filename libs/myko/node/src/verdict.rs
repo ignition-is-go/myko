@@ -170,6 +170,9 @@ pub enum Verdict {
     /// The header continues its chain. This node does not hold the content,
     /// so it says nothing of what the entry may do.
     Withheld,
+    /// Not kept, and nothing is wrong with it. This node did not found the
+    /// root and was not told to copy it.
+    NotCopied(Root),
     /// Already held, with nothing new in this delivery. An entry that was
     /// answered as refused is answered again with how it stands.
     Duplicate,

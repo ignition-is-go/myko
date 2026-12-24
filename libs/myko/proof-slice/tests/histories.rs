@@ -737,6 +737,7 @@ const fn ending(standing: &Standing) -> &'static str {
         Verdict::NotInForce(Lapse::SetAside { .. }) => "under a statement set aside",
         Verdict::NotInForce(Lapse::Removed { .. }) => "removed",
         Verdict::Refused(_) => "refused",
+        Verdict::NotCopied(_) => "not copied",
     }
 }
 

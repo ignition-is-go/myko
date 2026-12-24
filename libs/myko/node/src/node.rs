@@ -1118,6 +1118,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Some(opening) = known else {
             return Ok(Verdict::Refused(Refusal::UnknownChain(header.chain())));
         };
+        // NOTE(ts): before the signature is checked, so what this node does not
+        // copy costs it no more than reading a header.
+        let root = opening.1;
+        if self.engine.kept(&header.id()).is_none()
+            && !self.copies(&root)
+            && !(header.founds() == Some(root) && self.engine.awaits_founding(&root))
+        {
+            return Ok(Verdict::NotCopied(root));
+        }
         let verified = match unverified.verify(&opening.0) {
             Ok(verified) => verified,
             Err(unsound) => return Ok(Verdict::Refused(Refusal::Unsound(unsound))),

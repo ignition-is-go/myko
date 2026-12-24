@@ -81,6 +81,8 @@ impl Standing {
             Verdict::Pending(_)
             | Verdict::Unjudged(_)
             | Verdict::Refused(_)
+            // Said of what is handed over, and never of a kept entry.
+            | Verdict::NotCopied(_)
             | Verdict::Duplicate => Shelf::Quarantined,
         }
     }
