@@ -593,6 +593,38 @@ fn a_write_names_the_receipt_it_may_need() -> Outcome {
     Ok(())
 }
 
+/// An expired write whose acceptance is past a fork is held for the
+/// acceptance. A header that may only date it could not help, so it is not
+/// named. One that may cover the acceptance is.
+#[test]
+fn an_acceptance_past_a_fork_is_the_reason_before_the_time() -> Outcome {
+    let mut l = Loan::new(Some(100))?;
+    let write = l.write(b"1")?;
+    let [first, second] = l.voters;
+    let place = l.accepted.header().fields().place;
+    let own =
+        l.w.mesh
+            .change(first, l.borrower, relaxed("other", "title", b"twin")?)?;
+    let twin =
+        l.w.mesh
+            .forge_at(first, place, &Content::Change(Box::new(own)))?;
+    let dated = l.receipt(l.signer, vec![head_of(&write)?], 50)?;
+    let covers = l.receipt(second, vec![head_of(&l.accepted)?], 50)?;
+    l.w.mesh.set_now(500);
+    let common = [l.lending.clone(), l.accepted.clone(), twin, write.clone()];
+    l.hand(&common.iter().collect::<Vec<_>>())?;
+    let set_aside = Verdict::NotInForce(Lapse::SetAside {
+        statement: l.lending.header().id(),
+    });
+    assert_eq!(l.stands(&write)?, standing(set_aside.clone(), false, None));
+    l.w.mesh.deliver_header(l.reader, &dated)?;
+    assert_eq!(l.stands(&write)?, standing(set_aside.clone(), false, None));
+    l.w.mesh.deliver_header(l.reader, &covers)?;
+    let lacks = Some(covers.header().id());
+    assert_eq!(l.stands(&write)?, standing(set_aside, false, lacks));
+    Ok(())
+}
+
 /// A write under a grant names the list its writer is on. This build judges
 /// the first alone.
 #[test]

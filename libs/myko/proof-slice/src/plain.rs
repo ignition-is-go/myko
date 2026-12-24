@@ -605,16 +605,18 @@ impl Set {
             if !self.all.get(&under).is_some_and(|under| self.counts(under)) {
                 return down(voters_hide);
             }
-            match self.in_time(one, under) {
-                Some(true) => {}
-                Some(false) => return down(signers_hide),
-                None => for_now = true,
-            }
+            // Without an acceptance that counts no date helps, so that is asked
+            // before the time.
             if let Some(lending) = lending {
                 if !halves.iter().any(|half| self.counts(half)) {
                     return down(voters_hide);
                 }
                 unread |= self.hides(one.root, lending.lender, votes);
+            }
+            match self.in_time(one, under) {
+                Some(true) => {}
+                Some(false) => return down(signers_hide),
+                None => for_now = true,
             }
         }
         let a_voter_covers = || {
