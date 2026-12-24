@@ -478,6 +478,55 @@ fn a_change_after_the_end_of_its_transaction_opens_it_again() {
     assert_eq!(mesh.histories(0).check("made"), Ok(()));
 }
 
+/// Two nodes that name different users say nothing that can be followed.
+#[test]
+fn a_transaction_that_two_nodes_finish_for_two_users_is_nobodys() {
+    let mut mesh = Mesh::new(2);
+    mesh.edit(0, &by("both", "ann"), "a", &[("title", "one")]);
+    mesh.edit(1, &by("both", "ben"), "b", &[("title", "two")]);
+    mesh.share();
+    let histories = mesh.histories(0);
+    assert_eq!(histories.check("both"), Err(Refusal::Unfinished));
+    for user in ["ann", "ben"] {
+        assert!(list(&histories, user).is_empty());
+    }
+}
+
+/// A boundary ends the undo of what its writer knew. A change that it did not
+/// know of can still be undone.
+#[test]
+fn a_boundary_ends_the_undo_of_what_came_before_it() {
+    let mut mesh = Mesh::new(2);
+    mesh.edit(0, &by("before", "ann"), "a", &[("title", "one")]);
+    mesh.edit(1, &by("beside", "ann"), "b", &[("title", "two")]);
+    let draft = Draft {
+        ty: TypeName::new(PACKAGE, "UndoHistoryBoundary", 1),
+        subject: entity("line"),
+        edit: values([("id", Some("line"))].into_iter()),
+        authority: Authority::Relaxed,
+    };
+    let origin = Origin {
+        transaction: "line".into(),
+        operation: Some(Operation {
+            command: "myko:undo-history-boundary".into(),
+            user: None,
+            undoes: None,
+            client: None,
+            lineage: Vec::new(),
+        }),
+    };
+    mesh.nodes[0]
+        .write_seen_from(mesh.root, draft, Some(origin))
+        .unwrap();
+    mesh.edit(0, &by("after", "ann"), "a", &[("title", "three")]);
+    mesh.share();
+    let histories = mesh.histories(1);
+    assert_eq!(histories.check("before"), Err(Refusal::BeforeBoundary));
+    let mut listed = list(&histories, "ann");
+    listed.sort();
+    assert_eq!(listed, ["after", "beside"]);
+}
+
 /// An entry that the node does not accept makes no history.
 #[test]
 fn what_a_node_does_not_accept_is_not_there() {

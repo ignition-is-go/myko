@@ -36,7 +36,7 @@ use myko::{
         EventRecord, HistoryEntityKey, HistoryFilter, HistoryReplayProvider, HistoryResetReason,
         HistorySubscription, HistoryUpdate, OperationProvenance,
     },
-    wire::QueryWindow,
+    wire::{MEventType, QueryWindow},
 };
 use myko_auth::{
     AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
@@ -757,6 +757,76 @@ fn a_transaction_is_offered_to_the_user_it_was_last_finished_for() {
         assert_eq!(pages(&*history, has), ["made"]);
         assert_eq!(pages(&*history, lacks), Vec::<String>::new());
     }
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A receipt counts when the undo that wrote it was finished for the user who
+/// wrote it.
+#[test]
+fn a_receipt_counts_only_for_the_user_who_undid() {
+    let folder = common::folder("undo-receipt");
+    let store = NodeStore::open(&folder).unwrap();
+    let persister = store.persister();
+    let mut made = held::note("a");
+    made.tx = "made".into();
+    let mut receipt = held::note("made");
+    receipt.item_type = "TransactionUndo".into();
+    receipt.item = serde_json::json!({ "id": "made" });
+    receipt.tx = "undo".into();
+    let mut undoes = provenance("undo", "ann", "Undo");
+    undoes.undo_of_tx = Some("made".into());
+    for (event, provenance) in [(made, provenance("made", "ann", "Edit")), (receipt, undoes)] {
+        let provenance = Some(provenance);
+        persister
+            .persist_record(EventRecord { event, provenance })
+            .unwrap();
+    }
+    persister
+        .complete_transaction("made", &"ann".into())
+        .unwrap();
+    let history = store.history().unwrap();
+    for (user, undone) in [("ben", false), ("ann", true)] {
+        persister
+            .complete_transaction("undo", &user.into())
+            .unwrap();
+        store.flush().unwrap();
+        let made = history.transaction_history("made").unwrap();
+        assert_eq!(made.already_undone, undone, "finished for {user}");
+        assert_eq!(pages(&*history, "ann").is_empty(), undone);
+    }
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A row that is made again has nothing of the row that was removed.
+#[test]
+fn a_field_from_before_a_removal_is_not_in_the_row_made_after_it() {
+    let folder = common::folder("undo-remade");
+    let store = NodeStore::open(&folder).unwrap();
+    let persister = store.persister();
+    let mut older = held::note("a");
+    let fields = older.item.as_object_mut().unwrap();
+    fields.insert("left".into(), "over".into());
+    let mut removed = older.clone();
+    removed.change_type = MEventType::DEL;
+    for event in [older, removed, held::note("a")] {
+        persister.persist(event).unwrap();
+    }
+    store.flush().unwrap();
+    let key = HistoryEntityKey::new(held::note("a").item_type, "a");
+    let history = store.history().unwrap();
+    let window = QueryWindow {
+        offset: 0,
+        limit: 10,
+    };
+    let page = history.entity_history_page(&key, &window).unwrap();
+    let left: Vec<_> = page
+        .events
+        .iter()
+        .map(|event| event.event.item.get("left").is_some())
+        .collect();
+    assert_eq!(left, [false, true, true]);
     store.close().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }
