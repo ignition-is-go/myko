@@ -56,11 +56,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let wants: BTreeSet<_> = parts
             .into_iter()
             .map(|part| part.plain())
-            .filter(|part| *part != Part::Evidence)
+            .filter(|part| !matches!(part, Part::Evidence | Part::Mine))
             .collect();
         let mut held = BTreeMap::new();
         let mut unlabeled = Spots::default();
-        for part in wants.iter().chain([&Part::Evidence]) {
+        for part in wants.iter().chain([&Part::Evidence, &Part::Mine]) {
             let mut extent = Extent {
                 walked: self.facts(&root, part).walked,
                 ..Extent::default()

@@ -13,7 +13,9 @@ use myko_entry::{
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Build, Draft, End, Gap, Refusal, Verdict};
-use myko_proof_slice::{Outcome, Shown, Who, World, head_of, named, note, relaxed, removal};
+use myko_proof_slice::{
+    EVERY_ROLE, Outcome, Shown, Who, World, head_of, named, note, relaxed, removal,
+};
 
 const ROOM: usize = 16_384;
 
@@ -1486,6 +1488,7 @@ fn an_ask_and_a_reply_read_back_as_they_were_written() -> Outcome {
     let parts = [
         Part::All,
         Part::Evidence,
+        Part::Mine,
         Part::Of(Scope::Root),
         Part::Under(at("a")),
         Part::These(BTreeSet::from([at("a"), at("b")])),
@@ -2281,8 +2284,8 @@ fn a_source_speaks_by_number_only_before_a_fork() -> Outcome {
     Ok(())
 }
 
-/// A source gives no fact about a grant that may be the asker's own, and
-/// calls no entry outside of what an entity contains.
+/// A source does not say that a grant is not the asker's while it does not
+/// know whose it is, and calls no entry outside of what an entity contains.
 #[test]
 fn a_source_leaves_open_what_it_cannot_say() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
@@ -2300,8 +2303,10 @@ fn a_source_leaves_open_what_it_cannot_say() -> Outcome {
     let other = w.mesh.write(a, w.project, "b", "title", b"one")?;
     let root = w.project;
     let cases = [
-        (&grant, one("a"), (0, 0)),
-        (&grant, Part::Under(at("a")), (0, 0)),
+        (&grant, Part::Mine, (0, 1)),
+        (&grant, one("a"), (1, 1)),
+        (&grant, Part::Under(at("a")), (0, 1)),
+        (&other, Part::Mine, (1, 1)),
         (&other, one("a"), (1, 1)),
         (&other, Part::Under(at("a")), (0, 1)),
     ];
@@ -2418,5 +2423,42 @@ fn a_walk_goes_on_when_another_source_brought_its_page_first() -> Outcome {
         assert_eq!(walk.end(), Some(End::Through));
     }
     assert_eq!(gaps(&w, asker, &one("a"))?, []);
+    Ok(())
+}
+
+/// The owner grants something to a principal that no node of the owner knows
+/// yet. A reader is sure of its parts all the same, and the node that the
+/// grant is for gets it once the owner knows whose node it is.
+#[test]
+fn a_grant_to_a_principal_nobody_knows_yet_leaves_no_part_unsure() -> Outcome {
+    let (mut w, [a, holder]) = World::pair()?;
+    let reader = guest(&mut w, a, "reader", &["b"])?;
+    let (principal, founding) = w.mesh.found_principal(holder, &[(holder, EVERY_ROLE)])?;
+    let early = grant_to(&w, holder, Access::Read, one_scope("b"))?;
+    w.mesh.node_mut(a)?.state(w.project, early)?;
+    let late = Statement::Grant(Grant {
+        holder: Holder::Principal(principal),
+        access: Access::Read,
+        scope: one_scope("c"),
+        not_before: None,
+        not_after: None,
+    });
+    let late = w.mesh.node_mut(a)?.state(w.project, late)?;
+    for who in [reader, holder] {
+        want(&mut w, who, &[one("b"), Part::Under(at("b"))])?;
+        walk(&mut w, a, who)?;
+        assert_eq!(whole(&w, who, &late)?, Some(false));
+        assert_eq!(gaps(&w, who, &one("b"))?, []);
+        assert!(!gaps(&w, who, &Part::Mine)?.is_empty());
+    }
+    w.mesh
+        .node_mut(a)?
+        .want(Root::Principal(principal), [Part::All])?;
+    w.mesh.deliver(a, &founding)?;
+    for (who, is_its) in [(reader, false), (holder, true)] {
+        walk(&mut w, a, who)?;
+        assert_eq!(whole(&w, who, &late)?, Some(is_its));
+        assert_eq!(gaps(&w, who, &Part::Mine)?, []);
+    }
     Ok(())
 }

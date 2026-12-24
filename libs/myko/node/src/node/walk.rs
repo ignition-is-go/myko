@@ -260,7 +260,7 @@ fn is_of(kept: &Kept, part: &Part, members: &BTreeSet<EntityRef>) -> bool {
 fn may_read(rights: &[Part], part: &Part) -> bool {
     let covered = |part: &Part| rights.iter().any(|right| part.is_within(right));
     match part {
-        Part::Evidence => !rights.is_empty(),
+        Part::Evidence | Part::Mine => !rights.is_empty(),
         Part::These(these) => these.iter().all(|entity| {
             covered(&Part::subject(
                 &entity.ty,
@@ -372,11 +372,13 @@ impl Walks {
         self.held.get(root).into_iter().flatten()
     }
 
-    /// The parts to ask for: those wanted, and the evidence.
+    /// The parts to ask for: those wanted, the evidence, and what is about
+    /// this node itself.
     fn asked_parts(&self, root: &Root) -> Vec<Part> {
         let wants = self.wants.get(root).into_iter().flatten();
         std::iter::once(&Part::Evidence)
             .chain(wants)
+            .chain([&Part::Mine])
             .cloned()
             .collect()
     }
@@ -516,11 +518,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// For each part this node wants of `root`, what it lacks. Empty when it
     /// lacks nothing. After a walk it says what the source could not give, so
     /// another one is worth asking.
+    ///
+    /// A statement about this node itself that it was not given changes no
+    /// answer here. [`Node::gaps`] of [`Part::Mine`] says where one can be.
     #[must_use]
     pub fn missing(&self, root: &Root) -> Vec<(Part, Vec<Gap>)> {
         self.walks
             .asked_parts(root)
             .into_iter()
+            .filter(|part| *part != Part::Mine)
             .map(|part| {
                 let gaps = self.gaps(root, &part);
                 (part, gaps)
@@ -544,7 +550,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .subjects(root)
             .filter(|(ty, subject)| match &part {
                 Part::All => true,
-                Part::Evidence => false,
+                Part::Evidence | Part::Mine => false,
                 Part::Of(scope) => scope.covers(ty, subject),
                 Part::Under(_) | Part::These(_) => {
                     let Subject::Entity(id) = subject else {

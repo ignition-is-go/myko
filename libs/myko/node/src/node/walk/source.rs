@@ -446,6 +446,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .filter_map(|id| self.engine.kept(id))
                 .any(|kept| kept.is_full() && kept.is_hidden())
                 || facts.iter().any(|(part, facts)| match part {
+                    // What is about this node says nothing of the asker.
+                    Part::Mine => false,
                     Part::Under(_) => self.engine.withheld(chain, None).next().is_some(),
                     _ => {
                         self.unexplained(&facts.spots(), chain).next().is_some()
@@ -514,7 +516,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let walked = parts
             .iter()
             .filter(|served| {
-                may_read(asker.own, &served.part) && self.facts(root, &served.part).walked
+                // What is about the asker can be anywhere.
+                let part = match &served.part {
+                    Part::Mine => &Part::All,
+                    part => part,
+                };
+                may_read(asker.own, part) && self.facts(root, part).walked
             })
             .map(|served| served.place)
             .collect();
@@ -749,9 +756,8 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
                 Said::Whole(kept.id, record.durable().stored_bytes())
             }));
         }
-        // NOTE(ts): it says nothing of an entry that it cannot read itself,
-        // or that may be about the asker.
-        if is_unread(kept) || self.node.may_be_about(kept) {
+        // NOTE(ts): it says nothing of an entry that it cannot read itself.
+        if is_unread(kept) {
             return Ok(Said::Of(Vec::new(), None));
         }
         let fork = self.node.engine.fork_point(&kept.chain);
@@ -761,7 +767,12 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
             .zip(&self.facts)
             .filter(|(part, _)| self.is_believed && !matches!(part.part, Part::Under(_)))
             .filter(|(part, facts)| {
-                if kept.is_full() {
+                if part.part == Part::Mine {
+                    // NOTE(ts): it is not for the asker, or it would have
+                    // been given. Of a header nobody but the asker's own
+                    // principal can tell, so that stays open.
+                    kept.is_full() && !self.node.may_be_about(kept)
+                } else if kept.is_full() {
                     !part.has(kept)
                 } else {
                     facts.is_outside(kept, fork)

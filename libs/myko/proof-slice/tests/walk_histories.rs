@@ -247,7 +247,7 @@ fn part_has(part: &Part, change: &Change, under: &dyn Fn(&str) -> BTreeSet<Strin
             same_type(&change.ty, &note())
                 && matches!(&change.subject, Subject::Entity(id) if under(&start.id).contains(&**id))
         }
-        Part::Evidence | Part::These(_) => false,
+        Part::Evidence | Part::Mine | Part::These(_) => false,
     }
 }
 

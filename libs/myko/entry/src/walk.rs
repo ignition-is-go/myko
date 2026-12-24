@@ -39,6 +39,10 @@ pub enum Part {
     /// of control types. A grant, a delegation and a lending name who they
     /// are for, so they are no part of it.
     Evidence,
+    /// The statements that are about the node that asks: the grants, the
+    /// delegations and the lendings to it or to a principal it is a node of.
+    /// Two nodes that name this part mean different entries.
+    Mine,
     /// The changes of what a grant with this scope covers.
     Of(Scope),
     /// The changes of an entity and of every entity contained in it, at any
@@ -141,7 +145,7 @@ impl Part {
     #[must_use]
     pub fn plain(&self) -> Self {
         match self {
-            Self::All | Self::Evidence | Self::Of(Scope::Root) => self.clone(),
+            Self::All | Self::Evidence | Self::Mine | Self::Of(Scope::Root) => self.clone(),
             Self::Of(Scope::Type(ty)) => Self::Of(Scope::Type(ty.plain())),
             Self::Of(Scope::Subject { ty, subject }) => Self::Of(Scope::Subject {
                 ty: ty.plain(),
@@ -191,6 +195,9 @@ impl Part {
                 writer.tag(5);
                 write_refs(writer, these);
             }
+            Self::Mine => {
+                writer.tag(6);
+            }
         }
     }
 
@@ -201,6 +208,7 @@ impl Part {
             3 => Self::Of(Scope::read(reader)?),
             4 => Self::Under(EntityRef::read(reader)?),
             5 => Self::These(read_refs(reader)?),
+            6 => Self::Mine,
             tag => return Err(Malformed::UnknownTag { what: "part", tag }),
         };
         if part.plain() == part {
