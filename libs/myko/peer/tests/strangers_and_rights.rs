@@ -1012,3 +1012,57 @@ fn a_node_whose_journal_failed_does_not_look_like_one_that_has_nothing() -> Outc
     }
     Ok(())
 }
+
+#[test]
+fn a_walk_that_another_one_overtook_still_brings_the_rest() -> Outcome {
+    // Node 2 copies the same from both others at once, in small pages, and
+    // loses one of them after any number of frames. No news and no refresh
+    // tells it to ask the other again.
+    let mut finished = false;
+    for cut_after in 1..500 {
+        let mut net = Net::default();
+        for at in 0..3 {
+            let small = Options {
+                reply_bytes: 700,
+                ..options()
+            };
+            net.add(&format!("server {at}"), small)?;
+        }
+        let (owner, project) = net.found(&[0, 1, 2])?;
+        for number in 0..8_u8 {
+            net.write(0, project, &format!("{number}"), &[number; 90])?;
+        }
+        for (at, peer) in [(0, 1), (1, 0), (2, 0), (2, 1), (0, 2), (1, 2)] {
+            net.name(at, peer, About::Everything)?;
+        }
+        for root in [owner, project] {
+            net.local(1, |node| node.want(root, [Part::All]))??;
+        }
+        let between = net.dial(1, 0)?;
+        net.settle()?;
+        assert_eq!(net.stored(0)?, net.stored(1)?);
+        net.cut(between)?;
+        let first = net.dial(2, 0)?;
+        net.dial(2, 1)?;
+        let mut steps = 0;
+        while steps < cut_after {
+            let ready = net.ready();
+            if ready.is_empty() {
+                finished = true;
+                break;
+            }
+            for (link, end) in ready {
+                net.step(link, end)?;
+                steps += 1;
+            }
+        }
+        net.cut(first)?;
+        net.settle()?;
+        assert_eq!(net.stored(1)?, net.stored(2)?, "cut after {cut_after}");
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "it was still copying");
+    Ok(())
+}
