@@ -217,13 +217,10 @@ fn a_fork_anywhere_in_the_voters_chain_brings_back_nothing() -> Outcome {
                 // Twice, since a link may arrive before what it names.
                 s.hand(reader, &all)?;
                 s.hand(reader, &all)?;
+                // A fork at the grant sets it aside, and receipts could undo
+                // that. So the removal is the reason that is given.
                 let write = stands(&s.w, reader, &s.write)?;
-                if place == 0 {
-                    // The grant is set aside with everything at its number.
-                    assert!(matches!(write.verdict, Verdict::NotInForce(_)), "{write:?}");
-                } else {
-                    assert_eq!(write, s.cut(), "a fork after place {place}");
-                }
+                assert_eq!(write, s.cut(), "a fork after place {place}");
             }
         }
     }
@@ -443,6 +440,10 @@ struct Loan {
 
 impl Loan {
     fn new() -> Outcome<Self> {
+        Self::until(None)
+    }
+
+    fn until(end: Option<WallTime>) -> Outcome<Self> {
         let (mut w, [lender, lent]) = World::pair()?;
         let voters = [
             w.mesh.start("voter-1")?,
@@ -459,7 +460,7 @@ impl Loan {
             node: w.mesh.node(lent)?.id(),
             borrower,
             not_before: None,
-            not_after: None,
+            not_after: end,
         });
         let lending = w
             .mesh
@@ -607,12 +608,15 @@ fn a_receipt_on_another_branch_finishes_no_withdrawn_work() -> Outcome {
     let [first, second, third] = l.voters;
     let removal = after(&l.w, l.lender, &l.lending, &removal_of(&l.lending, &[])?)?;
     let start = l.accepted.clone();
+    // It names the removal later on its branch than the copy covers the write
+    // on the other.
+    let idle = after(&l.w, first, &start, &accepts(&l.lending))?;
     let saw = receipt_of(&l.w, first, l.borrower, &[&removal])?;
-    let saw = after(&l.w, first, &start, &saw)?;
+    let saw = after(&l.w, first, &idle, &saw)?;
     let unaware = receipt_of(&l.w, first, l.borrower, &[&l.write])?;
     let unaware = after(&l.w, first, &start, &unaware)?;
     let cut = removed(&l.lending, &removal);
-    assert_eq!(l.verdict_after(&[&removal, &saw])?, cut);
+    assert_eq!(l.verdict_after(&[&removal, &idle, &saw])?, cut);
     let mut covers = Vec::new();
     for by in [second, third] {
         covers.push(l.sign(by, &receipt_of(&l.w, by, l.borrower, &[&unaware])?)?);
@@ -620,5 +624,23 @@ fn a_receipt_on_another_branch_finishes_no_withdrawn_work() -> Outcome {
     let all: Vec<&Entry> = std::iter::once(&unaware).chain(&covers).collect();
     assert_eq!(l.verdict_after(&all)?, cut);
     assert_eq!(stands(&l.w, l.reader, &unaware)?.verdict, Verdict::Accepted);
+    Ok(())
+}
+
+/// The clock ended the lending, and the borrower took its acceptance back. A
+/// receipt could still date the write. So the removal is what is said.
+#[test]
+fn an_expired_lending_shows_that_its_acceptance_was_removed() -> Outcome {
+    let mut l = Loan::until(Some(WallTime(1_000)))?;
+    l.w.mesh.set_now(1_001);
+    l.w.mesh.node_mut(l.reader)?.expire()?;
+    assert!(matches!(
+        l.verdict_after(&[])?,
+        Verdict::NotInForce(Lapse::Expired { .. })
+    ));
+    let [first, ..] = l.voters;
+    let removal = after(&l.w, first, &l.accepted, &removal_of(&l.accepted, &[])?)?;
+    let cut = removed(&l.accepted, &removal);
+    assert_eq!(l.verdict_after(&[&removal])?, cut);
     Ok(())
 }

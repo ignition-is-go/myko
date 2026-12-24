@@ -47,9 +47,11 @@ fn may_be_finished(set: &Set<'_>, removal: &EntryId, cut: &EntryId) -> bool {
 /// receipt then says more once `entry` is held.
 fn a_receipt_waited_for(set: &Set<'_>, entry: &EntryId) -> bool {
     let links_back = |head: EntryId| {
-        std::iter::successors(Some(head), |at| match &set.get(at)?.header().fields().place {
-            Place::Next(link) => Some(link.previous()),
-            Place::First { .. } | Place::Transient { .. } => None,
+        std::iter::successors(Some(head), |at| {
+            match &set.get(at)?.header().fields().place {
+                Place::Next(link) => Some(link.previous()),
+                Place::First { .. } | Place::Transient { .. } => None,
+            }
         })
         .any(|at| at == *entry)
     };
