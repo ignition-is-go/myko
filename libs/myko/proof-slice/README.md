@@ -138,7 +138,7 @@ The roadmap lists `not-before` in the statement format and says nothing of how t
 
 An entry that is held for a removal, a start, an end or a statement set aside answers `NotInForce(Lapse)` and goes to the held shelf for the owner. It is never dropped.
 
-A node keeps the same answer up to date without making it again (`node/src/standing/engine.rs`). It keeps indexes over the admitted entries, and for each entry the list of entries whose standing rests on it. An arrival is tried for admission, then every entry it can change is judged again: the writes under a statement, the writers for a principal, the entries a receipt or a removal names, the entries past a new fork, and what rests on each of those in turn. The clock judges again only the entries whose answer changes at a moment it crossed, and it may move either way. A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
+A node keeps the same answer up to date without making it again (`node/src/standing/engine.rs`). It keeps indexes over the admitted entries, and for each entry the list of entries whose standing rests on it. An arrival is tried for admission, then every entry it can change is judged again: the writes under a statement, the writers for a principal, the entries a receipt or a removal names, the entries past a new fork, and what rests on each of those in turn. The clock judges again only the entries whose answer changes at a moment it crossed, and it may move either way. Admission only grows, with one exception: content that arrives for a header the node held alone. When that content is refused, or when another entry was admitted by reading the header, the engine makes the whole answer again from the kept set. Otherwise a write and the acceptance it needs could each admit the other. A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
 
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
@@ -274,6 +274,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A fork at a removal brings back what the removal cut.** A removal past an uncovered fork of its own chain is in force for nothing, like any evidence there. So a voter that forks its chain at its own removal undoes it until a branch is covered. Strict commit (unit 5) and key replacement (unit 4) settle it.
 - **A lending is accepted under the borrower's root because it is well formed.** Its signer is a voter of the lender it names, and nothing asks whether the borrower knows that lender. It lets nobody act until the borrower accepts it, but it sits in the borrower's root without waiting, as a node key statement did before this round.
 - **A node of a principal that acts for it by an acts-for statement cannot use that principal's grant under another root.** Such a write names a statement under another root and is refused. No unit is named for it.
+- **Content that arrives for a header makes the whole answer again when another entry was admitted by that header.** A header held alone is admitted, and its content may then be refused, or may need an entry that the header itself let in. The engine does not unwind that. It judges every kept entry again, which costs as much as opening (read from code). Partial copies (unit 3) make this common, and should bring the unwinding.
 - **A node's indexes are in memory.** They are made again from the journal at open, which reads every entry the node holds. The journal has no shelf for them.
 - **Judging a write under a statement with a start or an end reads every receipt that names its chain** (read from code). Looking up a principal's grants reads every grant to that principal under the root, and no other grant. Both are reads of memory. One write costs no journal read and two judgments at ten grants and at a thousand, and with a hundred strangers' entries in quarantine (measured, `tests/statement_cost.rs`).
 - **A node key statement is accepted only from the key it states.** A later key for the same node id answers `Unjudged(Missing::KeyReplacement)`, and so does the removal of a node key.
@@ -520,13 +521,13 @@ Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test 
 | 204 | myko-node | A receipt past the fork of its signer's chain dates nothing | `a_receipt_past_the_fork_of_its_signers_chain_decides_no_expiry` (`tests/standing.rs`) | yes |
 | 205 | myko-node | A receipt dates only what its head reaches | `late_write` (`tests/cases`) | yes |
 | 206 | myko-node | A name whose id belongs to another number or chain covers nothing | `a_name_with_another_number_or_another_chain_covers_nothing` (`tests/standing.rs`) | yes |
-| 207 | myko-node | While a named entry is not held, an entry below its number is not final | `a_removal_that_names_an_entry_not_yet_held_splits_no_nodes` (`tests/standing.rs`) | yes |
+| 207 | myko-node | While a named entry is not held, an entry below its number is not final | `a_restart_keeps_what_a_receipt_has_yet_to_decide` (`tests/standing.rs`) | yes |
 | 208 | myko-node | While a named entry is not held, an entry below its number stands for now | `a_removal_that_names_an_entry_not_yet_held_splits_no_nodes` (`tests/standing.rs`) | yes |
-| 209 | myko-node | Nothing stands in a chain a removal does not name | `nothing_stands_in_a_chain_a_removal_does_not_name` (`tests/statements.rs`) | yes |
+| 209 | myko-node | Nothing stands in a chain a removal does not name | `a_grant_that_was_removed_hides_no_grant_that_still_runs` (`tests/standing.rs`) | yes |
 | 210 | myko-node | Past the entry a removal names nothing stands | `late_write` (`tests/cases`) | yes |
 | 211 | myko-node | At the named number only the named entry stands | `receipts_for_both_branches_let_neither_stand` (`tests/mechanics.rs`) | yes |
 | 212 | myko-node | A head on one branch of a fork reaches nothing on the other | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
-| 213 | myko-node | Both halves of a lending are in force | `each_half_of_a_lending_is_withdrawn_by_its_own_side` (`tests/statements.rs`) | yes |
+| 213 | myko-node | Both halves of a lending are in force | `a_second_acceptance_judges_again_what_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
 | 214 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
 | 215 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
 | 216 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
@@ -534,7 +535,7 @@ Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test 
 | 218 | myko-node | A listed node writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
 | 219 | myko-node | A listed node does not write under a statement as the node it names | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
 | 220 | myko-node | A statement with an end is judged by time | `late_write` (`tests/cases`) | yes |
-| 221 | myko-node | With no covering receipt, a write is held while the clock is before the start | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
+| 221 | myko-node | With no covering receipt, a write is held while the clock is before the start | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
 | 222 | myko-node | With no covering receipt, a write is held once the clock passes the end | `late_write` (`tests/cases`) | yes |
 | 223 | myko-node | A node key statement is signed by the key it states | `a_first_key_states_its_own_node_id_and_no_other` (`tests/statements.rs`) | yes |
 | 224 | myko-node | A node key statement waits until something accepted names its node | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
@@ -565,14 +566,14 @@ Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test 
 | 249 | myko-entry | The start of a statement is inside it | `a_span_includes_its_start_and_its_end` (entry `src/statement_rules.rs`) | yes |
 | 250 | myko-entry | A statement that ends before it starts is refused | `a_statement_that_ends_before_it_starts_is_refused` (entry `src/statement_rules.rs`) | yes |
 | 251 | myko-entry | A lending has a start and an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
-| 252 | myko-entry | An acts-for has a start and an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
+| 252 | myko-entry | An acts-for has a start and an end | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) | yes |
 | 253 | myko-entry | A grant has a start | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
 | 254 | myko-entry | A grant has an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
-| 255 | myko-node | An arrival judges again what rests on it | `removal_and_replay_order` (`tests/cases`) | yes |
-| 256 | myko-node | A fork judges again every entry from the forked number up | `a_second_fork_lower_in_a_chain_holds_the_entries_between` (`tests/standing.rs`) | yes |
+| 255 | myko-node | An arrival judges again what rests on it | `late_write` (`tests/cases`) | yes |
+| 256 | myko-node | A fork judges again every entry from the forked number up | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
 | 257 | myko-node | A named entry that arrives judges again what the removal or receipt that names it decides | `removal_and_replay_order` (`tests/cases`) | yes |
-| 258 | myko-node | The clock judges again the entries whose answer changes at a moment it crossed | `a_receipt_under_another_root_decides_no_expiry` (`tests/spans.rs`) | yes |
-| 259 | myko-node | A clock that moves back gives back what it took | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
+| 258 | myko-node | The clock judges again the entries whose answer changes at a moment it crossed | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
+| 259 | myko-node | A clock that moves back gives back what it took | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
 | 260 | myko-node | An entry that waits is tried again when what it waits for is admitted | `second_founding` (`tests/cases`) | yes |
 | 261 | myko-node | A grant to a principal judges again that principal's writes | `a_grant_without_an_end_makes_final_what_another_left_open` (`tests/standing.rs`) | yes |
 | 262 | myko-node | An acceptance judges again the writes under its lending | `a_second_acceptance_judges_again_what_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
@@ -581,32 +582,36 @@ Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test 
 | 265 | myko-node | A receipt judges again the entries past the fork of the chains it names | `a_forked_entry_stands_only_with_receipts_from_a_majority` (`tests/mechanics.rs`) | yes |
 | 266 | myko-node | A chain forks at the lowest number that holds two entries | `a_second_fork_lower_in_a_chain_holds_the_entries_between` (`tests/standing.rs`) | yes |
 | 267 | myko-node | A receipt past the fork of its signer's chain covers no fork | `a_receipt_past_the_fork_of_its_signers_chain_covers_no_fork` (`tests/standing.rs`) | yes |
-| 268 | myko-node | Refused content takes back the standing of its header | `refused_content_takes_back_what_its_header_stood_for` (`tests/standing.rs`) | yes |
+| 268 | myko-node | Refused content takes back the standing of its header | `refused_content_of_a_header_that_nothing_rests_on_is_refused` (`tests/standing.rs`) | yes |
 | 269 | myko-node | A grant to a node names that node for its node key statement | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
 | 270 | myko-node | A founding that lists a node wakes that node's waiting node key statement | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
 | 271 | myko-node | An arrival and what it moves are stored in one commit | `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all` (`tests/standing.rs`) | yes |
 | 272 | myko-node | A node that opens corrects every shelf that differs from the standing function | `a_node_opens_on_stale_shelves_as_if_it_never_stopped` (`tests/standing.rs`) | yes |
 | 273 | myko-node | Content that arrives for a held header is taken even when it is refused | `refused_content_takes_back_what_its_header_stood_for` (`tests/standing.rs`) | yes |
-| 274 | myko-node | An entry refused on arrival is not kept | `unwilling_borrower` (`tests/cases`) | yes |
+| 274 | myko-node | An entry refused on arrival is not kept | `minority_strict_write` (`tests/cases`) | yes |
 | 275 | myko-node | A node writes nothing it would not accept | `a_nodes_own_write_that_it_would_not_accept_is_not_kept` (`tests/rules.rs`) | yes |
 | 276 | myko-node | A clock move stores the shelves it changes | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
 | 277 | myko-node | A node reads its clock at each delivery | `late_write` (`tests/cases`) | yes |
 | 278 | myko-node | A node reads its clock at each own write | `a_node_writes_nothing_under_a_statement_that_expired_by_its_clock` (`tests/statements.rs`) | yes |
 | 279 | myko-node | A node writes nothing more in its own chain once it forked | `a_node_whose_own_chain_forked_writes_nothing_more_in_it` (`tests/standing.rs`) | yes |
+| 280 | myko-node | Content is not admitted by what its own header let in | `content_does_not_rest_on_what_its_own_header_let_in` (`tests/standing.rs`) | yes |
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
 An entry id covers the header bytes only through the signature, which covers them. There is no separate row for that (inferred).
 
-Rows 121 to 196 came with the first build of unit 1, Statements. Each was broken alone in a scratch copy of that build, by 83 changes in all, and all 83 failed the test their row names (measured, against that build). The fix round then wrote the judging of statements again, as the standing function and its engine. Rows 138, 141, 144, 148, 149, 179 and 192 to 196 are worded for the code as it is now. The code behind rows 138 to 196 is new, so their answer is carried by rows 197 to 279 and by the random histories, and not by the earlier run.
+Rows 121 to 196 came with the first build of unit 1, Statements. Each was broken alone in a scratch copy of that build, by 83 changes in all, and all 83 failed the test their row names (measured, against that build). The fix round then wrote the judging of statements again, as the standing function and its engine. Rows 138, 141, 144, 148, 149, 179 and 192 to 196 are worded for the code as it is now. The code behind rows 138 to 196 is new, so their answer is carried by rows 197 to 280 and by the random histories, and not by the earlier run.
 
-Rows 197 to 279 came with the fix round. They are 83 changes to `node/src/standing.rs`, `node/src/standing/reference.rs`, `node/src/standing/engine.rs`, `node/src/node.rs` and the statement format, each made alone in a scratch copy. All four crates' tests were run for each, with 200 random histories. Some rows repeat a rule of an earlier row, since the code that holds it is new.
+Rows 197 to 280 came with the fix round. They are 84 changes to `node/src/standing.rs`, `node/src/standing/engine.rs`, `node/src/node.rs` and the statement format, each made alone in a scratch copy. Some rows repeat a rule of an earlier row, since the code that holds it is new.
 
-- 74 of the 83 failed a test on the first run, and nine passed (measured). The nine are rows 197, 198, 199, 212, 223, 262, 266, 267 and 279. A test was added for each, and each then failed (measured).
-- 13 of the 74 failed only the random histories. They were run again with the histories switched off. 11 failed a rule test, and rows 268 and 273 passed (measured). `refused_content_takes_back_what_its_header_stood_for` was added, and both then failed (measured).
-- So every one of the 83 rows names a rule test that fails without the random histories (measured).
+- The first 83 were first run with all four crates' tests and 200 random histories. 74 failed a test and nine passed (measured). The nine are rows 197, 198, 199, 212, 223, 262, 266, 267 and 279. A test was added for each.
+- 13 of the 74 failed only the random histories. Run again with the histories switched off, 11 failed a rule test, and rows 268 and 273 passed (measured). Two tests were added for those.
+- Row 280 is the fault that history 26689 of the random histories found, in a run of 70,000. `content_does_not_rest_on_what_its_own_header_let_in` holds it.
+- All 84 were then run against the code as it is now, with the random histories switched off. All 84 failed the rule test their row names (measured).
 
-`tests/histories.rs` holds no row of its own. It makes random histories of statements with starts and ends, lendings, acceptances, node keys, removals with right and wrong names, receipts and forks. It hands each history to three nodes in three random orders, with headers before content, restarts, restarts on stale shelves, and a clock that moves both ways. After every delivery the node's incremental answer is compared with the standing function over what the node holds. At the end every node is compared with the standing function over the whole set. `MYKO_HISTORIES` sets how many histories run, 400 by default, and `MYKO_HISTORY_THREADS` how many threads, 2 by default.
+`tests/histories.rs` holds no row of its own. It makes random histories of statements with starts and ends, lendings, acceptances, node keys, removals with right and wrong names, receipts and forks. It hands each history to three nodes in three random orders, with headers before content, restarts, restarts on stale shelves, and a clock that moves both ways. After every delivery the node's incremental answer is compared with the standing function over what the node holds. At the end every node is compared with the standing function over the whole set. `MYKO_HISTORIES` sets how many histories run, 400 by default, and `MYKO_HISTORY_THREADS` how many threads, 2 by default. A history that disagrees is printed with its number, and `MYKO_HISTORY_FROM` set to that number runs it again.
+
+Histories 0 to 279,999 ended with no disagreement, in one run of 70,000 and one of 210,000 (measured). 191,188 of them held a fork. They made 36,325,916 deliveries, 1,447,841 restarts, 963,182 restarts on a stale disk and 2,411,772 clock moves (measured). An earlier run of the first 70,000 had one disagreement, history 26689, which is row 280.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
