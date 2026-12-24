@@ -525,6 +525,68 @@ fn a_number_is_noted_only_with_the_entry_it_names() -> Outcome {
     Ok(())
 }
 
+/// A source says of the entries it was asked about whether they are outside.
+#[test]
+fn an_entry_that_was_not_named_is_not_noted_as_outside() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    want(&mut w, b, &[one("a")])?;
+    walk(&mut w, a, b)?;
+    let hidden = [
+        w.mesh.write(a, w.project, "a", "title", b"one")?,
+        w.mesh.write(a, w.project, "a", "title", b"two")?,
+    ];
+    for entry in &hidden {
+        w.mesh.deliver_header(b, entry)?;
+    }
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walking = node.walk(w.project, source);
+    let nothing = Reply::Entries {
+        entries: Vec::new(),
+        whole: Vec::new(),
+        upto: Vec::new(),
+        moved: Vec::new(),
+        heads: Vec::new(),
+        more: false,
+    };
+    node.ask(&mut walking, 1).ok_or("no ask")?;
+    node.take_reply(&mut walking, &nothing.encode())?;
+    let Ask::Named { lacks, .. } = Ask::decode(&node.ask(&mut walking, 1).ok_or("no ask")?)? else {
+        return Err("the walk names nothing".into());
+    };
+    assert_eq!(lacks.len(), 1);
+    let both = Reply::Named {
+        entries: Vec::new(),
+        of: vec![one("a"), Part::Evidence],
+        outside: hidden.iter().map(|entry| entry.header().id()).collect(),
+        done: 1,
+    };
+    node.take_reply(&mut walking, &both.encode())?;
+    assert!(!gaps(&w, b, &one("a"))?.is_empty());
+    Ok(())
+}
+
+/// A node held an entry whole and knew what it was of. It drops the content,
+/// and still knows that the header hides nothing of what stays.
+#[test]
+fn what_a_narrowing_drops_leaves_no_gap_in_what_stays() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    want(&mut w, b, &[one("a")])?;
+    want(&mut w, c, &[one("a"), one("b")])?;
+    walk(&mut w, a, b)?;
+    walk(&mut w, a, c)?;
+    let first = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    // The source holds one of the two parts, and speaks of that one alone.
+    walk(&mut w, a, b)?;
+    walk(&mut w, b, c)?;
+    assert_eq!(whole(&w, c, &first)?, Some(true));
+    assert_eq!(gaps(&w, c, &one("b"))?, []);
+    want(&mut w, c, &[one("b")])?;
+    assert_eq!(whole(&w, c, &first)?, Some(false));
+    assert_eq!(gaps(&w, c, &one("b"))?, []);
+    Ok(())
+}
+
 /// An offer sits under the borrower's own root, so a node that copies that
 /// root is handed offers from anyone. It takes one when a person took up the
 /// lender's invitation, which names the lender's root.
@@ -891,6 +953,37 @@ fn an_entity_moved_here_is_shown_as_not_yet_complete() -> Outcome {
     walk(&mut w, phone, a)?;
     walk(&mut w, a, phone)?;
     assert!(gaps(&w, phone, &part)?.is_empty());
+    Ok(())
+}
+
+/// Receipts of most voters keep one branch of a fork standing, and no number explains what
+/// stands past a fork. A node that was handed such an entry shows its entity
+/// where a later change took it away, until a source says so.
+#[test]
+fn an_entity_shown_by_an_entry_past_a_fork_is_settled_by_a_walk() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let root = w.project;
+    let part = Part::Under(at("x"));
+    want(&mut w, a, &[Part::All])?;
+    want(&mut w, b, std::slice::from_ref(&part))?;
+    walk(&mut w, a, b)?;
+    let start = w.mesh.snapshot(c)?;
+    let moves_in = w.mesh.node_mut(c)?.write(root, put("y", "x")?)?;
+    w.mesh.deliver(a, &moves_in)?;
+    w.mesh.deliver(b, &moves_in)?;
+    let receipts = [w.mesh.receipt(a, root)?, w.mesh.receipt(b, root)?];
+    w.mesh.roll_back(c, start)?;
+    let twin = w.mesh.write(c, root, "z", "title", b"twin")?;
+    for who in [a, b] {
+        for entry in receipts.iter().chain([&twin]) {
+            w.mesh.deliver(who, entry)?;
+        }
+    }
+    w.mesh.node_mut(a)?.write_seen(root, put("y", "z")?)?;
+    let shown = w.mesh.node(b)?.list(root, &part);
+    assert!(!shown.is_complete());
+    walk(&mut w, a, b)?;
+    assert_eq!(gaps(&w, b, &part)?, []);
     Ok(())
 }
 

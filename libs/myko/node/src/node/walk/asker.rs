@@ -6,8 +6,8 @@ use std::{
 };
 
 use myko_entry::{
-    Ask, ChainHead, ChainId, Content, Digest, Edit, EntityRef, EntryId, Extent, Part, PublicKey,
-    Reply, Root, Seen, Sequence, Signer, Statement, Subject, Unverified, Wanted, encode_refs,
+    Ask, ChainHead, ChainId, Digest, Edit, EntityRef, EntryId, Extent, Part, PublicKey, Reply,
+    Root, Seen, Sequence, Signer, Statement, Subject, Unverified, Wanted, encode_refs,
     members_digest,
 };
 use myko_journal::{Journal, JournalError, Note, Record};
@@ -138,12 +138,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                         .line_of(&self.engine, &root, &going, &held.members, *chain, None)
                         .take_while(|(number, _)| *number <= floor)
                         .filter_map(|(_, id)| self.engine.kept(&id))
-                        .filter(|kept| {
-                            !is_kept(kept)
-                                && change_of(kept).is_some_and(|change| {
-                                    !Content::Change(Box::new(change.clone())).is_open_evidence()
-                                })
-                        })
+                        .filter(|kept| !is_kept(kept) && change_of(kept).is_some())
                         .map(|kept| kept.id),
                 );
             }
@@ -397,7 +392,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The entries to name to a source, past `after`: the headers that some
-    /// part does not explain, then the changes and the grants that wait for
+    /// part does not explain, with the entries that show something in a start
+    /// where the last source did not, then the changes and the grants that wait for
     /// what they rest on.
     fn names(&self, root: &Root, after: Option<Name>, space: usize) -> Vec<Name> {
         let spans = self.spans(root);
@@ -467,11 +463,25 @@ impl<J: Journal, S: Signer> Node<J, S> {
         });
         let mut rests: Vec<_> = rests.chain(grants).collect();
         rests.sort_unstable();
-        lacks
-            .chain(rests)
-            .filter(|name| Some(*name) > after)
-            .take(limit)
-            .collect()
+        // NOTE(ts): an entry can stand past a fork, where no number explains
+        // it. The source says by its id that it is outside.
+        let moved = self.walks.parts(root).flat_map(|(part, held)| match part {
+            Part::Under(start) => self.moved_by(root, start, held),
+            _ => Vec::new(),
+        });
+        let is_next = |name: &Name| Some(*name) > after;
+        let mut names: BTreeSet<_> = moved
+            .map(|(_, (chain, number, entry))| Name {
+                rests: false,
+                chain,
+                number,
+                entry,
+            })
+            .filter(is_next)
+            .collect();
+        names.extend(lacks.filter(is_next).take(limit));
+        names.extend(rests.into_iter().filter(is_next).take(limit));
+        names.into_iter().take(limit).collect()
     }
 
     /// Takes a reply to what [`Node::ask`] last gave for this walk.
@@ -761,7 +771,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         {
             for id in &held.extent.outside {
                 let explained = self.engine.kept(id).is_some_and(|kept| {
-                    kept.is_full() || Some(kept.number) <= self.floor(&kept.chain, &held.extent)
+                    kept.is_full() && !matches!(part, Part::Under(_))
+                        || Some(kept.number) <= self.floor(&kept.chain, &held.extent)
                 });
                 if explained {
                     spare.push((part.clone(), *id));

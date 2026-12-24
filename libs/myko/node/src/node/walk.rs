@@ -618,25 +618,38 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// not, and of which it holds an entry that the source did not have. One
     /// without such an entry is shown there for want of a later change.
     fn moved_in(&self, root: &Root, start: &EntityRef, held: &Held) -> BTreeSet<EntityRef> {
+        self.moved_by(root, start, held)
+            .into_iter()
+            .map(|(entity, _)| entity)
+            .collect()
+    }
+
+    /// The entries that [`Node::moved_in`] goes by, each with its entity.
+    fn moved_by(
+        &self,
+        root: &Root,
+        start: &EntityRef,
+        held: &Held,
+    ) -> Vec<(EntityRef, (ChainId, Sequence, EntryId))> {
         let own = self.tree.under(*root, start);
         let found = held.found();
         own.these
             .difference(&found)
-            .filter(|entity| {
+            .flat_map(|entity| {
                 let one = Part::subject(&entity.ty, &Subject::Entity(entity.id.clone()));
                 self.walks
                     .places(root, &one)
                     .into_iter()
                     .flatten()
-                    .any(|(chain, number, id)| {
+                    .filter(|(chain, number, id)| {
                         !self.explains(&held.extent, chain, *number, id)
                             && self
                                 .engine
                                 .standing(id)
                                 .is_some_and(|now| now.verdict == Verdict::Accepted)
                     })
+                    .map(|place| (entity.clone(), *place))
             })
-            .cloned()
             .collect()
     }
 
