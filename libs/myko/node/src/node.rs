@@ -15,12 +15,13 @@ use myko_journal::{Journal, JournalError, Record, Shelf};
 use crate::{
     env::Env,
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
+    memory::{Memory, Notes, load, moving, read_all, restore, store},
     standing::{
         Kept, Standing,
         engine::{Engine, Moves},
         reference::standing,
     },
-    state::{Shown, State},
+    state::{Past, Shown, State},
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
@@ -124,40 +125,6 @@ pub struct Disagreement {
     pub shelf: Option<Shelf>,
 }
 
-/// Every record of `journal`, each once.
-///
-/// The records of a chain come in the order of their numbers. What stands
-/// does not depend on the order, but the work does: an entry that arrives
-/// before the one it links to waits and is tried again.
-fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
-    let mut records = Vec::new();
-    let mut listed = BTreeSet::new();
-    for chain in journal.chains()? {
-        // NOTE(ts): an entry leaves quarantine only after every one before
-        // it is stored, so nothing past the first empty number is off the
-        // set-aside list. The journal's top is no bound: a quarantined entry can
-        // claim any number. Checkpoints (unit 8) let a chain start later
-        // than 1, and then this walk starts at the cut the chain links to.
-        let mut at = Some(Sequence::FIRST);
-        while let Some(number) = at {
-            let found = journal.at(&chain, number)?;
-            if found.is_empty() {
-                break;
-            }
-            listed.extend(found.iter().map(|record| record.header().id()));
-            records.extend(found);
-            at = number.next();
-        }
-    }
-    records.extend(
-        journal
-            .set_aside()?
-            .into_iter()
-            .filter(|record| !listed.contains(&record.header().id())),
-    );
-    Ok(records)
-}
-
 impl<J: Journal, S: Signer> Node<J, S> {
     /// Opens a node on its journal, and counts the start durably.
     ///
@@ -176,38 +143,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
         env: Env,
     ) -> Result<Self, JournalError> {
         let starts = journal.start()?;
-        let records = load(&journal)?;
-        let mut engine = Engine::new(env.clock.now());
-        let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
-            .iter()
-            .filter_map(|record| Some((record.header().chain(), record.header().opening()?)))
-            .collect();
-        for record in &records {
-            if let Some(opening) = openings.get(&record.header().chain()) {
-                engine.arrive(Kept::of(record.durable(), *opening));
-            }
-        }
-        let mut state = State::default();
-        let mut levels = Levels::default();
-        let mut corrected = Vec::new();
-        for mut record in records {
-            let id = record.header().id();
-            let Some(standing) = engine.standing(&id) else {
-                continue;
-            };
-            let shelf = standing.shelf();
-            if record.shelf != shelf {
-                record.shelf = shelf;
-                corrected.push(record.clone());
-            }
-            if let Some((_, root)) = engine.opening(&record.header().chain()) {
-                state.index(root, &record, &standing);
-                levels.index(root, &record, &standing);
-            }
-        }
-        if !corrected.is_empty() {
-            journal.commit(corrected)?;
-        }
+        let now = env.clock.now();
+        let notes = journal.notes()?;
+        let restored = match Notes::read(&notes) {
+            Some(marks) => restore(&mut journal, &marks, now)?,
+            None => None,
+        };
+        let Memory {
+            engine,
+            state,
+            levels,
+        } = match restored {
+            Some(memory) => memory,
+            None => read_all(&mut journal, notes, now)?,
+        };
         Ok(Self {
             identity,
             journal,
@@ -300,8 +249,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// [`Standing::is_settled`] asks for neither.
     #[must_use]
     pub fn is_provisional(&self, entry: &EntryId) -> bool {
-        self.engine
-            .standing(entry)
+        self.standing_of(entry)
             .is_some_and(|standing| standing.provisional)
     }
 
@@ -310,7 +258,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// entry is where it is.
     #[must_use]
     pub fn standing_of(&self, entry: &EntryId) -> Option<Standing> {
-        self.engine.standing(entry)
+        self.engine
+            .standing(entry)
+            .or_else(|| {
+                // TODO(ts): this answer needs a way to say that the journal
+                // failed.
+                let record = self.journal.entry(entry).ok()??;
+                self.engine.standing_on_disk(&record)
+            })
+            .filter(|_| self.failure.is_none())
     }
 
     /// The verdict of [`Node::standing_of`].
@@ -345,7 +301,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         for record in &records {
             let id = record.header().id();
             let expected = reference.get(&id);
-            let node = self.engine.standing(&id);
+            let node = self.standing_of(&id);
             let shelved = expected.is_some_and(|expected| expected.shelf() == record.shelf);
             if expected != node.as_ref() || !shelved {
                 found.push(Disagreement {
@@ -562,14 +518,31 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The content of the change that `draft` is, as `acting` writes it.
-    fn content(&self, root: Root, acting: Acting, draft: Draft, group: Group) -> Content {
+    fn content(
+        &self,
+        root: Root,
+        acting: Acting,
+        draft: Draft,
+        group: Group,
+    ) -> Result<Content, JournalError> {
+        let past = Past::new(&self.journal, &self.engine, BTreeSet::new());
+        let mut failure = None;
         let edit = draft.edit.map_seen(|field, seen| {
-            let height = self
-                .state
-                .height_above(root, &draft.ty, &draft.subject, field, seen);
-            seen.clone().at(height)
+            let height =
+                self.state
+                    .height_above(root, &draft.ty, &draft.subject, field, seen, &past);
+            match height {
+                Ok(height) => seen.clone().at(height),
+                Err(error) => {
+                    failure = Some(error);
+                    seen.clone()
+                }
+            }
         });
-        Content::Change(Box::new(Change {
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for: acting.made_for,
             by: acting.by,
@@ -580,7 +553,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             authority: draft.authority,
             fresh_proof: None,
             time: self.env.clock.now(),
-        }))
+        })))
     }
 
     fn change(
@@ -590,7 +563,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         draft: Draft,
         group: Group,
     ) -> Result<Entry, WriteError> {
-        let content = self.content(root, acting, draft, group);
+        let content = self.content(root, acting, draft, group)?;
         self.append(&Target::Under(root), &content)
     }
 
@@ -1137,13 +1110,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
         };
         let id = durable.header().id();
-        let held = self.engine.kept(&id).map(Kept::is_full);
+        let held = match self.engine.kept(&id).map(Kept::is_full) {
+            None if self
+                .engine
+                .is_past(&durable.header().chain(), durable.number())
+                && self
+                    .journal
+                    .entry(&id)?
+                    .is_some_and(|record| self.engine.is_cold(&record)) =>
+            {
+                Some(true)
+            }
+            held => held,
+        };
         if held == Some(true)
             || (held.is_some() && matches!(durable.delivery(), Delivery::Withheld(_)))
         {
             return Ok(self.again(&id));
         }
         let kept = Kept::of(&durable, opening);
+        let prepared = self.engine.prepare(&kept, &self.journal);
+        self.or_stop(prepared)?;
         // NOTE(ts): an entry with no place in its chain is not kept. One
         // whose content is refused is, since the entries after it link to
         // it, and a node that holds its header alone keeps them.
@@ -1166,7 +1153,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// told an entry is refused hands it over again, and hears how it stands
     /// now.
     fn again(&mut self, id: &EntryId) -> Verdict {
-        match self.engine.standing(id).map(|standing| standing.verdict) {
+        match self.standing_of(id).map(|standing| standing.verdict) {
             Some(refused @ Verdict::Refused(_)) => {
                 self.refused.insert(*id);
                 refused
@@ -1360,6 +1347,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // does, and nothing is written unless it is accepted. A quarantined
         // entry in the node's own chain would fork it on the next write.
         let kept = Kept::of(&durable, opening);
+        let prepared = self.engine.prepare(&kept, &self.journal);
+        self.or_stop(prepared)?;
         let would = self.engine.would(&kept);
         if would.verdict == Verdict::Accepted {
             self.take(durable, kept)?;
@@ -1373,7 +1362,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// it moves to another shelf, in one commit. So a node that stops in
     /// between never shows a write past a removal.
     fn take(&mut self, durable: Durable, kept: Kept) -> Result<(), JournalError> {
-        let moves = self.engine.arrive(kept);
+        let arrived = self.engine.arrive(kept, &self.journal);
+        let moves = self.or_stop(arrived)?;
         let stored = self.commit(Some(durable), moves);
         self.or_stop(stored)
     }
@@ -1381,35 +1371,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Stores what the engine already answers. Its callers stop the node
     /// when this fails.
     fn commit(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
-        let mut batch = Vec::new();
-        let new = arrival.as_ref().map(|durable| durable.header().id());
-        if let Some(durable) = arrival {
-            let onto = self
-                .engine
-                .standing(&durable.header().id())
-                .map_or(Shelf::Quarantined, |standing| standing.shelf());
-            batch.push(Record::new(durable, onto));
-        }
-        for (id, onto) in moves {
-            if Some(id) != new
-                && let Some(mut record) = self.journal.entry(&id)?
-            {
-                record.shelf = onto;
-                batch.push(record);
-            }
-        }
-        if batch.is_empty() {
+        let moving = moving(&self.engine, &self.journal, arrival, moves)?;
+        if moving.is_empty() {
             return Ok(());
         }
-        self.journal.commit(batch.clone())?;
-        for record in &batch {
-            if let Some((_, root)) = self.engine.opening(&record.header().chain())
-                && let Some(standing) = self.engine.standing(&record.header().id())
-            {
-                self.state.index(root, record, &standing);
-                self.levels.index(root, record, &standing);
-            }
+        store(
+            &mut self.journal,
+            &mut self.engine,
+            &mut self.state,
+            &moving,
+        )?;
+        for one in &moving {
+            self.levels.index(one.root, &one.record, &one.standing);
         }
-        Ok(())
+        self.state.index(&moving, &self.journal, &self.engine)
     }
 }

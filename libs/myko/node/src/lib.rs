@@ -10,6 +10,7 @@
 
 mod env;
 mod level;
+mod memory;
 mod node;
 mod standing;
 mod state;

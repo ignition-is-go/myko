@@ -2,12 +2,13 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ops::Deref,
     rc::Rc,
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -37,6 +38,8 @@ struct Waiting {
     batch: Vec<Record>,
     /// The same records, indexed for reads.
     index: MemoryJournal,
+    /// The newest note of each name that the next flush commits.
+    notes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 impl<J: Journal> Grouped<J> {
@@ -117,7 +120,8 @@ impl<J: Journal> Grouped<J> {
     /// flush tries them again.
     pub fn flush(&self) -> Result<usize, JournalError> {
         let batch = self.waiting.borrow().batch.clone();
-        if batch.is_empty() {
+        let notes = self.waiting.borrow().notes.clone();
+        if batch.is_empty() && notes.is_empty() {
             return Ok(0);
         }
         let count = batch.len();
@@ -125,19 +129,52 @@ impl<J: Journal> Grouped<J> {
             .borrow_mut()
             .as_mut()
             .ok_or_else(closed)?
-            .commit(batch)?;
+            .commit_noted(
+                batch,
+                notes
+                    .into_iter()
+                    .map(|(name, value)| Note { name, value })
+                    .collect(),
+            )?;
         *self.waiting.borrow_mut() = Waiting::default();
         Ok(count)
+    }
+
+    fn all_notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        let mut notes: BTreeMap<_, _> = self.read(J::notes)?.into_iter().collect();
+        for (name, value) in &self.waiting.borrow().notes {
+            match value {
+                Some(value) => notes.insert(name.clone(), value.clone()),
+                None => notes.remove(name),
+            };
+        }
+        Ok(notes.into_iter().collect())
+    }
+
+    fn all_of(&self, ids: &[EntryId]) -> Result<Vec<Record>, JournalError> {
+        let waiting = self.waiting.borrow();
+        let mut found = waiting.index.entries(ids)?;
+        let rest: Vec<EntryId> = if found.is_empty() {
+            ids.to_vec()
+        } else {
+            let held = |id: &&EntryId| !matches!(waiting.index.entry(id), Ok(Some(_)));
+            ids.iter().filter(held).copied().collect()
+        };
+        found.extend(self.read(|inner| inner.entries(&rest))?);
+        Ok(found)
     }
 
     fn count_start(&self) -> Result<Starts, JournalError> {
         self.inner.borrow_mut().as_mut().ok_or_else(closed)?.start()
     }
 
-    fn take_in(&self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn take_in(&self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         let mut waiting = self.waiting.borrow_mut();
         waiting.index.commit(batch.clone())?;
         waiting.batch.extend(batch);
+        waiting
+            .notes
+            .extend(notes.into_iter().map(|note| (note.name, note.value)));
         let count = waiting.batch.len();
         drop(waiting);
         if self.spill.get().is_some_and(|full| count >= full) {
@@ -180,7 +217,19 @@ impl<J: Journal> Journal for Shared<J> {
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.take_in(batch)
+        self.0.take_in(batch, Vec::new())
+    }
+
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.0.take_in(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        self.0.all_notes()
+    }
+
+    fn entries(&self, ids: &[EntryId]) -> Result<Vec<Record>, JournalError> {
+        self.0.all_of(ids)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -214,7 +263,19 @@ impl<J: Journal> Journal for Grouped<J> {
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.take_in(batch)
+        self.take_in(batch, Vec::new())
+    }
+
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.take_in(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        self.all_notes()
+    }
+
+    fn entries(&self, ids: &[EntryId]) -> Result<Vec<Record>, JournalError> {
+        self.all_of(ids)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

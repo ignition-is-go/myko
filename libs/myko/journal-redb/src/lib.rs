@@ -15,6 +15,7 @@
 //! | `forks` | chain id, number | nothing; a place with two or more ids |
 //! | `set_aside` | entry id | nothing; a record off the accepted shelf |
 //! | `chains` | chain id | nothing; a chain with a stored entry |
+//! | `notes` | name | what the node asked to have kept beside its entries |
 //!
 //! Ids are stored in their text form. Its prefix is fixed and its hash is
 //! lowercase hexadecimal, so text order is id order.
@@ -34,7 +35,7 @@ use std::{
 
 use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, Note, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
@@ -48,6 +49,9 @@ const PLACES: MultimapTableDefinition<(&str, u64), &str> = MultimapTableDefiniti
 const FORKS: TableDefinition<(&str, u64), ()> = TableDefinition::new("forks");
 const SET_ASIDE: TableDefinition<&str, ()> = TableDefinition::new("set_aside");
 const CHAINS: TableDefinition<&str, ()> = TableDefinition::new("chains");
+
+/// What the node asks to have kept beside the entries.
+const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 
 const FORMAT_KEY: &str = "format";
 const LAYOUT_KEY: &str = "layout";
@@ -680,7 +684,19 @@ impl Journal for RedbJournal {
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.writing(|| self.commit_unguarded(&batch))
+        self.writing(|| self.commit_unguarded(&batch, &[]))
+    }
+
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.writing(|| self.commit_unguarded(&batch, &notes))
+    }
+
+    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        self.guarded(|| self.notes_unguarded())
+    }
+
+    fn entries(&self, ids: &[EntryId]) -> Result<Vec<Record>, JournalError> {
+        self.guarded(|| self.entries_unguarded(ids))
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -733,7 +749,32 @@ impl RedbJournal {
         Ok(Starts(starts))
     }
 
-    fn commit_unguarded(&self, batch: &[Record]) -> Result<(), JournalError> {
+    fn notes_unguarded(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
+        let notes = match read.open_table(NOTES) {
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(Vec::new()),
+            notes => notes.map_err(storage)?,
+        };
+        notes
+            .iter()
+            .map_err(storage)?
+            .map(|item| {
+                let (name, value) = item.map_err(storage)?;
+                Ok((name.value().to_vec(), value.value().to_vec()))
+            })
+            .collect()
+    }
+
+    fn entries_unguarded(&self, ids: &[EntryId]) -> Result<Vec<Record>, JournalError> {
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
+        let records = read.open_table(RECORDS).map_err(storage)?;
+        let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
+        ids.iter()
+            .filter_map(|id| Self::read_record(&records, &set_aside, &id.to_string()).transpose())
+            .collect()
+    }
+
+    fn commit_unguarded(&self, batch: &[Record], notes: &[Note]) -> Result<(), JournalError> {
         let txn = self.write().map_err(storage)?;
         {
             let mut records = txn.open_table(RECORDS).map_err(storage)?;
@@ -774,6 +815,16 @@ impl RedbJournal {
                 } else {
                     set_aside.insert(id.as_str(), ()).map_err(storage)?;
                 }
+            }
+        }
+        if !notes.is_empty() {
+            let mut stored = txn.open_table(NOTES).map_err(storage)?;
+            for Note { name, value } in notes {
+                match value {
+                    Some(value) => stored.insert(name.as_slice(), value.as_slice()),
+                    None => stored.remove(name.as_slice()),
+                }
+                .map_err(storage)?;
             }
         }
         // Returning early above drops the transaction, which aborts it.

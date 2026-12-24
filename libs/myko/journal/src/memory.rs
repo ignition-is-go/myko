@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
 
-use crate::{Journal, JournalError, Record, Shelf};
+use crate::{Journal, JournalError, Note, Record, Shelf};
 
 /// A journal that lives in memory.
 ///
@@ -13,6 +13,7 @@ pub struct MemoryJournal {
     starts: u32,
     records: BTreeMap<EntryId, Record>,
     places: BTreeMap<(ChainId, Sequence), BTreeSet<EntryId>>,
+    notes: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl MemoryJournal {
@@ -59,6 +60,21 @@ impl Journal for MemoryJournal {
             self.records.insert(id, record);
         }
         Ok(())
+    }
+
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.commit(batch)?;
+        for Note { name, value } in notes {
+            match value {
+                Some(value) => self.notes.insert(name, value),
+                None => self.notes.remove(&name),
+            };
+        }
+        Ok(())
+    }
+
+    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        Ok(self.notes.clone().into_iter().collect())
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

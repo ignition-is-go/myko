@@ -29,14 +29,19 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder, NodeId,
-    PrincipalId, PublicKey, Removed, Root, Sequence, Statement, Subject, TypeName, WallTime,
+    Access, ActsBy, CONTROL, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder,
+    NodeId, PrincipalId, PublicKey, Removed, Root, Sequence, Statement, Subject, TypeName,
+    WallTime,
 };
-use myko_journal::Shelf;
+use myko_journal::{Journal, JournalError, Record, Shelf};
+
+use crate::state::Judges;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Owner, Reads, Standing, Verdict, View, admit,
-    answer, judge, judge_force, link, owner, under,
+    answer,
+    cold::{Cold, Run},
+    judge, judge_force, link, owner, under,
 };
 
 /// A question linking and permission ask whose answer can change. An entry
@@ -439,10 +444,34 @@ pub struct Engine {
     waiting: BTreeMap<EntryId, Vec<Asked>>,
     dependents: Dependents,
     judgments: u64,
+    /// The settled entries that this engine left on the disk.
+    cold: Cold,
+    /// The entries read back from the disk and not judged again yet.
+    thawed: Vec<EntryId>,
+    /// The statements whose users were asked for since the last sweep.
+    asked_users: RefCell<BTreeSet<EntryId>>,
+    /// The entries whose place or judgment changed since the last fold.
+    touched: BTreeSet<EntryId>,
 }
 
-/// The shelf of each entry that an arrival or the clock put on a new one.
-pub type Moves = Vec<(EntryId, Shelf)>;
+/// An entry that an arrival or the clock put on another shelf.
+#[derive(Debug, Clone, Copy)]
+pub struct Moved {
+    pub id: EntryId,
+    /// `None` for an entry that is new.
+    pub was: Option<Shelf>,
+}
+
+pub type Moves = Vec<Moved>;
+
+/// What the engine asks the journal to keep: which entries it holds in
+/// memory, and the runs of those it does not.
+pub struct Marks {
+    /// Each entry with whether it is linked, or `None` for one that is no
+    /// longer in memory.
+    pub hot: Vec<(EntryId, Option<bool>)>,
+    pub runs: Vec<(ChainId, Sequence, Option<Run>)>,
+}
 
 /// The shelf each touched entry lay on before, `None` for a new one.
 type Before = BTreeMap<EntryId, Option<Shelf>>;
@@ -456,6 +485,19 @@ struct Fresh {
     permitted: Vec<EntryId>,
 }
 
+impl Judges for Engine {
+    fn root_of(&self, chain: &ChainId) -> Option<Root> {
+        self.opening(chain).map(|(_, root)| root)
+    }
+
+    fn accepts(&self, record: &Record) -> bool {
+        match self.judged.get(&record.header().id()) {
+            Some(judged) => judged.standing.shelf() == Shelf::Accepted,
+            None => self.is_cold(record),
+        }
+    }
+}
+
 impl Engine {
     pub(crate) fn new(now: WallTime) -> Self {
         Self {
@@ -467,6 +509,262 @@ impl Engine {
             waiting: BTreeMap::new(),
             dependents: Dependents::default(),
             judgments: 0,
+            cold: Cold::default(),
+            thawed: Vec::new(),
+            asked_users: RefCell::default(),
+            touched: BTreeSet::new(),
+        }
+    }
+
+    /// The engine as it was when the journal stored `runs` and the entries in
+    /// `hot`, each with whether it was linked. The clock may have moved since.
+    pub(crate) fn restore<J: Journal>(
+        now: WallTime,
+        openings: BTreeMap<ChainId, (PublicKey, Root)>,
+        runs: Vec<(ChainId, Sequence, Run)>,
+        hot: Vec<(Kept, bool)>,
+        journal: &J,
+    ) -> Result<Self, JournalError> {
+        let mut engine = Self {
+            openings,
+            cold: Cold::of(runs),
+            ..Self::new(now)
+        };
+        let mut queue = Vec::new();
+        for (kept, linked) in hot {
+            let id = kept.id;
+            engine.facts.kept.insert(id, kept);
+            if linked {
+                engine.facts.link(id);
+            }
+            queue.push(id);
+        }
+        let all = queue.iter().copied().collect();
+        engine.settle(queue, all, journal)?;
+        Ok(engine)
+    }
+
+    /// Whether every number of each chain up to its last linked one is held
+    /// in memory or lies in a run.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.openings.keys().all(|chain| {
+            let line = self.facts.lines.get(chain);
+            let linked = line.map(|line| line.keys().copied().collect());
+            self.cold.is_whole(chain, linked.unwrap_or_default())
+        })
+    }
+
+    /// Whether `record` was left on the disk: the entry its chain has at its
+    /// number, accepted for good.
+    pub(crate) fn is_cold(&self, record: &Record) -> bool {
+        !self.facts.kept.contains_key(&record.header().id())
+            && self
+                .cold
+                .holds(&record.header().chain(), record.number())
+                .is_some()
+    }
+
+    /// Whether an entry of `chain` with this number was left on the disk.
+    pub(crate) fn is_past(&self, chain: &ChainId, number: Sequence) -> bool {
+        self.cold.holds(chain, number).is_some()
+    }
+
+    /// Everything in memory and every run, for a journal that holds no marks.
+    pub(crate) fn all_marks(&mut self) -> Marks {
+        self.touched.extend(self.facts.kept.keys());
+        let mut marks = self.fold();
+        marks.runs = self.cold.all();
+        marks
+    }
+
+    /// The standing of an entry that was left on the disk.
+    pub(crate) fn standing_on_disk(&self, record: &Record) -> Option<Standing> {
+        if !self.is_cold(record) {
+            return None;
+        }
+        let kept = Kept::of(record.durable(), self.opening(&record.header().chain())?);
+        let judged = judge_force(&self.facts, &kept, self.now);
+        Some(answer(&self.facts, &kept, &judged))
+    }
+
+    /// Takes a cold entry back into memory. It is judged before the arrival
+    /// that asked for it is done.
+    fn thaw(&mut self, kept: Kept) {
+        let (id, chain, number) = (kept.id, kept.chain, kept.number);
+        let Some(by) = self.cold.take(&chain, number) else {
+            return;
+        };
+        self.facts.kept.insert(id, kept);
+        self.facts.linked.insert(id);
+        self.facts
+            .lines
+            .entry(chain)
+            .or_default()
+            .entry(number)
+            .or_default()
+            .insert(id);
+        self.facts.in_chain.insert(id);
+        self.facts.permitted.insert(id);
+        if let Some(by) = by {
+            self.dependents.users.entry(by).or_default().insert(id);
+        }
+        self.judged.insert(id, Judged::of(true, Verdict::Accepted));
+        self.thawed.push(id);
+    }
+
+    /// Brings `id` into memory when it was left on the disk.
+    fn bring<J: Journal>(&mut self, id: &EntryId, journal: &J) -> Result<(), JournalError> {
+        if self.cold.is_empty() || self.facts.kept.contains_key(id) {
+            return Ok(());
+        }
+        if let Some(record) = journal.entry(id)?
+            && self.is_cold(&record)
+            && let Some(opening) = self.opening(&record.header().chain())
+        {
+            self.thaw(Kept::of(record.durable(), opening));
+        }
+        Ok(())
+    }
+
+    /// The cold entry of `chain` with this number.
+    fn cold_at<J: Journal>(
+        &self,
+        chain: &ChainId,
+        number: Sequence,
+        journal: &J,
+    ) -> Result<Kept, JournalError> {
+        let opening = self.opening(chain);
+        journal
+            .at(chain, number)?
+            .iter()
+            .find(|record| self.is_cold(record))
+            .and_then(|record| Some(Kept::of(record.durable(), opening?)))
+            .ok_or_else(|| JournalError(format!("it no longer holds entry {number:?} of {chain}")))
+    }
+
+    /// The entries the rules read to link and permit `kept`.
+    fn read_for(&self, kept: &Kept) -> [Option<EntryId>; 2] {
+        let before = kept
+            .before
+            .filter(|_| !self.facts.linked.contains(&kept.id));
+        let named = match &kept.body {
+            Body::Read(Content::Change(change)) => match &change.by {
+                ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => Some(*id),
+                ActsBy::Designation(_) => None,
+            },
+            Body::Read(Content::Statement(statement)) => match &**statement {
+                Statement::LendingAccepted(accepted) => Some(accepted.lending),
+                Statement::Removal(removal) => {
+                    let Removed::Statement(removed) = removal.removes;
+                    Some(removed)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        [before, named]
+    }
+
+    /// Brings what the rules read to judge `kept`, an entry that may not
+    /// arrive, into memory.
+    pub(crate) fn prepare<J: Journal>(
+        &mut self,
+        kept: &Kept,
+        journal: &J,
+    ) -> Result<(), JournalError> {
+        for id in self.read_for(kept).into_iter().flatten() {
+            self.bring(&id, journal)?;
+        }
+        for id in std::mem::take(&mut self.thawed) {
+            self.rejudge(id, &mut Before::new());
+        }
+        Ok(())
+    }
+
+    /// Judges again, on the disk, the cold entries that rest on a statement
+    /// whose force may have changed. Those that no longer stand for good come
+    /// back into memory.
+    fn sweep<J: Journal>(&mut self, before: &mut Before, journal: &J) -> Result<(), JournalError> {
+        for statement in std::mem::take(self.asked_users.get_mut()) {
+            for (chain, number) in self.cold.resting_on(&statement) {
+                let kept = self.cold_at(&chain, number, journal)?;
+                self.judgments = self.judgments.saturating_add(1);
+                let judged = judge_force(&self.facts, &kept, self.now);
+                if !judged.is_settled() {
+                    let id = kept.id;
+                    self.thaw(kept);
+                    self.set(id, judged, before);
+                }
+            }
+        }
+        self.thawed.clear();
+        Ok(())
+    }
+
+    /// The place of an entry that can be left on the disk, and the statement
+    /// it rests on: an accepted change that no clock, no receipt and no
+    /// waiting entry reads, below any fork and not the last of its chain.
+    fn foldable(&self, id: &EntryId) -> Option<(ChainId, Sequence, Option<EntryId>)> {
+        let kept = self.facts.kept.get(id)?;
+        let Body::Read(Content::Change(change)) = &kept.body else {
+            return None;
+        };
+        let (last, _) = self.facts.lines.get(&kept.chain)?.last_key_value()?;
+        let settled = self.facts.permitted.contains(id)
+            && &*change.ty.package != CONTROL
+            && kept.number < *last
+            && self
+                .facts
+                .forks
+                .get(&kept.chain)
+                .is_none_or(|fork| kept.number < *fork)
+            && self.judged.get(id)?.is_settled()
+            && !self.dependents.naming.contains_key(id)
+            && !self.waits.contains_key(&Asked::Entry(*id));
+        let by = match &change.by {
+            ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => Some(*id),
+            ActsBy::Designation(_) => None,
+        };
+        settled.then_some((kept.chain, kept.number, by))
+    }
+
+    /// Leaves on the disk what no longer needs to be in memory, and returns
+    /// what changed since the last call for the journal to keep. The journal
+    /// must hold every entry the engine does, or be about to.
+    pub(crate) fn fold(&mut self) -> Marks {
+        let touched = std::mem::take(&mut self.touched);
+        for id in &touched {
+            let Some((chain, number, by)) = self.foldable(id) else {
+                continue;
+            };
+            self.facts.kept.remove(id);
+            self.facts.linked.remove(id);
+            if let Some(line) = self.facts.lines.get_mut(&chain) {
+                line.remove(&number);
+            }
+            self.facts.in_chain.remove(id);
+            self.facts.permitted.remove(id);
+            self.judged.remove(id);
+            if let Some(by) = &by
+                && let Some(users) = self.dependents.users.get_mut(by)
+            {
+                users.remove(id);
+                if users.is_empty() {
+                    self.dependents.users.remove(by);
+                }
+            }
+            self.cold.add(chain, number, by);
+        }
+        let hot = touched
+            .into_iter()
+            .map(|id| {
+                let held = self.facts.kept.contains_key(&id);
+                (id, held.then(|| self.facts.linked.contains(&id)))
+            })
+            .collect();
+        Marks {
+            hot,
+            runs: self.cold.changed(),
         }
     }
 
@@ -604,8 +902,19 @@ impl Engine {
 
     /// Takes one entry into the kept set, or its content when the node held
     /// its header alone.
-    pub(crate) fn arrive(&mut self, kept: Kept) -> Moves {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read. The engine is of no
+    /// use then.
+    pub(crate) fn arrive<J: Journal>(
+        &mut self,
+        kept: Kept,
+        journal: &J,
+    ) -> Result<Moves, JournalError> {
         let id = kept.id;
+        // The entry before this one may be the last of its chain no longer.
+        self.touched.extend(kept.before);
         self.openings
             .entry(kept.chain)
             .or_insert((kept.key, kept.root));
@@ -615,7 +924,7 @@ impl Engine {
         self.facts.kept.insert(id, kept);
         let mut queue = self.woken(&[Asked::Entry(id)]);
         queue.push(id);
-        self.settle(queue)
+        self.settle(queue, BTreeSet::new(), journal)
     }
 
     /// Moves the clock, and judges again what read it across a moment at
@@ -643,9 +952,9 @@ impl Engine {
     fn moves(&self, before: Before) -> Moves {
         before
             .into_iter()
-            .filter_map(|(id, before)| {
+            .filter_map(|(id, was)| {
                 let now = self.judged.get(&id)?.standing.shelf();
-                (before != Some(now)).then_some((id, now))
+                (was != Some(now)).then_some(Moved { id, was })
             })
             .collect()
     }
@@ -662,18 +971,28 @@ impl Engine {
 
     /// Tries `queue` until nothing more is linked, named or permitted, then
     /// judges again what the entries that are new so can change.
-    fn settle(&mut self, mut queue: Vec<EntryId>) -> Moves {
+    ///
+    /// `dirty` are entries to judge again whatever arrived. An engine that is
+    /// restored judges every entry it holds, and trusts the runs.
+    fn settle<J: Journal>(
+        &mut self,
+        mut queue: Vec<EntryId>,
+        mut dirty: BTreeSet<EntryId>,
+        journal: &J,
+    ) -> Result<Moves, JournalError> {
+        let restoring = !dirty.is_empty();
         let mut before = Before::new();
         let mut fresh = Fresh::default();
         while let Some(id) = queue.pop() {
             if !self.facts.permitted.contains(&id) {
-                let changed = self.attempt(id, &mut fresh, &mut before);
+                let changed = self.attempt(id, &mut fresh, &mut before, journal)?;
                 queue.extend(self.woken(&changed));
             }
         }
-        let mut dirty = BTreeSet::new();
         for id in &fresh.permitted {
-            self.register(id);
+            for head in self.register(id) {
+                self.bring(&head, journal)?;
+            }
         }
         for (id, reshaped) in &fresh.linked {
             self.mark_linked(id, *reshaped, &mut dirty);
@@ -682,17 +1001,32 @@ impl Engine {
         for id in &fresh.permitted {
             self.mark_permitted(id, &mut dirty);
         }
+        dirty.extend(&self.thawed);
         for id in dirty {
             self.rejudge(id, &mut before);
         }
-        self.moves(before)
+        if restoring {
+            self.asked_users.get_mut().clear();
+        }
+        self.sweep(&mut before, journal)?;
+        Ok(self.moves(before))
     }
 
     /// Tries one entry that is not permitted. Returns the questions whose
     /// answer it changed.
-    fn attempt(&mut self, id: EntryId, fresh: &mut Fresh, before: &mut Before) -> Vec<Asked> {
+    fn attempt<J: Journal>(
+        &mut self,
+        id: EntryId,
+        fresh: &mut Fresh,
+        before: &mut Before,
+        journal: &J,
+    ) -> Result<Vec<Asked>, JournalError> {
+        let read = self.facts.kept.get(&id).map(|kept| self.read_for(kept));
+        for id in read.into_iter().flatten().flatten() {
+            self.bring(&id, journal)?;
+        }
         let Some(kept) = self.facts.kept.get(&id) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         self.judgments = self.judgments.saturating_add(1);
         let mut changed = Vec::new();
@@ -701,14 +1035,21 @@ impl Engine {
             if let Err(verdict) = linked {
                 self.wait(id, asked);
                 self.set(id, Judged::of(false, verdict), before);
-                return changed;
+                return Ok(changed);
+            }
+            // NOTE(ts): a linked entry that is not past the last one forks
+            // its chain, and every entry from there on is judged again.
+            let (chain, number) = (kept.chain, kept.number);
+            for number in self.cold.from(&chain, number) {
+                let kept = self.cold_at(&chain, number, journal)?;
+                self.thaw(kept);
             }
             let reshaped = self.facts.link(id);
             fresh.linked.push((id, reshaped));
             changed.push(Asked::Entry(id));
         }
         let Some(kept) = self.facts.kept.get(&id) else {
-            return changed;
+            return Ok(changed);
         };
         let (admission, asked) = self.facts.trace(|facts| admit(facts, kept));
         match admission {
@@ -733,7 +1074,7 @@ impl Engine {
                 self.set(id, Judged::of(false, verdict), before);
             }
         }
-        changed
+        Ok(changed)
     }
 
     /// Has `id` wait for the questions in `asked` and for no other.
@@ -756,32 +1097,30 @@ impl Engine {
     }
 
     /// Lists a newly permitted entry under the statement it names, or under
-    /// the heads it names.
-    fn register(&mut self, id: &EntryId) {
+    /// the heads it names. Returns those heads.
+    fn register(&mut self, id: &EntryId) -> Vec<EntryId> {
         let Some(Body::Read(content)) = self.facts.kept.get(id).map(|kept| &kept.body) else {
-            return;
+            return Vec::new();
         };
         let heads = match content {
             Content::Change(change) => {
                 if let ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } = &change.by {
                     self.dependents.users.entry(*named).or_default().insert(*id);
                 }
-                return;
+                return Vec::new();
             }
             Content::Receipt(receipt) => receipt.heads(),
             Content::Statement(statement) => match &**statement {
                 Statement::Removal(removal) => removal.last(),
-                _ => return,
+                _ => return Vec::new(),
             },
-            _ => return,
+            _ => return Vec::new(),
         };
-        for head in heads {
-            self.dependents
-                .naming
-                .entry(head.entry)
-                .or_default()
-                .insert(*id);
+        let heads: Vec<EntryId> = heads.iter().map(|head| head.entry).collect();
+        for head in &heads {
+            self.dependents.naming.entry(*head).or_default().insert(*id);
         }
+        heads
     }
 
     /// Marks what a newly linked entry can change.
@@ -921,7 +1260,10 @@ impl Engine {
     }
 
     fn resting_on_statement(&self, id: &EntryId, statement: &Statement) -> Vec<EntryId> {
-        let users = |id: &EntryId| Facts::listed(self.dependents.users.get(id));
+        let users = |id: &EntryId| {
+            self.asked_users.borrow_mut().insert(*id);
+            Facts::listed(self.dependents.users.get(id))
+        };
         match statement {
             Statement::Grant(_) | Statement::ActsFor(_) | Statement::Lending(_) => users(id),
             Statement::LendingAccepted(accepted) => users(&accepted.lending),
@@ -956,6 +1298,7 @@ impl Engine {
         let Some(kept) = self.facts.kept.get(&id) else {
             return;
         };
+        self.touched.insert(id);
         let (chain, place) = (kept.chain, (kept.number, id));
         let old = self.judged.get(&id);
         before

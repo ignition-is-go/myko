@@ -21,6 +21,18 @@ macro_rules! hash_id {
                     .and_then(Digest::parse)
                     .map(Self)
             }
+
+            /// The hash alone, for a store that knows which kind of id it
+            /// holds.
+            #[must_use]
+            pub const fn to_bytes(&self) -> [u8; 32] {
+                *self.0.as_bytes()
+            }
+
+            #[must_use]
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(Digest::from_bytes(bytes))
+            }
         }
 
         impl fmt::Display for $name {

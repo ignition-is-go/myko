@@ -41,6 +41,7 @@
 //! indexes it keeps up to date, and judges again only what an arrival can
 //! change.
 
+pub mod cold;
 pub mod engine;
 pub mod reference;
 
@@ -740,6 +741,14 @@ pub struct Judged {
 }
 
 impl Judged {
+    /// Whether it is an accepted entry that neither the clock nor a receipt
+    /// can change. The end of the statement it rests on still can.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.standing.verdict == Verdict::Accepted
+            && !self.standing.provisional
+            && self.reads == Reads::default()
+    }
+
     pub(crate) fn of(in_chain: bool, verdict: Verdict) -> Self {
         Self {
             standing: Standing {

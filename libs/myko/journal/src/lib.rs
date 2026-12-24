@@ -88,6 +88,15 @@ impl Record {
 #[error("the journal failed: {0}")]
 pub struct JournalError(pub String);
 
+/// Something a node asks its journal to keep beside the entries, so that its
+/// next start need not read all of them. A journal never reads one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub name: Vec<u8>,
+    /// `None` takes the note of this name away.
+    pub value: Option<Vec<u8>>,
+}
+
 /// Durable storage for one node. Two processes never open one journal.
 pub trait Journal {
     /// Counts one more start of the node, durably, and returns the count.
@@ -108,6 +117,40 @@ pub trait Journal {
     ///
     /// Returns an error unless the whole batch is durable.
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
+
+    /// Stores `batch` as [`Journal::commit`] does, and each note in place of
+    /// the one with its name, all in one commit or none of it.
+    ///
+    /// A journal that keeps no notes stores the batch alone. A node then
+    /// reads every entry when it opens.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the whole batch is durable.
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        drop(notes);
+        self.commit(batch)
+    }
+
+    /// Every note stored, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
+        Ok(Vec::new())
+    }
+
+    /// Each of `ids` that is stored, in the order given.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    fn entries(&self, ids: &[EntryId]) -> Result<Vec<Record>, JournalError> {
+        ids.iter()
+            .filter_map(|id| self.entry(id).transpose())
+            .collect()
+    }
 
     /// # Errors
     ///

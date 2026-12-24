@@ -30,10 +30,13 @@
 //! replaces nothing in a newer one. What a migration wrote for a major that
 //! was never the level takes no part at any level above it.
 //!
-//! The index lives in the node and is rebuilt from the journal at open. It
-//! keeps, beside every write, the ones that can still be current at some
-//! level. A read looks at those alone, so it costs the same however often a
-//! field was written.
+//! The index lives in the node. It keeps the writes that can still be current
+//! at some level, and the few others that something still in memory needs. A
+//! write that is replaced at every level is left on the disk with the names it
+//! made. It counts again only when an entry leaves the accepted shelf, and
+//! then the index reads the subject back. Every entry left on the disk was
+//! named by a later one, so following the names from what is in memory finds
+//! all of them.
 
 use std::{
     cmp::Reverse,
@@ -41,10 +44,10 @@ use std::{
 };
 
 use myko_entry::{
-    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, Root, Seen, Sequence,
-    Subject, TypeName,
+    ChainId, Change, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, Root, Seen,
+    Sequence, Subject, TypeName,
 };
-use myko_journal::{Record, Shelf};
+use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
     level::{At, Rewrite},
@@ -174,6 +177,8 @@ struct SubjectState {
     /// The removals that no change replaces in every field at every level.
     standing: BTreeSet<EntryId>,
     named: BTreeMap<EntryId, BTreeSet<Naming>>,
+    /// Whether some entry of the subject may have been left on the disk.
+    folded: bool,
 }
 
 impl SubjectState {
@@ -331,6 +336,8 @@ impl SubjectState {
 
 /// What one accepted entry contributed, so it can be taken back if the
 /// entry leaves the accepted shelf.
+///
+/// `names` leaves out the entries that are on the disk.
 #[derive(Debug, Clone)]
 struct Contribution {
     key: SubjectKey,
@@ -361,44 +368,275 @@ pub struct State {
     /// content and that does not stand. It takes no part in what is shown. A migration
     /// reads it, to tell a source that was set aside from one not held.
     set_aside: BTreeMap<EntryId, u32>,
+    /// The entries on the disk that name one in memory, with how many times.
+    /// The index keeps those namings and nothing else of them.
+    witnesses: BTreeMap<EntryId, usize>,
+    /// What migrations named. A migration asks at which major it was written.
+    sources: BTreeSet<EntryId>,
+    /// The entries whose mark changed since the last call of
+    /// [`State::marks`].
+    touched: BTreeSet<EntryId>,
+}
+
+/// What the index holds of an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Whole,
+    /// Its names of entries that are held whole.
+    Witness,
+}
+
+/// An entry that arrived or changed shelf.
+pub struct Moving {
+    pub root: Root,
+    pub record: Record,
+    pub standing: Standing,
+    /// Whether it may have been in the state.
+    pub was_accepted: bool,
+}
+
+/// What the state asks of the answer the rules give.
+pub trait Judges {
+    fn root_of(&self, chain: &ChainId) -> Option<Root>;
+
+    /// Whether `record` lies on the accepted shelf, whatever shelf it
+    /// carries.
+    fn accepts(&self, record: &Record) -> bool;
+}
+
+/// Where the state reads what it left on the disk.
+pub struct Past<'a, J> {
+    journal: &'a J,
+    judges: &'a dyn Judges,
+    /// The entries that are not in the state yet, or not out of it.
+    moving: BTreeSet<EntryId>,
+}
+
+/// A change as the state reads it.
+struct Stated {
+    key: SubjectKey,
+    change: Box<Change>,
+    migrated: bool,
+    at: (ChainId, Sequence),
+}
+
+impl Stated {
+    fn of(root: Root, record: &Record) -> Option<Self> {
+        let Delivery::Full(entry) = record.delivery() else {
+            return None;
+        };
+        let Ok(Opened::Content(Content::Change(change))) = entry.open() else {
+            return None;
+        };
+        Some(Self {
+            key: SubjectKey::new(root, &change.ty, &change.subject),
+            migrated: change.migration(&root).is_some(),
+            change,
+            at: (record.header().chain(), record.number()),
+        })
+    }
+
+    /// Every entry it names.
+    fn names(&self) -> Vec<EntryId> {
+        match &self.change.edit {
+            Edit::Fields(edits) => edits
+                .edits()
+                .iter()
+                .flat_map(|edit| edit.seen.entries())
+                .copied()
+                .collect(),
+            Edit::Remove(seen) => seen.entries().to_vec(),
+        }
+    }
+
+    /// The heights it states in `field`, or in any when there is none. A
+    /// removal states one for every field.
+    fn heights(&self, field: Option<&str>) -> Vec<Height> {
+        match &self.change.edit {
+            Edit::Fields(edits) => edits
+                .edits()
+                .iter()
+                .filter(|edit| field.is_none_or(|field| &*edit.field == field))
+                .map(|edit| edit.seen.height())
+                .collect(),
+            Edit::Remove(seen) => vec![seen.height()],
+        }
+    }
+}
+
+impl<'a, J: Journal> Past<'a, J> {
+    pub const fn new(journal: &'a J, judges: &'a dyn Judges, moving: BTreeSet<EntryId>) -> Self {
+        Self {
+            journal,
+            judges,
+            moving,
+        }
+    }
+
+    /// The change `id`, with whether it is accepted.
+    fn change(&self, id: &EntryId) -> Result<Option<(Stated, bool)>, JournalError> {
+        let Some(record) = self.journal.entry(id)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .judges
+            .root_of(&record.header().chain())
+            .and_then(|root| Stated::of(root, &record))
+            .map(|stated| (stated, self.judges.accepts(&record))))
+    }
 }
 
 impl State {
-    /// Takes `record` into the state when it is an accepted change with its
-    /// content, and takes it out otherwise. Running it twice changes nothing.
-    pub fn index(&mut self, root: Root, record: &Record, standing: &Standing) {
-        let id = record.header().id();
+    /// Takes each of `moving` into the state when it is an accepted change
+    /// with its content, and takes it out otherwise. Then it leaves on the
+    /// disk what nothing in memory needs.
+    ///
+    /// The journal and the engine hold every one of them already.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read. The state is of no use
+    /// then.
+    pub fn index<J: Journal>(
+        &mut self,
+        moving: &[Moving],
+        journal: &J,
+        judges: &dyn Judges,
+    ) -> Result<(), JournalError> {
+        let ids = moving.iter().map(|one| one.record.header().id()).collect();
+        let past = Past::new(journal, judges, ids);
+        let mut queue = Vec::new();
+        for one in moving {
+            self.index_one(one, &past, &mut queue)?;
+        }
+        self.fold(queue);
+        Ok(())
+    }
+
+    fn index_one<J: Journal>(
+        &mut self,
+        one: &Moving,
+        past: &Past<'_, J>,
+        queue: &mut Vec<EntryId>,
+    ) -> Result<(), JournalError> {
+        let id = one.record.header().id();
+        let stated = Stated::of(one.root, &one.record);
+        if one.was_accepted
+            && let Some(stated) = &stated
+        {
+            self.read_back(&stated.key, past, queue)?;
+        }
         self.forget(&id);
         // NOTE(ts): a refused change is held as its header would be, so it
         // is no source that was set aside.
-        if !standing.is_permitted() {
-            return;
-        }
-        let Delivery::Full(entry) = record.delivery() else {
-            return;
+        let Some(stated) = stated.filter(|_| one.standing.is_permitted()) else {
+            return Ok(());
         };
-        let Ok(Opened::Content(Content::Change(change))) = entry.open() else {
-            return;
-        };
-        let major = change.ty.major;
-        if standing.shelf() == Shelf::Held {
-            self.set_aside.insert(id, major);
-            return;
+        if one.standing.shelf() == Shelf::Held {
+            self.set_aside.insert(id, stated.change.ty.major);
+            return Ok(());
         }
-        let key = SubjectKey::new(root, &change.ty, &change.subject);
-        let migrated = change.migration(&root).is_some();
-        let state = self.subjects.entry(key.clone()).or_default();
+        let mut on_disk = BTreeSet::new();
+        for named in stated.names() {
+            if self.by_entry.contains_key(&named) || past.moving.contains(&named) {
+                continue;
+            }
+            // NOTE(ts): a migration asks at which major what it names was
+            // written, whatever subject that is in.
+            if stated.migrated {
+                if let Some((source, true)) = past.change(&named)? {
+                    self.read_back(&source.key, past, queue)?;
+                }
+            } else if self
+                .subjects
+                .get(&stated.key)
+                .is_some_and(|state| state.folded)
+                && let Some((source, true)) = past.change(&named)?
+                && source.key == stated.key
+            {
+                on_disk.insert(named);
+            }
+        }
+        self.insert(id, &stated, &on_disk);
+        queue.push(id);
+        queue.extend(stated.names());
+        let named = self
+            .subjects
+            .get(&stated.key)
+            .and_then(|state| state.named.get(&id));
+        queue.extend(named.into_iter().flatten().map(|(_, by, _, _)| *by));
+        Ok(())
+    }
+
+    /// Reads every entry of a subject back into memory, when some may be on
+    /// the disk.
+    fn read_back<J: Journal>(
+        &mut self,
+        key: &SubjectKey,
+        past: &Past<'_, J>,
+        queue: &mut Vec<EntryId>,
+    ) -> Result<(), JournalError> {
+        if !self.subjects.get(key).is_some_and(|state| state.folded) {
+            return Ok(());
+        }
+        let Some(state) = self.subjects.remove(key) else {
+            return Ok(());
+        };
+        let mut found: BTreeSet<EntryId> = state
+            .fields
+            .values()
+            .flat_map(|held| held.writes.keys())
+            .chain(state.removals.keys())
+            .copied()
+            .collect();
+        for (_, by, _, _) in state.named.values().flatten() {
+            found.insert(*by);
+        }
+        for id in &found {
+            self.touched.insert(*id);
+            self.by_entry.remove(id);
+            self.witnesses.remove(id);
+        }
+        let mut left: Vec<EntryId> = found.iter().copied().collect();
+        while let Some(id) = left.pop() {
+            let Some((stated, accepted)) = past.change(&id)? else {
+                continue;
+            };
+            if stated.key != *key {
+                continue;
+            }
+            left.extend(
+                stated
+                    .names()
+                    .into_iter()
+                    .filter(|name| found.insert(*name)),
+            );
+            if accepted {
+                self.insert(id, &stated, &BTreeSet::new());
+                queue.push(id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes an accepted change in. `on_disk` are the entries it names that
+    /// are replaced at every level already, so one more name changes nothing.
+    fn insert(&mut self, id: EntryId, stated: &Stated, on_disk: &BTreeSet<EntryId>) {
+        self.touched.insert(id);
+        let major = stated.change.ty.major;
+        let migrated = stated.migrated;
+        let state = self.subjects.entry(stated.key.clone()).or_default();
         let mut contribution = Contribution {
-            key,
+            key: stated.key.clone(),
             fields: Vec::new(),
             removal: false,
             names: Vec::new(),
             major,
             migrated,
-            at: (record.header().chain(), record.number()),
+            at: stated.at,
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
-            for named in seen.entries() {
+            for named in seen.entries().iter().filter(|id| !on_disk.contains(id)) {
                 state
                     .named
                     .entry(*named)
@@ -407,7 +645,7 @@ impl State {
                 contribution.names.push((*named, scope.clone()));
             }
         };
-        match &change.edit {
+        match &stated.change.edit {
             Edit::Fields(edits) => {
                 for edit in edits.edits() {
                     let field: Box<str> = (*edit.field).into();
@@ -439,6 +677,10 @@ impl State {
                 contribution.removal = true;
             }
         }
+        if migrated {
+            self.sources
+                .extend(contribution.names.iter().map(|(named, _)| *named));
+        }
         for (named, scope) in &contribution.names {
             state.settle(
                 named,
@@ -450,11 +692,196 @@ impl State {
         self.by_entry.insert(id, contribution);
     }
 
+    /// Whether nothing in memory needs `id`: it is replaced everywhere at
+    /// every level where it takes part, every name it made is of an entry the
+    /// node holds, and no migration made it or named it.
+    fn is_spent(&self, id: &EntryId) -> bool {
+        let Some(by) = self.by_entry.get(id) else {
+            return false;
+        };
+        let Some(state) = self.subjects.get(&by.key) else {
+            return false;
+        };
+        let replaced = |write: Option<&Write>, field| {
+            write.is_some_and(|write| state.settled(id, write, field))
+        };
+        !by.migrated
+            && !self.sources.contains(id)
+            && (!by.removal || replaced(state.removals.get(id), None))
+            // The last write of a field stays, so the field stays listed.
+            && by.fields.iter().all(|field| {
+                state.fields.get(field).is_some_and(|held| {
+                    held.writes.len() > 1 && replaced(held.writes.get(id), Some(field))
+                })
+            })
+            && by.names.iter().all(|(named, _)| {
+                self.by_entry
+                    .get(named)
+                    .is_some_and(|named| named.key == by.key)
+            })
+    }
+
+    /// Leaves on the disk every entry of `queue` that nothing in memory needs,
+    /// and those that this frees in turn.
+    fn fold(&mut self, mut queue: Vec<EntryId>) {
+        while let Some(id) = queue.pop() {
+            if !self.is_spent(&id) {
+                continue;
+            }
+            let Some(by) = self.by_entry.remove(&id) else {
+                continue;
+            };
+            let Some(state) = self.subjects.get_mut(&by.key) else {
+                continue;
+            };
+            self.touched.insert(id);
+            state.folded = true;
+            for field in &by.fields {
+                if let Some(held) = state.fields.get_mut(field) {
+                    held.writes.remove(&id);
+                    held.standing.remove(&id);
+                }
+            }
+            state.removals.remove(&id);
+            state.standing.remove(&id);
+            if !by.names.is_empty() {
+                self.witnesses.insert(id, by.names.len());
+            }
+            for (_, namer, _, _) in state.named.remove(&id).into_iter().flatten() {
+                if let Some(namer_by) = self.by_entry.get_mut(&namer) {
+                    namer_by.names.retain(|(named, _)| *named != id);
+                    queue.push(namer);
+                } else if let Some(left) = self.witnesses.get_mut(&namer) {
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        self.witnesses.remove(&namer);
+                        self.touched.insert(namer);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Notes a change that is held and does not stand, when an index is
+    /// restored.
+    pub fn put_aside(&mut self, root: Root, record: &Record, standing: &Standing) {
+        if standing.is_permitted()
+            && standing.shelf() == Shelf::Held
+            && let Some(stated) = Stated::of(root, record)
+        {
+            self.set_aside
+                .insert(record.header().id(), stated.change.ty.major);
+        }
+    }
+
+    /// What the index holds of each entry where that changed since the last
+    /// call.
+    pub fn marks(&mut self) -> Vec<(EntryId, Option<Mark>)> {
+        std::mem::take(&mut self.touched)
+            .into_iter()
+            .map(|id| {
+                let mark = if self.by_entry.contains_key(&id) {
+                    Some(Mark::Whole)
+                } else {
+                    self.witnesses.contains_key(&id).then_some(Mark::Witness)
+                };
+                (id, mark)
+            })
+            .collect()
+    }
+
+    /// What the index holds, whole, for a journal that holds no marks.
+    pub fn all_marks(&mut self) -> Vec<(EntryId, Option<Mark>)> {
+        self.touched = self
+            .by_entry
+            .keys()
+            .chain(self.witnesses.keys())
+            .copied()
+            .collect();
+        self.marks()
+    }
+
+    /// Notes that everything restored so far is what the journal's marks say.
+    pub fn restored(&mut self) {
+        self.touched.clear();
+    }
+
+    /// Takes one entry of a stored index back in. `held` are the entries that
+    /// were held whole, and `past` leaves out those that moved since.
+    pub fn restore<J: Journal>(
+        &mut self,
+        root: Root,
+        record: &Record,
+        mark: Mark,
+        held: &BTreeMap<EntryId, Mark>,
+        past: &Past<'_, J>,
+    ) -> Result<(), JournalError> {
+        let id = record.header().id();
+        let Some(stated) = Stated::of(root, record) else {
+            return Err(JournalError(format!(
+                "its notes name {id} as a change, and it is none"
+            )));
+        };
+        let is_whole = |id: &EntryId| held.get(id) == Some(&Mark::Whole);
+        let mut on_disk = BTreeSet::new();
+        let mut folded = mark == Mark::Witness;
+        for named in stated.names() {
+            if !is_whole(&named)
+                && let Some((source, accepted)) = past.change(&named)?
+                && source.key == stated.key
+            {
+                folded = true;
+                if accepted && !past.moving.contains(&named) {
+                    on_disk.insert(named);
+                }
+            }
+        }
+        if mark == Mark::Whole {
+            self.insert(id, &stated, &on_disk);
+        } else {
+            self.witness(id, &stated, is_whole);
+        }
+        if let Some(state) = self.subjects.get_mut(&stated.key) {
+            state.folded |= folded;
+        }
+        Ok(())
+    }
+
+    /// Takes in the names an entry on the disk made of entries in memory.
+    fn witness(&mut self, id: EntryId, stated: &Stated, is_whole: impl Fn(&EntryId) -> bool) {
+        let state = self.subjects.entry(stated.key.clone()).or_default();
+        let (major, migrated) = (stated.change.ty.major, stated.migrated);
+        let mut names = Vec::new();
+        match &stated.change.edit {
+            Edit::Fields(edits) => {
+                for edit in edits.edits() {
+                    let scope = Scope::Field((*edit.field).into());
+                    names.extend(edit.seen.entries().iter().map(|id| (*id, scope.clone())));
+                }
+            }
+            Edit::Remove(seen) => {
+                names.extend(seen.entries().iter().map(|id| (*id, Scope::Subject)));
+            }
+        }
+        names.retain(|(named, _)| is_whole(named));
+        self.witnesses.insert(id, names.len());
+        for (named, scope) in names {
+            state
+                .named
+                .entry(named)
+                .or_default()
+                .insert((scope.clone(), id, major, migrated));
+            let fields = wrote(&self.by_entry, &named, &stated.key);
+            state.settle(&named, &scope, fields);
+        }
+    }
+
     fn forget(&mut self, id: &EntryId) {
         self.set_aside.remove(id);
         let Some(contribution) = self.by_entry.remove(id) else {
             return;
         };
+        self.touched.insert(*id);
         let Some(state) = self.subjects.get_mut(&contribution.key) else {
             return;
         };
@@ -491,26 +918,38 @@ impl State {
     /// none: one more than the greatest height among the entries it names.
     /// Deletes and removals count. A named entry this node does not hold in
     /// full, or that did not touch the field, has no height here.
-    pub fn height_above(
+    pub fn height_above<J: Journal>(
         &self,
         root: Root,
         ty: &TypeName,
         subject: &Subject,
         field: Option<&str>,
         named: &Seen,
-    ) -> Height {
-        let Some(state) = self.subjects.get(&SubjectKey::new(root, ty, subject)) else {
-            return Height::FIRST;
+        past: &Past<'_, J>,
+    ) -> Result<Height, JournalError> {
+        let key = SubjectKey::new(root, ty, subject);
+        let Some(state) = self.subjects.get(&key) else {
+            return Ok(Height::FIRST);
         };
-        Height::above(named.entries().iter().flat_map(|id| {
-            state
-                .fields
-                .iter()
-                .filter(move |(name, _)| field.is_none_or(|field| &***name == field))
-                .map(|(_, held)| &held.writes)
-                .chain([&state.removals])
-                .filter_map(move |writes| writes.get(id).map(|write| write.height))
-        }))
+        let mut heights = Vec::new();
+        for id in named.entries() {
+            if self.by_entry.contains_key(id) || !state.folded {
+                heights.extend(
+                    state
+                        .fields
+                        .iter()
+                        .filter(|(name, _)| field.is_none_or(|field| &***name == field))
+                        .map(|(_, held)| &held.writes)
+                        .chain([&state.removals])
+                        .filter_map(|writes| writes.get(id).map(|write| write.height)),
+                );
+            } else if let Some((stated, true)) = past.change(id)?
+                && stated.key == key
+            {
+                heights.extend(stated.heights(field));
+            }
+        }
+        Ok(Height::above(heights))
     }
 
     /// The current entries of one field at `at`, in a collision's order.
@@ -823,6 +1262,8 @@ mod tests {
         Unsigned, Unverified, WallTime,
     };
 
+    use myko_journal::MemoryJournal;
+
     use super::*;
     use crate::verdict::Verdict;
 
@@ -931,6 +1372,280 @@ mod tests {
         ]
     }
 
+    /// The entries that are accepted now.
+    struct Accepted(Root, BTreeSet<EntryId>);
+
+    impl Judges for Accepted {
+        fn root_of(&self, _: &ChainId) -> Option<Root> {
+            Some(self.0)
+        }
+
+        fn accepts(&self, record: &Record) -> bool {
+            self.1.contains(&record.header().id())
+        }
+    }
+
+    /// Every answer the state gives of both subjects at every level.
+    fn answers<J: Journal>(
+        state: &State,
+        root: Root,
+        entries: &[Record],
+        past: &Past<'_, J>,
+    ) -> Outcome<Vec<String>> {
+        let mut answers = vec![format!(
+            "{:?} {:?}",
+            state.subjects(root).collect::<Vec<_>>(),
+            state.migrations(root)
+        )];
+        for major in 1..=3 {
+            answers.push(format!(
+                "{:?}",
+                state.of_migration(root, "state-check", major)
+            ));
+        }
+        let ty = TypeName::new("state-check", "Note", 1);
+        for subject in ["one", "other"] {
+            let subject = Subject::Entity(subject.into());
+            answers.push(format!(
+                "{:?}",
+                state.fields_of(root, &ty, &subject).collect::<Vec<_>>()
+            ));
+            for one in entries.iter().step_by(7) {
+                let seen = Seen::new(vec![one.header().id()]);
+                for field in [None, Some("a"), Some("b"), Some("c")] {
+                    let height = state.height_above(root, &ty, &subject, field, &seen, past)?;
+                    answers.push(format!("{height:?}"));
+                }
+            }
+            for (level, published) in &levels() {
+                let at = At {
+                    level: *level,
+                    published,
+                };
+                answers.push(format!(
+                    "{:?} {:?}",
+                    state.fields(root, &ty, &subject, at).collect::<Vec<_>>(),
+                    state.seen_by_removal(root, &ty, &subject, at)
+                ));
+                for field in FIELDS {
+                    answers.push(format!(
+                        "{:?}",
+                        state.current(root, &ty, &subject, field, at)
+                    ));
+                }
+                for to in 1..=3 {
+                    answers.push(format!(
+                        "{:?}",
+                        state.unmigrated(root, "state-check", at, to)
+                    ));
+                }
+            }
+        }
+        Ok(answers)
+    }
+
+    fn setting(name: &str, default: u64) -> u64 {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// One random history of one state that leaves entries on the disk, next
+    /// to one that keeps all of them. Now and then the first is made again
+    /// from its marks, some of them with the last batch not taken in yet.
+    /// Returns how often an entry lay on the disk, and how often a subject
+    /// was read back.
+    fn compare(seed: u64) -> Outcome<(usize, usize)> {
+        let owner = PrincipalId::parse(&format!("principal-blake3:{}", "0".repeat(64)))?;
+        let root = Root::Principal(owner);
+        let mut draws = Draws(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        // A third of the histories have migrations, and a third one major.
+        let majors = draws.below(3)?.saturating_add(1);
+        let migrates = draws.below(3)? == 0;
+        // Real writers name what they see as current.
+        let follows = draws.below(4)? > 0;
+        let mut entries: Vec<Record> = Vec::new();
+        let mut written = State::default();
+        for number in 0..30_u8 {
+            let mut salt = [0; 32];
+            salt[0] = number;
+            salt[1..9].copy_from_slice(&seed.to_be_bytes());
+            let unheld = EntryId::parse(&format!("entry-blake3:{}", "0".repeat(64)))?;
+            let subject = if draws.below(8)? == 0 { "other" } else { "one" };
+            let major = u32::try_from(draws.below(majors)?)?.saturating_add(1);
+            let published = BTreeSet::from([major]);
+            let at = At {
+                level: major,
+                published: &published,
+            };
+            let ty = TypeName::new("state-check", "Note", major);
+            let named = Subject::Entity(subject.into());
+            let edit = if draws.below(8)? == 0 {
+                Edit::Remove(if follows {
+                    written.seen_by_removal(root, &ty, &named, at)
+                } else {
+                    draws.seen(&entries, unheld)?
+                })
+            } else {
+                let mut edits = Vec::new();
+                for field in FIELDS {
+                    if draws.below(2)? == 0 {
+                        edits.push(FieldEdit {
+                            field: field.into(),
+                            value: (draws.below(4)? > 0).then(|| Payload::new(vec![number])),
+                            seen: if follows && draws.below(10)? > 0 {
+                                let current = written.current(root, &ty, &named, field, at);
+                                let current = current.into_iter().flatten();
+                                Seen::new(current.map(|one| one.entry).collect())
+                                    .at(Height::above([Height::FIRST]))
+                            } else {
+                                draws.seen(&entries, unheld)?
+                            },
+                        });
+                    }
+                }
+                FieldEdits::new(edits).map_or_else(|| Edit::Remove(Seen::default()), Edit::Fields)
+            };
+            let migrated = migrates && draws.below(4)? == 0;
+            let made = record(root, subject, edit, salt, major, migrated)?;
+            if let Some(stated) = Stated::of(root, &made) {
+                written.insert(made.header().id(), &stated, &BTreeSet::new());
+            }
+            entries.push(made);
+        }
+        let mut journal = MemoryJournal::new();
+        let mut judges = Accepted(root, BTreeSet::new());
+        let mut state = State::default();
+        let mut whole = State::default();
+        let mut marks: BTreeMap<EntryId, Mark> = BTreeMap::new();
+        let (mut on_disk, mut read_back) = (0_usize, 0_usize);
+        let mut shelves: BTreeMap<EntryId, Shelf> = BTreeMap::new();
+        for step in 0..70 {
+            let mut batch: BTreeMap<EntryId, (Record, bool)> = BTreeMap::new();
+            for _ in 0..=draws.below(3)? {
+                // Mostly in the order they were written, then any of them.
+                let index = if step < 40 && draws.below(4)? > 0 {
+                    shelves.len().min(entries.len().saturating_sub(1))
+                } else {
+                    draws.below(entries.len())?
+                };
+                let mut moved = entries.get(index).ok_or("no entry")?.clone();
+                let id = moved.header().id();
+                if draws.below(5)? == 0 {
+                    moved.shelf = Shelf::Held;
+                }
+                // A node hands over only what changed shelf.
+                if batch.contains_key(&id) || shelves.get(&id) == Some(&moved.shelf) {
+                    continue;
+                }
+                let was = shelves.insert(id, moved.shelf) == Some(Shelf::Accepted);
+                batch.insert(id, (moved, was));
+            }
+            let moving: Vec<Moving> = batch
+                .into_values()
+                .map(|(record, was_accepted)| Moving {
+                    root,
+                    standing: Standing {
+                        in_chain: true,
+                        verdict: if record.shelf == Shelf::Held {
+                            Verdict::Held
+                        } else {
+                            Verdict::Accepted
+                        },
+                        provisional: false,
+                        lacks: None,
+                    },
+                    record,
+                    was_accepted,
+                })
+                .collect();
+            // The marks of a commit are those of the state before it.
+            for (id, mark) in state.marks() {
+                match mark {
+                    Some(mark) => marks.insert(id, mark),
+                    None => marks.remove(&id),
+                };
+            }
+            for one in &moving {
+                let id = one.record.header().id();
+                if one.record.shelf == Shelf::Accepted {
+                    judges.1.insert(id);
+                } else {
+                    judges.1.remove(&id);
+                }
+            }
+            journal.commit(moving.iter().map(|one| one.record.clone()).collect())?;
+            if draws.below(6)? == 0 {
+                let ids = moving.iter().map(|one| one.record.header().id()).collect();
+                let past = Past::new(&journal, &judges, ids);
+                state = State::default();
+                for (id, mark) in &marks {
+                    let record = journal.entry(id)?.ok_or("a mark of nothing")?;
+                    state.restore(root, &record, *mark, &marks, &past)?;
+                }
+                state.restored();
+                for record in &entries {
+                    let id = record.header().id();
+                    if shelves.get(&id) == Some(&Shelf::Held) {
+                        let held = Standing {
+                            in_chain: true,
+                            verdict: Verdict::Held,
+                            provisional: false,
+                            lacks: None,
+                        };
+                        state.put_aside(root, record, &held);
+                    }
+                }
+            }
+            let folded = |state: &State| state.subjects.values().filter(|one| one.folded).count();
+            let before = folded(&state);
+            {
+                let past = Past::new(&journal, &judges, BTreeSet::new());
+                let mut trial = state.clone();
+                for one in moving.iter().filter(|one| one.was_accepted) {
+                    if let Some(stated) = Stated::of(root, &one.record) {
+                        trial.read_back(&stated.key, &past, &mut Vec::new())?;
+                    }
+                }
+                read_back = read_back.saturating_add(before.saturating_sub(folded(&trial)));
+            }
+            state.index(&moving, &journal, &judges)?;
+            on_disk = on_disk.saturating_add(judges.1.len().saturating_sub(state.by_entry.len()));
+            let past = Past::new(&journal, &judges, BTreeSet::new());
+            for one in &moving {
+                whole.index_one(one, &past, &mut Vec::new())?;
+            }
+            let (folded, kept) = (
+                answers(&state, root, &entries, &past)?,
+                answers(&whole, root, &entries, &past)?,
+            );
+            if let Some((folded, kept)) = folded.iter().zip(&kept).find(|(one, two)| one != two) {
+                return Err(format!(
+                    "seed {seed}, step {step}\n  folded {folded}\n  whole  {kept}"
+                )
+                .into());
+            }
+        }
+        Ok((on_disk, read_back))
+    }
+
+    /// A state that leaves entries on the disk answers as one that keeps all
+    /// of them, whatever arrives late, leaves, comes back or stops the node.
+    #[test]
+    fn what_is_on_the_disk_changes_no_answer() -> Outcome {
+        let (mut on_disk, mut read_back) = (0_usize, 0_usize);
+        let from = setting("MYKO_STATE_FROM", 0);
+        for seed in from..from.saturating_add(setting("MYKO_STATE_HISTORIES", 300)) {
+            let counted = compare(seed)?;
+            on_disk = on_disk.saturating_add(counted.0);
+            read_back = read_back.saturating_add(counted.1);
+        }
+        println!("on the disk {on_disk}, subjects read back {read_back}");
+        assert!(on_disk > 0 && read_back > 0);
+        Ok(())
+    }
+
     /// The standing sets leave out only what is current at no level. Entries
     /// of three majors, some of them migrated, arrive, arrive again and leave
     /// in a random order, and each read agrees with the rule each time.
@@ -968,6 +1683,7 @@ mod tests {
                 entries.push(record(root, subject, edit, salt, major, migrated)?);
             }
             let mut state = State::default();
+            let (journal, judges) = (MemoryJournal::new(), Accepted(root, BTreeSet::new()));
             for _ in 0..80 {
                 let mut moved = entries
                     .get(draws.below(entries.len())?)
@@ -986,7 +1702,17 @@ mod tests {
                     provisional: false,
                     lacks: None,
                 };
-                state.index(root, &moved, &standing);
+                let past = Past::new(&journal, &judges, BTreeSet::new());
+                state.index_one(
+                    &Moving {
+                        root,
+                        record: moved,
+                        standing,
+                        was_accepted: false,
+                    },
+                    &past,
+                    &mut Vec::new(),
+                )?;
                 for held in state.subjects.values() {
                     for (level, published) in &levels {
                         let at = At {
