@@ -262,12 +262,26 @@ fn a_node_whose_right_ended_passes_on_only_what_it_wrote() -> Outcome {
     let ask = entries(w.project, &[Part::All]);
     let given = deliveries(&reply(&mut w, who, a, &ask, ROOM)?)?;
     assert_eq!(contents(&given, &[&first, &own]), 2);
+    let part = entries(w.project, &[one("a")]);
+    let holds_whole = |reply: &[u8]| -> Outcome<bool> {
+        Ok(matches!(Reply::decode(reply)?, Reply::Entries { whole, .. } if whole == [one("a")]))
+    };
+    assert!(holds_whole(&reply(&mut w, who, a, &part, ROOM)?)?);
+    // It never had a right to what an entity contains.
+    let members = Ask::Members {
+        root: w.project,
+        start: at("a"),
+        after: None,
+    };
+    let nothing = Reply::Nothing.encode();
+    assert_eq!(reply(&mut w, who, a, &members, ROOM)?, nothing);
 
     let removal = w.mesh.remove(b, w.project, &grant, &own)?;
     assert_eq!(w.mesh.deliver(who, &removal)?, Verdict::Accepted);
     let given = deliveries(&reply(&mut w, who, a, &ask, ROOM)?)?;
     assert_eq!(contents(&given, &[&first]), 0);
     assert_eq!(contents(&given, &[&own]), 1);
+    assert!(!holds_whole(&reply(&mut w, who, a, &part, ROOM)?)?);
     Ok(())
 }
 
@@ -961,6 +975,38 @@ fn two_nodes_whose_newest_entries_differ_find_where_they_part() -> Outcome {
             assert_eq!(whole(&w, who, entry)?, Some(true));
         }
     }
+    Ok(())
+}
+
+/// Each of the two holds a branch the other does not know the end of, and
+/// the branches share their first entries. Replies hold one entry each, and
+/// the first ones hold nothing new.
+#[test]
+fn a_fork_inside_a_fork_is_copied_in_the_smallest_replies() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let start = w.mesh.snapshot(a)?;
+    let lost = w.mesh.write(a, w.project, "a", "title", b"lost")?;
+    w.mesh.roll_back(a, start)?;
+    let mut all = vec![lost];
+    for number in 0..4_u8 {
+        all.push(w.mesh.write(a, w.project, "a", "body", &[number])?);
+    }
+    want(&mut w, b, &[Part::All])?;
+    walk(&mut w, a, b)?;
+    let shared = w.mesh.snapshot(a)?;
+    let other = w.mesh.write(a, w.project, "b", "title", b"other end")?;
+    w.mesh.deliver(b, &other)?;
+    w.mesh.roll_back(a, shared)?;
+    let end = w.mesh.write(a, w.project, "c", "title", b"this end")?;
+    for who in [a, b] {
+        for entry in &all {
+            w.mesh.deliver(who, entry)?;
+        }
+    }
+    let root = w.project;
+    w.mesh.walk_in(a, b, root, 1)?;
+    assert_eq!(whole(&w, b, &end)?, Some(true));
+    assert_eq!(whole(&w, b, &other)?, Some(true));
     Ok(())
 }
 

@@ -88,6 +88,9 @@ pub struct Walk {
     /// The entries to list for a chain of which the source knew no entry
     /// this node listed: older ones too, and at last none.
     known: BTreeMap<ChainId, Vec<EntryId>>,
+    /// The entries this source gave of a chain where it lacks some that this
+    /// node listed. It knows these, so they are listed too.
+    shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
     /// The starts whose members were asked for in this walk.
     refreshed: BTreeSet<EntityRef>,
     queue: Vec<EntityRef>,

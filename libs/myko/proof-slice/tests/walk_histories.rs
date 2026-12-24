@@ -764,7 +764,11 @@ impl History {
             .into_iter()
             .filter(|id| self.is_live(by, id).unwrap_or(true))
             .collect();
-        let swept = self.w.mesh.node_mut(by)?.sweep(project)?;
+        let swept = match self.w.mesh.node_mut(by)?.sweep(project) {
+            // Its own chain is forked, so nothing it writes stands.
+            Err(WriteError::NotAccepted(_)) => return Ok(()),
+            swept => swept?,
+        };
         if !swept.is_empty() && !self.servers.contains(&by) && by != self.phone {
             return Err(format!("{by:?} swept and is no node of the owner").into());
         }

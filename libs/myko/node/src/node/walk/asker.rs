@@ -262,6 +262,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 Stage::Entries
             },
             known: BTreeMap::new(),
+            shared: BTreeMap::new(),
             refreshed: BTreeSet::new(),
             queue: Vec::new(),
             listing: BTreeSet::new(),
@@ -325,7 +326,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 let mut tips = Vec::new();
                 for chain in self.engine.rooted(&root) {
                     let known = walk.known.get(chain);
-                    let ids = known.map_or_else(|| self.engine.tips(chain), Vec::clone);
+                    let mut ids: BTreeSet<_> = known
+                        .map_or_else(|| self.engine.tips(chain), Vec::clone)
+                        .into_iter()
+                        .collect();
+                    ids.extend(self.newest_shared(walk, chain));
                     tips.extend(ids.into_iter().map(|id| (*chain, id)));
                 }
                 Ask::Entries {
@@ -492,6 +497,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Vec::new());
         };
         let (taken, mut further) = self.take_entries(walk, &entries)?;
+        further |= self.note_shared(walk, &taken);
         let believed = self.engine.lists(&walk.root, &walk.source);
         if believed {
             further |= self.note_upto(&walk.root, &whole, &upto)?;
@@ -856,6 +862,35 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         self.save(root, &BTreeSet::from([part]), notes_of)?;
         self.narrow(*root)
+    }
+
+    /// Notes what a source gave of a chain that is forked or of which it knew
+    /// none of the newest. Answers whether any was not noted before.
+    ///
+    /// A source that lacks the end of one branch gives that branch from the
+    /// fork on, and one reply can hold only entries this node has. The next
+    /// ask lists them, so the source goes on after them.
+    fn note_shared(&self, walk: &mut Walk, taken: &[Taken]) -> bool {
+        let mut further = false;
+        for one in taken {
+            let is_apart =
+                walk.known.contains_key(&one.chain) || self.engine.fork_point(&one.chain).is_some();
+            if is_apart && self.engine.is_linked(&one.entry) {
+                further |= walk.shared.entry(one.chain).or_default().insert(one.entry);
+            }
+        }
+        further
+    }
+
+    /// The shared entries of `chain` that no other shared one comes after.
+    fn newest_shared(&self, walk: &Walk, chain: &ChainId) -> BTreeSet<EntryId> {
+        let mut newest = walk.shared.get(chain).cloned().unwrap_or_default();
+        for id in walk.shared.get(chain).into_iter().flatten() {
+            if let Some(before) = self.engine.kept(id).and_then(|kept| kept.before) {
+                newest.remove(&before);
+            }
+        }
+        newest
     }
 
     /// Entries of `chain` further and further back, for a source that knows
