@@ -589,3 +589,85 @@ pub struct Rewrite {
     pub value: Option<Vec<u8>>,
     pub names: Vec<EntryId>,
 }
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
+mod tests {
+    use std::error::Error;
+
+    use myko_entry::{
+        Durable, FoundPrincipal, FoundThing, Keypair, Member, Millis, NodeList, Opens, Place,
+        Placed, Roles, RootKind, RuleSet, Salt, Signer as _, Signs, Starts, Unsigned, Unverified,
+    };
+
+    use super::*;
+
+    fn founding(kind: RootKind, content: &Content) -> Result<(Root, Durable), Box<dyn Error>> {
+        let key = Keypair::from_seed(&[1; 32]);
+        let place = Place::First {
+            key: key.public(),
+            opens: Opens::Founding(kind),
+        };
+        let entry =
+            Unsigned::new(RuleSet::CURRENT, Starts(1), place, content, Salt([0; 32])).sign(&key);
+        let root = entry.header().founds().ok_or("it founds a root")?;
+        let verified = Unverified::from(Delivery::Full(entry))
+            .verify(&key.public())
+            .map_err(|_| "its own key signed it")?;
+        match verified.placed() {
+            Placed::Durable(durable) => Ok((root, durable)),
+            Placed::Transient(_) => Err("a founding is durable".into()),
+        }
+    }
+
+    /// The checks decide the shelf, and it can change either way. The levels
+    /// follow it, and keep nothing of what they said before.
+    #[test]
+    fn a_level_follows_the_shelf_of_each_entry_it_rests_on() -> Result<(), Box<dyn Error>> {
+        let key = Keypair::from_seed(&[1; 32]).public();
+        let (principal, first) = founding(
+            RootKind::Principal,
+            &Content::FoundPrincipal(FoundPrincipal {
+                nodes: NodeList::new(vec![Member {
+                    node: NodeId::of_first_key(&key),
+                    key,
+                    roles: Roles {
+                        signs: Signs::Votes,
+                        hosts_proof_page: false,
+                    },
+                }])?,
+                recovery: Vec::new(),
+                undo_window: Millis(0),
+            }),
+        )?;
+        let Root::Principal(id) = principal else {
+            return Err("it founds a principal".into());
+        };
+        let (thing, second) = founding(
+            RootKind::Thing,
+            &Content::FoundThing(FoundThing {
+                owner: id,
+                ty: TypeName::new("package", "Type", 4),
+            }),
+        )?;
+        let mut levels = Levels::default();
+        let shelves = [Shelf::Quarantined, Shelf::Held, Shelf::Accepted];
+        for by_owner in shelves.into_iter().chain(shelves.into_iter().rev()) {
+            for by_thing in shelves.into_iter().chain(shelves.into_iter().rev()) {
+                for (root, durable, shelf) in
+                    [(principal, &first, by_owner), (thing, &second, by_thing)]
+                {
+                    let record = Record::new(durable.clone(), shelf);
+                    levels.index(root, &key, &record, |_, _, _, _| true);
+                }
+                let counts = ![by_owner, by_thing].contains(&Shelf::Quarantined);
+                assert_eq!(
+                    levels.of(&thing, "package").map(|at| at.level),
+                    counts.then_some(4),
+                    "{by_owner:?} {by_thing:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+}

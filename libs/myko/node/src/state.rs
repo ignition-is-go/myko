@@ -547,9 +547,10 @@ impl State {
         to: u32,
     ) -> Vec<Rewrite> {
         let sources = state.current(field, at);
-        // NOTE(ts): a value that arrives beside one in the level's shape is for
-        // a person to settle, so it stays as it was written.
-        if to == at.level && sources.iter().any(|source| source.major == to) {
+        // NOTE(ts): only when `to` is the level. A value that arrives beside one
+        // in the level's shape is for a person to settle, so it stays as it was
+        // written.
+        if sources.iter().any(|source| source.major == to) {
             return Vec::new();
         }
         let mut outdated = Vec::new();
@@ -563,13 +564,18 @@ impl State {
                 continue;
             };
             let mut is_current = false;
-            let mut is_known = true;
+            let mut is_known = false;
             for named in by.names_in(field) {
                 if sources.iter().any(|source| source.entry == named) {
                     is_current = true;
                     migrated.insert(named);
                 }
-                is_known &= self.by_entry.contains_key(&named);
+                // The source is at the level or below. Every other name is of
+                // a migrated value above it.
+                is_known |= self
+                    .by_entry
+                    .get(&named)
+                    .is_some_and(|named| named.major <= at.level);
             }
             // NOTE(ts): a value whose source this node holds as a header
             // alone, or not at all, may still be current. It is left alone.
@@ -591,7 +597,7 @@ impl State {
             .map(|source| {
                 let mut names = vec![source.entry];
                 names.extend(&outdated);
-                names.extend(self.superseded(state, field, source.entry, at.level, to));
+                names.extend(self.superseded(state, field, source.entry, to));
                 Rewrite {
                     ty: TypeName {
                         major: source.major,
@@ -605,14 +611,13 @@ impl State {
             .collect()
     }
 
-    /// The values that migrations to majors between `level` and `to` made
-    /// from `source`. The migration to `to` takes their place.
+    /// The values that migrations to majors before `to` made from `source`.
+    /// The migration to `to` takes their place.
     fn superseded(
         &self,
         state: &SubjectState,
         field: &str,
         source: EntryId,
-        level: u32,
         to: u32,
     ) -> Vec<EntryId> {
         state
@@ -622,7 +627,6 @@ impl State {
             .flatten()
             .filter(|(id, write)| {
                 write.migrated
-                    && write.major > level
                     && write.major < to
                     && self
                         .by_entry
