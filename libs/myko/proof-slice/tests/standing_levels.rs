@@ -544,3 +544,44 @@ fn a_migrated_value_goes_when_its_source_is_held() -> Outcome {
     assert_eq!(shows(&w, a)?, Shown::Absent);
     Ok(())
 }
+
+/// A refused change is held, and it is no source that was set aside. What
+/// another node made of it is left alone, as beside its header.
+#[test]
+fn a_migrated_value_of_a_refused_change_is_left_alone() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (root, owner) = (w.project, w.owner);
+    for who in [b, c] {
+        w.mesh.install(who, reader(2))?;
+    }
+    let holder = outsider(&mut w, "holder", reader(2))?;
+    let to_holder = Holder::Node(w.mesh.node(holder)?.id());
+    let granted = grant(&mut w, a, to_holder, Scope::Type(task(1)))?;
+    let mut outside = w
+        .mesh
+        .change(holder, owner, title(at(1), b"theirs", &[])?)?;
+    outside.by = ActsBy::Statement(id(&granted));
+    let refused = w
+        .mesh
+        .forge_content(holder, root, &Content::Change(Box::new(outside)))?;
+    let mut made = w
+        .mesh
+        .change(b, owner, title(at(2), b"MADE", &[&refused])?)?;
+    let Edit::Fields(edits) = &made.edit else {
+        return Err("it sets a field".into());
+    };
+    made.group = MigrationId::of(&root, &note().package, 2).group(edits);
+    let made = w
+        .mesh
+        .forge_content(b, root, &Content::Change(Box::new(made)))?;
+    take(&mut w, c, &[&granted])?;
+    assert_eq!(
+        w.mesh.deliver(c, &refused)?,
+        Verdict::Refused(Refusal::OutsideGrant)
+    );
+    take(&mut w, c, &[&made])?;
+    let migration = w.mesh.node_mut(c)?.migrate(root, &note().package, 2)?;
+    // It names the value that was there, and writes nothing over it.
+    assert_eq!(migration.values, [made]);
+    Ok(())
+}

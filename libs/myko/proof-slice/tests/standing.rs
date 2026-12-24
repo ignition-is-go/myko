@@ -1267,8 +1267,14 @@ fn a_voters_header_keeps_what_rests_on_a_statement_provisional() -> Outcome {
         .mesh
         .write_under(guest, &grant, w.project, &note_of(b"1")?)?;
     let own = w.mesh.write(second, w.project, "note", "title", b"own")?;
+    let harmless = w.mesh.write(granter, w.project, "note", "title", b"2")?;
     let removal = remove(&mut w, granter, &grant, Vec::new())?;
     hand(&mut w, one, &[&grant, &write, &own])?;
+    assert_eq!(stands(&w, one, &write)?, FINAL);
+    // Content that removes nothing gives back what its header took.
+    assert_eq!(w.mesh.deliver_header(one, &harmless)?, Verdict::Withheld);
+    assert_eq!(stands(&w, one, &write)?, FOR_NOW);
+    hand(&mut w, one, &[&harmless])?;
     assert_eq!(stands(&w, one, &write)?, FINAL);
     assert_eq!(w.mesh.deliver_header(one, &removal)?, Verdict::Withheld);
     assert_eq!(stands(&w, one, &write)?, FOR_NOW);
@@ -1335,7 +1341,9 @@ impl Lent {
 fn lent() -> Outcome<Lent> {
     let mut b = base()?;
     let (guest, second) = (b.guest, b.second);
-    let (borrower, founding) = b.w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+    let (borrower, founding) =
+        b.w.mesh
+            .found_principal(guest, &[(guest, EVERY_ROLE), (b.third, EVERY_ROLE)])?;
     b.w.mesh.deliver(second, &founding)?;
     let lending = b.w.mesh.lend(second, borrower)?;
     b.w.mesh.deliver(guest, &lending)?;
@@ -1376,6 +1384,146 @@ fn a_lent_write_ends_the_same_in_any_order_of_one_delivery_each() -> Outcome {
         for entry in three {
             assert_eq!(stands(&l.b.w, one, entry)?, FINAL, "{order:?}");
         }
+    }
+    Ok(())
+}
+
+/// D2. A write waits for the acceptance of the lending it names, though the
+/// acceptance of another already named its signer.
+#[test]
+fn a_write_under_a_second_lending_waits_for_its_own_acceptance() -> Outcome {
+    let mut l = lent()?;
+    let one = l.b.receivers[0];
+    let Root::Principal(borrower) = l.under else {
+        return Err("a principal".into());
+    };
+    let (guest, second) = (l.b.guest, l.b.second);
+    let again = l.b.w.mesh.lend(second, borrower)?;
+    l.b.w.mesh.deliver(guest, &again)?;
+    let accepted = l.b.w.mesh.accept_lending(guest, &again)?;
+    let first = std::mem::replace(&mut l.lending, again.clone());
+    let write = l.write(b"1")?;
+    let w = &mut l.b.w;
+    for entry in [&l.founding, &first, &l.accepted, &again] {
+        w.mesh.deliver(one, entry)?;
+    }
+    assert_eq!(
+        w.mesh.deliver(one, &write)?,
+        Verdict::Refused(Refusal::NoAcceptance)
+    );
+    hand(w, one, &[&accepted])?;
+    assert_eq!(stands(w, one, &write)?, FINAL);
+    Ok(())
+}
+
+/// D1. A header from a voter of the lender may be the end of the lending.
+#[test]
+fn a_lenders_header_keeps_what_rests_on_the_lending_provisional() -> Outcome {
+    let mut l = lent()?;
+    let one = l.b.receivers[0];
+    let write = l.write(b"1")?;
+    for entry in [&l.founding, &l.lending, &l.accepted, &write] {
+        l.b.w.mesh.deliver(one, entry)?;
+    }
+    assert_eq!(stands(&l.b.w, one, &write)?, FINAL);
+    let removal = l.withdraw(Vec::new())?;
+    assert_eq!(l.b.w.mesh.deliver_header(one, &removal)?, Verdict::Withheld);
+    assert_eq!(stands(&l.b.w, one, &write)?, FOR_NOW);
+    hand(&mut l.b.w, one, &[&removal])?;
+    assert_eq!(
+        stands(&l.b.w, one, &write)?,
+        Some(lapsed(Lapse::Removed {
+            statement: l.lending.header().id(),
+            removal: removal.header().id(),
+        }))
+    );
+    Ok(())
+}
+
+/// D2. An acceptance past an uncovered fork of its chain is in force for
+/// nothing, so a lent node acts again once another voter accepts.
+#[test]
+fn an_acceptance_past_a_fork_lets_nobody_act() -> Outcome {
+    let mut l = lent()?;
+    let one = l.b.receivers[0];
+    let guest = l.b.guest;
+    let write = l.write(b"1")?;
+    for entry in [&l.founding, &l.lending, &l.accepted, &write] {
+        l.b.w.mesh.deliver(one, entry)?;
+    }
+    assert_eq!(stands(&l.b.w, one, &write)?, FINAL);
+    let Root::Principal(borrower) = l.under else {
+        return Err("a principal".into());
+    };
+    let twin = l.b.w.mesh.change(guest, borrower, note_of(b"twin")?)?;
+    let twin = l.b.w.mesh.forge_at(
+        guest,
+        Place::Next(Link::after(&head_of(&l.founding)?).ok_or("the chain is full")?),
+        &Content::Change(Box::new(twin)),
+    )?;
+    l.b.w.mesh.deliver(one, &twin)?;
+    assert!(matches!(
+        stands(&l.b.w, one, &l.accepted)?,
+        Some((Verdict::Forked(_), false))
+    ));
+    assert_eq!(
+        stands(&l.b.w, one, &write)?,
+        Some(lapsed(Lapse::SetAside {
+            statement: l.lending.header().id(),
+        }))
+    );
+    let third = l.b.third;
+    for entry in [&l.founding, &l.lending] {
+        l.b.w.mesh.deliver(third, entry)?;
+    }
+    let again = l.b.w.mesh.accept_lending(third, &l.lending)?;
+    hand(&mut l.b.w, one, &[&again])?;
+    assert_eq!(stands(&l.b.w, one, &write)?, FINAL);
+    Ok(())
+}
+
+/// D3. An accepted lending names the lender's voters, who may withdraw it.
+/// A member with no vote has nothing to say there.
+#[test]
+fn an_accepted_lending_names_no_member_without_a_vote() -> Outcome {
+    let Base {
+        mut w,
+        guest,
+        receivers: [one, _],
+        ..
+    } = base()?;
+    let [lender, voter, member] = [
+        w.mesh.start("lender")?,
+        w.mesh.start("voter")?,
+        w.mesh.start("member")?,
+    ];
+    let no_vote = Roles {
+        signs: Signs::Receipts,
+        hosts_proof_page: false,
+    };
+    let (_, lending_owner) = w.mesh.found_principal(
+        lender,
+        &[(lender, EVERY_ROLE), (voter, EVERY_ROLE), (member, no_vote)],
+    )?;
+    let (borrower, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+    let root = Root::Principal(borrower);
+    w.mesh.deliver(lender, &founding)?;
+    let lending = w.mesh.lend(lender, borrower)?;
+    w.mesh.deliver(guest, &lending_owner)?;
+    w.mesh.deliver(guest, &lending)?;
+    let accepted = w.mesh.accept_lending(guest, &lending)?;
+    for entry in [&lending_owner, &founding, &lending, &accepted] {
+        w.mesh.deliver(one, entry)?;
+    }
+    for (by, expected) in [
+        (voter, Verdict::Withheld),
+        (
+            member,
+            Verdict::Pending(Awaiting::Naming(w.mesh.node(member)?.id())),
+        ),
+    ] {
+        let entry = w.mesh.forge(by, borrower, root, note_of(b"1")?)?;
+        assert_eq!(w.mesh.deliver_header(one, &entry)?, expected);
     }
     Ok(())
 }
@@ -1588,9 +1736,15 @@ fn a_link_into_another_chain_is_broken() -> Outcome {
         receivers: [one, other],
         ..
     } = base()?;
-    let own = w.mesh.write(second, w.project, "note", "title", b"own")?;
     let theirs = w.mesh.write(granter, w.project, "note", "title", b"1")?;
-    let mut before = head_of(&own)?;
+    let place = head_of(&theirs)?.number;
+    let mut line = vec![w.mesh.write(second, w.project, "note", "title", b"own")?];
+    while head_of(line.last().ok_or("an entry")?)?.number < place {
+        line.push(w.mesh.write(second, w.project, "note", "title", b"own")?);
+    }
+    let own: Vec<&Entry> = line.iter().collect();
+    let mut before = head_of(line.last().ok_or("an entry")?)?;
+    assert_eq!(before.number, place);
     before.entry = theirs.header().id();
     let change = w.mesh.change(second, w.owner, note_of(b"2")?)?;
     let crossed = w.mesh.forge_at(
@@ -1599,10 +1753,11 @@ fn a_link_into_another_chain_is_broken() -> Outcome {
         &Content::Change(Box::new(change)),
     )?;
     let broken = Verdict::Refused(Refusal::BrokenLink);
-    hand(&mut w, one, &[&own, &theirs])?;
+    hand(&mut w, one, &own)?;
+    hand(&mut w, one, &[&theirs])?;
     assert_eq!(w.mesh.deliver(one, &crossed)?, broken);
     // Whichever comes first.
-    hand(&mut w, other, &[&own])?;
+    hand(&mut w, other, &own)?;
     assert!(matches!(
         w.mesh.deliver(other, &crossed)?,
         Verdict::Pending(_)

@@ -2,9 +2,8 @@
 //! that rests on one. Each test fails when its rule is broken. The README
 //! lists them with the rule each one holds.
 //!
-//! A refused entry is not kept, and an entry signed without its node's own
-//! checks is placed after what that node holds. So where one node signs
-//! several entries here, the refused ones are delivered first.
+//! A refused entry is held and keeps its place. An entry signed without its
+//! node's own checks is placed after the last one that node signed or holds.
 
 #![allow(clippy::panic_in_result_fn)]
 
