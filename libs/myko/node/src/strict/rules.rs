@@ -1038,7 +1038,7 @@ fn a_proposer_needs_the_statements_of_a_level() -> Outcome {
     assert_eq!(motion, whole);
     assert!(
         obliged
-            .propose(&a, &none, (RecordVersion(1), motion, None), NOW)
+            .propose(&a, &at(4, C), (RecordVersion(1), motion, None), NOW)
             .is_ok()
     );
     // Alone it is held to the same.
