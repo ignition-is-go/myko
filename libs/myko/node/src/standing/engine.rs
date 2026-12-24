@@ -36,7 +36,7 @@ use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Standing, Verdict,
-    View, admit, answer, judge, judge_force, link, owner, under,
+    View, admit, answer, judge, judge_force, link, owner, uncut, under,
 };
 
 /// A question linking and permission ask whose answer can change. An entry
@@ -968,25 +968,32 @@ impl Engine {
         // NOTE(ts): a receipt or a removal that named this entry before it
         // was linked reaches it only now.
         for naming in self.dependents.naming.get(id).into_iter().flatten() {
-            self.mark_reached(naming, dirty);
+            self.mark_reached(naming, &BTreeSet::new(), dirty);
         }
     }
 
     /// Marks what a newly permitted entry can change.
-    fn mark_permitted(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+    fn mark_permitted(&mut self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
         dirty.insert(*id);
-        self.mark_reached(id, dirty);
+        let untouched = self.untouched_by(id);
+        self.mark_reached(id, &untouched, dirty);
     }
 
     /// Marks what may change when an entry counts for the first time, or
-    /// reaches further than it did. A receipt then only adds to what receipts
+    /// reaches further than it did, but for the entries `untouched` by it. A
+    /// receipt then only adds to what receipts
     /// say of an entry's time, so an entry whose time is settled stays out.
     /// It takes something back only when it names a removal, and a later
     /// receipt of its signer is held already.
-    fn mark_reached(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+    fn mark_reached(
+        &self,
+        id: &EntryId,
+        untouched: &BTreeSet<EntryId>,
+        dirty: &mut BTreeSet<EntryId>,
+    ) {
         let Some(receipt) = self.facts.kept.get(id).and_then(Kept::receipt) else {
             for dependent in self.resting_on(id) {
-                if !self.is_cut_before(&dependent, id) {
+                if !untouched.contains(&dependent) {
                     self.mark(dependent, dirty);
                 }
             }
@@ -1031,25 +1038,54 @@ impl Engine {
         }
     }
 
-    /// Whether the removal `id` leaves the answer about `cut` as it is: a
-    /// removal of the same statement with a lower id cuts it already, and that
-    /// one is the reason that is given. So many removals of one statement cost
-    /// little more than one.
-    fn is_cut_before(&self, cut: &EntryId, id: &EntryId) -> bool {
-        let (Some(judged), Some(kept)) = (self.judged.get(cut), self.facts.kept.get(cut)) else {
-            return false;
+    /// The entries that rest on what the new removal `id` withdraws and whose
+    /// answer it leaves as it is. So many removals of one statement cost each
+    /// entry one look at each, and no look at the earlier ones again.
+    fn untouched_by(&mut self, id: &EntryId) -> BTreeSet<EntryId> {
+        let mut untouched = BTreeSet::new();
+        for resting in self.resting_on(id) {
+            let Some(reads) = self.reads_beside(&resting, id) else {
+                continue;
+            };
+            untouched.insert(resting);
+            for (signer, removal, number) in &reads.knew {
+                self.dependents
+                    .knew
+                    .entry((*signer, *removal))
+                    .or_default()
+                    .insert((*number, resting));
+            }
+            if let Some(judged) = self.judged.get_mut(&resting) {
+                judged.reads.join(reads);
+            }
+        }
+        untouched
+    }
+
+    /// What the judgment of `resting` reads more once the removal `id` is
+    /// held. `None` when its answer has to be made again.
+    fn reads_beside(&mut self, resting: &EntryId, id: &EntryId) -> Option<Reads> {
+        let (judged, kept) = (self.judged.get(resting)?, self.facts.kept.get(resting)?);
+        let removing = self.facts.kept.get(id)?;
+        let Some(Statement::Removal(new)) = removing.statement() else {
+            return None;
         };
-        let Verdict::NotInForce(Lapse::Removed { statement, removal }) = &judged.standing.verdict
-        else {
-            return false;
+        let mut reads = Reads::default();
+        let same = match &judged.standing.verdict {
+            // A removal of the same statement with a lower id cuts it, and
+            // that one is the reason that is given.
+            Verdict::NotInForce(Lapse::Removed { statement, removal }) => {
+                removal < id
+                    && new.removes == Removed::Statement(*statement)
+                    && (judged.rests == Rests::NOBODY || new.last_in(&kept.chain).is_none())
+            }
+            Verdict::Accepted => {
+                self.judgments = self.judgments.saturating_add(1);
+                uncut(&self.facts, kept, &[(removing, new)], &mut reads).is_final()
+            }
+            _ => false,
         };
-        let Some(Statement::Removal(new)) = self.facts.kept.get(id).and_then(Kept::statement)
-        else {
-            return false;
-        };
-        removal < id
-            && new.removes == Removed::Statement(*statement)
-            && (judged.rests == Rests::NOBODY || new.last_in(&kept.chain).is_none())
+        same.then_some(reads)
     }
 
     fn past_fork(&self, chain: &ChainId) -> Vec<EntryId> {

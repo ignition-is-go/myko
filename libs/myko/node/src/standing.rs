@@ -765,6 +765,13 @@ impl Reads {
     fn dated(&mut self, dating: Dating) {
         self.dating = self.dating.max(dating);
     }
+
+    /// Adds what another part of the same judgment read.
+    pub(crate) fn join(&mut self, other: Self) {
+        self.dated(other.dating);
+        self.wakes.extend(other.wakes);
+        self.knew.extend(other.knew);
+    }
 }
 
 /// How one kept entry stands, with what its judgment read.
@@ -977,6 +984,11 @@ impl Force {
             provisional: false,
             rests,
         }
+    }
+
+    /// Whether it did, and nothing changes that.
+    pub fn is_final(&self) -> bool {
+        self.lapse.is_none() && !self.provisional && self.rests == Rests::NOBODY
     }
 
     /// Whether it is a lapse that no arrival undoes.
@@ -1282,7 +1294,7 @@ fn removals<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Remova
 /// Each removal decides alone, and two leave what both leave. One that names
 /// the last entry of this chain cuts everything past it, whatever a receipt
 /// covers. One that names none leaves the work that was finished.
-fn uncut<V: View>(
+pub fn uncut<V: View>(
     view: &V,
     kept: &Kept,
     removals: &[(&Kept, &Removal)],

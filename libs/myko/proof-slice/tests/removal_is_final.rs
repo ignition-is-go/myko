@@ -237,8 +237,8 @@ fn a_fork_anywhere_in_the_voters_chain_brings_back_nothing() -> Outcome {
 }
 
 /// A majority covers the branch without the removal, or the one with it. The
-/// first word of a voter counts, so a voter that turns to the other branch
-/// changes neither the branch that stands nor the write.
+/// first word of a voter counts, so a voter that turns to the other branch, or
+/// back to an older head, changes neither the branch that stands nor the write.
 #[test]
 fn receipts_on_either_branch_bring_back_nothing() -> Outcome {
     // The fork is at the removal, and then before it.
@@ -254,7 +254,9 @@ fn receipts_on_either_branch_bring_back_nothing() -> Outcome {
         }
         let [one, _, other] = s.voters;
         let mut words = Vec::new();
-        for named in [&branch, &other_branch] {
+        // Last, the voters go back to a head below the fork.
+        let [below, ..] = &s.line;
+        for named in [&branch, &other_branch, below] {
             let mut covers = Vec::new();
             for by in [one, other] {
                 let receipt = receipt_of(&s.w, by, s.w.owner, &[named])?;

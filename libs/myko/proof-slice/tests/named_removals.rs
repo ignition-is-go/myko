@@ -320,6 +320,45 @@ fn a_signer_names_a_removal_that_it_cannot_read_or_place_yet() -> Outcome {
     Ok(())
 }
 
+/// The signer holds a lent write and the lender's removal, and no acceptance.
+/// A grant puts the writer's chain in its receipts all the same. So it names
+/// what the lender signed, whom nothing else it holds names.
+#[test]
+fn a_signer_names_the_removal_of_a_lending_whose_acceptance_it_lacks() -> Outcome {
+    for as_header in [true, false] {
+        let mut s = Allowed::by_a_lending()?;
+        let signer = s.signer;
+        let [founding, lending, _] = s.base.as_slice() else {
+            return Err("a founding, a lending and an acceptance".into());
+        };
+        let known = [founding.clone(), lending.clone()];
+        s.hand(signer, &known)?;
+        let grant = s.w.mesh.grant(signer, s.root, s.writer, "note")?;
+        let removal = after(
+            &s.w,
+            s.remover,
+            &s.statement,
+            &removal_of(&s.statement, &[])?,
+        )?;
+        let write = s.write(b"1")?;
+        s.hand(signer, std::slice::from_ref(&write))?;
+        if as_header {
+            s.w.mesh.deliver_header(signer, &removal)?;
+        } else {
+            s.w.mesh.deliver(signer, &removal)?;
+        }
+        let receipt = s.w.mesh.receipt(signer, s.root)?;
+        let reader = s.reader()?;
+        s.hand(reader, &[write.clone(), removal.clone(), grant, receipt])?;
+        assert_eq!(
+            stands(&s.w, reader, &write)?.verdict,
+            removed(&s.statement, &removal),
+            "as a header: {as_header}"
+        );
+    }
+    Ok(())
+}
+
 /// Any key can sign an entry under any root. What a stranger signs costs the
 /// owner's receipts nothing.
 #[test]
