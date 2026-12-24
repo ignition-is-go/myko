@@ -56,6 +56,10 @@ pub use provenance::{EventRecord, OperationProvenance};
 mod protocol;
 mod relationship_manager;
 pub mod report_cache_stats;
+mod stored_answer;
+pub use stored_answer::{
+    NotStored, Operation, OperationId, StoresOperations, Unstored, WhenStored,
+};
 
 pub use client_registry::{client_registry, init_client_registry, try_client_registry};
 pub use client_session::{

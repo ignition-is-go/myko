@@ -18,14 +18,14 @@ use myko::server::WriteAuthority;
 use myko::{
     WS_MAX_FRAME_SIZE_BYTES, WS_MAX_MESSAGE_SIZE_BYTES,
     client::MykoProtocol,
-    command::{CommandContext, CommandHandlerRegistration},
+    command::{CommandContext, CommandHandlerRegistration, answer},
     entities::client::{Client, ClientId},
     query::WindowedQuerySource,
     report::AnyOutput,
     request::RequestContext,
     server::{
-        ClientSession, CommandValueKey, MykoServerContext, PendingQueryResponse, SubscriptionEpoch,
-        WsWriter, client_registry::try_client_registry,
+        ClientSession, CommandValueKey, MykoServerContext, Operation, PendingQueryResponse,
+        SubscriptionEpoch, WsWriter, client_registry::try_client_registry,
     },
     wire::{
         CancelSubscription, CommandError, CommandResponse, EncodedCommandMessage, MEvent,
@@ -1219,8 +1219,15 @@ impl WsHandler {
         command_client_id: Arc<str>,
         command_started_cleanup: SharedTxTimes,
     ) {
+        // Answered once the last command that made the store crowded is stored.
+        let mut crowded: Option<tokio::sync::oneshot::Receiver<()>> = None;
         while let Some(job) = command_rx.recv().await {
             subscription_builds::applied(job.after.clone()).await;
+            // This connection alone waits. It holds no lane, so nobody else
+            // does.
+            if let Some(stored) = crowded.take() {
+                drop(stored.await);
+            }
             let command_ctx = command_ctx.clone();
             let command_deferred_tx = command_deferred_tx.clone();
             let command_priority_tx = command_priority_tx.clone();
@@ -1234,14 +1241,14 @@ impl WsHandler {
                         &command_ctx,
                         &command_deferred_tx,
                         &command_priority_tx,
-                        command_drop_logger.as_ref(),
+                        &command_drop_logger,
                         command_client_id,
                         job,
-                    );
+                    )
                 })
                 .await;
             match result {
-                Ok(()) => {}
+                Ok(stored) => crowded = stored,
                 Err(e) => {
                     tracing::error!("Command worker panicked: {}", e);
                 }
@@ -2071,7 +2078,13 @@ impl WsHandler {
                                         query_id,
                                         error
                                     );
-                                    return None;
+                                    return Some(Err(MykoMessage::QueryError(
+                                        myko::wire::QueryError::new(
+                                            tx_id.to_string(),
+                                            query_id.to_string(),
+                                            error,
+                                        ),
+                                    )));
                                 }
                             }
                         }
@@ -2102,12 +2115,22 @@ impl WsHandler {
                     },
                 );
             }
-            Err(error) => tracing::error!(
-                "Failed to parse query {}: {} | payload: {}",
-                query_id,
-                error,
-                serde_json::to_string(&wrapped.query).unwrap_or_default()
-            ),
+            Err(error) => {
+                tracing::error!(
+                    "Failed to parse query {}: {} | payload: {}",
+                    query_id,
+                    error,
+                    serde_json::to_string(&wrapped.query).unwrap_or_default()
+                );
+                let refused = MykoMessage::QueryError(myko::wire::QueryError::new(
+                    &*tx_id,
+                    &*query_id,
+                    format!("Failed to parse query: {error}"),
+                ));
+                if let Err(error) = message_context.priority_tx.try_send(refused) {
+                    message_context.drop_logger.on_drop("QueryError", &error);
+                }
+            }
         }
     }
 
@@ -2830,20 +2853,27 @@ impl WsHandler {
         }
     }
 
+    /// Runs one command. Its answer is sent once what it wrote is on the
+    /// disk, without this thread: the lane is free for other commands while
+    /// the disk works or hangs.
+    ///
+    /// Returns what tells when that is, if the store is so far behind that
+    /// this connection should wait for it before its next command.
     fn execute_command_job(
         ctx: &MykoServerContext,
         deferred_tx: &mpsc::Sender<DeferredOutbound>,
         priority_tx: &mpsc::Sender<MykoMessage>,
-        drop_logger: &DropLogger,
+        drop_logger: &Arc<DropLogger>,
         client_id: Arc<str>,
         job: CommandJob,
-    ) {
+    ) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let host_id = ctx.host_id;
         let started = Instant::now();
         let queue_wait_ms = started.duration_since(job.received_at).as_millis();
         let command_id = job.command_id.clone();
 
         let mut handler_found = false;
+        let mut crowded = None;
         for registration in inventory::iter::<CommandHandlerRegistration> {
             if registration.command_id == command_id {
                 handler_found = true;
@@ -2866,7 +2896,7 @@ impl WsHandler {
                                 refused.to_string(),
                             )),
                         );
-                        return;
+                        return None;
                     }
                 };
                 let cmd_ctx = CommandContext::new(cmd_id, req, ctx);
@@ -2881,20 +2911,31 @@ impl WsHandler {
                         })
                         .is_err()
                 {
-                    return;
+                    return None;
                 }
-                let result = match executor.execute_from_value(job.command.clone(), cmd_ctx) {
-                    Ok(response) => MykoMessage::CommandResponse(CommandResponse {
-                        response,
-                        tx: job.tx_id.to_string(),
-                    }),
-                    Err(error) => MykoMessage::CommandError(CommandError::new(
-                        job.tx_id.to_string(),
-                        command_id.clone(),
-                        error.message,
-                    )),
-                };
-                Self::send_command_result(deferred_tx, drop_logger, result);
+                let (result, unstored) =
+                    Operation::run(|| executor.execute_from_value(job.command.clone(), cmd_ctx));
+                let answered = (deferred_tx.clone(), Arc::clone(drop_logger));
+                let (tx_id, answered_id) = (job.tx_id.clone(), command_id.clone());
+                let (done, stored) = tokio::sync::oneshot::channel();
+                crowded = unstored.is_crowded().then_some(stored);
+                unstored.when_stored(move |stored| {
+                    let result = answer(result, stored, &tx_id, &answered_id);
+                    let result = match result {
+                        Ok(response) => MykoMessage::CommandResponse(CommandResponse {
+                            response,
+                            tx: tx_id.to_string(),
+                        }),
+                        Err(error) => MykoMessage::CommandError(CommandError::new(
+                            tx_id.to_string(),
+                            answered_id,
+                            error.message,
+                        )),
+                    };
+                    let (deferred_tx, drop_logger) = answered;
+                    Self::send_command_result(&deferred_tx, &drop_logger, result);
+                    drop(done);
+                });
                 let execute_ms = execute_started.elapsed().as_millis();
                 let total_ms = job.received_at.elapsed().as_millis();
                 tracing::trace!(
@@ -2936,6 +2977,7 @@ impl WsHandler {
         }
         drop(client_id);
         drop(job);
+        crowded
     }
 }
 

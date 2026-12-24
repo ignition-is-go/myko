@@ -438,6 +438,13 @@ pub trait Persister: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Why the backend cannot store rows of `entity_type`. A server asks for
+    /// each type it registers when it starts, and does not start on a refusal,
+    /// which is better than one at the first write.
+    fn refuses_type(&self, _entity_type: &str) -> Option<String> {
+        None
+    }
+
     /// Health counters for monitoring persist throughput and errors.
     fn health(&self) -> Arc<PersistHealth> {
         // Default: always-healthy, zero counters
@@ -503,6 +510,10 @@ impl PersisterRouter {
             .or_else(|| self.default.clone())
     }
 
+    /// Waits until the history has every write made before this. A store that
+    /// keeps no provenance has no history to read, so nothing waits for it
+    /// here. The answer to a command waits for every store, see
+    /// [`Operation`](super::Operation).
     pub(crate) fn flush_all(&self) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
         for persister in self.default.iter().chain(self.overrides.values()) {
@@ -531,6 +542,29 @@ impl PersisterRouter {
             },
             |p| p.health(),
         )
+    }
+
+    /// Checks that the persister of each entity type can store its rows.
+    ///
+    /// # Errors
+    ///
+    /// Names every type that is refused, and why.
+    pub fn check_types(&self, entity_types: &[&str]) -> Result<(), String> {
+        let refused: Vec<_> = entity_types
+            .iter()
+            .filter_map(|entity_type| {
+                let why = self.resolve(entity_type)?.refuses_type(entity_type)?;
+                Some(format!("{entity_type}: {why}"))
+            })
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "entity types that cannot be stored: {}",
+                refused.join("; ")
+            ))
+        }
     }
 
     /// Run startup healthchecks for all resolved persisters across known entity types.

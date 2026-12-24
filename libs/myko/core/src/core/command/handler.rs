@@ -537,7 +537,12 @@ pub trait DynCommandExecutor: Send + Sync + 'static {
     /// The command ID this executor handles
     fn command_id(&self) -> &'static str;
 
-    /// Execute the command from a JSON value
+    /// Execute the command from a JSON value, and return once what it wrote
+    /// is on the disk.
+    ///
+    /// A caller that must not block runs this inside
+    /// [`Operation::run`](crate::server::Operation::run), and gets back what
+    /// is left to wait for.
     ///
     /// # Errors
     ///
@@ -596,6 +601,7 @@ impl<C: CommandHandler> DynCommandExecutor for CommandExecutorAdapter<C> {
             )
         })?;
 
+        let tx: Arc<str> = ctx.req.tx.clone();
         // Execute the handler. Same "myko.command" span as
         // CommandContext::execute_command, for the inbound (ws/wire)
         // dispatch path — this is the DynCommandExecutor adapter used when
@@ -605,7 +611,8 @@ impl<C: CommandHandler> DynCommandExecutor for CommandExecutorAdapter<C> {
         // command dispatch and MCP HTTP/WS in-process tool calls — see
         // `dispatch_metrics::record_command`.
         crate::server::dispatch_metrics::record_command(C::command_id_static(), "external");
-        let result = cmd.execute(ctx)?;
+        let (result, unstored) = crate::server::Operation::run(|| cmd.execute(ctx));
+        let result = answer(result, unstored.wait(), &tx, C::command_id_static())?;
 
         // Serialize the result
         serde_json::to_value(result).map_err(|e| {
@@ -616,6 +623,32 @@ impl<C: CommandHandler> DynCommandExecutor for CommandExecutorAdapter<C> {
             )
         })
     }
+}
+
+/// The answer to a command that ended with `result`, once `stored` says what
+/// became of its writes. A command that failed may have written before it did,
+/// so its error says that too.
+///
+/// # Errors
+///
+/// Returns the command's own error, or that its writes are not known to be
+/// stored.
+pub fn answer<R>(
+    result: Result<R, CommandError>,
+    stored: Result<(), crate::server::NotStored>,
+    tx: &str,
+    command_id: &str,
+) -> Result<R, CommandError> {
+    let Err(not_stored) = stored else {
+        return result;
+    };
+    Err(match result {
+        Ok(_) => CommandError::new(tx, command_id, not_stored.to_string()),
+        Err(mut error) => {
+            error.message = format!("{}; {not_stored}", error.message);
+            error
+        }
+    })
 }
 
 /// Type-erased command executor factory for inventory registration

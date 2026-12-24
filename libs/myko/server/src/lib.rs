@@ -50,6 +50,7 @@ use myko::{
     request::RequestContext,
     saga::SagaRegistration,
     search::SearchIndex,
+    server::Operation,
     store::StoreRegistry,
     wire::{MEvent, MEventType},
 };
@@ -905,7 +906,10 @@ impl MykoServer {
                     let cmd_ctx =
                         CommandContext::new(Arc::from(command_name), req, server_ctx.clone());
 
-                    if let Err(err) = command.execute_boxed(cmd_ctx) {
+                    // Nobody waits for an answer. It is an operation all the
+                    // same, so a store keeps what it writes together.
+                    let (executed, _) = Operation::run(move || command.execute_boxed(cmd_ctx));
+                    if let Err(err) = executed {
                         tracing::error!(
                             "Saga {} command {} failed: {}",
                             saga_name,
@@ -1047,6 +1051,13 @@ impl MykoServer {
         if *loaded {
             return Ok(());
         }
+        let mut entity_types: Vec<&str> = self
+            .handler_registry
+            .entity_types()
+            .map(std::convert::AsRef::as_ref)
+            .collect();
+        entity_types.sort_unstable();
+        self.persisters.check_types(&entity_types)?;
         let mut loading = self.ctx().load_log();
         start.store.load(&mut loading)?;
         let summary = loading.finish().map_err(|error| error.to_string())?;

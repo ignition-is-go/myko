@@ -19,7 +19,7 @@ use myko::{
     query::QueryRegistration,
     report::ReportRegistration,
     request::RequestContext,
-    server::{MykoServerContext, QueryPlacement},
+    server::{MykoServerContext, NotStored, Operation, QueryPlacement},
     view::{ErasedViewMap, ViewRegistration},
     wire::{WrappedCommand, WrappedQuery, WrappedReport, WrappedView},
 };
@@ -304,7 +304,7 @@ impl Executor {
     pub async fn execute_command(&self, command_id: &str, args: Value) -> Result<Value, String> {
         match self {
             Self::Client(client) => client_execute_command(client.clone(), command_id, args).await,
-            Self::InProcess(ctx) => in_process_execute_command(ctx, command_id, args, None),
+            Self::InProcess(ctx) => in_process_execute_command(ctx, command_id, args, None).await,
             Self::External { ctx, session } => {
                 session
                     .authorize(AuthorizationRequest::Execute {
@@ -313,7 +313,7 @@ impl Executor {
                         arguments: &args,
                     })
                     .map_err(|error| operation_auth_error(error, "command", command_id))?;
-                let result = in_process_execute_command(ctx, command_id, args, Some(session));
+                let result = in_process_execute_command(ctx, command_id, args, Some(session)).await;
                 session
                     .check()
                     .map_err(|error| operation_auth_error(error, "command", command_id))?;
@@ -799,7 +799,29 @@ async fn in_process_execute_report(
     }
 }
 
-fn in_process_execute_command(
+/// Runs a command and returns once what it wrote is on the disk.
+async fn in_process_execute_command(
+    ctx: &MykoServerContext,
+    command_id: &str,
+    arguments: Value,
+    session: Option<&AuthSession>,
+) -> Result<Value, String> {
+    let (result, unstored) = Operation::run(|| run_in_process(ctx, command_id, arguments, session));
+    let (tell, told) = tokio::sync::oneshot::channel();
+    unstored.when_stored(move |outcome| drop(tell.send(outcome)));
+    let stored = told.await.unwrap_or_else(|_| {
+        Err(NotStored::Unknown(
+            "the store went away and gave no answer".to_owned(),
+        ))
+    });
+    match (result, stored) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error.to_string()),
+        (Err(first), Err(error)) => Err(format!("{first}; {error}")),
+    }
+}
+
+fn run_in_process(
     ctx: &MykoServerContext,
     command_id: &str,
     arguments: Value,

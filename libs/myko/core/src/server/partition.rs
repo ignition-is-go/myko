@@ -139,7 +139,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 
 use super::{
     MykoServerContext, OperationProvenance, context::Origin, pending_writes as pending,
-    persister::PersistError,
+    persister::PersistError, stored_answer::Operation,
 };
 use crate::{
     core::item::{AnyItem, Eventable},
@@ -1028,7 +1028,9 @@ impl Partition {
     /// Queue a job in admission order. Call it with the rows' stripes held,
     /// and [`settle`](Self::settle) the ticket once they are released.
     fn sequence(&self, job: impl FnOnce() + Send + 'static) -> u64 {
-        self.sequencer.queue(Box::new(job))
+        let operation = Operation::current();
+        self.sequencer
+            .queue(Box::new(move || Operation::within(operation, job)))
     }
 
     /// Run queued jobs through `ticket`: now, or, from root's wave, behind it.
@@ -1136,7 +1138,8 @@ impl Partition {
     }
 
     /// Queue `job` to run on this partition's worker after every delivery
-    /// root has produced so far.
+    /// root has produced so far. It is a part of the operation that sends it,
+    /// so what it writes is stored before the caller gets the answer.
     ///
     /// The caller has admitted the job: it holds `admitting` open, or the
     /// topology lock a close takes. A close therefore finds the job queued
@@ -1145,13 +1148,12 @@ impl Partition {
     /// A writer capturing its [`PendingWrites`](super::PendingWrites) gets a
     /// token for the job.
     fn follow(&self, job: Job) {
-        let job = match pending::record() {
-            Some(applied) => Box::new(move || {
-                job();
-                drop(applied);
-            }),
-            None => job,
-        };
+        let applied = pending::record();
+        let operation = Operation::current();
+        let job = Box::new(move || {
+            Operation::within(operation, job);
+            drop(applied);
+        });
         self.waiting.lock().push_back(job);
         let sent = self.sent.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         hyphae::batch(|| self.courier.set(sent));

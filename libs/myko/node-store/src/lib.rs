@@ -150,13 +150,14 @@ mod levels;
 pub mod reversal;
 mod rows;
 mod store;
+mod units;
 
 pub use folder::{DataFolder, StartError};
 pub use grouped::{Grouped, Reopen};
 pub use levels::{Readers, Upgrade};
 pub use store::{
     CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV,
-    Status, StoreOptions,
+    Status, StoreOptions, TOGETHER_ENV,
 };
 
 /// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
