@@ -840,6 +840,36 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 351 | myko-node | An accepted lending names the lender's voters and no other member | `an_accepted_lending_names_no_member_without_a_vote` (`tests/standing.rs`) | yes |
 | 352 | myko-node | A header from a voter of the lender keeps what rests on the lending provisional | `a_lenders_header_keeps_what_rests_on_the_lending_provisional` (`tests/standing.rs`) | yes |
 | 353 | myko-node | A refused change is no source that was set aside | `a_migrated_value_of_a_refused_change_is_left_alone` (`tests/standing_levels.rs`) | yes |
+| 354 | myko-node | A signature in a round promises that round | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
+| 355 | myko-node | A promise is kept, and a lower round is neither promised nor signed after it | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
+| 356 | myko-node | A promise and a signed round hold within one list version | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
+| 357 | myko-node | One change is signed per version in one round | `a_voter_signs_one_change_in_a_round` (node `src/strict/rules.rs`) | yes |
+| 358 | myko-node | A proposer's own vote passes the checks of every voter | `a_proposer_obeys_its_own_promise` (node `src/strict/rules.rs`) | yes |
+| 359 | myko-node | A proposal is for its record, and carries its proposer's vote and a majority of promises | `a_voter_refuses_a_proposal_that_breaks_a_rule` (node `src/strict/rules.rs`) | yes |
+| 360 | myko-node | A version is proposed over the proven one below it, and none is skipped or signed again | `a_version_is_proposed_over_the_finished_one_below_it` (node `src/strict/rules.rs`) | yes |
+| 361 | myko-node | A voter checks that the proposal follows the highest vote shown | `a_proposal_follows_the_highest_vote_shown` (node `src/strict/rules.rs`) | yes |
+| 362 | myko-node | A level is not lowered, and an unsound change is not signed, by a voter, a sole voter or a proposer | `a_change_is_judged_by_itself_and_the_version_below` (node `src/strict/rules.rs`) | yes |
+| 363 | myko-node | A proposer follows the highest vote and the newest version it was shown or kept | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 364 | myko-node | A promise counts by its signature, its motion and its proof, and a majority is needed | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 365 | myko-node | A sole voter follows the highest vote it holds | `a_sole_voter_is_bound_to_the_highest_vote_it_holds` (node `src/strict/rules.rs`) | yes |
+| 366 | myko-node | A version waits since the first vote for it | `a_version_waits_since_its_first_vote` (node `src/strict/rules.rs`) | yes |
+| 367 | myko-node | A vote counts once, from a voter, by its signature, and a majority decides | `a_proposer_counts_votes_for_its_own_proposal` (node `src/strict/rules.rs`) | yes |
+| 368 | myko-node | A held round is used again only after a decision, never for a level | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
+| 369 | myko-node | Promise and vote are in the journal before the message leaves, and are read at open | `a_killed_voter_never_contradicts_what_it_sent` (`tests/strict_kill.rs`) | yes |
+| 370 | myko-node | After a failed commit a voter says nothing and shows nothing new | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again` (`tests/strict.rs`) | yes |
+| 371 | myko-node | Only voters take part, and only the round's proposer asks | `only_voters_take_part` (`tests/strict.rs`) | yes |
+| 372 | myko-node | A voter promises only what it would sign | `a_voter_signs_only_a_level_its_build_reads` (`tests/levels.rs`) | yes |
+| 373 | myko-node | A motion has the shape of the root's level | `a_motion_is_asked_for_in_the_shape_of_the_level` (`tests/strict.rs`) | yes |
+| 374 | myko-node | A finished version from a voter that declines is checked | `a_finished_record_from_a_voter_is_checked` (`tests/strict.rs`) | yes |
+| 375 | myko-node | The next round is above every round promised or heard | `a_proposer_that_was_outranked_asks_above_what_it_heard` (`tests/strict.rs`) | yes |
+| 376 | myko-node | A proposer that finished another's version goes on to its own change | `a_proposer_finishes_a_version_and_goes_on_to_its_own` (`tests/strict.rs`) | yes |
+| 377 | myko-node | A half-decided version is shown until it is finished | `a_half_decided_version_is_seen_and_finished_by_another` (`tests/strict.rs`) | yes |
+| 378 | myko-node | A decided version rules its field over a relaxed change | `a_decided_version_rules_its_field` (`tests/strict.rs`) | yes |
+| 379 | myko-node | A decision counts when its carrier's chain is forked | `a_decision_outlives_the_chain_that_carries_it` (`tests/strict.rs`) | yes |
+| 380 | myko-node | A late copy of an old version is refused | `a_late_copy_of_an_old_version_is_refused` (`tests/strict.rs`) | yes |
+| 381 | myko-entry | A finished record proves itself to the list it names | `a_finished_record_proves_itself_to_one_list` (entry `src/rules.rs`) | yes |
+| 382 | myko-entry | A promise covers its latest vote and its list version | `a_promise_covers_every_field` (entry `src/rules.rs`) | yes |
+| 383 | myko-entry | A damaged note is refused at open | `what_a_voter_keeps_survives_or_is_refused` (entry `src/rules.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -877,6 +907,12 @@ After that change histories 0 to 119,999 ended with no disagreement (measured). 
 `tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
+
+Rows 354 to 383 hold the decisions by rounds. 74 changes were made alone in a scratch copy, and each made a test fail (measured). The row names the test for most of its changes. Six changes passed at first, and a test was added for each. A few changes fail only a test beside the one their row names, such as the random histories.
+
+`tests/rounds.rs` holds a row and compares more. Voters exchange messages in any order. Messages are lost, repeated and late, nodes restart, disks fail with all or none of a commit stored, chains fork, and in some histories one voter lies. After every message the node is compared with a plain account in `src/plain_rounds.rs`. Histories 1,000,000 to 1,059,999 ended with no disagreement (measured). They made 3,988,074 deliveries, 300,685 restarts and 49,099 failed commits. 69,201 versions were half decided at the end, and trying again decided all of them, in at most 8 tries. In 218 histories a voter that signed two changes in one round split a version. There the two signatures are the evidence, and the test asks for them.
+
+`tests/strict_kill.rs` kills a voter on the redb journal while it promises and votes, opens it again, and compares it with what it had sent. 1,334 kills gave no contradiction (measured).
 
 ## The cases
 
@@ -916,7 +952,7 @@ The last column is what each body asserts of its roadmap text.
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 12, ignored 19, failing 0 (measured). Run with `--ignored`, each of the 19 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 13, ignored 18, failing 0 (measured). Run with `--ignored`, each of the 18 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
