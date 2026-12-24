@@ -13,6 +13,12 @@
 //! entry id, the greatest pair first, and its first member is displayed. The
 //! order decides what is displayed and never whether a collision exists.
 //!
+//! A field that the owner's voters decided belongs to them. Of the strict
+//! changes and removals that touch it, the one with the highest version of the
+//! record is current. What it names and its heights decide nothing, and no
+//! relaxed change takes part there, whatever it names and whenever it was
+//! written.
+//!
 //! State is a function of the set of accepted entries and of nothing else:
 //! the arrival order, the clock and the entries' numbers play no part. A name
 //! of an entry the node does not hold is kept, so the entry is replaced when
@@ -38,11 +44,12 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 use myko_entry::{
-    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, Root, Seen, Sequence,
-    Subject, TypeName,
+    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, RecordVersion, Root,
+    Seen, Sequence, Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 
@@ -109,7 +116,9 @@ impl PartialEq<Vec<u8>> for Alternate {
 /// Where a name replaces the entry it names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
-    Field(Box<str>),
+    // NOTE(ts): shared, since one change may name many entries in a field
+    // whose name is long.
+    Field(Arc<str>),
     Subject,
 }
 
@@ -155,6 +164,9 @@ struct Write {
     major: u32,
     /// Whether a migration wrote it.
     migrated: bool,
+    /// The version of the record that the owner's voters decided it as.
+    /// `None` for a relaxed write.
+    decided: Option<RecordVersion>,
 }
 
 /// One naming of an entry: where, by whom, at which major, and whether a
@@ -170,7 +182,7 @@ struct FieldState {
 
 #[derive(Debug, Default, Clone)]
 struct SubjectState {
-    fields: BTreeMap<Box<str>, FieldState>,
+    fields: BTreeMap<Arc<str>, FieldState>,
     removals: BTreeMap<EntryId, Write>,
     /// The removals that no change replaces in every field at every level.
     standing: BTreeSet<EntryId>,
@@ -185,7 +197,20 @@ impl SubjectState {
     ///
     /// The change that replaces it takes part wherever `entry` does, so what
     /// this leaves out of the standing sets is never current.
+    ///
+    /// No name replaces what the voters decided. A later version does.
     fn settled(&self, entry: &EntryId, write: &Write, field: Option<&str>) -> bool {
+        if write.decided.is_some() {
+            return field
+                .into_iter()
+                .flat_map(|field| self.writes(field))
+                .chain(self.removed())
+                .any(|(_, by)| {
+                    by.decided > write.decided
+                        && by.major == write.major
+                        && (!by.migrated || write.migrated)
+                });
+        }
         self.named.get(entry).is_some_and(|names| {
             names.iter().any(|(scope, _, by, migrated)| {
                 *by == write.major
@@ -200,7 +225,7 @@ impl SubjectState {
 
     /// Brings the standing sets in line for `entry` where `scope` reaches.
     /// `fields` are the fields `entry` wrote.
-    fn settle(&mut self, entry: &EntryId, scope: &Scope, fields: &[Box<str>]) {
+    fn settle(&mut self, entry: &EntryId, scope: &Scope, fields: &[Arc<str>]) {
         let fields = match scope {
             Scope::Field(field) => std::slice::from_ref(field),
             Scope::Subject => fields,
@@ -229,6 +254,57 @@ impl SubjectState {
             } else {
                 self.standing.remove(entry);
             }
+        }
+    }
+
+    /// Brings the standing sets in line for what the voters decided, once one
+    /// of their versions came or left. It wrote `fields`, or removed the
+    /// subject.
+    ///
+    /// One that came can settle only what stands. One that left may have been
+    /// all that settled an older one, so `left` looks at every version. The
+    /// newest goes first, so that each finds the one that settles it.
+    fn settle_decided(&mut self, fields: &[Arc<str>], removal: bool, left: bool) {
+        let mut versions = Vec::new();
+        let mut look = |scope: Scope, writes: &BTreeMap<_, Write>, standing: &BTreeSet<EntryId>| {
+            let mut add = |id: &EntryId, write: &Write| {
+                if write.decided.is_some() {
+                    versions.push((write.decided, scope.clone(), *id));
+                }
+            };
+            if left {
+                for (id, write) in writes {
+                    add(id, write);
+                }
+            } else {
+                standing
+                    .iter()
+                    .filter_map(|id| writes.get(id).map(|write| (id, write)))
+                    .for_each(|(id, write)| add(id, write));
+            }
+        };
+        if removal {
+            look(Scope::Subject, &self.removals, &self.standing);
+            for (field, held) in &self.fields {
+                look(
+                    Scope::Field(Arc::clone(field)),
+                    &held.writes,
+                    &held.standing,
+                );
+            }
+        }
+        for field in fields {
+            if let Some(held) = self.fields.get(field) {
+                look(
+                    Scope::Field(Arc::clone(field)),
+                    &held.writes,
+                    &held.standing,
+                );
+            }
+        }
+        versions.sort_unstable_by(|one, other| other.cmp(one));
+        for (_, scope, id) in versions {
+            self.settle(&id, &scope, &[]);
         }
     }
 
@@ -272,15 +348,29 @@ impl SubjectState {
             .any(|(_, write)| at.takes(write.major, write.migrated))
     }
 
+    /// The newest version at which the owner's voters decided `field`.
+    fn decided(&self, field: &str, at: At<'_>) -> Option<RecordVersion> {
+        self.writes(field)
+            .chain(self.removed())
+            .filter(|(_, write)| at.takes(write.major, write.migrated))
+            .filter_map(|(_, write)| write.decided)
+            .max()
+    }
+
     /// Every write and removal that takes part at `at` and that no other one
-    /// replaces in `field`, in a collision's order.
+    /// replaces in `field`, in a collision's order. Once the voters decided
+    /// the field, only the newest version they decided does.
     fn current(&self, field: &str, at: At<'_>) -> Vec<Alternate> {
+        let decided = self.decided(field, at);
         let mut current: Vec<_> = self
             .writes(field)
             .chain(self.removed())
             .filter(|(id, write)| {
                 at.takes(write.major, write.migrated)
-                    && !self.replaced(id, write.major, Some(field), at)
+                    && match decided {
+                        Some(_) => write.decided == decided,
+                        None => !self.replaced(id, write.major, Some(field), at),
+                    }
             })
             .map(|(id, write)| Alternate {
                 value: write.value.clone(),
@@ -335,11 +425,13 @@ impl SubjectState {
 #[derive(Debug, Clone)]
 struct Contribution {
     key: SubjectKey,
-    fields: Vec<Box<str>>,
+    fields: Vec<Arc<str>>,
     removal: bool,
     names: Vec<(EntryId, Scope)>,
     major: u32,
     migrated: bool,
+    /// Whether the owner's voters decided it.
+    decided: bool,
     at: (ChainId, Sequence),
 }
 
@@ -382,7 +474,10 @@ impl State {
             return;
         };
         let major = change.ty.major;
-        if standing.shelf() == Shelf::Held {
+        let decided = change.authority.decision().map(|decision| decision.record);
+        // NOTE(ts): the voters made a decision, whatever became of the chain
+        // or the statement of the node that carries it.
+        if decided.is_none() && standing.shelf() == Shelf::Held {
             self.set_aside.insert(id, major);
             return;
         }
@@ -396,6 +491,7 @@ impl State {
             names: Vec::new(),
             major,
             migrated,
+            decided: decided.is_some(),
             at: (record.header().chain(), record.number()),
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
@@ -411,8 +507,8 @@ impl State {
         match &change.edit {
             Edit::Fields(edits) => {
                 for edit in edits.edits() {
-                    let field: Box<str> = (*edit.field).into();
-                    let held = state.fields.entry(field.clone()).or_default();
+                    let field = Arc::clone(&edit.field);
+                    let held = state.fields.entry(Arc::clone(&field)).or_default();
                     held.writes.insert(
                         id,
                         Write {
@@ -420,9 +516,10 @@ impl State {
                             height: edit.seen.height(),
                             major,
                             migrated,
+                            decided,
                         },
                     );
-                    name(&edit.seen, Scope::Field(field.clone()), state);
+                    name(&edit.seen, Scope::Field(Arc::clone(&field)), state);
                     contribution.fields.push(field);
                 }
             }
@@ -434,6 +531,7 @@ impl State {
                         height: seen.height(),
                         major,
                         migrated,
+                        decided,
                     },
                 );
                 name(seen, Scope::Subject, state);
@@ -448,6 +546,9 @@ impl State {
             );
         }
         state.settle(&id, &Scope::Subject, &contribution.fields);
+        if contribution.decided {
+            state.settle_decided(&contribution.fields, contribution.removal, false);
+        }
         self.by_entry.insert(id, contribution);
     }
 
@@ -482,6 +583,9 @@ impl State {
             }
             let fields = wrote(&self.by_entry, &named, &contribution.key);
             state.settle(&named, &name.0, fields);
+        }
+        if contribution.decided {
+            state.settle_decided(&contribution.fields, contribution.removal, true);
         }
         if state.is_empty() && state.named.is_empty() {
             self.subjects.remove(&contribution.key);
@@ -695,6 +799,11 @@ impl State {
         at: At<'_>,
         to: u32,
     ) -> Vec<Rewrite> {
+        // NOTE(ts): only the voters replace what they decided. It is shown as
+        // it was written, and holds no level back.
+        if state.decided(field, at).is_some() {
+            return Vec::new();
+        }
         let sources = state.current(field, at);
         // NOTE(ts): only when `to` is the level. A value that arrives beside one
         // in the level's shape is for a person to settle, so it stays as it was
@@ -846,7 +955,7 @@ fn wrote<'a>(
     by_entry: &'a BTreeMap<EntryId, Contribution>,
     entry: &EntryId,
     key: &SubjectKey,
-) -> &'a [Box<str>] {
+) -> &'a [Arc<str>] {
     by_entry
         .get(entry)
         .filter(|held| held.key == *key)
@@ -857,9 +966,9 @@ fn wrote<'a>(
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
     use myko_entry::{
-        ActsBy, Authority, Change, FieldEdit, FieldEdits, Group, Keypair, ListVersion, MigrationId,
-        NodeId, Opens, Payload, Place, Placed, PrincipalId, RuleSet, Salt, Signer as _, Starts,
-        Unsigned, Unverified, WallTime,
+        ActsBy, Authority, Change, Decision, FieldEdit, FieldEdits, Group, Keypair, ListVersion,
+        MigrationId, NodeId, Opens, Payload, Place, Placed, PrincipalId, Round, RuleSet, Salt,
+        Signer as _, Starts, Unsigned, Unverified, WallTime,
     };
 
     use super::*;
@@ -907,6 +1016,7 @@ mod tests {
         salt: [u8; 32],
         major: u32,
         migrated: bool,
+        decided: Option<RecordVersion>,
     ) -> Outcome<Record> {
         let key = Keypair::from_seed(&[7; 32]);
         let Root::Principal(owner) = root else {
@@ -927,7 +1037,18 @@ mod tests {
             ty: TypeName::new("state-check", "Note", major),
             subject: Subject::Entity(subject.into()),
             edit,
-            authority: Authority::Relaxed,
+            authority: decided.map_or(Authority::Relaxed, |version| {
+                let round = Round {
+                    number: 1,
+                    proposer: NodeId::of_first_key(&key.public()),
+                };
+                Authority::Strict(Decision::new(
+                    version,
+                    ListVersion::FIRST,
+                    round,
+                    Vec::new(),
+                ))
+            }),
             fresh_proof: None,
             time: WallTime(0),
         }));
@@ -944,16 +1065,22 @@ mod tests {
         Ok(Record::new(durable, Shelf::Accepted))
     }
 
-    /// The rule itself, over every write: what takes part at `at` and no
-    /// name replaces there is current.
+    /// The rule itself, over every write: of what takes part at `at`, the
+    /// newest version the voters decided is current. Without one, all that no
+    /// name replaces there is.
     fn by_the_rule(state: &SubjectState, field: &str, at: At<'_>) -> Vec<EntryId> {
         let writes = state.fields.get(field).into_iter();
-        let mut current: Vec<_> = writes
+        let part: Vec<_> = writes
             .flat_map(|held| &held.writes)
             .chain(&state.removals)
-            .filter(|(id, write)| {
-                at.takes(write.major, write.migrated)
-                    && !state.replaced(id, write.major, Some(field), at)
+            .filter(|(_, write)| at.takes(write.major, write.migrated))
+            .collect();
+        let decided = part.iter().filter_map(|(_, write)| write.decided).max();
+        let mut current: Vec<_> = part
+            .into_iter()
+            .filter(|(id, write)| match decided {
+                Some(_) => write.decided == decided,
+                None => !state.replaced(id, write.major, Some(field), at),
             })
             .map(|(id, write)| (write.height, *id))
             .collect();
@@ -1005,7 +1132,10 @@ mod tests {
                 let subject = if draws.below(5)? == 0 { "other" } else { "one" };
                 let major = u32::try_from(draws.below(3)?)?.saturating_add(1);
                 let migrated = draws.below(3)? == 0;
-                entries.push(record(root, subject, edit, salt, major, migrated)?);
+                // Rounds with few versions, with many and with none.
+                let decided = (round % 3 != 0 && draws.below(6 / usize::from(round % 3))? == 0)
+                    .then_some(RecordVersion(u64::from(number) / 2));
+                entries.push(record(root, subject, edit, salt, major, migrated, decided)?);
             }
             let mut state = State::default();
             for _ in 0..80 {

@@ -30,6 +30,10 @@
 //! What a level's rewrite wrote is nobody's change and never in the way.
 //! Neither is a transaction that was undone, or the undo of one.
 //!
+//! What the owner's voters decided is a change of nobody's own. It is part of
+//! no transaction, so it is never undone, and it is in the way like a change
+//! of another user's.
+//!
 //! # Whose a transaction is
 //!
 //! Clients choose the ids of transactions, so a transaction is an id and a
@@ -50,8 +54,8 @@ use std::{
 };
 
 use myko_entry::{
-    CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, Finished, Opened, Origin, Root,
-    Seen, Subject, TypeName,
+    CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, FinishedTransactions, Opened,
+    Origin, Root, Seen, Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::{Shown, shown_by};
@@ -119,7 +123,7 @@ struct Held {
 
 enum Kept {
     Change { change: Box<Change>, migrated: bool },
-    Finished(Finished),
+    Finished(FinishedTransactions),
     Other,
 }
 
@@ -135,7 +139,8 @@ impl Held {
         matches!(&self.content, Kept::Change { migrated: true, .. })
     }
 
-    /// The transaction whose id the change has. A rewrite is in none.
+    /// The transaction whose id the change has. A rewrite is in none, and
+    /// neither is a version that voters decided.
     fn whose(&self) -> Option<Whose<'_>> {
         let Kept::Change {
             change,
@@ -144,7 +149,7 @@ impl Held {
         else {
             return None;
         };
-        change.origin.as_ref().map(whose_of)
+        own_origin(change).map(whose_of)
     }
 
     fn is_part_of(&self, whose: Whose<'_>) -> bool {
@@ -263,7 +268,9 @@ impl Histories {
                 let migrated = change.migration(&self.root).is_some();
                 Kept::Change { change, migrated }
             }
-            Ok(Opened::Content(Content::Finished(finished))) => Kept::Finished(finished),
+            Ok(Opened::Content(Content::FinishedTransactions(finished))) => {
+                Kept::Finished(finished)
+            }
             _ => Kept::Other,
         }
     }
@@ -564,14 +571,16 @@ fn fields_of(change: &Change) -> impl Iterator<Item = &str> {
     edits.iter().map(|edit| &*edit.field)
 }
 
-fn undoes(change: &Change) -> Option<&str> {
+/// Where `change` came from, unless the owner's voters decided it.
+fn own_origin(change: &Change) -> Option<&Origin> {
     change
         .origin
-        .as_ref()?
-        .operation
-        .as_ref()?
-        .undoes
-        .as_deref()
+        .as_ref()
+        .filter(|_| change.authority.decision().is_none())
+}
+
+fn undoes(change: &Change) -> Option<&str> {
+    own_origin(change)?.operation.as_ref()?.undoes.as_deref()
 }
 
 /// The transaction that `change` is the receipt of. Only the command that
@@ -587,10 +596,7 @@ fn receipt_of(change: &Change) -> Option<&str> {
 }
 
 fn is_boundary(change: &Change) -> bool {
-    let operation = change
-        .origin
-        .as_ref()
-        .and_then(|origin| origin.operation.as_ref());
+    let operation = own_origin(change).and_then(|origin| origin.operation.as_ref());
     &*change.ty.name == BOUNDARY
         && matches!(change.edit, Edit::Fields(_))
         && operation.is_some_and(|operation| {

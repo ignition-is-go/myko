@@ -5,9 +5,9 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Finish, Finished, Keypair,
-    Lifetime, Link, ListVersion, Receipt, RecordVersion, Roles, Root, Sequence, Signer as _, Signs,
-    Unverified,
+    ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Finish, FinishedTransactions,
+    Keypair, Lifetime, Link, ListVersion, Receipt, RecordVersion, Roles, Root, Round, Sequence,
+    Signer as _, Signs, Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
@@ -336,13 +336,18 @@ fn a_node_says_only_of_its_own_chain_that_a_transaction_is_at_its_end() -> Outco
             user: "ann".into(),
         }]
     };
-    let own = w.mesh.node_mut(member)?.finish(w.project, finish())?;
+    let own = w
+        .mesh
+        .node_mut(member)?
+        .finish_transactions(w.project, finish())?;
     assert_eq!(w.mesh.deliver(peer, &own)?, Verdict::Accepted);
     let writer = w.mesh.node(member)?.id();
-    let finished = Finished::new(writer, finish()).ok_or("one transaction")?;
-    let forged = w
-        .mesh
-        .forge_content(outsider, w.project, &Content::Finished(finished))?;
+    let finished = FinishedTransactions::new(writer, finish()).ok_or("one transaction")?;
+    let forged = w.mesh.forge_content(
+        outsider,
+        w.project,
+        &Content::FinishedTransactions(finished),
+    )?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
         Verdict::Refused(Refusal::NotDesignated)
@@ -481,6 +486,10 @@ fn a_decision_under_a_later_list_version_is_not_judged() -> Outcome {
     change.authority = Authority::Strict(Decision::new(
         RecordVersion(1),
         ListVersion::FIRST.next().ok_or("two")?,
+        Round {
+            number: 1,
+            proposer: change.writer,
+        },
         Vec::new(),
     ));
     let forged = w

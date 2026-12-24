@@ -20,10 +20,10 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use myko_entry::{Authority, Decision, ListVersion, Root, Signer, TypeName};
+use myko_entry::{Motion, Root, Signer, TypeName};
 use myko_journal::Journal;
 pub use myko_node::Upgrade;
-use myko_node::{Build, LevelReading, Node, WriteError};
+use myko_node::{Build, LevelReading, Node, Outcome, WriteError};
 
 use crate::{folder::StartError, grouped::Shared};
 
@@ -152,12 +152,25 @@ pub fn settle<J: Journal, S: Signer>(
         }
     }
     if !raises.is_empty() {
-        let (mut draft, record) = node
+        let (draft, version) = node
             .draft_levels(root, &raises)
             .map_err(|error| failed(error.into()))?;
-        let vote = node.vote(root, &draft, record).map_err(failed)?;
-        draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, vec![vote]));
-        node.write(root, draft).map_err(failed)?;
+        let motion = Motion::from(&draft);
+        let wanted = motion.hash();
+        // A store's node is the only voter of its owner, so this is decided
+        // when it returns.
+        let step = node.decide(root, motion, version).map_err(failed)?;
+        match step.outcome {
+            Some(Outcome::Decided {
+                finished,
+                entry: Some(_),
+            }) if finished.motion.hash() == wanted => {}
+            other => {
+                return Err(StartError::Level(format!(
+                    "the store's node did not decide the level alone: {other:?}"
+                )));
+            }
+        }
     }
     node.journal().flush()?;
     // Said only now that it is on the disk.

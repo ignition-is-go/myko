@@ -7,7 +7,7 @@ use myko_entry::{
     Unverified, WallTime,
 };
 
-use crate::{Journal, Record, Shelf};
+use crate::{Journal, Note, Record, Shelf};
 
 fn entry(key: &Keypair, place: Place, content: &Content, salt: u8) -> Entry {
     Unsigned::new(
@@ -101,6 +101,30 @@ fn fixture() -> Result<Fixture, String> {
     })
 }
 
+fn note(name: &[u8], value: &[u8]) -> Note {
+    Note {
+        name: name.to_vec(),
+        value: value.to_vec(),
+    }
+}
+
+fn write_notes(journal: &mut impl Journal) -> Result<(), String> {
+    for (name, value) in [("b", "first"), ("a", "one"), ("b", "second")] {
+        journal
+            .commit_noted(Vec::new(), vec![note(name.as_bytes(), value.as_bytes())])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn expect_notes(journal: &impl Journal) -> Result<(), String> {
+    expect(
+        journal.notes().map_err(|error| error.to_string())?
+            == [note(b"a", b"one"), note(b"b", b"second")],
+        "a note did not survive a reopen, or did not replace the one with its name",
+    )
+}
+
 /// Checks that a journal keeps the contract of [`Journal`].
 ///
 /// `open` makes an empty journal. `reopen` closes the journal it is given and
@@ -137,7 +161,10 @@ pub fn conformance<J: Journal>(
         ])
         .map_err(fail)?;
 
+    write_notes(&mut journal)?;
+
     let mut journal = reopen(journal);
+    expect_notes(&journal)?;
     expect(
         journal.start().map_err(fail)? == Starts(2),
         "the start count did not survive a reopen",

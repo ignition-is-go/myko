@@ -816,7 +816,7 @@ impl Life {
                         ));
                     }
                 }
-                Opened::Content(Content::Finished(finished)) => {
+                Opened::Content(Content::FinishedTransactions(finished)) => {
                     for finish in finished.transactions() {
                         let (tx, user) = (finish.transaction.to_string(), finish.user.to_string());
                         assert!(changes.iter().any(|(_, t, u)| *t == tx && *u == user));

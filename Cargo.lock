@@ -5263,7 +5263,9 @@ dependencies = [
  "blake3",
  "myko-entry",
  "myko-journal",
+ "myko-journal-redb",
  "myko-node",
+ "tempfile",
  "thiserror 2.0.20",
 ]
 

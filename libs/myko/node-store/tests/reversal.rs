@@ -18,17 +18,17 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     rc::Rc,
 };
 
 use myko_entry::{
-    Authority, Change, Content, Decision, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
-    FoundPrincipal, Keypair, ListVersion, Member, Millis, NodeList, Opened, Operation, Origin,
-    Payload, Roles, Root, Seen, Sequence, Signer as _, Signs, Subject, TypeName, WallTime,
+    Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
+    FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Payload,
+    RecordVersion, Roles, Root, Seen, Sequence, Signer as _, Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
-use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Shown, Verdict};
+use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, Shown, Verdict};
 use myko_node_store::reversal::{Histories, Refusal, RowPlan, Whose};
 
 const RECEIPT: &str = "TransactionUndo";
@@ -129,14 +129,24 @@ impl Mesh {
     /// All nodes decide that the package is at major 1.
     fn decide_level(&mut self) {
         let raises = std::iter::once((PACKAGE.into(), 1)).collect();
-        let (mut draft, record) = self.nodes[0].draft_levels(self.root, &raises).unwrap();
-        let votes = self
-            .nodes
-            .iter()
-            .map(|node| node.vote(self.root, &draft, record).unwrap())
-            .collect();
-        draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, votes));
-        self.nodes[0].write(self.root, draft).unwrap();
+        let (draft, version) = self.nodes[0].draft_levels(self.root, &raises).unwrap();
+        self.decide(0, Motion::from(&draft), version);
+    }
+
+    /// Has node `at` ask the voters for `motion`, until it is decided and in
+    /// the chain of `at`.
+    fn decide(&mut self, at: usize, motion: Motion, version: RecordVersion) {
+        let step = self.nodes[at].decide(self.root, motion, version).unwrap();
+        let mut decided = matches!(step.outcome, Some(Outcome::Decided { .. }));
+        let mut sent: VecDeque<_> = step.send.into_iter().map(|send| (at, send)).collect();
+        while let Some((from, (to, message))) = sent.pop_front() {
+            let from = self.nodes[from].id();
+            let to = self.nodes.iter().position(|node| node.id() == to).unwrap();
+            let step = self.nodes[to].answer(from, message).unwrap();
+            decided |= matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. }));
+            sent.extend(step.send.into_iter().map(|send| (to, send)));
+        }
+        assert!(decided, "the voters did not decide");
     }
 
     fn records(&self, at: usize) -> Vec<Record> {
@@ -229,7 +239,9 @@ impl Mesh {
             transaction: by.tx.as_str().into(),
             user: by.user.into(),
         };
-        self.nodes[at].finish(self.root, vec![finish]).unwrap();
+        self.nodes[at]
+            .finish_transactions(self.root, vec![finish])
+            .unwrap();
     }
 
     /// One finished transaction with one change.
@@ -445,6 +457,40 @@ fn a_row_is_not_taken_from_somebody_who_wrote_in_it() {
     mesh.undo(0, "ann", "made", "w").unwrap();
     mesh.share();
     assert!(mesh.shown(1, "r").is_empty());
+}
+
+fn decide_field(mesh: &mut Mesh, at: usize, field: &str, value: &str, version: u64) {
+    let motion = Motion {
+        ty: row_type(),
+        subject: entity("r"),
+        edit: values([(field, Some(value))].into_iter()),
+        ready: Vec::new(),
+    };
+    mesh.decide(at, motion, RecordVersion(version));
+}
+
+#[test]
+fn what_the_voters_decided_is_in_the_way_and_is_never_undone() {
+    let mut mesh = Mesh::new(2);
+    mesh.edit(0, &by("made", "ann"), "r", &[("a", "1"), ("b", "1")]);
+    mesh.edit(0, &by("mine", "ann"), "r", &[("a", "2")]);
+    mesh.share();
+    decide_field(&mut mesh, 1, "a", "7", 1);
+    mesh.share();
+    for at in 0..2 {
+        assert_eq!(list(&mesh.histories(at), "ann"), ["mine", "made"]);
+        assert!(mesh.undo(at, "ann", "mine", "u").is_err());
+        assert_eq!(mesh.shown(at, "r"), row(&[("a", "7"), ("b", "1")]));
+    }
+    // What came after the decision is undone around it.
+    mesh.edit(0, &by("later", "ann"), "r", &[("a", "3"), ("b", "3")]);
+    mesh.share();
+    assert_eq!(mesh.shown(1, "r"), row(&[("a", "7"), ("b", "3")]));
+    mesh.undo(1, "ann", "later", "v").unwrap();
+    mesh.share();
+    for at in 0..2 {
+        assert_eq!(mesh.shown(at, "r"), row(&[("a", "7"), ("b", "1")]));
+    }
 }
 
 #[test]
@@ -665,7 +711,7 @@ impl Sets {
             let (mut change, mut finished) = (None, Vec::new());
             match entry.open().unwrap() {
                 Opened::Content(Content::Change(found)) => change = Some(*found),
-                Opened::Content(Content::Finished(found)) => {
+                Opened::Content(Content::FinishedTransactions(found)) => {
                     for finish in found.transactions() {
                         finished.push((finish.transaction.to_string(), finish.user.to_string()));
                     }

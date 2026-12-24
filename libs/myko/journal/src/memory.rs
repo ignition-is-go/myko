@@ -1,8 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
 
-use crate::{Journal, JournalError, Record, Shelf};
+use crate::{Journal, JournalError, Note, Record, Shelf};
 
 /// A journal that lives in memory.
 ///
@@ -13,12 +16,30 @@ pub struct MemoryJournal {
     starts: u32,
     records: BTreeMap<EntryId, Record>,
     places: BTreeMap<(ChainId, Sequence), BTreeSet<EntryId>>,
+    notes: BTreeMap<Vec<u8>, Vec<u8>>,
+    failing: Cell<Option<Failure>>,
+}
+
+/// What a commit that returned an error left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Nothing is stored.
+    Nothing,
+    /// All of it is stored. The disk failed after that.
+    Everything,
 }
 
 impl MemoryJournal {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes the next commit fail, or takes that back. Answers what was set
+    /// and has not happened. A test sees by it what a node does when a disk
+    /// fails under it.
+    pub const fn fail_next(&self, failure: Option<Failure>) -> Option<Failure> {
+        self.failing.replace(failure)
     }
 
     /// Every record the journal stores, in entry id order. A test reads the
@@ -38,7 +59,12 @@ impl Journal for MemoryJournal {
         Ok(Starts(self.starts))
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        let failure = self.failing.take();
+        let failed = || Err(JournalError("the disk failed".to_owned()));
+        if failure == Some(Failure::Nothing) {
+            return failed();
+        }
         for record in batch {
             let header = record.header();
             self.places
@@ -58,7 +84,23 @@ impl Journal for MemoryJournal {
             };
             self.records.insert(id, record);
         }
+        self.notes
+            .extend(notes.into_iter().map(|note| (note.name, note.value)));
+        if failure == Some(Failure::Everything) {
+            return failed();
+        }
         Ok(())
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        Ok(self
+            .notes
+            .iter()
+            .map(|(name, value)| Note {
+                name: name.clone(),
+                value: value.clone(),
+            })
+            .collect())
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

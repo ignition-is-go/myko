@@ -317,7 +317,7 @@ fn write_older(folder: &Path, tx: &str, fields: &[(&str, &str)]) {
         transaction: tx.into(),
         user: "ann".into(),
     };
-    node.finish(root, vec![finish]).unwrap();
+    node.finish_transactions(root, vec![finish]).unwrap();
 }
 
 /// The rank was a text such as `"r7"` before, and is a number now.

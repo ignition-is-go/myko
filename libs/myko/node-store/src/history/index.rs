@@ -15,6 +15,14 @@
 //! and counts as a change of its own. A change that no user made is in no
 //! transaction that can end.
 //!
+//! # What the voters decided
+//!
+//! A version that the owner's voters decided is nobody's own change. It is in
+//! no transaction, whatever its entry says, so nobody can undo it. It is a
+//! change of its row like any other, and one that came after a transaction is
+//! in the way of its undo. No change of a user moves a field that was decided
+//! before, so the undo of such a change leaves the field as it was decided.
+//!
 //! The journal's commit comes first and the index follows it, so the index
 //! never names an entry that is not on the disk. Most of its own commits are
 //! not flushed. A crash takes it back to an earlier number, and the next open
@@ -29,7 +37,7 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, CONTROL, Change, Content, Control, Delivery, Edit, Finished, Opened, Origin, Root,
+    CONTROL, Change, Content, Control, Delivery, Edit, FinishedTransactions, Opened, Origin, Root,
     Subject,
 };
 use myko_journal::Record;
@@ -40,7 +48,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 2;
+const FORM: u64 = 3;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -62,7 +70,7 @@ const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 /// The chain and the entry the index reaches to.
 const HEAD: TableDefinition<&str, &str> = TableDefinition::new("head");
 /// Each row, how many changes of it are not a migration's, and whether it
-/// holds a change that did not name the one before it.
+/// holds a change that did not name the one before it, or that voters decided.
 const ROWS: TableDefinition<RowKey, (u64, bool)> = TableDefinition::new("rows");
 /// Each change of a row: its time, its flags, its transaction and its user.
 const ENTRIES: TableDefinition<RowEntry, (u64, u8, &str, &str)> = TableDefinition::new("entries");
@@ -376,14 +384,16 @@ impl<'t> Tables<'t> {
                     .map_err(fault)?;
                 self.change(root, number, &change)
             }
-            Opened::Content(Content::Finished(finished)) => self.finish(number, &finished),
+            Opened::Content(Content::FinishedTransactions(finished)) => {
+                self.finish(number, &finished)
+            }
             _ => Ok(()),
         }
     }
 
     fn level(&mut self, number: u64, change: &Change) -> Result<(), Fault> {
-        if let (Ok(Some(Control::Levels(majors))), Authority::Strict(_)) =
-            (Control::of(change), &change.authority)
+        if change.authority.decision().is_some()
+            && let Ok(Some(Control::Levels(majors))) = Control::of(change)
         {
             for (package, major) in majors.get() {
                 let key = (&**package, *major);
@@ -402,7 +412,8 @@ impl<'t> Tables<'t> {
         let (ty, id) = (&*change.ty.name, &**id);
         let migrated = change.migration(root).is_some();
         let removal = matches!(change.edit, Edit::Remove(_));
-        let origin = change.origin.as_ref();
+        let is_decided = change.authority.decision().is_some();
+        let origin = change.origin.as_ref().filter(|_| !is_decided);
         let whose = Whose {
             transaction: origin.map_or("", |origin| &origin.transaction),
             user: origin.and_then(user_of).map_or("", |user| user),
@@ -423,7 +434,9 @@ impl<'t> Tables<'t> {
             .map_err(fault)?
             .map_or((0, false), |row| row.value());
         let count = count.saturating_add(u64::from(!migrated));
-        let tangled = tangled || (!migrated && self.passes_over(ty, id, change)?);
+        // NOTE(ts): only the node's rule knows which decided version stands,
+        // so a row with one is always read by that rule.
+        let tangled = tangled || is_decided || (!migrated && self.passes_over(ty, id, change)?);
         self.rows
             .insert((ty, id), (count, tangled))
             .map_err(fault)?;
@@ -511,7 +524,7 @@ impl<'t> Tables<'t> {
 
     /// Ends each transaction that `finished` names, has a part, and is not at
     /// its end yet.
-    fn finish(&mut self, number: u64, finished: &Finished) -> Result<(), Fault> {
+    fn finish(&mut self, number: u64, finished: &FinishedTransactions) -> Result<(), Fault> {
         for finish in finished.transactions() {
             let whose = Whose {
                 transaction: &finish.transaction,

@@ -12,7 +12,7 @@ use myko_entry::{
 };
 use myko_journal::{MemoryJournal, Shelf};
 use myko_node::{Build, Draft, LevelReading, LevelRefused, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, Who, World, head_of, note, reference};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, UNSEEN, Who, World, head_of, note, reference};
 
 fn at(major: u32) -> TypeName {
     TypeName { major, ..note() }
@@ -183,11 +183,24 @@ fn decision(
     let ballot = draft
         .edit
         .ballot(owner, root, &draft.ty, &draft.subject, record, list);
+    let round = myko_entry::Round {
+        number: 1,
+        proposer: w.mesh.node(by)?.id(),
+    };
     let votes = signers
         .iter()
-        .map(|who| Ok(ballot.vote(w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
+        .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), UNSEEN, &w.mesh.key(*who)?)))
         .collect::<Outcome<Vec<_>>>()?;
-    draft.authority = Authority::Strict(Decision::new(record, list, votes));
+    let ready = if signers.is_empty() {
+        Vec::new()
+    } else {
+        let whole = w.mesh.decide(owner, root, &draft, record, signers)?;
+        whole.ready().to_vec()
+    };
+    draft.authority = Authority::Level {
+        decision: Decision::new(record, list, round, votes),
+        ready,
+    };
     let mut change = w.mesh.change(by, owner, draft)?;
     change.by = ActsBy::Statement(id(statement));
     w.mesh

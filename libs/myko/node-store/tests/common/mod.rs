@@ -17,14 +17,14 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, CONTROL, Content, Decision, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal,
-    Keypair, ListVersion, Member, Millis, NodeList, Opened, Payload, Roles, Root, Seen, Sequence,
+    Authority, CONTROL, Content, Delivery, Edit, FieldEdit, FieldEdits, FoundPrincipal, Keypair,
+    Member, Millis, Motion, NodeList, Opened, Payload, RecordVersion, Roles, Root, Seen, Sequence,
     Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
 use myko_node::{
-    Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Shown, WriteError,
+    Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Outcome, Shown, WriteError,
 };
 
 pub mod faults;
@@ -362,10 +362,61 @@ pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root
 /// Decides under `root` that `package` is at `major`.
 pub fn raise<J: Journal>(node: &mut Node<J, Keypair>, root: Root, package: &str, major: u32) {
     let raises = std::iter::once((package.into(), major)).collect();
-    let (mut draft, record) = node.draft_levels(root, &raises).unwrap();
-    let vote = node.vote(root, &draft, record).unwrap();
-    draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, vec![vote]));
-    node.write(root, draft).unwrap();
+    let (draft, version) = node.draft_levels(root, &raises).unwrap();
+    let step = node.decide(root, Motion::from(&draft), version).unwrap();
+    assert!(
+        matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. })),
+        "{step:?}"
+    );
+}
+
+/// Has the node of a closed store, which is the only voter, decide `fields` of
+/// one row as `version` of it.
+pub fn decide_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)], version: u64) {
+    let build = Build::opaque().reading(&ty.package, ty.major);
+    let (mut node, root) = node_of(folder, build);
+    let edits = fields
+        .iter()
+        .map(|(field, value)| FieldEdit {
+            field: (*field).into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::new(Vec::new()),
+        })
+        .collect();
+    let motion = Motion {
+        ty: ty.clone(),
+        subject: Subject::Entity(id.into()),
+        edit: Edit::Fields(FieldEdits::new(edits).unwrap()),
+        ready: Vec::new(),
+    };
+    let step = node.decide(root, motion, RecordVersion(version)).unwrap();
+    assert!(
+        matches!(step.outcome, Some(Outcome::Decided { entry: Some(_), .. })),
+        "{step:?}"
+    );
+}
+
+/// How many entries of the chain of a closed store carry a decision of a row.
+pub fn decisions(folder: &Path) -> usize {
+    let (node, _) = node_of(folder, Build::opaque());
+    let chain = *node.journal().chains().unwrap().first().unwrap();
+    let mut found = 0;
+    let mut number = Some(Sequence::FIRST);
+    while let Some(at) = number {
+        let records = node.journal().at(&chain, at).unwrap();
+        let Some(record) = records.first() else {
+            return found;
+        };
+        if let Delivery::Full(entry) = record.delivery()
+            && let Ok(Opened::Content(Content::Change(change))) = entry.open()
+            && &*change.ty.package != CONTROL
+            && change.authority.decision().is_some()
+        {
+            found += 1;
+        }
+        number = at.next();
+    }
+    found
 }
 
 /// Writes one row into the chain of a closed store's node, as another build
@@ -424,7 +475,7 @@ pub mod held {
 
     use myko::{prelude::*, wire::MEvent};
     use myko_entry::{ChainId, EntryId, Sequence, Starts};
-    use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+    use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
     use myko_node_store::{DataFolder, NodeStore, StoreOptions};
 
     use super::note::StoreNote;
@@ -591,7 +642,11 @@ pub mod held {
             self.control.lock().records.start()
         }
 
-        fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        fn commit_noted(
+            &mut self,
+            batch: Vec<Record>,
+            notes: Vec<Note>,
+        ) -> Result<(), JournalError> {
             let mut disk = self.control.lock();
             if disk.hold && disk.passes == 0 {
                 disk.holds += 1;
@@ -610,7 +665,7 @@ pub mod held {
                 return Err(JournalError("the disk refused the commit".to_owned()));
             }
             let count = batch.len();
-            disk.records.commit(batch)?;
+            disk.records.commit_noted(batch, notes)?;
             disk.committed += count;
             disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
@@ -623,6 +678,10 @@ pub mod held {
                 return Err(JournalError("the disk said nothing more".to_owned()));
             }
             Ok(())
+        }
+
+        fn notes(&self) -> Result<Vec<Note>, JournalError> {
+            self.read(MemoryJournal::notes)
         }
 
         fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

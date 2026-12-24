@@ -1889,7 +1889,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         }
         let root = Root::Principal(self.owner);
         let finishing = self.finishing.clone();
-        let (made, written) = self.append(|node| node.finish(root, finishing));
+        let (made, written) = self.append(|node| node.finish_transactions(root, finishing));
         if let Some(made) = made {
             self.ended.extend(self.finishing.iter().map(pair_of));
             self.made.push(Made::Finished(

@@ -59,7 +59,7 @@ fn cast(draft: &Draft, b: &Ballot) -> Cast {
 /// healing, A’s delayed effects are refused. A voter is replaced, and a stale
 /// voter rejoins without acting on its old view
 #[test]
-#[ignore = "needs strict commit: votes gathered between nodes; then node list change: replacing a voter"]
+#[ignore = "needs node list change: replacing a voter"]
 fn three_voter_handover() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let first = relaxed("resource", "holder", b"a")?;
@@ -167,7 +167,6 @@ fn three_voter_handover() -> Outcome {
 /// Two groups of nodes, each close together and far from the other, cannot
 /// both assign the same resource
 #[test]
-#[ignore = "needs strict commit: votes gathered between nodes, each voter keeping its promise"]
 fn two_separate_groups() -> Outcome {
     for near_first in [true, false] {
         let (mut w, [near, far_one, far_two]) = World::trio()?;

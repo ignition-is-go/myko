@@ -12,6 +12,7 @@ use crate::{
     header::{ChainHead, ContentHash, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    reads::{SignedReads, read_ready, write_ready},
     statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
     subject::{Payload, Subject, TypeName},
@@ -19,7 +20,7 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/4";
+const CHANGE: &str = "myko/change/5";
 const RECEIPT: &str = "myko/receipt/1";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 const FINISHED: &str = "myko/finished/1";
@@ -89,7 +90,7 @@ impl Sealed {
             CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
-            FINISHED => Content::Finished(Finished::read(&mut reader)?),
+            FINISHED => Content::FinishedTransactions(FinishedTransactions::read(&mut reader)?),
             other => match Statement::read(other, &mut reader)? {
                 Some(statement) => Content::Statement(Box::new(statement)),
                 None => return Ok(Opened::UnknownKind(other.to_owned())),
@@ -123,7 +124,7 @@ pub enum Content {
     Change(Box<Change>),
     Receipt(Receipt),
     ChangeNodes(ListChange),
-    Finished(Finished),
+    FinishedTransactions(FinishedTransactions),
     Statement(Box<Statement>),
 }
 
@@ -160,7 +161,7 @@ impl Content {
                 change.write(&mut writer);
                 writer.finish()
             }
-            Self::Finished(finished) => {
+            Self::FinishedTransactions(finished) => {
                 let mut writer = Writer::new(FINISHED);
                 finished.write(&mut writer);
                 writer.finish()
@@ -375,7 +376,7 @@ impl Edit {
         self
     }
 
-    fn write(&self, writer: &mut Writer) {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         match self {
             Self::Fields(fields) => {
                 writer.tag(1).list(&fields.0, |writer, edit| {
@@ -394,7 +395,7 @@ impl Edit {
         }
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         match reader.tag("the edit")? {
             1 => {
                 let edits = reader.list("the fields", |reader| {
@@ -437,8 +438,6 @@ impl Edit {
         record: RecordVersion,
         list: ListVersion,
     ) -> Ballot {
-        let mut writer = Writer::new("myko/edit/1");
-        self.write(&mut writer);
         Ballot {
             owner,
             root,
@@ -446,8 +445,18 @@ impl Edit {
             subject: subject.clone(),
             record,
             list,
-            change: Digest::of("myko/edit-hash/1", &writer.finish()),
+            change: self.hash(ty, subject),
         }
+    }
+
+    /// The hash of this edit of `subject`. It covers the type and the subject
+    /// as well: a promise shows the hash alone, and it must name one change.
+    pub(crate) fn hash(&self, ty: &TypeName, subject: &Subject) -> Digest {
+        let mut writer = Writer::new("myko/motion/1");
+        ty.write(&mut writer);
+        subject.write(&mut writer);
+        self.write(&mut writer);
+        Digest::of("myko/motion-hash/1", &writer.finish())
     }
 }
 
@@ -456,6 +465,32 @@ impl Edit {
 pub enum Authority {
     Relaxed,
     Strict(Decision),
+    /// A decision of a root's level, with what the voters said they read. The
+    /// votes cover the change and not the statements, which prove themselves.
+    Level {
+        decision: Decision,
+        ready: Vec<SignedReads>,
+    },
+}
+
+impl Authority {
+    /// What the voters decided. `None` for a relaxed change.
+    #[must_use]
+    pub const fn decision(&self) -> Option<&Decision> {
+        match self {
+            Self::Relaxed => None,
+            Self::Strict(decision) | Self::Level { decision, .. } => Some(decision),
+        }
+    }
+
+    /// What the voters said they read.
+    #[must_use]
+    pub fn ready(&self) -> &[SignedReads] {
+        match self {
+            Self::Relaxed | Self::Strict(_) => &[],
+            Self::Level { ready, .. } => ready,
+        }
+    }
 }
 
 /// A person's proof, made for one change, as the provider issued it.
@@ -555,7 +590,7 @@ fn read_text_if(
 /// part of the transaction, and a later statement about it says nothing. It
 /// says nothing of entries in other chains.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finished {
+pub struct FinishedTransactions {
     pub writer: NodeId,
     transactions: Vec<Finish>,
 }
@@ -570,7 +605,7 @@ pub struct Finish {
     pub user: Arc<str>,
 }
 
-impl Finished {
+impl FinishedTransactions {
     /// `None` when no transaction is named, or one is named twice.
     #[must_use]
     pub fn new(writer: NodeId, mut transactions: Vec<Finish>) -> Option<Self> {
@@ -637,6 +672,12 @@ pub struct Change {
 }
 
 impl Change {
+    /// The hash a vote for this change covers.
+    #[must_use]
+    pub fn motion_hash(&self) -> Digest {
+        self.edit.hash(&self.ty, &self.subject)
+    }
+
     /// What a voter signs to agree to this change as `record` of its subject.
     #[must_use]
     pub fn ballot(
@@ -676,6 +717,11 @@ impl Change {
             Authority::Strict(decision) => {
                 writer.tag(1);
                 decision.write(writer);
+            }
+            Authority::Level { decision, ready } => {
+                writer.tag(2);
+                decision.write(writer);
+                write_ready(writer, ready);
             }
         }
         match &self.fresh_proof {
@@ -724,6 +770,10 @@ impl Change {
             authority: match reader.tag("the authority")? {
                 0 => Authority::Relaxed,
                 1 => Authority::Strict(Decision::read(reader)?),
+                2 => Authority::Level {
+                    decision: Decision::read(reader)?,
+                    ready: read_ready(reader)?,
+                },
                 tag => {
                     return Err(Malformed::UnknownTag {
                         what: "authority",

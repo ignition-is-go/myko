@@ -8,7 +8,7 @@ use std::{
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -21,6 +21,8 @@ pub struct Grouped<J> {
     /// It is shared with the readers of [`Grouped::stored`].
     inner: Arc<Mutex<Option<J>>>,
     waiting: RefCell<Waiting>,
+    /// Records on the disk that [`Grouped::flush_records`] has not returned.
+    untold: RefCell<Vec<Record>>,
     /// How many records may wait before a commit flushes them by itself.
     spill: Cell<Option<usize>>,
     reopen: Option<RefCell<Reopen<J>>>,
@@ -75,6 +77,7 @@ impl<J: Journal> Grouped<J> {
         Self {
             inner: Arc::new(Mutex::new(Some(inner))),
             waiting: RefCell::default(),
+            untold: RefCell::default(),
             spill: Cell::new(None),
             reopen: None,
         }
@@ -164,17 +167,26 @@ impl<J: Journal> Grouped<J> {
         self.flush_records().map(|records| records.len())
     }
 
-    /// As [`Self::flush`], and returns the records.
+    /// As [`Self::flush`], and returns every record that reached the disk
+    /// since the last call. A note takes what waits to the disk with it, so
+    /// some of them can have been there before this.
     pub(crate) fn flush_records(&self) -> Result<Vec<Record>, JournalError> {
+        self.flush_noted(Vec::new())?;
+        Ok(std::mem::take(&mut *self.untold.borrow_mut()))
+    }
+
+    fn flush_noted(&self, notes: Vec<Note>) -> Result<(), JournalError> {
         let batch = self.waiting.borrow().batch.clone();
-        if batch.is_empty() {
-            return Ok(batch);
+        if batch.is_empty() && notes.is_empty() {
+            return Ok(());
         }
         lock(&self.inner)
             .as_mut()
             .ok_or_else(closed)?
-            .commit(batch)?;
-        Ok(std::mem::take(&mut *self.waiting.borrow_mut()).batch)
+            .commit_noted(batch, notes)?;
+        let stored = std::mem::take(&mut *self.waiting.borrow_mut()).batch;
+        self.untold.borrow_mut().extend(stored);
+        Ok(())
     }
 
     /// What is on the disk, for a reader on any thread.
@@ -186,14 +198,20 @@ impl<J: Journal> Grouped<J> {
         lock(&self.inner).as_mut().ok_or_else(closed)?.start()
     }
 
-    fn take_in(&self, batch: Vec<Record>) -> Result<(), JournalError> {
+    /// Notes are not grouped. A voter's answer leaves once its note is stored,
+    /// and a note may speak of entries that wait, so all of it goes to the
+    /// disk in one commit.
+    ///
+    /// A note that failed does not wait. The node that wrote it is stopped and
+    /// its answer never left.
+    fn take_in(&self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         let mut waiting = self.waiting.borrow_mut();
         waiting.index.commit(batch.clone())?;
         waiting.batch.extend(batch);
         let count = waiting.batch.len();
         drop(waiting);
-        if self.spill.get().is_some_and(|full| count >= full) {
-            self.flush()?;
+        if !notes.is_empty() || self.spill.get().is_some_and(|full| count >= full) {
+            self.flush_noted(notes)?;
         }
         Ok(())
     }
@@ -231,8 +249,12 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.count_start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.take_in(batch)
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.0.take_in(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.0.notes()
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -265,8 +287,12 @@ impl<J: Journal> Journal for Grouped<J> {
         self.count_start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.take_in(batch)
+    fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.take_in(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.read(J::notes)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -331,5 +357,42 @@ impl<J: Journal> Journal for Grouped<J> {
         }
         aside.sort_by_key(|record| record.header().id());
         Ok(aside)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use myko_journal::{Journal as _, MemoryJournal, Note};
+    use myko_journal_redb::{Options, RedbJournal};
+
+    use super::Grouped;
+    use crate::NodeStore;
+
+    /// The history index takes what a flush returns. A note stores the entries
+    /// that wait before that flush, and the index must not miss them.
+    #[test]
+    fn the_next_flush_returns_what_a_note_took_to_the_disk() {
+        let folder = crate::test_folder("note-untold").unwrap();
+        NodeStore::open(&folder).unwrap().close().unwrap();
+        let disk = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+        let chain = *disk.chains().unwrap().first().unwrap();
+        let record = disk
+            .at(&chain, myko_entry::Sequence::FIRST)
+            .unwrap()
+            .remove(0);
+
+        let mut journal = Grouped::new(MemoryJournal::default());
+        journal.commit(vec![record.clone()]).unwrap();
+        let note = Note {
+            name: b"key".to_vec(),
+            value: b"value".to_vec(),
+        };
+        journal.commit_noted(Vec::new(), vec![note]).unwrap();
+        assert_eq!(journal.waiting(), 0);
+        assert_eq!(journal.flush_records().unwrap(), [record]);
+        assert_eq!(journal.flush_records().unwrap(), []);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

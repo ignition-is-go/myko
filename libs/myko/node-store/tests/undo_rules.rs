@@ -31,16 +31,22 @@ use myko::{
     entities::undo::{UndoTransaction, UndoTransactions},
     hyphae::Gettable as _,
     identity::UserId,
+    item::item_origin,
     prelude::*,
     request::RequestContext,
-    server::HistoryReplayProvider,
+    server::{
+        HandlerRegistry, HistoryEntityKey, HistoryFilter, HistoryReplayProvider, HistoryUpdate,
+    },
+    wire::QueryWindow,
 };
 use myko_auth::{
     AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
     PrincipalKind,
 };
+use myko_entry::TypeName;
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::{DurableStore as _, MykoServer};
+use pair_item::{RulePair, RulePairId};
 
 mod item {
     use myko::prelude::*;
@@ -48,6 +54,16 @@ mod item {
     #[myko_item(undoable)]
     pub struct RuleRow {
         pub value: i64,
+    }
+}
+
+mod pair_item {
+    use myko::prelude::*;
+
+    #[myko_item(undoable)]
+    pub struct RulePair {
+        pub voted: i64,
+        pub free: i64,
     }
 }
 
@@ -761,4 +777,140 @@ fn the_id_of_an_undo_that_is_used_again_lists_nothing_again() {
         assert_eq!(life.live("ben"), [("undo".to_owned(), false)]);
     });
     done(&folder, life);
+}
+
+// ---- what the voters decided ----
+
+fn pair(life: &Life) -> (i64, i64) {
+    let id = RulePairId::from(Arc::<str>::from("p"));
+    let row = life.server.ctx().entity_snapshot::<RulePair>(&id).unwrap();
+    (row.voted, row.free)
+}
+
+fn edit_pair(life: &Life, tx: &str, voted: i64, free: i64) {
+    let context = command(&life.server, "ann", tx);
+    let id = "p".into();
+    context.emit_set(&RulePair { voted, free, id }).unwrap();
+    drop(context);
+    life.store.flush().unwrap();
+}
+
+/// A decided version is no transaction, and no undo takes it back or writes
+/// one. Before a transaction it stays as it is, and after one it is in the way.
+#[test]
+fn an_undo_leaves_what_the_voters_decided() {
+    let folder = common::folder("undo-decided");
+    let origin = item_origin("RulePair").unwrap();
+    let ty = TypeName::new(origin.package, "RulePair", origin.major);
+    let life = Life::open(&folder);
+    edit_pair(&life, "made", 1, 1);
+    edit_pair(&life, "before", 2, 2);
+    life.close();
+    common::decide_row(&folder, &ty, "p", &[("voted", "7")], 1);
+
+    let life = Life::open(&folder);
+    let life = and_after_a_restart(&folder, life, |life| {
+        assert_eq!(pair(life), (7, 2));
+        // Only the user's own changes are listed, each with the decision in
+        // its way.
+        assert_eq!(
+            life.live("ann"),
+            [("before".to_owned(), true), ("made".to_owned(), true)]
+        );
+        let refused = life.undo("ann", "before", "u").unwrap_err();
+        assert!(refused.contains("conflicts"), "{refused}");
+        assert_eq!(pair(life), (7, 2));
+    });
+
+    // A change after it moves only the field that nobody voted on, and its
+    // undo takes back that one.
+    edit_pair(&life, "after", 7, 3);
+    let life = and_after_a_restart(&folder, life, |life| assert_eq!(pair(life), (7, 3)));
+    life.undo("ann", "after", "u-after").unwrap();
+    let life = and_after_a_restart(&folder, life, |life| assert_eq!(pair(life), (7, 2)));
+
+    // A change of the decided field takes no part, so its undo changes nothing
+    // of it.
+    edit_pair(&life, "against", 9, 4);
+    life.close();
+    let life = Life::open(&folder);
+    assert_eq!(pair(&life), (7, 4));
+    life.undo("ann", "against", "u-against").unwrap();
+    let life = and_after_a_restart(&folder, life, |life| assert_eq!(pair(life), (7, 2)));
+    life.close();
+    assert_eq!(common::decisions(&folder), 1, "an undo decided something");
+
+    // The next version is in the way of what came between the two.
+    let life = Life::open(&folder);
+    edit_pair(&life, "between", 7, 5);
+    life.close();
+    common::decide_row(&folder, &ty, "p", &[("voted", "8")], 2);
+    let life = Life::open(&folder);
+    assert_eq!(pair(&life), (8, 5));
+    assert!(life.undo("ann", "between", "u-between").is_err());
+    assert_eq!(pair(&life), (8, 5));
+    done(&folder, life);
+}
+
+/// A store that stopped has a history and cannot read it, which is not the
+/// same as one with no history.
+#[test]
+fn a_stopped_store_never_answers_as_if_there_were_no_history() {
+    let folder = common::folder("undo-stopped");
+    let life = Life::open(&folder);
+    life.edit("ann", "one", &[("a", 1)]);
+    let history = life.history();
+    let ann = UserId::from("ann");
+    let key = HistoryEntityKey::new("RuleRow", "a");
+    assert!(history.transaction_exists("one").unwrap());
+    let mut feed = history.subscribe_history(HistoryFilter::default()).unwrap();
+    let store = Arc::clone(&life.store);
+    life.close();
+
+    let fed = match feed.poll(LIMIT) {
+        Ok(HistoryUpdate::Reset(_)) => feed.poll(LIMIT),
+        update => update,
+    };
+    let answers = [
+        ("exists", history.transaction_exists("one").err()),
+        ("boundary", history.undo_boundary_exists("b").err()),
+        ("transaction", history.transaction_history("one").err()),
+        (
+            "of the user",
+            history.user_transaction_history(&ann, "one", &[]).err(),
+        ),
+        ("latest", history.latest_user_transaction(&ann).err()),
+        ("page", history.user_transaction_page(&ann, None, 9).err()),
+        ("event", history.entity_event_at(&key, 9).err()),
+        (
+            "row",
+            history
+                .entity_history_page(
+                    &key,
+                    &QueryWindow {
+                        offset: 0,
+                        limit: 9,
+                    },
+                )
+                .err(),
+        ),
+        (
+            "replay",
+            history
+                .replay_to_store("2100-01-01T00:00:00Z", &HandlerRegistry::new())
+                .err(),
+        ),
+        ("feed", fed.err()),
+        ("flush", store.flush().err()),
+    ];
+    for (what, answer) in answers {
+        let error = answer.unwrap_or_else(|| panic!("{what} was answered"));
+        assert!(error.contains("closed"), "{what}: {error}");
+    }
+    // The live list has no page to show, which is not an empty one.
+    if let Ok(list) = history.undo_list_source(&UserId::from("eve")) {
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(list.get().page.is_none(), "{:?}", list.get());
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
