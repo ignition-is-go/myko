@@ -675,9 +675,8 @@ impl<'a, J: Journal, S: Signer> Answering<'a, J, S> {
         }
         for id in lacks {
             let kept = self.node.engine.kept(id).filter(|kept| {
-                kept.root == self.root
-                    && self.node.engine.is_linked(id)
-                    && served.contains(&kept.chain)
+                // A chain is of one root, so this leaves out every other.
+                self.node.engine.is_linked(id) && served.contains(&kept.chain)
             });
             if !self.look(kept)? {
                 return Ok(());

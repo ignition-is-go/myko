@@ -8,7 +8,8 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Access, ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Grant,
-    Holder, ListVersion, Part, Placing, Reply, Root, Scope, Sequence, Statement, Subject,
+    Holder, ListVersion, Part, Placing, PrincipalId, Reply, Root, Scope, Sequence, Statement,
+    Subject,
 };
 use myko_journal::Journal as _;
 use myko_node::{Awaiting, Build, Draft, End, Gap, Refusal, Verdict};
@@ -2078,8 +2079,8 @@ fn an_ask_lists_as_many_chains_as_there_is_room_for() -> Outcome {
 
 /// An asker with two headers of one chain, and a node of the owner that says
 /// something of both by number. `answer` is what it says, given the head of
-/// the first one. Answers the gaps in `part` after it.
-fn told_of_two(part: &Part, answer: impl Fn(ChainHead) -> Reply) -> Outcome<Vec<Gap>> {
+/// each. Answers the gaps in `part` after it.
+fn told_of_two(part: &Part, answer: impl Fn([ChainHead; 2]) -> Reply) -> Outcome<Vec<Gap>> {
     let (mut w, [a, _, asker]) = World::trio()?;
     let (first, second) = (
         w.mesh.write(a, w.project, "b", "title", b"one")?,
@@ -2088,7 +2089,7 @@ fn told_of_two(part: &Part, answer: impl Fn(ChainHead) -> Reply) -> Outcome<Vec<
     want(&mut w, asker, std::slice::from_ref(part))?;
     let source = w.mesh.node(a)?.key();
     let mut walk = w.mesh.node(asker)?.walk(w.project, source);
-    let said = answer(head_of(&first)?);
+    let said = answer([head_of(&first)?, head_of(&second)?]);
     let from_first = first.header().number().ok_or("no number")?;
     let mut is_told = false;
     while w
@@ -2121,8 +2122,8 @@ fn told_of_two(part: &Part, answer: impl Fn(ChainHead) -> Reply) -> Outcome<Vec<
 /// Past it the chain that it holds may be another branch.
 #[test]
 fn what_a_source_says_past_the_entry_it_names_is_not_taken() -> Outcome {
-    let left = told_of_two(&one("a"), |head| {
-        Reply::decode(&all_outside(2, 2, vec![head])).unwrap_or(Reply::Nothing)
+    let left = told_of_two(&one("a"), |[first, _]| {
+        Reply::decode(&all_outside(2, 2, vec![first])).unwrap_or(Reply::Nothing)
     })?;
     assert!(
         left.iter()
@@ -2136,12 +2137,9 @@ fn what_a_source_says_past_the_entry_it_names_is_not_taken() -> Outcome {
 /// is outside of it. Only which entity the entry changes settles that.
 #[test]
 fn no_entry_is_outside_of_what_an_entity_contains() -> Outcome {
-    let left = told_of_two(&Part::Under(at("a")), |head| Reply::Named {
+    let left = told_of_two(&Part::Under(at("a")), |[_, second]| Reply::Named {
         entries: Vec::new(),
-        by: vec![ChainHead {
-            number: head.number.next().unwrap_or(head.number),
-            ..head
-        }],
+        by: vec![second],
         outside: vec![(0, vec![(0, 9)]), (1, vec![(0, 9)])],
         labels: Vec::new(),
         done: 9,
@@ -2244,5 +2242,135 @@ fn a_change_that_the_source_cannot_place_is_fetched() -> Outcome {
     }
     assert_eq!(gaps(&w, asker, &part)?, []);
     assert_eq!(w.mesh.node(asker)?.list(w.project, &part).value.len(), 1);
+    Ok(())
+}
+
+/// The parts of a reply that speak of entries by count.
+fn said(reply: &[u8]) -> Outcome<(Vec<ChainHead>, usize, usize, u64)> {
+    match Reply::decode(reply)? {
+        Reply::Named {
+            by,
+            outside,
+            labels,
+            done,
+            ..
+        } => Ok((by, outside.len(), labels.len(), done)),
+        _ => Err("it says nothing of entries".into()),
+    }
+}
+
+/// Past a fork a number is of more than one entry, so a source stops there.
+#[test]
+fn a_source_speaks_by_number_only_before_a_fork() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let opens = w.mesh.write(c, w.project, "a", "title", b"one")?;
+    let start = w.mesh.snapshot(c)?;
+    let mut entries = vec![opens.clone()];
+    for value in [b"two", b"six"] {
+        w.mesh.roll_back(c, start.clone())?;
+        for _ in 0..2 {
+            entries.push(w.mesh.write(c, w.project, "a", "title", value)?);
+        }
+    }
+    for entry in &entries {
+        w.mesh.deliver(a, entry)?;
+    }
+    let ask = Numbers(opens.header().chain()).ask(w.project, &[one("b")]);
+    let (by, ..) = said(&reply(&mut w, a, b, &ask, ROOM)?)?;
+    assert_eq!(by, [head_of(&opens)?]);
+    Ok(())
+}
+
+/// A source gives no fact about a grant that may be the asker's own, and
+/// calls no entry outside of what an entity contains.
+#[test]
+fn a_source_leaves_open_what_it_cannot_say() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Principal(PrincipalId::parse(&format!(
+            "principal-blake3:{}",
+            "1".repeat(64)
+        ))?),
+        access: Access::Read,
+        scope: one_scope("b"),
+        not_before: None,
+        not_after: None,
+    });
+    let grant = w.mesh.node_mut(a)?.state(w.project, grant)?;
+    let other = w.mesh.write(a, w.project, "b", "title", b"one")?;
+    let root = w.project;
+    let cases = [
+        (&grant, one("a"), (0, 0)),
+        (&grant, Part::Under(at("a")), (0, 0)),
+        (&other, one("a"), (1, 1)),
+        (&other, Part::Under(at("a")), (0, 1)),
+    ];
+    for (entry, part, wanted) in cases {
+        let ask = about(root, &[part], vec![entry.header().id()], Vec::new());
+        let (_, outside, labels, _) = said(&reply(&mut w, a, b, &ask, ROOM)?)?;
+        assert_eq!((outside, labels), wanted);
+    }
+    Ok(())
+}
+
+/// What a source cannot explain, and what it was told, goes on to who asks.
+#[test]
+fn a_partial_source_passes_on_its_doubt_and_what_it_was_told() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    let part = Part::Under(at("x"));
+    w.mesh.write_seen(a, w.project, &put("m", "x")?)?;
+    let other = w.mesh.write(a, w.project, "z", "title", b"one")?;
+    want(&mut w, b, std::slice::from_ref(&part))?;
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &other)?, Some(false));
+    want(&mut w, asker, std::slice::from_ref(&part))?;
+    walk(&mut w, b, asker)?;
+    assert_eq!(whole(&w, asker, &other)?, Some(false));
+    assert_eq!(gaps(&w, asker, &part)?, []);
+
+    let (mut w, [_, b, c]) = World::trio()?;
+    let hidden = w.mesh.write(c, w.project, "a", "title", b"one")?;
+    w.mesh.deliver_header(b, &hidden)?;
+    let asker = guest(&mut w, b, "guest", &["a"])?;
+    want(&mut w, asker, &[one("a")])?;
+    walk(&mut w, b, asker)?;
+    assert_eq!(whole(&w, asker, &hidden)?, Some(false));
+    assert!(!gaps(&w, asker, &one("a"))?.is_empty());
+    Ok(())
+}
+
+/// Each entry that is named takes room in a reply, also one that the source
+/// does not hold. What an entry rests on is given whole or in the next one.
+#[test]
+fn a_source_does_no_more_for_an_ask_than_the_room_is_worth() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let first = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let second = w.mesh.write(a, w.project, "a", "title", b"two")?;
+    let root = w.project;
+    let unknown = (0..9)
+        .map(|number| EntryId::parse(&format!("entry-blake3:{number:064x}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ask = about(root, &[one("a")], unknown, Vec::new());
+    let (.., done) = said(&reply(&mut w, a, b, &ask, 3)?)?;
+    assert_eq!(done, 3);
+    let rests = vec![first.header().id(), second.header().id()];
+    let ask = about(root, &[one("a")], Vec::new(), rests);
+    let (.., done) = said(&reply(&mut w, a, b, &ask, 1)?)?;
+    assert_eq!(done, 1);
+    Ok(())
+}
+
+/// A node that copied what an entity contains knows each entity it follows
+/// by that. It says nothing for one that it does not follow.
+#[test]
+fn what_an_entity_contains_makes_sure_only_what_is_followed() -> Outcome {
+    let (mut w, [a, asker]) = World::pair()?;
+    w.mesh.write_seen(a, w.project, &put("m", "x")?)?;
+    want(&mut w, asker, &[Part::Under(at("x"))])?;
+    walk(&mut w, a, asker)?;
+    for id in ["x", "m"] {
+        assert_eq!(gaps(&w, asker, &one(id))?, []);
+    }
+    assert_eq!(gaps(&w, asker, &one("z"))?, [Gap::NeverWalked]);
     Ok(())
 }
