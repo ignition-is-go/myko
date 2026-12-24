@@ -333,6 +333,11 @@ fn a_promise_holds_within_one_list_version() -> Outcome {
         ..a
     };
     assert!(!attempt.holds_the_round(&third, &memory));
+    let promised_again = Memory {
+        promised: Some((third.list, attempt.term.round)),
+        ..memory
+    };
+    assert!(!attempt.holds_the_round(&third, &promised_again));
     // The same round number under another list is another round, in which a
     // voter may sign another change.
     let (voted, _) = b
@@ -770,6 +775,21 @@ fn a_change_is_judged_by_itself_and_the_version_below() -> Outcome {
     ] {
         assert!(ask(&voters, C, &none, &over(&allowed)?)?.is_ok());
     }
+
+    // A sole voter asks nobody, so it is held to the same before it signs.
+    let nodes = list(&[A])?;
+    let a_key = key(A);
+    let knows = Memory {
+        finished: Some(finished(&up, 1, &[A])),
+        ..Memory::default()
+    };
+    let lower = (RecordVersion(2), down);
+    assert_eq!(
+        on(&nodes, A, &a_key)
+            .decide_alone(&knows, &term, Some(&lower))
+            .err(),
+        Some(ProposalRefused::LowersALevel)
+    );
 
     let end = |major| EntityRef {
         ty: TypeName::new("strict-rules", "Note", major),

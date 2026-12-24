@@ -10,9 +10,10 @@
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use myko_entry::{
-    ChainId, Content, Delivery, Entry, EntryId, Finished, FoundPrincipal, Keypair, Link,
-    ListVersion, Member, Message, Millis, Motion, NodeId, NodeList, Place, PublicKey, Receipt,
-    RecordId, RecordVersion, Root, Sequence, Signature, Signer, Starts, WallTime,
+    ChainId, Content, Decision, Declined, Delivery, Entry, EntryId, Finished, FoundPrincipal,
+    Keypair, Link, ListVersion, Member, Message, Millis, Motion, NodeId, NodeList, Place,
+    PublicKey, Receipt, RecordId, RecordVersion, Root, Sequence, Signature, Signer, Starts,
+    WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
@@ -410,6 +411,47 @@ fn only_voters_take_part() -> Outcome {
     let from = w.mesh.node(a)?.id();
     let answer = w.mesh.node_mut(outsider)?.answer(from, ask)?;
     assert!(answer.send.is_empty() && answer.outcome.is_none());
+    Ok(())
+}
+
+/// A voter that declines says which version is finished. The proposer takes it
+/// only with its proof, and only for the record it asked about.
+#[test]
+fn a_finished_record_from_a_voter_is_checked() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let project = w.project;
+    let (one, job) = (Motion::from(&holds("a")?), record(project)?);
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, one.clone(), RecordVersion(1))?;
+    let term = step.send[0].1.term().clone();
+    let from = w.mesh.node(b)?.id();
+    let finished = |w: &World, motion: &Motion, voters: &[Who]| -> Outcome<Finished> {
+        let ballot = motion.ballot(w.owner, project, RecordVersion(1), ListVersion::FIRST);
+        let votes = voters
+            .iter()
+            .map(|who| Ok(ballot.vote(&term.round, w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
+            .collect::<Outcome<Vec<_>>>()?;
+        Ok(Finished {
+            motion: motion.clone(),
+            decision: Decision::new(RecordVersion(1), ListVersion::FIRST, term.round, votes),
+        })
+    };
+    let other = Motion::from(&relaxed("other", HOLDER, b"a")?);
+    for (told, is_taken) in [
+        (finished(&w, &one, &[b])?, false),
+        (finished(&w, &other, &[b, c])?, false),
+        (finished(&w, &one, &[b, c])?, true),
+    ] {
+        let declined = Message::Declined {
+            term: term.clone(),
+            why: Declined::Finished(Box::new(told)),
+        };
+        let step = w.mesh.node_mut(a)?.answer(from, declined)?;
+        assert_eq!(step.outcome.is_some(), is_taken);
+        assert_eq!(w.mesh.node(a)?.newest(&job).is_some(), is_taken);
+    }
     Ok(())
 }
 
