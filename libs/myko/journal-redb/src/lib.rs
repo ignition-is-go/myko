@@ -137,7 +137,8 @@ pub enum OpenError {
 /// A journal kept in one redb file or storage backend.
 #[derive(Debug)]
 pub struct RedbJournal {
-    db: Database,
+    /// `None` only while the journal is dropped.
+    db: Option<Database>,
     /// The open lock file, held for the life of the journal. `None` for a
     /// journal opened on a backend, which locks its own storage.
     #[allow(
@@ -199,6 +200,17 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// The name of the lock file kept beside a journal file.
 fn lock_path(path: &Path) -> Result<PathBuf, OpenError> {
     sibling(path, ".lock")
+}
+
+impl Drop for RedbJournal {
+    /// redb commits what it freed when a database is closed, and panics when it
+    /// meets a damaged page there. The caller's thread must outlive that. The
+    /// next open names the damage.
+    fn drop(&mut self) {
+        let db = self.db.take();
+        // The message of the panic is already on the panic hook.
+        drop(catch_unwind(AssertUnwindSafe(move || drop(db))));
+    }
 }
 
 /// What a probe found in storage.
@@ -387,7 +399,7 @@ impl RedbJournal {
                 error => database_error(error),
             })?;
         let journal = Self::new(db);
-        if matches!(identify(&journal.db)?, Found::Empty) {
+        if matches!(identify(journal.db().map_err(open_failed)?)?, Found::Empty) {
             journal.initialize().map_err(open_failed)?;
         }
         Ok(Some(journal))
@@ -395,10 +407,14 @@ impl RedbJournal {
 
     const fn new(db: Database) -> Self {
         Self {
-            db,
+            db: Some(db),
             lock: None,
             broken: OnceLock::new(),
         }
+    }
+
+    fn db(&self) -> Result<&Database, StorageError> {
+        self.db.as_ref().ok_or(StorageError::DatabaseClosed)
     }
 
     /// Runs one journal call, unless an earlier one left the journal in doubt.
@@ -440,7 +456,7 @@ impl RedbJournal {
 
     /// A write transaction that is durable once its commit returns.
     fn write(&self) -> Result<WriteTransaction, redb::Error> {
-        let mut txn = self.db.begin_write()?;
+        let mut txn = self.db()?.begin_write()?;
         txn.set_durability(Durability::Immediate)?;
         // Two-phase commit keeps a torn write from passing as a commit, and
         // quick repair keeps recovery after a crash from walking the file.
@@ -463,7 +479,7 @@ impl RedbJournal {
     ) -> Result<T, JournalError> {
         self.guarded(|| {
             call().inspect_err(|_| {
-                if self.db.begin_write().is_err() {
+                if self.db().is_ok_and(|db| db.begin_write().is_err()) {
                     self.broken.get_or_init(|| FAILED);
                 }
             })
@@ -765,14 +781,14 @@ impl RedbJournal {
     }
 
     fn entry_unguarded(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
         let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
         Self::read_record(&records, &set_aside, &id.to_string())
     }
 
     fn at_unguarded(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
         let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
         let places = read.open_multimap_table(PLACES).map_err(storage)?;
@@ -795,7 +811,7 @@ impl RedbJournal {
     }
 
     fn top_unguarded(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let places = read.open_multimap_table(PLACES).map_err(storage)?;
         let chain = chain.to_string();
         let last = places
@@ -809,7 +825,7 @@ impl RedbJournal {
     }
 
     fn chains_unguarded(&self) -> Result<Vec<ChainId>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let chains = read.open_table(CHAINS).map_err(storage)?;
         chains
             .iter()
@@ -819,7 +835,7 @@ impl RedbJournal {
     }
 
     fn forks_unguarded(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let forks = read.open_table(FORKS).map_err(storage)?;
         forks
             .iter()
@@ -833,7 +849,7 @@ impl RedbJournal {
     }
 
     fn set_aside_unguarded(&self) -> Result<Vec<Record>, JournalError> {
-        let read = self.db.begin_read().map_err(storage)?;
+        let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
         let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
         set_aside

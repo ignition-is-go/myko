@@ -268,10 +268,6 @@ fn a_node_that_stops_in_a_write_is_opened_again_and_each_write_lands_once() {
                 "{id} after {reads_each_open} reads"
             );
         }
-        // The node opened next draws no bytes that the stopped one drew.
-        let drawn = groups(node.journal());
-        let different: BTreeSet<_> = drawn.iter().collect();
-        assert_eq!(different.len(), drawn.len());
         std::fs::remove_dir_all(&path).unwrap();
     }
 }
@@ -446,8 +442,62 @@ fn a_delete_that_meets_a_stopped_node_is_not_dropped() {
             [None, None, Some("new".to_owned())],
             "stored: {stored}"
         );
+        // The node opened next draws no bytes that the stopped one drew.
+        let drawn = groups(&control.records());
+        let different: BTreeSet<_> = drawn.iter().collect();
+        assert_eq!(different.len(), drawn.len());
         store.close().unwrap();
         drop(store);
         std::fs::remove_dir_all(&path).unwrap();
     }
+}
+
+/// The node stops while the store builds the writes it held, with many behind
+/// the one that met it. They land in the order they were accepted.
+#[test]
+fn a_node_that_stops_among_held_writes_keeps_their_order() {
+    let ends = WallTime(now().0 + 5000);
+    let (store, control, path) = with_a_grant("held-order", ends);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    let before = mine_after(&control, 0).len();
+    control.set(|disk| disk.fail = true);
+    persister.persist(note("first")).unwrap();
+    until("no commit failed", || store.status().failure.is_some());
+    // More than one commit holds, so one commit falls among them.
+    let held: Vec<String> = (0..2100).map(|at| format!("w{at}")).collect();
+    for id in &held {
+        persister.persist(note(id)).unwrap();
+    }
+    // The entry that waited is stored, and the first commit of held writes
+    // hangs until the grant has ended.
+    control.set(|disk| {
+        disk.hold = true;
+        disk.passes = 1;
+        disk.fail = false;
+    });
+    control.until_holds(1);
+    assert!(now() < ends, "the grant ended before the commit hung");
+    until("the grant did not end", || now() > ends);
+    control.set(|disk| {
+        disk.reads_left = Some(0);
+        disk.reads_each_open = Some(0);
+        disk.hold = false;
+    });
+    until("the node did not stop", || {
+        let failure = store.status().failure;
+        failure.is_some_and(|failure| failure.contains("an earlier call failed"))
+    });
+    assert!(mine_after(&control, before).len() < held.len());
+    control.set(|disk| {
+        disk.reads_left = None;
+        disk.reads_each_open = None;
+    });
+    store.flush().unwrap();
+    let ids = mine_after(&control, before);
+    assert_eq!(ids.first().unwrap(), "first");
+    assert_eq!(ids.get(1..).unwrap(), held);
+    store.close().unwrap();
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
 }
