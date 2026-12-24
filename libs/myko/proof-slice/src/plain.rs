@@ -424,20 +424,18 @@ impl Set {
     /// Whether a strict change carries the votes of a majority of the
     /// owner's voters.
     fn is_decided(&self, one: &One, change: &Change, owner: PrincipalId) -> bool {
-        match change.authority.decision() {
-            None => true,
-            Some(decision) => {
-                let ballot = change.ballot(owner, one.root, decision.record, decision.list);
-                decision.list == ListVersion::FIRST
-                    && self.principal(owner).is_some_and(|founding| {
-                        founding
-                            .nodes
-                            .verify_majority(&ballot, &decision.round, decision.votes())
-                            .is_ok()
-                            && says_who_reads(change, owner, &founding.nodes)
-                    })
-            }
-        }
+        let Some(decision) = change.authority.decision() else {
+            return true;
+        };
+        let ballot = change.ballot(owner, one.root, decision.record, decision.list);
+        decision.list == ListVersion::FIRST
+            && self.principal(owner).is_some_and(|founding| {
+                founding
+                    .nodes
+                    .verify_majority(&ballot, &decision.round, decision.votes())
+                    .is_ok()
+                    && says_who_reads(change, owner, &founding.nodes)
+            })
     }
 
     /// Whether an entry says again what the voters decided and later replaced,
@@ -816,5 +814,5 @@ fn says_who_reads(change: &Change, owner: PrincipalId, nodes: &NodeList) -> bool
             return false;
         }
     }
-    readers.len() * 2 > nodes.voters()
+    readers.len() > nodes.voters() / 2
 }

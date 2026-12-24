@@ -10,10 +10,10 @@
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use myko_entry::{
-    ChainId, Content, Decision, Declined, Delivery, Entry, EntryId, Finished, FoundPrincipal,
-    Keypair, Link, ListVersion, Member, Message, Millis, Motion, NodeId, NodeList, Place,
-    PublicKey, Receipt, RecordId, RecordVersion, Roles, Root, Round, Sequence, Signature, Signer,
-    Signs, Starts, Term, WallTime,
+    ChainId, Content, Control, Decision, Declined, Delivery, Entry, EntryId, Finished,
+    FoundPrincipal, Keypair, Link, ListVersion, Majors, Member, Message, Millis, Motion, NodeId,
+    NodeList, Place, PublicKey, Receipt, RecordId, RecordVersion, Roles, Root, Round, Sequence,
+    Signature, Signer, Signs, Starts, Term, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
@@ -25,8 +25,14 @@ use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, named, note, re
 const JOB: &str = "job";
 const HOLDER: &str = "holder";
 
+const LAMPS: &str = "proof-slice-lamps";
+
 fn holds(who: &str) -> Outcome<Draft> {
     relaxed(JOB, HOLDER, who.as_bytes())
+}
+
+fn numbered(version: u64) -> Outcome<Motion> {
+    Ok(Motion::from(&holds(&version.to_string())?))
 }
 
 fn record(root: Root) -> Outcome<RecordId> {
@@ -858,7 +864,7 @@ impl Counted {
                     commits: Rc::clone(&commits),
                     is_full: Rc::clone(&is_full),
                 },
-                Build::opaque(),
+                Build::opaque().reading(LAMPS, 9),
                 Env {
                     clock: Box::new(Still),
                     entropy: Box::new(Still),
@@ -888,9 +894,8 @@ impl Counted {
     /// Has the first node decide `version` with the least number of voters
     /// that is a majority, and counts what all of them did. A trip is a
     /// message there and its answer.
-    fn decide(&mut self, version: u64) -> Outcome<Cost> {
+    fn decide(&mut self, version: u64, motion: Motion) -> Outcome<Cost> {
         let (signed, commits) = (self.signed.get(), self.commits.get());
-        let motion = Motion::from(&holds(&format!("{version}"))?);
         let mut step = self.nodes[0].decide(self.root, motion, RecordVersion(version))?;
         let first = self.nodes[0].id();
         let (mut trips, mut messages) = (0, 0);
@@ -934,17 +939,39 @@ fn what_a_decision_costs() -> Outcome {
         messages,
         commits,
     };
+    let level = |version: u64| -> Outcome<_> {
+        let (ty, subject) = Control::levels();
+        let majors = [(LAMPS.into(), u32::try_from(version)?)].into();
+        let majors = Majors::new(majors).ok_or("a package")?;
+        Ok(Motion {
+            ty,
+            subject,
+            edit: majors.edit().ok_or("an edit")?,
+            ready: Vec::new(),
+        })
+    };
     for (voters, first, next) in [
         (1, cost(2, 0, 0, 1), cost(2, 0, 0, 1)),
         (3, cost(5, 2, 4, 4), cost(3, 1, 2, 3)),
         (5, cost(7, 2, 8, 6), cost(4, 1, 4, 4)),
     ] {
         let mut counted = Counted::new(voters)?;
-        assert_eq!(counted.decide(1)?, first, "{voters} voters, version 1");
-        assert_eq!(counted.decide(2)?, next, "{voters} voters, version 2");
+        assert_eq!(counted.decide(1, numbered(1)?)?, first, "{voters} voters");
+        assert_eq!(counted.decide(2, numbered(2)?)?, next, "{voters} voters");
         // A sole voter keeps nothing but the entry.
         let notes = counted.nodes[0].journal().notes()?;
         assert_eq!(notes.is_empty(), voters == 1);
+    }
+    // Each voter of the majority signs what it reads as well. A statement
+    // that covers the next level is used again.
+    for (voters, first, next) in [
+        (1, cost(3, 0, 0, 1), cost(3, 0, 0, 1)),
+        (3, cost(7, 2, 6, 4), cost(4, 1, 2, 3)),
+        (5, cost(10, 2, 12, 6), cost(5, 1, 4, 4)),
+    ] {
+        let mut counted = Counted::new(voters)?;
+        assert_eq!(counted.decide(1, level(1)?)?, first, "{voters} voters");
+        assert_eq!(counted.decide(2, level(2)?)?, next, "{voters} voters");
     }
     Ok(())
 }
@@ -1031,7 +1058,7 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
 #[test]
 fn a_try_with_nothing_to_finish_is_over() -> Outcome {
     let mut counted = Counted::new(3)?;
-    counted.decide(1)?;
+    counted.decide(1, numbered(1)?)?;
     let record = record(counted.root)?;
     let ids = [0, 1].map(|at| counted.nodes[at].id());
     let mut asks = counted.nodes[1].finish(record.clone())?;
@@ -1092,10 +1119,10 @@ fn a_lying_proposer_pays_a_request_for_each_number() -> Outcome {
     // The voter it moved proposes. Each of the 40 numbers, and the one it
     // proposes in, takes a trip to the other voter, after one that says how
     // far behind that voter is.
-    let cost = counted.decide(1)?;
+    let cost = counted.decide(1, numbered(1)?)?;
     assert_eq!(cost.trips, REQUESTS + 3);
     // Both are level from there on.
-    assert_eq!(counted.decide(2)?.trips, 1);
+    assert_eq!(counted.decide(2, numbered(2)?)?.trips, 1);
     Ok(())
 }
 

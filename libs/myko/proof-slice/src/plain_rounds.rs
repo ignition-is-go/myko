@@ -58,10 +58,9 @@ pub struct Proposed {
     pub shown: Vec<(usize, Option<Cast>)>,
     /// A promise in it is not signed for this round, or is there twice.
     pub has_a_bad_promise: bool,
-    /// The change takes back what the version below decided.
-    pub goes_back: bool,
-    /// It is a level, and no majority signed that it reads it.
-    pub is_unread: bool,
+    /// The change takes back what the version below decided, or it is a level
+    /// and no majority signed that it reads it.
+    pub is_unsound: bool,
 }
 
 impl Voter {
@@ -108,7 +107,7 @@ impl Voter {
                 && cast.change != asked.change
         });
         let is_against_a_rule = !is_free_or_obliged || signed_another;
-        if !has_a_majority || is_against_a_rule || asked.goes_back || asked.is_unread {
+        if !has_a_majority || is_against_a_rule || asked.is_unsound {
             return Says::No;
         }
         self.promised = asked.round;

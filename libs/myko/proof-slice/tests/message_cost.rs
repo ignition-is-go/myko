@@ -6,8 +6,11 @@
 //! what one that lies sends. The allocator counts what the thread holds at
 //! most and what it takes in all.
 
+// One long list of shapes reads better than the same list in pieces.
 #![allow(
+    clippy::panic,
     clippy::panic_in_result_fn,
+    clippy::too_many_lines,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
@@ -350,7 +353,7 @@ fn every_message(size: usize) -> Outcome {
         sent.push((
             "a vote",
             Message::Voted {
-                term: term.clone(),
+                term,
                 vote: asked.vote(&plain, a)?,
             },
         ));
@@ -628,9 +631,9 @@ fn every_entry(size: usize) -> Outcome {
         let entry = w.mesh.forge_content(a, root, &content)?;
         let bytes = Delivery::Full(entry).encode();
         let node = w.mesh.node_mut(b)?;
-        let (verdict, held, taken) = cost(|| node.receive(&bytes));
+        let (verdict, most, taken) = cost(|| node.receive(&bytes));
         println!("{:.90}", format!("{:?}", verdict?));
-        is_small(what, bytes.len(), held, taken);
+        is_small(what, bytes.len(), most, taken);
     }
     Ok(())
 }
@@ -662,7 +665,7 @@ fn a_change_of_the_list_is_checked_at_the_cost_of_its_bytes() -> Outcome {
         let proposal = ListProposal {
             owner: World::trio()?.0.owner,
             from: ListVersion::FIRST,
-            nodes: new.clone(),
+            nodes: new,
         };
         let cast = Cast {
             ty: note(),

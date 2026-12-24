@@ -602,8 +602,7 @@ impl<J: Disk> History<J> {
             below: (below, below_is_proven),
             shown,
             has_a_bad_promise,
-            goes_back: level_of(&proposal.motion) < before,
-            is_unread: self.is_unread(&proposal.motion)?,
+            is_unsound: level_of(&proposal.motion) < before || self.is_unread(&proposal.motion)?,
         })
     }
 
@@ -864,6 +863,16 @@ impl<J: Disk> History<J> {
         self.signed(at, record, asked.version, asked.round, &asked.change)
     }
 
+    /// Counts a proposal that breaks a rule, which only a liar makes.
+    fn is_refused(&mut self, from: usize, proposal: &Proposal) -> Outcome {
+        if !self.is_liar(from) {
+            return Err("an honest proposal is refused".into());
+        }
+        self.tally.refused_lies += 1;
+        self.tally.unread_lies += u64::from(self.is_unread(&proposal.motion)?);
+        Ok(())
+    }
+
     /// Hands a voter one message, and compares its answer with the page's.
     fn deliver(&mut self, from: usize, to: usize, message: Message) -> Outcome<Option<Learned>> {
         self.tally.delivered += 1;
@@ -881,16 +890,11 @@ impl<J: Disk> History<J> {
                 let asked = self.on_paper(proposal)?;
                 let voters = self.voters.len();
                 let says = self.paper[to][record].asked_to_vote(&asked, voters);
-                let asked_is_unread = asked.is_unread;
                 if says == Says::Votes {
                     vote = Some((asked.version, asked.change));
                 }
                 if says == Says::No {
-                    if !self.is_liar(from) {
-                        return Err("an honest proposal is refused".into());
-                    }
-                    self.tally.refused_lies += 1;
-                    self.tally.unread_lies += u64::from(asked_is_unread);
+                    self.is_refused(from, proposal)?;
                 }
                 Some(says)
             }

@@ -201,7 +201,8 @@ fn what_the_voters_read_is_named_once_in_order() -> Outcome {
     assert!(Message::decode(&shown(ascending.ready.clone()).encode()).is_ok());
     let mut descending = ascending.ready.clone();
     descending.reverse();
-    let twice = [&ascending.ready[..1], &ascending.ready[..1]].concat();
+    let first = ascending.ready.iter().take(1);
+    let twice = first.clone().chain(first).cloned().collect();
     for ready in [descending, twice] {
         assert_eq!(
             Message::decode(&shown(ready).encode()),
