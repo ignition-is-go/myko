@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     sync::{Arc, OnceLock},
 };
@@ -240,6 +241,23 @@ pub fn item_origin(entity_type: &str) -> Option<ItemOrigin> {
         }),
         _ => None,
     }
+}
+
+/// Every package that defines an entity type here, with each major version of
+/// it that is linked. A major that Cargo did not state as a number is left
+/// out.
+#[must_use]
+pub fn item_packages() -> BTreeMap<&'static str, BTreeSet<u32>> {
+    let mut packages: BTreeMap<&'static str, BTreeSet<u32>> = BTreeMap::new();
+    for registration in inventory::iter::<ItemOriginRegistration> {
+        if let Ok(major) = registration.major.parse() {
+            packages
+                .entry(registration.package)
+                .or_default()
+                .insert(major);
+        }
+    }
+    packages
 }
 
 /// Every entity type name that more than one package, or more than one

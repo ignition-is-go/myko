@@ -122,15 +122,15 @@ pub enum StartError {
     #[error("the node's chain cannot be read into rows: {0}")]
     Chain(String),
     #[error(
-        "the journal holds rows of {journal}, and this build defines that type as \
-         {package}/{name}@{major}. Moving rows between major versions of a type is not built."
+        "the package {package} is linked at majors {majors:?}. A store keeps all rows of a \
+         package at one major. Link one of them."
     )]
-    TypeMoved {
-        journal: myko_entry::TypeName,
+    PackageLinkedTwice {
         package: &'static str,
-        name: String,
-        major: u32,
+        majors: Vec<u32>,
     },
+    #[error("the store could not settle the levels of its packages: {0}")]
+    Level(String),
     #[error("{0}")]
     TimeLimit(String),
     #[error("{0}")]

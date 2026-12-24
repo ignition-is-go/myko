@@ -63,7 +63,15 @@ fn child() {
         if persister.persist(note(&format!("n{accepted}"))).is_ok() {
             accepted += 1;
         }
-        if let Some(failure) = store.status().unwrap().failure {
+        // The status does not wait for the disk, so this waits for the writes.
+        let failure = loop {
+            let status = store.status();
+            if status.failure.is_some() || status.pending < 100 {
+                break status.failure;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        if let Some(failure) = failure {
             break failure;
         }
     };

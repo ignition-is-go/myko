@@ -170,7 +170,7 @@ fn a_nan_or_an_infinity_is_stored_as_null() {
         );
         assert!(read(&server, id).is_none(), "a null read as an f64");
     }
-    let undecodable = store.status().unwrap().undecodable;
+    let undecodable = store.status().undecodable;
     assert_eq!(undecodable.values().copied().collect::<Vec<_>>(), [2]);
     drop(server);
     store.close().unwrap();

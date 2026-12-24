@@ -17,10 +17,10 @@ use std::{
     collections::BTreeSet,
     num::NonZeroU64,
     sync::{Arc, Barrier, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use common::held::{LIMIT, Release, close, note, open, spawn};
+use common::held::{LIMIT, Release, close, note, open, spawn, titled};
 use myko_node_store::{CLOSED, NodeStore, StoreOptions};
 use myko_server::DurableStore as _;
 
@@ -37,9 +37,6 @@ fn race(name: &str, max_pending: Option<NonZeroU64>) {
     let rounds: u64 = std::env::var(ROUNDS_ENV).map_or(200, |rounds| rounds.parse().unwrap());
     let options = StoreOptions {
         max_pending,
-        // The writers leave a backlog that an unoptimized build signs for
-        // longer than the default limit.
-        flush_limit: None,
         ..StoreOptions::default()
     };
     let (mut accepted, mut cut_off) = (0, 0);
@@ -136,8 +133,9 @@ fn after_a_close_a_write_a_flush_and_a_status_return_at_once() {
             assert_eq!(flush.recv_timeout(LIMIT), Ok(Err(CLOSED.to_owned())));
         }
         let asked = Arc::clone(&store);
-        let status = spawn(move || asked.status().unwrap_err());
-        assert_eq!(status.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
+        let status = spawn(move || asked.status());
+        let status = status.recv_timeout(LIMIT).unwrap();
+        assert_eq!((status.entries, status.pending), (1, 0));
         close(store, &path);
     }
 }
@@ -179,8 +177,13 @@ fn a_close_releases_a_writer_at_the_limit_while_the_disk_still_holds() {
 }
 
 #[test]
-fn a_close_whose_last_commit_fails_returns_the_error_each_time() {
-    let (store, control, path) = open("close-fails", StoreOptions::default());
+fn a_close_on_a_disk_that_keeps_failing_gives_up_and_returns_the_error_each_time() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(300)),
+        retry_delay: Duration::from_millis(20),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-fails", options);
     control.set(|disk| disk.fail = true);
     let persister = store.persister();
     persister.persist(note("n1")).unwrap();
@@ -190,6 +193,8 @@ fn a_close_whose_last_commit_fails_returns_the_error_each_time() {
         refused.contains("1 accepted write(s) are not on the disk"),
         "{refused}"
     );
+    // One try follows another until nothing was stored for the limit.
+    control.until_failures(3);
     assert_eq!(store.close(), Err(refused));
     assert_eq!(persister.persist(note("n2")).unwrap_err().message, CLOSED);
     drop(store);
@@ -243,4 +248,127 @@ fn a_store_dropped_without_a_close_makes_its_writes_durable() {
     let late = spawn(move || persister.persist(note("late")).unwrap_err().message);
     assert_eq!(late.recv_timeout(LIMIT).as_deref(), Ok(CLOSED));
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A row so large that a few of them fill a commit.
+fn large(number: usize) -> myko::wire::MEvent {
+    titled(&format!("n{number}"), &"x".repeat(1 << 20))
+}
+
+/// Each commit comes well within the limit, and all of them together do not.
+#[test]
+fn a_close_goes_on_past_its_limit_for_as_long_as_commits_succeed() {
+    let limit = Duration::from_secs(2);
+    let options = StoreOptions {
+        flush_limit: Some(limit),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-progress", options);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    control.set(|disk| disk.hold = true);
+    for number in 0..80 {
+        persister.persist(large(number)).unwrap();
+    }
+    let began = Instant::now();
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    let mut commits = 0;
+    let closed = loop {
+        match closing.recv_timeout(Duration::from_millis(600)) {
+            Ok(closed) => break closed,
+            Err(_) => control.set(|disk| disk.passes += 1),
+        }
+        commits += 1;
+        assert!(began.elapsed() < LIMIT, "the close did not end");
+    };
+    let took = began.elapsed();
+    println!("80 rows of 1 MiB stored in at most {commits} commits, closed in {took:?}");
+    assert_eq!(closed, Ok(()));
+    assert!(took > limit * 2, "too fast to show anything: {took:?}");
+    assert_eq!(control.ids().len(), 80);
+    assert_eq!(store.status().pending, 0);
+    close(store, &path);
+}
+
+/// The disk stores some, then hangs. The count is of what is left.
+#[test]
+fn a_close_gives_up_when_the_disk_hangs_partway_and_counts_what_is_left() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_secs(1)),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-partway", options);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    control.set(|disk| disk.hold = true);
+    for number in 0..40 {
+        persister.persist(large(number)).unwrap();
+    }
+    control.set(|disk| disk.passes = 2);
+    let error = store.close().unwrap_err();
+    let left = 40 - control.ids().len();
+    assert!(left < 40 && left > 0, "{left} left");
+    assert!(
+        error.contains(&format!("{left} accepted write(s) are not on the disk")),
+        "{left}: {error}"
+    );
+    assert_eq!(store.status().pending, u64::try_from(left).unwrap());
+    drop(store);
+    std::fs::remove_dir_all(&path).unwrap();
+}
+
+#[test]
+fn a_close_on_a_disk_that_hangs_and_comes_back_stores_everything() {
+    // With no limit, a hang of any length is waited out.
+    for flush_limit in [Some(Duration::from_secs(20)), None] {
+        let options = StoreOptions {
+            flush_limit,
+            ..StoreOptions::default()
+        };
+        let (store, control, path) = open("close-back", options);
+        let _release = Release(Arc::clone(&control));
+        let persister = store.persister();
+        control.set(|disk| disk.hold = true);
+        for id in ["n1", "n2", "n3"] {
+            persister.persist(note(id)).unwrap();
+        }
+        let closing = {
+            let store = Arc::clone(&store);
+            spawn(move || store.close())
+        };
+        assert!(closing.recv_timeout(Duration::from_secs(1)).is_err());
+        control.set(|disk| disk.hold = false);
+        assert_eq!(closing.recv_timeout(LIMIT), Ok(Ok(())));
+        assert_eq!(control.ids(), ["n1", "n2", "n3"]);
+        close(store, &path);
+    }
+}
+
+/// The disk fails, with errors, and works again while the store closes.
+#[test]
+fn a_close_on_a_disk_that_fails_and_recovers_stores_everything() {
+    let options = StoreOptions {
+        retry_delay: Duration::from_millis(20),
+        ..StoreOptions::default()
+    };
+    let (store, control, path) = open("close-recovers", options);
+    let _release = Release(Arc::clone(&control));
+    let persister = store.persister();
+    control.set(|disk| disk.fail = true);
+    for id in ["n1", "n2", "n3"] {
+        persister.persist(note(id)).unwrap();
+    }
+    let closing = {
+        let store = Arc::clone(&store);
+        spawn(move || store.close())
+    };
+    control.until_failures(5);
+    assert!(closing.is_empty(), "the close gave up at once");
+    control.set(|disk| disk.fail = false);
+    assert_eq!(closing.recv_timeout(LIMIT), Ok(Ok(())));
+    assert_eq!(control.ids(), ["n1", "n2", "n3"]);
+    close(store, &path);
 }

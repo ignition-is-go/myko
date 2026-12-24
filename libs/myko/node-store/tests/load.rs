@@ -127,7 +127,7 @@ fn rows_that_cannot_be_loaded_are_logged_counted_and_kept() {
         vec![(retired.to_string(), 12)],
         vec![(known.to_string(), 7)],
     );
-    assert_eq!(counts(&store.status().unwrap()), expected);
+    assert_eq!(counts(&store.status()), expected);
     assert_eq!(read(&server, "good"), Some(note("good")));
     assert_eq!(read(&server, "bad0"), None);
     stop(store, server);
@@ -168,7 +168,7 @@ fn rows_that_cannot_be_loaded_are_logged_counted_and_kept() {
 
     let (store, server, _) = start(&folder);
     assert_eq!(read(&server, "bad0"), Some(note("bad0")));
-    assert_eq!(counts(&store.status().unwrap()).1, [(known.to_string(), 6)]);
+    assert_eq!(counts(&store.status()).1, [(known.to_string(), 6)]);
     stop(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -188,7 +188,7 @@ fn a_field_that_is_not_json_does_not_stop_the_start() {
             .any(|line| line.contains("field title is not JSON")),
         "{lines:#?}"
     );
-    assert_eq!(counts(&store.status().unwrap()).1, [(known.to_string(), 1)]);
+    assert_eq!(counts(&store.status()).1, [(known.to_string(), 1)]);
     stop(store, server);
     std::fs::remove_dir_all(&folder).unwrap();
 }

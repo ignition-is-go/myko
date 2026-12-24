@@ -7,10 +7,11 @@
 use std::{cell::Cell, rc::Rc};
 
 use myko_entry::{
-    ActsBy, ChainHead, ChainId, Content, Entry, EntryId, Link, Place, Sequence, Signer as _, Starts,
+    ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, Place, Sequence,
+    Signer as _, Starts,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
-use myko_node::{Clock, Comparison, Entropy, Env, HeadReading, Identity, Node, Verdict};
+use myko_node::{Build, Clock, Comparison, Entropy, Env, HeadReading, Identity, Node, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, relaxed};
 
 /// Far above what any of these nodes reads. A walk that a claimed number
@@ -98,6 +99,7 @@ fn open_counted(w: &World, who: Who) -> Outcome<(CountingNode, Rc<Cell<u64>>)> {
             inner: w.mesh.snapshot(who)?,
             reads: Rc::clone(&reads),
         },
+        Build::opaque(),
         Env {
             clock: Box::new(Still),
             entropy: Box::new(Still),
@@ -199,6 +201,39 @@ fn a_signers_latest_receipt_is_found_without_a_walk_from_a_claimed_number() -> O
                 known: head_of(&two)?,
             }
         );
+        counts.push(reads.get());
+    }
+    assert_eq!(counts.first(), counts.last());
+    Ok(())
+}
+
+/// A chain that is forked at 2 on a node that also holds a claim of `number`
+/// in it. The claim arrives while the node runs, before the fork does.
+#[test]
+fn a_number_claimed_since_open_bounds_no_walk() -> Outcome {
+    let mut counts = Vec::new();
+    for number in [9, 1 << 62] {
+        let (mut w, [writer, node]) = World::pair()?;
+        let one = w.mesh.write(writer, w.project, "note", "title", b"one")?;
+        let disk = w.mesh.snapshot(writer)?;
+        let two = w.mesh.write(writer, w.project, "note", "title", b"two")?;
+        let claimed = stray(&w, writer, number)?;
+        w.mesh.roll_back(writer, disk)?;
+        let other = w.mesh.write(writer, w.project, "note", "title", b"other")?;
+
+        let (mut node, reads) = open_counted(&w, node)?;
+        let mut hand = |entry: &Entry| node.receive(&Delivery::Full(entry.clone()).encode());
+        assert_eq!(hand(&one)?, Verdict::Accepted);
+        assert_eq!(hand(&two)?, Verdict::Accepted);
+        assert!(matches!(hand(&claimed)?, Verdict::Pending(_)));
+        // The head is walked to from what left quarantine, not from the claim.
+        assert_eq!(
+            node.head(&one.header().chain())?,
+            HeadReading::Current(head_of(&two)?)
+        );
+        // Entries from the fork on are judged again, as far as they are held.
+        let verdict = node.receive(&Delivery::Full(other).encode())?;
+        assert!(matches!(verdict, Verdict::Forked(_)));
         counts.push(reads.get());
     }
     assert_eq!(counts.first(), counts.last());

@@ -16,8 +16,8 @@ use common::{
     tag::{StoreTag, StoreTagId},
 };
 use myko_entry::{
-    ChainId, Content, Delivery, Edit, EntryId, NodeId, Opened, PublicKey, Root, Sequence, Subject,
-    Unverified,
+    CONTROL, ChainId, Content, Delivery, Edit, EntryId, NodeId, Opened, PublicKey, Root, Sequence,
+    Subject, Unverified,
 };
 use myko_journal::{Journal, Shelf};
 use myko_journal_redb::{Options, RedbJournal};
@@ -85,7 +85,7 @@ struct Identity {
 }
 
 fn identity(store: &NodeStore) -> Identity {
-    let head = store.status().unwrap().head.unwrap();
+    let head = store.status().head.unwrap();
     Identity {
         node: store.node_id(),
         host: store.host_id(),
@@ -129,7 +129,7 @@ fn chain_from_disk(folder: &Path, chain: &ChainId) -> (PublicKey, Vec<Written>) 
             panic!("the node's own chain holds a header without its content");
         };
         let change = match entry.open().unwrap() {
-            Opened::Content(Content::Change(change)) => {
+            Opened::Content(Content::Change(change)) if &*change.ty.package != CONTROL => {
                 assert_eq!(change.ty.package.as_ref(), env!("CARGO_PKG_NAME"));
                 assert_eq!(change.ty.major.to_string(), env!("CARGO_PKG_VERSION_MAJOR"));
                 let Subject::Entity(id) = &change.subject else {
@@ -202,10 +202,15 @@ fn a_server_on_a_data_folder_finds_its_rows_after_a_restart() {
     assert_eq!(identity(&store).head, before.head);
     stop(store, server);
 
-    let (key, written) = chain_from_disk(&folder, &before.chain);
+    let (key, mut written) = chain_from_disk(&folder, &before.chain);
     // The node id is the one the journal's first entry establishes.
     assert_eq!(NodeId::of_first_key(&key), before.node);
 
+    let levels = written.remove(1);
+    assert!(
+        levels.change.is_none(),
+        "the second entry decides the first levels"
+    );
     // The founding, four new rows, one changed field, one removal.
     assert_eq!(written.len(), 7);
     assert_eq!(written[6].id, before.head.1);

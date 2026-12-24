@@ -1,6 +1,6 @@
 //! Group commit: a journal that holds commits in memory until it is flushed.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, MemoryJournal, Record};
@@ -15,6 +15,8 @@ pub struct Grouped<J> {
     /// `None` while a journal that failed is closed and did not open again.
     inner: RefCell<Option<J>>,
     waiting: RefCell<Waiting>,
+    /// How many records may wait before a commit flushes them by itself.
+    spill: Cell<Option<usize>>,
     reopen: Option<RefCell<Reopen<J>>>,
 }
 
@@ -38,6 +40,7 @@ impl<J: Journal> Grouped<J> {
         Self {
             inner: RefCell::new(Some(inner)),
             waiting: RefCell::default(),
+            spill: Cell::new(None),
             reopen: None,
         }
     }
@@ -77,13 +80,20 @@ impl<J: Journal> Grouped<J> {
         Ok(())
     }
 
+    /// Makes a commit flush by itself once `count` records wait, for a caller
+    /// that writes many entries in one call to the node. `None` ends it.
+    pub(crate) fn spill_at(&self, count: Option<usize>) {
+        self.spill.set(count);
+    }
+
     /// How many records wait for a flush.
     pub fn waiting(&self) -> usize {
         self.waiting.borrow().batch.len()
     }
 
-    /// The place of the newest record that waits for a flush.
-    pub fn newest(&self) -> Option<ChainHead> {
+    /// The place of the newest record that waits for a flush. It is not on
+    /// the disk, so it is for this crate alone.
+    pub(crate) fn newest(&self) -> Option<ChainHead> {
         self.waiting.borrow().batch.last()?.header().head()
     }
 
@@ -126,6 +136,10 @@ impl<J: Journal> Journal for Grouped<J> {
         let waiting = self.waiting.get_mut();
         waiting.index.commit(batch.clone())?;
         waiting.batch.extend(batch);
+        let full = |count| waiting.batch.len() >= count;
+        if self.spill.get().is_some_and(full) {
+            self.flush()?;
+        }
         Ok(())
     }
 

@@ -89,7 +89,7 @@ fn a_server_that_rewrites_removes_and_restarts_never_collides_with_itself() {
     for run in 0..4 {
         let (store, server, lines) = start(&folder);
         assert_eq!(lines, Vec::<String>::new(), "run {run}");
-        assert!(store.status().unwrap().collisions.is_empty());
+        assert!(store.status().collisions.is_empty());
         if run > 0 {
             assert_eq!(read(&server, "a"), Some(note("a", "again", 9)));
             assert_eq!(read(&server, "b"), None);
@@ -213,10 +213,19 @@ fn a_collision_from_elsewhere_loads_the_greatest_height_and_is_reported() {
     let [line] = lines.as_slice() else {
         panic!("one line for the type: {lines:#?}");
     };
-    for part in ["ERROR", "rows=1", "\"high\"", "\"title\"", &ty.to_string()] {
+    // Both values, the one shown first, each with the node that wrote it.
+    let writer = store.node_id().to_string();
+    assert_eq!(line.matches("entry-blake3:").count(), 2, "{line}");
+    assert_eq!(line.matches(&format!(" by {writer}")).count(), 2, "{line}");
+    let shown: Vec<String> = line
+        .split(&[' ', '"', ','])
+        .filter(|word| word.starts_with("entry-blake3:"))
+        .map(str::to_owned)
+        .collect();
+    for part in ["ERROR", "rows=1", "\"high\"", "title: ", &ty.to_string()] {
         assert!(line.contains(part), "{part}: {line}");
     }
-    let collisions = store.status().unwrap().collisions;
+    let collisions = store.status().collisions;
     assert_eq!(
         collisions.into_iter().collect::<Vec<_>>(),
         [(ty.to_string(), 1)]
@@ -232,6 +241,9 @@ fn a_collision_from_elsewhere_loads_the_greatest_height_and_is_reported() {
     server.ctx().set(&note("high", "four", 2)).unwrap();
     stop(store, server);
     assert_eq!(common::collisions_on_disk(&folder), Vec::<String>::new());
+    // The entries it named at load are those of the two changes.
+    let held = common::entries_on_disk(&folder);
+    assert!(shown.iter().all(|entry| held.contains(entry)), "{shown:?}");
     let (store, server, lines) = start(&folder);
     assert_eq!(lines, Vec::<String>::new());
     assert_eq!(read(&server, "high"), Some(note("high", "four", 2)));
@@ -329,9 +341,87 @@ fn an_outage_leaves_no_gap_in_the_chain() {
     persister.persist(titled("n", "three")).unwrap();
     control.set(|disk| disk.fail = false);
     store.flush().unwrap();
-    let head = store.status().unwrap().head.unwrap();
-    assert_eq!(Some(head.number), Sequence::new(4));
+    let head = store.status().head.unwrap();
+    assert_eq!(Some(head.number), Sequence::new(5));
     let records = control.records();
     assert_eq!(records.top(&store.chain()).unwrap(), Some(head.number));
     held::close(store, &path);
+}
+
+/// Two rows that each hold a collision, in a store that opens on `journal`.
+fn collided(folder: &Path) {
+    let (store, server, _) = start(folder);
+    for id in ["set", "removed"] {
+        server.ctx().set(&note(id, "here", 1)).unwrap();
+    }
+    stop(store, server);
+    let here = item_origin("StoreNote").unwrap();
+    let ty = TypeName::new(here.package, "StoreNote", here.major);
+    for id in ["set", "removed"] {
+        common::write_row(folder, &ty, id, &[("title", "\"elsewhere\"")]);
+    }
+    assert_eq!(common::collisions_on_disk(folder).len(), 2);
+}
+
+/// The write that ends a collision says so, once it is on the disk, and names
+/// what it replaced.
+#[test]
+fn a_local_write_that_replaces_a_collision_is_logged_with_every_value() {
+    let folder = common::folder("settled");
+    collided(&folder);
+    let (lines, faults) = {
+        let faults = common::faults::Faults::new(1);
+        let log = common::Log::default();
+        // The store logs on its own thread.
+        let lines = log.every_thread();
+        let store = Arc::new(common::faults::open(
+            &folder,
+            &faults,
+            StoreOptions::default(),
+        ));
+        let server = MykoServer::builder().with_store(store.clone()).build();
+        server.load_store().unwrap();
+        faults.hang.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.ctx().set(&note("set", "settled", 1)).unwrap();
+        server.ctx().del(&note("removed", "", 1)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            replaced(&lines()),
+            Vec::<String>::new(),
+            "a replacement that is not on the disk was reported"
+        );
+        faults
+            .hang
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        store.flush().unwrap();
+        // A write with no collision under it says nothing.
+        server.ctx().set(&note("set", "again", 1)).unwrap();
+        stop(store, server);
+        (replaced(&lines()), faults)
+    };
+    drop(faults);
+    let [set, removed] = lines.as_slice() else {
+        panic!("one line for each: {lines:#?}");
+    };
+    for (line, id) in [(set, "id=set"), (removed, "id=removed")] {
+        assert!(line.contains("WARN") && line.contains(id), "{line}");
+        assert!(line.contains("title: "), "{line}");
+        // The two values, and the entry that replaced them.
+        assert_eq!(line.matches("entry-blake3:").count(), 3, "{line}");
+        assert_eq!(line.matches(" by node-").count(), 2, "{line}");
+    }
+    assert_eq!(common::collisions_on_disk(&folder), Vec::<String>::new());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+fn replaced(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| {
+            // The other tests of this process log too.
+            line.contains("replaced every value of a collision")
+                && (line.contains("id=set") || line.contains("id=removed"))
+        })
+        .cloned()
+        .collect()
 }

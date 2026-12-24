@@ -16,12 +16,14 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, Content, Delivery, Edit, FieldEdit, FieldEdits, Keypair, Opened, Payload, Root,
-    Seen, Sequence, Subject, TypeName, WallTime,
+    Authority, CONTROL, Content, Decision, Delivery, Edit, FieldEdit, FieldEdits, Keypair,
+    ListVersion, Opened, Payload, Root, Seen, Sequence, Subject, TypeName, WallTime,
 };
 use myko_journal::Journal;
 use myko_journal_redb::{Options, RedbJournal};
-use myko_node::{Clock, Draft, Entropy, Env, Identity, Node, Shown};
+use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, LevelReading, Node, Shown};
+
+pub mod faults;
 
 pub mod note {
     use myko::prelude::*;
@@ -96,6 +98,7 @@ pub fn changed_ids(journal: &impl Journal) -> Vec<String> {
             };
             if let Delivery::Full(entry) = record.delivery()
                 && let Opened::Content(Content::Change(change)) = entry.open().unwrap()
+                && &*change.ty.package != CONTROL
                 && let Subject::Entity(id) = &change.subject
             {
                 ids.push(id.to_string());
@@ -115,7 +118,7 @@ pub fn ids_on_disk(folder: &Path) -> Vec<String> {
 /// `journal` shows it: `row.field`.
 pub fn collisions(journal: impl Journal) -> Vec<String> {
     let reader = Identity::first(Keypair::from_seed(&[9; 32]));
-    let node = Node::open(reader, journal, fixed_env()).unwrap();
+    let node = Node::open(reader, journal, Build::opaque(), fixed_env()).unwrap();
     let mut found = Vec::new();
     for chain in node.journal().chains().unwrap() {
         let first = node.journal().at(&chain, Sequence::FIRST).unwrap();
@@ -139,8 +142,68 @@ pub fn collisions_on_disk(folder: &Path) -> Vec<String> {
     collisions(RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap())
 }
 
+/// A row's id, and the title it was given. `None` for a removal.
+pub type Change = (String, Option<String>);
+
+/// Every change in the store's chain, in order.
+pub fn changes_on_disk(folder: &Path) -> Vec<Change> {
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let [chain] = journal.chains().unwrap()[..] else {
+        panic!("the journal holds more than the node's one chain");
+    };
+    let top = journal.top(&chain).unwrap().unwrap();
+    let mut steps = Vec::new();
+    let mut at = Some(Sequence::FIRST);
+    while let Some(number) = at.filter(|number| *number <= top) {
+        let records = journal.at(&chain, number).unwrap();
+        let [record] = records.as_slice() else {
+            panic!("{} entries at {}", records.len(), number.get());
+        };
+        if let Delivery::Full(entry) = record.delivery()
+            && let Opened::Content(Content::Change(change)) = entry.open().unwrap()
+            && &*change.ty.package != CONTROL
+            && let Subject::Entity(id) = &change.subject
+        {
+            let title = match &change.edit {
+                Edit::Remove(_) => None,
+                Edit::Fields(fields) => fields
+                    .edits()
+                    .iter()
+                    .find(|edit| &*edit.field == "title")
+                    .and_then(|edit| edit.value.as_ref())
+                    .map(|value| serde_json::from_slice(value.as_bytes()).unwrap()),
+            };
+            steps.push((id.to_string(), title));
+        }
+        at = number.next();
+    }
+    steps
+}
+
+/// The id of every entry in the journal file of a closed store.
+pub fn entries_on_disk(folder: &Path) -> Vec<String> {
+    let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
+    let mut entries = Vec::new();
+    for chain in journal.chains().unwrap() {
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at {
+            let records = journal.at(&chain, number).unwrap();
+            if records.is_empty() {
+                break;
+            }
+            entries.extend(
+                records
+                    .iter()
+                    .map(|record| record.header().id().to_string()),
+            );
+            at = number.next();
+        }
+    }
+    entries
+}
+
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub struct Log(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -149,6 +212,23 @@ impl Write for Log {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl Log {
+    /// Takes what every thread of this process logs at WARN and above from
+    /// now on, once in a process, and returns a way to read its lines.
+    pub fn every_thread(self) -> impl Fn() -> Vec<String> {
+        let lines = self.clone();
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .with_writer(move || self.clone())
+            .init();
+        move || {
+            let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+            text.lines().map(str::to_owned).collect()
+        }
     }
 }
 
@@ -192,9 +272,9 @@ pub fn fixed_env() -> Env {
     }
 }
 
-/// Writes one row into the chain of a closed store's node, as another build
-/// of the same application could have: any type, any fields.
-pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]) {
+/// The node of a closed store, as another build of the same application opens
+/// it, and the root its rows sit under.
+pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
     let text = std::fs::read_to_string(folder.join("node.key")).unwrap();
     let digits = text.lines().next().unwrap();
     let mut seed = [0_u8; 32];
@@ -204,18 +284,36 @@ pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]
     }
     let journal = RedbJournal::open(folder.join("journal.redb"), Options::default()).unwrap();
     let key = Keypair::from_seed(&seed);
-    let mut node = Node::open(Identity::first(key), journal, fixed_env()).unwrap();
+    let node = Node::open(Identity::first(key), journal, build, fixed_env()).unwrap();
     let chains = node.journal().chains().unwrap();
-    let owner = chains
+    let root = chains
         .iter()
         .find_map(|chain| {
             let first = node.journal().at(chain, Sequence::FIRST).unwrap();
-            match first.first()?.header().founds()? {
-                Root::Principal(owner) => Some(owner),
-                Root::Thing(_) => None,
-            }
+            first.first()?.header().founds()
         })
         .unwrap();
+    (node, root)
+}
+
+/// Decides under `root` that `package` is at `major`.
+pub fn raise(node: &mut Node<RedbJournal, Keypair>, root: Root, package: &str, major: u32) {
+    let raises = std::iter::once((package.into(), major)).collect();
+    let (mut draft, record) = node.draft_levels(root, &raises).unwrap();
+    let vote = node.vote(root, &draft, record).unwrap();
+    draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, vec![vote]));
+    node.write(root, draft).unwrap();
+}
+
+/// Writes one row into the chain of a closed store's node, as another build
+/// of the same application could have: any type, any fields. A package with no
+/// level gets the major of `ty`.
+pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]) {
+    let build = Build::opaque().reading(&ty.package, ty.major);
+    let (mut node, root) = node_of(folder, build);
+    if node.level(&root, &ty.package) == LevelReading::Unrecorded {
+        raise(&mut node, root, &ty.package, ty.major);
+    }
     let edits = fields
         .iter()
         .map(|(field, value)| FieldEdit {
@@ -225,7 +323,7 @@ pub fn write_row(folder: &Path, ty: &TypeName, id: &str, fields: &[(&str, &str)]
         })
         .collect();
     node.write(
-        Root::Principal(owner),
+        root,
         Draft {
             ty: ty.clone(),
             subject: Subject::Entity(id.into()),

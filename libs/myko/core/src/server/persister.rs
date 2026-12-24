@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::wire::MEvent;
@@ -49,6 +49,12 @@ pub struct PersistHealth {
     pub consecutive_errors: AtomicU64,
     /// Most recent error message, if any.
     pub last_error: std::sync::RwLock<Option<String>>,
+    /// How long writes may wait with none stored before [`Self::stalled`]
+    /// says so. `None` sets no limit.
+    stall_limit: Option<Duration>,
+    /// Since when writes wait with none stored. `None` while none waits, and
+    /// for a persister that does not report it.
+    waiting_since: std::sync::RwLock<Option<Instant>>,
     /// Persisted count at the start of the current rate window.
     rate_window_count: AtomicU64,
     /// Start of the current rate window.
@@ -63,6 +69,8 @@ impl Default for PersistHealth {
             total_errors: AtomicU64::new(0),
             consecutive_errors: AtomicU64::new(0),
             last_error: std::sync::RwLock::new(None),
+            stall_limit: None,
+            waiting_since: std::sync::RwLock::new(None),
             rate_window_count: AtomicU64::new(0),
             rate_window_start: std::sync::RwLock::new(Instant::now()),
         }
@@ -70,6 +78,38 @@ impl Default for PersistHealth {
 }
 
 impl PersistHealth {
+    /// Health that also turns bad when writes wait for longer than `limit`
+    /// with none stored, as on a disk that hangs and returns no error. The
+    /// persister reports each change with [`Self::set_waiting_since`].
+    #[must_use]
+    pub fn with_stall_limit(limit: Option<Duration>) -> Self {
+        Self {
+            stall_limit: limit,
+            ..Self::default()
+        }
+    }
+
+    /// Sets since when writes wait with none stored. `None` when none waits.
+    pub fn set_waiting_since(&self, since: Option<Instant>) {
+        *self
+            .waiting_since
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = since;
+    }
+
+    /// Why the store counts as stalled: writes wait, and none was stored for
+    /// longer than the limit. `None` while it works. It reads the clock, so
+    /// it says so also while every thread of the persister hangs.
+    pub fn stalled(&self) -> Option<String> {
+        let limit = self.stall_limit?;
+        let since = (*self
+            .waiting_since
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        (since.elapsed() > limit)
+            .then(|| format!("writes wait, and the store took none in for more than {limit:?}"))
+    }
+
     pub fn record_enqueue(&self) {
         self.queued.fetch_add(1, Ordering::Relaxed);
     }

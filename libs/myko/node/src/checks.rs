@@ -2,9 +2,9 @@
 //! journal they rest on.
 
 use myko_entry::{
-    ActsBy, Authority, ChainHead, ChainId, Content, Delivery, Durable, FoundPrincipal, ListVersion,
-    Member, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Root, RuleSet, Sequence,
-    SignedHeader, Signer, is_majority,
+    ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
+    FoundPrincipal, ListVersion, Malformed, Member, NodeId, NodeList, Opened, Place, PrincipalId,
+    PublicKey, Root, RuleSet, Sequence, SignedHeader, Signer, is_majority,
 };
 use myko_journal::{Journal, JournalError, Shelf};
 
@@ -17,6 +17,17 @@ use crate::{
 pub struct Owner {
     pub id: PrincipalId,
     pub nodes: NodeList,
+}
+
+/// Whether a change is one a node of any build reads alike: it names each
+/// package at one major, and a control type it knows is in its form.
+fn in_shape(change: &Change) -> Result<(), Malformed> {
+    if !change.is_at_one_level() {
+        return Err(Malformed::Invalid(
+            "a change names each package at one major",
+        ));
+    }
+    Control::of(change).map(|_| ())
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -89,6 +100,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if let Content::FoundPrincipal(_) = content {
             return Ok(Verdict::Accepted);
         }
+        if let Content::Change(change) = content
+            && let Err(malformed) = in_shape(change)
+        {
+            return Ok(Verdict::Refused(Refusal::Malformed(malformed)));
+        }
         let owner = match content {
             Content::FoundThing(founding) => self.owner(&Root::Principal(founding.owner))?,
             _ => self.owner(root)?,
@@ -97,6 +113,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Ok(owner) => owner,
             Err(awaiting) => return Ok(Verdict::Pending(awaiting)),
         };
+        Ok(Self::judge_for(&owner, content, key, root))
+    }
+
+    /// What the owner's founding says of `content`, once it is in shape.
+    pub(crate) fn judge_for(
+        owner: &Owner,
+        content: &Content,
+        key: &PublicKey,
+        root: &Root,
+    ) -> Verdict {
         let signs_as = |node: &NodeId| {
             owner
                 .nodes
@@ -104,7 +130,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .filter(|member| member.key == *key)
                 .copied()
         };
-        Ok(match content {
+        match content {
             Content::FoundPrincipal(_) => Verdict::Accepted,
             // NOTE(ts): a founder that is not designated may hold a grant to
             // create, which this build cannot read.
@@ -151,7 +177,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     }
                 }
             },
-        })
+        }
     }
 
     /// The key and root of a chain, from its first entry.

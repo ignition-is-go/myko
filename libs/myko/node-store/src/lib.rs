@@ -27,9 +27,44 @@
 //! node that had not seen each other can. A field with a collision then loads
 //! as the change that states the greatest height, and as absent when that is a
 //! removal. The other changes stay in the journal. Each type with such rows is
-//! logged at ERROR and counted in [`Status::collisions`]. There is no way yet
-//! to look at the alternates or to choose one. A later write that changes the
-//! field names all of them, and so replaces them.
+//! logged at ERROR, with the entry id and the writer of each value for the
+//! first few, and counted in [`Status::collisions`]. There is no way yet to
+//! look at the alternates or to choose one. A later write that changes the
+//! field, or removes the row, names all of them, and so replaces them. Once
+//! it is on the disk the store logs what it replaced, at WARN.
+//!
+//! # Levels
+//!
+//! The store records one major version for each package that defines a type,
+//! its level, and writes the package's rows at it. A first start records the
+//! majors of the program that starts.
+//!
+//! - A program with a greater major, and a [`Readers`] that reads every row
+//!   of the majors before it, rewrites those rows at the start and raises the
+//!   level. See [`NodeStore::open_reading`]. This cannot be undone: a level
+//!   never goes down.
+//! - A program with a greater major that lacks a reader, or whose reader
+//!   refuses a value, and a program with a lower major, hold the package. Its
+//!   rows stay in the journal, the server does not get them, and a write of
+//!   its types is refused. [`Status::held`] counts them. Other packages go
+//!   on.
+//!
+//! A store written before levels were recorded need not open.
+//!
+//! # A disk that hangs or fails
+//!
+//! The store keeps what it accepts and goes on by itself when the disk is
+//! back. [`NodeStore::status`] is read from memory and answers meanwhile. It
+//! gives out only what is on the disk. When writes have waited for
+//! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy.
+//!
+//! # Closing
+//!
+//! [`NodeStore::close`] goes on for as long as writes reach the disk. When
+//! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
+//! lost. A server logs that at ERROR, and `MykoServer::run` returns the error.
+//! A second signal to a server that closes its store is logged and changes
+//! nothing.
 //!
 //! # Memory
 //!
@@ -53,20 +88,21 @@
 //! - A write's provenance and transaction have no place in an entry.
 //! - Every type is written to the chain. A type meant to be transient is
 //!   not told apart.
-//! - Rows are not moved between major versions of the package that defines
-//!   their type. A journal that holds rows of another major is refused.
 
 #![forbid(unsafe_code)]
 
 mod folder;
 mod grouped;
+mod levels;
 mod rows;
 mod store;
 
 pub use folder::{DataFolder, StartError};
 pub use grouped::{Grouped, Reopen};
+pub use levels::{Readers, Upgrade};
 pub use store::{
-    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, Status, StoreOptions,
+    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV,
+    Status, StoreOptions,
 };
 
 /// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that

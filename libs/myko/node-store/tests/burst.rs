@@ -54,7 +54,7 @@ fn a_burst_of_new_rows() {
     println!("load average before: {}", load_average());
 
     let measure = |what: &str, body: &str| {
-        let before = store.status().unwrap();
+        let before = store.status();
         let started = Instant::now();
         for row in 0..rows {
             ctx.set(&note(row, body)).unwrap();
@@ -62,7 +62,7 @@ fn a_burst_of_new_rows() {
         let accepted = started.elapsed();
         store.flush().unwrap();
         let flushed = started.elapsed();
-        let after = store.status().unwrap();
+        let after = store.status();
         let entries = after.entries - before.entries;
         let commits = after.commits - before.commits;
         println!(
@@ -100,7 +100,7 @@ fn a_burst_of_new_rows() {
     println!(
         "restart: a journal of {size} bytes and {} entries opened in {:.1} ms, and the server \
          was loaded after {:.1} ms",
-        store.status().unwrap().head.unwrap().number.get(),
+        store.status().head.unwrap().number.get(),
         opened.as_secs_f64() * 1e3,
         started.elapsed().as_secs_f64() * 1e3,
     );

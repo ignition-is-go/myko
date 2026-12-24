@@ -10,7 +10,7 @@ pub use cell_map_cast::{
 pub use traits::{
     AnyItem, Eventable, IngestBufferPolicy, IngestBufferRegistration, ItemOrigin,
     ItemOriginRegistration, ItemParseBytesFn, ItemParseFn, ItemRegistration, ItemSerializeJsonFn,
-    UndoableRegistration, is_undoable_entity, item_origin, item_origin_conflicts,
+    UndoableRegistration, is_undoable_entity, item_origin, item_origin_conflicts, item_packages,
     lookup_item_registration, validate_item_registrations,
 };
 pub(crate) use traits::{assert_unique_items, registered_entity_types};
