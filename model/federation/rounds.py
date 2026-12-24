@@ -21,7 +21,8 @@ Kinds of run:
          every set S of live nodes that meets the premise, some continuation
          in which only S acts ends with a member of S holding the finished
          top version of R. S may use only what its members keep on disk and
-         messages of the reserved round. A failure is STUCK.
+         messages of the reserved round. A failure is STUCK. The states counted
+         are the starts and the states on the continuations found.
   bad    one voter signs anything. SPLIT is expected, and must be provable.
   record every candidate finished record against a literal table.
 """
@@ -554,7 +555,8 @@ class Rounds:
             for w in v[LVOTES]:
                 conts.setdefault(w[0] + 1, set()).add(self.cands[w[0] + 1][w[2]])
         at = [L for L, cs in conts.items() for c in cs
-              if 2 * len([i for i in alive & c if len(s[i][PATH]) >= L - 1]) > len(c)]
+              if 2 * len([i for i in alive & c if len(s[i][PATH]) >= L - 1 and self.content(s[i][PATH], L) == c])
+              > len(c)]
         return bool(at) and all(holds(c) for L, cs in conts.items() if L > max(at) for c in cs)
 
     def done(self, s):
@@ -647,74 +649,64 @@ def bfs_safe(model):
 
 
 def bfs_live(model):
-    """Safety on every state, then the liveness property. See the module text."""
+    """Every state reached without the reserved rounds is a start. For each start and each live set that meets the
+    premise, search what the live nodes can do alone until one holds the finished version. The search stops at the
+    first way that works, and is exhaustive when there is none. Starts are taken in breadth-first order, so the first
+    failure has the shortest trace."""
     sp = Space(model, False)
-    i, nbase = 0, None
-    src, dst, need = array("i"), array("i"), array("i")
-    while True:
-        if i == len(sp.order):
-            if nbase is not None:
-                break
-            nbase, i = i, 0
-        phase = "base" if nbase is None else "top"
-        for _, mask, t in model.succ(sp.state(i), phase):
+    i = 0
+    while i < len(sp.order):
+        for _, _, t in model.succ(sp.state(i), "base"):
             k, new = sp.add(t, i)
-            if new:
-                msg = model.inv(t)
-                if msg:
-                    b = nbase if nbase is not None else 1 << 60
-                    # A base state is reached by base steps, every later one by a last run of top steps.
-                    return len(sp.order), msg, trace_live(sp, k, b)
-            if nbase is not None:
-                src.append(i)
-                dst.append(k)
-                need.append(mask)
+            msg = model.inv(t) if new else None
+            if msg:
+                return len(sp.order), msg, trace_live(sp, k)
         i += 1
-    total = len(sp.order)
-    start = array("i", bytes(4 * (total + 1)))
-    for j in dst:
-        start[j + 1] += 1
-    for k in range(total):
-        start[k + 1] += start[k]
-    fill = array("i", start)
-    rsrc, rneed = array("i", bytes(4 * len(src))), array("i", bytes(4 * len(src)))
-    for k, j in enumerate(dst):
-        rsrc[fill[j]], rneed[fill[j]] = src[k], need[k]
-        fill[j] += 1
-    del src, dst, need, fill
-    worst = None
-    done = array("i", (model.done(sp.state(k)) for k in range(total)))
-    for S in range(1, 1 << model.N):
-        good = bytearray(total)
-        stack = [k for k in range(total) if done[k] & S]
-        for k in stack:
-            good[k] = 1
-        while stack:
-            k = stack.pop()
-            for p in range(start[k], start[k + 1]):
-                if not good[rsrc[p]] and rneed[p] & ~S == 0:
-                    good[rsrc[p]] = 1
-                    stack.append(rsrc[p])
-        for k in range(nbase if worst is None else worst[0]):
-            if not good[k] and model.premise(sp.state(k), S):
-                worst = (k, S)
-                break
-    if worst:
-        k, S = worst
-        return total, (f"STUCK: with only {model.name(i for i in range(model.N) if S >> i & 1)} alive, no continuation "
-                       f"finishes the version"), trace_live(sp, k, nbase)
-    return total, None, None
+    good = [set() for _ in range(1 << model.N)]
+    for k, x in enumerate(sp.order):
+        s = sp.state(k)
+        for S in range(1, 1 << model.N):
+            if x in good[S] or not model.premise(s, S):
+                continue
+            if not finishes(model, sp, s, x, S, good[S]):
+                live = model.name(i for i in range(model.N) if S >> i & 1)
+                return len(sp.order), (f"STUCK: with only {live} alive, no continuation finishes the "
+                                       f"version"), trace_live(sp, k)
+    return len(sp.order) + sum(map(len, good)), None, None
 
 
-def trace_live(sp, k, nbase):
+def finishes(model, sp, s, x, S, good):
+    """Can the live set S alone finish from s? Every state on the way that works is added to good."""
+    def steps(s):
+        return iter([t for _, need, t in model.succ(s, "top") if need & ~S == 0])
+    path, at, seen = [x], [steps(s)], {x}
+    if model.done(s) & S:
+        good.add(x)
+        return True
+    while at:
+        t = next(at[-1], None)
+        if t is None:
+            at.pop()
+            path.pop()
+            continue
+        y = sp.pack(t)
+        if y in good or model.done(t) & S:
+            good.add(y)
+            good.update(path)
+            return True
+        if y not in seen:
+            seen.add(y)
+            path.append(y)
+            at.append(steps(t))
+    return False
+
+
+def trace_live(sp, k):
     path = [k]
     while sp.parent[path[-1]] >= 0:
         path.append(sp.parent[path[-1]])
-    labels = []
-    for at, want in zip(path[:0:-1], path[-2::-1]):
-        phase = "base" if want < nbase else "top"
-        labels.append(next(a for a, _, t in sp.m.succ(sp.state(at), phase) if sp.pack(t) == sp.order[want]))
-    return labels
+    return [next(a for a, _, t in sp.m.succ(sp.state(at), "base") if sp.pack(t) == sp.order[want])
+            for at, want in zip(path[:0:-1], path[-2::-1])]
 
 
 # =============================================================================
@@ -976,7 +968,7 @@ scenario("A to ABC", "change", ("sole-voter-skips",), V=1, K=2, nodes="ABC", bas
 
 scenario("ABC to BC or AB, change rounds 1-2", "rival", V=1, K=1, KL=2, fin=False, nodes="ABC", base="ABC",
          cands={2: ("BC", "AB")})
-scenario("ABC to BCD or ABD, change rounds 1-2", "rival", ("list-free-choice", "list-below-promise"), V=1, K=1, KL=2,
+scenario("ABC to BCD or ABD, 1-3, the list alone", "rival", ("list-free-choice", "list-below-promise"), V=1, K=0, KL=3,
          fin=False, **RIVAL)
 
 scenario("A to B to C", "chain", ("carry-own", "carry-nothing"), V=2, K=1, nodes="ABC", base="A",
@@ -985,14 +977,16 @@ scenario("AB to B to BC", "chain", V=1, K=1, nodes="ABC", base="AB", cands={2: (
 scenario("AB to BC to CD", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="AB", cands={2: ("BC",), 3: ("CD",)})
 scenario("ABC to BCD to D", "chain", ("no-names",), V=1, K=1, nodes="ABCD", base="ABC", cands={2: ("BCD",), 3: ("D",)})
 
-scenario("3 voters, 1 version", "live", ("refuse-second",), live=True, V=1, K=2, **ABC)
+scenario("3 voters, 1 version", "live", ("refuse-second",), live=True, V=1, K=3, **ABC)
 scenario("3 voters, 2 versions", "live", ("below-missing",), live=True, V=2, K=2, **ABC)
+scenario("5 voters, 1 version", "live", live=True, V=1, K=2, nodes="ABCDE", base="ABCDE")
 scenario("AB to BC, 1 version", "live", ("hash-only", "list-refuse-second"), live=True, V=1, K=2, KL=2, **SMALL)
 scenario("AB to BC, 2 versions", "live", ("below-missing",), live=True, V=2, K={1: 2, 2: 1}, KL=2, **SMALL)
 # Any three of A, B, C, D hold a majority of ABC and of ABD, so this run covers the loss of any one machine.
 scenario("ABC to ABD, majorities stay", "live", live=True, V=1, K={1: 2, 2: 1}, KL=2, **SWAP)
-scenario("ABC to BC or AB, majorities stay", "live", ("list-no-rounds",), live=True, V=1, K=1, KL=2,
-         nodes="ABC", base="ABC", cands={2: ("BC", "AB")})
+scenario("ABC to BCD or ABD, majorities stay", "live", ("list-no-rounds",), live=True, V=1, K=1, KL=3, **RIVAL)
+scenario("AB to BC to C, majorities stay", "live", live=True, V=1, K=2, KL=2, nodes="ABC", base="AB",
+         cands={2: ("BC",), 3: ("C",)})
 scenario("ABC to BCD, old voters leave early", "live", live=True, V=1, K=1, KL=2, premise="old-may-leave",
          want="STUCK", **SHIFT)
 scenario("ABC to ADE, D and E vanish", "live", live=True, V=1, K=1, KL=2, accept=True, premise="new-lost", lost="DE",
