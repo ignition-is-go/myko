@@ -124,9 +124,23 @@ fn reason(
     } else if chains.iter().any(|chain| is_forked(set, chain)) {
         // The entry is past a fork, and stood by the word of this signer.
         Some("a fork of the chain of a voter whose word held it")
+    } else if signed_a_receipt(set, &chain)
+        && (now.verdict == Verdict::Accepted
+            || matches!(
+                now.verdict,
+                Verdict::NotInForce(Lapse::Expired { .. } | Lapse::NotYet { .. })
+            ))
+    {
+        Some("a fork of the chain of a signer that dated it")
     } else {
         None
     }
+}
+
+fn signed_a_receipt(set: &Set<'_>, chain: &ChainId) -> bool {
+    set.values().any(|kept| {
+        kept.header().chain() == *chain && matches!(content(kept), Some(Content::Receipt(_)))
+    })
 }
 
 /// Why a settled entry that is still shown may be less sure after an arrival.
@@ -169,11 +183,12 @@ fn as_a_node_takes_them(arrivals: &[Durable]) -> Vec<&Durable> {
 /// One that arrives as a header may arrive again with its content.
 ///
 /// An entry that a removal cut is shown again only when a receipt says that
-/// it was finished: the receipt arrives, or an entry it waited for. A second
-/// entry with one number that no receipt waited for shows nothing again.
+/// it was finished: the receipt arrives, or an entry it waited for. Any
+/// other second entry with one number shows nothing again.
 ///
 /// A settled entry is taken back only when a removal arrives, or a second
-/// entry with one number in a chain that it rests on.
+/// entry with one number in a chain that it rests on: its own, that of a
+/// statement it needs, or that of a signer whose receipt it needs.
 #[must_use]
 pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
     let mut set = Set::new();
@@ -187,6 +202,7 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
                 && kept.header().chain() == arrival.header().chain()
                 && kept.number() == arrival.number()
         });
+        let says_receipt = matches!(content(arrival), Some(Content::Receipt(_)));
         set.insert(id, arrival);
         for (entry, stands) in standing(set.values().copied(), now) {
             match &stands.verdict {
@@ -196,7 +212,7 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
                 Verdict::Accepted => {
                     if let Some(removal) = cut.remove(&entry)
                         && (!may_be_finished(&set, &removal, &entry)
-                            || forks && !a_receipt_waited_for(&set, &id))
+                            || forks && !says_receipt && !a_receipt_waited_for(&set, &id))
                     {
                         grown
                             .wrong
@@ -208,11 +224,11 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
             if stands.is_settled() {
                 settled.insert(entry);
             } else if settled.remove(&entry) {
-                let why = if stands.verdict == Verdict::Accepted {
-                    doubt(arrival)
-                } else {
-                    reason(&set, arrival, forks, &entry, &stands)
-                };
+                let shown = stands.verdict == Verdict::Accepted;
+                let why = shown
+                    .then(|| doubt(arrival))
+                    .flatten()
+                    .or_else(|| reason(&set, arrival, forks, &entry, &stands));
                 if let Some(why) = why {
                     let seen = grown.changed.entry(why).or_default();
                     *seen = seen.saturating_add(1);

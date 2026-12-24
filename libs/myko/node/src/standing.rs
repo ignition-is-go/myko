@@ -27,17 +27,18 @@
 //! fork. An entry at or past it stands only while receipts from a majority
 //! of the owner's voters cover it, and only a receipt below the fork of its
 //! own signer's chain counts there. A statement is in force when it is
-//! permitted and stands that way. A removal and a receipt say what they say
-//! once they are permitted, wherever their chain forks, so a fork gives
-//! nothing back and unsays no receipt. A change stands when the statement it
-//! names is in force, no removal cuts it, and its time is inside the
+//! permitted and stands that way, and so is a receipt that dates an entry. A
+//! removal is in force once it is permitted, wherever its chain forks, so a
+//! fork takes away and never gives back. A change stands when the statement
+//! it names is in force, no removal cuts it, and its time is inside the
 //! statement's span.
 //!
 //! A removal that names the last entry of a chain cuts what comes after it.
 //! One that names none for a chain leaves the work there that was finished:
 //! a voter's receipt covers it, and that voter had named the removal neither
-//! in that receipt nor before it. What a signer knew is read from the names
-//! in its receipts and from nothing else.
+//! in that receipt nor before it on its branch. What a signer knew is read
+//! from the names in its receipts and from nothing else, and a fork of its
+//! chain plays no part.
 //!
 //! A node that holds an entry as a header knows less, and says so. While the
 //! content of such an entry could change an answer, the answer names the
@@ -110,8 +111,8 @@ impl Standing {
     /// of an entry the node already holds, nor a removal that waits here can
     /// take that back. A node that holds every entry whole then accepts it as
     /// well. A removal that is new to this node can take it back, and so can a
-    /// second entry with one number at or before it in its own chain, or in
-    /// the chain of a statement it rests on.
+    /// second entry with one number in its own chain, in that of a statement
+    /// it rests on, or in that of a signer whose receipt dates or covers it.
     #[must_use]
     pub const fn is_settled(&self) -> bool {
         matches!(self.verdict, Verdict::Accepted) && !self.provisional && self.lacks.is_none()
@@ -693,8 +694,8 @@ pub enum Dating {
     /// The judgment read no receipt.
     #[default]
     Unread,
-    /// A receipt decided it. Only what the signer of that receipt named
-    /// before it changes that.
+    /// A receipt decided it. Only the loss of that receipt, by a fork of its
+    /// signer's chain, or what its signer named before it changes that.
     Settled,
     /// Receipts dated after this end cover the entry. One dated no later can
     /// still save it.
@@ -825,7 +826,7 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
         Verdict::Refused(_) => standing.verdict = Verdict::Pending(Awaiting::Content(lacked)),
         Verdict::Accepted if !standing.provisional => {
             standing.provisional =
-                !covering(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
+                !in_force_over(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
         }
         _ => {}
     }
@@ -1058,8 +1059,8 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
             .is_some_and(|fork| kept.number >= fork)
 }
 
-/// Whether a permitted statement is in force: it sits below the fork of its
-/// chain, or a majority covers it.
+/// Whether a permitted statement or receipt is in force: it sits below the
+/// fork of its chain, or a majority covers it.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
     !is_past_fork(view, kept) || covered(view, kept)
 }
@@ -1303,10 +1304,8 @@ const fn cut_by(removing: &Kept, removal: &Removal, rests: Rests) -> Force {
     )
 }
 
-/// The receipts that cover `kept`, each with the entry it is.
-///
-/// A receipt says what it says on every branch of its signer's chain. A key
-/// that signs two branches could have signed the same word on one.
+/// The receipts that cover `kept`, each with the entry it is, wherever their
+/// chains fork.
 ///
 /// A receipt under another root is signed by that root's signers, whom this
 /// root's owner never trusted, so it is left out.
@@ -1328,9 +1327,21 @@ fn covering<'a, V: View>(
         })
 }
 
+/// The receipts in force that cover `kept`. These date an entry.
+fn in_force_over<'a, V: View>(
+    view: &'a V,
+    kept: &'a Kept,
+) -> impl Iterator<Item = (&'a Kept, &'a Receipt)> {
+    covering(view, kept).filter(|(signed, _)| in_force(view, signed))
+}
+
 /// The first receipt on each branch of each voter's chain that covers `kept`.
 /// What a signer knew at one receipt it knew at every later one, so the first
 /// answers for the rest.
+///
+/// A fork of the signer's chain plays no part. A voter that went back to an
+/// older copy of its disk is a voter that is behind, and the thief of its key
+/// could state a new grant.
 ///
 /// Only a voter of the root's owner finishes work. For a lending that is the
 /// borrower, which answers for the data in its own root.
@@ -1390,8 +1401,8 @@ fn finished<V: View>(
 /// Whether an entry was written inside the span of the statement it rests
 /// on.
 ///
-/// A receipt from a receipt signer of the root's owner that covers the entry
-/// and is dated inside the span says it was. Failing that,
+/// A receipt in force, from a receipt signer of the root's owner, that
+/// covers the entry and is dated inside the span says it was. Failing that,
 /// one dated after the end says it was not. Failing both, the node's clock
 /// answers, and that answer is provisional. The writer's own date is never
 /// read.
@@ -1410,7 +1421,7 @@ fn in_span<V: View>(
         Rests::SIGNERS,
     );
     let mut late = false;
-    for (_, receipt) in covering(view, kept) {
+    for (_, receipt) in in_force_over(view, kept) {
         if span.is_late(receipt.time) {
             late = true;
         } else if !span.is_early(receipt.time) {

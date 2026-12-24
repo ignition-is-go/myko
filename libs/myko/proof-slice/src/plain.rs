@@ -491,7 +491,8 @@ impl Set {
         agree > voters.len() / 2
     }
 
-    /// The receipts that cover the entry, with the entry each is.
+    /// The receipts that cover the entry, with the entry each is, whether or
+    /// not they count.
     fn covering(&self, one: &One) -> Vec<(&One, &Receipt)> {
         self.receipts(one.root)
             .filter(|(_, receipt)| {
@@ -597,7 +598,7 @@ impl Set {
         let a_voter_covers = || {
             self.covering(one)
                 .iter()
-                .any(|(signed, _)| self.votes(owner, signed.key))
+                .any(|(signed, _)| self.votes(owner, signed.key) && self.counts(signed))
         };
         match (for_now, unread) {
             (false, false) => Plain::Final,
@@ -746,6 +747,7 @@ impl Set {
         let times: Vec<WallTime> = self
             .covering(one)
             .iter()
+            .filter(|(signed, _)| self.counts(signed))
             .map(|(_, receipt)| receipt.time)
             .collect();
         if times.iter().any(|time| !early(*time) && !late(*time)) {

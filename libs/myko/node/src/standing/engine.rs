@@ -469,8 +469,9 @@ struct Dependents {
     users: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The receipts and removals that name an entry as a head.
     naming: BTreeMap<EntryId, BTreeSet<EntryId>>,
-    /// The entries of a chain whose judgment read the receipts naming it, and
-    /// that one more receipt can change.
+    /// The entries of a chain whose judgment read the receipts naming it.
+    dated: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// Those of them that one more receipt can change.
     undecided: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The entries whose judgment asked whether a signer knew of a removal,
     /// by the signer's chain and the removal, with the number it asked up to.
@@ -905,8 +906,7 @@ impl Engine {
             return;
         };
         // NOTE(ts): every entry from a new fork up to an earlier one may now
-        // need cover, and a receipt among them stops covering what is past a
-        // fork.
+        // need cover, and a receipt among them stops counting toward any.
         // Those past the earlier fork needed it before. So a key that signs
         // many entries with one number costs no more for the last of them.
         let line = self.facts.lines.get(&kept.chain);
@@ -1039,10 +1039,18 @@ impl Engine {
         match self.facts.kept.get(id).map(|kept| &kept.body) {
             Some(Body::Read(Content::Receipt(receipt))) => {
                 let mut resting = Vec::new();
-                // The entries past the fork of a chain it names, which it may
-                // cover.
                 for head in receipt.heads() {
+                    // The entries past the fork of a chain it names, which
+                    // it may cover, and those whose time it may settle.
                     resting.extend(self.past_fork(&head.chain));
+                    resting.extend(
+                        self.dependents
+                            .dated
+                            .get(&head.chain)
+                            .into_iter()
+                            .flatten()
+                            .map(|(_, id)| *id),
+                    );
                 }
                 resting
             }
@@ -1105,8 +1113,16 @@ impl Engine {
         for wake in &judged.reads.wakes {
             self.dependents.wakes.entry(*wake).or_default().insert(id);
         }
-        // NOTE(ts): an entry is never taken off this list. Listing one
-        // that no longer asks costs a judgment that changes nothing.
+        // NOTE(ts): an entry is never taken off these two lists. Listing one
+        // that no longer reads receipts costs a judgment that changes
+        // nothing.
+        if judged.reads.dating != Dating::Unread {
+            self.dependents
+                .dated
+                .entry(chain)
+                .or_default()
+                .insert(place);
+        }
         for (signer, removal, number) in &judged.reads.knew {
             self.dependents
                 .knew
