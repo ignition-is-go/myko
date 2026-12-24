@@ -21,7 +21,9 @@
 //! what it says serves to ask it for more and is not noted.
 //!
 //! A source keeps nothing about its askers. An asker works out what to ask
-//! from what it holds, so a walk that stops anywhere goes on from there.
+//! from what it holds, and notes after each reply how far it came. So a walk
+//! that stops anywhere goes on from there, and one that is always cut still
+//! comes to every chain.
 
 mod asker;
 mod facts;
@@ -33,8 +35,8 @@ use std::{
 };
 
 use myko_entry::{
-    ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part, PublicKey,
-    Root, Scope, Sequence, Signer, Spots, Statement, Subject, TypeName, decode_labels,
+    Bookmark, ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part,
+    PublicKey, Root, Scope, Sequence, Signer, Spots, Statement, Subject, TypeName, decode_labels,
 };
 use myko_journal::{Journal, JournalError, Note, Noted};
 
@@ -101,23 +103,30 @@ pub enum End {
     /// answer.
     Refused,
     /// The source brought too little for what it was asked, so the node
-    /// stopped. A later walk goes on from there.
+    /// stopped, or the node was told to copy nothing more of the root. A
+    /// later walk begins again.
     BrokenOff,
 }
 
-/// One walk from one source, on the asker's side. It holds nothing that is
-/// worth keeping: a new one goes on where a lost one stopped.
+/// One walk from one source, on the asker's side. A new one goes on where a
+/// lost one stopped, after the last reply that the node took.
 #[derive(Debug)]
 pub struct Walk {
     root: Root,
     source: PublicKey,
     stage: Stage,
-    /// The chains up to this one were asked for.
+    /// Whether this one began where another one was cut. It goes on from
+    /// there to the end, and then through all of it once.
+    resumed: bool,
+    /// The source gave what it has of the chains up to this one.
     after: Option<ChainId>,
     /// Whether the last chain of the current ask is chosen.
     is_bounded: bool,
     /// That chain. `None` is up to the last there is.
     until: Option<ChainId>,
+    /// Whether the last ask was for the foundings too. They come before the
+    /// chains, so where such a reply ends says nothing of a chain.
+    bare: bool,
     /// Whether the asker did not take what the source gave of a chain, and
     /// went on with the next one.
     skipped: bool,
@@ -209,6 +218,8 @@ pub(super) struct Walks {
     given: BTreeMap<Root, BTreeSet<ChainId>>,
     /// Which entity the headers change, as nodes on the owner's list said.
     labels: BTreeMap<Root, Labels>,
+    /// Where the walks go on that did not come to their end, by the source.
+    bookmarks: BTreeMap<Root, BTreeMap<PublicKey, Bookmark>>,
     /// The entries held whole, by each part they are of.
     index: BTreeMap<(Root, Part), Places>,
     /// The chains with an entry held whole that is no change.
@@ -288,6 +299,7 @@ const WANTS: u8 = b'w';
 const GIVEN: u8 = b'g';
 const EXTENT: u8 = b'e';
 const LABELS: u8 = b'l';
+const BOOKMARK: u8 = b'b';
 
 /// What the notes of a node say of its walks.
 fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malformed> {
@@ -312,6 +324,14 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
             let part = Part::decode_all(part)?.pop_first().ok_or_else(unknown)?;
             let extent = Extent::decode(value)?;
             walks.held.entry(root).or_default().insert(part, extent);
+        }
+        BOOKMARK => {
+            let source = std::str::from_utf8(part).map_err(|_| Malformed::NotUtf8("a key"))?;
+            walks
+                .bookmarks
+                .entry(root)
+                .or_default()
+                .insert(PublicKey::parse(source)?, Bookmark::decode(value)?);
         }
         LABELS => {
             let labels = walks.labels.entry(root).or_default();

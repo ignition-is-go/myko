@@ -6,14 +6,14 @@ use std::{
 };
 
 use myko_entry::{
-    Ask, ChainHead, ChainId, Counts, Edit, EntityRef, EntryId, Extent, Part, Placing, PublicKey,
-    Reply, Root, Scope, Seen, Sequence, Signer, Spots, Statement, Subject, Unverified,
-    encode_labels, newest_digest, note_name,
+    Ask, Bookmark, ChainHead, ChainId, Counts, Edit, EntityRef, EntryId, Extent, Next, Part,
+    Placing, PublicKey, Reply, Root, Scope, Seen, Sequence, Signer, Spots, Statement, Subject,
+    Unverified, encode_labels, newest_digest, note_name,
 };
 use myko_journal::{Journal, JournalError};
 
 use super::{
-    EXTENT, End, GIVEN, Item, LABELS, Stage, Taken, WANTS, Walk, at_major, change_of,
+    BOOKMARK, EXTENT, End, GIVEN, Item, LABELS, Stage, Taken, WANTS, Walk, at_major, change_of,
     facts::Labels, is_of, note_key,
 };
 use crate::{
@@ -138,6 +138,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         for chain in self.walks.given.get(&root).into_iter().flatten() {
             keys.push(given_key(&root, *chain));
         }
+        for source in self
+            .walks
+            .bookmarks
+            .get(&root)
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+        {
+            keys.push(bookmark_key(&root, source));
+        }
         if let Some(labels) = self.walks.labels.get(&root) {
             keys.extend(labels.notes.iter().cloned());
         }
@@ -147,6 +156,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             node.walks.held.remove(&root);
             node.walks.given.remove(&root);
             node.walks.labels.remove(&root);
+            node.walks.bookmarks.remove(&root);
         })
     }
 
@@ -193,6 +203,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Starts a walk of what this node wants of `root` from the node that
     /// signs with `source`. The connection must have proved that key.
     ///
+    /// When the last walk from there was cut, this one goes on after the last
+    /// reply that was taken, also when this node was stopped since. From the
+    /// end it goes through all of it once, so that [`End::Through`] says as
+    /// much as it does of any other walk.
+    ///
     /// # Errors
     ///
     /// Returns the journal's error once it has failed. A stopped node does
@@ -200,17 +215,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// one that lacks nothing.
     pub fn walk(&self, root: Root, source: PublicKey) -> Result<Walk, JournalError> {
         self.running()?;
-        Ok(Walk {
+        let mut walk = Walk {
             root,
             source,
-            stage: if self.walks.wants.get(&root).is_none_or(BTreeSet::is_empty) {
-                Stage::Done(End::Through)
-            } else {
-                Stage::Entries
-            },
+            stage: Stage::Entries,
+            resumed: false,
             after: None,
             is_bounded: false,
             until: None,
+            bare: false,
             skipped: false,
             pace: None,
             known: BTreeMap::new(),
@@ -227,7 +240,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             blind: Spots::default(),
             named: <(BTreeSet<_>, BTreeSet<_>)>::default(),
             followed: None,
-        })
+        };
+        if self.walks.wants.get(&root).is_none_or(BTreeSet::is_empty) {
+            walk.stage = Stage::Done(End::Through);
+        } else {
+            self.resume(&mut walk);
+        }
+        Ok(walk)
     }
 
     /// The next thing to ask the source, for a reply of about `space` bytes.
@@ -241,13 +260,23 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// and has no end.
     pub fn ask(&self, walk: &mut Walk, space: usize) -> Result<Option<Vec<u8>>, JournalError> {
         self.running()?;
+        self.advance(walk);
+        Ok(match walk.stage {
+            Stage::Done(_) => None,
+            Stage::Entries => Some(self.ask_entries(walk, space).encode()),
+            Stage::Headers | Stage::Follow | Stage::Rests => {
+                Some(self.ask_named(walk, space).encode())
+            }
+        })
+    }
+
+    /// Brings a walk to a stage in which there is something to ask, or to its
+    /// end.
+    fn advance(&self, walk: &mut Walk) {
         loop {
             match walk.stage {
-                Stage::Done(_) => return Ok(None),
-                Stage::Entries => return Ok(Some(self.ask_entries(walk, space).encode())),
-                Stage::Headers | Stage::Follow | Stage::Rests if !walk.queue.is_empty() => {
-                    return Ok(Some(self.ask_named(walk, space).encode()));
-                }
+                Stage::Done(_) | Stage::Entries => return,
+                _ if !walk.queue.is_empty() => return,
                 Stage::Headers => {
                     // NOTE(ts): content that came for a header can be a
                     // receipt that names more, or a statement that lets one
@@ -269,17 +298,173 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     if walk.followed == Some(followed.len()) {
                         walk.stage = Stage::Rests;
                         walk.queue = self.rests(&walk.root, &followed);
-                        if walk.queue.is_empty() {
-                            walk.stage = Stage::Done(walk.outcome());
-                        }
                     } else {
                         walk.followed = Some(followed.len());
                         walk.queue = self.to_follow(walk, &followed);
                     }
                 }
-                Stage::Rests => walk.stage = Stage::Done(walk.outcome()),
+                Stage::Rests => walk.end_pass(),
             }
         }
+    }
+
+    /// Has a new walk go on where the last one from its source was cut.
+    ///
+    /// The first walk from a source goes on where one from another source
+    /// was, since what that one gave need not be asked for again to come to
+    /// the later chains. What it did not have shows when this walk goes
+    /// through all of it, or the next one does.
+    fn resume(&self, walk: &mut Walk) {
+        let Some(bookmarks) = self.walks.bookmarks.get(&walk.root) else {
+            return;
+        };
+        let own = bookmarks.get(&walk.source).cloned();
+        let Some(bookmark) = own.or_else(|| {
+            let (of, furthest) = bookmarks.iter().max_by_key(|(_, bookmark)| *bookmark)?;
+            Some(self.borrowed(&walk.root, of, furthest))
+        }) else {
+            return;
+        };
+        walk.resumed = !matches!(bookmark, Bookmark::Entries { after: None, .. });
+        match bookmark {
+            Bookmark::Entries {
+                after,
+                walked,
+                known,
+                shared,
+                strange,
+            } => {
+                walk.after = after;
+                walk.walked = walked;
+                walk.known = known
+                    .into_iter()
+                    .map(|(chain, ids)| (chain, ids.into_iter().collect()))
+                    .collect();
+                walk.shared = shared;
+                walk.strange = strange;
+            }
+            Bookmark::Headers(next) => {
+                walk.stage = Stage::Headers;
+                walk.named = self.named(&walk.root);
+                walk.queue = from(next, self.unknown_headers(&walk.root));
+            }
+            Bookmark::Follow(next) => {
+                let followed = self.followed(walk);
+                walk.stage = Stage::Follow;
+                walk.followed = Some(followed.len());
+                walk.queue = from(next, self.to_follow(walk, &followed));
+            }
+            Bookmark::Rests(next) => {
+                walk.stage = Stage::Rests;
+                walk.queue = from(next, self.rests(&walk.root, &self.followed(walk)));
+            }
+        }
+    }
+
+    /// Where a source goes on after the walk of another one, `of`.
+    fn borrowed(&self, root: &Root, of: &PublicKey, bookmark: &Bookmark) -> Bookmark {
+        match bookmark {
+            Bookmark::Entries { after, walked, .. } => Bookmark::Entries {
+                after: *after,
+                // NOTE(ts): two sources that each gave some of the chains from
+                // the founding on gave all of them between them. It takes one
+                // that is believed.
+                walked: if self.engine.lists(root, of) {
+                    walked.clone()
+                } else {
+                    Some(BTreeSet::new())
+                },
+                known: BTreeMap::new(),
+                shared: BTreeMap::new(),
+                strange: BTreeSet::new(),
+            },
+            // What nothing explains yet is worth asking the next one about.
+            _ => Bookmark::Headers(Next::FIRST),
+        }
+    }
+
+    /// Where `walk` goes on when it is cut now. `None` when that is at the
+    /// start.
+    fn bookmark(&self, walk: &Walk) -> Option<Bookmark> {
+        let is_ahead = |chain: &ChainId| Some(*chain) > walk.after;
+        let next = walk.queue.front().map(Item::next);
+        match walk.stage {
+            Stage::Done(_) => None,
+            Stage::Headers => next.map(Bookmark::Headers),
+            Stage::Follow => next.map(Bookmark::Follow),
+            Stage::Rests => next.map(Bookmark::Rests),
+            Stage::Entries => {
+                let known: BTreeMap<_, BTreeSet<_>> = walk
+                    .known
+                    .iter()
+                    .filter(|(chain, _)| is_ahead(chain))
+                    .map(|(chain, ids)| (*chain, ids.iter().copied().collect()))
+                    .collect();
+                let shared: BTreeMap<_, _> = walk
+                    .shared
+                    .keys()
+                    .filter(|chain| is_ahead(chain))
+                    .map(|chain| (*chain, self.newest_shared(walk, chain)))
+                    .collect();
+                let strange: BTreeSet<_> = walk.strange.iter().copied().filter(is_ahead).collect();
+                let is_start = walk.after.is_none()
+                    && known.is_empty()
+                    && shared.is_empty()
+                    && strange.is_empty();
+                (!is_start).then(|| Bookmark::Entries {
+                    after: walk.after,
+                    walked: walk.walked.clone(),
+                    known,
+                    shared,
+                    strange,
+                })
+            }
+        }
+    }
+
+    /// Notes where `walk` goes on, so that the reply it just took counts
+    /// whatever happens to the walk or to this node.
+    fn note_bookmark(&mut self, walk: &Walk) -> Result<(), JournalError> {
+        // A source that refuses now can answer later.
+        if walk.stage == Stage::Done(End::Refused) {
+            return Ok(());
+        }
+        let (root, source) = (walk.root, walk.source);
+        let none = BTreeMap::new();
+        let noted = self.walks.bookmarks.get(&root).unwrap_or(&none);
+        // NOTE(ts): the start is noted too while another source has a place.
+        // Else a source that came to its end would go on from that place each
+        // time, and one that is always cut never be asked for what is before.
+        let is_shared = noted
+            .iter()
+            .any(|(of, bookmark)| *of != source && *bookmark != Bookmark::START);
+        let mut changed = BTreeMap::new();
+        match self.bookmark(walk) {
+            Some(bookmark) => drop(changed.insert(source, Some(bookmark))),
+            None if is_shared => drop(changed.insert(source, Some(Bookmark::START))),
+            // No source has a place any more.
+            None => changed.extend(noted.keys().map(|of| (*of, None))),
+        }
+        changed.retain(|of, bookmark| noted.get(of) != bookmark.as_ref());
+        let notes = changed
+            .iter()
+            .map(|(of, bookmark)| {
+                let value = bookmark.as_ref().map(Bookmark::encode);
+                (bookmark_key(&root, of), value)
+            })
+            .collect();
+        self.note(notes, |node| {
+            let bookmarks = node.walks.bookmarks.entry(root).or_default();
+            for (of, bookmark) in changed {
+                match bookmark {
+                    Some(bookmark) => drop(bookmarks.insert(of, bookmark)),
+                    None => drop(bookmarks.remove(&of)),
+                }
+            }
+            if bookmarks.is_empty() {
+                node.walks.bookmarks.remove(&root);
+            }
+        })
     }
 
     fn ask_entries(&self, walk: &mut Walk, space: usize) -> Ask {
@@ -308,9 +493,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
         walk.is_bounded = true;
         walk.tips.clone_from(&tips);
         walk.parts = self.walks.asked_parts(&root);
+        walk.bare = self.engine.owner(&root).is_err();
         Ask::Entries {
             root,
-            bare: self.engine.owner(&root).is_err(),
+            bare: walk.bare,
             after: walk.after,
             until: walk.until,
             tips,
@@ -514,6 +700,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
         reply: &[u8],
     ) -> Result<Vec<Taken>, JournalError> {
         self.running()?;
+        // NOTE(ts): a reply can arrive after this node was told to copy nothing
+        // more. What it noted of it then nothing would remove.
+        if !self.walks.wants.contains_key(&walk.root) {
+            walk.stage = Stage::Done(End::BrokenOff);
+            return Ok(Vec::new());
+        }
+        let taken = self.take_answer(walk, reply)?;
+        self.advance(walk);
+        self.note_bookmark(walk)?;
+        Ok(taken)
+    }
+
+    fn take_answer(&mut self, walk: &mut Walk, reply: &[u8]) -> Result<Vec<Taken>, JournalError> {
         match (walk.stage, Reply::decode(reply)) {
             (
                 Stage::Entries,
@@ -594,26 +793,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 if is_next {
                     walk.skipped = true;
                     walk.after = last;
+                    walk.count_walked(walked);
                 } else {
                     walk.stage = Stage::Done(End::BrokenOff);
                 }
             }
+            self.go_past_given(walk, entries, walked, heads);
             return Ok(taken);
         }
         if self.look_back(walk, heads) {
             return Ok(taken);
         }
-        // NOTE(ts): what it did not take of a chain can be of any part.
-        let walked: BTreeSet<Part> = walked
-            .iter()
-            .filter(|_| !walk.skipped)
-            .filter_map(|place| walk.parts.get(usize::try_from(*place).ok()?))
-            .cloned()
-            .collect();
-        walk.walked = Some(match walk.walked.take() {
-            Some(before) => before.intersection(&walked).cloned().collect(),
-            None => walked,
-        });
+        walk.count_walked(walked);
         walk.is_bounded = false;
         walk.after = walk.until.take();
         if walk.after.is_none() {
@@ -621,6 +812,50 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walk.stage = Stage::Headers;
         }
         Ok(taken)
+    }
+
+    /// Moves the walk past the chains of a page that is not the last one. A
+    /// source gives them by their id, so of each before the one that the page
+    /// ends in it gave all it has.
+    fn go_past_given(
+        &self,
+        walk: &mut Walk,
+        entries: &[Vec<u8>],
+        walked: &[u64],
+        heads: &[ChainHead],
+    ) {
+        if walk.bare {
+            return;
+        }
+        let given: Vec<_> = entries
+            .iter()
+            .filter_map(|bytes| Unverified::decode(bytes).ok())
+            .map(|unverified| (unverified.header().chain(), unverified.header().id()))
+            .collect();
+        let Some((open, _)) = given.last() else {
+            return;
+        };
+        // NOTE(ts): it stays before a chain that it has to ask of again: one
+        // with an entry that this node did not take, and one that the source
+        // knows another branch of.
+        let refused = given
+            .iter()
+            .filter(|(_, id)| self.engine.kept(id).is_none())
+            .map(|(chain, _)| *chain);
+        let apart = heads
+            .iter()
+            .filter(|head| !self.engine.is_linked(&head.entry))
+            .map(|head| head.chain);
+        let stop = refused.chain(apart).fold(*open, ChainId::min);
+        let listed = walk.tips.iter().map(|(chain, _)| *chain);
+        let past = listed
+            .chain(given.iter().map(|(chain, _)| *chain))
+            .filter(|chain| *chain < stop)
+            .max();
+        if past > walk.after {
+            walk.after = past;
+            walk.count_walked(walked);
+        }
     }
 
     /// Goes further back in the chains of which the source knew no entry that
@@ -1046,13 +1281,43 @@ impl<J: Journal, S: Signer> Node<J, S> {
 }
 
 impl Walk {
-    /// How a walk ends that came to the end of what it asks.
-    const fn outcome(&self) -> End {
-        if self.skipped {
-            End::BrokenOff
+    /// Ends a walk that came to the end of what it asks. One that began in the
+    /// middle goes through all of it first.
+    fn end_pass(&mut self) {
+        if self.resumed {
+            self.resumed = false;
+            self.stage = Stage::Entries;
+            self.after = None;
+            self.is_bounded = false;
+            self.until = None;
+            self.skipped = false;
+            self.walked = None;
+            self.pace = None;
+            self.followed = None;
+            self.named = Default::default();
         } else {
-            End::Through
+            self.stage = Stage::Done(if self.skipped {
+                End::BrokenOff
+            } else {
+                End::Through
+            });
         }
+    }
+
+    /// Keeps of the parts that the source knows from the founding on those
+    /// that this reply says too.
+    fn count_walked(&mut self, walked: &[u64]) {
+        // NOTE(ts): what this node did not take of a chain can be of any part.
+        let walked: BTreeSet<Part> = walked
+            .iter()
+            .filter(|_| !self.skipped)
+            .filter_map(|place| self.parts.get(usize::try_from(*place).ok()?))
+            .cloned()
+            .collect();
+        self.walked = Some(match self.walked.take() {
+            Some(before) => before.intersection(&walked).cloned().collect(),
+            None => walked,
+        });
     }
 
     /// Drops the first `done` entries of what was asked, as the source counts
@@ -1094,6 +1359,14 @@ impl Walk {
 }
 
 impl Item {
+    /// The first entry it names.
+    const fn next(&self) -> Next {
+        match self {
+            Self::Run(chain, from, _) => Next::Number(*chain, *from),
+            Self::Lacks(id) | Self::Rests(id) => Next::Entry(*id),
+        }
+    }
+
     /// How many entries it names.
     const fn size(self) -> u64 {
         match self {
@@ -1101,6 +1374,19 @@ impl Item {
             Self::Lacks(_) | Self::Rests(_) => 1,
         }
     }
+}
+
+/// What of `queue` is at `next` or after it.
+fn from(next: Next, queue: VecDeque<Item>) -> VecDeque<Item> {
+    queue
+        .into_iter()
+        .filter_map(|item| match (item, next) {
+            (Item::Run(chain, from, to), Next::Number(of, number)) if chain == of => {
+                (to >= number).then(|| Item::Run(chain, from.max(number), to))
+            }
+            _ => (item.next() >= next).then_some(item),
+        })
+        .collect()
 }
 
 /// What was asked, by the counts a reply speaks in.
@@ -1224,6 +1510,12 @@ fn chains_of(entries: &[Vec<u8>]) -> BTreeSet<ChainId> {
 fn given_key(root: &Root, chain: ChainId) -> Vec<u8> {
     let mut key = note_key(root, GIVEN, None);
     key.extend(chain.to_string().into_bytes());
+    key
+}
+
+fn bookmark_key(root: &Root, source: &PublicKey) -> Vec<u8> {
+    let mut key = note_key(root, BOOKMARK, None);
+    key.extend(source.to_string().into_bytes());
     key
 }
 

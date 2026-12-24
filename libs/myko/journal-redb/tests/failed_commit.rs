@@ -373,9 +373,10 @@ fn node_on<J: Journal>(journal: J, seed: u8, count: &Rc<RefCell<u64>>) -> Node<J
     .unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// A node chooses what it copies, walks, narrows that and stops copying. Whichever write to
-/// the disk fails, it says so and answers nothing more. Opened again it
-/// agrees with its journal, and doing the same again ends the same.
+/// A node chooses what it copies, walks, narrows that and stops copying.
+/// Whichever write to the disk fails, it says so and answers nothing more.
+/// Opened again it agrees with its journal, and doing the same again ends the
+/// same. The walk notes where it is, so those writes fail as well.
 #[test]
 fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
     let count = Rc::new(RefCell::new(0));
@@ -417,6 +418,12 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
         ty: note_named("a").ty.plain(),
         subject: Subject::Entity("a".into()),
     });
+    let places = std::cell::Cell::new(0);
+    let is_place = |(key, _): &Noted| {
+        key.split(|byte| *byte == 0)
+            .nth(1)
+            .is_some_and(|kind| kind.starts_with(b"b"))
+    };
     let mut copy = |node: &mut Node<RedbJournal, Keypair>| -> Result<(), JournalError> {
         node.want(root, [Part::Of(Scope::Type(note_named("a").ty.plain()))])?;
         let mut walk = node.walk(root, key)?;
@@ -425,6 +432,8 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
                 .serve(&asker, &ask, 300)
                 .unwrap_or_else(|error| panic!("{error}"));
             node.take_reply(&mut walk, &reply)?;
+            let notes = node.journal().notes()?;
+            places.set(places.get() + notes.iter().filter(|note| is_place(note)).count());
         }
         node.want(root, [part.clone()])
     };
@@ -466,4 +475,5 @@ fn a_walk_goes_on_after_any_write_to_the_disk_failed() {
         }
     }
     assert!(stopped > 20, "only {stopped} writes failed");
+    assert!(places.get() > 0, "no walk noted where it was");
 }

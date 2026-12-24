@@ -1,0 +1,517 @@
+//! Walks that never come to their end, because the connection is cut after
+//! every reply or after a few. Every reply that arrived counts: the next walk
+//! goes on after it, with the same source or another one, also when the asker
+//! was stopped in between. So all of it arrives in about as many replies as
+//! one whole walk takes, and what is held then is the same.
+
+#![allow(clippy::panic_in_result_fn)]
+
+use std::collections::BTreeMap;
+
+use myko_entry::{
+    Access, ActsBy, Ask, Authority, ChainId, Change, Content, Delivery, Edit, EntryId, FieldEdit,
+    FieldEdits, Grant, Group, Holder, Keypair, Link, NodeId, Opens, Part, Payload, Place, Reply,
+    Scope, Seen, Signer as _, Statement, Subject, Unverified, WallTime,
+};
+use myko_journal::{MemoryJournal, Shelf};
+use myko_node::{End, Verdict};
+use myko_proof_slice::{Outcome, Who, World, head_of, note};
+
+const CHAINS: u16 = 1_000;
+/// The bytes of one reply. An ask of this room lists some 24 chains.
+const ROOM: usize = 4_000;
+
+/// Someone with a grant who writes in a chain of their own.
+struct Writer {
+    key: Keypair,
+    grant: EntryId,
+    last: Option<myko_entry::Entry>,
+}
+
+impl Writer {
+    fn new(w: &mut World, at: Who, number: u16) -> Outcome<Self> {
+        let mut seed = [77; 32];
+        for (to, from) in seed.iter_mut().zip(number.to_be_bytes()) {
+            *to = from;
+        }
+        let key = Keypair::from_seed(&seed);
+        let grant = Statement::Grant(Grant {
+            holder: Holder::Node(NodeId::of_first_key(&key.public())),
+            access: Access::Write,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: None,
+        });
+        let grant = w.mesh.node_mut(at)?.state(w.project, grant)?;
+        Ok(Self {
+            key,
+            grant: grant.header().id(),
+            last: None,
+        })
+    }
+
+    /// One more entry of this chain, which each of `to` holds afterwards.
+    fn write(&mut self, w: &mut World, to: &[Who], id: &str) -> Outcome {
+        let by = *to.first().ok_or("nobody to write to")?;
+        let place = match &self.last {
+            None => Place::First {
+                key: self.key.public(),
+                opens: Opens::Under(w.project),
+            },
+            Some(last) => Place::Next(Link::after(&head_of(last)?).ok_or("the chain is full")?),
+        };
+        let change = Change {
+            writer: NodeId::of_first_key(&self.key.public()),
+            made_for: w.owner,
+            by: ActsBy::Statement(self.grant),
+            group: Group([0; 16]),
+            ty: note(),
+            subject: Subject::Entity(id.into()),
+            edit: Edit::Fields(
+                FieldEdits::new(vec![FieldEdit {
+                    field: "title".into(),
+                    value: Some(Payload::new(id.as_bytes().to_vec())),
+                    seen: Seen::default(),
+                }])
+                .ok_or("an edit has a field")?,
+            ),
+            authority: Authority::Relaxed,
+            fresh_proof: None,
+            time: WallTime(0),
+        };
+        let content = Content::Change(Box::new(change));
+        let entry = w.mesh.forge_with_key(&self.key, by, place, &content)?;
+        let bytes = Delivery::Full(entry.clone()).encode();
+        for who in to {
+            let verdict = w.mesh.node_mut(*who)?.receive(&bytes)?;
+            assert_eq!(verdict, Verdict::Accepted);
+        }
+        self.last = Some(entry);
+        Ok(())
+    }
+}
+
+/// Two nodes of the owner that hold the same chains, and two that
+/// hold only the foundings. All four are on the owner's list.
+struct Setting {
+    w: World,
+    sources: [Who; 2],
+    cut: Who,
+    whole: Who,
+    writers: Vec<Writer>,
+}
+
+fn setting(chains: u16) -> Outcome<Setting> {
+    let (mut w, [one, two, cut, whole]) = World::of(["one", "two", "cut", "whole"])?;
+    let root = w.project;
+    let mut writers = (0..chains)
+        .map(|number| Writer::new(&mut w, one, number))
+        .collect::<Outcome<Vec<_>>>()?;
+    for (writer, id) in writers.iter_mut().zip(["a", "b", "c"].iter().cycle()) {
+        writer.write(&mut w, &[one], id)?;
+    }
+    w.mesh.node_mut(two)?.want(root, [Part::All])?;
+    uncut(&mut w, one, two)?;
+    Ok(Setting {
+        w,
+        sources: [one, two],
+        cut,
+        whole,
+        writers,
+    })
+}
+
+impl Setting {
+    /// The writer whose chain comes first in a walk.
+    fn first(&mut self) -> Outcome<&mut Writer> {
+        let root = self.w.project;
+        let chain = |writer: &Writer| ChainId::of(&writer.key.public(), &root);
+        let first = self.writers.iter_mut().min_by_key(|writer| chain(writer));
+        Ok(first.ok_or("no writer")?)
+    }
+
+    /// The entry of that chain that came last.
+    fn last_of_first(&mut self) -> Outcome<EntryId> {
+        let last = self.first()?.last.as_ref().ok_or("nothing written")?;
+        Ok(last.header().id())
+    }
+
+    /// Writes one more entry in that chain, which only `at` holds.
+    fn write_first(&mut self, at: Who) -> Outcome<EntryId> {
+        let root = self.w.project;
+        let chain = |writer: &Writer| ChainId::of(&writer.key.public(), &root);
+        self.writers.sort_by_key(chain);
+        let first = self.writers.first_mut().ok_or("no writer")?;
+        first.write(&mut self.w, &[at], "new")?;
+        self.last_of_first()
+    }
+
+    fn holds(&self, who: Who, id: &EntryId) -> Outcome<bool> {
+        let node = self.w.mesh.node(who)?;
+        Ok(node
+            .journal()
+            .records()
+            .any(|record| record.header().id() == *id))
+    }
+
+    /// One walk after another from `from`, each cut after one reply, until
+    /// `to` holds half of what `from` does. `lie` changes each reply.
+    fn half(&mut self, from: Who, to: Who, mut lie: impl FnMut(&mut Reply)) -> Outcome {
+        let root = self.w.project;
+        let source = self.w.mesh.node(from)?.key();
+        let held = |s: &Self, who| -> Outcome<usize> {
+            Ok(s.w.mesh.node(who)?.journal().records().count())
+        };
+        while held(self, to)? < held(self, from)? / 2 {
+            let mut walk = self.w.mesh.node(to)?.walk(root, source)?;
+            let step = |_: &Ask, reply: &mut Reply| lie(reply);
+            let mesh = &mut self.w.mesh;
+            let taken = mesh.step_changed(&mut walk, from, to, ROOM, |_| (), step)?;
+            assert!(taken.is_some());
+        }
+        Ok(())
+    }
+}
+
+/// What a disk holds: the bytes of every entry with its shelf, and the notes.
+type Disk = (BTreeMap<EntryId, (Vec<u8>, Shelf)>, Vec<(Vec<u8>, Vec<u8>)>);
+
+fn disk(w: &World, who: Who) -> Outcome<Disk> {
+    let journal: MemoryJournal = w.mesh.snapshot(who)?;
+    let records = journal
+        .records()
+        .map(|record| {
+            let bytes = record.durable().stored_bytes();
+            (record.header().id(), (bytes, record.shelf))
+        })
+        .collect();
+    let notes = myko_journal::Journal::notes(&journal)?;
+    Ok((records, notes))
+}
+
+/// The notes of one kind. The kind is the last byte before the part, after
+/// the root and a zero.
+fn of_kind(notes: &[(Vec<u8>, Vec<u8>)], kind: u8) -> Vec<&(Vec<u8>, Vec<u8>)> {
+    let is_of =
+        |key: &[u8]| key.split(|byte| *byte == 0).nth(1).and_then(<[u8]>::first) == Some(&kind);
+    notes.iter().filter(|(key, _)| is_of(key)).collect()
+}
+
+/// One reply of a walk. Answers whether there was more to ask.
+fn window(w: &mut World, walk: &mut myko_node::Walk, from: Who, to: Who) -> Outcome<bool> {
+    let key = w.mesh.node(to)?.key();
+    let Some(ask) = w.mesh.node(to)?.ask(walk, ROOM)? else {
+        return Ok(false);
+    };
+    let reply = w.mesh.node_mut(from)?.serve(&key, &ask, ROOM)?;
+    w.mesh.node_mut(to)?.take_reply(walk, &reply)?;
+    Ok(true)
+}
+
+/// A walk to its end. Answers how many replies it took.
+fn uncut(w: &mut World, from: Who, to: Who) -> Outcome<u32> {
+    let source = w.mesh.node(from)?.key();
+    let mut walk = w.mesh.node(to)?.walk(w.project, source)?;
+    let mut windows = 0_u32;
+    while window(w, &mut walk, from, to)? {
+        windows = windows.saturating_add(1);
+    }
+    assert_eq!(walk.end(), Some(End::Through));
+    Ok(windows)
+}
+
+/// How the walks of a test are cut.
+#[derive(Clone, Copy)]
+struct Cuts {
+    /// The replies of each walk.
+    each: u32,
+    /// The asker is stopped after so many walks, and opened again.
+    kill: u32,
+    /// The other source is asked after so many walks.
+    turn: u32,
+}
+
+/// Walks that are all cut, until `to` lacks nothing. Answers how many replies
+/// that took.
+fn cut(s: &mut Setting, to: Who, cuts: Cuts, wanted: usize, most: u32) -> Outcome<u32> {
+    let root = s.w.project;
+    let (mut walks, mut windows) = (0_u32, 0_u32);
+    loop {
+        let turn = usize::try_from(walks.checked_div(cuts.turn).unwrap_or(0) % 2)?;
+        let from = *s.sources.get(turn).ok_or("no source")?;
+        let source = s.w.mesh.node(from)?.key();
+        let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+        for _ in 0..cuts.each {
+            if !window(&mut s.w, &mut walk, from, to)? {
+                break;
+            }
+            windows = windows.saturating_add(1);
+        }
+        walks = walks.saturating_add(1);
+        let node = s.w.mesh.node(to)?;
+        if node.journal().records().count() == wanted && node.missing(&root)?.is_empty() {
+            return Ok(windows);
+        }
+        assert!(
+            windows < most,
+            "{} of {wanted} entries after {windows} replies, {most} at the most",
+            node.journal().records().count()
+        );
+        if walks.checked_rem(cuts.kill) == Some(0) {
+            s.w.mesh.restart(to)?;
+        }
+    }
+}
+
+const ALL_CUTS: [Cuts; 4] = [
+    // One source, and the asker is never stopped.
+    Cuts {
+        each: 1,
+        kill: u32::MAX,
+        turn: u32::MAX,
+    },
+    Cuts {
+        each: 1,
+        kill: 40,
+        turn: u32::MAX,
+    },
+    Cuts {
+        each: 1,
+        kill: 30,
+        turn: 7,
+    },
+    Cuts {
+        each: 3,
+        kill: 20,
+        turn: 1,
+    },
+];
+
+/// Cuts walks in each way, from the same disk, and compares what the asker
+/// ends with to what a node ends with whose walk was not cut.
+fn each_way(s: &mut Setting, parts: &[Part]) -> Outcome {
+    let root = s.w.project;
+    let [one, _] = s.sources;
+    for who in [s.cut, s.whole] {
+        s.w.mesh.node_mut(who)?.want(root, parts.to_vec())?;
+    }
+    let before = s.w.mesh.snapshot(s.cut)?;
+    let least = uncut(&mut s.w, one, s.whole)?;
+    let wanted = disk(&s.w, s.whole)?;
+    // Of the chains that one source gave, the other one is asked too, since
+    // it can have more of them. That takes a walk that brings nothing.
+    let idle = uncut(&mut s.w, one, s.whole)?;
+    for cuts in ALL_CUTS {
+        // What a reply has no room for starts the next one, and a cut one may
+        // bring a little less than one that goes on.
+        let mut most = least.saturating_add(least / 10).saturating_add(3);
+        if cuts.turn != u32::MAX {
+            most = most.saturating_add(idle);
+        }
+        s.w.mesh.roll_back(s.cut, before.clone())?;
+        let windows = cut(s, s.cut, cuts, wanted.0.len(), most)?;
+        println!(
+            "{parts:?}: {windows} replies, cut after {}, stopped after {}, {least} uncut, {idle} idle",
+            cuts.each, cuts.kill
+        );
+        assert_eq!(disk(&s.w, s.cut)?.0, wanted.0);
+        // The next walk of each source that is not cut goes to its end, and
+        // leaves nothing on the disk that says where a walk was. What was
+        // said of headers is noted by reply, so those notes differ.
+        for source in s.sources {
+            uncut(&mut s.w, source, s.cut)?;
+        }
+        let notes = disk(&s.w, s.cut)?.1;
+        assert!(of_kind(&notes, b'b').is_empty());
+        for kind in [b'w', b'g', b'e'] {
+            assert_eq!(of_kind(&notes, kind), of_kind(&wanted.1, kind));
+        }
+        assert_eq!(s.w.mesh.audit(s.cut)?, []);
+    }
+    Ok(())
+}
+
+#[test]
+fn walks_that_are_always_cut_bring_a_thousand_chains() -> Outcome {
+    let mut s = setting(CHAINS)?;
+    each_way(&mut s, &[Part::All])?;
+    let chains: Vec<ChainId> = myko_journal::Journal::chains(&s.w.mesh.snapshot(s.cut)?)?;
+    assert!(chains.len() > usize::from(CHAINS));
+    // Now nearly all is held, and what is new is one entry of every seventh
+    // chain. Most replies bring nothing, and each of them counts as well.
+    for writer in s.writers.iter_mut().step_by(7) {
+        writer.write(&mut s.w, &s.sources, "d")?;
+    }
+    each_way(&mut s, &[Part::All])
+}
+
+/// A node that wants one note is given every header, and then asks about them.
+/// That part of a walk is cut as well.
+#[test]
+fn walks_that_are_always_cut_explain_every_header() -> Outcome {
+    let mut s = setting(CHAINS)?;
+    let part = Part::subject(&note(), &Subject::Entity("a".into()));
+    each_way(&mut s, std::slice::from_ref(&part))?;
+    for writer in s.writers.iter_mut().step_by(3) {
+        writer.write(&mut s.w, &s.sources, "b")?;
+    }
+    each_way(&mut s, &[part])
+}
+
+/// A walk that went on in the middle goes through all of it once more before
+/// it says that it was through.
+#[test]
+fn a_walk_that_went_on_is_through_only_after_every_chain() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    s.half(one, to, |_| ())?;
+    let new = s.write_first(one)?;
+    // The other source goes on from there as well.
+    for from in [one, two] {
+        uncut(&mut s.w, from, to)?;
+        assert!(s.holds(to, &new)?);
+    }
+    Ok(())
+}
+
+/// A source that is always cut is asked for every chain, also when another
+/// one was cut in the middle and never came back.
+#[test]
+fn a_source_that_never_came_back_hides_no_chain_of_another() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [gone, two], to) = (s.w.project, s.sources, s.cut);
+    let new = s.write_first(two)?;
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    s.half(gone, to, |_| ())?;
+    assert!(!s.holds(to, &new)?);
+    let source = s.w.mesh.node(two)?.key();
+    for _ in 0..100 {
+        let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+        window(&mut s.w, &mut walk, two, to)?;
+        s.w.mesh.restart(to)?;
+        if s.holds(to, &new)? {
+            return Ok(());
+        }
+    }
+    Err("the other source was never asked for the first chain".into())
+}
+
+/// A part is known from the founding on when one source that is believed says
+/// so of every chain, or several of them do between them.
+#[test]
+fn a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed() -> Outcome {
+    for is_believed in [false, true] {
+        let mut s = setting(60)?;
+        let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
+        let liar = if is_believed {
+            two
+        } else {
+            let guest = s.w.mesh.start("guest")?;
+            s.w.join(guest)?;
+            let read = Statement::Grant(Grant {
+                holder: Holder::Node(s.w.mesh.node(guest)?.id()),
+                access: Access::Read,
+                scope: Scope::Root,
+                not_before: None,
+                not_after: None,
+            });
+            s.w.mesh.node_mut(one)?.state(root, read)?;
+            s.w.mesh.node_mut(guest)?.want(root, [Part::All])?;
+            uncut(&mut s.w, one, guest)?;
+            guest
+        };
+        s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+        // It leaves out the first chain. The one that is believed does not
+        // say that it knows any part.
+        let hidden = s.last_of_first()?;
+        s.half(liar, to, |reply| {
+            if let Reply::Entries {
+                entries, walked, ..
+            } = reply
+            {
+                entries.retain(|bytes| {
+                    Unverified::decode(bytes).is_ok_and(|entry| entry.header().id() != hidden)
+                });
+                if is_believed {
+                    walked.clear();
+                }
+            }
+        })?;
+        assert!(!s.holds(to, &hidden)?);
+        let source = s.w.mesh.node(one)?.key();
+        let mut windows = 0_u32;
+        loop {
+            let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+            window(&mut s.w, &mut walk, one, to)?;
+            windows = windows.saturating_add(1);
+            assert!(windows < 100);
+            let node = s.w.mesh.node(to)?;
+            if node.missing(&root)?.is_empty() {
+                break;
+            }
+        }
+        assert!(s.holds(to, &hidden)?, "believed: {is_believed}");
+    }
+    Ok(())
+}
+
+/// A walk does not go past a chain with an entry that came damaged.
+#[test]
+fn an_entry_that_came_damaged_is_asked_for_again() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [one, _], to) = (s.w.project, s.sources, s.cut);
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    let damaged = s.last_of_first()?;
+    let source = s.w.mesh.node(one)?.key();
+    let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+    let mut times = 0_u32;
+    loop {
+        let lie = |_: &Ask, reply: &mut Reply| {
+            let Reply::Entries { entries, .. } = reply else {
+                return;
+            };
+            for bytes in entries {
+                let is_it =
+                    Unverified::decode(bytes).is_ok_and(|entry| entry.header().id() == damaged);
+                if is_it && times == 0 {
+                    times = 1;
+                    if let Some(last) = bytes.last_mut() {
+                        *last ^= 1;
+                    }
+                }
+            }
+        };
+        let step =
+            s.w.mesh
+                .step_changed(&mut walk, one, to, ROOM, |_| (), lie)?;
+        if step.is_none() {
+            break;
+        }
+    }
+    assert_eq!((times, walk.end()), (1, Some(End::Through)));
+    assert!(s.holds(to, &damaged)?);
+    Ok(())
+}
+
+/// A node that stops copying a root forgets where its walks were, and an open
+/// walk notes nothing more.
+#[test]
+fn a_node_that_stops_copying_forgets_where_a_walk_was() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [one, _], to) = (s.w.project, s.sources, s.cut);
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    s.half(one, to, |_| ())?;
+    assert_eq!(of_kind(&disk(&s.w, to)?.1, b'b').len(), 1);
+    let source = s.w.mesh.node(one)?.key();
+    let mut open = s.w.mesh.node(to)?.walk(root, source)?;
+    s.w.mesh.node_mut(to)?.stop_copying(root)?;
+    let stopped = disk(&s.w, to)?.1;
+    assert!(of_kind(&stopped, b'b').is_empty());
+    window(&mut s.w, &mut open, one, to)?;
+    assert!(disk(&s.w, to)?.1 == stopped);
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    uncut(&mut s.w, one, to)?;
+    assert!(s.w.mesh.node(to)?.missing(&root)?.is_empty());
+    Ok(())
+}

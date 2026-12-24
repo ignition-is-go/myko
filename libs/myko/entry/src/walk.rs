@@ -28,6 +28,7 @@ const EXTENT: &str = "myko/walk/extent/1";
 const LABELS: &str = "myko/walk/labels/1";
 const NEWEST: &str = "myko/walk/newest/1";
 const PARTS: &str = "myko/walk/parts/1";
+const BOOKMARK: &str = "myko/walk/bookmark/1";
 
 /// A part of what one root holds: what a node copies, and what it may read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -440,6 +441,153 @@ impl Placing {
     }
 }
 
+/// Where a walk that was cut goes on.
+///
+/// A walk asks for the entries of every chain first, by chain id, and then
+/// about what it holds as headers. The variants are in that order, so the
+/// greater of two is further on.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bookmark {
+    /// The source gave what it has of the chains up to `after`.
+    Entries {
+        after: Option<ChainId>,
+        /// The parts that every reply since the first chain says the source
+        /// knows from the founding on. `None` before the first one.
+        walked: Option<BTreeSet<Part>>,
+        /// What to list of a chain of which the source knew none of the
+        /// newest entries.
+        known: BTreeMap<ChainId, BTreeSet<EntryId>>,
+        /// What it gave of such a chain, so it knows these.
+        shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
+        /// Chains it gave whose signer nothing names.
+        strange: BTreeSet<ChainId>,
+    },
+    /// The headers from this one on are still to ask about.
+    Headers(Next),
+    /// The same for those of entities that are followed.
+    Follow(Next),
+    /// The same for entries that wait for what they rest on.
+    Rests(Next),
+}
+
+/// The next entry to ask about. A walk names entries by chain and number
+/// first, and then those it can only name by id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Next {
+    Number(ChainId, Sequence),
+    Entry(EntryId),
+}
+
+impl Next {
+    pub const FIRST: Self = Self::Number(ChainId::LEAST, Sequence::FIRST);
+
+    fn write(&self, writer: &mut Writer) {
+        match self {
+            Self::Number(chain, number) => writer.tag(1).text(&chain.to_string()).u64(number.get()),
+            Self::Entry(id) => writer.tag(2).text(&id.to_string()),
+        };
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        match reader.tag("what comes next")? {
+            1 => Ok(Self::Number(read_chain(reader)?, read_number(reader)?)),
+            2 => Ok(Self::Entry(read_entry(reader)?)),
+            tag => Err(Malformed::UnknownTag { what: "next", tag }),
+        }
+    }
+}
+
+fn write_listed(writer: &mut Writer, listed: &BTreeMap<ChainId, BTreeSet<EntryId>>) {
+    let listed: Vec<_> = listed.iter().collect();
+    writer.list(&listed, |writer, (chain, ids)| {
+        let ids: Vec<_> = ids.iter().copied().collect();
+        write_ids(writer.text(&chain.to_string()), &ids);
+    });
+}
+
+fn read_listed(reader: &mut Reader<'_>) -> Result<BTreeMap<ChainId, BTreeSet<EntryId>>, Malformed> {
+    let listed = reader.list("the chains", |reader| {
+        let chain = read_chain(reader)?;
+        let ids = reader.list("the entries", read_entry)?;
+        Ok((chain, ids.into_iter().collect()))
+    })?;
+    Ok(listed.into_iter().collect())
+}
+
+impl Bookmark {
+    /// Before the first chain.
+    pub const START: Self = Self::Entries {
+        after: None,
+        walked: None,
+        known: BTreeMap::new(),
+        shared: BTreeMap::new(),
+        strange: BTreeSet::new(),
+    };
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new(BOOKMARK);
+        match self {
+            Self::Entries {
+                after,
+                walked,
+                known,
+                shared,
+                strange,
+            } => {
+                write_chain(writer.tag(1), after.as_ref());
+                writer.tag(u8::from(walked.is_some()));
+                let walked: Vec<_> = walked.iter().flatten().collect();
+                writer.list(&walked, |writer, part| part.write(writer));
+                write_listed(&mut writer, known);
+                write_listed(&mut writer, shared);
+                let strange: Vec<_> = strange.iter().collect();
+                writer.list(&strange, |writer, chain| {
+                    writer.text(&chain.to_string());
+                });
+            }
+            Self::Headers(next) => next.write(writer.tag(2)),
+            Self::Follow(next) => next.write(writer.tag(3)),
+            Self::Rests(next) => next.write(writer.tag(4)),
+        }
+        writer.finish()
+    }
+
+    /// Reads what [`Bookmark::encode`] wrote.
+    ///
+    /// # Errors
+    ///
+    /// Refuses bytes in any other form.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(bytes, BOOKMARK)?;
+        let bookmark = match reader.tag("where a walk goes on")? {
+            1 => {
+                let after = read_bound(&mut reader)?;
+                let is_walked = read_flag(&mut reader, "whether a reply came")?;
+                let walked = reader.list("the parts", Part::read)?;
+                Self::Entries {
+                    after,
+                    walked: is_walked.then(|| walked.into_iter().collect()),
+                    known: read_listed(&mut reader)?,
+                    shared: read_listed(&mut reader)?,
+                    strange: reader.list("the chains", read_chain)?.into_iter().collect(),
+                }
+            }
+            2 => Self::Headers(Next::read(&mut reader)?),
+            3 => Self::Follow(Next::read(&mut reader)?),
+            4 => Self::Rests(Next::read(&mut reader)?),
+            tag => {
+                return Err(Malformed::UnknownTag {
+                    what: "bookmark",
+                    tag,
+                });
+            }
+        };
+        reader.finish()?;
+        Ok(bookmark)
+    }
+}
+
 /// The bytes of what is known of each of these entries, as a node stores it.
 #[must_use]
 pub fn encode_labels(labels: &[(Option<Placing>, Spots)]) -> Vec<u8> {
@@ -828,6 +976,42 @@ mod tests {
 
     fn at(number: u64) -> Sequence {
         Sequence::new(number).unwrap_or(Sequence::FIRST)
+    }
+
+    /// A bookmark reads back as it was written, and one that is further on is
+    /// the greater.
+    #[test]
+    fn a_bookmark_reads_back_and_is_in_the_order_of_a_walk() -> Result<(), Malformed> {
+        let (chain, id) = (ChainId::LEAST, EntryId::LEAST);
+        let listed = BTreeMap::from([(chain, BTreeSet::from([id]))]);
+        let start = Bookmark::Entries {
+            after: None,
+            walked: None,
+            known: BTreeMap::from([(chain, BTreeSet::new())]),
+            shared: BTreeMap::new(),
+            strange: BTreeSet::new(),
+        };
+        let later = Bookmark::Entries {
+            after: Some(chain),
+            walked: Some(BTreeSet::from([Part::All, Part::Mine])),
+            known: listed.clone(),
+            shared: listed,
+            strange: BTreeSet::from([chain]),
+        };
+        let marks = [
+            start,
+            later,
+            Bookmark::Headers(Next::FIRST),
+            Bookmark::Headers(Next::Number(chain, at(7))),
+            Bookmark::Headers(Next::Entry(id)),
+            Bookmark::Follow(Next::FIRST),
+            Bookmark::Rests(Next::Entry(id)),
+        ];
+        assert!(marks.is_sorted());
+        for mark in marks {
+            assert_eq!(Bookmark::decode(&mark.encode())?, mark);
+        }
+        Ok(())
     }
 
     /// Runs that touch or lie over each other are one, and two that something
