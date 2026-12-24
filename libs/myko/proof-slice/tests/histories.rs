@@ -4,32 +4,45 @@
 //! Each history is a set of entries drawn at random: statements with and
 //! without a start and an end, writes under them, removals that name right
 //! and wrong entries, receipts, lendings and their acceptances, node-key
-//! statements, and forks of any chain. Three nodes take the set, each in its
-//! own order, some entries as a header first, with restarts, with restarts
-//! on a disk whose shelves are stale, and with a clock that moves both ways.
+//! statements, level decisions with and without a majority, and forks of any
+//! chain. Three nodes take the set, each in its own order, some entries as a
+//! header first, with restarts, with restarts on a disk whose shelves are
+//! stale, and with a clock that moves both ways. A fourth is never handed
+//! the content of some entries. A fifth joins last and is handed each entry
+//! once.
 //!
-//! Two things are checked. After every delivery, every restart and every
+//! Four things are checked. After every delivery, every restart and every
 //! clock move, the node's answer is the standing function applied to its
 //! disk. The harness does that in [`Mesh::audit`]. At the end, each node's
 //! answer is the standing function applied to the whole set, which no node
-//! computed and which has no order.
+//! computed and which has no order. That function shares its rules with the
+//! node, so its answer is compared with [`mod@plain`], which shares nothing.
+//! Last, the node that holds headers knows less than the others and never
+//! says otherwise.
 //!
 //! `MYKO_HISTORIES` sets how many histories run, and `MYKO_HISTORY_THREADS`
 //! on how many threads.
 
 #![allow(clippy::panic_in_result_fn)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, ChainHead, Content, Delivery, Durable, Entry, EntryId, Grant, Holder,
-    Lending, LendingAccepted, Link, ListVersion, NodeKey, Opens, Place, Placed, PrincipalId,
-    PublicKey, Receipt, Removal, Removed, Roles, Root, Scope, Sequence, Signer as _, Signs,
-    Statement, Subject, Unverified, WallTime,
+    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant,
+    Holder, Lending, LendingAccepted, Link, ListVersion, NodeKey, Opened, Opens, Place, Placed,
+    PrincipalId, PublicKey, Receipt, Removal, Removed, Roles, Root, Scope, Sequence, Signer as _,
+    Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
-use myko_node::{Lapse, Standing, Verdict, standing};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
+use myko_node::{HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
+use myko_proof_slice::{
+    EVERY_ROLE, Outcome, Who, World, head_of, note,
+    plain::{Plain, plain},
+    reference, relaxed,
+};
 
 /// Histories in an ordinary test run. The evidence run sets many more.
 const DEFAULT_HISTORIES: u64 = 400;
@@ -122,6 +135,8 @@ struct Made {
 struct History {
     w: World,
     cast: Vec<Who>,
+    /// Three nodes that end with every entry whole, one that ends with some
+    /// as headers, and one that joins last.
     receivers: Vec<Who>,
     person: PrincipalId,
     borrower: PrincipalId,
@@ -162,7 +177,7 @@ impl History {
             .mesh
             .found_principal(borrower_node, &[(borrower_node, EVERY_ROLE)])?;
         let mut receivers = Vec::new();
-        for name in ["receiver-1", "receiver-2", "receiver-3"] {
+        for name in ["receiver-1", "receiver-2", "receiver-3", "headers", "late"] {
             let who = w.mesh.start(name)?;
             w.join(who)?;
             for founding in [&person_founding, &borrower_founding] {
@@ -425,7 +440,10 @@ impl History {
     fn write(&mut self, dice: &mut Dice, step: usize) -> Outcome {
         self.written = self.written.wrapping_add(1);
         let value = self.written.to_be_bytes();
-        let draft = relaxed(if dice.chance(70) { "x" } else { "y" }, "f", &value)?;
+        let mut draft = relaxed(if dice.chance(70) { "x" } else { "y" }, "f", &value)?;
+        if dice.chance(20) {
+            draft.ty.major = 2;
+        }
         if dice.chance(10) || self.statements.is_empty() {
             // A voter's own write for the owner, under no statement.
             let by = dice.pick(&VOTERS)?;
@@ -456,7 +474,15 @@ impl History {
                 PERSON,
                 self.person,
                 PROJECT,
-                ActsBy::Designation(ListVersion::FIRST),
+                // Now and then a person's write names no grant.
+                if dice.chance(6) {
+                    ActsBy::Designation(ListVersion::FIRST)
+                } else {
+                    ActsBy::Grant {
+                        grant: under,
+                        list: ListVersion::FIRST,
+                    }
+                },
             ),
             Kind::Lending(voter) => (voter, self.borrower, LENT, ActsBy::Statement(under)),
         };
@@ -468,6 +494,47 @@ impl History {
             root,
             &Content::Change(Box::new(change)),
             format!("{step}: write by {by} under {under}"),
+        )?;
+        Ok(())
+    }
+
+    /// A level decision, carried by a voter or by a node that holds a
+    /// statement, with the votes of a majority or of one voter.
+    fn raise(&mut self, dice: &mut Dice, step: usize) -> Outcome {
+        let level = u32::try_from(dice.below(3))?.saturating_add(2);
+        let raises = BTreeMap::from([(note().package, level)]);
+        let founder = self.who(0)?;
+        let (mut draft, record) = self
+            .w
+            .mesh
+            .node(founder)?
+            .draft_levels(self.w.project, &raises)?;
+        let signers = if dice.chance(75) { 2 } else { 1 };
+        let voters = VOTERS
+            .iter()
+            .take(signers)
+            .map(|voter| self.who(*voter))
+            .collect::<Outcome<Vec<_>>>()?;
+        draft.authority =
+            self.w
+                .mesh
+                .decide(self.w.owner, self.w.project, &draft, record, &voters)?;
+        let stated = dice.pick(&self.statements)?;
+        let (by, acts_by) = match stated.kind {
+            Kind::Node(holder) => (
+                *HOLDERS.get(holder).ok_or("a holder")?,
+                ActsBy::Statement(stated.entry.header().id()),
+            ),
+            _ => (dice.pick(&VOTERS)?, ActsBy::Designation(ListVersion::FIRST)),
+        };
+        let mut change = self.w.mesh.change(self.who(by)?, self.w.owner, draft)?;
+        change.by = acts_by;
+        self.sign(
+            dice,
+            by,
+            PROJECT,
+            &Content::Change(Box::new(change)),
+            format!("{step}: level {level} by {by} with {signers} votes"),
         )?;
         Ok(())
     }
@@ -484,7 +551,9 @@ impl History {
             _ => {
                 let stated = dice.pick(&self.statements)?;
                 match stated.kind {
-                    Kind::Lending(voter) => (stated.entry, LENT, voter),
+                    // Any voter of the lender withdraws, not only the one lent.
+                    Kind::Lending(voter) if dice.chance(50) => (stated.entry, LENT, voter),
+                    Kind::Lending(_) => (stated.entry, LENT, dice.pick(&VOTERS)?),
                     Kind::Node(_) | Kind::Person => (stated.entry, PROJECT, Self::stater(dice)?),
                 }
             }
@@ -541,7 +610,14 @@ impl History {
             1..=4 => SIGNER,
             _ => dice.pick(&VOTERS)?,
         };
-        let root = if dice.chance(85) { PROJECT } else { LENT };
+        // Under the borrower's root its own node signs for it. A voter of the
+        // lender signs there now and then, and counts for nothing.
+        let root = if dice.chance(75) { PROJECT } else { LENT };
+        let (by, owner) = if root == LENT && dice.chance(90) {
+            (BORROWER, self.borrower)
+        } else {
+            (by, self.w.owner)
+        };
         let mut heads = Vec::new();
         let writers = [HOLDERS.as_slice(), &[PERSON], VOTERS.as_slice()].concat();
         for writer in writers {
@@ -558,7 +634,7 @@ impl History {
             .map(|head| (head.number.get(), head.entry))
             .collect();
         let receipt = Receipt::new(
-            self.w.owner,
+            owner,
             ListVersion::FIRST,
             self.w.mesh.node(self.who(by)?)?.id(),
             heads,
@@ -585,8 +661,9 @@ impl History {
                 0..=17 => self.state_for_owner(dice, step)?,
                 18..=22 => self.lend(dice, step)?,
                 23..=27 => self.accept(dice, step)?,
-                28..=32 => self.state_key(dice, step)?,
-                33..=61 => self.write(dice, step)?,
+                28..=30 => self.state_key(dice, step)?,
+                31..=33 => self.raise(dice, step)?,
+                34..=61 => self.write(dice, step)?,
                 62..=79 => self.remove(dice, step)?,
                 _ => self.receipt(dice, step)?,
             }
@@ -604,6 +681,14 @@ struct Tally {
     stale_restarts: u64,
     clock_moves: u64,
     forked_histories: u64,
+    /// Histories where the node that holds headers lacks the content of
+    /// changes alone.
+    only_changes_withheld: u64,
+    /// Entries final beside a missing content, and shown by a full holder.
+    final_beside_headers: u64,
+    /// Entries for now beside a missing content, and final for a full
+    /// holder.
+    less_sure_beside_headers: u64,
     /// How the entries stood at the end, by the name of the answer.
     endings: BTreeMap<&'static str, u64>,
 }
@@ -621,6 +706,15 @@ impl Tally {
         self.stale_restarts = self.stale_restarts.saturating_add(other.stale_restarts);
         self.clock_moves = self.clock_moves.saturating_add(other.clock_moves);
         self.forked_histories = self.forked_histories.saturating_add(other.forked_histories);
+        self.only_changes_withheld = self
+            .only_changes_withheld
+            .saturating_add(other.only_changes_withheld);
+        self.final_beside_headers = self
+            .final_beside_headers
+            .saturating_add(other.final_beside_headers);
+        self.less_sure_beside_headers = self
+            .less_sure_beside_headers
+            .saturating_add(other.less_sure_beside_headers);
         for (ending, seen) in &other.endings {
             let total = self.endings.entry(ending).or_default();
             *total = total.saturating_add(*seen);
@@ -698,10 +792,13 @@ fn durable(made: &Made) -> Outcome<Durable> {
 }
 
 /// One node takes `entries` in its own order until it keeps nothing new.
+///
+/// It is handed the entries in `headers` without their content each time.
 fn deliver(
     w: &mut World,
     at: Who,
     entries: &[Made],
+    headers: &BTreeSet<EntryId>,
     dice: &mut Dice,
     tally: &mut Tally,
 ) -> Outcome {
@@ -724,7 +821,7 @@ fn deliver(
         let before = disk(w, at, entries)?;
         for index in &order {
             let made = entries.get(*index).ok_or("no such entry")?;
-            if pass == 0 && dice.chance(10) {
+            if headers.contains(&made.entry.header().id()) || pass == 0 && dice.chance(10) {
                 w.mesh.deliver_header(at, &made.entry)?;
             } else {
                 w.mesh.deliver(at, &made.entry)?;
@@ -752,6 +849,206 @@ fn deliver(
     Ok(())
 }
 
+/// A node that joins late takes each entry once. The entries of one chain
+/// come in their order, as a sender hands them over, and the chains
+/// interleave at random. Nothing is handed over twice.
+fn join_late(w: &mut World, at: Who, entries: &[Made], dice: &mut Dice) -> Outcome {
+    let mut chains: BTreeMap<ChainId, Vec<&Made>> = BTreeMap::new();
+    for made in entries {
+        chains
+            .entry(made.entry.header().chain())
+            .or_default()
+            .push(made);
+    }
+    let mut waiting: Vec<Vec<&Made>> = chains
+        .into_values()
+        .map(|mut line| {
+            line.sort_by_key(|made| Reverse(made.entry.header().number()));
+            line
+        })
+        .collect();
+    while !waiting.is_empty() {
+        let chosen = dice.below(waiting.len());
+        match waiting.get_mut(chosen).and_then(Vec::pop) {
+            Some(made) => {
+                w.mesh.deliver(at, &made.entry)?;
+            }
+            None => {
+                waiting.swap_remove(chosen);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The entries whose content one node is never handed, and whether they are
+/// changes alone.
+fn withhold(dice: &mut Dice, entries: &[Made]) -> (BTreeSet<EntryId>, bool) {
+    let (percent, only_changes) = match dice.below(4) {
+        0 => (100, false),
+        1 => (15, false),
+        2 => (40, false),
+        _ => (50, true),
+    };
+    let headers = entries
+        .iter()
+        .filter(|made| {
+            !only_changes || matches!(made.entry.open(), Ok(Opened::Content(Content::Change(_))))
+        })
+        .filter(|_| dice.chance(percent))
+        .map(|made| made.entry.header().id())
+        .collect();
+    (headers, only_changes)
+}
+
+/// What a node that holds some entries as headers says against what a node
+/// that holds them whole says. It may know less. It may not say otherwise.
+fn contradictions(
+    w: &World,
+    (partial, whole): (Who, Who),
+    entries: &[Made],
+    headers: &BTreeSet<EntryId>,
+    only_changes: bool,
+    tally: &mut Tally,
+) -> Outcome<Vec<String>> {
+    let mut found = Vec::new();
+    for made in entries {
+        let id = made.entry.header().id();
+        let (less, more) = (
+            w.mesh.node(partial)?.standing_of(&id),
+            w.mesh.node(whole)?.standing_of(&id),
+        );
+        let (Some(less), Some(more)) = (&less, &more) else {
+            if less != more {
+                found.push(format!("{}: {less:?} and {more:?}", made.name));
+            }
+            continue;
+        };
+        let shown = more.verdict == Verdict::Accepted;
+        let is_final = less.verdict == Verdict::Accepted && !less.provisional;
+        let agrees =
+            // A place in a chain is never taken back.
+            (!less.in_chain || more.in_chain)
+            // What is final stays shown.
+            && (!is_final || shown)
+            // What is refused for good is refused.
+            && (!matches!(&less.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance)
+                || less.verdict == more.verdict)
+            // Changes say nothing of other entries.
+            && (!only_changes
+                || headers.contains(&id)
+                || less.verdict == more.verdict
+                    && less.in_chain == more.in_chain
+                    && (less.provisional || !more.provisional));
+        if !agrees {
+            found.push(format!("{}: {less:?} and {more:?}", made.name));
+        }
+        if is_final {
+            tally.final_beside_headers = tally.final_beside_headers.saturating_add(1);
+        } else if less.provisional && shown && !more.provisional {
+            tally.less_sure_beside_headers = tally.less_sure_beside_headers.saturating_add(1);
+        }
+        // Forks are read from headers.
+        let chain = made.entry.header().chain();
+        let less = w.mesh.node(partial)?.head(&chain)?;
+        let more = w.mesh.node(whole)?.head(&chain)?;
+        let fork = |head: &HeadReading| match head {
+            HeadReading::Forked(fork) => Some(fork.number),
+            _ => None,
+        };
+        if less != HeadReading::Unknown && fork(&less) != fork(&more) {
+            found.push(format!("{}: {less:?} and {more:?}", made.name));
+        }
+    }
+    let level = |at: Who| -> Outcome<Option<u32>> {
+        let held = reference::held(w.mesh.node(at)?.journal())?;
+        Ok(reference::level(&held, &w.project, &note().package))
+    };
+    if level(partial)? > level(whole)? {
+        found.push("a level that a full holder does not know".to_owned());
+    }
+    Ok(found)
+}
+
+/// Fails unless the node reads the level that its entries give.
+fn check_level(w: &World, at: Who) -> Outcome {
+    let node = w.mesh.node(at)?;
+    let held = reference::held(node.journal())?;
+    let expected = reference::level(&held, &w.project, &note().package);
+    let read = match node.level(&w.project, &note().package) {
+        LevelReading::At(level) | LevelReading::Held { root: level, .. } => Some(level),
+        LevelReading::NotLinked { root } => Some(root),
+        LevelReading::Unrecorded => None,
+    };
+    if read == expected {
+        Ok(())
+    } else {
+        Err(format!("the level is {expected:?}, and the node reads {read:?}").into())
+    }
+}
+
+/// Where a node that holds every entry whole answers anything but the
+/// standing function, or the function anything but its plain form.
+fn against_the_functions(
+    w: &World,
+    whole: [Who; 4],
+    entries: &[Made],
+    tally: &mut Tally,
+) -> Outcome<Vec<String>> {
+    let [first, ..] = whole;
+    let mut failures = Vec::new();
+    // The standing function, on the whole set. No node computed it, and
+    // it has no order.
+    let mut set: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
+    let mut generated: BTreeSet<EntryId> = BTreeSet::new();
+    for made in entries {
+        generated.insert(made.entry.header().id());
+    }
+    // The foundings every node was handed before the history began.
+    for record in w.mesh.node(first)?.journal().records() {
+        if !generated.contains(&record.header().id()) {
+            set.push(record.durable().clone());
+        }
+    }
+    let expected = standing(set.iter(), w.mesh.now());
+    let plainly = plain(set.iter(), w.mesh.now());
+    for made in entries {
+        let id = made.entry.header().id();
+        // The function leaves out an entry of a chain whose first entry is
+        // not in the set. No node can keep one: it has no key to check.
+        let reference = expected.get(&id);
+        for (place, receiver) in whole.iter().enumerate() {
+            let node = w.mesh.node(*receiver)?.standing_of(&id);
+            // A node keeps every entry it can place, and no entry with a
+            // broken link.
+            let agrees = match (&node, reference) {
+                (Some(node), Some(reference)) => node == reference,
+                (None, Some(reference)) => {
+                    reference.verdict == Verdict::Refused(Refusal::BrokenLink)
+                }
+                (node, None) => node.is_none(),
+            };
+            if !agrees {
+                failures.push(format!(
+                    "{}\n    the whole set: {reference:?}\n    receiver {place}: {node:?}",
+                    made.name
+                ));
+            }
+        }
+        if reference.map(Plain::of) != plainly.get(&id).copied() {
+            failures.push(format!(
+                "{}\n    plainly: {:?}\n    the function: {reference:?}",
+                made.name,
+                plainly.get(&id)
+            ));
+        }
+        if let Some(reference) = reference {
+            tally.count(ending(reference));
+        }
+    }
+    Ok(failures)
+}
+
 /// Runs one history. An error names what disagreed.
 fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     let mut dice = Dice(seed);
@@ -772,59 +1069,51 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         }
     }
     let mut w = history.w;
-    for receiver in &history.receivers {
-        deliver(&mut w, *receiver, &entries, &mut dice, tally)?;
+    let [one, two, three, partial, late] = history.receivers.as_slice() else {
+        return Err("five receivers".into());
+    };
+    let whole = [*one, *two, *three, *late];
+    for receiver in [one, two, three] {
+        deliver(
+            &mut w,
+            *receiver,
+            &entries,
+            &BTreeSet::new(),
+            &mut dice,
+            tally,
+        )?;
+    }
+    let (headers, only_changes) = withhold(&mut dice, &entries);
+    deliver(&mut w, *partial, &entries, &headers, &mut dice, tally)?;
+    join_late(&mut w, *late, &entries, &mut dice)?;
+    if only_changes {
+        tally.only_changes_withheld = tally.only_changes_withheld.saturating_add(1);
     }
 
     // One last moment, the same for every node.
     w.mesh.set_now(dice.pick(&CLOCKS)?);
     for receiver in &history.receivers {
         w.mesh.expire(*receiver)?;
+        check_level(&w, *receiver)?;
+    }
+    let mut failures = contradictions(
+        &w,
+        (*partial, *one),
+        &entries,
+        &headers,
+        only_changes,
+        tally,
+    )?;
+    let on_disk = w.mesh.snapshot(*partial)?;
+    let expected = plain(on_disk.records().map(Record::durable), w.mesh.now());
+    for (id, expected) in expected {
+        let node = w.mesh.node(*partial)?.standing_of(&id);
+        if node.as_ref().map(Plain::of) != Some(expected) {
+            failures.push(format!("{id}: plainly {expected:?}, with headers {node:?}"));
+        }
     }
 
-    // The standing function, on the whole set. No node computed it, and
-    // it has no order.
-    let first = *history.receivers.first().ok_or("a receiver")?;
-    let mut whole: Vec<Durable> = entries.iter().map(durable).collect::<Outcome<_>>()?;
-    let mut generated: BTreeSet<EntryId> = BTreeSet::new();
-    for made in &entries {
-        generated.insert(made.entry.header().id());
-    }
-    // The foundings every node was handed before the history began.
-    for record in w.mesh.node(first)?.journal().records() {
-        if !generated.contains(&record.header().id()) {
-            whole.push(record.durable().clone());
-        }
-    }
-    let expected = standing(whole.iter(), w.mesh.now());
-    let mut failures = Vec::new();
-    for made in &entries {
-        let id = made.entry.header().id();
-        // The function leaves out an entry of a chain whose first entry is
-        // not in the set. No node can keep one: it has no key to check.
-        let reference = expected.get(&id);
-        for (place, receiver) in history.receivers.iter().enumerate() {
-            let node = w.mesh.node(*receiver)?.standing_of(&id);
-            // A node keeps no entry it refused when it arrived, and can
-            // check no entry of a chain whose first entry it refused. The
-            // function puts both in quarantine, where they count for
-            // nothing.
-            let agrees = match (&node, reference) {
-                (Some(node), Some(reference)) => node == reference,
-                (None, Some(reference)) => reference.shelf() == Shelf::Quarantined,
-                (node, None) => node.is_none(),
-            };
-            if !agrees {
-                failures.push(format!(
-                    "{}\n    the whole set: {reference:?}\n    receiver {place}: {node:?}",
-                    made.name
-                ));
-            }
-        }
-        if let Some(reference) = reference {
-            tally.count(ending(reference));
-        }
-    }
+    failures.extend(against_the_functions(&w, whole, &entries, tally)?);
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
         return Ok(());
@@ -898,14 +1187,18 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
     }
     println!(
         "histories {}, with a fork {}, deliveries {}, restarts {}, restarts on a stale disk {}, \
-         clock moves {}, disagreements {}",
+         clock moves {}, disagreements {}\nbeside headers: changes alone withheld in {}, final {}, \
+         for now where a full holder is sure {}",
         tally.histories,
         tally.forked_histories,
         tally.deliveries,
         tally.restarts,
         tally.stale_restarts,
         tally.clock_moves,
-        failures.len()
+        failures.len(),
+        tally.only_changes_withheld,
+        tally.final_beside_headers,
+        tally.less_sure_beside_headers
     );
     for (ending, seen) in &tally.endings {
         println!("  {ending}: {seen}");

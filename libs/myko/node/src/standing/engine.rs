@@ -54,9 +54,19 @@ enum Asked {
     Acceptances(EntryId),
 }
 
-/// The numbers of a chain that a new fork puts past one: from the first,
-/// which is the fork, to before the second, which was the fork until now.
-type NewlyPast = (Sequence, Option<Sequence>);
+/// What a newly linked entry does to the shape of its chain.
+#[derive(Clone, Copy)]
+enum Reshaped {
+    Nothing,
+    /// It is the second entry with its number, at or past an earlier fork.
+    /// The first is a twin now.
+    Twinned,
+    /// It forks its chain at its number. The entries from there to before
+    /// the earlier fork, if there was one, are past a fork now.
+    Forked {
+        was: Option<Sequence>,
+    },
+}
 
 /// The kept set, what is linked and permitted, and indexes over both.
 #[derive(Default)]
@@ -114,11 +124,11 @@ impl Facts {
         (answer, std::mem::take(&mut *self.asked.borrow_mut()))
     }
 
-    /// Takes a newly linked entry into its chain's line. Returns the numbers
-    /// whose entries it puts past a fork: from the first to before the
-    /// second, and the first itself.
-    fn link(&mut self, id: EntryId) -> Option<NewlyPast> {
-        let kept = self.kept.get(&id)?;
+    /// Takes a newly linked entry into its chain's line.
+    fn link(&mut self, id: EntryId) -> Reshaped {
+        let Some(kept) = self.kept.get(&id) else {
+            return Reshaped::Nothing;
+        };
         self.linked.insert(id);
         let at = self
             .lines
@@ -127,14 +137,16 @@ impl Facts {
             .entry(kept.number)
             .or_default();
         at.insert(id);
-        if at.len() < 2 {
-            return None;
-        }
         let was = self.forks.get(&kept.chain).copied();
-        if was.is_none_or(|was| kept.number < was) {
+        if at.len() != 2 {
+            // Alone, or one more branch of a fork that is known.
+            Reshaped::Nothing
+        } else if was.is_none_or(|was| kept.number < was) {
             self.forks.insert(kept.chain, kept.number);
+            Reshaped::Forked { was }
+        } else {
+            Reshaped::Twinned
         }
-        Some((kept.number, was))
     }
 
     /// Notes that a linked entry is in its chain.
@@ -426,8 +438,7 @@ type Before = BTreeMap<EntryId, Option<Shelf>>;
 /// What an arrival made new, in the order it did.
 #[derive(Default)]
 struct Fresh {
-    /// The linked entries, each with the numbers its fork reaches.
-    linked: Vec<(EntryId, Option<NewlyPast>)>,
+    linked: Vec<(EntryId, Reshaped)>,
     /// The headers that are in their chain now.
     withheld: Vec<EntryId>,
     permitted: Vec<EntryId>,
@@ -642,8 +653,8 @@ impl Engine {
         for id in &fresh.permitted {
             self.register(id);
         }
-        for (id, fork) in &fresh.linked {
-            self.mark_linked(id, *fork, &mut dirty);
+        for (id, reshaped) in &fresh.linked {
+            self.mark_linked(id, *reshaped, &mut dirty);
         }
         dirty.extend(fresh.withheld);
         for id in &fresh.permitted {
@@ -670,8 +681,8 @@ impl Engine {
                 self.set(id, Judged::of(false, verdict), before);
                 return changed;
             }
-            let fork = self.facts.link(id);
-            fresh.linked.push((id, fork));
+            let reshaped = self.facts.link(id);
+            fresh.linked.push((id, reshaped));
             changed.push(Asked::Entry(id));
         }
         let Some(kept) = self.facts.kept.get(&id) else {
@@ -752,23 +763,23 @@ impl Engine {
     }
 
     /// Marks what a newly linked entry can change.
-    fn mark_linked(&self, id: &EntryId, fork: Option<NewlyPast>, dirty: &mut BTreeSet<EntryId>) {
+    fn mark_linked(&self, id: &EntryId, reshaped: Reshaped, dirty: &mut BTreeSet<EntryId>) {
         let Some(kept) = self.facts.kept.get(id) else {
             return;
         };
-        // NOTE(ts): an entry that shares its number forks the chain, or adds
-        // a branch to a fork. Every entry from that number up to an earlier
-        // fork may now need cover, and a receipt among them stops counting
-        // toward any. Those past the earlier fork needed it before.
-        if let Some((from, was)) = fork
-            && let Some(line) = self.facts.lines.get(&kept.chain)
-        {
-            let newly_past = line
-                .range(from..)
-                .take_while(|(number, _)| **number == from || was.is_none_or(|was| **number < was));
-            for other in newly_past.flat_map(|(_, at)| at) {
-                self.mark(*other, dirty);
-            }
+        // NOTE(ts): every entry from a new fork up to an earlier one may now
+        // need cover, and a receipt among them stops counting toward any.
+        // Those past the earlier fork needed it before. So a key that signs
+        // many entries with one number costs no more for the last of them.
+        let line = self.facts.lines.get(&kept.chain);
+        let newly_past = match reshaped {
+            Reshaped::Nothing => None,
+            Reshaped::Twinned => line.map(|line| line.range(kept.number..=kept.number)),
+            Reshaped::Forked { was: Some(was) } => line.map(|line| line.range(kept.number..was)),
+            Reshaped::Forked { was: None } => line.map(|line| line.range(kept.number..)),
+        };
+        for other in newly_past.into_iter().flatten().flat_map(|(_, at)| at) {
+            self.mark(*other, dirty);
         }
         // NOTE(ts): a receipt or a removal that named this entry before it
         // was linked reaches it only now.
@@ -888,6 +899,7 @@ impl Engine {
     /// Judges again an entry whose force counts. The verdict of any other
     /// follows from what it waits for.
     fn rejudge(&mut self, id: EntryId, before: &mut Before) {
+        self.judgments = self.judgments.saturating_add(1);
         let Some(kept) = self.facts.kept.get(&id) else {
             return;
         };
@@ -895,7 +907,6 @@ impl Engine {
         if !withheld && !self.facts.permitted.contains(&id) {
             return;
         }
-        self.judgments = self.judgments.saturating_add(1);
         let judged = judge_force(&self.facts, kept, self.now);
         self.set(id, judged, before);
     }

@@ -422,3 +422,105 @@ fn an_owners_write_costs_the_same_whoever_waits_in_quarantine() -> Outcome {
     assert_eq!(costs.first(), costs.last());
     Ok(())
 }
+
+/// What a key that nothing accepted names makes a node do for each entry it
+/// sends: one try as it arrives, whatever the node holds and whatever the
+/// key sent before. The key signs a chain, first as headers and then whole,
+/// and then many entries with one number.
+#[test]
+fn an_outsiders_entry_costs_one_try_whatever_a_node_holds() -> Outcome {
+    let mut costs = Vec::new();
+    for held in [10_u64, 400] {
+        let (mut w, [writer, node]) = World::pair()?;
+        w.mesh.unaudited = true;
+        for number in 0..held {
+            let write = w
+                .mesh
+                .write(writer, w.project, "n", "t", &number.to_be_bytes())?;
+            assert_eq!(w.mesh.deliver(node, &write)?, Verdict::Accepted);
+        }
+        let outsider = w.mesh.start("outsider")?;
+        w.join(outsider)?;
+        let draft = |value: u64| relaxed("n", "t", &value.to_be_bytes());
+        let mut sent = Vec::new();
+        for value in 0..50 {
+            let entry = w.mesh.forge(outsider, w.owner, w.project, draft(value)?)?;
+            sent.push(entry);
+        }
+        let mut twins = Vec::new();
+        for value in 100..150 {
+            let change = w.mesh.change(outsider, w.owner, draft(value)?)?;
+            let first = Place::First {
+                key: w.mesh.key(outsider)?.public(),
+                opens: myko_entry::Opens::Under(w.project),
+            };
+            twins.push(
+                w.mesh
+                    .forge_at(outsider, first, &Content::Change(Box::new(change)))?,
+            );
+        }
+        let mut worst = 0;
+        for (entry, whole) in sent
+            .iter()
+            .map(|entry| (entry, false))
+            .chain(sent.iter().map(|entry| (entry, true)))
+            .chain(twins.iter().map(|entry| (entry, true)))
+            .skip(1)
+        {
+            let before = w.mesh.node(node)?.judgments();
+            if whole {
+                w.mesh.deliver(node, entry)?;
+            } else {
+                w.mesh.deliver_header(node, entry)?;
+            }
+            let after = w.mesh.node(node)?.judgments();
+            // The first of the twins forks the chain it was sent before, and
+            // looks once at each entry past the fork.
+            if Some(entry) != twins.first() {
+                worst = worst.max(after.saturating_sub(before));
+            }
+        }
+        costs.push(worst);
+    }
+    println!("the most tries for one entry of an outsider, with 10 held and with 400: {costs:?}");
+    assert!(costs.iter().all(|cost| *cost <= 1), "{costs:?}");
+    Ok(())
+}
+
+/// A receipt settles a write for good, so the next receipt over the same
+/// writes judges none of them again.
+#[test]
+fn a_second_receipt_over_settled_writes_judges_none_of_them() -> Outcome {
+    let mut costs = Vec::new();
+    for writes in [10_u64, 400] {
+        let (mut w, [granter, signer, node]) = World::trio()?;
+        w.mesh.unaudited = true;
+        let guest = w.mesh.start("guest")?;
+        w.join(guest)?;
+        let statement = w
+            .mesh
+            .acts_for(granter, w.project, guest, WallTime(1_000))?;
+        for to in [signer, node] {
+            w.mesh.deliver(to, &statement)?;
+        }
+        for number in 0..writes {
+            let draft = relaxed("n", "t", &number.to_be_bytes())?;
+            let write = w.mesh.write_under(guest, &statement, w.project, &draft)?;
+            for to in [signer, node] {
+                assert_eq!(w.mesh.deliver(to, &write)?, Verdict::Accepted);
+            }
+        }
+        let mut each = Vec::new();
+        for _ in 0..2 {
+            let receipt = w.mesh.receipt(signer, w.project)?;
+            let before = w.mesh.node(node)?.judgments();
+            assert_eq!(w.mesh.deliver(node, &receipt)?, Verdict::Accepted);
+            each.push(w.mesh.node(node)?.judgments().saturating_sub(before));
+        }
+        costs.push(each);
+    }
+    println!("judgments for a first and a second receipt over 10 writes and over 400: {costs:?}");
+    let seconds: Vec<_> = costs.iter().map(|each| each.last()).collect();
+    assert_eq!(seconds.first(), seconds.last());
+    Ok(())
+}

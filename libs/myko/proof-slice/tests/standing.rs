@@ -1370,7 +1370,8 @@ fn a_lent_write_ends_the_same_in_any_order_of_one_delivery_each() -> Outcome {
         l.b.w.mesh.deliver(one, &l.founding)?;
         l.b.w.mesh.deliver_header(one, &l.lending)?;
         for index in order {
-            l.b.w.mesh.deliver(one, three[index])?;
+            let next = three.get(index).ok_or("three entries")?;
+            l.b.w.mesh.deliver(one, next)?;
         }
         for entry in three {
             assert_eq!(stands(&l.b.w, one, entry)?, FINAL, "{order:?}");
@@ -1400,33 +1401,30 @@ fn an_unnamed_signers_entries_wait_until_something_accepted_names_it() -> Outcom
                 .write_under(guest, &grant, w.project, &note_of(value)?)?,
         );
     }
+    let [first, second_write, third] = writes.as_slice() else {
+        return Err("three writes".into());
+    };
     let waits = Verdict::Pending(Awaiting::Naming(w.mesh.node(guest)?.id()));
     for node in [one, second] {
-        assert_eq!(w.mesh.deliver_header(node, &writes[0])?, waits);
+        assert_eq!(w.mesh.deliver_header(node, first)?, waits);
         assert!(matches!(
-            w.mesh.deliver(node, &writes[1])?,
+            w.mesh.deliver(node, second_write)?,
             Verdict::Pending(Awaiting::Statement(_))
         ));
-        assert_eq!(w.mesh.deliver_header(node, &writes[2])?, waits);
+        assert_eq!(w.mesh.deliver_header(node, third)?, waits);
         for write in &writes {
             assert_eq!(w.mesh.shelf(node, write)?, Some(Shelf::Quarantined));
         }
     }
-    let chain = writes[0].header().chain();
+    let chain = first.header().chain();
     // The signer holds an entry of its own, so a receipt has one to name.
     w.mesh.write(second, w.project, "own", "title", b"own")?;
     assert!(!names(&w.mesh.receipt(second, w.project)?, chain)?);
     for node in [one, second] {
         assert_eq!(w.mesh.deliver(node, &grant)?, Verdict::Accepted);
-        assert_eq!(
-            stands(&w, node, &writes[0])?,
-            Some((Verdict::Withheld, false))
-        );
-        assert_eq!(stands(&w, node, &writes[1])?, FINAL);
-        assert_eq!(
-            stands(&w, node, &writes[2])?,
-            Some((Verdict::Withheld, false))
-        );
+        assert_eq!(stands(&w, node, first)?, Some((Verdict::Withheld, false)));
+        assert_eq!(stands(&w, node, second_write)?, FINAL);
+        assert_eq!(stands(&w, node, third)?, Some((Verdict::Withheld, false)));
     }
     assert!(names(&w.mesh.receipt(second, w.project)?, chain)?);
     Ok(())
