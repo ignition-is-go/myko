@@ -31,9 +31,10 @@
 //! the statement it names is in force, no removal in force cuts it, and its
 //! time is inside the statement's span.
 //!
-//! A node that holds an entry as a header knows less, and says so. What
-//! rests on a statement is provisional while the node holds such a header
-//! from a voter who could have withdrawn it.
+//! A node that holds an entry as a header knows less, and says so. While the
+//! content of such an entry could change an answer, the answer names the
+//! entry in [`Standing::lacks`]. An accepted write is provisional as well
+//! until a receipt of a voter covers it.
 //!
 //! The rules are written once, over [`View`]. [`reference`] answers a view by
 //! reading the whole set each time. [`engine`] answers the same view from
@@ -46,8 +47,8 @@ pub mod reference;
 use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Decision, Delivery,
     Durable, EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList,
-    Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removed, Root,
-    RuleSet, Sequence, Span, Statement, WallTime, is_majority,
+    Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removal, Removed,
+    Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -61,9 +62,19 @@ pub struct Standing {
     /// answer no here only for want of the content of another entry.
     pub in_chain: bool,
     pub verdict: Verdict,
-    /// The entry is accepted, and this node's clock or an entry it does not
-    /// hold whole can still take that back. It is shown as not yet final.
+    /// The entry is accepted, and is shown as not yet final. This node's
+    /// clock can still take it back, or an entry it does not hold, or one it
+    /// holds as a header alone while no receipt of a voter covers this one.
     pub provisional: bool,
+    /// An entry whose content this node does not know, and that could change
+    /// this answer: a removal, a receipt or an acceptance, for all the node
+    /// can tell. There may be more than one. The next is named when the
+    /// content of this one arrives.
+    ///
+    /// A receipt ends the wait of a write that names it and says nothing of
+    /// a removal. So an accepted write that a voter's receipt covers is not
+    /// provisional, and still names here what could show it was withdrawn.
+    pub lacks: Option<EntryId>,
 }
 
 impl Standing {
@@ -83,6 +94,14 @@ impl Standing {
             | Verdict::Refused(_)
             | Verdict::Duplicate => Shelf::Quarantined,
         }
+    }
+
+    /// Whether the entry is accepted, and neither the clock nor the content
+    /// of an entry the node already holds can take that back. A node that
+    /// holds every entry whole then accepts it as well.
+    #[must_use]
+    pub const fn is_settled(&self) -> bool {
+        matches!(self.verdict, Verdict::Accepted) && !self.provisional && self.lacks.is_none()
     }
 
     /// Whether the signer of an entry held whole may say what it says,
@@ -220,9 +239,13 @@ pub trait View {
     /// The receipts that name a head for `chain` at `number` or later.
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
 
-    /// Whether the chain of `key` under `root` has an entry whose content
-    /// this node does not know.
-    fn hides(&self, root: &Root, key: &PublicKey) -> bool;
+    /// The receipts in the chain of `signer`, up to `number` there, that name
+    /// a head for `chain`.
+    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
+
+    /// The first entry in the chain of `key` under `root` whose content this
+    /// node does not know.
+    fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId>;
 
     /// The newest version of `record` that a permitted entry carries.
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion>;
@@ -647,8 +670,8 @@ pub enum Dating {
     /// The judgment read no receipt.
     #[default]
     Unread,
-    /// A receipt decided it for good. Only the loss of that receipt, by a
-    /// fork of its signer's chain, changes it.
+    /// A receipt decided it. Only the loss of that receipt, by a fork of its
+    /// signer's chain, or an earlier word of its signer changes it.
     Settled,
     /// Receipts dated after this end cover the entry. One dated no later can
     /// still save it.
@@ -656,14 +679,41 @@ pub enum Dating {
     Open,
 }
 
-/// Whose voters could take back an answer by what they said.
+/// Whose entries could change an answer by what they say.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rests {
-    /// The voters of the root's owner: by a removal, or by a later receipt
-    /// where a fork is decided by receipts.
-    owner: bool,
+    /// The voters of the root's owner: by a removal, by an acceptance, or by
+    /// a receipt where receipts decide a fork.
+    voters: bool,
+    /// The receipt signers of the root's owner, by a receipt that dates the
+    /// entry or shows what its signer had seen.
+    signers: bool,
     /// The voters of this lender, by a removal.
     lender: Option<PrincipalId>,
+}
+
+impl Rests {
+    const NOBODY: Self = Self {
+        voters: false,
+        signers: false,
+        lender: None,
+    };
+    const VOTERS: Self = Self {
+        voters: true,
+        ..Self::NOBODY
+    };
+    const SIGNERS: Self = Self {
+        signers: true,
+        ..Self::NOBODY
+    };
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            voters: self.voters || other.voters,
+            signers: self.signers || other.signers,
+            lender: self.lender.or(other.lender),
+        }
+    }
 }
 
 /// What a permitted entry's judgment read of the clock and of receipts.
@@ -673,6 +723,9 @@ pub struct Reads {
     /// clock before one of them and a clock at or after it.
     pub wakes: Vec<u64>,
     pub dating: Dating,
+    /// Each time it asked what a signer had seen of a chain: the signer's
+    /// chain, that chain, and the number up to which the signer's was read.
+    pub seen: Vec<(ChainId, ChainId, Sequence)>,
 }
 
 impl Reads {
@@ -684,8 +737,8 @@ impl Reads {
 /// How one kept entry stands, with what its judgment read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judged {
-    /// The answer, before [`answer`] says whether a header the node holds
-    /// could take it back.
+    /// The answer, before [`answer`] says whether an entry the node holds as
+    /// a header could change it.
     pub standing: Standing,
     pub reads: Reads,
     rests: Rests,
@@ -698,54 +751,100 @@ impl Judged {
                 in_chain,
                 verdict,
                 provisional: false,
+                lacks: None,
             },
             reads: Reads::default(),
-            rests: Rests::default(),
+            rests: Rests::NOBODY,
         }
     }
 }
 
-/// The standing in `judged`. It is provisional as well while a voter who
-/// could have taken it back has an entry this node holds as a header alone.
+/// The standing in `judged`, with the entry whose content could change it.
+///
+/// A lent write waits for that content when it may be the acceptance it
+/// needs. An accepted entry is provisional while the content could take it
+/// back, until a receipt of a voter covers the entry.
 pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     let mut standing = judged.standing.clone();
-    if standing.verdict != Verdict::Accepted || standing.provisional {
-        return standing;
+    let mut rests = judged.rests;
+    match &standing.verdict {
+        Verdict::Refused(Refusal::NoAcceptance) => rests.voters = true,
+        Verdict::Accepted | Verdict::Held | Verdict::Forked(_) | Verdict::NotInForce(_) => {}
+        _ => return standing,
     }
-    let hides = |nodes: &NodeList| {
+    let Ok(owner) = owner(view, &kept.root) else {
+        return standing;
+    };
+    let hidden = |nodes: &NodeList, counts: fn(Roles) -> bool| {
         nodes
             .members()
             .iter()
-            .any(|member| member.roles.votes() && view.hides(&kept.root, &member.key))
+            .filter(|member| counts(member.roles))
+            .find_map(|member| view.hidden_in(&kept.root, &member.key))
     };
-    let Rests {
-        owner: rests,
-        lender,
-    } = judged.rests;
-    standing.provisional = rests && owner(view, &kept.root).is_ok_and(|owner| hides(owner.nodes))
-        || lender
-            .and_then(|lender| principal(view, &lender))
-            .is_some_and(|lender| hides(&lender.nodes));
+    // NOTE(ts): every voter signs receipts, so the signers include them.
+    standing.lacks = if rests.signers {
+        hidden(owner.nodes, Roles::signs_receipts)
+    } else if rests.voters {
+        hidden(owner.nodes, Roles::votes)
+    } else {
+        None
+    }
+    .or_else(|| hidden(&principal(view, &rests.lender?)?.nodes, Roles::votes));
+    let Some(lacked) = standing.lacks else {
+        return standing;
+    };
+    match standing.verdict {
+        Verdict::Refused(_) => standing.verdict = Verdict::Pending(Awaiting::Content(lacked)),
+        Verdict::Accepted if !standing.provisional => {
+            standing.provisional =
+                !covering(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
+        }
+        _ => {}
+    }
     standing
 }
 
 /// Whether a statement allowed an entry at its point in its chain.
-pub enum Force {
-    /// It did, and nothing this node lacks decides it.
-    Final,
-    /// It does by this node's clock, or while an entry a removal names is
-    /// not held.
-    Provisional,
-    Lapsed(Lapse),
+#[derive(Debug, Clone, Copy)]
+pub struct Force {
+    /// Why it did not. `None` when it did.
+    pub lapse: Option<Lapse>,
+    /// It did by this node's clock, or while an entry a removal names is not
+    /// held.
+    provisional: bool,
+    /// Whose entries could change the answer. Nobody's when it is final.
+    rests: Rests,
 }
 
 impl Force {
-    /// The force of an entry that needs both.
-    const fn and(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Lapsed(lapse), _) | (_, Self::Lapsed(lapse)) => Self::Lapsed(lapse),
-            (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
-            (Self::Final, Self::Final) => Self::Final,
+    const FINAL: Self = Self {
+        lapse: None,
+        provisional: false,
+        rests: Rests::NOBODY,
+    };
+
+    const fn lapsed(lapse: Lapse, rests: Rests) -> Self {
+        Self {
+            lapse: Some(lapse),
+            provisional: false,
+            rests,
+        }
+    }
+
+    /// The force of an entry that needs both. Of two lapses, one that nothing
+    /// could change is the answer.
+    fn and(self, other: Self) -> Self {
+        match (self.lapse, other.lapse) {
+            (Some(_), None) => self,
+            (None, Some(_)) => other,
+            (Some(_), Some(_)) if self.rests == Rests::NOBODY => self,
+            (Some(_), Some(_)) if other.rests == Rests::NOBODY => other,
+            _ => Self {
+                lapse: self.lapse,
+                provisional: self.provisional || other.provisional,
+                rests: self.rests.or(other.rests),
+            },
         }
     }
 }
@@ -778,7 +877,9 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
         } else {
             Verdict::Held
         };
-        return Judged::of(true, verdict);
+        let mut judged = Judged::of(true, verdict);
+        judged.rests.voters = true;
+        return judged;
     }
     let mut judged = Judged::of(
         true,
@@ -788,17 +889,23 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
             Verdict::Withheld
         },
     );
-    judged.rests.owner = past_fork;
+    judged.rests.voters = past_fork;
     let Body::Read(Content::Change(change)) = &kept.body else {
         return judged;
     };
-    match force_of(view, kept, change, now, &mut judged) {
-        Force::Final => {}
-        Force::Provisional => judged.standing.provisional = true,
-        Force::Lapsed(lapse) => judged.standing.verdict = Verdict::NotInForce(lapse),
+    let force = force_of(view, kept, change, now, &mut judged.reads);
+    judged.standing.provisional = force.provisional;
+    match force.lapse {
+        None => judged.rests = judged.rests.or(force.rests),
+        Some(lapse) => {
+            judged.standing.verdict = Verdict::NotInForce(lapse);
+            judged.rests = force.rests;
+        }
     }
     judged.reads.wakes.sort_unstable();
     judged.reads.wakes.dedup();
+    judged.reads.seen.sort_unstable();
+    judged.reads.seen.dedup();
     judged
 }
 
@@ -879,6 +986,7 @@ fn reaches<V: View>(view: &V, head: &ChainHead, target: &Kept) -> bool {
 }
 
 /// Where an entry lies against the head that names a point of its chain.
+#[derive(Clone, Copy)]
 enum Reach {
     /// It is that head, or an entry the head links back to.
     On,
@@ -941,46 +1049,74 @@ fn force_of<V: View>(
     kept: &Kept,
     change: &Change,
     now: WallTime,
-    judged: &mut Judged,
+    reads: &mut Reads,
 ) -> Force {
     let id = match &change.by {
         // A designated node of the root's owner rests on nothing.
-        ActsBy::Designation(_) => return Force::Final,
+        ActsBy::Designation(_) => return Force::FINAL,
         ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => id,
     };
-    judged.rests.owner = true;
-    let reads = &mut judged.reads;
     let force = under(view, kept, id, now, reads);
+    // Whoever may withdraw the statement could have done so.
+    let withdrawn_by = |lender| Force {
+        rests: Rests {
+            lender,
+            ..Rests::VOTERS
+        },
+        ..Force::FINAL
+    };
     match view.kept(id).and_then(Kept::statement) {
-        Some(Statement::Lending(lending)) => {
-            judged.rests.lender = Some(lending.lender);
-            force.and(borrowed(view, kept, id, reads))
-        }
-        _ => force,
+        _ if force.lapse.is_some() => force,
+        Some(Statement::Lending(lending)) => force
+            .and(borrowed(view, kept, id, reads))
+            .and(withdrawn_by(Some(lending.lender))),
+        _ => force.and(withdrawn_by(None)),
     }
 }
 
 /// Whether the borrower's half of a lending allowed `kept`.
 ///
-/// One acceptance in force is enough. Every removal of an acceptance cuts,
-/// whichever acceptance it removes. The write names the lending and not the
-/// acceptance, so a borrower that withdrew needs a new lending, and accepting
-/// the old one again brings back nothing.
+/// One acceptance that stands is enough, so the removal of a duplicate ends
+/// nothing. An acceptance whose signer had seen the removal of another is no
+/// duplicate of it. It accepts again, and brings back nothing that removal
+/// cut, as a renewed grant does.
 fn borrowed<V: View>(view: &V, kept: &Kept, lending: &EntryId, reads: &mut Reads) -> Force {
-    let mut accepted = false;
-    let mut force = Force::Final;
-    for id in view.acceptances_of(lending) {
-        accepted |= view
-            .kept(&id)
-            .is_some_and(|acceptance| in_force(view, acceptance));
-        force = force.and(uncut(view, kept, &id, reads));
+    let acceptances = view.acceptances_of(lending);
+    let removals: Vec<_> = acceptances
+        .iter()
+        .flat_map(|id| removals_in_force(view, id))
+        .collect();
+    let mut best: Option<Force> = None;
+    for id in &acceptances {
+        let Some(acceptance) = view.kept(id).filter(|half| in_force(view, half)) else {
+            continue;
+        };
+        let mut force = Force::FINAL;
+        for (removing, removal) in &removals {
+            if removal.removes == Removed::Statement(*id)
+                || had_seen(view, acceptance, removing, reads)
+            {
+                let reached = reach(view, removal.last_in(&kept.chain), kept);
+                force = force.and(left_by(view, removing, removal, reached));
+            }
+        }
+        let rank = |force: &Force| (force.lapse.is_some(), force.provisional);
+        if best.as_ref().is_none_or(|best| rank(&force) < rank(best)) {
+            best = Some(force);
+        }
     }
-    if accepted {
-        force
-    } else {
-        force.and(Force::Lapsed(Lapse::SetAside {
-            statement: *lending,
-        }))
+    let force = best.unwrap_or_else(|| {
+        Force::lapsed(
+            Lapse::SetAside {
+                statement: *lending,
+            },
+            Rests::VOTERS,
+        )
+    });
+    // Whatever ended these, another voter of the borrower may have accepted.
+    Force {
+        rests: force.rests.or(Rests::VOTERS),
+        ..force
     }
 }
 
@@ -992,7 +1128,7 @@ pub fn under<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
-    let set_aside = Force::Lapsed(Lapse::SetAside { statement: *id });
+    let set_aside = Force::lapsed(Lapse::SetAside { statement: *id }, Rests::VOTERS);
     let Some(stated) = view.kept(id) else {
         return set_aside;
     };
@@ -1004,10 +1140,25 @@ pub fn under<V: View>(
     }
     let force = uncut(view, kept, id, reads);
     let span = statement.span();
-    if !span.is_bounded() || matches!(force, Force::Lapsed(_)) {
+    if !span.is_bounded() || force.lapse.is_some() {
         return force;
     }
     force.and(in_span(view, kept, id, span, now, reads))
+}
+
+/// The removals of the statement `id` that are in force.
+fn removals_in_force<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
+    view.removals_of(id)
+        .iter()
+        .filter_map(|removal| {
+            let removing = view.kept(removal)?;
+            match removing.statement()? {
+                Statement::Removal(removal) => Some((removing, removal)),
+                _ => None,
+            }
+        })
+        .filter(|(removing, _)| in_force(view, removing))
+        .collect()
 }
 
 /// Whether every removal of the statement `id` leaves `kept` standing.
@@ -1016,39 +1167,63 @@ pub fn under<V: View>(
 /// chain nothing stands, whatever a receipt covers and whichever arrived
 /// first. Two removals leave what both leave.
 fn uncut<V: View>(view: &V, kept: &Kept, id: &EntryId, reads: &mut Reads) -> Force {
-    let mut force = Force::Final;
     let lent = matches!(
         view.kept(id).and_then(Kept::statement),
         Some(Statement::Lending(_))
     );
-    for removal_id in view.removals_of(id) {
-        let Some((removing, Statement::Removal(removal))) = view
-            .kept(&removal_id)
-            .and_then(|removing| Some((removing, removing.statement()?)))
-        else {
-            continue;
-        };
-        if !in_force(view, removing) {
-            continue;
-        }
+    let mut force = Force::FINAL;
+    for (removing, removal) in removals_in_force(view, id) {
         let last = removal.last_in(&kept.chain);
-        let reached = if lent && last.is_none() {
-            finished(view, kept, removing, reads)
+        force = force.and(if lent && last.is_none() {
+            finished(view, kept, removing, removal, reads)
         } else {
-            reach(view, last, kept)
-        };
-        match reached {
-            Reach::On => {}
-            Reach::Off => {
-                return Force::Lapsed(Lapse::Removed {
-                    statement: *id,
-                    removal: removal_id,
-                });
-            }
-            Reach::Unknown => force = Force::Provisional,
-        }
+            left_by(view, removing, removal, reach(view, last, kept))
+        });
     }
     force
+}
+
+/// What one removal in force leaves of an entry that lies at `reached`
+/// against the last entry it names.
+fn left_by<V: View>(view: &V, removing: &Kept, removal: &Removal, reached: Reach) -> Force {
+    match reached {
+        Reach::On => Force::FINAL,
+        Reach::Unknown => Force {
+            provisional: true,
+            ..Force::FINAL
+        },
+        Reach::Off => {
+            let Removed::Statement(statement) = removal.removes;
+            let lapse = Lapse::Removed {
+                statement,
+                removal: removing.id,
+            };
+            // Receipts brought it in force there, and a later one can end that.
+            if is_past_fork(view, removing) {
+                Force::lapsed(lapse, Rests::VOTERS)
+            } else {
+                Force::lapsed(lapse, Rests::NOBODY)
+            }
+        }
+    }
+}
+
+/// Whether the signer of `by` had seen `what` when it signed `by`: its own
+/// chain up to there holds `what`, or a receipt that names a head reaching
+/// it. What a signer once named it has seen, whatever its later receipts
+/// leave out. A head the node has not linked may reach it, and counts.
+fn had_seen<V: View>(view: &V, by: &Kept, what: &Kept, reads: &mut Reads) -> bool {
+    let holds = |head: &ChainHead, of: &Kept| !matches!(reach(view, Some(head), of), Reach::Off);
+    reads.seen.push((by.chain, what.chain, by.number));
+    holds(&by.head(), what)
+        || view
+            .receipts_by(&by.chain, &what.chain, by.number)
+            .iter()
+            .filter_map(|id| view.kept(id))
+            .filter(|earlier| holds(&by.head(), earlier))
+            .filter_map(Kept::receipt)
+            .flat_map(Receipt::heads)
+            .any(|head| holds(head, what))
 }
 
 /// The receipts in force that cover `kept`, each with the entry it is.
@@ -1079,22 +1254,39 @@ fn covering<'a, V: View>(
 /// with a removal that names no entry of this chain.
 ///
 /// It was when a receipt in force of the borrower covers it, and whoever
-/// signed that receipt had not seen the removal: the receipt names no head
-/// of the removal's chain that reaches it. No clock is read.
-fn finished<V: View>(view: &V, kept: &Kept, removing: &Kept, reads: &mut Reads) -> Reach {
-    let before = |receipt: &Receipt| {
-        let head = receipt
-            .heads()
+/// signed that receipt had not seen the removal. No clock is read.
+fn finished<V: View>(
+    view: &V,
+    kept: &Kept,
+    removing: &Kept,
+    removal: &Removal,
+    reads: &mut Reads,
+) -> Force {
+    let mut receipts: Vec<&Kept> = covering(view, kept).map(|(signed, _)| signed).collect();
+    receipts.sort_unstable_by_key(|signed| (signed.number, signed.id));
+    // NOTE(ts): a signer that had seen the removal at one receipt had seen it
+    // at every later one, so the first of each branch answers for the rest.
+    let mut asked: Vec<&Kept> = Vec::new();
+    for signed in receipts {
+        if asked
             .iter()
-            .find(|head| head.chain == removing.chain);
-        matches!(reach(view, head, removing), Reach::Off)
-    };
-    if covering(view, kept).any(|(_, receipt)| before(receipt)) {
-        reads.dated(Dating::Settled);
-        Reach::On
-    } else {
-        reads.dated(Dating::Open);
-        Reach::Off
+            .any(|earlier| matches!(reach(view, Some(&signed.head()), earlier), Reach::On))
+        {
+            continue;
+        }
+        if !had_seen(view, signed, removing, reads) {
+            reads.dated(Dating::Settled);
+            return Force {
+                rests: Rests::SIGNERS,
+                ..Force::FINAL
+            };
+        }
+        asked.push(signed);
+    }
+    reads.dated(Dating::Open);
+    Force {
+        rests: Rests::SIGNERS,
+        ..left_by(view, removing, removal, Reach::Off)
     }
 }
 
@@ -1114,16 +1306,19 @@ fn in_span<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
-    let expired = Force::Lapsed(Lapse::Expired {
-        statement: *statement,
-    });
+    let expired = Force::lapsed(
+        Lapse::Expired {
+            statement: *statement,
+        },
+        Rests::SIGNERS,
+    );
     let mut late = false;
     for (_, receipt) in covering(view, kept) {
         if span.is_late(receipt.time) {
             late = true;
         } else if !span.is_early(receipt.time) {
             reads.dated(Dating::Settled);
-            return Force::Final;
+            return Force::FINAL;
         }
     }
     if let (true, Some(end)) = (late, span.not_after) {
@@ -1136,12 +1331,19 @@ fn in_span<V: View>(
         .wakes
         .extend(span.not_after.and_then(|end| end.0.checked_add(1)));
     if span.is_early(now) {
-        Force::Lapsed(Lapse::NotYet {
-            statement: *statement,
-        })
+        Force::lapsed(
+            Lapse::NotYet {
+                statement: *statement,
+            },
+            Rests::SIGNERS,
+        )
     } else if span.is_late(now) {
         expired
     } else {
-        Force::Provisional
+        Force {
+            provisional: true,
+            rests: Rests::SIGNERS,
+            ..Force::FINAL
+        }
     }
 }

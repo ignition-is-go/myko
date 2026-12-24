@@ -5,7 +5,7 @@
 //! returns, or none of it is.
 //!
 //! Each table is an index the trait reads through, so no call loads the whole
-//! history, and neither does opening the file.
+//! history. Opening the file reads all of it once, to check it for damage.
 //!
 //! | Table | Key | Value |
 //! | --- | --- | --- |
@@ -22,26 +22,25 @@
 
 #![forbid(unsafe_code)]
 
+mod header;
 mod probe;
 
 use std::{
     fs::{File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
 };
 
+use header::{FLAGS_AT, Header};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, Starts, stored};
 use myko_journal::{Journal, JournalError, Note, Record, Shelf};
 use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
     Builder, Database, DatabaseError, Durability, MultimapTableDefinition, ReadableDatabase,
-    ReadableMultimapTable, ReadableTable, TableDefinition, WriteTransaction,
+    ReadableMultimapTable, ReadableTable, StorageError, TableDefinition, WriteTransaction,
 };
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -59,25 +58,73 @@ const STARTS_KEY: &str = "starts";
 /// The name written into every journal this crate makes.
 pub const FORMAT: &str = "myko-journal-redb";
 /// The table layout this build reads and writes. Layout 1 kept each chain's
-/// key in its own table, and layout 2 had no notes. Neither is read.
-pub const LAYOUT: u32 = 3;
+/// key in its own table, and layout 2 had no notes. Layout 3 was given to two
+/// different tables of notes while they were built apart. None of them is read.
+pub const LAYOUT: u32 = 4;
 
-/// How to open a journal. Anything left `None` takes redb's default.
+/// The environment variable that sets the bytes of page cache of a journal
+/// opened without [`Options::cache_size`].
+pub const CACHE_ENV: &str = "MYKO_JOURNAL_CACHE_BYTES";
+/// The page cache when nothing sets one. redb's own default of 1 GiB would
+/// let one journal hold that much memory for as long as it is open.
+pub const DEFAULT_CACHE: usize = 64 << 20;
+/// The most page cache the check at open takes. It reads each page a few
+/// times and in order, so more only costs memory.
+const CHECK_CACHE: usize = 16 << 20;
+
+/// How to open a journal.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
-    /// Bytes of page cache.
+    /// Bytes of page cache. `None` takes [`CACHE_ENV`], and
+    /// [`DEFAULT_CACHE`] when that is unset.
     pub cache_size: Option<usize>,
 }
 
-/// Why a journal did not open. A refused file is left exactly as it was.
+impl Options {
+    fn cache(self) -> Result<usize, OpenError> {
+        if let Some(bytes) = self.cache_size {
+            return Ok(bytes);
+        }
+        match std::env::var(CACHE_ENV) {
+            Ok(text) => parse_cache(&text),
+            Err(std::env::VarError::NotPresent) => Ok(DEFAULT_CACHE),
+            Err(std::env::VarError::NotUnicode(_)) => Err(OpenError::BadCacheSetting),
+        }
+    }
+}
+
+fn parse_cache(text: &str) -> Result<usize, OpenError> {
+    text.trim().parse().map_err(|_| OpenError::BadCacheSetting)
+}
+
+/// Why a journal did not open. A refused file is left exactly as it was, except
+/// that a disk that failed during the open may have taken part of a write.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
     /// Another process or handle holds the journal's lock. Nothing was
     /// changed.
     #[error("the journal is in use: another process or handle holds it open")]
     Locked,
-    #[error("the file is not a readable redb database: {0}")]
+    /// The file does not start as a redb file does, or could not be read.
+    #[error("the file is not a readable redb database, and was not changed: {0}")]
     Unreadable(String),
+    /// The file is a redb database, and a checksum in it does not match. It is
+    /// never repaired, because a repair would drop entries without a word, and
+    /// the node would sign their numbers again.
+    #[error("the journal file is damaged and was not changed: {0}")]
+    Damaged(String),
+    /// The header is not laid out as redb 4.6.0 lays it out, so this build
+    /// cannot tell which of its commits is the newer.
+    #[error("the file's header is not one this build knows, and was not changed: {0}")]
+    UnknownHeader(&'static str),
+    /// The disk failed while the journal was made durable. A later open tries
+    /// again, and finds every commit that was reported. A commit that returned
+    /// an error, or was cut off, can be found by one open and gone at the next
+    /// until an open succeeds.
+    #[error("the disk failed before the journal was durable, so it was not opened: {0}")]
+    NotDurable(String),
+    #[error("{CACHE_ENV} is not a number of bytes")]
+    BadCacheSetting,
     #[error("the file is empty; a journal file is never empty, so this one was not made here")]
     Empty,
     #[error("the file is a redb database that this crate did not write")]
@@ -101,13 +148,23 @@ pub struct RedbJournal {
         reason = "held only so the lock lasts as long as the journal"
     )]
     lock: Option<File>,
-    /// Set when a call panicked inside redb. The file is damaged, and every
-    /// later call refuses.
-    broken: AtomicBool,
+    /// Why every later call refuses, once one does.
+    broken: OnceLock<&'static str>,
 }
+
+const PANICKED: &str = "an earlier call panicked inside redb; the file is damaged";
+const FAILED: &str = "an earlier write failed, and whether it is stored is not known until the \
+                      journal is opened again";
 
 fn storage(error: impl std::fmt::Display) -> JournalError {
     JournalError(error.to_string())
+}
+
+fn commit_failed(error: impl std::fmt::Display) -> JournalError {
+    JournalError(format!(
+        "the commit failed, and whether it is stored is not known until the journal is opened \
+         again: {error}"
+    ))
 }
 
 fn open_failed(error: impl std::fmt::Display) -> OpenError {
@@ -196,15 +253,17 @@ impl RedbJournal {
     /// Refuses with [`OpenError::Locked`] while another process or handle
     /// holds the lock, without touching anything. Refuses an empty file, a
     /// file that is not redb, a redb file this crate did not write, a layout
-    /// this build does not know, and a file so damaged that redb panics
-    /// reading it ([`OpenError::Unreadable`]). A refused file is not changed.
+    /// this build does not know, and a damaged file ([`OpenError::Damaged`]).
+    /// A refused file is not changed.
+    ///
+    /// Every page is checked, so the time this takes grows with the file.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self, OpenError> {
         let path = path.as_ref();
         let lock = lock(&lock_path(path)?)?;
         let mut journal = catch_unwind(AssertUnwindSafe(|| Self::open_locked(path, options)))
             .map_err(|panic| {
-                OpenError::Unreadable(format!(
-                    "redb panicked reading the file: {}",
+                OpenError::Damaged(format!(
+                    "redb panicked reading it: {}",
                     panic_text(panic.as_ref())
                 ))
             })??;
@@ -227,6 +286,7 @@ impl RedbJournal {
             .write(true)
             .open(path)
             .map_err(open_failed)?;
+        read_ahead(&file).map_err(open_failed)?;
         let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
         Self::open_shared(Arc::new(backend), options, false)?.ok_or(OpenError::Empty)
     }
@@ -242,7 +302,7 @@ impl RedbJournal {
             .map_err(open_failed)?;
         let backend = redb::backends::FileBackend::new(file.try_clone().map_err(open_failed)?)
             .map_err(database_error)?;
-        let db = builder(options)
+        let db = builder(options.cache()?)
             .create_with_backend(backend)
             .map_err(database_error)?;
         Self::new(db).initialize().map_err(open_failed)?;
@@ -276,8 +336,8 @@ impl RedbJournal {
     }
 
     /// Checks the storage through a probe, which changes nothing, and opens it
-    /// for real only if it holds this crate's journal, or is empty and
-    /// `make_if_empty` is set. Returns `None` for empty storage otherwise.
+    /// for real only if it holds this crate's journal undamaged, or is empty
+    /// and `make_if_empty` is set. Returns `None` for empty storage otherwise.
     fn open_shared<B: StorageBackend>(
         backend: Arc<B>,
         options: Options,
@@ -286,18 +346,49 @@ impl RedbJournal {
         if backend.len().map_err(open_failed)? == 0 && !make_if_empty {
             return Ok(None);
         }
-        {
-            let probe = Probe::new(Arc::clone(&backend)).map_err(open_failed)?;
-            let db = builder(options)
-                .create_with_backend(probe)
-                .map_err(database_error)?;
-            if matches!(identify(&db)?, Found::Empty) && !make_if_empty {
-                return Ok(None);
+        // The file must hold up as it stands before anything else is tried.
+        let mut found = inspect(&backend, options, None)?;
+        let newer = if backend.len().map_err(open_failed)? == 0 {
+            None
+        } else {
+            Header::read(backend.as_ref())?.flags_of_a_newer_spare()
+        };
+        if let Some(flags) = newer {
+            // A process killed inside a commit, or stopped by a flush that
+            // failed, leaves pages that only the kernel holds. If the bit
+            // reached the disk before them, a power loss would leave it
+            // naming a commit with pages missing. After a failed flush the
+            // kernel counts those pages as written, and the next flush skips
+            // them, so all of them are written again. That comes before the
+            // check, so the check reads what the disk was given.
+            write_again(backend.as_ref())
+                .and_then(|()| backend.sync_data())
+                .map_err(|error| OpenError::NotDurable(error.to_string()))?;
+            match inspect(&backend, options, Some(flags)) {
+                Ok(Found::Journal) => {
+                    backend
+                        .write(FLAGS_AT, &[flags])
+                        .and_then(|()| backend.sync_data())
+                        .map_err(|error| OpenError::NotDurable(error.to_string()))?;
+                    found = Found::Journal;
+                }
+                // The newer commit is not whole, so it never finished and was
+                // never reported. Any other failure says nothing about it.
+                Ok(Found::Empty) | Err(OpenError::Damaged(_)) => {}
+                Err(error) => return Err(error),
             }
         }
-        let db = builder(options)
+        if matches!(found, Found::Empty) && !make_if_empty {
+            return Ok(None);
+        }
+        let db = builder(options.cache()?)
             .create_with_backend(Shared(backend))
-            .map_err(database_error)?;
+            .map_err(|error| match error {
+                DatabaseError::Storage(StorageError::Io(error)) => {
+                    OpenError::NotDurable(error.to_string())
+                }
+                error => database_error(error),
+            })?;
         let journal = Self::new(db);
         if matches!(identify(&journal.db)?, Found::Empty) {
             journal.initialize().map_err(open_failed)?;
@@ -309,24 +400,23 @@ impl RedbJournal {
         Self {
             db,
             lock: None,
-            broken: AtomicBool::new(false),
+            broken: OnceLock::new(),
         }
     }
 
-    /// Runs one journal call. A panic inside redb, which a damaged file can
-    /// cause, becomes an error, and every later call refuses: redb's state
-    /// after a panic is not trusted.
+    /// Runs one journal call, unless an earlier one left the journal in doubt.
+    /// A panic inside redb, which a damaged file can cause, becomes an error,
+    /// and every later call refuses: redb's state after a panic is not
+    /// trusted.
     fn guarded<T>(
         &self,
         call: impl FnOnce() -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
-        if self.broken.load(Ordering::Acquire) {
-            return Err(JournalError(
-                "an earlier call panicked inside redb; the file is damaged".to_owned(),
-            ));
+        if let Some(why) = self.broken.get() {
+            return Err(JournalError((*why).to_owned()));
         }
         catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
-            self.broken.store(true, Ordering::Release);
+            self.broken.get_or_init(|| PANICKED);
             Err(JournalError(format!(
                 "redb panicked reading the file, which is damaged: {}",
                 panic_text(panic.as_ref())
@@ -361,6 +451,27 @@ impl RedbJournal {
         txn.set_two_phase_commit(true);
         txn.set_quick_repair(true);
         Ok(txn)
+    }
+
+    /// Runs one journal call that writes. A commit that fails may still be in
+    /// the file, whole, and a later open then finds it. redb takes no further
+    /// write, but goes on answering reads from its cache as if the commit were
+    /// not there. A node would take the top from before it and sign a used
+    /// number, so every later call refuses once redb has stopped writing.
+    ///
+    /// A write refused before it reached the disk, for a damaged record it
+    /// meets, stops nothing.
+    fn writing<T>(
+        &self,
+        call: impl FnOnce() -> Result<T, JournalError>,
+    ) -> Result<T, JournalError> {
+        self.guarded(|| {
+            call().inspect_err(|_| {
+                if self.db.begin_write().is_err() {
+                    self.broken.get_or_init(|| FAILED);
+                }
+            })
+        })
     }
 
     /// Reads the record stored under `id`, and refuses it unless its shelf
@@ -407,11 +518,66 @@ fn lock(path: &Path) -> Result<File, OpenError> {
     }
 }
 
-fn builder(options: Options) -> Builder {
-    let mut builder = Builder::new();
-    if let Some(bytes) = options.cache_size {
-        builder.set_cache_size(bytes);
+/// Opens the storage through a probe, which changes nothing, checks every page
+/// of it, and says what it holds. `flags` stands in for the stored flags.
+///
+/// redb verifies the checksum of every page it can reach before it reads what
+/// the page says. A plain open trusts the pages instead. A damaged index page
+/// can then hide the top of a chain, and the node would sign a used number, or
+/// make redb panic inside a drop, which ends the process.
+fn inspect<B: StorageBackend>(
+    backend: &Arc<B>,
+    options: Options,
+    flags: Option<u8>,
+) -> Result<Found, OpenError> {
+    let cache = options.cache()?.min(CHECK_CACHE);
+    catch_unwind(AssertUnwindSafe(|| {
+        let probe = Probe::new(Arc::clone(backend)).map_err(open_failed)?;
+        if let Some(byte) = flags {
+            probe.write(FLAGS_AT, &[byte]).map_err(open_failed)?;
+        }
+        let db = builder(cache)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(probe)
+            .map_err(database_error)?;
+        identify(&db)
+    }))
+    .unwrap_or_else(|panic| {
+        Err(OpenError::Damaged(format!(
+            "redb panicked reading it: {}",
+            panic_text(panic.as_ref())
+        )))
+    })
+}
+
+/// Reads the whole file in order, so the operating system has it in memory
+/// when the check reads the same pages one at a time and out of order. On a
+/// cold file this is most of the time `open` takes.
+fn read_ahead(mut file: &File) -> std::io::Result<()> {
+    let mut buffer = vec![0; 1 << 20];
+    while file.read(&mut buffer)? > 0 {}
+    Ok(())
+}
+
+/// Writes the storage over itself, byte for byte.
+fn write_again(backend: &impl StorageBackend) -> std::io::Result<()> {
+    let len = backend.len()?;
+    let mut buffer = vec![0; 1 << 20];
+    let mut at = 0;
+    while at < len {
+        let left = usize::try_from(len.saturating_sub(at)).unwrap_or(usize::MAX);
+        let take = left.min(buffer.len());
+        let part = buffer.get_mut(..take).unwrap_or_default();
+        backend.read(at, part)?;
+        backend.write(at, part)?;
+        at = at.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
     }
+    Ok(())
+}
+
+fn builder(cache: usize) -> Builder {
+    let mut builder = Builder::new();
+    builder.set_cache_size(cache);
     builder
 }
 
@@ -474,7 +640,16 @@ fn decode_stored(id: &str, value: &[u8]) -> Result<(Shelf, Durable), JournalErro
 fn database_error(error: DatabaseError) -> OpenError {
     match error {
         DatabaseError::DatabaseAlreadyOpen => OpenError::Locked,
+        DatabaseError::Storage(StorageError::Corrupted(why)) => OpenError::Damaged(why),
+        DatabaseError::Storage(StorageError::Io(error))
+            if error.kind() == ErrorKind::UnexpectedEof =>
+        {
+            OpenError::Damaged(error.to_string())
+        }
         DatabaseError::Storage(storage) => OpenError::Unreadable(storage.to_string()),
+        DatabaseError::UpgradeRequired(version) => OpenError::Damaged(format!(
+            "it names redb file format {version}, which this crate never writes"
+        )),
         other => OpenError::Storage(other.to_string()),
     }
 }
@@ -489,11 +664,11 @@ fn parse_number(number: u64) -> Result<Sequence, JournalError> {
 
 impl Journal for RedbJournal {
     fn start(&mut self) -> Result<Starts, JournalError> {
-        self.guarded(|| self.start_unguarded())
+        self.writing(|| self.start_unguarded())
     }
 
     fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.guarded(|| self.commit_unguarded(&batch, &notes))
+        self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {
@@ -546,7 +721,7 @@ impl RedbJournal {
                 .map_err(storage)?;
             starts
         };
-        txn.commit().map_err(storage)?;
+        txn.commit().map_err(commit_failed)?;
         Ok(Starts(starts))
     }
 
@@ -599,7 +774,7 @@ impl RedbJournal {
             }
         }
         // Returning early above drops the transaction, which aborts it.
-        txn.commit().map_err(storage)
+        txn.commit().map_err(commit_failed)
     }
 
     fn notes_unguarded(&self) -> Result<Vec<Note>, JournalError> {
@@ -703,5 +878,20 @@ impl RedbJournal {
                 })
             })
             .collect()
+    }
+}
+
+// A test fails by panicking.
+#[cfg(test)]
+#[allow(clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cache_setting_is_a_number_or_refused() {
+        assert_eq!(parse_cache(" 1048576 ").ok(), Some(1 << 20));
+        for text in ["", "64MB", "-1"] {
+            assert!(matches!(parse_cache(text), Err(OpenError::BadCacheSetting)));
+        }
     }
 }

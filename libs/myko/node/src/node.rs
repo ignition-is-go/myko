@@ -121,6 +121,8 @@ pub struct Node<J, S> {
     /// What this node promised and voted, and the versions it tries to
     /// decide.
     deciding: deciding::Deciding,
+    /// Why the journal failed, once it has. The node is stopped then.
+    failure: Option<JournalError>,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -231,7 +233,43 @@ impl<J: Journal, S: Signer> Node<J, S> {
             levels,
             refused: BTreeSet::new(),
             deciding,
+            failure: None,
         })
+    }
+
+    /// Why this node is stopped, or `None` while it runs.
+    ///
+    /// A commit that fails may still be stored, and the journal cannot say
+    /// until it is read again. So a node whose journal failed forgets what
+    /// it holds and answers nothing more. Every call that can fail returns
+    /// the journal's error, and every other answers that it is stopped, or
+    /// as a node that holds nothing. [`Node::close`] hands the journal back,
+    /// and [`Node::open`] reads what it stored.
+    #[must_use]
+    pub const fn failure(&self) -> Option<&JournalError> {
+        self.failure.as_ref()
+    }
+
+    fn running(&self) -> Result<(), JournalError> {
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+
+    /// Stops the node when the journal failed. Its memory may be ahead of
+    /// the journal then, or behind it, so none of it is kept.
+    fn or_stop<T>(&mut self, result: Result<T, JournalError>) -> Result<T, JournalError> {
+        if let Err(error) = &result
+            && self.failure.is_none()
+        {
+            self.failure = Some(JournalError(format!(
+                "the node is stopped until its journal is opened again: {error}"
+            )));
+            self.engine = Engine::new(self.env.clock.now());
+            self.state = State::default();
+            self.levels = Levels::default();
+            self.refused = BTreeSet::new();
+            self.deciding = deciding::Deciding::default();
+        }
+        result
     }
 
     /// Stops the node and hands back its journal.
@@ -270,8 +308,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Whether this node accepts `entry` for now: by its own clock alone,
     /// or while it does not hold an entry that could take it back: the one a
-    /// removal names, or one a voter wrote that is held as a header alone.
-    /// Such an entry is shown as not yet final.
+    /// removal names, or one held as a header alone while no receipt of a
+    /// voter covers `entry`. Such an entry is shown as not yet final.
+    ///
+    /// An entry that is not provisional can still name in
+    /// [`Standing::lacks`] what could show that it was withdrawn.
+    /// [`Standing::is_settled`] asks for neither.
     #[must_use]
     pub fn is_provisional(&self, entry: &EntryId) -> bool {
         self.engine
@@ -291,9 +333,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// None in this build, which answers from memory. A node that reads
-    /// its journal for the answer returns the journal's error.
+    /// Returns the journal's error once it has failed.
     pub fn verdict_of(&self, entry: &EntryId) -> Result<Option<Verdict>, JournalError> {
+        self.running()?;
         Ok(self.standing_of(entry).map(|standing| standing.verdict))
     }
 
@@ -346,9 +388,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// None in this build, which answers from memory. A node that reads
-    /// its journal for the answer returns the journal's error.
+    /// Returns the journal's error once it has failed.
     pub fn owner_of(&self, root: &Root) -> Result<Option<PrincipalId>, JournalError> {
+        self.running()?;
         Ok(self.engine.owner(root).ok().map(|owner| owner.id))
     }
 
@@ -356,9 +398,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// None in this build, which answers from memory. A node that reads
-    /// its journal for the answer returns the journal's error.
+    /// Returns the journal's error once it has failed.
     pub fn designated(&self, owner: &PrincipalId) -> Result<Option<NodeList>, JournalError> {
+        self.running()?;
         Ok(self
             .engine
             .principal(owner)
@@ -421,6 +463,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.running()?;
         self.at_level(&root, &draft.ty)?;
         let acting = self.for_owner(&root)?;
         let group = self.group();
@@ -446,6 +489,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         made_for: PrincipalId,
         draft: Draft,
     ) -> Result<Entry, WriteError> {
+        self.running()?;
         self.at_level(&root, &draft.ty)?;
         let grant = self
             .engine
@@ -479,6 +523,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         statement: EntryId,
         draft: Draft,
     ) -> Result<Entry, WriteError> {
+        self.running()?;
         self.at_level(&root, &draft.ty)?;
         let acting = self.under(&root, statement)?;
         let group = self.group();
@@ -577,6 +622,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+        self.running()?;
         let Draft {
             ty, subject, edit, ..
         } = &draft;
@@ -600,6 +646,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// the root's level. The major in `ty` plays no part.
     #[must_use]
     pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
+        if self.failure.is_some() {
+            return Shown::Stopped;
+        }
         let Some(at) = self.state_level(&root, ty) else {
             return Shown::Unknown;
         };
@@ -646,6 +695,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// defines.
     #[must_use]
     pub fn level(&self, root: &Root, package: &str) -> LevelReading {
+        if self.failure.is_some() {
+            return LevelReading::Stopped;
+        }
         let Some(At { level, .. }) = self.levels.of(root, package) else {
             return LevelReading::Unrecorded;
         };
@@ -692,6 +744,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn state_reads(&mut self, root: Root) -> Result<Option<Entry>, WriteError> {
+        self.running()?;
         let id = self.identity.node;
         let unsaid: BTreeMap<_, _> = self
             .build
@@ -736,9 +789,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// None in this build, which answers from memory. A node that reads
-    /// its journal for the answer returns the journal's error.
+    /// Returns the journal's error once it has failed.
     pub fn ready(&self, root: &Root) -> Result<BTreeMap<Arc<str>, Readiness>, JournalError> {
+        self.running()?;
         let Ok(owner) = self.engine.owner(root) else {
             return Ok(BTreeMap::new());
         };
@@ -778,6 +831,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// `to` or cannot bring a value to it. Returns an error if an entry could
     /// not be written. Those before it stand.
     pub fn migrate(&mut self, root: Root, package: &str, to: u32) -> Result<Migration, WriteError> {
+        self.running()?;
         let package: Arc<str> = package.into();
         let at = self.readable_level(&root, &package)?;
         self.can_read(&package, to)?;
@@ -915,6 +969,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         root: Root,
         raises: &BTreeMap<Arc<str>, u32>,
     ) -> Result<(Draft, RecordVersion), LevelRefused> {
+        if self.failure.is_some() {
+            return Err(LevelRefused::Stopped);
+        }
         let mut after = self.levels.all(&root);
         for (package, to) in raises {
             self.build.may_sign(package, *to)?;
@@ -962,6 +1019,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Returns an error if this node is not a receipt signer for the root's
     /// owner, or could not make the receipt durable.
     pub fn sign_receipt(&mut self, root: Root) -> Result<Entry, WriteError> {
+        self.running()?;
         let owner = self.owner_or_refuse(&root)?;
         let own = ChainId::of(&self.key(), &root);
         let heads = self
@@ -992,8 +1050,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// Returns an error if the journal fails. A verdict is not an error.
-    /// After an error the node's memory may be ahead of its journal, and
-    /// the node is opened again.
+    /// The node is stopped then, as [`Node::failure`] says.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Verdict, JournalError> {
         self.expire()?;
         let unverified = match Unverified::decode(bytes) {
@@ -1060,12 +1117,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The entries under `root` that this node keeps for the owner and does
     /// not show, each with the reason: those past a fork, those that the
-    /// statement they name did not allow, and those that are refused.
+    /// statement they name did not allow, and those that are refused. One
+    /// that names an entry in [`Standing::lacks`] may stand once this node
+    /// holds that entry whole.
     ///
     /// # Errors
     ///
     /// Returns an error if the journal cannot be read.
-    pub fn held(&self, root: &Root) -> Result<Vec<(EntryId, Verdict)>, JournalError> {
+    pub fn held(&self, root: &Root) -> Result<Vec<(EntryId, Standing)>, JournalError> {
+        self.running()?;
         Ok(self
             .journal
             .set_aside()?
@@ -1079,7 +1139,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
             .filter_map(|record| {
                 let id = record.header().id();
-                Some((id, self.engine.standing(&id)?.verdict))
+                Some((id, self.engine.standing(&id)?))
             })
             .collect())
     }
@@ -1090,19 +1150,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal fails.
+    /// Returns an error if the journal fails. The node is stopped then, as
+    /// [`Node::failure`] says.
     pub fn expire(&mut self) -> Result<(), JournalError> {
+        self.running()?;
         let moves = self.engine.tick(self.env.clock.now());
-        self.commit(None, moves)
+        let stored = self.commit(None, moves);
+        self.or_stop(stored)
     }
 
     /// The newest entry of `chain` in this node's copy, with its standing.
     ///
     /// # Errors
     ///
-    /// None in this build, which answers from memory. A node that reads
-    /// its journal for the answer returns the journal's error.
+    /// Returns the journal's error once it has failed.
     pub fn head(&self, chain: &ChainId) -> Result<HeadReading, JournalError> {
+        self.running()?;
         Ok(self.read_head(chain))
     }
 
@@ -1145,6 +1208,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns an error if the journal cannot be read.
     pub fn compare(&self, theirs: &ChainHead) -> Result<Comparison, JournalError> {
+        self.running()?;
         let mine = match self.read_head(&theirs.chain) {
             HeadReading::Unknown => return Ok(Comparison::Unknown),
             HeadReading::Forked(_) => return Ok(Comparison::Diverged),
@@ -1238,18 +1302,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// between never shows a write past a removal.
     fn take(&mut self, durable: Durable, kept: Kept) -> Result<(), JournalError> {
         let moves = self.engine.arrive(kept);
-        self.commit(Some(durable), moves)
+        let stored = self.commit(Some(durable), moves);
+        self.or_stop(stored)
     }
 
+    /// Stores what the engine already answers. Its callers stop the node
+    /// when this fails.
     fn commit(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
-        let stored = self.store(arrival, moves);
-        if stored.is_err() {
-            self.deciding.stop();
-        }
-        stored
-    }
-
-    fn store(&mut self, arrival: Option<Durable>, moves: Moves) -> Result<(), JournalError> {
         let mut batch = Vec::new();
         let new = arrival.as_ref().map(|durable| durable.header().id());
         if let Some(durable) = arrival {

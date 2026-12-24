@@ -87,28 +87,9 @@ impl From<&Draft> for Motion {
 pub struct Deciding {
     memories: BTreeMap<RecordId, Memory>,
     attempts: BTreeMap<RecordId, Attempt>,
-    /// A commit failed. What it held may be on disk or not, and only the
-    /// disk says which. Until the node is opened again it could contradict
-    /// what is there, so it says nothing.
-    is_stopped: bool,
 }
 
 impl Deciding {
-    /// Ends this node's part in every decision until it is opened again.
-    pub fn stop(&mut self) {
-        self.is_stopped = true;
-        self.attempts.clear();
-    }
-
-    fn running(&self) -> Result<(), JournalError> {
-        if self.is_stopped {
-            return Err(JournalError(
-                "a commit failed, so the node votes on nothing until it is opened again".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Reads what the node kept as a voter. A note that cannot be read stops
     /// the node: without it the node could vote against its own promise.
     pub fn load(notes: Vec<Note>) -> Result<Self, JournalError> {
@@ -123,7 +104,6 @@ impl Deciding {
         Ok(Self {
             memories,
             attempts: BTreeMap::new(),
-            is_stopped: false,
         })
     }
 
@@ -209,10 +189,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the journal fails. The node then says nothing of
-    /// any strict record until it is opened again.
+    /// Returns an error if the journal fails. The node is stopped then, as
+    /// [`Node::failure`] says.
     pub fn answer(&mut self, from: NodeId, message: Message) -> Result<Step, WriteError> {
-        self.deciding.running()?;
+        self.running()?;
         let term = message.term().clone();
         let memory = self.deciding.memory(&self.engine, &term.record);
         let Some(seat) = seat(&self.engine, &self.identity, &term.record.root()) else {
@@ -338,7 +318,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// As [`Node::write`].
     pub fn carry(&mut self, root: Root, finished: &Finished) -> Result<Entry, WriteError> {
-        self.deciding.running()?;
+        self.running()?;
         let Finished { motion, decision } = finished.clone();
         let acting = self.for_owner(&root)?;
         let group = self.group();
@@ -428,7 +408,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         record: RecordId,
         wish: Option<(RecordVersion, Motion)>,
     ) -> Result<Step, WriteError> {
-        self.deciding.running()?;
+        self.running()?;
         self.owner_or_refuse(&record.root())?;
         let memory = self.deciding.memory(&self.engine, &record);
         let seat = seat(&self.engine, &self.identity, &record.root())
@@ -612,10 +592,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             name: record.to_bytes(),
             value: memory.encode(),
         };
-        if let Err(error) = self.journal.commit_noted(Vec::new(), vec![note]) {
-            self.deciding.stop();
-            return Err(error);
-        }
+        let stored = self.journal.commit_noted(Vec::new(), vec![note]);
+        self.or_stop(stored)?;
         self.deciding.memories.insert(record.clone(), memory);
         Ok(())
     }

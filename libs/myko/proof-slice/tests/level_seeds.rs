@@ -258,7 +258,7 @@ fn compared(w: &World, who: Who, seed: u64) -> Outcome<Levels> {
             let read = match node.level(&root, package) {
                 LevelReading::At(level) | LevelReading::Held { root: level, .. } => Some(level),
                 LevelReading::NotLinked { root } => Some(root),
-                LevelReading::Unrecorded => None,
+                LevelReading::Unrecorded | LevelReading::Stopped => None,
             };
             assert_eq!(
                 read,

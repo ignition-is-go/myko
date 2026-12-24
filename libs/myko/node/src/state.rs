@@ -81,6 +81,9 @@ pub enum Shown {
         reads: Option<u32>,
         level: u32,
     },
+    /// The node's journal failed, so the node answers nothing until it is
+    /// opened again.
+    Stopped,
 }
 
 /// One member of a collision.

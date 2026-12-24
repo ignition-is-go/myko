@@ -139,16 +139,22 @@ How an entry stands is a function of three things: the entries the node holds, t
 
 **A refused entry keeps its place.** It is held, it shows nothing, and it is evidence of nothing. The chain goes on past it, and a second entry with its number still makes a fork, as it does for a node that holds the header. `Node::held` lists the held entries of a root with the reason for each.
 
-**A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Whatever rests on a statement is provisional there while the node holds a header from a voter that could have withdrawn the statement. Such a node may show a write that a full holder has cut, but it never calls that write final.
+**A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Where the content it lacks could change an answer, `Standing::lacks` names one entry whose content is missing.
+
+- **Whatever rests on a statement is provisional** while the node holds a header from a voter that could have withdrawn the statement. A receipt of a voter that covers the entry ends that. `lacks` still names the header, because it may be a removal, and a removal cuts for a full holder whatever a receipt says.
+- **A missing acceptance is not a refusal.** A lent write waits with `Awaiting::Content` while a header from a voter of the borrower may be the acceptance.
+- **A missing receipt is named too.** A write that is held as expired or as forked names a header from a receipt signer that may be the receipt it needs.
+
+So `provisional` says whether to wait for more, and `Standing::is_settled` says whether the answer is a full holder's answer. An answer that lacks nothing is always a full holder's answer (measured over random histories). One that is covered and still lacks an entry can turn out withdrawn.
 
 **Step three, force.** Each permitted entry is judged by reading the permitted set.
 
 - **A fork.** An entry below the fork of its chain is judged as if there were no fork, whenever its grant arrives. An entry at or past it stands only when receipts from a majority of the owner's voters cover it. Otherwise it is held. Key replacement (unit 4) decides the branches.
 - **Evidence past a fork.** A statement, a removal or a receipt at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain covers nothing and dates nothing.
 - **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. A chain the removal does not name keeps nothing written under the removed statement, except as the next rule says. Every removal of a statement cuts, so two removals leave what both leave.
-- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal, which shows because the receipt names no head that reaches it. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
+- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal. A signer has seen what its own chain holds up to that receipt, and what any receipt in its chain up to that one names or reaches. So a signer that named a removal once has seen it in every later receipt. A receipt that names a head this node cannot link counts as having seen the removal until the head arrives. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
 - **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read.
-- **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. The removal of any acceptance cuts, so a second acceptance brings nothing back.
+- **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. One acceptance in force is enough, so the removal of a duplicate ends nothing while another stands. An acceptance whose signer had already seen the removal of another is cut by that removal too, so accepting again brings nothing back.
 - **A grant to a principal** lets that principal's designated nodes write. Each write names one grant, and only that grant is asked. A renewal is a new grant, and it brings back nothing written under the old one. A writer that holds several names the one in force that ends last.
 
 The roadmap lists `not-before` in the statement format and says nothing of how to judge it (read from the roadmap). The rule above is this unit's proposal. It treats the start as the end is treated, and it keeps the roadmap's bound for a lying receipt signer: one can let a write in, and none can keep one out. A receipt dated before the start is ignored for that reason. If it held the write, one signer could keep any write out.
@@ -161,9 +167,11 @@ An entry whose signer nothing names is tried once as it arrives and is in no rec
 
 A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
 
+**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every call that can fail returns the journal's error, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
+
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
-The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node.
+The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node. `tests/lendings.rs` does the same for lendings alone, with duplicate acceptances, receipts that forget, forks and headers.
 
 A later kind of removal, such as one that retires a key after a fork, is a new tag in `Removed` with its own fields after the tag. The bytes of tag 1 do not change, and a node that does not know the new tag refuses to read it as tag 1 (measured, `an_unknown_tag_in_a_statement_is_refused`). What such a removal must carry is for unit 4 to settle.
 
@@ -272,7 +280,7 @@ A `Note` is a name and a value that the node may replace. It holds what a voter 
 | --- | --- | --- |
 | `Accepted` | Every check passed. | accepted |
 | `Withheld` | The header continues its chain and its signer is named. The node does not hold the content. | accepted |
-| `Pending(Awaiting)` | Its evidence has not arrived, or nothing permitted names its signer. It is never displayed. | quarantined |
+| `Pending(Awaiting)` | Its evidence has not arrived, the content of its evidence is not held, or nothing permitted names its signer. It is never displayed. | quarantined |
 | `Unjudged(Missing)` | This build cannot judge it. | quarantined |
 | `Unjudged(Missing::Transient)` | A transient entry. It is held in memory for its lifetime by unit 7, which is not built. | not kept, never journaled |
 | `Held` | It sits past the fork of its chain and receipts do not cover it. | held |
@@ -289,7 +297,7 @@ A node's own write passes the same checks as a received entry. Nothing is writte
 
 A writer is a designated node of the root's owner on the list the founding names, or a node that a statement lets act, or a designated node of a principal that holds a grant. Everything wider answers with the `Missing` unit it waits for.
 
-`Node::standing_of(entry)` gives the verdict of an entry the node holds, and whether it is provisional. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
+`Node::standing_of(entry)` gives the verdict of an entry the node holds, whether it is provisional, and an entry whose content it lacks for a full answer. `Node::held(root)` gives the same for each held entry of a root, and lists nothing that waits in quarantine. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
 
 ### State by field
 
@@ -749,7 +757,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 260 | myko-node | Past the entry a removal names nothing stands | `late_write` (`tests/cases`) | yes |
 | 261 | myko-node | At the named number only the named entry stands | `receipts_for_both_branches_let_neither_stand` (`tests/mechanics.rs`) | yes |
 | 262 | myko-node | A head on one branch of a fork reaches nothing on the other | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
-| 263 | myko-node | The removal of any acceptance cuts, whatever is accepted later | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
+| 263 | myko-node | The removal of an acceptance cuts for every acceptance whose signer had seen it | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
 | 264 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
 | 265 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
 | 266 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
@@ -840,36 +848,56 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 351 | myko-node | An accepted lending names the lender's voters and no other member | `an_accepted_lending_names_no_member_without_a_vote` (`tests/standing.rs`) | yes |
 | 352 | myko-node | A header from a voter of the lender keeps what rests on the lending provisional | `a_lenders_header_keeps_what_rests_on_the_lending_provisional` (`tests/standing.rs`) | yes |
 | 353 | myko-node | A refused change is no source that was set aside | `a_migrated_value_of_a_refused_change_is_left_alone` (`tests/standing_levels.rs`) | yes |
-| 354 | myko-node | A signature in a round promises that round | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
-| 355 | myko-node | A promise is kept, and a lower round is neither promised nor signed after it | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
-| 356 | myko-node | A promise and a signed round hold within one list version | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
-| 357 | myko-node | One change is signed per version in one round | `a_voter_signs_one_change_in_a_round` (node `src/strict/rules.rs`) | yes |
-| 358 | myko-node | A proposer's own vote passes the checks of every voter | `a_proposer_obeys_its_own_promise` (node `src/strict/rules.rs`) | yes |
-| 359 | myko-node | A proposal is for its record, and carries its proposer's vote and a majority of promises | `a_voter_refuses_a_proposal_that_breaks_a_rule` (node `src/strict/rules.rs`) | yes |
-| 360 | myko-node | A version is proposed over the proven one below it, and none is skipped or signed again | `a_version_is_proposed_over_the_finished_one_below_it` (node `src/strict/rules.rs`) | yes |
-| 361 | myko-node | A voter checks that the proposal follows the highest vote shown | `a_proposal_follows_the_highest_vote_shown` (node `src/strict/rules.rs`) | yes |
-| 362 | myko-node | A level is not lowered, and an unsound change is not signed, by a voter, a sole voter or a proposer | `a_change_is_judged_by_itself_and_the_version_below` (node `src/strict/rules.rs`) | yes |
-| 363 | myko-node | A proposer follows the highest vote and the newest version it was shown or kept | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
-| 364 | myko-node | A promise counts by its signature, its motion and its proof, and a majority is needed | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
-| 365 | myko-node | A sole voter follows the highest vote it holds | `a_sole_voter_is_bound_to_the_highest_vote_it_holds` (node `src/strict/rules.rs`) | yes |
-| 366 | myko-node | A version waits since the first vote for it | `a_version_waits_since_its_first_vote` (node `src/strict/rules.rs`) | yes |
-| 367 | myko-node | A vote counts once, from a voter, by its signature, and a majority decides | `a_proposer_counts_votes_for_its_own_proposal` (node `src/strict/rules.rs`) | yes |
-| 368 | myko-node | A held round is used again only after a decision, never for a level | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
-| 369 | myko-node | Promise and vote are in the journal before the message leaves, and are read at open | `a_killed_voter_never_contradicts_what_it_sent` (`tests/strict_kill.rs`) | yes |
-| 370 | myko-node | After a failed commit a voter says nothing and shows nothing new | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again` (`tests/strict.rs`) | yes |
-| 371 | myko-node | Only voters take part, and only the round's proposer asks | `only_voters_take_part` (`tests/strict.rs`) | yes |
-| 372 | myko-node | A voter promises only what it would sign | `a_voter_signs_only_a_level_its_build_reads` (`tests/levels.rs`) | yes |
-| 373 | myko-node | A motion has the shape of the root's level | `a_motion_is_asked_for_in_the_shape_of_the_level` (`tests/strict.rs`) | yes |
-| 374 | myko-node | A finished version from a voter that declines is checked | `a_finished_record_from_a_voter_is_checked` (`tests/strict.rs`) | yes |
-| 375 | myko-node | The next round is above every round promised or heard | `a_proposer_that_was_outranked_asks_above_what_it_heard` (`tests/strict.rs`) | yes |
-| 376 | myko-node | A proposer that finished another's version goes on to its own change | `a_proposer_finishes_a_version_and_goes_on_to_its_own` (`tests/strict.rs`) | yes |
-| 377 | myko-node | A half-decided version is shown until it is finished | `a_half_decided_version_is_seen_and_finished_by_another` (`tests/strict.rs`) | yes |
-| 378 | myko-node | A decided version rules its field over a relaxed change | `a_decided_version_rules_its_field` (`tests/strict.rs`) | yes |
-| 379 | myko-node | A decision counts when its carrier's chain is forked | `a_decision_outlives_the_chain_that_carries_it` (`tests/strict.rs`) | yes |
-| 380 | myko-node | A late copy of an old version is refused | `a_late_copy_of_an_old_version_is_refused` (`tests/strict.rs`) | yes |
-| 381 | myko-entry | A finished record proves itself to the list it names | `a_finished_record_proves_itself_to_one_list` (entry `src/rules.rs`) | yes |
-| 382 | myko-entry | A promise covers its latest vote and its list version | `a_promise_covers_every_field` (entry `src/rules.rs`) | yes |
-| 383 | myko-entry | A damaged note is refused at open | `what_a_voter_keeps_survives_or_is_refused` (entry `src/rules.rs`) | yes |
+| 354 | myko-node | A signer that named a removal has seen it in every later receipt | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) | yes |
+| 355 | myko-node | A receipt that names a head not held counts as having seen the removal | `a_receipt_that_names_a_head_not_held_may_have_seen_the_removal` (`tests/seen.rs`) | yes |
+| 356 | myko-node | What a signer saw on another branch of its chain says nothing of this one | `what_a_signer_saw_on_another_branch_says_nothing_of_this_one` (`tests/seen.rs`) | yes |
+| 357 | myko-node | The removal of a duplicate acceptance ends nothing | `the_removal_of_a_duplicate_acceptance_ends_no_lending` (`tests/seen.rs`) | yes |
+| 358 | myko-node | An acceptance by a voter that saw the removal brings nothing back | `an_acceptance_by_a_voter_that_saw_the_removal_brings_back_nothing` (`tests/seen.rs`) | yes |
+| 359 | myko-node | A receipt of a voter, and of no other signer, ends the wait beside a header, and the header is still named | `a_voters_receipt_ends_the_wait_beside_a_header` (`tests/seen.rs`) | yes |
+| 360 | myko-node | A lent write waits while a header may be its acceptance | `a_write_waits_for_an_acceptance_held_as_a_header` (`tests/seen.rs`) | yes |
+| 361 | myko-node | A write held as expired or forked names the header that may be its receipt. Half the voters cover no fork | `a_write_names_the_receipt_it_may_need` (`tests/seen.rs`) | yes |
+| 362 | myko-node | A write cut past a covered fork names the receipt that may undo it | `a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it` (`tests/seen.rs`) | yes |
+| 363 | myko-node | A write under a grant that names a later list is not judged | `a_write_under_a_grant_names_a_list_this_build_judges` (`tests/seen.rs`) | yes |
+| 364 | myko-node | An entry with a broken link is not kept, and one that waited for the entry it names is judged when that arrives | `an_entry_with_a_broken_link_is_not_kept` (`tests/seen.rs`) | yes |
+| 365 | myko-node | The list of held entries leaves quarantine out | `the_held_list_leaves_quarantine_out` (`tests/seen.rs`) | yes |
+| 366 | myko-node | Content of a kind the build does not read is content the node lacks | `content_of_an_unknown_kind_is_content_the_node_lacks` (`tests/rules.rs`) | yes |
+| 367 | myko-node | A node whose journal failed forgets what it holds, answers nothing and asks the journal nothing more | `a_received_entry_that_is_not_stored_is_not_answered_for` (`tests/journal_failure.rs`) | yes |
+| 368 | myko-node | That holds for a statement that moves a write | `a_statement_that_is_not_stored_lets_nothing_in` (`tests/journal_failure.rs`) | yes |
+| 369 | myko-node | That holds for a receipt | `a_receipt_that_is_not_stored_settles_nothing` (`tests/journal_failure.rs`) | yes |
+| 370 | myko-node | That holds for a removal | `a_removal_that_is_not_stored_cuts_nothing` (`tests/journal_failure.rs`) | yes |
+| 371 | myko-node | That holds for a level decision | `a_level_decision_that_is_not_stored_raises_nothing` (`tests/journal_failure.rs`) | yes |
+| 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
+| 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
+| 374 | myko-node | A signature in a round promises that round | `signing_in_a_round_promises_it` (node `src/strict/rules.rs`) | yes |
+| 375 | myko-node | A promise is kept, and a lower round is neither promised nor signed after it | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
+| 376 | myko-node | A promise and a signed round hold within one list version | `a_promise_holds_within_one_list_version` (node `src/strict/rules.rs`) | yes |
+| 377 | myko-node | One change is signed per version in one round | `a_voter_signs_one_change_in_a_round` (node `src/strict/rules.rs`) | yes |
+| 378 | myko-node | A proposer's own vote passes the checks of every voter | `a_proposer_obeys_its_own_promise` (node `src/strict/rules.rs`) | yes |
+| 379 | myko-node | A proposal is for its record, and carries its proposer's vote and a majority of promises | `a_voter_refuses_a_proposal_that_breaks_a_rule` (node `src/strict/rules.rs`) | yes |
+| 380 | myko-node | A version is proposed over the proven one below it, and none is skipped or signed again | `a_version_is_proposed_over_the_finished_one_below_it` (node `src/strict/rules.rs`) | yes |
+| 381 | myko-node | A voter checks that the proposal follows the highest vote shown | `a_proposal_follows_the_highest_vote_shown` (node `src/strict/rules.rs`) | yes |
+| 382 | myko-node | A level is not lowered, and an unsound change is not signed, by a voter, a sole voter or a proposer | `a_change_is_judged_by_itself_and_the_version_below` (node `src/strict/rules.rs`) | yes |
+| 383 | myko-node | A proposer follows the highest vote and the newest version it was shown or kept | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 384 | myko-node | A promise counts by its signature, its motion and its proof, and a majority is needed | `a_proposer_checks_what_a_promise_shows` (node `src/strict/rules.rs`) | yes |
+| 385 | myko-node | A sole voter follows the highest vote it holds | `a_sole_voter_is_bound_to_the_highest_vote_it_holds` (node `src/strict/rules.rs`) | yes |
+| 386 | myko-node | A version waits since the first vote for it | `a_version_waits_since_its_first_vote` (node `src/strict/rules.rs`) | yes |
+| 387 | myko-node | A vote counts once, from a voter, by its signature, and a majority decides | `a_proposer_counts_votes_for_its_own_proposal` (node `src/strict/rules.rs`) | yes |
+| 388 | myko-node | A held round is used again only after a decision, never for a level | `no_version_is_decided_two_ways_and_every_one_can_be_decided` (`tests/rounds.rs`) | yes |
+| 389 | myko-node | Promise and vote are in the journal before the message leaves, and are read at open | `a_killed_voter_never_contradicts_what_it_sent` (`tests/strict_kill.rs`) | yes |
+| 390 | myko-node | After a failed commit a voter says nothing and shows nothing new | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again` (`tests/strict.rs`) | yes |
+| 391 | myko-node | Only voters take part, and only the round's proposer asks | `only_voters_take_part` (`tests/strict.rs`) | yes |
+| 392 | myko-node | A voter promises only what it would sign | `a_voter_signs_only_a_level_its_build_reads` (`tests/levels.rs`) | yes |
+| 393 | myko-node | A motion has the shape of the root's level | `a_motion_is_asked_for_in_the_shape_of_the_level` (`tests/strict.rs`) | yes |
+| 394 | myko-node | A finished version from a voter that declines is checked | `a_finished_record_from_a_voter_is_checked` (`tests/strict.rs`) | yes |
+| 395 | myko-node | The next round is above every round promised or heard | `a_proposer_that_was_outranked_asks_above_what_it_heard` (`tests/strict.rs`) | yes |
+| 396 | myko-node | A proposer that finished another's version goes on to its own change | `a_proposer_finishes_a_version_and_goes_on_to_its_own` (`tests/strict.rs`) | yes |
+| 397 | myko-node | A half-decided version is shown until it is finished | `a_half_decided_version_is_seen_and_finished_by_another` (`tests/strict.rs`) | yes |
+| 398 | myko-node | A decided version rules its field over a relaxed change | `a_decided_version_rules_its_field` (`tests/strict.rs`) | yes |
+| 399 | myko-node | A decision counts when its carrier's chain is forked | `a_decision_outlives_the_chain_that_carries_it` (`tests/strict.rs`) | yes |
+| 400 | myko-node | A late copy of an old version is refused | `a_late_copy_of_an_old_version_is_refused` (`tests/strict.rs`) | yes |
+| 401 | myko-entry | A finished record proves itself to the list it names | `a_finished_record_proves_itself_to_one_list` (entry `src/rules.rs`) | yes |
+| 402 | myko-entry | A promise covers its latest vote and its list version | `a_promise_covers_every_field` (entry `src/rules.rs`) | yes |
+| 403 | myko-entry | A damaged note is refused at open | `what_a_voter_keeps_survives_or_is_refused` (entry `src/rules.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -902,13 +930,15 @@ Rows 331 to 335 came when Statements and Levels were joined. Six breaks were mad
 
 Rows 336 to 353, and the reworded rows among 61 to 330, came when structure and permission were separated. 71 rules were then broken alone against that code, with the random histories switched off. 70 made a rule test fail (measured). The one left is the check that a node writes nothing more in its own forked chain. It is a second guard, since the entry would be held and a node keeps no own write that is held (measured, no test and none of 400 histories tells them apart).
 
+Rows 354 to 373 came from a second review, from the lead's answer to it and from a journal that failed. 38 breaks were made one at a time, and each made its named test fail (measured). `tests/journal_failure.rs` fails each step in three ways: the commit is lost, the commit is stored and still returns an error, or the read of a record to move fails.
+
 After that change histories 0 to 119,999 ended with no disagreement (measured). 82,337 held a fork, and they made 20,670,144 deliveries, 827,315 restarts and 551,139 restarts on a stale disk. A fourth node is never given the content of some entries, and a fifth joins last and is given each entry once. No answer of the fourth contradicted a full holder.
 
 `tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
-Rows 354 to 383 hold the decisions by rounds. 74 changes were made alone in a scratch copy, and each made a test fail (measured). The row names the test for most of its changes. Six changes passed at first, and a test was added for each. A few changes fail only a test beside the one their row names, such as the random histories.
+Rows 374 to 403 hold the decisions by rounds. 74 changes were made alone in a scratch copy, and each made a test fail (measured). The row names the test for most of its changes. Six changes passed at first, and a test was added for each. A few changes fail only a test beside the one their row names, such as the random histories.
 
 `tests/rounds.rs` holds a row and compares more. Voters exchange messages in any order. Messages are lost, repeated and late, nodes restart, disks fail with all or none of a commit stored, chains fork, and in some histories one voter lies. After every message the node is compared with a plain account in `src/plain_rounds.rs`. Histories 1,000,000 to 1,059,999 ended with no disagreement (measured). They made 3,988,074 deliveries, 300,685 restarts and 49,099 failed commits. 69,201 versions were half decided at the end, and trying again decided all of them, in at most 8 tries. In 218 histories a voter that signed two changes in one round split a version. There the two signatures are the evidence, and the test asks for them.
 
