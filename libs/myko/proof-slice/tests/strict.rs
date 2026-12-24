@@ -417,6 +417,47 @@ fn only_voters_take_part() -> Outcome {
     Ok(())
 }
 
+/// A motion is asked for in the shape of the root's level. When the level
+/// rises before it is decided, it is carried in the shape it was voted in.
+#[test]
+fn a_motion_is_asked_for_in_the_shape_of_the_level() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let project = w.project;
+    let mut later = Motion::from(&holds("a")?);
+    later.ty.major = 2;
+    let early = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, later.clone(), RecordVersion(1));
+    assert!(matches!(early, Err(WriteError::Level(_))), "{early:?}");
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, Motion::from(&holds("a")?), RecordVersion(1))?;
+    let raise = w.mesh.raise(b, project, &[(&note().package, 2)])?;
+    for who in [a, c] {
+        w.mesh.deliver(who, &raise)?;
+    }
+    assert!(matches!(
+        carried(&mut w, a, &[a, b, c], step)?,
+        Some(Learned::Decided { .. })
+    ));
+    assert_eq!(
+        shown(&w, a)?,
+        Shown::Older {
+            value: b"a".to_vec(),
+            major: 1
+        }
+    );
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, later, RecordVersion(2))?;
+    carried(&mut w, a, &[a, b, c], step)?;
+    assert_eq!(shown(&w, a)?, value("a"));
+    Ok(())
+}
+
 /// Counts signatures.
 struct Pen {
     key: Keypair,

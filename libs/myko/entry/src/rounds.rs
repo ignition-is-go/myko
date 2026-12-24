@@ -502,8 +502,9 @@ pub struct Memory {
     /// The highest round it promised or voted in, under this version of the
     /// node list. A promise binds under no other.
     pub promised: Option<(ListVersion, Round)>,
-    /// Its latest vote, which is the one of the highest round, with its motion, and when the node first voted for
-    /// that version, by its own clock. The time is for an operator.
+    /// Its latest vote, which is the one of the highest round, with its
+    /// motion, and when the node first voted for that version, by its own
+    /// clock. The time is for an operator.
     pub latest: Option<(LatestVote, Motion, WallTime)>,
     /// The newest version it learned from a message to be finished. The node
     /// may hold a newer one as an entry.

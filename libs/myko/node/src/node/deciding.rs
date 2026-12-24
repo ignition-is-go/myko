@@ -132,13 +132,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// Returns an error if this node is not a voter of the root's owner, if
-    /// it would not vote for the motion itself, or if the journal fails.
+    /// it would not vote for the motion itself, if the motion is not in the
+    /// shape of the root's level, or if the journal fails.
     pub fn decide(
         &mut self,
         root: Root,
         motion: Motion,
         version: RecordVersion,
     ) -> Result<Step, WriteError> {
+        self.at_level(&root, &motion.ty)?;
         self.willing(&root, &motion)?;
         self.attempt(motion.record(root), Some((version, motion)))
     }
