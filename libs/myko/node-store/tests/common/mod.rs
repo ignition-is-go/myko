@@ -455,6 +455,8 @@ pub mod held {
         pub reads: u64,
         /// Records the disk took in.
         committed: usize,
+        /// Records of the largest commit.
+        largest: usize,
         records: MemoryJournal,
     }
 
@@ -515,6 +517,11 @@ pub mod held {
 
         pub fn committed(&self) -> usize {
             self.lock().committed
+        }
+
+        /// Records of the largest commit.
+        pub fn largest(&self) -> usize {
+            self.lock().largest
         }
 
         /// Commits that failed.
@@ -600,6 +607,7 @@ pub mod held {
             let count = batch.len();
             disk.records.commit(batch)?;
             disk.committed += count;
+            disk.largest = disk.largest.max(count);
             let fails = std::mem::take(&mut disk.lands_and_fails);
             if fails {
                 disk.latched = true;

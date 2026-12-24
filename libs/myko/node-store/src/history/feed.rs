@@ -46,7 +46,7 @@ impl Feed {
         reading: &mut Reading<'_>,
         number: u64,
     ) -> Result<Option<HistoryFeedRow>, String> {
-        let record = self.history.chain.at(number)?;
+        let record = self.history.record(number)?;
         let Some(change) = change_of(&record) else {
             return Ok(None);
         };
@@ -89,8 +89,9 @@ impl HistorySubscription for Feed {
         }
         let deadline = std::time::Instant::now().checked_add(timeout);
         loop {
-            let covered = {
-                let mut reading = self.history.read()?;
+            let history = Arc::clone(&self.history);
+            let (covered, rows) = history.checked(|| {
+                let mut reading = history.read()?;
                 let covered = reading.view.covered()?;
                 let until = covered.min(self.at.saturating_add(PAGE));
                 let mut rows = Vec::new();
@@ -99,12 +100,12 @@ impl HistorySubscription for Feed {
                     reading.forget();
                 }
                 self.at = self.at.max(until);
-                if !rows.is_empty() {
-                    self.announced = false;
-                    return Ok(HistoryUpdate::Rows(rows));
-                }
-                covered
-            };
+                Ok((covered, rows))
+            })?;
+            if !rows.is_empty() {
+                self.announced = false;
+                return Ok(HistoryUpdate::Rows(rows));
+            }
             if self.at < covered {
                 continue;
             }

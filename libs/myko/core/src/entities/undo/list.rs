@@ -23,11 +23,31 @@ pub struct UndoLogSnapshot {
     pub error: Option<String>,
 }
 
+/// What the lists take as one transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UndoListKey {
+    pub transaction_id: Arc<str>,
+    /// The user, when the store tells two users with one transaction id apart.
+    pub user: Option<Arc<str>>,
+    /// The change came after its transaction was at its end, so it is no part
+    /// of it, and is listed nowhere.
+    pub again: bool,
+}
+impl From<Arc<str>> for UndoListKey {
+    fn from(transaction_id: Arc<str>) -> Self {
+        Self {
+            transaction_id,
+            user: None,
+            again: false,
+        }
+    }
+}
+
 /// Committed metadata with optional bounded, transient display snapshots.
 #[derive(Clone, Debug)]
 pub struct UndoListChange {
     pub row_id: i64,
-    pub transaction_id: Arc<str>,
+    pub transaction: UndoListKey,
     pub key: HistoryEntityKey,
     pub user_id: Option<Arc<str>>,
     pub command: Arc<str>,
@@ -63,7 +83,7 @@ impl UndoListChange {
         Self {
             preview: None,
             row_id,
-            transaction_id: tx.clone(),
+            transaction: tx.clone().into(),
             key: HistoryEntityKey::new(
                 record.event.item_type.clone(),
                 record
@@ -93,6 +113,7 @@ impl UndoListChange {
 
 /// Metadata and display diffs hydrated for an actor; never cached undo plans.
 pub struct UndoListSeed {
+    pub transaction: UndoListKey,
     pub entry: UndoLogEntry,
     pub keys: HashMap<HistoryEntityKey, i64>,
     pub mixed: bool,
@@ -108,6 +129,7 @@ impl UndoListSeed {
         accumulator.truncated |= truncated;
         let cached = accumulator.finish(first);
         Some(Self {
+            transaction: cached.transaction,
             entry: cached.entry,
             keys: cached.keys,
             mixed: cached.mixed,
@@ -116,10 +138,11 @@ impl UndoListSeed {
     }
 }
 struct Cached {
+    transaction: UndoListKey,
     entry: UndoLogEntry,
     keys: HashMap<HistoryEntityKey, i64>,
     mixed: bool,
-    blockers: HashMap<Arc<str>, UndoListChange>,
+    blockers: HashMap<UndoListKey, UndoListChange>,
 }
 struct User {
     stream: Box<dyn Fn() -> Option<Cell<Arc<UndoLogSnapshot>, CellMutable>> + Send + Sync>,
@@ -139,7 +162,7 @@ struct Accumulator {
     undo: bool,
     valid: bool,
     truncated: bool,
-    receipts: HashSet<Arc<str>>,
+    receipts: HashSet<UndoListKey>,
     label: Option<String>,
     previews: super::UndoPreviewAccumulator,
 }
@@ -181,7 +204,11 @@ impl Accumulator {
         if let Some(original) = &change.receipt
             && self.receipts.len() < UNDO_LIST_KEYS_PER_TRANSACTION
         {
-            self.receipts.insert(original.clone());
+            self.receipts.insert(UndoListKey {
+                transaction_id: original.clone(),
+                user: change.transaction.user.clone(),
+                again: false,
+            });
         }
     }
     fn finish(self, first_id: i64) -> Cached {
@@ -196,8 +223,9 @@ impl Accumulator {
             .map(|key| crate::graph::EntityRef::new(key.item_type.clone(), key.item_id.clone()))
             .collect();
         Cached {
+            transaction: self.first.transaction.clone(),
             entry: UndoLogEntry {
-                transaction_id: self.first.transaction_id,
+                transaction_id: self.first.transaction.transaction_id,
                 first_id,
                 command: self.first.command,
                 context: self.label,
@@ -233,7 +261,7 @@ impl UndoListPublication {
 #[derive(Default)]
 pub struct UndoListEngine {
     users: HashMap<Arc<str>, User>,
-    pending: HashMap<Arc<str>, Accumulator>,
+    pending: HashMap<UndoListKey, Accumulator>,
 }
 impl UndoListEngine {
     /// Returns a shared actor stream and whether it needs initial hydration.
@@ -278,13 +306,14 @@ impl UndoListEngine {
                 (
                     seed.entry.first_id,
                     Cached {
+                        transaction: seed.transaction,
                         entry: seed.entry,
                         keys: seed.keys,
                         mixed: seed.mixed,
                         blockers: seed
                             .blockers
                             .into_iter()
-                            .map(|change| (change.transaction_id.clone(), change))
+                            .map(|change| (change.transaction.clone(), change))
                             .take(BLOCKERS)
                             .collect(),
                     },
@@ -294,6 +323,15 @@ impl UndoListEngine {
         user.more = more;
         Self::index(user);
         Self::publication(user, actor).into_iter().collect()
+    }
+    /// The users whose list somebody watches.
+    #[must_use]
+    pub fn watched(&self) -> Vec<Arc<str>> {
+        self.users
+            .iter()
+            .filter(|(_, user)| (user.stream)().is_some())
+            .map(|(actor, _)| actor.clone())
+            .collect()
     }
     #[must_use]
     pub fn fail(&mut self, actor: &str, error: String) -> Vec<UndoListPublication> {
@@ -322,8 +360,8 @@ impl UndoListEngine {
         self.users.retain(|_, user| (user.stream)().is_some());
         let mut dirty = HashSet::new();
         for change in changes {
-            if change.user_id.is_some() {
-                if !self.pending.contains_key(&change.transaction_id)
+            if change.user_id.is_some() && !change.transaction.again {
+                if !self.pending.contains_key(&change.transaction)
                     && self.pending.len() >= PENDING
                     && let Some(oldest) = self
                         .pending
@@ -334,7 +372,7 @@ impl UndoListEngine {
                     self.pending.remove(&oldest);
                 }
                 self.pending
-                    .entry(change.transaction_id.clone())
+                    .entry(change.transaction.clone())
                     .or_insert_with(|| Accumulator::new(change))
                     .add(change);
             }
@@ -347,7 +385,7 @@ impl UndoListEngine {
                         let Some(row) = user.rows.get_mut(first) else {
                             continue;
                         };
-                        if row.entry.transaction_id == change.transaction_id {
+                        if row.transaction == change.transaction {
                             continue;
                         }
                         if row
@@ -355,11 +393,11 @@ impl UndoListEngine {
                             .get(&change.key)
                             .is_some_and(|last| change.row_id > *last)
                         {
-                            if row.blockers.contains_key(&change.transaction_id)
+                            if row.blockers.contains_key(&change.transaction)
                                 || row.blockers.len() < BLOCKERS
                             {
                                 row.blockers
-                                    .insert(change.transaction_id.clone(), change.clone());
+                                    .insert(change.transaction.clone(), change.clone());
                             } else {
                                 row.entry.details_truncated = true;
                             }
@@ -383,11 +421,11 @@ impl UndoListEngine {
     pub fn complete(
         &mut self,
         sequence: u64,
-        tx: &str,
+        transaction: &UndoListKey,
         actor: &str,
         first: i64,
     ) -> (Vec<UndoListPublication>, Vec<Arc<str>>) {
-        let Some(pending) = self.pending.remove(tx) else {
+        let Some(pending) = self.pending.remove(transaction) else {
             return (
                 Vec::new(),
                 self.users
@@ -419,11 +457,11 @@ impl UndoListEngine {
             }
             let before = user.rows.len();
             user.rows
-                .retain(|_, row| !originals.contains(&row.entry.transaction_id));
+                .retain(|_, row| !originals.contains(&row.transaction));
             for row in user.rows.values_mut() {
                 let n = row.blockers.len();
                 row.blockers.retain(|blocker, _| {
-                    (originals.is_empty() || blocker.as_ref() != tx) && !originals.contains(blocker)
+                    (originals.is_empty() || blocker != transaction) && !originals.contains(blocker)
                 });
                 if row.blockers.len() != n {
                     dirty.insert(user_id.clone());
@@ -440,8 +478,7 @@ impl UndoListEngine {
             && let Some(user) = self.users.get_mut(actor)
             && sequence > user.cutoff
         {
-            user.rows
-                .retain(|_, old| old.entry.transaction_id.as_ref() != tx);
+            user.rows.retain(|_, old| old.transaction != *transaction);
             user.rows.insert(first, row);
             Self::index(user);
             dirty.insert(Arc::from(actor));
@@ -484,12 +521,12 @@ impl UndoListEngine {
         }
         let cell = (user.stream)()?;
         let mut selected = HashSet::new();
-        let mut blockers: HashMap<Arc<str>, UndoListChange> = HashMap::new();
+        let mut blockers: HashMap<UndoListKey, UndoListChange> = HashMap::new();
         let mut mixed = false;
         let mut entries = Vec::new();
         for row in user.rows.values().rev() {
-            selected.insert(row.entry.transaction_id.clone());
-            blockers.remove(&row.entry.transaction_id);
+            selected.insert(row.transaction.clone());
+            blockers.remove(&row.transaction);
             for (tx, change) in &row.blockers {
                 if !selected.contains(tx) {
                     blockers.insert(tx.clone(), change.clone());
@@ -508,7 +545,7 @@ impl UndoListEngine {
                 .values()
                 .take(BLOCKERS)
                 .map(|change| UndoConflict {
-                    transaction_id: change.transaction_id.clone(),
+                    transaction_id: change.transaction.transaction_id.clone(),
                     user_id: change.user_id.clone(),
                     is_other_user: change.user_id.as_deref().is_some_and(|id| id != actor),
                     entity_type: change.key.item_type.clone(),
@@ -548,7 +585,7 @@ mod tests {
     fn change(id: i64, tx: &str, actor: &str, key: &str) -> UndoListChange {
         UndoListChange {
             row_id: id,
-            transaction_id: tx.into(),
+            transaction: UndoListKey::from(Arc::<str>::from(tx)),
             key: HistoryEntityKey::new("UndoListTest", key),
             user_id: Some(actor.into()),
             command: "Edit".into(),
@@ -572,7 +609,7 @@ mod tests {
         ));
         let (updates, _) = engine.complete(
             u64::try_from(change.row_id).unwrap(),
-            &change.transaction_id,
+            &change.transaction,
             change.user_id.as_deref().unwrap(),
             change.row_id,
         );
@@ -668,7 +705,7 @@ mod tests {
             .map(|id| change(id, "large", "alice", &id.to_string()))
             .collect();
         publish(engine.records(303, &changes));
-        let (updates, _) = engine.complete(304, "large", "alice", 2);
+        let (updates, _) = engine.complete(304, &Arc::<str>::from("large").into(), "alice", 2);
         publish(updates);
         let value = alice.get();
         let entry = &value.page.as_ref().unwrap().entries[0];
@@ -682,7 +719,7 @@ mod tests {
         let row = change(1, "old", "alice", "a");
         publish(engine.records(1, std::slice::from_ref(&row)));
         publish(engine.hydrate("alice", 2, vec![], false));
-        let (updates, _) = engine.complete(2, "old", "alice", 1);
+        let (updates, _) = engine.complete(2, &Arc::<str>::from("old").into(), "alice", 1);
         assert!(updates.is_empty());
         assert!(
             engine
@@ -694,7 +731,7 @@ mod tests {
         let row = change(4, "spanning", "alice", "a");
         publish(engine.records(4, &[row]));
         publish(engine.hydrate("alice", 4, vec![], false));
-        let (updates, _) = engine.complete(5, "spanning", "alice", 4);
+        let (updates, _) = engine.complete(5, &Arc::<str>::from("spanning").into(), "alice", 4);
         publish(updates);
         assert_eq!(alice.get().page.as_ref().unwrap().entries.len(), 1);
     }

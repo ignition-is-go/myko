@@ -19,8 +19,8 @@ use myko::{
     identity::UserId,
     item::{item_origin, item_origin_conflicts, registered_entity_types},
     server::{
-        DurableStore, EventRecord, HistoryReplayProvider, LogLoad, NotLoaded, PersistError,
-        PersistHealth, Persister,
+        DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider, LogLoad, NotLoaded,
+        PersistError, PersistHealth, Persister,
     },
     wire::{MEvent, MEventType},
 };
@@ -155,6 +155,8 @@ enum Request {
     Work(Work),
     /// Answered once everything sent before it is durable.
     Barrier(flume::Sender<Answer>),
+    /// A reader could not read the journal, so the node's thread tries it too.
+    Check,
     Stop(flume::Sender<Answer>),
 }
 
@@ -163,6 +165,16 @@ enum Work {
     Write(Box<Write>),
     /// A user's transaction is at its end.
     Finish(Finish),
+    /// Writes that reach the disk in one commit, or not at all.
+    Whole(Box<Whole>),
+}
+
+struct Whole {
+    writes: Vec<Write>,
+    /// The transaction that the writes are all of. Its end is in the commit.
+    finish: Option<Finish>,
+    /// Answered once the commit is on the disk, or when it is not to be.
+    reply: Option<flume::Sender<Answer>>,
 }
 
 struct Write {
@@ -229,6 +241,10 @@ pub struct Status {
 /// after a command was answered Ok, and a process killed in between loses the
 /// write. An application that needs certainty calls [`Self::flush`] and
 /// answers after it.
+///
+/// An undo is answered after its commit. The rows it puts back, its receipt
+/// and the end of its transaction are one commit, so a crash leaves all of it
+/// or none.
 ///
 /// # When the disk fails
 ///
@@ -335,7 +351,8 @@ struct GateState {
     /// Some of the writes that wait, oldest first: which one of all it is, and
     /// when it was handed over. They tell how long writes wait.
     marks: VecDeque<(u64, Instant)>,
-    /// When writes last reached the disk.
+    /// When writes last reached the disk, or when the node's thread last worked
+    /// on a group that is one commit. Neither is a disk that hangs.
     stored_at: Instant,
     /// What is on the disk.
     stored: Stored,
@@ -700,15 +717,17 @@ impl NodeStore {
             folder = %folder.path().display(),
             "node store open"
         );
+        let persister = Arc::new(NodePersister {
+            requests,
+            history: report.history.identity(),
+            health,
+            options,
+            gate,
+            held: report.held,
+        });
+        persister.check_what_is_unreadable(&report.history);
         Ok(Self {
-            persister: Arc::new(NodePersister {
-                requests,
-                history: report.history.identity(),
-                health,
-                options,
-                gate,
-                held: report.held,
-            }),
+            persister,
             node,
             owner: report.owner,
             chain: report.chain,
@@ -1137,6 +1156,87 @@ impl NodePersister {
         }
     }
 
+    /// Has the node's thread try the journal when `history` cannot read it.
+    fn check_what_is_unreadable(self: &Arc<Self>, history: &History) {
+        let persister = Arc::downgrade(self);
+        history.when_unreadable(move || {
+            if let Some(persister) = persister.upgrade()
+                && let Ok(state) = persister.gate.enter()
+            {
+                drop(persister.hand_over(&state, Request::Check));
+            }
+        });
+    }
+
+    /// What the node's thread answers, once it does.
+    fn answer(&self, answer: &flume::Receiver<Answer>) -> Answer {
+        match self.wait(answer, None) {
+            Ok(answer) => answer,
+            Err(Unanswered::Late(why)) => Err(why),
+            Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
+        }
+    }
+
+    /// Refuses a write that no entry can say.
+    fn can_be_stored(&self, record: &EventRecord) -> Result<(), PersistError> {
+        let event = &record.event;
+        let Some(origin) = item_origin(&event.item_type) else {
+            return Err(self.refuse(
+                event,
+                "the type does not say which package defines it, so its entries cannot name it. \
+                 Define it with #[myko_item]."
+                    .to_owned(),
+            ));
+        };
+        if let Some(why) = self.held.get(origin.package) {
+            return Err(self.refuse(event, why.clone()));
+        }
+        if event.item.get("id").and_then(Value::as_str).is_none() {
+            return Err(self.refuse(event, "the row has no text id".to_owned()));
+        }
+        history::origin_of(record)
+            .map(drop)
+            .map_err(|why| self.refuse(event, why))
+    }
+
+    /// The gate, once there is room for one more write.
+    fn room(&self, event: &MEvent) -> Result<MutexGuard<'_, GateState>, PersistError> {
+        let mut state = match self.gate.enter() {
+            Ok(state) => state,
+            Err(closed) => return Err(self.refuse(event, closed)),
+        };
+        loop {
+            if let Some(why) = state.closed {
+                drop(state);
+                return Err(self.refuse(event, why.to_owned()));
+            }
+            let Some(max) = self
+                .options
+                .max_pending
+                .filter(|max| state.pending >= max.get())
+            else {
+                return Ok(state);
+            };
+            let failure = state.failure.clone().or_else(|| self.health.stalled());
+            if let Some(failure) = failure {
+                let message = format!(
+                    "{} writes wait for a disk that does not take them, and {MAX_PENDING_ENV} \
+                     allows no more than {max}. The store keeps trying: {failure}",
+                    state.pending
+                );
+                drop(state);
+                return Err(self.refuse(event, message));
+            }
+            // Woken at times to see whether the disk hangs.
+            let wake = self.options.stall_limit.unwrap_or(STALL_LIMIT_DEFAULT);
+            (state, _) = self
+                .gate
+                .moved
+                .wait_timeout(state, wake)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn refuse(&self, event: &MEvent, message: String) -> PersistError {
         self.health.record_dropped(message.clone());
         PersistError {
@@ -1171,11 +1271,8 @@ impl Persister for NodePersister {
     }
 
     fn complete_transaction(&self, tx: &str, user: &UserId) -> Result<(), String> {
-        let finish = Finish {
-            transaction: tx.into(),
-            user: Arc::from(user.as_ref()),
-        };
-        self.hand_over(&*self.gate.enter()?, Request::Work(Work::Finish(finish)))
+        let work = Work::Finish(finish_of(tx, user));
+        self.hand_over(&*self.gate.enter()?, Request::Work(work))
     }
 
     fn persist_record_with_preview(
@@ -1183,57 +1280,9 @@ impl Persister for NodePersister {
         record: EventRecord,
         preview: Option<Arc<UndoPreviewInput>>,
     ) -> Result<(), PersistError> {
-        let event = &record.event;
-        let Some(origin) = item_origin(&event.item_type) else {
-            return Err(self.refuse(
-                event,
-                "the type does not say which package defines it, so its entries cannot name it. \
-                 Define it with #[myko_item]."
-                    .to_owned(),
-            ));
-        };
-        if let Some(why) = self.held.get(origin.package) {
-            return Err(self.refuse(event, why.clone()));
-        }
-        if event.item.get("id").and_then(Value::as_str).is_none() {
-            return Err(self.refuse(event, "the row has no text id".to_owned()));
-        }
-        if let Err(why) = history::origin_of(&record) {
-            return Err(self.refuse(event, why));
-        }
-        let mut state = match self.gate.enter() {
-            Ok(state) => state,
-            Err(closed) => return Err(self.refuse(event, closed)),
-        };
-        loop {
-            if let Some(why) = state.closed {
-                drop(state);
-                return Err(self.refuse(event, why.to_owned()));
-            }
-            match self.options.max_pending {
-                Some(max) if state.pending >= max.get() => {
-                    let failure = state.failure.clone().or_else(|| self.health.stalled());
-                    if let Some(failure) = failure {
-                        let message = format!(
-                            "{} writes wait for a disk that does not take them, and {MAX_PENDING_ENV} allows \
-                             no more. The store keeps trying: {failure}",
-                            state.pending
-                        );
-                        drop(state);
-                        return Err(self.refuse(event, message));
-                    }
-                    // Woken at times to see whether the disk hangs.
-                    let wake = self.options.stall_limit.unwrap_or(STALL_LIMIT_DEFAULT);
-                    (state, _) = self
-                        .gate
-                        .moved
-                        .wait_timeout(state, wake)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-                _ => break,
-            }
-        }
-        let entity_type = Arc::clone(&event.item_type);
+        self.can_be_stored(&record)?;
+        let mut state = self.room(&record.event)?;
+        let entity_type = Arc::clone(&record.event.item_type);
         self.health.record_enqueue();
         let work = Work::Write(Box::new(Write { record, preview }));
         if let Err(message) = self.hand_over(&state, Request::Work(work)) {
@@ -1249,14 +1298,46 @@ impl Persister for NodePersister {
         Ok(())
     }
 
+    fn persist_whole(
+        &self,
+        writes: Vec<GroupedWrite>,
+        finished: Option<(&str, &UserId)>,
+    ) -> Result<(), String> {
+        let Some(first) = writes.first() else {
+            return self.flush();
+        };
+        for write in &writes {
+            self.can_be_stored(&write.record)
+                .map_err(|error| error.to_string())?;
+        }
+        // The group is let in whole once there is room, or one that is larger
+        // than the limit would wait for ever.
+        let mut state = self
+            .room(&first.record.event)
+            .map_err(|error| error.to_string())?;
+        let count = writes.len();
+        let (reply, answer) = flume::bounded(1);
+        let work = Work::Whole(Box::new(Whole {
+            writes: writes
+                .into_iter()
+                .map(|GroupedWrite { record, preview }| Write { record, preview })
+                .collect(),
+            finish: finished.map(|(tx, user)| finish_of(tx, user)),
+            reply: Some(reply),
+        }));
+        self.hand_over(&state, Request::Work(work))?;
+        for _ in 0..count {
+            self.health.record_enqueue();
+            self.gate.accepted(&mut state);
+        }
+        drop(state);
+        self.answer(&answer)
+    }
+
     fn flush(&self) -> Result<(), String> {
         let (reply, answer) = flume::bounded(1);
         self.hand_over(&*self.gate.enter()?, Request::Barrier(reply))?;
-        match self.wait(&answer, None) {
-            Ok(answer) => answer,
-            Err(Unanswered::Late(why)) => Err(why),
-            Err(Unanswered::Stopped) => Err(STOPPED.to_owned()),
-        }
+        self.answer(&answer)
     }
 
     fn closed(&self) -> bool {
@@ -1265,6 +1346,13 @@ impl Persister for NodePersister {
 
     fn health(&self) -> Arc<PersistHealth> {
         Arc::clone(&self.health)
+    }
+}
+
+fn finish_of(tx: &str, user: &UserId) -> Finish {
+    Finish {
+        transaction: tx.into(),
+        user: Arc::from(user.as_ref()),
     }
 }
 
@@ -1410,8 +1498,15 @@ struct Worker<J> {
     /// Transactions at their end that no entry says yet. One entry says it of
     /// all of them, before the commit.
     finishing: Vec<Finish>,
-    /// The transactions of the entries that wait.
-    transactions: HashSet<Arc<str>>,
+    /// The transactions of the entries that wait, each with its user.
+    transactions: HashSet<(Arc<str>, Arc<str>)>,
+    /// Who wrote each row last, of the entries that wait.
+    writers: HashMap<RowName, Option<Arc<str>>>,
+    /// Those who wait for a group that is built and not on the disk yet.
+    asking: Vec<flume::Sender<Answer>>,
+    /// The node holds entries that were taken back, so another is opened
+    /// before anything is written.
+    stale: bool,
     /// What the entries that wait mean for the undo lists.
     made: Vec<Made>,
     /// The time in the entry the node wrote last.
@@ -1454,6 +1549,19 @@ const GROUP_BYTES: usize = 8 << 20;
 /// to sign a full group, and a disk that works must not look like one that
 /// hangs.
 const GROUP_TIME: Duration = Duration::from_millis(200);
+
+/// A row's type and its id.
+type RowName = (Arc<str>, Arc<str>);
+
+/// How far the worker was before it began a group.
+struct Before {
+    waiting: usize,
+    head: Option<ChainHead>,
+    entries: u64,
+    bytes: usize,
+    settled: usize,
+    made: usize,
+}
 
 /// A collision that a local write replaced.
 struct Settled {
@@ -1560,6 +1668,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 held: VecDeque::new(),
                 finishing: Vec::new(),
                 transactions: HashSet::new(),
+                writers: HashMap::new(),
+                asking: Vec::new(),
+                stale: false,
                 made: Vec::new(),
                 clock,
                 source,
@@ -1608,8 +1719,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 
     /// Writes the entry for one event. An event that changes nothing makes
-    /// one only when a command made it: somebody then took the row as it is,
-    /// and an undo of an earlier change must not pass over that.
+    /// one only when somebody else than the row's last writer made it: that
+    /// one then relies on the row as it is, and an undo of an earlier change
+    /// must not pass over it.
     fn write(&mut self, write: &Write) -> Result<(), Fault> {
         let event = &write.record.event;
         let ty = self.name(&event.item_type)?;
@@ -1619,13 +1731,13 @@ impl<J: Journal + Send + 'static> Worker<J> {
             .ok_or_else(|| format!("a row of {ty} has no text id"))?
             .into();
         let origin = history::origin_of(&write.record)?;
+        let user = origin.as_ref().and_then(history::user_of).cloned();
         let root = self.root_of(&ty, &id);
         let subject = Subject::Entity(Arc::clone(&id));
         if let Some(origin) = &origin
-            && self
-                .finishing
-                .iter()
-                .any(|finish| finish.transaction == origin.transaction)
+            && self.finishing.iter().any(|finish| {
+                finish.transaction == origin.transaction && user.as_ref() == Some(&finish.user)
+            })
         {
             // A statement covers what is before it, and this comes after.
             self.finish()?;
@@ -1644,7 +1756,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
         };
         let edit = match edit {
             Some(edit) => edit,
-            None if write.record.provenance.is_none() => return Ok(()),
+            None if self.wrote_last(&ty.name, &id, user.as_ref()) => return Ok(()),
             None if event.change_type == MEventType::DEL => Edit::Remove(Seen::default()),
             None => same_id(&id)?,
         };
@@ -1674,15 +1786,30 @@ impl<J: Journal + Send + 'static> Worker<J> {
                     by,
                 });
             }
-            if let Some(origin) = origin {
-                self.transactions.insert(origin.transaction);
+            if let (Some(origin), Some(user)) = (&origin, &user) {
+                self.transactions
+                    .insert((Arc::clone(&origin.transaction), Arc::clone(user)));
             }
+            self.writers
+                .insert((Arc::clone(&ty.name), id.clone()), user);
             self.made.push(self.listed(write, by.number.get()));
         }
         written.map(drop).map_err(|error| match error {
             WriteError::Journal(error) => error.into(),
             error => Fault::Refused(format!("{ty} {id}: {error}")),
         })
+    }
+
+    /// Whether `user` made the last change of the row, or nobody made one. No
+    /// user is a writer of its own. When the history cannot say, it is not so,
+    /// and an entry more does no harm.
+    fn wrote_last(&self, ty: &Arc<str>, id: &Arc<str>, user: Option<&Arc<str>>) -> bool {
+        if let Some(last) = self.writers.get(&(Arc::clone(ty), Arc::clone(id))) {
+            return last.as_ref() == user;
+        }
+        self.history
+            .last_writer(ty, id)
+            .is_ok_and(|last| last.is_none_or(|last| last == user.map_or("", |user| user)))
     }
 
     /// The change in entry `number` as the undo lists take it, with the time
@@ -1724,9 +1851,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
         let root = Root::Principal(self.owner);
         let finishing = self.finishing.clone();
         let (made, written) = self.append(|node| node.finish(root, finishing));
-        if made.is_some() {
-            self.made
-                .push(Made::Finished(std::mem::take(&mut self.finishing)));
+        if let Some(made) = made {
+            self.made.push(Made::Finished(
+                made.number.get(),
+                std::mem::take(&mut self.finishing),
+            ));
         }
         written.map(drop).map_err(|error| match error {
             WriteError::Journal(error) => Fault::Journal(error.to_string()),
@@ -1739,18 +1868,91 @@ impl<J: Journal + Send + 'static> Worker<J> {
     }
 
     /// Notes that a transaction is at its end. One with no entry has nothing
-    /// that could be undone, so nothing is said of it.
+    /// that could be undone, and one that is at its end stays there, so
+    /// nothing is said of either.
     fn end(&mut self, finish: Finish) {
-        let known = self.transactions.contains(&finish.transaction)
-            || self
-                .history
-                .has_transaction(&finish.transaction)
-                .unwrap_or(true);
-        if known {
-            self.finishing
-                .retain(|held| held.transaction != finish.transaction);
+        let Finish { transaction, user } = &finish;
+        let known = self
+            .transactions
+            .contains(&(Arc::clone(transaction), Arc::clone(user)))
+            || self.history.is_running(transaction, user).unwrap_or(true);
+        if known && !self.finishing.contains(&finish) {
             self.finishing.push(finish);
         }
+    }
+
+    /// Writes the entries of a group, and the end of its transaction. When one
+    /// of them cannot be written, none is left waiting.
+    fn write_whole(&mut self, whole: &Whole) -> Result<(), Fault> {
+        // What ended before the group is no part of it.
+        match self.finish() {
+            Err(Fault::Refused(error)) => self.refuse(error),
+            finished => finished?,
+        }
+        let before = Before {
+            waiting: self.node.journal().waiting(),
+            head: self.head,
+            entries: self.entries,
+            bytes: self.bytes,
+            settled: self.settled.len(),
+            made: self.made.len(),
+        };
+        let written = whole
+            .writes
+            .iter()
+            .try_for_each(|write| {
+                self.gate.lock().stored_at = Instant::now();
+                self.write(write)
+            })
+            .and_then(|()| {
+                self.finishing.extend(whole.finish.clone());
+                self.finish()
+            });
+        written.or_else(|fault| {
+            self.take_back(&before)?;
+            if matches!(fault, Fault::Refused(_)) {
+                self.reopen()?;
+            }
+            Err(fault)
+        })
+    }
+
+    /// Takes back what was built since `before`. None of it was in a flush.
+    fn take_back(&mut self, before: &Before) -> Result<(), JournalError> {
+        self.stale = true;
+        self.finishing.clear();
+        self.head = before.head;
+        self.entries = before.entries;
+        self.bytes = before.bytes;
+        self.settled.truncate(before.settled);
+        self.made.truncate(before.made);
+        self.writers.clear();
+        self.transactions.clear();
+        for made in &self.made {
+            let Made::Change(change) = made else {
+                continue;
+            };
+            let user = change.user_id.clone();
+            if let Some(user) = &user {
+                self.transactions.insert((
+                    Arc::clone(&change.transaction.transaction_id),
+                    Arc::clone(user),
+                ));
+            }
+            let key = &change.key;
+            self.writers
+                .insert((Arc::clone(&key.item_type), Arc::clone(&key.item_id)), user);
+        }
+        self.node.journal().take_back(before.waiting)
+    }
+
+    /// Opens another node on the journal when this one can go no further.
+    fn reopen(&mut self) -> Result<(), JournalError> {
+        if self.stale || self.node.failure().is_some() {
+            self.node = self.opener.open()?;
+            self.stale = false;
+        }
+        Ok(())
     }
 
     /// Takes in what was accepted: builds its entry, or holds it while the
@@ -1763,6 +1965,17 @@ impl<J: Journal + Send + 'static> Worker<J> {
         } else if self.is_full() {
             // A failure is recorded, and the entries keep waiting.
             drop(self.settle());
+        }
+    }
+
+    /// Reads from the disk, so a journal that fails is opened again also when
+    /// nobody writes.
+    fn check(&mut self) {
+        if self.retry_at.is_none()
+            && let Some(head) = self.stored.head
+            && let Err(error) = self.node.journal().entry(&head.entry)
+        {
+            self.stall(error.to_string());
         }
     }
 
@@ -1781,32 +1994,74 @@ impl<J: Journal + Send + 'static> Worker<J> {
     /// # Errors
     ///
     /// Returns the journal's error. The write is then the first one held.
-    fn build(&mut self, work: Work) -> Answer {
+    fn build(&mut self, mut work: Work) -> Answer {
         let started = Instant::now();
         if self.taken == 0 {
             self.gathering = started;
         }
-        let outcome = match &work {
-            Work::Write(write) => self.write(write),
+        let (outcome, writes) = match &work {
+            Work::Write(write) => (self.write(write), 1),
+            Work::Whole(whole) => (
+                self.write_whole(whole),
+                u64::try_from(whole.writes.len()).unwrap_or(u64::MAX),
+            ),
             Work::Finish(finish) => {
                 self.end(finish.clone());
                 return Ok(());
             }
         };
         self.writing = self.writing.saturating_add(started.elapsed());
+        let reply = match work {
+            Work::Whole(ref mut whole) if !matches!(outcome, Err(Fault::Journal(_))) => {
+                whole.reply.take()
+            }
+            _ => None,
+        };
         match outcome {
-            Ok(()) => self.uncommitted = self.uncommitted.saturating_add(1),
+            Ok(()) => {
+                self.uncommitted = self.uncommitted.saturating_add(writes);
+                self.asking.extend(reply);
+            }
             Err(Fault::Refused(error)) => {
-                self.health.record_error(error.clone());
-                self.refuse(error);
+                for _ in 0..writes {
+                    self.health.record_error(error.clone());
+                }
+                match reply {
+                    Some(reply) => {
+                        tracing::error!(%error, "the node store refused a group of writes");
+                        drop(reply.send(Err(error)));
+                    }
+                    None => self.refuse(error),
+                }
             }
             Err(Fault::Journal(error)) => {
                 self.held.push_front(work);
                 return Err(error);
             }
         }
-        self.taken = self.taken.saturating_add(1);
+        self.taken = self.taken.saturating_add(writes);
         Ok(())
+    }
+
+    /// Whether somebody waits for a group.
+    fn is_asked(&self) -> bool {
+        !self.asking.is_empty()
+            || self
+                .held
+                .iter()
+                .any(|work| matches!(work, Work::Whole(whole) if whole.reply.is_some()))
+    }
+
+    /// Answers those who wait for a group. A group that the disk did not take
+    /// stays held, and is stored later.
+    fn tell(&mut self, answer: &Answer) {
+        let held = self.held.iter_mut().filter_map(|work| match work {
+            Work::Whole(whole) => whole.reply.take(),
+            _ => None,
+        });
+        for reply in self.asking.drain(..).chain(held) {
+            drop(reply.send(answer.clone()));
+        }
     }
 
     /// Counts what cannot be an entry, for the next flush to report.
@@ -1859,10 +2114,10 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 .journal()
                 .reopen(self.stored.head.map(|head| head.entry).as_ref())
                 .map_err(|error| error.to_string())?;
-            self.commit()?;
-            if self.node.failure().is_some() {
-                self.node = self.opener.open().map_err(|error| error.to_string())?;
-            }
+            // A node that stopped writes no more, so what ended is said by the
+            // one that follows it.
+            self.store()?;
+            self.reopen().map_err(|error| error.to_string())?;
             while let Some(work) = self.held.pop_front() {
                 self.build(work)?;
                 if self.is_full() {
@@ -1880,6 +2135,11 @@ impl<J: Journal + Send + 'static> Worker<J> {
             Err(Fault::Refused(error)) => self.refuse(error),
             Err(Fault::Journal(error)) => return Err(error),
         }
+        self.store()
+    }
+
+    /// Makes the entries that wait durable.
+    fn store(&mut self) -> Answer {
         let started = Instant::now();
         let flushed = self.node.journal().flush_records();
         self.committing = self.committing.saturating_add(started.elapsed());
@@ -1893,6 +2153,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             self.live.stored(head, std::mem::take(&mut self.made));
         }
         self.transactions.clear();
+        self.writers.clear();
         // Nothing waits now, so everything counted is on the disk.
         self.bytes = 0;
         self.stored = Stored {
@@ -1959,13 +2220,14 @@ impl<J: Journal + Send + 'static> Worker<J> {
                 match request {
                     Request::Work(work) => self.take(work),
                     Request::Barrier(reply) => barriers.push(reply),
+                    Request::Check => self.check(),
                     Request::Stop(reply) => {
                         stop = Some(reply);
                         break;
                     }
                 }
             }
-            let asked = !barriers.is_empty() || stop.is_some();
+            let asked = !barriers.is_empty() || stop.is_some() || self.is_asked();
             if !asked && self.retry_at.is_some_and(|at| Instant::now() < at) {
                 continue;
             }
@@ -1975,6 +2237,7 @@ impl<J: Journal + Send + 'static> Worker<J> {
             while stop.is_some() && answer.is_err() && self.gate.rest(self.retry_delay) {
                 answer = self.settle();
             }
+            self.tell(&answer);
             if answer.is_ok()
                 && asked
                 && let Some((first, count)) = self.refused.take()

@@ -318,7 +318,7 @@ fn an_origin_and_a_finish_read_back_and_reproduce_their_vectors() -> Outcome {
     for (content, vector) in [
         (
             from(origin(Some(operation)))?,
-            "blake3:aa7b81e224677df07adf1a33804af95a32bf889d5b75ad894b3e72434a2b2a19",
+            "blake3:0d2d64479e1b7ab4edf543e5605f0a55e5d15cd0dd62a9704158547227c64023",
         ),
         (
             Content::Finished(finished),
@@ -342,6 +342,18 @@ fn finished_transactions_are_named_once_in_order_and_never_none() -> Outcome {
     assert_eq!(
         Finished::new(node(1), vec![finish("one"), finish("one")]),
         None
+    );
+    // Two users can choose one id.
+    let other = Finish {
+        user: "other".into(),
+        ..finish("one")
+    };
+    let two = Finished::new(node(1), vec![finish("one"), other.clone()]).ok_or("two users")?;
+    assert_eq!(two.transactions(), [other, finish("one")]);
+    let two = Content::Finished(two);
+    assert_eq!(
+        Sealed::seal(&two, Salt([0; 32])).open()?,
+        Opened::Content(two)
     );
     let content = Content::Finished(
         Finished::new(node(1), vec![finish("aa"), finish("bb")]).ok_or("distinct")?,
@@ -714,11 +726,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:c35fd92c1553373bc2a5ba50594a522d6968a3b38a50c087b93e1c2d9233d0d5",
+            "blake3:b57a4b0e11d2b6e0544852798aa1c90e528e095ef8b6f9fea0abc843549710ff",
         ),
         (
             Edit::Remove(seen),
-            "blake3:e97620f91f298c7413c71ae38207ddf4f146dec74d8be3b860c2eb4fd5b010a1",
+            "blake3:4354fd3077393f924f12ac59108eddbb4cd04a7e391203185e63bb8a05a4faf1",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -743,14 +755,14 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(1).u64(2);
             }),
-            "blake3:bdf90a4cb6f24a39f4f5e0674cf869d3384b68f8faad6aa317069df1ca6bac69",
+            "blake3:dfa42d8bec670c03c87f6b210288d8ee1f9088ee0e8d669eb29f242b1b6ec407",
         ),
         (
             ActsBy::Statement(statement),
             raw(|writer| {
                 writer.tag(2).text(&named);
             }),
-            "blake3:1f1364df692657a1ad2479eb4465e948d34c274102eeedb780fd8a6bd0611648",
+            "blake3:c043f9ac76794d189abcb91d4759be155a221e94985203c43233ca87431cf25a",
         ),
         (
             ActsBy::Grant {
@@ -1283,7 +1295,7 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
             .hash()
             .0
             .to_string(),
-        "blake3:1c541cbff55409d7970ef9824c70b6b5f5d3adb7935afae1ae3245bb211cd466"
+        "blake3:c143f3a353c6d2c02f6455f9ad4e2d066260e5c110f2e79f0d0d6f3ebded973b"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);

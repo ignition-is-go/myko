@@ -4,7 +4,8 @@
 //! The rows, the undo list, every transaction and every row's history have to
 //! be what the list says, before a restart and after it. A kill leaves the
 //! journal with what its commits stored, and the index file with what it held
-//! at an earlier moment, or damaged, or gone.
+//! at an earlier moment, or damaged, or gone. Commands take ids that are taken,
+//! their own, those of others and those of undos.
 //!
 //! `MYKO_NODE_STORE_UNDO_HISTORIES` sets how many histories are played, and
 //! `MYKO_NODE_STORE_UNDO_SEED` the first seed. A failure names its seed.
@@ -141,12 +142,15 @@ struct Written {
     undo: bool,
 }
 
+/// A transaction: its id and its user.
+type Own = (String, &'static str);
+
 /// What happened, in order. Everything it answers it reads off the list.
 #[derive(Clone, Default)]
 struct Diary {
     log: Vec<Written>,
-    /// How long the log was when each transaction was last at its end.
-    ended: BTreeMap<String, (usize, &'static str)>,
+    /// How long the log was when each transaction was first at its end.
+    ended: BTreeMap<Own, usize>,
 }
 
 impl Diary {
@@ -155,62 +159,105 @@ impl Diary {
         written.after.clone()
     }
 
-    fn rows(&self) -> BTreeMap<Key, Value> {
-        let keys: BTreeSet<_> = self.log.iter().map(|w| w.key.clone()).collect();
-        keys.into_iter()
-            .filter_map(|key| Some((key.clone(), self.row(&key, self.log.len())?)))
-            .collect()
+    fn now(&self, key: &Key) -> Option<Value> {
+        self.row(key, self.log.len())
     }
 
-    fn parts(&self, tx: &str) -> Vec<usize> {
-        (0..self.log.len())
-            .filter(|at| self.log[*at].tx.as_deref() == Some(tx))
-            .collect()
-    }
-
-    fn complete(&self, tx: &str) -> bool {
-        match (self.ended.get(tx), self.parts(tx).last()) {
-            (Some((ended, _)), Some(last)) => ended > last,
-            _ => false,
+    /// Writes down a change. One that changes nothing is one only when somebody
+    /// else than the last writer of the row made it.
+    fn write(&mut self, written: Written) {
+        let last = self.log.iter().rev().find(|w| w.key == written.key);
+        let same = last.map_or_else(
+            || written.after.is_none(),
+            |last| {
+                last.after == written.after
+                    && (written.after.is_none() || last.user == written.user)
+            },
+        );
+        if !same {
+            self.log.push(written);
         }
     }
 
-    fn receipts(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.log
-            .iter()
-            .filter(|w| w.key.0 == TransactionUndo::ENTITY_NAME_STATIC && w.undo)
-            .map(|w| (w.key.1.as_str(), w.tx.as_deref().unwrap()))
-            .filter(|(_, by)| self.complete(by))
+    fn rows(&self) -> BTreeMap<Key, Value> {
+        let keys: BTreeSet<_> = self.log.iter().map(|w| w.key.clone()).collect();
+        keys.into_iter()
+            .filter_map(|key| Some((key.clone(), self.now(&key)?)))
+            .collect()
     }
 
-    fn undone(&self, tx: &str) -> bool {
-        self.receipts().any(|(undone, _)| undone == tx)
+    fn own_at(&self, at: usize) -> Option<Own> {
+        Some((self.log[at].tx.clone()?, self.log[at].user?))
     }
 
-    fn cancels(&self, tx: &str) -> bool {
-        self.receipts().any(|(undone, by)| undone == tx || by == tx)
+    /// Whether the change `at` is a part of the transaction whose id it has.
+    fn is_part(&self, at: usize) -> bool {
+        self.own_at(at)
+            .is_some_and(|own| self.ended.get(&own).is_none_or(|end| at < *end))
+    }
+
+    fn parts(&self, own: &Own) -> Vec<usize> {
+        (0..self.log.len())
+            .filter(|at| self.own_at(*at).as_ref() == Some(own) && self.is_part(*at))
+            .collect()
+    }
+
+    fn known(&self) -> BTreeSet<Own> {
+        (0..self.log.len())
+            .filter_map(|at| self.own_at(at))
+            .collect()
+    }
+
+    fn end(&mut self, own: Own) {
+        if !self.parts(&own).is_empty() {
+            self.ended.entry(own).or_insert(self.log.len());
+        }
+    }
+
+    /// Each finished undo: what it undid, its id and its user.
+    fn receipts(&self) -> impl Iterator<Item = (&str, Own)> {
+        (0..self.log.len())
+            .filter(|at| {
+                self.log[*at].key.0 == TransactionUndo::ENTITY_NAME_STATIC
+                    && self.log[*at].undo
+                    && self.is_part(*at)
+            })
+            .map(|at| (self.log[at].key.1.as_str(), self.own_at(at).unwrap()))
+            .filter(|(_, by)| self.ended.contains_key(by))
+    }
+
+    fn undone(&self, own: &Own) -> bool {
+        self.receipts()
+            .any(|(undone, by)| undone == own.0 && by.1 == own.1)
+    }
+
+    fn cancels(&self, at: usize) -> bool {
+        let Some(own) = self.own_at(at) else {
+            return false;
+        };
+        (self.is_part(at) && self.undone(&own))
+            || ((self.is_part(at) || self.log[at].undo) && self.receipts().any(|(_, by)| by == own))
     }
 
     /// What `user` can undo, the newest first.
     fn list(&self, user: &str) -> Vec<String> {
         let mut found: Vec<(usize, String)> = self
             .ended
-            .iter()
-            .filter(|(tx, (_, by))| {
-                *by == user
-                    && self.complete(tx)
-                    && !self.undone(tx)
-                    && !self.parts(tx).iter().any(|at| self.log[*at].undo)
+            .keys()
+            .filter(|own| {
+                own.1 == user
+                    && !self.undone(own)
+                    && !self.parts(own).iter().any(|at| self.log[*at].undo)
             })
-            .map(|(tx, _)| (self.parts(tx)[0], tx.clone()))
+            .map(|own| (self.parts(own)[0], own.0.clone()))
             .collect();
         found.sort_unstable();
         found.into_iter().rev().map(|(_, tx)| tx).collect()
     }
 
-    fn plain(&self, tx: &str, any: bool) -> bool {
+    fn plain(&self, own: &Own, any: bool) -> bool {
         let is_plain = |at: &usize| self.log[*at].key.0 == PlainRow::ENTITY_NAME_STATIC;
-        let parts = self.parts(tx);
+        let parts = self.parts(own);
         if any {
             parts.iter().any(is_plain)
         } else {
@@ -218,21 +265,30 @@ impl Diary {
         }
     }
 
-    fn ends(&self, tx: &str) -> BTreeMap<Key, (usize, usize)> {
+    fn ends(&self, own: &Own) -> BTreeMap<Key, (usize, usize)> {
         let mut rows = BTreeMap::new();
-        for at in self.parts(tx) {
+        for at in self.parts(own) {
             rows.entry(self.log[at].key.clone()).or_insert((at, at)).1 = at;
         }
         rows
     }
 
-    fn blocked(&self, tx: &str, with: &[String]) -> BTreeSet<Key> {
-        self.ends(tx)
+    /// The rows of `own` that somebody is in the way of. The transactions
+    /// `with` of the same user are undone before it.
+    fn blocked(&self, own: &Own, with: &[String]) -> BTreeSet<Key> {
+        self.ends(own)
             .into_iter()
-            .filter(|(key, (first, _))| {
-                self.log[*first + 1..].iter().any(|w| {
-                    let by = w.tx.as_deref().unwrap_or("");
-                    w.key == *key && by != tx && !with.iter().any(|o| o == by) && !self.cancels(by)
+            .filter(|(key, (first, last))| {
+                (*first + 1..self.log.len()).any(|at| {
+                    let part = self.is_part(at);
+                    let by = self.own_at(at);
+                    let is_own = self.log[at].user == Some(own.1);
+                    let passed = is_own
+                        && (at < *last
+                            || (part && with.iter().any(|tx| *tx == by.as_ref().unwrap().0)));
+                    let is_own_part = part && by.as_ref() == Some(own);
+                    let is_other = self.log[at].key == *key && !is_own_part;
+                    is_other && !passed && !self.cancels(at)
                 })
             })
             .map(|(key, _)| key)
@@ -241,18 +297,16 @@ impl Diary {
 
     /// The rows an undo of `txs`, the newest first, changes, and each of them
     /// after it. `None` when it is refused.
-    fn undo(&self, user: &str, txs: &[String]) -> Option<BTreeMap<Key, Option<Value>>> {
+    fn undo(&self, user: &'static str, txs: &[String]) -> Option<BTreeMap<Key, Option<Value>>> {
         let mut rows: BTreeMap<Key, Option<Value>> = BTreeMap::new();
         for (index, tx) in txs.iter().enumerate() {
+            let own = (tx.clone(), user);
             let listed = self.list(user).contains(tx);
-            if !listed || self.plain(tx, true) || !self.blocked(tx, &txs[..index]).is_empty() {
+            if !listed || self.plain(&own, true) || !self.blocked(&own, &txs[..index]).is_empty() {
                 return None;
             }
-            for (key, (first, last)) in self.ends(tx) {
-                let now = rows
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| self.row(&key, self.log.len()));
+            for (key, (first, last)) in self.ends(&own) {
+                let now = rows.get(&key).cloned().unwrap_or_else(|| self.now(&key));
                 if now != self.log[last].after {
                     return None;
                 }
@@ -261,6 +315,15 @@ impl Diary {
         }
         Some(rows)
     }
+}
+
+/// What the server knows of the commands that run with one id.
+struct Busy {
+    commands: usize,
+    /// The first user. When another one joins, the transaction has no end.
+    actor: &'static str,
+    joined: bool,
+    wrote: bool,
 }
 
 /// A command that still runs.
@@ -278,13 +341,14 @@ struct Life {
     store: Option<Arc<NodeStore>>,
     server: Option<MykoServer>,
     running: Vec<Running>,
+    busy: BTreeMap<String, Busy>,
     /// The index file at an earlier moment.
     image: Option<Vec<u8>>,
     names: u64,
     /// How much of the diary is on the disk for certain.
     stored: usize,
     /// The transactions whose end is.
-    stored_ends: BTreeSet<String>,
+    stored_ends: BTreeSet<Own>,
     undos: u64,
     refused: u64,
     kills: u64,
@@ -326,6 +390,7 @@ impl Life {
             store: None,
             server: None,
             running: Vec::new(),
+            busy: BTreeMap::new(),
             image: None,
             names: 0,
             stored: 0,
@@ -398,7 +463,7 @@ impl Life {
                 ((PlainRow::ENTITY_NAME_STATIC, id), Some(value(&row)))
             } else {
                 let key = (UndoRow::ENTITY_NAME_STATIC, id.clone());
-                let held = self.diary.row(&key, self.diary.log.len());
+                let held = self.diary.now(&key);
                 if let Some(held) = held.filter(|_| self.draws.one_in(4)) {
                     let row: UndoRow = serde_json::from_value(held).unwrap();
                     running.ctx.emit_del(&row).unwrap();
@@ -413,7 +478,8 @@ impl Life {
                     (key, Some(value(&row)))
                 }
             };
-            self.diary.log.push(Written {
+            self.busy.get_mut(&running.tx).unwrap().wrote = true;
+            self.diary.write(Written {
                 key,
                 after,
                 tx: Some(running.tx.clone()),
@@ -432,46 +498,47 @@ impl Life {
         };
         let key = (UndoRow::ENTITY_NAME_STATIC, row.id.to_string());
         self.ctx().set(&row).unwrap();
-        // The same row again is no change, so the journal has no entry of it.
-        if self.diary.row(&key, self.diary.log.len()) != Some(value(&row)) {
-            self.diary.log.push(Written {
-                key,
-                after: Some(value(&row)),
-                tx: None,
-                user: None,
-                undo: false,
-            });
-        }
+        self.diary.write(Written {
+            key,
+            after: Some(value(&row)),
+            tx: None,
+            user: None,
+            undo: false,
+        });
     }
 
     fn end(&mut self, index: usize) {
         let done = self.running.swap_remove(index);
         drop(done.ctx);
-        // One that wrote nothing is nothing to undo.
-        if !self.diary.parts(&done.tx).is_empty() {
-            let end = self.diary.log.len();
-            self.diary.ended.insert(done.tx, (end, done.user));
+        let busy = self.busy.get_mut(&done.tx).unwrap();
+        busy.commands -= 1;
+        if busy.commands == 0 {
+            let busy = self.busy.remove(&done.tx).unwrap();
+            if busy.wrote && !busy.joined {
+                self.diary.end((done.tx, busy.actor));
+            }
         }
     }
 
     fn undo(&mut self) {
         let user = *self.draws.of(&USERS).unwrap();
-        let busy = self.running.iter().any(|running| running.user == user);
+        let busy = self.busy.values().any(|busy| busy.actor == user);
         let list = self.diary.list(user);
-        let runs = |tx: &String| self.running.iter().any(|running| running.tx == *tx);
+        let runs = |tx: &String| self.busy.contains_key(tx);
         let kind = self.draws.below(6);
-        let known: Vec<String> = self.diary.ended.keys().cloned().collect();
+        let known: Vec<String> = self.diary.known().into_iter().map(|(tx, _)| tx).collect();
+        let plain = |tx: &String| self.diary.plain(&(tx.clone(), user), false);
         let chosen: Vec<String> = match kind {
             // The newest one that has a row which can be undone.
             0 => {
-                let newest = list.iter().find(|tx| !self.diary.plain(tx, false));
+                let newest = list.iter().find(|tx| !plain(tx));
                 newest.into_iter().cloned().collect()
             }
             // The newest ones together.
             1 => {
                 let count = 1 + usize::try_from(self.draws.below(3)).unwrap();
                 list.iter()
-                    .filter(|tx| !self.diary.plain(tx, false))
+                    .filter(|tx| !plain(tx))
                     .take(count)
                     .cloned()
                     .collect()
@@ -530,10 +597,7 @@ impl Life {
             undo: true,
         };
         for (key, after) in rows {
-            // A row that is not there, and was not there, takes no write.
-            if after.is_some() || self.diary.row(&key, self.diary.log.len()).is_some() {
-                self.diary.log.push(written(key, after));
-            }
+            self.diary.write(written(key, after));
         }
         for undone in &chosen {
             let receipt = self
@@ -541,11 +605,12 @@ impl Life {
                 .entity_snapshot::<TransactionUndo>(&(&**undone).into());
             let key = (TransactionUndo::ENTITY_NAME_STATIC, undone.clone());
             self.diary
-                .log
-                .push(written(key, Some(value(&*receipt.unwrap()))));
+                .write(written(key, Some(value(&*receipt.unwrap()))));
         }
+        self.diary.end((tx.clone(), user));
+        // The answer comes after the commit that holds all of it.
         self.stored = self.diary.log.len();
-        self.diary.ended.insert(tx, (self.diary.log.len(), user));
+        self.stored_ends.insert((tx, user));
     }
 
     /// The disk takes nothing in for a while. Undo refuses, and what was
@@ -569,22 +634,26 @@ impl Life {
 
     fn begin(&mut self) {
         let user = *self.draws.of(&USERS).unwrap();
-        let old: Vec<String> = self
-            .diary
-            .list(user)
-            .into_iter()
-            .filter(|tx| !self.running.iter().any(|running| running.tx == *tx))
-            .collect();
-        // Work can go on in a transaction that was at its end.
+        // Some take an id that is taken. The command may still run, and the
+        // id may be somebody else's, or that of an undo.
+        let old: Vec<String> = self.diary.known().into_iter().map(|(tx, _)| tx).collect();
         let (ctx, tx) = match self
             .draws
             .of(&old)
             .cloned()
-            .filter(|_| self.draws.one_in(8))
+            .filter(|_| self.draws.one_in(4))
         {
             Some(tx) => (self.command_in(user, &tx), tx),
             None => self.command(user),
         };
+        let busy = self.busy.entry(tx.clone()).or_insert(Busy {
+            commands: 0,
+            actor: user,
+            joined: false,
+            wrote: false,
+        });
+        busy.commands += 1;
+        busy.joined |= busy.actor != user;
         self.running.push(Running { ctx, user, tx });
     }
 
@@ -594,6 +663,7 @@ impl Life {
 
     fn let_go(&mut self, close: bool) {
         self.running.clear();
+        self.busy.clear();
         self.server = None;
         let store = self.store.take().unwrap();
         assert_eq!(store.close().is_ok(), close);
@@ -608,6 +678,9 @@ impl Life {
         let before = self.settled_lists();
         self.let_go(true);
         self.stored = self.diary.log.len();
+        if self.draws.one_in(3) {
+            self.damage();
+        }
         self.open();
         let after = self.settled_lists();
         for ((user, before), after) in USERS.iter().zip(before).zip(after) {
@@ -632,6 +705,20 @@ impl Life {
             page
         };
         USERS.iter().map(list).collect()
+    }
+
+    /// Damages the index file somewhere, or cuts it off.
+    fn damage(&mut self) {
+        let mut bytes = std::fs::read(self.index_file()).unwrap();
+        let mut at = || usize::try_from(self.draws.next()).unwrap() % bytes.len();
+        let (first, second, cuts) = (at(), at(), at() % 3 == 0);
+        if cuts {
+            bytes.truncate(first);
+        } else {
+            bytes[first] ^= 1 << (second % 8);
+            bytes[second] ^= 0x55;
+        }
+        std::fs::write(self.index_file(), bytes).unwrap();
     }
 
     fn kill(&mut self) {
@@ -661,6 +748,7 @@ impl Life {
         match (self.draws.below(8), &self.image) {
             (0, _) | (_, None) => std::fs::remove_file(&file).unwrap(),
             (1, _) => std::fs::write(&file, b"not an index").unwrap(),
+            (2 | 3, _) => self.damage(),
             (_, Some(image)) => std::fs::write(&file, image).unwrap(),
         }
         self.forget();
@@ -673,8 +761,8 @@ impl Life {
         let [chain] = journal.chains().unwrap()[..] else {
             panic!("one chain");
         };
-        let mut changes: Vec<(String, String)> = Vec::new();
-        let mut ends = BTreeMap::new();
+        let mut changes: Vec<(String, String, String)> = Vec::new();
+        let mut ends: BTreeMap<(String, String), usize> = BTreeMap::new();
         let mut at = Some(Sequence::FIRST);
         while let Some(number) = at {
             let records = journal.at(&chain, number).unwrap();
@@ -689,13 +777,24 @@ impl Life {
                     if let Subject::Entity(id) = &change.subject
                         && &*change.ty.package != myko_entry::CONTROL
                     {
+                        let user = change
+                            .origin
+                            .as_ref()
+                            .and_then(|o| Some(o.operation.as_ref()?.user.as_ref()?.to_string()));
                         let tx = change.origin.map(|o| o.transaction.to_string());
-                        changes.push((id.to_string(), tx.unwrap_or_default()));
+                        changes.push((
+                            id.to_string(),
+                            tx.unwrap_or_default(),
+                            user.unwrap_or_default(),
+                        ));
                     }
                 }
                 Opened::Content(Content::Finished(finished)) => {
                     for finish in finished.transactions() {
-                        ends.insert(finish.transaction.to_string(), changes.len());
+                        let (tx, user) = (finish.transaction.to_string(), finish.user.to_string());
+                        assert!(changes.iter().any(|(_, t, u)| *t == tx && *u == user));
+                        // The server says it once.
+                        assert!(ends.insert((tx, user), changes.len()).is_none());
                     }
                 }
                 _ => {}
@@ -705,19 +804,21 @@ impl Life {
         assert!(changes.len() >= self.stored, "a flushed write is gone");
         assert!(changes.len() <= self.diary.log.len());
         self.diary.log.truncate(changes.len());
-        for (written, (id, tx)) in self.diary.log.iter().zip(&changes) {
+        for (written, (id, tx, user)) in self.diary.log.iter().zip(&changes) {
             assert!(written.undo || written.key.1 == *id);
             assert!(written.tx.as_ref().is_none_or(|held| held == tx));
+            assert_eq!(written.user.unwrap_or_default(), user);
         }
-        for tx in &self.stored_ends {
+        let stored = |own: &Own| ends.get(&(own.0.clone(), own.1.to_owned())).copied();
+        for own in &self.stored_ends {
             assert!(
-                ends.contains_key(tx),
-                "the end of {tx} was flushed and is gone"
+                stored(own).is_some(),
+                "the end of {own:?} was flushed and is gone"
             );
         }
-        self.diary.ended.retain(|tx, (end, _)| {
-            ends.get(tx).is_some_and(|stored| {
-                *end = *stored;
+        self.diary.ended.retain(|own, end| {
+            stored(own).is_some_and(|stored| {
+                *end = stored;
                 true
             })
         });
@@ -740,14 +841,12 @@ impl Life {
         for user in USERS {
             self.check_list(user, &history);
         }
-        let known: BTreeSet<String> = self
-            .diary
-            .log
-            .iter()
-            .filter_map(|written| written.tx.clone())
-            .collect();
-        for tx in &known {
-            self.check_transaction(tx, &history);
+        let known = self.diary.known();
+        for own in &known {
+            self.check_transaction(own, &history);
+            // The id alone names it only when one user has it.
+            let users = known.iter().filter(|(tx, _)| *tx == own.0).count();
+            assert_eq!(history.transaction_history(&own.0).is_ok(), users == 1);
         }
         assert!(!history.transaction_exists("nobody").unwrap());
         assert!(history.transaction_history("nobody").is_err());
@@ -779,7 +878,10 @@ impl Life {
 
         let expected: Vec<_> = expected
             .into_iter()
-            .filter(|tx| !self.diary.plain(tx, false))
+            .filter(|tx| {
+                let own = USERS.iter().find(|held| **held == user).unwrap();
+                !self.diary.plain(&(tx.clone(), own), false)
+            })
             .collect();
         let cell = history.undo_list_source(&id).unwrap();
         let deadline = Instant::now() + LIMIT;
@@ -803,22 +905,24 @@ impl Life {
         }
     }
 
-    fn check_transaction(&self, tx: &str, history: &Arc<dyn HistoryReplayProvider>) {
+    fn check_transaction(&self, own: &Own, history: &Arc<dyn HistoryReplayProvider>) {
+        let tx = &own.0;
         assert!(history.transaction_exists(tx).unwrap());
-        let found = history.transaction_history(tx).unwrap();
-        assert_eq!(found.complete, self.diary.complete(tx), "{tx}");
-        assert_eq!(found.already_undone, self.diary.undone(tx), "{tx}");
+        let found = history
+            .user_transaction_history(&UserId::from(own.1), tx, &[])
+            .unwrap();
+        assert_eq!(found.complete, self.diary.ended.contains_key(own), "{tx}");
+        assert_eq!(found.already_undone, self.diary.undone(own), "{tx}");
         assert!(!found.predates_undo_boundary);
-        let parts = self.diary.parts(tx);
+        let parts = self.diary.parts(own);
         assert_eq!(found.records.len(), parts.len(), "{tx}");
-        for record in &found.records {
+        for (record, at) in found.records.iter().zip(&parts) {
             let made = record.provenance.as_ref().unwrap();
-            let user = self.diary.log[parts[0]].user;
-            assert_eq!(made.actor_user_id.as_ref().map(AsRef::as_ref), user);
-            assert_eq!(made.undo_of_tx.is_some(), self.diary.log[parts[0]].undo);
+            assert_eq!(made.actor_user_id.as_ref().map(AsRef::as_ref), Some(own.1));
+            assert_eq!(made.undo_of_tx.is_some(), self.diary.log[*at].undo);
         }
-        let blocked = self.diary.blocked(tx, &[]);
-        let ends = self.diary.ends(tx);
+        let blocked = self.diary.blocked(own, &[]);
+        let ends = self.diary.ends(own);
         assert_eq!(found.changes.len(), ends.len());
         for change in found.changes {
             let (key, (first, last)) = ends

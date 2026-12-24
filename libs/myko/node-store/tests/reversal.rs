@@ -29,7 +29,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Shown, Verdict};
-use myko_node_store::reversal::{Histories, Refusal, RowPlan};
+use myko_node_store::reversal::{Histories, Refusal, RowPlan, Whose};
 
 const RECEIPT: &str = "TransactionUndo";
 const PACKAGE: &str = "reversal-test";
@@ -249,7 +249,7 @@ impl Mesh {
     fn undo(&mut self, at: usize, user: &'static str, tx: &str, by: &str) -> Result<(), String> {
         let plan = self
             .histories(at)
-            .plan(tx, &[], level)
+            .plan(whose(tx, user), &[], level)
             .map_err(|refusal| refusal.to_string())?;
         for row in &plan {
             let id = id_of(row);
@@ -352,6 +352,10 @@ fn row(fields: &[(&str, &str)]) -> BTreeMap<String, Shown> {
         .collect()
 }
 
+const fn whose<'a>(transaction: &'a str, user: &'a str) -> Whose<'a> {
+    Whose { transaction, user }
+}
+
 fn list(histories: &Histories, user: &str) -> Vec<String> {
     histories
         .undoable(user)
@@ -372,13 +376,15 @@ fn a_list_follows_what_was_known_and_not_the_clocks() {
     for at in 0..2 {
         let histories = mesh.histories(at);
         assert_eq!(list(&histories, "ann"), ["second", "first"]);
-        let first = histories.plan("first", &[], level).unwrap();
+        let first = histories.plan(whose("first", "ann"), &[], level).unwrap();
         assert!(first[0].blocking.is_some(), "`second` came after it");
-        let second = histories.plan("second", &[], level).unwrap();
+        let second = histories.plan(whose("second", "ann"), &[], level).unwrap();
         assert!(second[0].blocking.is_none());
         assert_eq!(present(second[0].before.clone()), row(&[("a", "1")]));
         let ignored = ["second".into()];
-        let both = histories.plan("first", &ignored, level).unwrap();
+        let both = histories
+            .plan(whose("first", "ann"), &ignored, level)
+            .unwrap();
         assert!(both[0].blocking.is_none(), "both are undone together");
     }
     // The undo is made on the node that did not make the change.
@@ -388,7 +394,7 @@ fn a_list_follows_what_was_known_and_not_the_clocks() {
         assert_eq!(mesh.shown(at, "r"), row(&[("a", "1")]));
         assert_eq!(list(&mesh.histories(at), "ann"), ["first"]);
         assert_eq!(
-            mesh.histories(at).plan("second", &[], level),
+            mesh.histories(at).plan(whose("second", "ann"), &[], level),
             Err(Refusal::Undone)
         );
     }
@@ -451,7 +457,7 @@ fn a_transaction_of_two_nodes_ends_when_both_say_so() {
     mesh.set(1, &both, "r", &[("b", "2")]);
     mesh.share();
     assert_eq!(
-        mesh.histories(0).plan("both", &[], level),
+        mesh.histories(0).plan(whose("both", "ann"), &[], level),
         Err(Refusal::Unfinished)
     );
     assert!(list(&mesh.histories(0), "ann").is_empty());
@@ -461,34 +467,64 @@ fn a_transaction_of_two_nodes_ends_when_both_say_so() {
     mesh.share();
     for at in 0..2 {
         assert_eq!(mesh.shown(at, "r"), row(&[("a", "1"), ("b", "1")]));
-        assert!(mesh.histories(at).is_undone("both"));
+        assert!(mesh.histories(at).is_undone(whose("both", "ann")));
     }
 }
 
 #[test]
-fn a_change_after_the_end_of_its_transaction_opens_it_again() {
+fn a_change_after_the_end_of_its_transaction_is_no_part_of_it() {
     let mut mesh = Mesh::new(1);
     let ann = by("made", "ann");
     mesh.edit(0, &ann, "a", &[("title", "one")]);
-    mesh.set(0, &ann, "a", &[("title", "two")]);
-    let histories = mesh.histories(0);
-    assert_eq!(histories.finished_for("made"), None);
-    assert_eq!(histories.check("made"), Err(Refusal::Unfinished));
-    mesh.finish(0, &ann);
-    assert_eq!(mesh.histories(0).check("made"), Ok(()));
+    mesh.set(0, &ann, "b", &[("title", "two")]);
+    let first = whose("made", "ann");
+    for _ in 0..2 {
+        let histories = mesh.histories(0);
+        assert_eq!(histories.check(first), Ok(()));
+        let plan = histories.plan(first, &[], level).unwrap();
+        assert_eq!(plan.iter().map(id_of).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(plan[0].blocking, None);
+        mesh.finish(0, &ann);
+    }
+    // On a row of the transaction it is in the way.
+    mesh.set(0, &ann, "a", &[("title", "three")]);
+    let plan = mesh.histories(0).plan(first, &[], level).unwrap();
+    assert!(plan[0].blocking.is_some());
 }
 
-/// Two nodes that name different users say nothing that can be followed.
+/// Two users who choose one id make two transactions.
 #[test]
-fn a_transaction_that_two_nodes_finish_for_two_users_is_nobodys() {
+fn two_users_with_one_id_have_a_transaction_each() {
     let mut mesh = Mesh::new(2);
     mesh.edit(0, &by("both", "ann"), "a", &[("title", "one")]);
     mesh.edit(1, &by("both", "ben"), "b", &[("title", "two")]);
     mesh.share();
-    let histories = mesh.histories(0);
-    assert_eq!(histories.check("both"), Err(Refusal::Unfinished));
     for user in ["ann", "ben"] {
-        assert!(list(&histories, user).is_empty());
+        assert_eq!(list(&mesh.histories(0), user), ["both"]);
+    }
+    mesh.undo(0, "ann", "both", "undo").unwrap();
+    mesh.share();
+    let histories = mesh.histories(1);
+    assert!(list(&histories, "ann").is_empty());
+    assert_eq!(list(&histories, "ben"), ["both"]);
+    assert_eq!(displayed(&mesh.shown(1, "b"))["title"], "two");
+}
+
+/// What the same user did between two changes of a transaction is not in its
+/// way, and what another user did is.
+#[test]
+fn a_change_between_two_of_a_transaction_is_in_the_way_when_it_is_another_users() {
+    for (other, blocks) in [("ann", false), ("ben", true)] {
+        let mut mesh = Mesh::new(1);
+        let long = by("long", "ann");
+        mesh.set(0, &long, "a", &[("title", "one")]);
+        mesh.edit(0, &by("quick", other), "a", &[("title", "two")]);
+        mesh.edit(0, &long, "a", &[("title", "three")]);
+        let histories = mesh.histories(0);
+        let plan = histories.plan(whose("long", "ann"), &[], level).unwrap();
+        assert_eq!(plan[0].blocking.is_some(), blocks, "{other}");
+        let plan = histories.plan(whose("quick", other), &[], level).unwrap();
+        assert!(plan[0].blocking.is_some());
     }
 }
 
@@ -521,7 +557,10 @@ fn a_boundary_ends_the_undo_of_what_came_before_it() {
     mesh.edit(0, &by("after", "ann"), "a", &[("title", "three")]);
     mesh.share();
     let histories = mesh.histories(1);
-    assert_eq!(histories.check("before"), Err(Refusal::BeforeBoundary));
+    assert_eq!(
+        histories.check(whose("before", "ann")),
+        Err(Refusal::BeforeBoundary)
+    );
     let mut listed = list(&histories, "ann");
     listed.sort();
     assert_eq!(listed, ["after", "beside"]);
@@ -537,7 +576,7 @@ fn what_a_node_does_not_accept_is_not_there() {
             record.shelf = shelf.unwrap_or(record.shelf);
             record
         });
-        Histories::of(mesh.root, records).check("made")
+        Histories::of(mesh.root, records).check(whose("made", "ann"))
     };
     assert_eq!(of(None), Ok(()));
     for shelf in [Shelf::Quarantined, Shelf::Held] {
@@ -564,7 +603,7 @@ fn two_nodes_that_undo_one_transaction_at_once_agree() {
         assert!(agreed, "{a:?}");
         let histories = mesh.histories(at);
         assert_eq!(list(&histories, "ann"), ["made"]);
-        let made = histories.plan("made", &[], level).unwrap();
+        let made = histories.plan(whose("made", "ann"), &[], level).unwrap();
         assert!(
             made[0].blocking.is_none(),
             "all that came after cancels out"
@@ -577,7 +616,7 @@ fn what_a_node_has_not_heard_of_is_not_there() {
     let mut mesh = Mesh::new(2);
     mesh.edit(0, &by("made", "ann"), "r", &[("a", "1")]);
     assert_eq!(
-        mesh.histories(1).plan("made", &[], level),
+        mesh.histories(1).plan(whose("made", "ann"), &[], level),
         Err(Refusal::Unknown)
     );
     assert!(list(&mesh.histories(1), "ann").is_empty());
@@ -666,48 +705,64 @@ impl Sets {
         Self(known)
     }
 
-    fn parts(&self, tx: &str) -> Vec<EntryId> {
+    /// Whether `id` is a change with the id and the user of `whose`.
+    fn has_id_of(&self, id: &EntryId, whose: Whose<'_>) -> bool {
+        self.0[id].change.as_ref().is_some_and(|change| {
+            tx_of(change) == whose.transaction && user_of(change) == whose.user
+        })
+    }
+
+    /// Whether the statement in entry `end` is one that `whose` is at its end,
+    /// with a change of it before.
+    fn ends(&self, end: &Known, whose: Whose<'_>) -> bool {
+        end.finished
+            .iter()
+            .any(|(tx, user)| tx == whose.transaction && user == whose.user)
+            && self.0.iter().any(|(id, entry)| {
+                entry.chain == end.chain && entry.number < end.number && self.has_id_of(id, whose)
+            })
+    }
+
+    fn is_part(&self, id: &EntryId, whose: Whose<'_>) -> bool {
+        let part = &self.0[id];
+        self.has_id_of(id, whose)
+            && !self.0.values().any(|end| {
+                end.chain == part.chain && end.number < part.number && self.ends(end, whose)
+            })
+    }
+
+    fn parts(&self, whose: Whose<'_>) -> Vec<EntryId> {
+        let ids = self.0.keys().copied();
+        ids.filter(|id| self.is_part(id, whose)).collect()
+    }
+
+    fn is_complete(&self, whose: Whose<'_>) -> bool {
+        self.parts(whose).iter().all(|part| {
+            let part = &self.0[part];
+            self.0.values().any(|end| {
+                end.chain == part.chain && end.number > part.number && self.ends(end, whose)
+            })
+        })
+    }
+
+    /// Each finished undo and its user, with what it undid.
+    fn undos(&self) -> BTreeSet<(String, String, String)> {
         self.0
             .iter()
-            .filter(|(_, entry)| {
-                entry
-                    .change
-                    .as_ref()
-                    .is_some_and(|change| tx_of(change) == tx)
+            .filter_map(|(id, entry)| Some((id, entry.change.as_ref()?)))
+            .filter(|(id, change)| {
+                let by = whose(tx_of(change), user_of(change));
+                &*change.ty.name == RECEIPT
+                    && undoes(change)
+                    && self.is_part(id, by)
+                    && self.is_complete(by)
             })
-            .map(|(id, _)| *id)
-            .collect()
-    }
-
-    fn user(&self, tx: &str) -> Option<&str> {
-        let mut user = None;
-        for part in self.parts(tx) {
-            let part = &self.0[&part];
-            let ends = self.0.values().any(|entry| {
-                let says = entry.finished.iter().find(|(ended, _)| ended == tx);
-                if let Some((_, by)) = says {
-                    user = Some(by.as_str());
-                }
-                says.is_some() && entry.chain == part.chain && entry.number > part.number
-            });
-            if !ends {
-                return None;
-            }
-        }
-        user
-    }
-
-    /// Each finished undo, with what it undid.
-    fn undos(&self) -> BTreeSet<(String, String)> {
-        self.0
-            .values()
-            .filter_map(|entry| entry.change.as_ref())
-            .filter(|change| &*change.ty.name == RECEIPT && self.user(tx_of(change)).is_some())
-            .map(|change| {
+            .map(|(_, change)| {
                 let Subject::Entity(id) = &change.subject else {
                     panic!("a receipt is a row");
                 };
-                (id.to_string(), tx_of(change).to_owned())
+                let by = (tx_of(change).to_owned(), user_of(change).to_owned());
+                (id.to_string(), by.0, by.1)
             })
             .collect()
     }
@@ -759,31 +814,39 @@ impl Sets {
             .filter(move |(_, change)| &*change.ty.name == "Row" && change.subject == entity(id))
     }
 
-    fn check(&self, histories: &Histories, users: &[&str], count: usize) {
+    fn check(&self, histories: &Histories, users: &[&str], names: &[String]) {
         let undos = self.undos();
-        let cancels = |tx: &str| undos.iter().any(|(undone, by)| undone == tx || by == tx);
-        let undone = |tx: &str| undos.iter().any(|(undone, _)| undone == tx);
         let mut open: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
-        for tx in (0..count).map(|name| format!("t{name}")) {
-            let parts = self.parts(&tx);
+        for (tx, user) in names
+            .iter()
+            .flat_map(|tx| users.iter().map(move |user| (tx, *user)))
+        {
+            let of = whose(tx, user);
+            let parts = self.parts(of);
             let expected = if parts.is_empty() {
                 Err(Refusal::Unknown)
-            } else if self.user(&tx).is_none() {
+            } else if parts
+                .iter()
+                .any(|part| undoes(self.0[part].change.as_ref().unwrap()))
+            {
+                Err(Refusal::Undo)
+            } else if !self.is_complete(of) {
                 Err(Refusal::Unfinished)
-            } else if undone(&tx) {
+            } else if undos
+                .iter()
+                .any(|(undone, _, by)| undone == tx && by == user)
+            {
                 Err(Refusal::Undone)
             } else {
-                open.entry(self.user(&tx).unwrap())
-                    .or_default()
-                    .insert(tx.clone());
+                open.entry(user).or_default().insert(tx.clone());
                 Ok(())
             };
-            assert_eq!(histories.check(&tx), expected, "{tx}");
-            let Ok(plan) = histories.plan(&tx, &[], level) else {
+            assert_eq!(histories.check(of), expected, "{of:?}");
+            let Ok(plan) = histories.plan(of, &[], level) else {
                 continue;
             };
             for row in plan {
-                self.check_row(&tx, &row, &cancels);
+                self.check_row(of, &row, &undos);
             }
         }
         for user in users {
@@ -793,8 +856,8 @@ impl Sets {
             for (at, newer) in listed.iter().enumerate() {
                 for older in &listed[at + 1..] {
                     let after = |one: &str, other: &str| {
-                        self.parts(one).iter().all(|part| {
-                            self.parts(other)
+                        self.parts(whose(one, user)).iter().all(|part| {
+                            self.parts(whose(other, user))
                                 .iter()
                                 .all(|other| self.0[part].knew.contains(other))
                         })
@@ -805,11 +868,11 @@ impl Sets {
         }
     }
 
-    fn check_row(&self, tx: &str, row: &RowPlan, cancels: &dyn Fn(&str) -> bool) {
+    fn check_row(&self, of: Whose<'_>, row: &RowPlan, undos: &BTreeSet<(String, String, String)>) {
         let id = id_of(row);
         let parts: Vec<(&EntryId, &Change)> = self
             .changes(id)
-            .filter(|(_, change)| tx_of(change) == tx)
+            .filter(|(entry, _)| self.is_part(entry, of))
             .collect();
         let is_part = |entry: &EntryId| parts.iter().any(|(part, _)| *part == entry);
         let follows = |entry: &EntryId| parts.iter().any(|(p, _)| self.0[entry].knew.contains(p));
@@ -818,8 +881,8 @@ impl Sets {
         let last = self.shown(id, &|entry| {
             is_part(entry) || !follows(entry) || precedes(entry)
         });
-        assert_eq!(sides(&row.before), before, "{tx} {id} before");
-        assert_eq!(sides(&row.last), last, "{tx} {id} last");
+        assert_eq!(sides(&row.before), before, "{of:?} {id} before");
+        assert_eq!(sides(&row.last), last, "{of:?} {id} last");
         let fields: BTreeSet<String> = parts.iter().flat_map(|(_, c)| fields_of(c)).collect();
         let made = fields.contains("id")
             && !self
@@ -827,12 +890,39 @@ impl Sets {
                 .contains_key("id");
         let blocked = self.changes(id).any(|(entry, change)| {
             let meets = made || fields_of(change).iter().any(|f| fields.contains(f));
-            tx_of(change) != tx
-                && !cancels(tx_of(change))
-                && (follows(entry) || (!precedes(entry) && meets))
+            let by = whose(tx_of(change), user_of(change));
+            let is_in = self.is_part(entry, by);
+            let cancels = undos.iter().any(|(undone, undo, user)| {
+                user == by.user
+                    && ((undone == by.transaction && is_in)
+                        || (undo == by.transaction && (is_in || undoes(change))))
+            });
+            let in_the_way = match (follows(entry), precedes(entry)) {
+                (true, true) => by.user != of.user,
+                (follows, precedes) => follows || (!precedes && meets),
+            };
+            !is_part(entry) && !cancels && in_the_way
         });
-        assert_eq!(row.blocking.is_some(), blocked, "{tx} {id}");
+        assert_eq!(row.blocking.is_some(), blocked, "{of:?} {id}");
     }
+}
+
+fn user_of(change: &Change) -> &str {
+    let operation = change
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.operation.as_ref());
+    operation
+        .and_then(|operation| operation.user.as_deref())
+        .unwrap_or_default()
+}
+
+fn undoes(change: &Change) -> bool {
+    let operation = change
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.operation.as_ref());
+    operation.is_some_and(|operation| operation.undoes.is_some())
 }
 
 fn tx_of(change: &Change) -> &str {
@@ -895,7 +985,7 @@ fn play(seed: u64) -> usize {
     let mut draws = Draws(seed);
     let mut mesh = Mesh::new(3);
     let users = ["ann", "ben"];
-    let mut names = 0;
+    let mut names: Vec<String> = Vec::new();
     let mut undone = 0;
     let mut running: Vec<(By, BTreeSet<usize>)> = Vec::new();
     for step in 0..15 + draws.below(20) {
@@ -910,11 +1000,17 @@ fn play(seed: u64) -> usize {
                 }
             }
             4 | 5 => {
-                running.push((
-                    by(&format!("t{names}"), users[draws.below(2)]),
-                    BTreeSet::new(),
-                ));
-                names += 1;
+                // Some choose an id that is taken, also that of an undo.
+                let fresh = names.is_empty() || draws.below(4) > 0;
+                if fresh {
+                    names.push(format!("t{}", names.len()));
+                }
+                let name = if fresh {
+                    names.len() - 1
+                } else {
+                    draws.below(names.len())
+                };
+                running.push((by(&names[name], users[draws.below(2)]), BTreeSet::new()));
             }
             6..=9 if !running.is_empty() => {
                 let index = draws.below(running.len());
@@ -937,23 +1033,24 @@ fn play(seed: u64) -> usize {
                     let tx = &open[draws.below(open.len().min(3))];
                     let wanted: Vec<_> = mesh
                         .histories(at)
-                        .plan(tx, &[], level)
+                        .plan(whose(tx, user), &[], level)
                         .unwrap()
                         .into_iter()
                         .map(|row| (id_of(&row).to_owned(), present(row.before)))
                         .collect();
                     if mesh.undo(at, user, tx, &format!("u{step}")).is_ok() {
                         undone += 1;
+                        names.push(format!("u{step}"));
                         for (id, before) in wanted {
                             assert_eq!(displayed(&mesh.shown(at, &id)), displayed(&before));
                         }
-                        assert!(mesh.histories(at).is_undone(tx));
+                        assert!(mesh.histories(at).is_undone(whose(tx, user)));
                     }
                 }
             }
         }
         if draws.below(6) == 0 {
-            Sets::of(&mesh.records(at)).check(&mesh.histories(at), &users, names);
+            Sets::of(&mesh.records(at)).check(&mesh.histories(at), &users, &names);
         }
     }
     mesh.share();
@@ -962,7 +1059,7 @@ fn play(seed: u64) -> usize {
         assert_eq!(mesh.ids(at), mesh.ids(0));
         let mut records = mesh.records(at);
         shuffle(&mut draws, &mut records);
-        sets.check(&Histories::of(mesh.root, records), &users, names);
+        sets.check(&Histories::of(mesh.root, records), &users, &names);
     }
     let lists = |at: usize| users.map(|user| list(&mesh.histories(at), user));
     assert_eq!(lists(0), lists(1));

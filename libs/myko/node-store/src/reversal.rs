@@ -17,9 +17,10 @@
 //!
 //! # Conflict
 //!
-//! A change of somebody else's to a row of a transaction is in the way of its
-//! undo when it came after a change of the transaction there. That is the rule
-//! of one node, where every later change of the row is in the way.
+//! A change of another user's to a row of a transaction is in the way of its
+//! undo when it came after a change of the transaction there. A change of the
+//! same user's that a part of the transaction came after is not, because the
+//! transaction went over it. Those are the rules of one node.
 //!
 //! A concurrent change is in the way only when the two meet: they wrote one
 //! field, one of them removed the row, or the transaction made the row. Two
@@ -28,6 +29,13 @@
 //!
 //! What a level's rewrite wrote is nobody's change and never in the way.
 //! Neither is a transaction that was undone, or the undo of one.
+//!
+//! # Whose a transaction is
+//!
+//! Clients choose the ids of transactions, so a transaction is an id and a
+//! user together. The first statement of a chain that it is at its end is
+//! final there. What the chain says with the same id and user later is no part
+//! of it, and counts as a change of its own.
 //!
 //! # Late entries
 //!
@@ -42,13 +50,14 @@ use std::{
 };
 
 use myko_entry::{
-    CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, Finished, Opened, Root, Seen,
-    Subject, TypeName,
+    CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, Finished, Opened, Origin, Root,
+    Seen, Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::{Shown, shown_by};
 
-use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT};
+pub use crate::history::index::Whose;
+use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT, user_of};
 
 /// Why a transaction cannot be undone.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -91,6 +100,8 @@ const ID: &str = "id";
 
 type Clock = BTreeMap<ChainId, u64>;
 type Row = (Arc<str>, Subject);
+/// A transaction's id and its user, empty for none.
+type Pair = (Arc<str>, Arc<str>);
 
 struct Held {
     record: Record,
@@ -102,6 +113,8 @@ struct Held {
     knew: Clock,
     /// Its writer's clock, or the greatest one it knew when that is later.
     time: u64,
+    /// Its transaction was at its end in its chain, so it is no part of it.
+    again: bool,
 }
 
 enum Kept {
@@ -122,6 +135,22 @@ impl Held {
         matches!(&self.content, Kept::Change { migrated: true, .. })
     }
 
+    /// The transaction whose id the change has. A rewrite is in none.
+    fn whose(&self) -> Option<Whose<'_>> {
+        let Kept::Change {
+            change,
+            migrated: false,
+        } = &self.content
+        else {
+            return None;
+        };
+        change.origin.as_ref().map(whose_of)
+    }
+
+    fn is_part_of(&self, whose: Whose<'_>) -> bool {
+        !self.again && self.whose() == Some(whose)
+    }
+
     fn after(&self, other: &Self) -> bool {
         self.knew
             .get(&other.chain)
@@ -135,10 +164,22 @@ pub struct Histories {
     held: BTreeMap<EntryId, Held>,
     rows: BTreeMap<Row, Vec<EntryId>>,
     /// The changes of each transaction. A rewrite is in none.
-    transactions: BTreeMap<Arc<str>, Vec<EntryId>>,
-    /// Each statement that a transaction is at its end, and for whom.
-    finished: BTreeMap<Arc<str>, Vec<(EntryId, Arc<str>)>>,
+    transactions: BTreeMap<Pair, Vec<EntryId>>,
+    /// The chains that have a part of a transaction, and whether each says
+    /// that it is at its end.
+    chains: BTreeMap<Pair, BTreeMap<ChainId, bool>>,
     boundaries: Vec<EntryId>,
+}
+
+fn whose_of(origin: &Origin) -> Whose<'_> {
+    Whose {
+        transaction: &origin.transaction,
+        user: user_of(origin).map_or("", |user| user),
+    }
+}
+
+fn pair(whose: Whose<'_>) -> Pair {
+    (whose.transaction.into(), whose.user.into())
 }
 
 /// The entries `change` names.
@@ -182,7 +223,7 @@ impl Histories {
             held: BTreeMap::new(),
             rows: BTreeMap::new(),
             transactions: BTreeMap::new(),
-            finished: BTreeMap::new(),
+            chains: BTreeMap::new(),
             boundaries: Vec::new(),
         };
         // NOTE(ts): an entry is read once every entry it names is. A name is a
@@ -241,8 +282,10 @@ impl Histories {
             number,
             knew: Clock::new(),
             time: 0,
+            again: false,
             content,
         };
+        let of = held.whose().map(pair);
         if let Some(change) = held.change() {
             held.time = change.time.0;
         }
@@ -261,16 +304,17 @@ impl Histories {
             held.time = held.time.max(known.time);
         }
         match &held.content {
-            Kept::Change { change, migrated } => {
+            Kept::Change { change, .. } => {
                 self.rows
                     .entry((Arc::clone(&change.ty.name), change.subject.clone()))
                     .or_default()
                     .push(id);
-                if let Some(origin) = change.origin.as_ref().filter(|_| !migrated) {
-                    self.transactions
-                        .entry(Arc::clone(&origin.transaction))
-                        .or_default()
-                        .push(id);
+                if let Some(of) = of {
+                    let ended = self.chains.entry(of.clone()).or_default();
+                    held.again = *ended.entry(chain).or_default();
+                    if !held.again {
+                        self.transactions.entry(of).or_default().push(id);
+                    }
                 }
                 if is_boundary(change) {
                     self.boundaries.push(id);
@@ -278,10 +322,16 @@ impl Histories {
             }
             Kept::Finished(finished) => {
                 for finish in finished.transactions() {
-                    self.finished
-                        .entry(Arc::clone(&finish.transaction))
-                        .or_default()
-                        .push((id, Arc::clone(&finish.user)));
+                    let of = (Arc::clone(&finish.transaction), Arc::clone(&finish.user));
+                    // Nobody's change is in a transaction that can end.
+                    if !finish.user.is_empty()
+                        && let Some(ended) = self
+                            .chains
+                            .get_mut(&of)
+                            .and_then(|chains| chains.get_mut(&chain))
+                    {
+                        *ended = true;
+                    }
                 }
             }
             Kept::Other => {}
@@ -293,90 +343,76 @@ impl Histories {
         ids.into_iter().flatten().filter_map(|id| self.held.get(id))
     }
 
-    fn parts(&self, transaction: &str) -> impl Iterator<Item = &Held> {
-        self.all(self.transactions.get(transaction))
+    fn parts(&self, whose: Whose<'_>) -> impl Iterator<Item = &Held> {
+        self.all(self.transactions.get(&pair(whose)))
     }
 
-    /// The user `transaction` was finished for. `None` when it is not at its
-    /// end in a chain that has a part of it, or when two chains name
-    /// different users.
+    /// Whether every chain that has a part of `whose` says that it is at its
+    /// end.
     #[must_use]
-    pub fn finished_for(&self, transaction: &str) -> Option<&Arc<str>> {
-        let mut ends: BTreeMap<ChainId, u64> = BTreeMap::new();
-        for part in self.parts(transaction) {
-            merge(&mut ends, part.chain, part.number);
-        }
-        let mut users = BTreeSet::new();
-        for (chain, end) in ends {
-            let (_, user) = self
-                .finished
-                .get(transaction)?
-                .iter()
-                .filter_map(|(id, user)| Some((self.held.get(id)?, user)))
-                .filter(|(statement, _)| statement.chain == chain && statement.number > end)
-                .map(|(statement, user)| (statement.number, user))
-                .max()?;
-            users.insert(user);
-        }
-        let user = users.pop_first();
-        user.filter(|_| users.is_empty())
+    pub fn is_complete(&self, whose: Whose<'_>) -> bool {
+        self.chains
+            .get(&pair(whose))
+            .is_some_and(|chains| chains.values().all(|ended| *ended))
     }
 
-    /// Whether a finished undo of `transaction` is held.
+    /// Whether a finished undo of `whose` by its user is held.
     #[must_use]
-    pub fn is_undone(&self, transaction: &str) -> bool {
-        let receipt = (Arc::from(RECEIPT), Subject::Entity(transaction.into()));
+    pub fn is_undone(&self, whose: Whose<'_>) -> bool {
+        let receipt = (
+            Arc::from(RECEIPT),
+            Subject::Entity(whose.transaction.into()),
+        );
         self.all(self.rows.get(&receipt))
-            .filter_map(Held::change)
-            .any(|change| self.stands(change))
+            .any(|held| self.stands(held) && held.whose().is_some_and(|by| by.user == whose.user))
     }
 
-    /// Whether `change` is the receipt of an undo that is at its end, and was
-    /// made by the user it was finished for.
-    fn stands(&self, change: &Change) -> bool {
-        receipt_of(change).is_some()
-            && change.origin.as_ref().is_some_and(|origin| {
-                let operation = origin.operation.as_ref();
-                let user = operation.and_then(|operation| operation.user.as_ref());
-                user.is_some() && self.finished_for(&origin.transaction) == user
-            })
+    /// Whether `held` is the receipt of an undo that is at its end.
+    fn stands(&self, held: &Held) -> bool {
+        !held.again
+            && held
+                .change()
+                .is_some_and(|change| receipt_of(change).is_some())
+            && held.whose().is_some_and(|by| self.is_complete(by))
     }
 
-    fn is_undo(&self, transaction: &str) -> bool {
-        self.parts(transaction)
+    fn is_undo(&self, whose: Whose<'_>) -> bool {
+        self.parts(whose)
             .filter_map(Held::change)
             .any(|change| undoes(change).is_some())
     }
 
-    /// Whether `transaction` was undone, or is an undo that stands.
-    fn is_compensated(&self, transaction: &str) -> bool {
-        self.is_undone(transaction)
-            || self
-                .parts(transaction)
-                .filter_map(Held::change)
-                .any(|change| self.stands(change))
+    /// Whether the change `held` cancels out with another, because its
+    /// transaction was undone or is an undo that stands. What an undo still
+    /// does after its end belongs to it too.
+    fn is_compensated(&self, held: &Held) -> bool {
+        let is_undo = held.change().is_some_and(|change| undoes(change).is_some());
+        held.whose().is_some_and(|whose| {
+            ((!held.again || is_undo) && self.parts(whose).any(|part| self.stands(part)))
+                || (!held.again && self.is_undone(whose))
+        })
     }
 
-    fn predates_boundary(&self, transaction: &str) -> bool {
+    fn predates_boundary(&self, whose: Whose<'_>) -> bool {
         self.all(Some(&self.boundaries))
-            .any(|boundary| self.parts(transaction).any(|part| boundary.after(part)))
+            .any(|boundary| self.parts(whose).any(|part| boundary.after(part)))
     }
 
-    /// Whether `transaction` can be undone at all.
+    /// Whether `whose` can be undone at all.
     ///
     /// # Errors
     ///
     /// Says why it cannot.
-    pub fn check(&self, transaction: &str) -> Result<(), Refusal> {
-        if self.parts(transaction).next().is_none() {
+    pub fn check(&self, whose: Whose<'_>) -> Result<(), Refusal> {
+        if self.parts(whose).next().is_none() {
             Err(Refusal::Unknown)
-        } else if self.is_undo(transaction) {
+        } else if self.is_undo(whose) {
             Err(Refusal::Undo)
-        } else if self.finished_for(transaction).is_none() {
+        } else if !self.is_complete(whose) {
             Err(Refusal::Unfinished)
-        } else if self.is_undone(transaction) {
+        } else if self.is_undone(whose) {
             Err(Refusal::Undone)
-        } else if self.predates_boundary(transaction) {
+        } else if self.predates_boundary(whose) {
             Err(Refusal::BeforeBoundary)
         } else {
             Ok(())
@@ -393,12 +429,12 @@ impl Histories {
         let mut found: Vec<_> = self
             .transactions
             .keys()
-            .filter(|transaction| self.check(transaction).is_ok())
-            .filter(|transaction| {
-                self.finished_for(transaction)
-                    .is_some_and(|held| **held == *user)
+            .filter(|(_, held)| **held == *user)
+            .filter_map(|(transaction, _)| {
+                let whose = Whose { transaction, user };
+                self.check(whose).ok()?;
+                Some((self.began(whose)?, transaction))
             })
-            .filter_map(|transaction| Some((self.began(transaction)?, transaction)))
             .collect();
         found.sort_unstable_by(|left, right| right.cmp(left));
         found
@@ -409,47 +445,45 @@ impl Histories {
 
     /// Where a transaction stands in a list. An entry that knew another one
     /// has no lesser time and knew more entries, so it always stands later.
-    fn began(&self, transaction: &str) -> Option<(u64, u64)> {
-        self.parts(transaction)
+    fn began(&self, whose: Whose<'_>) -> Option<(u64, u64)> {
+        self.parts(whose)
             .map(|part| (part.time, part.knew.values().sum()))
             .min()
     }
 
-    /// What an undo of `transaction` does to each of its rows. The changes of
-    /// the transactions in `ignored` are in nobody's way, because they are
-    /// undone together with it.
+    /// What an undo of `whose` does to each of its rows. The changes of the
+    /// transactions of the same user in `ignored` are in nobody's way, because
+    /// they are undone together with it.
     ///
     /// # Errors
     ///
     /// Says why the transaction cannot be undone at all.
     pub fn plan(
         &self,
-        transaction: &str,
+        whose: Whose<'_>,
         ignored: &[Arc<str>],
         level: impl Fn(&TypeName) -> Level,
     ) -> Result<Vec<RowPlan>, Refusal> {
-        self.check(transaction)?;
+        self.check(whose)?;
         let rows: BTreeSet<Row> = self
-            .parts(transaction)
+            .parts(whose)
             .filter_map(Held::change)
             .map(|change| (Arc::clone(&change.ty.name), change.subject.clone()))
             .collect();
         Ok(rows
             .iter()
-            .filter_map(|row| self.row(transaction, ignored, row, &level))
+            .filter_map(|row| self.row(whose, ignored, row, &level))
             .collect())
     }
 
     fn row(
         &self,
-        transaction: &str,
+        whose: Whose<'_>,
         ignored: &[Arc<str>],
         row: &Row,
         level: &impl Fn(&TypeName) -> Level,
     ) -> Option<RowPlan> {
-        let is_part = |held: &Held| {
-            !held.is_migrated() && held.change().and_then(transaction_of) == Some(transaction)
-        };
+        let is_part = |held: &Held| held.is_part_of(whose);
         let all: Vec<&Held> = self.all(self.rows.get(row)).collect();
         let parts: Vec<&Held> = all.iter().copied().filter(|held| is_part(held)).collect();
         let ty = &parts.first()?.change()?.ty;
@@ -491,12 +525,22 @@ impl Histories {
                     .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
         };
         let blocking = all.iter().rev().find(|held| {
-            let by = held.change().and_then(transaction_of).unwrap_or("");
+            let by = held.whose();
+            let own = !whose.user.is_empty() && by.is_some_and(|by| by.user == whose.user);
+            let passed = own
+                && !held.again
+                && ignored
+                    .iter()
+                    .any(|ignored| by.is_some_and(|by| by.transaction == &**ignored));
             !held.is_migrated()
-                && by != transaction
-                && !ignored.iter().any(|ignored| **ignored == *by)
-                && (follows(held) || (!precedes(held) && meets(held)))
-                && !self.is_compensated(by)
+                && !is_part(held)
+                && !passed
+                && if precedes(held) {
+                    follows(held) && !own
+                } else {
+                    follows(held) || meets(held)
+                }
+                && !self.is_compensated(held)
         });
         Some(RowPlan {
             ty: ty.clone(),
@@ -518,10 +562,6 @@ fn fields_of(change: &Change) -> impl Iterator<Item = &str> {
         Edit::Remove(_) => &[],
     };
     edits.iter().map(|edit| &*edit.field)
-}
-
-fn transaction_of(change: &Change) -> Option<&str> {
-    change.origin.as_ref().map(|origin| &*origin.transaction)
 }
 
 fn undoes(change: &Change) -> Option<&str> {

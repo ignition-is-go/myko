@@ -556,16 +556,25 @@ fn a_journal_with_the_chain_of_another_node_refuses_undo_and_serves_its_rows() {
     }
     let (store, server) = serve(NodeStore::open(&folder).unwrap());
     assert_eq!(read(&server, "a"), Some(note("a", "one", 1)));
-    for refused in [
-        store
-            .history()
-            .unwrap()
-            .transaction_history("made")
-            .unwrap_err(),
-        undo(&server, "ann", "made", "u").unwrap_err(),
-    ] {
-        assert!(refused.contains("chain(s) of other nodes"), "{refused}");
+    let refuses = || {
+        let history = store.history().unwrap();
+        for refused in [
+            history.transaction_history("made").unwrap_err(),
+            undo(&server, "ann", "made", "u").unwrap_err(),
+        ] {
+            assert!(refused.contains("chain(s) of other nodes"), "{refused}");
+        }
+    };
+    refuses();
+    // A write does not change what the journal holds of the other node.
+    for step in 0..3 {
+        command(&server, "ann", &format!("later-{step}"))
+            .emit_set(&note("b", "later", step))
+            .unwrap();
+        store.flush().unwrap();
+        refuses();
     }
+    assert_eq!(read(&server, "b"), Some(note("b", "later", 2)));
     drop(server);
     store.close().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
@@ -735,9 +744,9 @@ fn a_user_draws_no_undo_boundary() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// The last statement counts, and nobody else is offered the transaction.
+/// A transaction is its user's, whoever it is said to be finished for.
 #[test]
-fn a_transaction_is_offered_to_the_user_it_was_last_finished_for() {
+fn a_transaction_is_offered_only_to_the_user_who_made_it() {
     let folder = common::folder("undo-two-users");
     let store = NodeStore::open(&folder).unwrap();
     let persister = store.persister();
@@ -747,15 +756,18 @@ fn a_transaction_is_offered_to_the_user_it_was_last_finished_for() {
     persister
         .persist_record(EventRecord { event, provenance })
         .unwrap();
-    for (user, offered) in [("ann", ["ann", "ben"]), ("ben", ["ben", "ann"])] {
+    for (user, offered) in [
+        ("ben", vec![]),
+        ("ann", vec!["made"]),
+        ("ben", vec!["made"]),
+    ] {
         persister
             .complete_transaction("made", &user.into())
             .unwrap();
         store.flush().unwrap();
         let history = store.history().unwrap();
-        let [has, lacks] = offered;
-        assert_eq!(pages(&*history, has), ["made"]);
-        assert_eq!(pages(&*history, lacks), Vec::<String>::new());
+        assert_eq!(pages(&*history, "ann"), offered);
+        assert_eq!(pages(&*history, "ben"), Vec::<String>::new());
     }
     store.close().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();

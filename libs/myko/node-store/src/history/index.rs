@@ -3,18 +3,34 @@
 //!
 //! It holds no value. A reader finds the number of an entry here and the
 //! value in the journal. It is made from the journal alone, so it can be
-//! thrown away: a file that is missing, damaged or of another journal is made
-//! again at the next open.
+//! thrown away. An open checks every page of the file against its checksum. A
+//! file that is missing, damaged or of another journal is made again, and so
+//! is one that fails while it is in use.
+//!
+//! # Whose a transaction is
+//!
+//! Clients choose the ids of transactions, so two users can choose one. Here a
+//! transaction is an id and a user together. Its first statement that it is at
+//! its end is final. A later entry with the same id and user is no part of it,
+//! and counts as a change of its own. A change that no user made is in no
+//! transaction that can end.
 //!
 //! The journal's commit comes first and the index follows it, so the index
 //! never names an entry that is not on the disk. Most of its own commits are
 //! not flushed. A crash takes it back to an earlier number, and the next open
 //! reads the entries after that one again.
 
-use std::{collections::BTreeMap, ops::Bound, path::Path};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    ops::Bound,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+};
 
 use myko_entry::{
-    Authority, CONTROL, Change, Content, Control, Delivery, Edit, Finished, Opened, Root, Subject,
+    Authority, CONTROL, Change, Content, Control, Delivery, Edit, Finished, Opened, Origin, Root,
+    Subject,
 };
 use myko_journal::Record;
 use redb::{
@@ -24,7 +40,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 1;
+const FORM: u64 = 2;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -35,6 +51,11 @@ pub const BOUNDARY: &str = "UndoHistoryBoundary";
 pub const BOUNDARY_COMMAND: &str = "myko:undo-history-boundary";
 
 type RowKey = (&'static str, &'static str);
+type Pair = (&'static str, &'static str);
+type Triple = (&'static str, &'static str, &'static str);
+/// The first and the last entry of a transaction, whether it undoes one, and
+/// the entry that says it is at its end, or 0.
+type Bounds = (u64, u64, bool, u64);
 type RowEntry = (&'static str, &'static str, u64);
 
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
@@ -43,18 +64,19 @@ const HEAD: TableDefinition<&str, &str> = TableDefinition::new("head");
 /// Each row, how many changes of it are not a migration's, and whether it
 /// holds a change that did not name the one before it.
 const ROWS: TableDefinition<RowKey, (u64, bool)> = TableDefinition::new("rows");
-const ENTRIES: TableDefinition<RowEntry, (u64, u8, &str)> = TableDefinition::new("entries");
+/// Each change of a row: its time, its flags, its transaction and its user.
+const ENTRIES: TableDefinition<RowEntry, (u64, u8, &str, &str)> = TableDefinition::new("entries");
 /// The major each field was written at, and [`MIGRATED`] and [`REMOVED`].
 const WRITES: TableDefinition<(&str, &str, &str, u64), (u32, u8)> = TableDefinition::new("writes");
 const REMOVALS: TableDefinition<RowEntry, ()> = TableDefinition::new("removals");
-/// The first and the last entry of a transaction, and whether it undoes one.
-const TRANSACTIONS: TableDefinition<&str, (u64, u64, bool)> = TableDefinition::new("transactions");
-const PARTS: TableDefinition<(&str, u64), (&str, &str)> = TableDefinition::new("parts");
-const FINISHED: TableDefinition<&str, (u64, &str)> = TableDefinition::new("finished");
-/// Each receipt, by the transaction undone and the one that undid it, with
-/// the user it was written for.
-const RECEIPTS: TableDefinition<(&str, &str), &str> = TableDefinition::new("receipts");
-const UNDID: TableDefinition<(&str, &str), ()> = TableDefinition::new("undid");
+/// Each transaction, by its id and its user.
+const TRANSACTIONS: TableDefinition<Pair, Bounds> = TableDefinition::new("transactions");
+/// The row of each entry of a transaction.
+const PARTS: TableDefinition<RowEntry, Pair> = TableDefinition::new("parts");
+/// Each receipt: the transaction undone, the user, and the one that undid it.
+const RECEIPTS: TableDefinition<Triple, ()> = TableDefinition::new("receipts");
+/// The same the other way around: what undid, the user, and what it undid.
+const UNDID: TableDefinition<Triple, ()> = TableDefinition::new("undid");
 /// What each user can undo, by the number of its first entry.
 const OPEN: TableDefinition<(&str, u64), &str> = TableDefinition::new("open");
 const BOUNDARIES: TableDefinition<&str, u64> = TableDefinition::new("boundaries");
@@ -64,6 +86,10 @@ const LEVELS: TableDefinition<(&str, u32), u64> = TableDefinition::new("levels")
 
 const MIGRATED: u8 = 1;
 const REMOVED: u8 = 2;
+/// The entry names a transaction that was at its end, so it is no part of it.
+const AGAIN: u8 = 4;
+/// The command that made the entry undoes a transaction.
+const UNDOES: u8 = 8;
 
 /// One change of one row, as the index has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +99,38 @@ pub struct Place {
     pub time: u64,
     pub removal: bool,
     pub transaction: String,
+    /// Empty when no user made it.
+    pub user: String,
+    /// It came after its transaction was at its end, and is no part of it.
+    pub again: bool,
+    undoes: bool,
+}
+
+/// A transaction: its id, and the user who made it, empty for none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Whose<'a> {
+    pub transaction: &'a str,
+    pub user: &'a str,
+}
+
+impl Whose<'_> {
+    const fn key(&self) -> (&str, &str) {
+        (self.transaction, self.user)
+    }
+}
+
+impl Place {
+    /// The transaction whose id the change has.
+    pub fn whose(&self) -> Whose<'_> {
+        Whose {
+            transaction: &self.transaction,
+            user: &self.user,
+        }
+    }
+
+    pub fn is_part_of(&self, whose: Whose<'_>) -> bool {
+        !self.again && self.whose() == whose
+    }
 }
 
 /// Where a row's state comes from at one number.
@@ -87,8 +145,36 @@ pub enum Source {
 
 pub type Fault = String;
 
-fn fault(error: impl std::fmt::Display) -> Fault {
+thread_local! {
+    /// Whether the index failed on this thread since it was last asked.
+    static FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Every failure of the index is made here, so [`guarded`] knows of it
+/// whatever a reader does with the error.
+pub fn fault(error: impl std::fmt::Display) -> Fault {
+    FAILED.set(true);
     format!("the history index failed: {error}")
+}
+
+/// Runs `call`, and says whether the index failed in it. redb panics on some
+/// damaged files, and that is a failure of the index too.
+pub fn guarded<T>(call: impl FnOnce() -> Result<T, String>) -> (Result<T, String>, bool) {
+    FAILED.set(false);
+    let done = catch_unwind(AssertUnwindSafe(call))
+        .unwrap_or_else(|_| Err(fault("a read or a write of it panicked")));
+    (done, FAILED.replace(false))
+}
+
+/// The user of the command that `origin` names.
+pub fn user_of(origin: &Origin) -> Option<&std::sync::Arc<str>> {
+    // NOTE(ts): an empty name is nobody's, here and in every table.
+    origin
+        .operation
+        .as_ref()?
+        .user
+        .as_ref()
+        .filter(|user| !user.is_empty())
 }
 
 /// The change in `record`, when it is one with its content.
@@ -109,43 +195,43 @@ pub struct Index {
 }
 
 impl Index {
-    /// Opens the index at `path`, and makes it when there is none that reads.
-    pub fn open(path: &Path) -> Result<Self, Fault> {
-        // NOTE(ts): redb panics on some damaged files. The index holds nothing
-        // of its own, so any file that does not open is replaced.
-        let opened = std::panic::catch_unwind(|| {
-            let db = Database::create(path).map_err(fault)?;
-            let form = {
-                let txn = db.begin_read().map_err(fault)?;
-                match txn.open_table(META) {
-                    Ok(meta) => meta.get("form").map_err(fault)?.map(|form| form.value()),
-                    Err(redb::TableError::TableDoesNotExist(_)) => None,
-                    Err(error) => return Err(fault(error)),
-                }
-            };
-            Ok((db, form))
-        });
-        match opened {
-            Ok(Ok((db, Some(FORM)))) => Ok(Self { db, unflushed: 0 }),
-            Ok(Ok((db, _))) => {
-                drop(db);
-                Self::create(path)
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "making the history index again from the journal");
-                Self::create(path)
-            }
-            Err(_) => Self::create(path),
+    /// Opens the index at `path`. `None` when there is no file.
+    ///
+    /// Every page is checked against its checksum, so the time this takes
+    /// grows with the file. A file that does not pass gives an error.
+    pub fn open(path: &Path, cache: usize) -> Result<Option<Self>, Fault> {
+        if !path.try_exists().map_err(fault)? {
+            return Ok(None);
         }
+        let db = Database::builder()
+            .set_cache_size(cache)
+            .set_check_integrity_on_open(true)
+            .open(path)
+            .map_err(fault)?;
+        let index = Self { db, unflushed: 0 };
+        let form = {
+            let txn = index.db.begin_read().map_err(fault)?;
+            let meta = txn.open_table(META).map_err(fault)?;
+            let form = meta.get("form").map_err(fault)?;
+            form.map(|form| form.value())
+        };
+        if form != Some(FORM) {
+            return Err(fault(format!("its form is {form:?}, and not {FORM}")));
+        }
+        index.view()?.has_every_table()?;
+        Ok(Some(index))
     }
 
     /// Makes an empty index at `path`, in place of any file there.
-    pub fn create(path: &Path) -> Result<Self, Fault> {
+    pub fn create(path: &Path, cache: usize) -> Result<Self, Fault> {
         match std::fs::remove_file(path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fault(error)),
             _ => {}
         }
-        let db = Database::create(path).map_err(fault)?;
+        let db = Database::builder()
+            .set_cache_size(cache)
+            .create(path)
+            .map_err(fault)?;
         let index = Self { db, unflushed: 0 };
         let txn = index.write(true)?;
         {
@@ -241,14 +327,13 @@ impl Index {
 /// The tables a write uses.
 struct Tables<'t> {
     rows: Table<'t, RowKey, (u64, bool)>,
-    entries: Table<'t, RowEntry, (u64, u8, &'static str)>,
+    entries: Table<'t, RowEntry, (u64, u8, &'static str, &'static str)>,
     writes: Table<'t, (&'static str, &'static str, &'static str, u64), (u32, u8)>,
     removals: Table<'t, RowEntry, ()>,
-    transactions: Table<'t, &'static str, (u64, u64, bool)>,
-    parts: Table<'t, (&'static str, u64), (&'static str, &'static str)>,
-    finished: Table<'t, &'static str, (u64, &'static str)>,
-    receipts: Table<'t, (&'static str, &'static str), &'static str>,
-    undid: Table<'t, (&'static str, &'static str), ()>,
+    transactions: Table<'t, Pair, Bounds>,
+    parts: Table<'t, RowEntry, Pair>,
+    receipts: Table<'t, Triple, ()>,
+    undid: Table<'t, Triple, ()>,
     open: Table<'t, (&'static str, u64), &'static str>,
     boundaries: Table<'t, &'static str, u64>,
     levels: Table<'t, (&'static str, u32), u64>,
@@ -267,7 +352,6 @@ impl<'t> Tables<'t> {
             removals: txn.open_table(REMOVALS).map_err(fault)?,
             transactions: txn.open_table(TRANSACTIONS).map_err(fault)?,
             parts: txn.open_table(PARTS).map_err(fault)?,
-            finished: txn.open_table(FINISHED).map_err(fault)?,
             receipts: txn.open_table(RECEIPTS).map_err(fault)?,
             undid: txn.open_table(UNDID).map_err(fault)?,
             open: txn.open_table(OPEN).map_err(fault)?,
@@ -319,7 +403,19 @@ impl<'t> Tables<'t> {
         let migrated = change.migration(root).is_some();
         let removal = matches!(change.edit, Edit::Remove(_));
         let origin = change.origin.as_ref();
-        let transaction = origin.map_or("", |origin| &origin.transaction);
+        let whose = Whose {
+            transaction: origin.map_or("", |origin| &origin.transaction),
+            user: origin.and_then(user_of).map_or("", |user| user),
+        };
+        let held = if migrated || whose.transaction.is_empty() {
+            None
+        } else {
+            self.bounds(whose)?
+        };
+        let again = held.is_some_and(|(.., end)| end > 0);
+        let undoes = origin
+            .and_then(|origin| origin.operation.as_ref())
+            .is_some_and(|operation| operation.undoes.is_some());
 
         let passes_over = !migrated && self.passes_over(ty, id, change)?;
         let (count, tangled) = self
@@ -331,9 +427,20 @@ impl<'t> Tables<'t> {
         self.rows
             .insert((ty, id), (count, tangled || passes_over))
             .map_err(fault)?;
-        let flags = if migrated { MIGRATED } else { 0 } | if removal { REMOVED } else { 0 };
+        let flags = [
+            (migrated, MIGRATED),
+            (removal, REMOVED),
+            (again, AGAIN),
+            (undoes, UNDOES),
+        ]
+        .into_iter()
+        .filter(|(is, _)| *is)
+        .fold(0, |flags, (_, flag)| flags | flag);
         self.entries
-            .insert((ty, id, number), (change.time.0, flags, transaction))
+            .insert(
+                (ty, id, number),
+                (change.time.0, flags, whose.transaction, whose.user),
+            )
             .map_err(fault)?;
         match &change.edit {
             Edit::Fields(edits) => {
@@ -349,18 +456,31 @@ impl<'t> Tables<'t> {
                 self.removals.insert((ty, id, number), ()).map_err(fault)?;
             }
         }
-        if migrated || transaction.is_empty() {
+        if migrated || again || whose.transaction.is_empty() {
             return Ok(());
         }
-        self.part(number, change, transaction, (ty, id), removal)
+        let first = held.map_or(number, |(first, ..)| first);
+        let undo = undoes || held.is_some_and(|(_, _, undo, _)| undo);
+        self.transactions
+            .insert(whose.key(), (first, number, undo, 0))
+            .map_err(fault)?;
+        self.parts
+            .insert((whose.transaction, whose.user, number), (ty, id))
+            .map_err(fault)?;
+        self.special(number, change, whose, (ty, id), removal)
     }
 
-    /// Records that entry `number` is part of `transaction`.
-    fn part(
+    fn bounds(&self, whose: Whose<'_>) -> Result<Option<(u64, u64, bool, u64)>, Fault> {
+        bounds(&self.transactions, whose)
+    }
+
+    /// Records what entry `number` means when its row is a receipt or a
+    /// boundary.
+    fn special(
         &mut self,
         number: u64,
         change: &Change,
-        transaction: &str,
+        whose: Whose<'_>,
         (ty, id): (&str, &str),
         removal: bool,
     ) -> Result<(), Fault> {
@@ -369,56 +489,57 @@ impl<'t> Tables<'t> {
             .as_ref()
             .and_then(|origin| origin.operation.as_ref());
         let undoes = operation.and_then(|operation| operation.undoes.as_deref());
-        let user = operation.and_then(|operation| operation.user.as_deref());
-        let (first, undo) = self
-            .transactions
-            .get(transaction)
-            .map_err(fault)?
-            .map_or((number, false), |held| (held.value().0, held.value().2));
-        self.transactions
-            .insert(transaction, (first, number, undo || undoes.is_some()))
-            .map_err(fault)?;
-        self.parts
-            .insert((transaction, number), (ty, id))
-            .map_err(fault)?;
         // NOTE(ts): only the command that undoes can say what it undoes, so an
         // ordinary write of a receipt's row is no receipt.
         if ty == RECEIPT && !removal && undoes == Some(id) {
             self.receipts
-                .insert((id, transaction), user.unwrap_or(""))
+                .insert((id, whose.user, whose.transaction), ())
                 .map_err(fault)?;
-            self.undid.insert((transaction, id), ()).map_err(fault)?;
+            self.undid
+                .insert((whose.transaction, whose.user, id), ())
+                .map_err(fault)?;
         }
         if ty == BOUNDARY
             && !removal
-            && user.is_none()
+            && whose.user.is_empty()
             && operation.is_some_and(|operation| &*operation.command == BOUNDARY_COMMAND)
         {
             self.boundaries.insert(id, number).map_err(fault)?;
         }
-        self.judge_with_undone(transaction)
+        Ok(())
     }
 
+    /// Ends each transaction that `finished` names, has a part, and is not at
+    /// its end yet.
     fn finish(&mut self, number: u64, finished: &Finished) -> Result<(), Fault> {
         for finish in finished.transactions() {
-            let transaction = &*finish.transaction;
-            let Some((first, ..)) = self
-                .transactions
-                .get(transaction)
-                .map_err(fault)?
-                .map(|held| held.value())
-            else {
+            let whose = Whose {
+                transaction: &finish.transaction,
+                user: &finish.user,
+            };
+            let Some((first, last, undo, 0)) = self.bounds(whose)? else {
                 continue;
             };
-            let before = self
-                .finished
-                .insert(transaction, (number, &*finish.user))
-                .map_err(fault)?
-                .map(|held| held.value().1.to_owned());
-            if let Some(user) = before {
-                self.open.remove((&*user, first)).map_err(fault)?;
+            if whose.user.is_empty() {
+                continue;
             }
-            self.judge_with_undone(transaction)?;
+            self.transactions
+                .insert(whose.key(), (first, last, undo, number))
+                .map_err(fault)?;
+            if !undo && !is_undone(&self.transactions, &self.receipts, whose)? {
+                self.open
+                    .insert((whose.user, first), whose.transaction)
+                    .map_err(fault)?;
+            }
+            for undone in thirds(&self.undid, whose)? {
+                let undone = Whose {
+                    transaction: &undone,
+                    ..whose
+                };
+                if let Some((first, ..)) = self.bounds(undone)? {
+                    self.open.remove((whose.user, first)).map_err(fault)?;
+                }
+            }
         }
         Ok(())
     }
@@ -461,50 +582,6 @@ impl<'t> Tables<'t> {
             }
         }
         Ok(false)
-    }
-
-    /// Settles whether `transaction` can be undone, and each one it undid.
-    fn judge_with_undone(&mut self, transaction: &str) -> Result<(), Fault> {
-        self.judge(transaction)?;
-        for undone in pairs(&self.undid, transaction)? {
-            self.judge(&undone)?;
-        }
-        Ok(())
-    }
-
-    fn judge(&mut self, transaction: &str) -> Result<(), Fault> {
-        let Some((first, _, undo)) = self
-            .transactions
-            .get(transaction)
-            .map_err(fault)?
-            .map(|held| held.value())
-        else {
-            return Ok(());
-        };
-        let Some(user) = self
-            .finished
-            .get(transaction)
-            .map_err(fault)?
-            .map(|held| held.value().1.to_owned())
-        else {
-            return Ok(());
-        };
-        let open = !undo
-            && is_complete(&self.transactions, &self.finished, transaction)?
-            && !is_undone(
-                &self.transactions,
-                &self.finished,
-                &self.receipts,
-                transaction,
-            )?;
-        if open {
-            self.open
-                .insert((&*user, first), transaction)
-                .map_err(fault)?;
-        } else {
-            self.open.remove((&*user, first)).map_err(fault)?;
-        }
-        Ok(())
     }
 }
 
@@ -596,65 +673,51 @@ fn written(
     Ok(None)
 }
 
-/// The second part of every key that starts with `first`.
-fn pairs<V: Value + 'static>(
-    table: &impl ReadableTable<(&'static str, &'static str), V>,
-    first: &str,
-) -> Result<Vec<String>, Fault> {
+/// The third part of every key that starts with `whose`.
+fn thirds(table: &impl ReadableTable<Triple, ()>, whose: Whose<'_>) -> Result<Vec<String>, Fault> {
     let mut found = Vec::new();
-    for pair in table.range((first, "")..).map_err(fault)? {
-        let (key, _) = pair.map_err(fault)?;
+    let from = (whose.transaction, whose.user, "");
+    for key in table.range(from..).map_err(fault)? {
+        let (key, ()) = key.map(|(key, _)| (key, ())).map_err(fault)?;
         let key = key.value();
-        if key.0 != first {
+        if (key.0, key.1) != whose.key() {
             break;
         }
-        found.push(key.1.to_owned());
+        found.push(key.2.to_owned());
     }
     Ok(found)
 }
 
-/// Whether a statement covers every entry of `transaction`.
+fn bounds(
+    transactions: &impl ReadableTable<Pair, Bounds>,
+    whose: Whose<'_>,
+) -> Result<Option<(u64, u64, bool, u64)>, Fault> {
+    Ok(transactions
+        .get(whose.key())
+        .map_err(fault)?
+        .map(|held| held.value()))
+}
+
+/// Whether a statement says that `whose` is at its end.
 fn is_complete(
-    transactions: &impl ReadableTable<&'static str, (u64, u64, bool)>,
-    finished: &impl ReadableTable<&'static str, (u64, &'static str)>,
-    transaction: &str,
+    transactions: &impl ReadableTable<Pair, Bounds>,
+    whose: Whose<'_>,
 ) -> Result<bool, Fault> {
-    let last = transactions
-        .get(transaction)
-        .map_err(fault)?
-        .map(|held| held.value().1);
-    let at = finished
-        .get(transaction)
-        .map_err(fault)?
-        .map(|held| held.value().0);
-    Ok(matches!((last, at), (Some(last), Some(at)) if at > last))
+    Ok(bounds(transactions, whose)?.is_some_and(|(.., end)| end > 0))
 }
 
-/// Whether the receipt that `by` wrote stands: `by` is at its end, and the
-/// receipt was written for the user it was finished for.
-fn receipt_stands(
-    transactions: &impl ReadableTable<&'static str, (u64, u64, bool)>,
-    finished: &impl ReadableTable<&'static str, (u64, &'static str)>,
-    receipts: &impl ReadableTable<(&'static str, &'static str), &'static str>,
-    undone: &str,
-    by: &str,
-) -> Result<bool, Fault> {
-    if !is_complete(transactions, finished, by)? {
-        return Ok(false);
-    }
-    let actor = receipts.get((undone, by)).map_err(fault)?;
-    let user = finished.get(by).map_err(fault)?;
-    Ok(matches!((actor, user), (Some(actor), Some(user)) if actor.value() == user.value().1))
-}
-
+/// Whether its user undid `whose`, in a transaction that is at its end.
 fn is_undone(
-    transactions: &impl ReadableTable<&'static str, (u64, u64, bool)>,
-    finished: &impl ReadableTable<&'static str, (u64, &'static str)>,
-    receipts: &impl ReadableTable<(&'static str, &'static str), &'static str>,
-    transaction: &str,
+    transactions: &impl ReadableTable<Pair, Bounds>,
+    receipts: &impl ReadableTable<Triple, ()>,
+    whose: Whose<'_>,
 ) -> Result<bool, Fault> {
-    for by in pairs(receipts, transaction)? {
-        if receipt_stands(transactions, finished, receipts, transaction, &by)? {
+    for by in thirds(receipts, whose)? {
+        let by = Whose {
+            transaction: &by,
+            ..whose
+        };
+        if is_complete(transactions, by)? {
             return Ok(true);
         }
     }
@@ -685,70 +748,112 @@ impl View {
             .map_or(0, |covered| covered.value()))
     }
 
-    /// The first and the last entry of `transaction`.
-    pub fn transaction(&self, transaction: &str) -> Result<Option<(u64, u64)>, Fault> {
-        Ok(self
-            .table(TRANSACTIONS)?
-            .get(transaction)
-            .map_err(fault)?
-            .map(|held| (held.value().0, held.value().1)))
+    fn has_every_table(&self) -> Result<(), Fault> {
+        self.table(META)?;
+        self.table(HEAD)?;
+        self.table(ROWS)?;
+        self.table(ENTRIES)?;
+        self.table(WRITES)?;
+        self.table(REMOVALS)?;
+        self.table(TRANSACTIONS)?;
+        self.table(PARTS)?;
+        self.table(RECEIPTS)?;
+        self.table(UNDID)?;
+        self.table(OPEN)?;
+        self.table(BOUNDARIES)?;
+        self.table(LEVELS)?;
+        self.table(IDS)?;
+        Ok(())
     }
 
-    /// The first `limit` entries of `transaction`, each with its row.
-    pub fn parts(
-        &self,
-        transaction: &str,
-        limit: usize,
-    ) -> Result<Vec<(u64, String, String)>, Fault> {
-        self.table(PARTS)?
-            .range((transaction, 0)..=(transaction, u64::MAX))
+    /// The first entry of `whose`, and the one that says it is at its end.
+    pub fn transaction(&self, whose: Whose<'_>) -> Result<Option<(u64, Option<u64>)>, Fault> {
+        Ok(bounds(&self.table(TRANSACTIONS)?, whose)?
+            .map(|(first, _, _, end)| (first, Some(end).filter(|end| *end > 0))))
+    }
+
+    /// Everybody who used the id `transaction`, with the empty name for a
+    /// change that no user made.
+    pub fn users(&self, transaction: &str) -> Result<Vec<String>, Fault> {
+        let mut users = Vec::new();
+        for found in self
+            .table(TRANSACTIONS)?
+            .range((transaction, "")..)
             .map_err(fault)?
-            .take(limit)
+        {
+            let (key, _) = found.map_err(fault)?;
+            let key = key.value();
+            if key.0 != transaction {
+                break;
+            }
+            users.push(key.1.to_owned());
+        }
+        Ok(users)
+    }
+
+    /// Each entry of `whose`, with its row.
+    pub fn parts(&self, whose: Whose<'_>) -> Result<Vec<(u64, String, String)>, Fault> {
+        let (transaction, user) = whose.key();
+        self.table(PARTS)?
+            .range((transaction, user, 0)..=(transaction, user, u64::MAX))
+            .map_err(fault)?
             .map(|part| {
                 let (key, row) = part.map_err(fault)?;
                 let (ty, id) = row.value();
-                Ok((key.value().1, ty.to_owned(), id.to_owned()))
+                Ok((key.value().2, ty.to_owned(), id.to_owned()))
             })
             .collect()
     }
 
-    pub fn is_complete(&self, transaction: &str) -> Result<bool, Fault> {
-        is_complete(
-            &self.table(TRANSACTIONS)?,
-            &self.table(FINISHED)?,
-            transaction,
-        )
+    pub fn is_part(&self, whose: Whose<'_>, number: u64) -> Result<bool, Fault> {
+        let key = (whose.transaction, whose.user, number);
+        Ok(self.table(PARTS)?.get(key).map_err(fault)?.is_some())
     }
 
-    pub fn is_undone(&self, transaction: &str) -> Result<bool, Fault> {
-        is_undone(
-            &self.table(TRANSACTIONS)?,
-            &self.table(FINISHED)?,
-            &self.table(RECEIPTS)?,
-            transaction,
-        )
+    pub fn is_undone(&self, whose: Whose<'_>) -> Result<bool, Fault> {
+        is_undone(&self.table(TRANSACTIONS)?, &self.table(RECEIPTS)?, whose)
     }
 
-    /// Whether `transaction` was undone, or is an undo that stands. Its
-    /// changes then cancel out and are nobody's newer change.
-    pub fn is_compensated(&self, transaction: &str) -> Result<bool, Fault> {
-        if transaction.is_empty() {
+    /// Whether `whose` is an undo that stands.
+    pub fn is_undo(&self, whose: Whose<'_>) -> Result<bool, Fault> {
+        Ok(is_complete(&self.table(TRANSACTIONS)?, whose)?
+            && !thirds(&self.table(UNDID)?, whose)?.is_empty())
+    }
+
+    /// Whether the change at `place` cancels out with another, because its
+    /// transaction was undone or is an undo that stands. It is then nobody's
+    /// newer change. What an undo still does after its end belongs to it too.
+    pub fn is_compensated(&self, place: &Place) -> Result<bool, Fault> {
+        if place.transaction.is_empty() || (place.again && !place.undoes) {
             return Ok(false);
         }
-        if self.is_undone(transaction)? {
-            return Ok(true);
-        }
-        let (transactions, finished, receipts) = (
-            self.table(TRANSACTIONS)?,
-            self.table(FINISHED)?,
-            self.table(RECEIPTS)?,
-        );
-        for undone in pairs(&self.table(UNDID)?, transaction)? {
-            if receipt_stands(&transactions, &finished, &receipts, &undone, transaction)? {
+        Ok(self.is_undo(place.whose())? || (!place.again && self.is_undone(place.whose())?))
+    }
+
+    /// Calls `each` with every change of a row that is in the way of an undo of
+    /// `whose`, oldest first, until it returns `false`. `first` and `last` are
+    /// the entries of `whose` on the row.
+    ///
+    /// A change of somebody else's between them would be lost by an undo that
+    /// puts back what was before the first, so theirs count from the first on.
+    /// The user's own do not, because the transaction went over them.
+    pub fn in_the_way(
+        &self,
+        whose: Whose<'_>,
+        (ty, id): (&str, &str),
+        (first, last): (u64, u64),
+        mut each: impl FnMut(Place) -> Result<bool, Fault>,
+    ) -> Result<(), Fault> {
+        self.changes(ty, id, first, u64::MAX, |place| {
+            let own = place.user == whose.user && !whose.user.is_empty();
+            if place.is_part_of(whose)
+                || (own && place.number < last)
+                || self.is_compensated(&place)?
+            {
                 return Ok(true);
             }
-        }
-        Ok(false)
+            each(place)
+        })
     }
 
     pub fn has_boundary(&self, id: &str) -> Result<bool, Fault> {
@@ -817,7 +922,7 @@ impl View {
             .rev()
         {
             let (key, value) = found.map_err(fault)?;
-            let (time, flags, transaction) = value.value();
+            let (time, flags, transaction, user) = value.value();
             if flags & MIGRATED != 0 {
                 continue;
             }
@@ -826,6 +931,9 @@ impl View {
                 time,
                 removal: flags & REMOVED != 0,
                 transaction: transaction.to_owned(),
+                user: user.to_owned(),
+                again: flags & AGAIN != 0,
+                undoes: flags & UNDOES != 0,
             };
             if !each(place)? {
                 break;

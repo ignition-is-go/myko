@@ -1,14 +1,15 @@
 //! The live undo list of each user, fed by what reaches the disk.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use myko::{
     entities::undo::{
         UNDO_DIFF_ENTITIES, UNDO_LIST_CAPACITY, UNDO_LIST_KEYS_PER_TRANSACTION, UndoListChange,
-        UndoListEngine, UndoListSeed, UndoLogSnapshot, UndoPreviewAccumulator, UndoPreviewInput,
+        UndoListEngine, UndoListKey, UndoListSeed, UndoLogSnapshot, UndoPreviewAccumulator,
+        UndoPreviewInput,
     },
     hyphae::{Cell, CellImmutable, CellMutable, Mutable as _},
     item::is_undoable_entity,
@@ -17,7 +18,11 @@ use myko::{
 use myko_entry::Finish;
 use serde_json::Value;
 
-use super::{History, Reading, key, row_id, written_at};
+use super::{
+    History, Reading,
+    index::{View, Whose},
+    key, row_id, written_at,
+};
 
 /// Rows of all listed transactions whose later changes are looked up.
 const KEYS: usize = 8192;
@@ -31,12 +36,31 @@ const ROWS_BYTES: usize = 64 << 10;
 /// What one entry on the disk means for the list.
 pub enum Made {
     Change(Box<UndoListChange>),
-    Finished(Vec<Finish>),
+    /// The entry that says it, and what it says.
+    Finished(u64, Vec<Finish>),
+}
+
+/// The transaction `whose` as the lists know it.
+fn listed_as(whose: Whose<'_>, again: bool) -> UndoListKey {
+    UndoListKey {
+        transaction_id: whose.transaction.into(),
+        user: Some(whose.user.into()),
+        again,
+    }
+}
+
+fn whose_of(change: &UndoListChange) -> Whose<'_> {
+    Whose {
+        transaction: &change.transaction.transaction_id,
+        user: change.user_id.as_deref().unwrap_or_default(),
+    }
 }
 
 enum Job {
     Stored(u64, Vec<Made>),
     Hydrate(Arc<str>),
+    /// The index was made again.
+    Remade,
 }
 
 pub struct Live {
@@ -56,6 +80,8 @@ impl Live {
             committed: Cell::new(None),
         });
         let weak = Arc::downgrade(&live);
+        let remade = live.jobs.clone();
+        history.when_remade(move || drop(remade.send(Job::Remade)));
         std::thread::Builder::new()
             .name("myko-node-history".to_owned())
             .spawn(move || {
@@ -94,29 +120,26 @@ impl Live {
         cell
     }
 
-    fn run(&self, history: &History, job: Job, failed: &mut HashSet<Arc<str>>) {
+    fn run(&self, history: &Arc<History>, job: Job, failed: &mut HashSet<Arc<str>>) {
         match job {
             Job::Stored(head, made) => {
-                let mut changes = Vec::new();
-                for made in made {
-                    match made {
-                        Made::Change(change) => changes.push(*change),
-                        Made::Finished(finishes) => {
-                            self.changed(head, &std::mem::take(&mut changes));
-                            for finish in finishes {
-                                self.finished(history, head, &finish);
-                            }
-                        }
-                    }
+                if let Err(error) = self.store(history, head, made) {
+                    // The lists cannot be kept up, so each is read again.
+                    tracing::warn!(%error, "the undo lists are read again");
+                    failed.extend(self.engine().watched());
                 }
-                self.changed(head, &changes);
                 // An outage is over once a commit is in the index again.
                 for user in failed.drain() {
                     drop(self.jobs.send(Job::Hydrate(user)));
                 }
             }
+            Job::Remade => {
+                for user in failed.drain() {
+                    drop(self.jobs.send(Job::Hydrate(user)));
+                }
+            }
             Job::Hydrate(user) => {
-                let publications = match hydrate(history, &user) {
+                let publications = match history.checked(|| hydrate(history, &user)) {
                     Ok((cutoff, seeds, more)) => {
                         failed.remove(&user);
                         self.engine().hydrate(&user, cutoff, seeds, more)
@@ -133,6 +156,69 @@ impl Live {
         }
     }
 
+    fn store(&self, history: &Arc<History>, head: u64, made: Vec<Made>) -> Result<(), String> {
+        let mut changes = Vec::new();
+        let mut groups = Vec::new();
+        let committed = made
+            .iter()
+            .filter_map(|made| match made {
+                Made::Change(change) => Some(Arc::new(CommittedHistoryEvent {
+                    key: change.key.clone(),
+                    row_id: change.row_id,
+                })),
+                Made::Finished(..) => None,
+            })
+            .collect::<Vec<_>>();
+        let kept = history.checked(|| {
+            let view = history.view()?;
+            for made in made {
+                match made {
+                    Made::Change(mut change) => {
+                        let whose = whose_of(&change);
+                        let number = u64::try_from(change.row_id).unwrap_or_default();
+                        let again =
+                            !whose.transaction.is_empty() && !view.is_part(whose, number)?;
+                        // What an undo does after its end belongs to it.
+                        let passed = again && change.undo && view.is_undo(whose)?;
+                        change.transaction = listed_as(whose, again);
+                        if !passed {
+                            changes.push(*change);
+                        }
+                    }
+                    Made::Finished(number, finishes) => {
+                        let mut ended = Vec::new();
+                        for finish in finishes {
+                            let whose = Whose {
+                                transaction: &finish.transaction,
+                                user: &finish.user,
+                            };
+                            match view.transaction(whose)? {
+                                Some((first, Some(end))) if end == number => {
+                                    ended.push((finish, first));
+                                }
+                                // Only its first end counts.
+                                _ => {}
+                            }
+                        }
+                        groups.push((std::mem::take(&mut changes), ended));
+                    }
+                }
+            }
+            for (changes, ended) in &groups {
+                self.changed(head, changes);
+                for (finish, first) in ended {
+                    self.finished(&view, head, finish, *first)?;
+                }
+            }
+            self.changed(head, &changes);
+            Ok(())
+        });
+        for event in committed {
+            self.committed.set(Some(event));
+        }
+        kept
+    }
+
     fn changed(&self, head: u64, changes: &[UndoListChange]) {
         if changes.is_empty() {
             return;
@@ -141,33 +227,57 @@ impl Live {
         for publication in publications {
             publication.publish();
         }
-        for change in changes {
-            self.committed.set(Some(Arc::new(CommittedHistoryEvent {
-                key: change.key.clone(),
-                row_id: change.row_id,
-            })));
-        }
     }
 
-    fn finished(&self, history: &History, head: u64, finish: &Finish) {
-        let first = history
-            .view()
-            .and_then(|view| view.transaction(&finish.transaction));
-        let Ok(Some((first, _))) = first else {
-            // The list cannot be kept up, so it is read again.
-            drop(self.jobs.send(Job::Hydrate(Arc::clone(&finish.user))));
-            return;
+    fn finished(&self, view: &View, head: u64, finish: &Finish, first: u64) -> Result<(), String> {
+        let whose = Whose {
+            transaction: &finish.transaction,
+            user: &finish.user,
         };
-        let (publications, refill) =
+        let is_watched = self.engine().watched().contains(&finish.user);
+        // The engine sees only what comes after the end. Somebody who changed
+        // a row before it is found in the index.
+        let crossed = is_watched && is_crossed(view, whose)?;
+        let (publications, mut refill) =
             self.engine()
-                .complete(head, &finish.transaction, &finish.user, row_id(first));
+                .complete(head, &listed_as(whose, false), &finish.user, row_id(first));
+        if crossed && !refill.contains(&finish.user) {
+            refill.push(Arc::clone(&finish.user));
+        }
         for publication in publications {
             publication.publish();
         }
         for user in refill {
             drop(self.jobs.send(Job::Hydrate(user)));
         }
+        Ok(())
     }
+}
+
+/// Whether anything is in the way of an undo of `whose`.
+fn is_crossed(view: &View, whose: Whose<'_>) -> Result<bool, String> {
+    let mut crossed = false;
+    for ((ty, id), bounds) in rows_of(&view.parts(whose)?) {
+        view.in_the_way(whose, (ty, id), bounds, |_| {
+            crossed = true;
+            Ok(false)
+        })?;
+        if crossed {
+            break;
+        }
+    }
+    Ok(crossed)
+}
+
+/// Each row among `parts`, with its first and its last entry there.
+fn rows_of(parts: &Parts) -> BTreeMap<(&str, &str), (u64, u64)> {
+    let mut rows = BTreeMap::new();
+    for (number, ty, id) in parts {
+        rows.entry((&**ty, &**id))
+            .and_modify(|bounds: &mut (u64, u64)| bounds.1 = *number)
+            .or_insert((*number, *number));
+    }
+    rows
 }
 
 /// The list of `user` as the index has it: the entry it reaches to, what can
@@ -175,10 +285,10 @@ impl Live {
 fn hydrate(history: &History, user: &str) -> Result<(u64, Vec<UndoListSeed>, bool), String> {
     let mut reading = history.read()?;
     let mut found = Vec::new();
-    reading.open(user, u64::MAX, |first, transaction| {
-        let parts = reading.view.parts(transaction, usize::MAX)?;
+    reading.open(user, u64::MAX, |first, whose| {
+        let parts = reading.view.parts(whose)?;
         if parts.iter().any(|(_, ty, _)| is_undoable_entity(ty)) {
-            found.push((first, transaction.to_owned(), parts));
+            found.push((first, whose.transaction.to_owned(), parts));
         }
         Ok(found.len() <= UNDO_LIST_CAPACITY)
     })?;
@@ -186,14 +296,16 @@ fn hydrate(history: &History, user: &str) -> Result<(u64, Vec<UndoListSeed>, boo
     found.truncate(UNDO_LIST_CAPACITY);
 
     let mut keys = KEYS;
-    let mut compensated = HashMap::new();
     let mut seeds = Vec::new();
     for (first, transaction, parts) in found {
         if let Some(seed) = seed(
             &mut reading,
-            &mut compensated,
             &mut keys,
-            (first, &transaction),
+            first,
+            Whose {
+                transaction: &transaction,
+                user,
+            },
             &parts,
         )? {
             seeds.push(seed);
@@ -207,9 +319,9 @@ type Parts = [(u64, String, String)];
 
 fn seed(
     reading: &mut Reading<'_>,
-    compensated: &mut HashMap<String, bool>,
     keys: &mut usize,
-    (first, transaction): (u64, &str),
+    first: u64,
+    whose: Whose<'_>,
     parts: &Parts,
 ) -> Result<Option<UndoListSeed>, String> {
     let truncated = parts.len() > UNDO_LIST_KEYS_PER_TRANSACTION;
@@ -224,10 +336,10 @@ fn seed(
         return Ok(None);
     };
     seed.mixed = parts.iter().any(|(_, ty, _)| !is_undoable_entity(ty));
-    if truncated && let Some((last, ..)) = parts.last() {
-        // A row's last change may be past the ones looked at here, and a
-        // change before it is no later change of somebody else's.
-        for held in seed.keys.values_mut() {
+    let rows = rows_of(parts);
+    // A row's last change may be past the ones looked at here.
+    for (key, held) in &mut seed.keys {
+        if let Some((_, last)) = rows.get(&(&*key.item_type, &*key.item_id)) {
             *held = row_id(*last);
         }
     }
@@ -236,7 +348,7 @@ fn seed(
         seed.entry.details_truncated = true;
     }
     *keys = keys.saturating_sub(seed.keys.len());
-    block(reading, compensated, transaction, &mut seed)?;
+    block(reading, whose, &rows, &mut seed)?;
     compare(reading, parts, &mut seed)?;
     Ok(Some(seed))
 }
@@ -257,7 +369,7 @@ fn listed(
         .map_or_else(|| (Arc::from(""), None), super::provenance_of);
     let mut listed = UndoListChange {
         row_id: row_id(number),
-        transaction_id: Arc::clone(&transaction),
+        transaction: Arc::clone(&transaction).into(),
         key: key(ty, id),
         user_id: None,
         command: "Edit".into(),
@@ -276,6 +388,9 @@ fn listed(
             .map(|user| Arc::from(user.as_ref()));
         listed.command = provenance.command_id;
     }
+    let whose = whose_of(&listed);
+    let again = !whose.transaction.is_empty() && !reading.view.is_part(whose, number)?;
+    listed.transaction = listed_as(whose, again);
     if labels && let Ok(ty) = reading.ty(ty) {
         let event = reading.event(&ty, id, number)?;
         listed.label = event
@@ -289,32 +404,26 @@ fn listed(
     Ok(listed)
 }
 
-/// Finds the later changes of others to the rows of `seed`.
+/// Finds who is in the way of an undo of `seed`, which is `whose`.
 fn block(
     reading: &mut Reading<'_>,
-    compensated: &mut HashMap<String, bool>,
-    transaction: &str,
+    whose: Whose<'_>,
+    rows: &BTreeMap<(&str, &str), (u64, u64)>,
     seed: &mut UndoListSeed,
 ) -> Result<(), String> {
-    let mut found: BTreeMap<String, (u64, String, String)> = BTreeMap::new();
-    for (key, last) in &seed.keys {
-        let after = u64::try_from(*last).unwrap_or(u64::MAX);
-        let view = &reading.view;
-        view.changes(&key.item_type, &key.item_id, after, u64::MAX, |place| {
-            let known = compensated.get(&place.transaction).copied();
-            let cancels = known.map_or_else(|| view.is_compensated(&place.transaction), Ok)?;
-            if known.is_none() {
-                compensated.insert(place.transaction.clone(), cancels);
-            }
-            if place.transaction != transaction && !cancels {
-                let held = found.entry(place.transaction).or_default();
-                if place.number > held.0 {
-                    *held = (
-                        place.number,
-                        key.item_type.to_string(),
-                        key.item_id.to_string(),
-                    );
-                }
+    // By its transaction, its user, and whether it is no part of that one.
+    let mut found: BTreeMap<(String, String, bool), (u64, String, String)> = BTreeMap::new();
+    for key in seed.keys.keys() {
+        let row = (&*key.item_type, &*key.item_id);
+        let Some(bounds) = rows.get(&row) else {
+            continue;
+        };
+        reading.view.in_the_way(whose, row, *bounds, |place| {
+            let held = found
+                .entry((place.transaction, place.user, place.again))
+                .or_default();
+            if place.number > held.0 {
+                *held = (place.number, row.0.to_owned(), row.1.to_owned());
             }
             Ok(found.len() <= BLOCKERS)
         })?;

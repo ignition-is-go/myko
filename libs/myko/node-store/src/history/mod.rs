@@ -17,6 +17,13 @@
 //! reads, and refuses when the flush fails, so it never decides without a
 //! write it accepted.
 //!
+//! # When the index is damaged
+//!
+//! A start checks the whole index file and makes a bad one again before it
+//! ends. An index that fails while the store runs is made again on a thread of
+//! its own. Until that is done every call says so and answers nothing else.
+//! Writes go on.
+//!
 //! [`HistoryReplayProvider`]: myko::server::HistoryReplayProvider
 
 mod feed;
@@ -27,7 +34,12 @@ mod provider;
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+        RwLockWriteGuard,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use myko::{
@@ -43,13 +55,28 @@ use myko_journal::{Journal, Record};
 use myko_node::{Build, Shown, shown_by};
 use serde_json::{Map, Value};
 
-use self::index::{Index, Source, View, change_of};
+pub use self::index::user_of;
+use self::index::{Index, Source, View, Whose, change_of};
 pub use self::list::{Live, Made};
 pub use self::provider::Provider;
 use crate::grouped::{Grouped, Stored};
 
 /// The name of the index file in a data folder.
 const INDEX_FILE: &str = "history.redb";
+
+/// The most memory the pages of the index take, in bytes. 64 MiB when unset.
+pub const CACHE_ENV: &str = "MYKO_NODE_STORE_HISTORY_CACHE_BYTES";
+const CACHE_DEFAULT: usize = 64 << 20;
+
+fn cache() -> Result<usize, String> {
+    match std::env::var(CACHE_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(CACHE_DEFAULT),
+        text => text
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or_else(|| format!("{CACHE_ENV} is not a number of bytes")),
+    }
+}
 
 /// Reads one entry of the node's own chain from the disk.
 trait Chain: Send + Sync {
@@ -88,6 +115,9 @@ impl<J: Journal + Send> Chain for Own<J> {
 /// The node's thread writes the index. Any thread reads it.
 pub struct History {
     index: RwLock<Option<Index>>,
+    path: PathBuf,
+    /// The bytes of page cache of the index.
+    cache: usize,
     chain: Box<dyn Chain>,
     id: ChainId,
     root: Root,
@@ -98,14 +128,25 @@ pub struct History {
     state: Mutex<State>,
     /// Woken when more is in the index, and when the store closes.
     moved: Condvar,
+    /// Called once the index is there again.
+    remade: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called when the journal does not give an entry it holds.
+    unreadable: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[derive(Default)]
 struct State {
     /// The last entry in the index.
     covered: u64,
+    /// The last entry of the chain in the journal.
+    head: u64,
+    /// Why this journal has no order that the index could follow. Nothing that
+    /// is written here changes that.
+    foreign: Option<String>,
     /// Why the index does not hold what the journal holds.
     failure: Option<String>,
+    /// Makes the index again. `None` when no thread does.
+    remaking: Option<JoinHandle<()>>,
     closed: bool,
 }
 
@@ -127,7 +168,7 @@ impl Opening {
         newest: Option<ChainHead>,
     ) -> Result<Arc<History>, String> {
         let head = newest.map_or(0, |head| head.number.get());
-        History::open(self, journal.stored(), head).map(Arc::new)
+        History::open(self, journal.stored(), head)
     }
 }
 
@@ -138,51 +179,234 @@ const CLOSED: &str = "the node store is closed, and its history with it";
 
 impl History {
     /// Opens the index beside the journal, and reads into it what the journal
-    /// holds up to entry `head` and it does not.
+    /// holds up to entry `head` and it does not. An index that is not whole or
+    /// not of this journal is made again.
     fn open<J: Journal + Send + 'static>(
         opening: Opening,
         journal: Stored<J>,
         head: u64,
-    ) -> Result<Self, String> {
-        let path = opening.folder.join(INDEX_FILE);
+    ) -> Result<Arc<Self>, String> {
         let chain = Own {
             chain: opening.chain,
             journal,
         };
-        let mut index = Index::open(&path)?;
-        let fits = match index.head()? {
-            None => true,
-            Some((id, covered, entry)) => {
-                id == opening.chain.to_string()
-                    && covered <= head
-                    && chain.at(covered)?.header().id().to_string() == entry
-            }
-        };
-        if !fits {
-            tracing::warn!("the history index is not of this journal; making it again");
-            drop(index);
-            index = Index::create(&path)?;
-        }
         let others = chain.others()?;
-        let history = Self {
-            index: RwLock::new(Some(index)),
+        let foreign = (others > 0).then(|| {
+            format!(
+                "the journal holds {others} chain(s) of other nodes, and undo, history and replay \
+                 read one chain"
+            )
+        });
+        let history = Arc::new(Self {
+            index: RwLock::new(None),
+            path: opening.folder.join(INDEX_FILE),
+            cache: cache()?,
             chain: Box::new(chain),
             id: opening.chain,
             root: opening.root,
             build: opening.build,
             packages: opening.packages,
             host: opening.host,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                head,
+                foreign,
+                ..State::default()
+            }),
             moved: Condvar::new(),
+            remade: OnceLock::new(),
+            unreadable: OnceLock::new(),
+        });
+        let (index, failed) = index::guarded(|| history.open_index(head));
+        let index = match index {
+            Ok(index) => index,
+            Err(error) if failed => {
+                tracing::warn!(%error, "making the history index again from the journal");
+                let (index, failed) = index::guarded(|| history.make_index());
+                match index {
+                    Ok(index) => index,
+                    // The rows are all there, so the store serves them.
+                    Err(error) if failed => {
+                        history.remake(&error);
+                        return Ok(history);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
         };
-        history.catch_up(head)?;
-        if others > 0 {
-            history.lock().failure = Some(format!(
-                "the journal holds {others} chain(s) of other nodes, and undo, history and replay \
-                 read one chain"
-            ));
-        }
+        *history.index_mut() = Some(index);
+        history.lock().covered = head;
         Ok(history)
+    }
+
+    /// The index in its file, checked and up to entry `head`.
+    fn open_index(&self, head: u64) -> Result<Index, String> {
+        let Some(mut index) = Index::open(&self.path, self.cache)? else {
+            return self.make_index();
+        };
+        if let Some((chain, covered, entry)) = index.head()? {
+            let is_ours = chain == self.id.to_string()
+                && covered <= head
+                && self.record(covered)?.header().id().to_string() == entry;
+            if !is_ours {
+                return Err(index::fault("it is not of this journal"));
+            }
+        }
+        while self.step(&mut index, head)? {}
+        Ok(index)
+    }
+
+    /// A new index of everything the journal holds.
+    fn make_index(&self) -> Result<Index, String> {
+        let mut index = Index::create(&self.path, self.cache)?;
+        loop {
+            let (head, closed) = {
+                let state = self.lock();
+                (state.head, state.closed)
+            };
+            if closed {
+                return Err(CLOSED.to_owned());
+            }
+            if !self.step(&mut index, head)? {
+                return Ok(index);
+            }
+        }
+    }
+
+    /// Reads into `index` some of what it lacks up to entry `head`. Returns
+    /// whether it lacked anything.
+    fn step(&self, index: &mut Index, head: u64) -> Result<bool, String> {
+        let covered = index.head()?.map_or(0, |(_, covered, _)| covered);
+        let records = (covered.saturating_add(1)..=head)
+            .take(STEP)
+            .map(|number| self.record(number))
+            .collect::<Result<Vec<_>, _>>()?;
+        index.take(&self.root, &records)?;
+        Ok(!records.is_empty())
+    }
+
+    /// Has the index made again on a thread of its own, unless one does. Every
+    /// call refuses until it is there.
+    fn remake(self: &Arc<Self>, why: &str) {
+        let mut state = self.lock();
+        if state.closed || state.remaking.is_some() {
+            return;
+        }
+        tracing::error!(
+            error = why,
+            "making the history index again from the journal"
+        );
+        state.failure = Some(format!("its index is made again: {why}"));
+        let history = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("myko-node-index".to_owned())
+            .spawn(move || history.make_again());
+        match spawned {
+            Ok(thread) => state.remaking = Some(thread),
+            Err(error) => {
+                tracing::error!(%error, "no thread makes the history index again");
+            }
+        }
+    }
+
+    fn make_again(&self) {
+        // A damaged file can make redb panic as it is closed.
+        let old = self.index_mut().take();
+        drop(index::guarded(|| {
+            drop(old);
+            Ok(())
+        }));
+        loop {
+            let started = Instant::now();
+            let (made, _) = index::guarded(|| self.make_index());
+            let made = made.and_then(|index| self.put_in_place(index));
+            match made {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    // It takes at most a tenth of a processor while it cannot.
+                    let rest = started
+                        .elapsed()
+                        .saturating_mul(10)
+                        .max(Duration::from_secs(1));
+                    let mut state = self.lock();
+                    if state.closed {
+                        return;
+                    }
+                    tracing::error!(%error, retry_in = ?rest, "the history index was not made");
+                    state.failure = Some(error);
+                    drop(
+                        self.moved
+                            .wait_timeout_while(state, rest, |state| !state.closed)
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
+            }
+            if self.lock().closed {
+                return;
+            }
+        }
+        tracing::info!("the history index is there again");
+        self.moved.notify_all();
+        if let Some(remade) = self.remade.get() {
+            remade();
+        }
+    }
+
+    /// Puts a new index in use, once it holds everything that is stored. While
+    /// it is not in use, the store only says how far the journal is.
+    fn put_in_place(&self, mut index: Index) -> Result<bool, String> {
+        loop {
+            let mut state = self.lock();
+            if state.closed {
+                return Ok(false);
+            }
+            let head = state.head;
+            let covered = index.head()?.map_or(0, |(_, covered, _)| covered);
+            if covered == head {
+                *self.index_mut() = Some(index);
+                state.covered = head;
+                state.failure = None;
+                state.remaking = None;
+                return Ok(true);
+            }
+            drop(state);
+            let (stepped, _) = index::guarded(|| self.step(&mut index, head));
+            stepped?;
+        }
+    }
+
+    /// Calls `then` each time the journal does not give an entry it holds.
+    pub(crate) fn when_unreadable(&self, then: impl Fn() + Send + Sync + 'static) {
+        drop(self.unreadable.set(Box::new(then)));
+    }
+
+    /// Entry `number` of the chain.
+    fn record(&self, number: u64) -> Result<Record, String> {
+        self.chain.at(number).inspect_err(|_| {
+            if let Some(unreadable) = self.unreadable.get() {
+                unreadable();
+            }
+        })
+    }
+
+    /// Calls `then` each time the index was made again while the store runs.
+    fn when_remade(&self, then: impl Fn() + Send + Sync + 'static) {
+        drop(self.remade.set(Box::new(then)));
+    }
+
+    /// Runs `read`. When the index fails in it, nothing it found is trusted,
+    /// and the index is made again.
+    fn checked<T>(self: &Arc<Self>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let (found, failed) = index::guarded(read);
+        if !failed {
+            return found;
+        }
+        let why = found
+            .err()
+            .unwrap_or_else(|| "a read of it failed".to_owned());
+        self.remake(&why);
+        Err(format!("history is not available: {why}"))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -193,95 +417,100 @@ impl History {
         self.index.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads what the index lacks up to entry `head` from the journal.
-    fn catch_up(&self, head: u64) -> Result<(), String> {
-        loop {
-            let covered = self
-                .index()
-                .as_ref()
-                .ok_or(CLOSED)?
-                .head()?
-                .map_or(0, |(_, covered, _)| covered);
-            self.lock().covered = covered;
-            let numbers: Vec<u64> = (covered.saturating_add(1)..=head).take(STEP).collect();
-            if numbers.is_empty() {
-                self.moved.notify_all();
-                return Ok(());
-            }
-            let records = numbers
-                .into_iter()
-                .map(|number| self.chain.at(number))
-                .collect::<Result<Vec<_>, _>>()?;
-            self.index
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_mut()
-                .ok_or(CLOSED)?
-                .take(&self.root, &records)?;
-        }
+    fn index_mut(&self) -> RwLockWriteGuard<'_, Option<Index>> {
+        self.index.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes in `records`, which the journal has just stored and which end at
-    /// entry `head`. When the index cannot, every call says why until it can.
-    pub(crate) fn stored(&self, records: &[Record], head: u64) {
-        let next = self.lock().covered.saturating_add(1);
-        let follows = records
-            .first()
-            .is_some_and(|record| record.number().get() == next);
-        let taken = if follows {
-            self.index
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_mut()
-                .ok_or_else(|| CLOSED.to_owned())
-                .and_then(|index| index.take(&self.root, records))
-        } else {
-            self.catch_up(head)
+    /// entry `head`. When the index cannot, it is made again.
+    pub(crate) fn stored(self: &Arc<Self>, records: &[Record], head: u64) {
+        let next = {
+            let mut state = self.lock();
+            state.head = head;
+            if state.failure.is_some() {
+                return;
+            }
+            state.covered.saturating_add(1)
         };
-        let mut state = self.lock();
+        let (taken, _) = index::guarded(|| {
+            if records
+                .first()
+                .is_none_or(|record| record.number().get() != next)
+            {
+                return Err(index::fault(format!("it ends before entry {next}")));
+            }
+            self.index_mut()
+                .as_mut()
+                .ok_or(CLOSED)?
+                .take(&self.root, records)
+        });
         match taken {
-            Ok(()) => {
-                state.covered = head;
-                state.failure = None;
-            }
-            Err(error) => {
-                tracing::error!(%error, "the history index is behind the journal");
-                state.failure = Some(error);
-            }
+            Ok(()) => self.lock().covered = head,
+            Err(error) => self.remake(&error),
         }
-        drop(state);
         self.moved.notify_all();
     }
 
-    pub(crate) fn has_transaction(&self, transaction: &str) -> Result<bool, String> {
-        Ok(self.view()?.transaction(transaction)?.is_some())
+    /// Whether `user` made a change with the transaction id `transaction`,
+    /// and no entry says that it is at its end.
+    pub(crate) fn is_running(
+        self: &Arc<Self>,
+        transaction: &str,
+        user: &str,
+    ) -> Result<bool, String> {
+        let whose = Whose { transaction, user };
+        let found = self.checked(|| self.view_of_own_chain()?.transaction(whose))?;
+        Ok(matches!(found, Some((_, None))))
+    }
+
+    /// Who made the last change of a row, with the empty name for no user.
+    /// `None` when nobody changed it.
+    pub(crate) fn last_writer(
+        self: &Arc<Self>,
+        ty: &str,
+        id: &str,
+    ) -> Result<Option<String>, String> {
+        self.checked(|| {
+            let last = self.view_of_own_chain()?.newest(ty, id, u64::MAX)?;
+            Ok(last.map(|place| place.user))
+        })
     }
 
     /// Flushes the index and lets go of both files.
     pub(crate) fn close(&self) {
-        let index = self
-            .index
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(mut index) = index
-            && let Err(error) = index.flush()
-        {
+        let remaking = {
+            let mut state = self.lock();
+            state.closed = true;
+            state.remaking.take()
+        };
+        self.moved.notify_all();
+        if let Some(thread) = remaking {
+            drop(thread.join());
+        }
+        let index = self.index_mut().take();
+        let (flushed, _) = index::guarded(|| index.map_or(Ok(()), |mut index| index.flush()));
+        if let Err(error) = flushed {
             tracing::warn!(%error, "the next open reads part of the history index again");
         }
-        self.lock().closed = true;
-        self.moved.notify_all();
         self.chain.close();
     }
 
     fn view(&self) -> Result<View, String> {
+        if let Some(foreign) = &self.lock().foreign {
+            return Err(format!("history is not available: {foreign}"));
+        }
+        self.view_of_own_chain()
+    }
+
+    /// As [`Self::view`], for what the node's own chain alone decides.
+    fn view_of_own_chain(&self) -> Result<View, String> {
         if let Some(failure) = &self.lock().failure {
             return Err(format!("history is not available: {failure}"));
         }
         self.index().as_ref().ok_or(CLOSED)?.view()
     }
 
-    /// One consistent read of the history.
+    /// One consistent read of the history. Use it inside [`Self::checked`].
     fn read(&self) -> Result<Reading<'_>, String> {
         Ok(Reading {
             history: self,
@@ -310,7 +539,7 @@ impl Reading<'_> {
         if let Some(change) = self.changes.get(&number) {
             return Ok(Arc::clone(change));
         }
-        let record = self.history.chain.at(number)?;
+        let record = self.history.record(number)?;
         let change: Arc<Change> = change_of(&record)
             .ok_or_else(|| format!("entry {number} is not a change"))?
             .into();
@@ -371,7 +600,7 @@ impl Reading<'_> {
             Source::All(numbers) => {
                 let records = numbers
                     .into_iter()
-                    .map(|number| self.history.chain.at(number))
+                    .map(|number| self.history.record(number))
                     .collect::<Result<Vec<_>, _>>()?;
                 let subject = Subject::Entity(id.into());
                 let majors = self.view.majors(&ty.package)?.into_keys().collect();
@@ -432,6 +661,11 @@ impl Reading<'_> {
         until: u64,
     ) -> Result<Event, String> {
         let change = self.change(number)?;
+        if change.ty.name != ty.name
+            || !matches!(&change.subject, Subject::Entity(held) if **held == *id)
+        {
+            return Err(index::fault(format!("entry {number} is not of {ty} {id}")));
+        }
         let change_type = match change.edit {
             Edit::Fields(_) => MEventType::SET,
             Edit::Remove(_) => MEventType::DEL,
@@ -494,11 +728,12 @@ impl Reading<'_> {
         &self,
         user: &str,
         before: u64,
-        mut each: impl FnMut(u64, &str) -> Result<bool, String>,
+        mut each: impl FnMut(u64, Whose<'_>) -> Result<bool, String>,
     ) -> Result<(), String> {
         let unread = self.unread()?;
         self.view.open(user, before, |first, transaction| {
-            for (_, ty, _) in self.view.parts(transaction, usize::MAX)? {
+            let whose = Whose { transaction, user };
+            for (_, ty, _) in self.view.parts(whose)? {
                 let package = item_origin(&ty).map(|origin| origin.package);
                 let reads = package.is_some_and(|package| {
                     unread.get(package).is_none_or(|before| first > *before)
@@ -507,7 +742,7 @@ impl Reading<'_> {
                     return Ok(true);
                 }
             }
-            each(first, transaction)
+            each(first, whose)
         })
     }
 

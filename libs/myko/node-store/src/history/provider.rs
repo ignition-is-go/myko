@@ -22,6 +22,7 @@ use serde_json::Value;
 use super::{
     History, Live, Reading,
     feed::{Feed, history_event},
+    index::{self, Whose},
     row_id,
 };
 
@@ -48,11 +49,74 @@ impl History {
 }
 
 impl Reading<'_> {
-    /// One row of the transaction `transaction`, whose entries there are
-    /// `numbers`, in order.
+    /// The history of `whose`. The changes of the transactions of the same
+    /// user in `ignored` are in nobody's way.
+    fn transaction(
+        &mut self,
+        whose: Whose<'_>,
+        ignored: &[Arc<str>],
+    ) -> Result<TransactionHistory, String> {
+        let Some((first, end)) = self.view.transaction(whose)? else {
+            return Err("transaction was not found".into());
+        };
+        let mut records = Vec::new();
+        let mut rows: BTreeMap<HistoryEntityKey, (u64, u64)> = BTreeMap::new();
+        for (number, ty, id) in self.view.parts(whose)? {
+            let named = self.ty(&ty)?;
+            let record = self.event(&named, &id, number)?.record;
+            if *record.event.tx != *whose.transaction {
+                return Err(index::fault(format!(
+                    "entry {number} is not of transaction {}",
+                    whose.transaction
+                )));
+            }
+            records.push(record);
+            rows.entry(super::key(&ty, &id))
+                .and_modify(|bounds| bounds.1 = number)
+                .or_insert((number, number));
+        }
+        let changes = rows
+            .into_iter()
+            .map(|(key, bounds)| self.changed(whose, ignored, key, bounds))
+            .collect::<Result<_, _>>()?;
+        Ok(TransactionHistory {
+            transaction_id: whose.transaction.into(),
+            records,
+            changes,
+            already_undone: self.view.is_undone(whose)?,
+            complete: end.is_some(),
+            predates_undo_boundary: first <= self.view.boundary()?,
+        })
+    }
+
+    /// The history of the only transaction with the id `tx`.
+    fn only_transaction(
+        &mut self,
+        tx: &str,
+        ignored: &[Arc<str>],
+    ) -> Result<TransactionHistory, String> {
+        let users = self.view.users(tx)?;
+        let mut named = users.iter().filter(|user| !user.is_empty());
+        let user = named.next();
+        if named.next().is_some() {
+            return Err(format!(
+                "more than one user used the transaction ID {tx}, so it names no single transaction"
+            ));
+        }
+        self.transaction(
+            Whose {
+                transaction: tx,
+                user: user.map_or("", |user| user),
+            },
+            ignored,
+        )
+    }
+
+    /// One row of the transaction `whose`, whose entries there begin and end
+    /// at `first` and `last`.
     fn changed(
         &mut self,
-        transaction: &str,
+        whose: Whose<'_>,
         ignored: &[Arc<str>],
         key: HistoryEntityKey,
         (first, last): (u64, u64),
@@ -79,20 +143,17 @@ impl Reading<'_> {
             .view
             .newest(name, id, u64::MAX)?
             .map_or(last, |place| place.number);
-        // NOTE(ts): from the first entry on, not from the last. A change of
-        // somebody else's between two entries of the transaction would be
-        // lost by an undo that puts back what was before the first.
         let mut blocking = None;
-        let view = &self.view;
-        view.changes(name, id, first, u64::MAX, |place| {
-            let other = place.transaction != transaction
-                && !ignored.iter().any(|tx| **tx == *place.transaction)
-                && !view.is_compensated(&place.transaction)?;
-            if other {
-                blocking = Some(place.number);
-            }
-            Ok(!other)
-        })?;
+        self.view
+            .in_the_way(whose, (name, id), (first, last), |place| {
+                let passed = place.user == whose.user
+                    && !place.again
+                    && ignored.iter().any(|tx| **tx == *place.transaction);
+                if !passed {
+                    blocking = Some(place.number);
+                }
+                Ok(passed)
+            })?;
         let blocking = blocking
             .map(|number| self.event(&ty, id, number))
             .transpose()?;
@@ -108,17 +169,103 @@ impl Reading<'_> {
     }
 }
 
+impl Reading<'_> {
+    fn page(
+        &mut self,
+        key: &HistoryEntityKey,
+        window: &QueryWindow,
+    ) -> Result<HistoryPage, String> {
+        let wanted = window.offset.saturating_add(window.limit);
+        let mut found = Vec::new();
+        let mut total = 0_u64;
+        for ty in history_storage_types(&key.item_type) {
+            total = total.saturating_add(self.view.count(&ty, &key.item_id)?);
+            let mut taken = 0_usize;
+            if wanted > 0 {
+                self.view.changes(&ty, &key.item_id, 0, u64::MAX, |place| {
+                    found.push((place.number, ty.clone()));
+                    taken = taken.saturating_add(1);
+                    Ok(taken < wanted)
+                })?;
+            }
+        }
+        found.sort_unstable_by(|left, right| right.cmp(left));
+        let events = found
+            .into_iter()
+            .skip(window.offset)
+            .take(window.limit)
+            .map(|(number, ty)| {
+                let ty = self.ty(&ty)?;
+                self.event(&ty, &key.item_id, number).map(history_event)
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(HistoryPage {
+            events,
+            total_count: usize::try_from(total).map_err(|error| error.to_string())?,
+        })
+    }
+
+    /// Every row that `registry` reads as it was at the time `until`, in
+    /// milliseconds.
+    fn replay(
+        &mut self,
+        until: u64,
+        handler_registry: &HandlerRegistry,
+    ) -> Result<Arc<StoreRegistry>, String> {
+        let mut rows: HashMap<String, Vec<String>> = HashMap::new();
+        self.view.rows(|ty, id| {
+            if handler_registry.item_parser(ty).is_some() {
+                rows.entry(ty.to_owned()).or_default().push(id.to_owned());
+            }
+            Ok(())
+        })?;
+        let registry = StoreRegistry::new();
+        for (name, ids) in rows {
+            let Some(parse) = handler_registry.item_parser(&name) else {
+                continue;
+            };
+            let ty = self.ty(&name)?;
+            for id in ids {
+                let mut newest = None;
+                self.view.changes(&name, &id, 0, u64::MAX, |place| {
+                    let then = place.time <= until;
+                    newest = then.then_some(place);
+                    Ok(!then)
+                })?;
+                self.forget();
+                let Some(place) = newest.filter(|place| !place.removal) else {
+                    continue;
+                };
+                let Some(row) = self.row(&ty, &id, place.number)? else {
+                    continue;
+                };
+                match parse(Value::Object(row)) {
+                    Ok(item) => {
+                        registry.get_or_create(&name).insert(item.id(), item);
+                    }
+                    Err(error) => {
+                        tracing::warn!(r#type = %name, %id, %error, "a replayed row does not decode");
+                    }
+                }
+            }
+        }
+        Ok(Arc::new(registry))
+    }
+}
+
 impl HistoryReplayProvider for Provider {
     fn history_identity(&self) -> Option<String> {
         Some(self.history.identity())
     }
 
     fn undo_boundary_exists(&self, id: &str) -> Result<bool, String> {
-        self.history.view()?.has_boundary(id)
+        self.history
+            .checked(|| self.history.view()?.has_boundary(id))
     }
 
     fn transaction_exists(&self, tx: &str) -> Result<bool, String> {
-        self.history.has_transaction(tx)
+        self.history
+            .checked(|| Ok(!self.history.view()?.users(tx)?.is_empty()))
     }
 
     fn transaction_history(&self, tx: &str) -> Result<TransactionHistory, String> {
@@ -130,30 +277,27 @@ impl HistoryReplayProvider for Provider {
         tx: &str,
         ignored: &[Arc<str>],
     ) -> Result<TransactionHistory, String> {
-        let mut reading = self.history.read()?;
-        let Some((first, _)) = reading.view.transaction(tx)? else {
-            return Err("transaction was not found".into());
+        self.history
+            .checked(|| self.history.read()?.only_transaction(tx, ignored))
+    }
+
+    fn user_transaction_history(
+        &self,
+        user: &UserId,
+        tx: &str,
+        ignored: &[Arc<str>],
+    ) -> Result<TransactionHistory, String> {
+        let whose = Whose {
+            transaction: tx,
+            user: user.as_ref(),
         };
-        let mut records = Vec::new();
-        let mut rows: BTreeMap<HistoryEntityKey, (u64, u64)> = BTreeMap::new();
-        for (number, ty, id) in reading.view.parts(tx, usize::MAX)? {
-            let named = reading.ty(&ty)?;
-            records.push(reading.event(&named, &id, number)?.record);
-            rows.entry(super::key(&ty, &id))
-                .and_modify(|bounds| bounds.1 = number)
-                .or_insert((number, number));
-        }
-        let changes = rows
-            .into_iter()
-            .map(|(key, bounds)| reading.changed(tx, ignored, key, bounds))
-            .collect::<Result<_, _>>()?;
-        Ok(TransactionHistory {
-            transaction_id: tx.into(),
-            records,
-            changes,
-            already_undone: reading.view.is_undone(tx)?,
-            complete: reading.view.is_complete(tx)?,
-            predates_undo_boundary: first <= reading.view.boundary()?,
+        self.history.checked(|| {
+            let mut reading = self.history.read()?;
+            if reading.view.transaction(whose)?.is_some() {
+                reading.transaction(whose, ignored)
+            } else {
+                reading.only_transaction(tx, ignored)
+            }
         })
     }
 
@@ -177,17 +321,19 @@ impl HistoryReplayProvider for Provider {
             ));
         }
         let before = before_first_id.map_or(u64::MAX, |id| u64::try_from(id).unwrap_or(0));
-        let mut page = Vec::new();
-        self.history
-            .read()?
-            .open(user.as_ref(), before, |first, transaction| {
-                page.push(UserTransaction {
-                    transaction_id: transaction.into(),
-                    first_id: row_id(first),
-                });
-                Ok(page.len() < limit)
-            })?;
-        Ok(page)
+        self.history.checked(|| {
+            let mut page = Vec::new();
+            self.history
+                .read()?
+                .open(user.as_ref(), before, |first, whose| {
+                    page.push(UserTransaction {
+                        transaction_id: whose.transaction.into(),
+                        first_id: row_id(first),
+                    });
+                    Ok(page.len() < limit)
+                })?;
+            Ok(page)
+        })
     }
 
     fn entity_event_at(
@@ -196,13 +342,15 @@ impl HistoryReplayProvider for Provider {
         row_id: i64,
     ) -> Result<Option<MEvent>, String> {
         let until = u64::try_from(row_id).unwrap_or(0);
-        let mut reading = self.history.read()?;
-        let Some(place) = reading.view.newest(&key.item_type, &key.item_id, until)? else {
-            return Ok(None);
-        };
-        let ty = reading.ty(&key.item_type)?;
-        let event = reading.event(&ty, &key.item_id, place.number)?;
-        Ok(Some(event.record.event))
+        self.history.checked(|| {
+            let mut reading = self.history.read()?;
+            let Some(place) = reading.view.newest(&key.item_type, &key.item_id, until)? else {
+                return Ok(None);
+            };
+            let ty = reading.ty(&key.item_type)?;
+            let event = reading.event(&ty, &key.item_id, place.number)?;
+            Ok(Some(event.record.event))
+        })
     }
 
     fn subscribe_history(
@@ -228,37 +376,8 @@ impl HistoryReplayProvider for Provider {
         key: &HistoryEntityKey,
         window: &QueryWindow,
     ) -> Result<HistoryPage, String> {
-        let mut reading = self.history.read()?;
-        let wanted = window.offset.saturating_add(window.limit);
-        let mut found = Vec::new();
-        let mut total = 0_u64;
-        for ty in history_storage_types(&key.item_type) {
-            total = total.saturating_add(reading.view.count(&ty, &key.item_id)?);
-            let mut taken = 0_usize;
-            if wanted > 0 {
-                reading
-                    .view
-                    .changes(&ty, &key.item_id, 0, u64::MAX, |place| {
-                        found.push((place.number, ty.clone()));
-                        taken = taken.saturating_add(1);
-                        Ok(taken < wanted)
-                    })?;
-            }
-        }
-        found.sort_unstable_by(|left, right| right.cmp(left));
-        let events = found
-            .into_iter()
-            .skip(window.offset)
-            .take(window.limit)
-            .map(|(number, ty)| {
-                let ty = reading.ty(&ty)?;
-                reading.event(&ty, &key.item_id, number).map(history_event)
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(HistoryPage {
-            events,
-            total_count: usize::try_from(total).map_err(|error| error.to_string())?,
-        })
+        self.history
+            .checked(|| self.history.read()?.page(key, window))
     }
 
     fn replay_to_store(
@@ -270,44 +389,7 @@ impl HistoryReplayProvider for Provider {
             .map_err(|error| format!("{until:?} is not a time: {error}"))?
             .timestamp_millis();
         let until = u64::try_from(until).unwrap_or(0);
-        let mut reading = self.history.read()?;
-        let mut rows: HashMap<String, Vec<String>> = HashMap::new();
-        reading.view.rows(|ty, id| {
-            if handler_registry.item_parser(ty).is_some() {
-                rows.entry(ty.to_owned()).or_default().push(id.to_owned());
-            }
-            Ok(())
-        })?;
-        let registry = StoreRegistry::new();
-        for (name, ids) in rows {
-            let Some(parse) = handler_registry.item_parser(&name) else {
-                continue;
-            };
-            let ty = reading.ty(&name)?;
-            for id in ids {
-                let mut newest = None;
-                reading.view.changes(&name, &id, 0, u64::MAX, |place| {
-                    let then = place.time <= until;
-                    newest = then.then_some(place);
-                    Ok(!then)
-                })?;
-                reading.forget();
-                let Some(place) = newest.filter(|place| !place.removal) else {
-                    continue;
-                };
-                let Some(row) = reading.row(&ty, &id, place.number)? else {
-                    continue;
-                };
-                match parse(Value::Object(row)) {
-                    Ok(item) => {
-                        registry.get_or_create(&name).insert(item.id(), item);
-                    }
-                    Err(error) => {
-                        tracing::warn!(r#type = %name, %id, %error, "a replayed row does not decode");
-                    }
-                }
-            }
-        }
-        Ok(Arc::new(registry))
+        self.history
+            .checked(|| self.history.read()?.replay(until, handler_registry))
     }
 }

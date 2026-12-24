@@ -551,8 +551,9 @@ fn read_text_if(
 /// A node's statement that transactions it carried out are at their end.
 ///
 /// It covers every entry of each transaction that is before it in its own
-/// chain. A later entry of one of them there takes the statement back until
-/// another says it again. It says nothing of entries in other chains.
+/// chain, and it is final there. A later entry with the same id and user is no
+/// part of the transaction, and a later statement about it says nothing. It
+/// says nothing of entries in other chains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
     pub writer: NodeId,
@@ -560,6 +561,9 @@ pub struct Finished {
 }
 
 /// One transaction that is at its end, and the user it was for.
+///
+/// Clients choose the ids, so two users can choose the same one. A transaction
+/// is known by both together.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finish {
     pub transaction: Arc<str>,
@@ -571,7 +575,7 @@ impl Finished {
     #[must_use]
     pub fn new(writer: NodeId, mut transactions: Vec<Finish>) -> Option<Self> {
         transactions.sort();
-        strictly_ascending(&transactions, |finish| finish.transaction.clone(), "once").ok()?;
+        strictly_ascending(&transactions, Clone::clone, "once").ok()?;
         (!transactions.is_empty()).then_some(Self {
             writer,
             transactions,
@@ -600,7 +604,7 @@ impl Finished {
         })?;
         strictly_ascending(
             &transactions,
-            |finish| finish.transaction.clone(),
+            Clone::clone,
             "finished transactions are ordered",
         )?;
         if transactions.is_empty() {
