@@ -443,7 +443,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
             disk.arm(None);
             assert!(answer.is_err(), "step {step} failed and it answered");
             assert!(voter.answer(proposer_id, asked.clone()).is_err());
-            assert!(voter.waiting().is_empty());
+            assert!(voter.waiting().is_err());
             drop(voter);
 
             let mut voter = node_on(7, opened(&disk), &count);
@@ -464,7 +464,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
             };
             let is_stored = if is_vote {
                 assert_eq!(own, Some(round), "step {step}: it forgot its promise");
-                !voter.waiting().is_empty()
+                voter.waiting().is_ok_and(|waiting| !waiting.is_empty())
             } else {
                 assert!(own.is_none_or(|own| own == round), "step {step}: {own:?}");
                 own.is_some()
@@ -578,13 +578,14 @@ fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
         drop(voter);
 
         let mut voter = node_on(7, opened(&disk), &count);
-        let kept = voter.newest(&job);
+        let kept = voter.newest(&job).unwrap_or_else(|error| panic!("{error}"));
         // It wants something else now, at the same version.
         let step = voter
             .decide(root, motion("y"), RecordVersion(1))
             .unwrap_or_else(|error| panic!("{error}"));
         let newest = voter
             .newest(&job)
+            .unwrap_or_else(|error| panic!("{error}"))
             .unwrap_or_else(|| panic!("a version is finished"));
         assert_eq!(newest.version(), RecordVersion(1));
         if let Some(kept) = kept {

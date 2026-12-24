@@ -248,3 +248,31 @@ fn damage_that_makes_redb_panic_comes_back_as_an_error() {
     println!("32 flips near the metadata, {refused} refused at open, {failed} failed once open");
     assert!(refused > 0, "no flip hit a page in use");
 }
+
+/// redb commits what it freed when it closes a file, and panics when it meets
+/// a damaged page there. A caller that closes the journal to open it again must
+/// not go down with it.
+#[test]
+fn a_journal_whose_file_was_damaged_can_be_dropped() {
+    for mask in 1..=u8::MAX {
+        let memory = common::Memory::of(Vec::new());
+        let options = Options {
+            cache_size: Some(0),
+        };
+        let mut journal = RedbJournal::open_backend(memory.clone(), options)
+            .unwrap_or_else(|error| panic!("{error}"));
+        journal.start().unwrap_or_else(|error| panic!("{error}"));
+        let chain = common::Chain::new(34);
+        for entry in [chain.founding.clone(), chain.after(&chain.founding, 2)] {
+            journal
+                .commit(vec![chain.record(&entry, Shelf::Accepted)])
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        // The head of the file stays, and what the pages hold does not.
+        for byte in &mut memory.bytes()[4096..] {
+            *byte ^= mask;
+        }
+        let dropped = catch_unwind(AssertUnwindSafe(|| drop(journal)));
+        assert!(dropped.is_ok(), "the drop panicked at mask {mask}");
+    }
+}

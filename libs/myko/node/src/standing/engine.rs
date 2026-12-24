@@ -639,6 +639,16 @@ impl Engine {
         answer(&self.facts, kept, &judge(&self.facts, kept, self.now))
     }
 
+    /// The lowest number of `chain` at which an entry is linked and held as a
+    /// header alone.
+    pub(crate) fn first_withheld(&self, chain: &ChainId) -> Option<Sequence> {
+        let line = self.facts.lines.get(chain)?;
+        let withheld = |id| self.facts.kept.get(id).is_some_and(|kept| !kept.is_full());
+        line.iter()
+            .find(|(_, at)| at.iter().any(withheld))
+            .map(|(number, _)| *number)
+    }
+
     /// Takes one entry into the kept set, or its content when the node held
     /// its header alone.
     pub(crate) fn arrive(&mut self, kept: Kept) -> Moves {

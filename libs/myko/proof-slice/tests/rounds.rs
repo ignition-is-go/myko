@@ -1426,7 +1426,7 @@ impl<J: Disk> History<J> {
     }
 
     fn newest(&self, at: Who, record: usize) -> Outcome<Option<Finished>> {
-        Ok(self.mesh.node(at)?.newest(&self.records[record]))
+        Ok(self.mesh.node(at)?.newest(&self.records[record])?)
     }
 
     fn restart(&mut self, at: usize) -> Outcome {
@@ -1439,7 +1439,7 @@ impl<J: Disk> History<J> {
     /// What an operator reads names each version this node voted for that it
     /// does not know to be finished.
     fn waits_as_the_page_says(&self, at: usize) -> Outcome {
-        let waiting = self.mesh.node(self.voters[at])?.waiting();
+        let waiting = self.mesh.node(self.voters[at])?.waiting()?;
         for record in 0..RECORDS {
             let page = &self.paper[at][record];
             let shown = waiting

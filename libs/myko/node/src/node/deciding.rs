@@ -460,29 +460,40 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The newest finished version of `record` that this node knows of. The
     /// next change is decided at the version after it.
-    #[must_use]
-    pub fn newest(&self, record: &RecordId) -> Option<Finished> {
-        self.deciding
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. A stopped node holds
+    /// nothing, and `None` would read as a record that nobody decided.
+    pub fn newest(&self, record: &RecordId) -> Result<Option<Finished>, JournalError> {
+        self.running()?;
+        Ok(self
+            .deciding
             .memory(&self.engine, &self.identity.node, record)
-            .finished
+            .finished)
     }
 
     /// Every version this node voted for or tried to decide that is not
     /// decided as far as it knows, with whom it waits for. An operator reads
     /// it. It stands after a restart, but for the answers that this node's
     /// own tries had.
-    #[must_use]
-    pub fn waiting(&self) -> Vec<Waiting> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::newest`].
+    pub fn waiting(&self) -> Result<Vec<Waiting>, JournalError> {
+        self.running()?;
         let records: BTreeSet<&RecordId> = self
             .deciding
             .memories
             .keys()
             .chain(self.deciding.attempts.keys())
             .collect();
-        records
+        Ok(records
             .into_iter()
             .filter_map(|record| self.waits(record))
-            .collect()
+            .collect())
     }
 
     fn waits(&self, record: &RecordId) -> Option<Waiting> {

@@ -6,6 +6,19 @@
 //! Uses `MykoServerContext` for queries and event publishing, keeping this module
 //! decoupled from direct store and event processor access.
 //!
+//! # Rows that are not loaded
+//!
+//! A row can exist and be in no store, because the server did not load it. It
+//! is not absent: `StoreRegistry::unloaded` knows it, and nothing here is
+//! removed, changed or created for want of it.
+//!
+//! - A child of such a parent is no orphan.
+//! - What such a parent owns through `#[owns_many]` cannot be read, so while
+//!   there is one, no child of that relation is taken for an orphan. The first
+//!   start that loads every parent removes the orphans.
+//! - An `#[ensure_for]` entity that is there and not loaded is not created
+//!   again, and none is created of a type whose writes the store refuses.
+//!
 //! # Relationship Types
 //!
 //! ## `BelongsTo` (Foreign Key)
@@ -1066,6 +1079,12 @@ impl RelationshipManager {
         if !ctx.holds(entity.as_ref()) {
             return Ok(false);
         }
+        // Its id is a function of the combination, so a SET would replace the
+        // row that was not loaded.
+        let unloaded = ctx.registry.unloaded();
+        if unloaded.is_held(lookup.local_type) || unloaded.has(lookup.local_type, &entity.id()) {
+            return Ok(false);
+        }
         let reservation = (lookup.local_type, combo.to_vec());
         {
             let mut in_flight = self
@@ -1270,7 +1289,9 @@ impl RelationshipManager {
                 for child in &children {
                     // Use the typed extractor to get the FK value
                     if let Some(fk_value) = (lookup.extract_fk)(child.as_any()) {
-                        if parent_ids.contains(&fk_value) {
+                        if parent_ids.contains(&fk_value)
+                            || ctx.exists_unloaded(lookup.foreign_type, &fk_value)
+                        {
                             valid_count = valid_count.saturating_add(1);
                         } else {
                             debug!(
@@ -1322,8 +1343,17 @@ impl RelationshipManager {
                 .iter()
                 .filter(|lookup| ctx.stores_here(lookup.foreign_type))
             {
+                if ctx.registry.unloaded().has_any(parent_type) {
+                    info!(
+                        "RelationshipManager: {} ->> {}: some parents are not loaded, so no child is taken for an orphan",
+                        parent_type, lookup.foreign_type
+                    );
+                    continue;
+                }
+
                 // Get all child IDs referenced by parents using typed extractors
-                let parents = Self::get_all_items(ctx, parent_type);
+                let mut parents = Self::get_all_items(ctx, parent_type);
+                parents.extend(Self::held_outside(ctx, parent_type));
                 let mut referenced_ids: HashSet<Arc<str>> = HashSet::new();
 
                 trace!(
@@ -1450,8 +1480,8 @@ impl RelationshipManager {
     // Query helpers (using MykoServerContext)
     // ─────────────────────────────────────────────────────────────────────────────
 
-    /// Every row of a parent type: in every partition for a partitioned
-    /// type, read now.
+    /// Every loaded row of a parent type, read now: for a partitioned type, in
+    /// every partition and outside them.
     fn get_all_parents(ctx: &MykoServerContext, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
         let mut parents = Self::get_all_items(ctx, entity_type);
         if ctx.partition_key().is_some() {
@@ -1461,7 +1491,15 @@ impl RelationshipManager {
                     .flat_map(|(_, rows)| rows),
             );
         }
+        parents.extend(Self::held_outside(ctx, entity_type));
         parents
+    }
+
+    /// The rows of a type that wait outside every partition.
+    fn held_outside(ctx: &MykoServerContext, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
+        ctx.partitions()
+            .map(|partitions| partitions.held_of(entity_type))
+            .unwrap_or_default()
     }
 
     /// Get an entity by ID

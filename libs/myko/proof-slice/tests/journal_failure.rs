@@ -221,6 +221,9 @@ impl<'a> Bench<'a> {
         assert_eq!(node.shown(root, &note(), &subject, "title"), Shown::Stopped);
         assert_eq!(node.level(&root, &note().package), LevelReading::Stopped);
         assert!(!node.serves(&root));
+        assert!(node.fields(root, &note(), &subject).is_err());
+        assert!(node.subjects(root).is_err());
+        assert!(node.first_withheld(&known.header().chain()).is_err());
         assert!(node.verdict_of(&id).is_err());
         assert!(node.head(&known.header().chain()).is_err());
         assert!(node.compare(&head_of(known)?).is_err());

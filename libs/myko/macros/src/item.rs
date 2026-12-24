@@ -872,6 +872,13 @@ fn expand_item(input: ItemExpansion) -> TokenStream {
             static ENTITY_NAME_MARKER: u8 = 0;
         };
         #krate::submit! { #item_registration }
+        #krate::submit! {
+            #krate::item::ItemOriginRegistration {
+                entity_type: #name_str,
+                package: env!("CARGO_PKG_NAME"),
+                major: env!("CARGO_PKG_VERSION_MAJOR"),
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         #krate::submit! { #krate::auth::EntityScopeRegistration { entity_type: #name_str } }
         #ingest_registration

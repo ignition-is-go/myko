@@ -105,7 +105,7 @@ fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
         .node_mut(a)?
         .decide(project, motion.clone(), RecordVersion(1))?;
     // Asked for and not yet proposed, it waits as well.
-    let waiting = w.mesh.node(a)?.waiting();
+    let waiting = w.mesh.node(a)?.waiting()?;
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].motion, Some(motion.clone()));
     assert_eq!(waiting[0].missing.len(), 2);
@@ -115,7 +115,7 @@ fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
         .find(|(to, _)| *to == b_id)
         .ok_or("it asks b")?;
     let promise = w.mesh.node_mut(b)?.answer(a_id, ask.1)?;
-    assert!(w.mesh.node(b)?.waiting().is_empty(), "b voted for nothing");
+    assert!(w.mesh.node(b)?.waiting()?.is_empty(), "b voted for nothing");
     let propose = w
         .mesh
         .node_mut(a)?
@@ -132,7 +132,7 @@ fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
     for (who, since) in [(a, 500), (b, 700)] {
         w.mesh.restart(who)?;
         w.mesh.set_now(9_000);
-        let waiting = w.mesh.node(who)?.waiting();
+        let waiting = w.mesh.node(who)?.waiting()?;
         assert_eq!(waiting.len(), 1);
         let one = &waiting[0];
         assert_eq!((&one.record, one.version), (&job, RecordVersion(1)));
@@ -157,7 +157,7 @@ fn a_half_decided_version_is_seen_and_finished_by_another() -> Outcome {
         w.mesh.deliver(who, &entry)?;
     }
     for who in [a, b, c] {
-        assert!(w.mesh.node(who)?.waiting().is_empty());
+        assert!(w.mesh.node(who)?.waiting()?.is_empty());
         assert_eq!(shown(&w, who)?, value("a"));
     }
     // With nothing to finish, nothing is decided.
@@ -289,7 +289,7 @@ fn a_decision_outlives_the_chain_that_carries_it() -> Outcome {
         return Err("it is decided, and a cannot carry it".into());
     };
     w.mesh.restart(a)?;
-    let newest: Option<Finished> = w.mesh.node(a)?.newest(&record(project)?);
+    let newest: Option<Finished> = w.mesh.node(a)?.newest(&record(project)?)?;
     assert_eq!(newest.as_ref(), Some(&*finished));
     let two = w.mesh.node_mut(b)?.carry(project, &finished)?;
     for who in [a, c] {
@@ -402,7 +402,7 @@ fn a_sole_voter_whose_chain_is_forked_decides() -> Outcome {
         assert!(step.send.is_empty());
         w.mesh.restart(a)?;
         assert_eq!(
-            w.mesh.node(a)?.newest(&record(project)?).as_ref(),
+            w.mesh.node(a)?.newest(&record(project)?)?.as_ref(),
             Some(&*finished)
         );
         let entry = w.mesh.node_mut(b)?.carry(project, &finished)?;
@@ -458,7 +458,7 @@ fn a_late_copy_of_an_old_version_is_refused() -> Outcome {
     let finished = w
         .mesh
         .node(a)?
-        .newest(&record(project)?)
+        .newest(&record(project)?)?
         .ok_or("version 1")?;
     let two = decided(&mut w, a, &[a, b, c], "b", 2)?;
     // c learns of version 1 alone, and says it again. The copy that is lowest
@@ -733,7 +733,7 @@ fn a_finished_record_from_a_voter_is_checked() -> Outcome {
         };
         let step = w.mesh.node_mut(a)?.answer(from, declined)?;
         assert_eq!(step.outcome.is_some(), is_taken);
-        assert_eq!(w.mesh.node(a)?.newest(&job).is_some(), is_taken);
+        assert_eq!(w.mesh.node(a)?.newest(&job)?.is_some(), is_taken);
     }
     Ok(())
 }
@@ -1106,10 +1106,10 @@ fn a_try_with_nothing_to_finish_is_over() -> Outcome {
         asks = counted.nodes[1].answer(ids[0], answer)?;
         learned = asks.outcome.take();
     }
-    let newest = counted.nodes[0].newest(&record).map(Box::new);
+    let newest = counted.nodes[0].newest(&record)?.map(Box::new);
     assert!(newest.is_some());
     assert_eq!(learned, Some(Learned::NotNext(newest)));
-    assert_eq!(counted.nodes[1].waiting(), []);
+    assert_eq!(counted.nodes[1].waiting()?, []);
     Ok(())
 }
 
@@ -1211,8 +1211,8 @@ fn a_voter_whose_disk_failed_is_silent_until_it_is_opened_again() -> Outcome {
             ));
             // It shows nothing, neither what it kept before nor what failed.
             assert!(node.failure().is_some());
-            assert!(node.waiting().is_empty());
-            assert_eq!(node.newest(&job), None);
+            assert!(node.waiting().is_err());
+            assert!(node.newest(&job).is_err());
             break;
         }
     }

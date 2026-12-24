@@ -172,7 +172,7 @@ impl Run {
     }
 
     fn newest(&self, at: usize) -> Outcome<u64> {
-        let newest = self.mesh.node(self.voters[at])?.newest(&self.record()?);
+        let newest = self.mesh.node(self.voters[at])?.newest(&self.record()?)?;
         Ok(newest.map_or(0, |finished| finished.version().0))
     }
 

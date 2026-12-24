@@ -18,6 +18,7 @@ members = [
   "libs/myko/journal",
   "libs/myko/journal-redb",
   "libs/myko/node",
+  "libs/myko/node-store",
   "libs/myko/proof-slice",
   "libs/autosocket",
 ]
@@ -71,7 +72,8 @@ tokio-util = "0.7"
 
 # Serialization
 serde = { version = "1.0", features = ["derive", "rc"] }
-serde_json = { version = "1.0", features = ["raw_value"] }
+# `float_roundtrip`: without it a parsed double can differ from the one printed.
+serde_json = { version = "1.0", features = ["float_roundtrip", "raw_value"] }
 ciborium = "0.2"
 erased-serde = "0.4"
 
@@ -140,6 +142,7 @@ myko = { version = "8.1.0", path = "libs/myko/core" }
 myko-server = { version = "8.1.0", path = "libs/myko/server" }
 myko-entry = { path = "libs/myko/entry" }
 myko-journal = { path = "libs/myko/journal" }
+myko-journal-redb = { path = "libs/myko/journal-redb" }
 myko-node = { path = "libs/myko/node" }
 
 [patch.crates-io]

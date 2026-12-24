@@ -360,7 +360,8 @@ pub struct PersistHealthStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub last_error: Option<String>,
-    /// Whether the persister is currently healthy (no consecutive errors).
+    /// Whether the persister is currently healthy: no consecutive errors, and
+    /// no writes that wait for longer than its limit with none stored.
     pub healthy: bool,
     /// Writes per second over a sliding window.
     pub writes_per_second: f64,
@@ -389,14 +390,16 @@ impl ReportHandler for GetPersistHealth {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
+                let trouble = health.trouble();
+                let healthy = consecutive_errors == 0 && trouble.is_none();
                 let writes_per_second = health.writes_per_second();
                 Arc::new(PersistHealthStatus {
                     queued,
                     total_persisted,
                     total_errors,
                     consecutive_errors,
-                    last_error,
-                    healthy: consecutive_errors == 0,
+                    last_error: last_error.or(trouble),
+                    healthy,
                     writes_per_second,
                 })
             })

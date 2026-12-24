@@ -257,7 +257,7 @@ fn child_votes_until_killed() -> Outcome {
         let (at, Step { send, outcome }) = if wire.is_empty() || below(&mut dice, 5) == 0 {
             let at = below(&mut dice, count);
             let version = voters.nodes[at]
-                .newest(&record(root))
+                .newest(&record(root))?
                 .map_or(1, |newest| newest.version().0 + 1);
             let wish = motion(&format!("{at} at {step}"))?;
             let step = voters.nodes[at].decide(root, wish, RecordVersion(version))?;
@@ -445,7 +445,7 @@ fn hold_to_it(folder: &Path, count: usize, said: &Said) -> Outcome {
     };
     let owner = voters.nodes[0].owner_of(&root)?.ok_or("the owner")?;
     for (at, version) in &said.knows {
-        let newest = voters.nodes[*at].newest(&record(root));
+        let newest = voters.nodes[*at].newest(&record(root))?;
         assert!(newest.is_some_and(|newest| newest.version().0 >= *version));
     }
     if count > 1 {
@@ -499,7 +499,7 @@ fn hold_to_it(folder: &Path, count: usize, said: &Said) -> Outcome {
     for _ in 0..6 {
         let at = below(&mut dice, count);
         let version = voters.nodes[at]
-            .newest(&record(root))
+            .newest(&record(root))?
             .map_or(1, |newest| newest.version().0 + 1);
         let mut wire = Vec::new();
         let wish = motion("after the kill")?;

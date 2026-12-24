@@ -157,7 +157,7 @@ fn a_level_is_decided_once_a_majority_reads_it() -> Outcome {
     assert_eq!(learned.len(), 2);
     assert!(learned.contains(&short(b_id)) && learned.contains(&short(c_id)));
     assert_eq!(sent.get("propose"), None);
-    let waiting = w.mesh.node(a)?.waiting();
+    let waiting = w.mesh.node(a)?.waiting()?;
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting[0].answered, [a_id]);
     assert_eq!(waiting[0].missing.len(), 2);
@@ -174,7 +174,7 @@ fn a_level_is_decided_once_a_majority_reads_it() -> Outcome {
     }
     assert_eq!(at(&w, a)?, LevelReading::At(2));
     assert_eq!(at(&w, b)?, LevelReading::Held { reads: 1, root: 2 });
-    assert!(w.mesh.node(b)?.waiting().is_empty());
+    assert!(w.mesh.node(b)?.waiting()?.is_empty());
     Ok(())
 }
 
@@ -242,7 +242,7 @@ fn a_statement_says_what_ran_when_it_was_signed() -> Outcome {
         reads: majors(&[(LAMPS, 1)]).ok(),
     };
     assert_eq!(learned, [says_one]);
-    let waiting = w.mesh.node(a)?.waiting();
+    let waiting = w.mesh.node(a)?.waiting()?;
     assert_eq!((waiting.len(), waiting[0].version), (1, RecordVersion(2)));
     assert_eq!(waiting[0].answered, [w.mesh.node(a)?.id()]);
     runs(&mut w, b, 3)?;
@@ -329,7 +329,7 @@ fn a_sole_voter_says_it_for_itself() -> Outcome {
     assert_eq!(
         w.mesh
             .node(a)?
-            .newest(&record(&w)?)
+            .newest(&record(&w)?)?
             .map(|one| one.version()),
         Some(RecordVersion(1))
     );

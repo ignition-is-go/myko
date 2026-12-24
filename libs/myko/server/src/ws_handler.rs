@@ -541,6 +541,18 @@ struct ConnectionGuard {
     tasks: [tokio::task::JoinHandle<()>; 3],
 }
 
+impl ConnectionGuard {
+    /// Logs a client row that was not written. A server that stops closes its
+    /// store while connections are open, and the next start clears their rows.
+    fn not_written(what: &str, ctx: &MykoServerContext, error: &myko::server::PersistError) {
+        if ctx.is_store_closed(<Client as myko::item::Eventable>::ENTITY_NAME_STATIC) {
+            tracing::debug!("did not {what} a client entity while the store closes: {error}");
+        } else {
+            tracing::error!("Failed to {what} client entity: {error}");
+        }
+    }
+}
+
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         for task in &self.tasks {
@@ -550,7 +562,7 @@ impl Drop for ConnectionGuard {
             registry.unregister(&self.client_id);
         }
         if let Err(error) = self.ctx.del(&self.client_entity) {
-            tracing::error!("Failed to delete client entity: {error}");
+            Self::not_written("delete", &self.ctx, &error);
         }
         tracing::info!("Client disconnected: {} from {}", self.client_id, self.addr);
     }
@@ -568,7 +580,7 @@ impl WsHandler {
             windback: None,
         };
         if let Err(error) = ctx.set(&client) {
-            tracing::error!("Failed to persist client entity: {error}");
+            ConnectionGuard::not_written("persist", ctx, &error);
         }
         tracing::info!("Client connected: {} from {}", client_id, addr);
         drop(client_id);

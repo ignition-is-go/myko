@@ -454,7 +454,7 @@ fn a_decision_costs_a_small_multiple_of_its_messages() -> Outcome {
         assert_eq!(
             w.mesh
                 .node(a)?
-                .newest(&long.record(project))
+                .newest(&long.record(project))?
                 .map(|one| one.version()),
             Some(RecordVersion(version))
         );

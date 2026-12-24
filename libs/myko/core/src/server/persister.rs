@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::wire::MEvent;
@@ -49,6 +49,17 @@ pub struct PersistHealth {
     pub consecutive_errors: AtomicU64,
     /// Most recent error message, if any.
     pub last_error: std::sync::RwLock<Option<String>>,
+    /// How long writes may wait with none stored before [`Self::stalled`]
+    /// says so. `None` sets no limit.
+    stall_limit: Option<Duration>,
+    /// Since when writes wait with none stored. `None` while none waits, and
+    /// for a persister that does not report it.
+    waiting_since: std::sync::RwLock<Option<Instant>>,
+    /// Since when the oldest write waits, or a moment later. `None` as for
+    /// `waiting_since`.
+    oldest_since: std::sync::RwLock<Option<Instant>>,
+    /// What the store cannot do for as long as it is open.
+    limited: std::sync::RwLock<Option<String>>,
     /// Persisted count at the start of the current rate window.
     rate_window_count: AtomicU64,
     /// Start of the current rate window.
@@ -63,6 +74,10 @@ impl Default for PersistHealth {
             total_errors: AtomicU64::new(0),
             consecutive_errors: AtomicU64::new(0),
             last_error: std::sync::RwLock::new(None),
+            stall_limit: None,
+            waiting_since: std::sync::RwLock::new(None),
+            oldest_since: std::sync::RwLock::new(None),
+            limited: std::sync::RwLock::new(None),
             rate_window_count: AtomicU64::new(0),
             rate_window_start: std::sync::RwLock::new(Instant::now()),
         }
@@ -70,6 +85,92 @@ impl Default for PersistHealth {
 }
 
 impl PersistHealth {
+    /// Health that also turns bad when writes wait for longer than `limit`
+    /// with none stored, as on a disk that hangs and returns no error. The
+    /// persister reports each change with [`Self::set_waiting_since`].
+    #[must_use]
+    pub fn with_stall_limit(limit: Option<Duration>) -> Self {
+        Self {
+            stall_limit: limit,
+            ..Self::default()
+        }
+    }
+
+    /// Sets since when writes wait with none stored. `None` when none waits.
+    pub fn set_waiting_since(&self, since: Option<Instant>) {
+        *self
+            .waiting_since
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = since;
+    }
+
+    /// Sets since when the oldest write waits. `None` when none waits. While
+    /// writes arrive faster than they are stored, each commit moves
+    /// [`Self::set_waiting_since`], and this falls further and further behind.
+    pub fn set_oldest_since(&self, since: Option<Instant>) {
+        *self
+            .oldest_since
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = since;
+    }
+
+    /// Sets what the store cannot do for as long as it is open, such as rows
+    /// it holds back. The health is bad while this is set.
+    pub fn set_limited(&self, why: Option<String>) {
+        *self
+            .limited
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = why;
+    }
+
+    /// Why the store is behind: it takes writes in, and one has waited for
+    /// longer than the limit all the same. `None` while it keeps up.
+    pub fn behind(&self) -> Option<String> {
+        let limit = self.stall_limit?;
+        let since = (*self
+            .oldest_since
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        (since.elapsed() > limit).then(|| {
+            format!(
+                "{} write(s) wait, one of them for more than {limit:?}: they arrive faster than \
+                 they are stored",
+                self.queued.load(Ordering::Relaxed)
+            )
+        })
+    }
+
+    /// Everything that makes the store unhealthy besides an error that a
+    /// write returned: it is stalled, it is behind, or it cannot do all it is
+    /// asked to.
+    pub fn trouble(&self) -> Option<String> {
+        let limited = self
+            .limited
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let all: Vec<_> = self
+            .stalled()
+            .or_else(|| self.behind())
+            .into_iter()
+            .chain(limited)
+            .collect();
+        (!all.is_empty()).then(|| all.join("; "))
+    }
+
+    /// Why the store counts as stalled: writes wait, and none was stored for
+    /// longer than the limit. `None` while it works. It reads the clock, so
+    /// it says so also while every thread of the persister hangs.
+    pub fn stalled(&self) -> Option<String> {
+        let limit = self.stall_limit?;
+        let since = (*self
+            .waiting_since
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))?;
+        (since.elapsed() > limit)
+            .then(|| format!("writes wait, and the store took none in for more than {limit:?}"))
+    }
+
     pub fn record_enqueue(&self) {
         self.queued.fetch_add(1, Ordering::Relaxed);
     }
@@ -287,6 +388,12 @@ pub trait Persister: Send + Sync + 'static {
     /// to keep state such as sign-in sessions on a backend that drops it.
     fn durable(&self) -> bool {
         true
+    }
+
+    /// Whether the backend was closed on purpose and takes no more writes, as
+    /// when a server stops. A write refused then is no fault.
+    fn closed(&self) -> bool {
+        false
     }
 
     /// Startup healthcheck hook.
