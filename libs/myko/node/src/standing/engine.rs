@@ -656,16 +656,10 @@ impl Engine {
             .filter(|id| !self.facts.namings.contains_key(&(*own, **id)))
             .filter_map(|id| self.facts.kept.get(id))
             .filter(|kept| {
-                let refused = matches!(
-                    self.judged
-                        .get(&kept.id)
-                        .map(|judged| &judged.standing.verdict),
-                    Some(Verdict::Refused(_))
-                );
-                let removes_what_is_rested_on = kept
-                    .removes()
-                    .is_some_and(|removed| rested.contains(&removed));
-                !refused && (removers.contains(&kept.key) || removes_what_is_rested_on)
+                removers.contains(&kept.key)
+                    || kept
+                        .removes()
+                        .is_some_and(|removed| rested.contains(&removed))
             })
             .map(|kept| kept.id)
             .collect()

@@ -573,7 +573,8 @@ impl Change {
 /// It also names the removals its signer holds. A signer names each of them
 /// once in its chain, in the next receipt it signs, so what it knew at a
 /// receipt is what that receipt and those before it name. An id it cannot
-/// read may be named as well, since it may be a removal.
+/// read may be named as well, since it may be a removal. A name is an id
+/// alone, so it may be of an entry under another root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub owner: PrincipalId,
