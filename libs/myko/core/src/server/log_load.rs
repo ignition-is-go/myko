@@ -65,6 +65,8 @@ pub enum NotLoaded {
     /// The row does not parse into the current shape of its type, for the
     /// reason given.
     Undecodable(String),
+    /// The store holds the row's package at a level this build does not read.
+    Held,
 }
 
 /// A snapshot being loaded into a context. Push every row, then
@@ -105,7 +107,14 @@ impl LogLoad {
         if event.change_type != MEventType::SET {
             return Ok(());
         }
-        let item = self.ctx.try_parse_logged(event).inspect_err(|_| {
+        let item = self.ctx.try_parse_logged(event).inspect_err(|why| {
+            // A row that names no id is recorded all the same: a parent like
+            // that still owns children.
+            let id = event.item.get("id").and_then(|id| id.as_str());
+            self.ctx
+                .registry
+                .unloaded()
+                .leave(&event.item_type, id.unwrap_or_default(), why);
             let count = self
                 .summary
                 .unreadable
@@ -133,6 +142,23 @@ impl LogLoad {
             self.store(&entity_type, full);
         }
         Ok(())
+    }
+
+    /// Say that the backend keeps the row `id` and does not hand it over. A
+    /// backend that knows a row by a key of its own says so too when
+    /// [`try_push`](Self::try_push) returns an error, because the row may not
+    /// state its id.
+    ///
+    /// The row is then not absent: no other row is removed, changed or refused
+    /// for want of it.
+    pub fn leave(&mut self, entity_type: &str, id: &str, why: &NotLoaded) {
+        self.ctx.registry.unloaded().leave(entity_type, id, why);
+    }
+
+    /// Say that the backend refuses every write of `entity_type`. Nothing is
+    /// then created of it on behalf of another row.
+    pub fn hold_type(&mut self, entity_type: &str) {
+        self.ctx.registry.unloaded().hold(entity_type);
     }
 
     /// Whether this server already holds a row with `item`'s type and id:

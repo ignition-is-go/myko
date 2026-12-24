@@ -45,6 +45,8 @@ pub struct StoreRegistry {
     indexes: DashMap<String, Arc<dyn std::any::Any + Send + Sync>, ahash::RandomState>,
     /// The relationship index over the stores this registry owns.
     relations: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Read through [`Self::unloaded`]: a partition registry uses root's.
+    unloaded: Arc<super::unloaded::Unloaded>,
 }
 
 /// What makes a registry the registry of one partition: the stores of
@@ -138,6 +140,7 @@ impl StoreRegistry {
             stores: DashMap::with_hasher(ahash::RandomState::new()),
             indexes: DashMap::with_hasher(ahash::RandomState::new()),
             relations: std::sync::OnceLock::new(),
+            unloaded: Arc::default(),
         }
     }
 
@@ -257,6 +260,14 @@ impl StoreRegistry {
         self.partition
             .as_ref()
             .map_or(&self.access, |partition| partition.root.access_gate())
+    }
+
+    /// The rows that exist and are in no store, shared by root and every
+    /// partition.
+    pub(crate) fn unloaded(&self) -> &super::unloaded::Unloaded {
+        self.partition
+            .as_ref()
+            .map_or(&self.unloaded, |partition| partition.root.unloaded())
     }
 
     /// Hold the access gate and this registry's transaction gate

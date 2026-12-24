@@ -240,7 +240,7 @@ impl Mesh {
 
     fn shown(&self, at: usize, id: &str) -> BTreeMap<String, Shown> {
         let (ty, row) = (row_type(), entity(id));
-        let fields = self.nodes[at].fields(self.root, &ty, &row);
+        let fields = self.nodes[at].fields(self.root, &ty, &row).unwrap();
         present(fields.map(|(field, shown)| (field.to_owned(), shown)))
     }
 

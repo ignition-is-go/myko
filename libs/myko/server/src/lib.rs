@@ -1110,6 +1110,29 @@ impl MykoServer {
         self.ready.load(Ordering::SeqCst)
     }
 
+    /// Deletes the clients the store still holds from this host's last run,
+    /// and every row that belongs to them, as their disconnect would have.
+    ///
+    /// Their connections ended with that process. A store's host id outlives
+    /// the process, so where a peer registry keeps the host's own `Server`
+    /// row, such a client still has its parent and is no orphan.
+    fn end_stored_connections(&self) -> Result<(), myko::server::PersistError> {
+        if self.store.is_none() {
+            return Ok(());
+        }
+        let ctx = self.ctx();
+        let host = ctx.host_id.to_string();
+        for client in ctx.query_snapshot(
+            myko::entities::client::GetAllClients {},
+            ctx.new_server_transaction(),
+        ) {
+            if *client.server_id.0 == *host {
+                ctx.del(client.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate_saga_cursor(&self) -> Result<(), String> {
         let Some(service) = &self.saga_cursor else {
             return Ok(());
@@ -1208,6 +1231,9 @@ impl MykoServer {
         // Establish relations (cleanup orphans, ensure required entities)
         tracing::info!("Establishing relations...");
         self.establish_relations();
+        if let Err(error) = self.end_stored_connections() {
+            tracing::error!("Failed to clear the clients of the last run: {error}");
+        }
 
         // Claim orphaned server-owned items and start death watch
         tracing::info!("Checking server-owned item ownership...");

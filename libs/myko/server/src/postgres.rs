@@ -21,8 +21,8 @@ use myko::{
     hyphae::{Cell, CellImmutable, CellMutable, Mutable},
     server::{
         CheckedPersistError, CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey,
-        HistoryEvent, HistoryPage, MykoServerContext, PersistError, PersistHealth, Persister,
-        RevisionGuard,
+        HistoryEvent, HistoryPage, MykoServerContext, NotLoaded, PersistError, PersistHealth,
+        Persister, RevisionGuard,
     },
     store::StoreRegistry,
     wire::QueryWindow,
@@ -1404,9 +1404,15 @@ fn load_consumer_snapshot(
     {
         let id: i64 = row.get(0);
         let event_json: String = row.get(1);
-        match MEvent::from_str_trim(&event_json) {
-            Ok(event) => loading.push(&event),
-            Err(error) => error!("Invalid postgres snapshot row id={id}: {error}"),
+        let loaded = match MEvent::from_str_trim(&event_json) {
+            Ok(event) => loading.try_push(&event),
+            Err(error) => {
+                error!("Invalid postgres snapshot row id={id}: {error}");
+                Err(NotLoaded::Undecodable(error.to_string()))
+            }
+        };
+        if let Err(why) = loaded {
+            loading.leave(row.get(2), row.get(3), &why);
         }
         count = count.saturating_add(1);
     }
@@ -1465,7 +1471,7 @@ fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
     let events = qi(table);
     match source {
         SnapshotSource::LatestTable => format!(
-            "SELECT last_id, event::text FROM {} \
+            "SELECT last_id, event::text, item_type, item_id FROM {} \
              WHERE change_type = 'SET' AND item_type = ANY($2) AND last_id <= $1 ORDER BY last_id ASC",
             qi(&format!("{table}_latest"))
         ),
@@ -1492,7 +1498,7 @@ fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
                     LIMIT 1
                 ) next
             )
-            SELECT e.id, e.event::text
+            SELECT e.id, e.event::text, e.item_type, e.item_id
             FROM latest
             JOIN {events} e ON e.id = latest.id
             WHERE e.change_type = 'SET'

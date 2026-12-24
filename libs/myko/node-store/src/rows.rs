@@ -43,7 +43,11 @@ impl<'a> Row<'a> {
     /// The value a field displays. A collision displays its first alternate.
     fn displayed<'v>(&self, shown: &'v Shown) -> Option<Displayed<'v>> {
         let (value, major) = match shown {
-            Shown::Unknown | Shown::Absent | Shown::NeedsNewer { .. } => return None,
+            // `Node::fields` returns an error once a node is stopped, so no
+            // row is made of its answers.
+            Shown::Unknown | Shown::Absent | Shown::NeedsNewer { .. } | Shown::Stopped => {
+                return None;
+            }
             Shown::Value(value) => (value.as_slice(), self.level),
             Shown::Older { value, major } => (value.as_slice(), *major),
             Shown::Collision(alternates) => {

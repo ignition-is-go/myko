@@ -117,6 +117,12 @@ pub enum StartError {
         packages.join(", ")
     )]
     TypeDefinedTwice { name: String, packages: Vec<String> },
+    #[error(
+        "entry {number} of the node's chain is a {kind}, which this build does not read. Another \
+         build wrote the store. Nothing was written to it. Open it with that build, or give this one \
+         a new folder."
+    )]
+    OtherBuild { number: u64, kind: String },
     #[error("the node could not write its first entry: {0}")]
     Founding(String),
     #[error("the node's chain cannot be read into rows: {0}")]
@@ -173,6 +179,29 @@ impl DataFolder {
             Ok(()) => Ok(Self { path, _lock: lock }),
             Err(TryLockError::WouldBlock) => Err(StartError::InUse(path)),
             Err(TryLockError::Error(error)) => Err(folder(error)),
+        }
+    }
+
+    /// Refuses a folder whose key file names a chain and whose journal file
+    /// is not there. Opening the journal would make an empty one in its place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError::JournalGone`] then, or an error if the folder
+    /// cannot be read.
+    pub(crate) fn journal_not_gone(&self) -> Result<(), StartError> {
+        let journal = self.journal_file();
+        let there = journal.try_exists().map_err(|error| StartError::Folder {
+            path: journal,
+            error,
+        })?;
+        match self.read_key()?.and_then(|file| file.born) {
+            Some(chain) if !there => Err(StartError::JournalGone {
+                folder: self.path.clone(),
+                key_file: self.key_file(),
+                chain,
+            }),
+            _ => Ok(()),
         }
     }
 

@@ -2,12 +2,16 @@
 //!
 //! It shares no code with the node's own index. A test compares the two after
 //! every delivery and after every restart.
+//!
+//! It takes which entries stand from the standing function of `myko-node`,
+//! applied to the same entries. It reads no shelf, so it is a function of the
+//! set of entries and of nothing else.
 
 use myko_entry::{
-    ActsBy, Authority, ChainId, Content, Control, Delivery, FoundPrincipal, ListVersion, Opened,
-    PublicKey, Root, Sequence,
+    Authority, ChainId, Content, Control, Delivery, Opened, PublicKey, Root, Sequence, WallTime,
 };
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, Record};
+use myko_node::{Standing, standing};
 
 /// Everything `journal` holds of every chain up to its first gap. What is
 /// past a gap is in quarantine.
@@ -27,73 +31,42 @@ pub fn held(journal: &impl Journal) -> Result<Vec<Record>, JournalError> {
     Ok(held)
 }
 
-/// The level of `package` under `root`, as a function of `held` and the shelf
-/// each entry is on.
+/// The level of `package` under `root`, as a function of the entries in
+/// `held`. The shelf of each is not read.
 ///
 /// It is the greatest major that the root's founding or a level decision
-/// names. An entry in quarantine or without its content says nothing. The
-/// others count when the founding of the root's owner allows them: a founding
-/// signed by one of the owner's nodes, and a decision of one of them that a
-/// majority of the owner's voters signed. The shelf plays no other part, so a
-/// decision whose carrier forked counts.
+/// names, among the entries that the standing function permits and that are
+/// held with their content. Whether a permitted entry is in force plays no
+/// part, so a decision whose carrier forked counts. The clock decides force
+/// and never permission, so the function is asked at time zero.
 #[must_use]
 pub fn level(held: &[Record], root: &Root, package: &str) -> Option<u32> {
-    let said: Vec<(&Record, Content)> = held
-        .iter()
-        .filter(|record| record.shelf != Shelf::Quarantined)
+    let stands = standing(held.iter().map(Record::durable), WallTime(0));
+    held.iter()
+        .filter(|record| {
+            stands
+                .get(&record.header().id())
+                .is_some_and(Standing::is_permitted)
+        })
+        .filter(|record| {
+            opening(held, &record.header().chain()).is_some_and(|(_, under)| under == *root)
+        })
         .filter_map(|record| {
             let Delivery::Full(entry) = record.delivery() else {
                 return None;
             };
             match entry.open() {
-                Ok(Opened::Content(content)) => Some((record, content)),
-                _ => None,
-            }
-        })
-        .collect();
-    let founding = |of: &Root| {
-        said.iter()
-            .find(|(record, _)| record.header().founds() == Some(*of))
-            .map(|(_, content)| content)
-    };
-    let owner = match root {
-        Root::Principal(id) => *id,
-        Root::Thing(_) => match founding(root)? {
-            Content::FoundThing(founding) => founding.owner,
-            _ => return None,
-        },
-    };
-    let Content::FoundPrincipal(FoundPrincipal { nodes, .. }) = founding(&Root::Principal(owner))?
-    else {
-        return None;
-    };
-    said.iter()
-        .filter_map(|(record, content)| {
-            let (key, under) = opening(held, &record.header().chain())?;
-            if under != *root {
-                return None;
-            }
-            match content {
-                Content::FoundThing(founding) => (&*founding.ty.package == package
-                    && nodes.members().iter().any(|member| member.key == key))
-                .then_some(founding.ty.major),
-                Content::Change(change) => {
-                    let Authority::Strict(decision) = &change.authority else {
+                Ok(Opened::Content(Content::FoundThing(founding))) => {
+                    (&*founding.ty.package == package).then_some(founding.ty.major)
+                }
+                Ok(Opened::Content(Content::Change(change))) => {
+                    let Authority::Strict(_) = &change.authority else {
                         return None;
                     };
-                    let Ok(Some(Control::Levels(majors))) = Control::of(change) else {
+                    let Ok(Some(Control::Levels(majors))) = Control::of(&change) else {
                         return None;
                     };
-                    let ballot = change.ballot(owner, *root, decision.record, decision.list);
-                    (change.made_for == owner
-                        && change.by == ActsBy::Designation(ListVersion::FIRST)
-                        && decision.list == ListVersion::FIRST
-                        && nodes
-                            .member(&change.writer)
-                            .is_some_and(|member| member.key == key)
-                        && nodes.verify_majority(&ballot, decision.votes()).is_ok())
-                    .then(|| majors.get().get(package).copied())
-                    .flatten()
+                    majors.get().get(package).copied()
                 }
                 _ => None,
             }

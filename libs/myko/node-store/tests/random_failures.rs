@@ -134,6 +134,7 @@ fn a_disk_that_fails_at_random_gets_every_write_once_and_in_order() {
             Vec::<String>::new(),
             "run {run}"
         );
+        common::assert_all_stand(&folder);
         accepted += stored.len();
         failed += faults.failed.load(Ordering::SeqCst);
         std::fs::remove_dir_all(&folder).unwrap();

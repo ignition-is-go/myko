@@ -20,6 +20,15 @@
 //! the new row lacks, and names the entries it replaces. Those entries stay
 //! in the chain.
 //!
+//! A row that is not loaded is not absent. The store names each one to the
+//! server, which removes, changes or refuses nothing for want of it: a start
+//! keeps the children of a parent that is held, that no type is registered
+//! for, or that does not decode. The parent is known by its type's name and
+//! its id, so a row that another package defines under the same name counts
+//! too. While a parent that owns its children by a list is not loaded, no
+//! child of that relation is taken for an orphan. The first start that loads
+//! every parent removes the true orphans.
+//!
 //! # Collisions
 //!
 //! A write names what the node shows as current for each field it changes, so
@@ -46,17 +55,33 @@
 //! - A program with a greater major that lacks a reader, or whose reader
 //!   refuses a value, and a program with a lower major, hold the package. Its
 //!   rows stay in the journal, the server does not get them, and a write of
-//!   its types is refused. [`Status::held`] counts them. Other packages go
-//!   on.
+//!   its types is refused. [`Status::held`] counts them, and the health
+//!   report is unhealthy and says why for as long as the store is open. Other
+//!   packages go on.
 //!
-//! A store written before levels were recorded need not open.
+//! # A folder that is refused
+//!
+//! An open refuses, says why, and writes no entry when another process holds
+//! the folder, when the journal is damaged or gone, when the key file and the
+//! journal do not belong together, when another build wrote entries that this
+//! one does not read, and when the node's own chain has an entry that is
+//! missing, forked, held without its content or not accepted. See
+//! [`StartError`]. A damaged journal file is left byte for byte as it was. A
+//! store written before levels were recorded, or before a change named the
+//! statement it is written under, need not open.
 //!
 //! # A disk that hangs or fails
 //!
 //! The store keeps what it accepts and goes on by itself when the disk is
-//! back. [`NodeStore::status`] is read from memory and answers meanwhile. It
+//! back. A commit that failed may be stored all the same. The entries that
+//! waited are kept as they were signed and committed again, which changes
+//! nothing where they are stored, so no number is signed twice. A node whose
+//! journal failed in one of its own calls answers nothing more, and the store
+//! opens another on the same journal. [`NodeStore::status`] is read from memory and answers meanwhile. It
 //! gives out only what is on the disk. When writes have waited for
-//! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy.
+//! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy. It
+//! is unhealthy too while writes are stored and one still waited that long,
+//! because then they arrive faster than they are stored.
 //!
 //! # Undo, history and replay
 //!
@@ -84,7 +109,9 @@
 //!
 //! [`NodeStore::close`] goes on for as long as writes reach the disk. When
 //! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
-//! lost. A server logs that at ERROR, and `MykoServer::run` returns the error.
+//! lost. One commit that takes longer than that looks the same as a disk that
+//! hangs, because a commit says nothing until it returns. So the limit must be
+//! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
 //! A second signal to a server that closes its store is logged and changes
 //! nothing.
 //!
@@ -92,7 +119,7 @@
 //!
 //! The node keeps every change it holds in memory, replaced ones included.
 //! So memory grows with the number of writes, and not only of rows: by about
-//! 3.8 KB of resident memory for each rewrite of one field (measured).
+//! 4.8 KB of resident memory for each rewrite of one field (measured).
 //!
 //! # Numbers
 //!

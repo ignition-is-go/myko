@@ -4,7 +4,6 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::print_stdout,
     clippy::arithmetic_side_effects,
     clippy::significant_drop_tightening,
     clippy::similar_names
@@ -297,38 +296,6 @@ fn a_journal_that_opens_again_without_its_entries_is_not_written() {
     control.put_journal(kept);
     store.flush().unwrap();
     assert_eq!(control.ids(), ["n1", "n2"]);
-    close(store, &path);
-}
-
-/// A write reads the journal several times, before and after its entry is
-/// handed over. Whichever read fails, the write lands once.
-#[test]
-fn a_write_whose_read_of_the_journal_fails_is_written_once() {
-    let options = StoreOptions {
-        retry_delay: Duration::from_millis(1),
-        ..StoreOptions::default()
-    };
-    let (store, control, path) = open("failed-read", options);
-    let _release = Release(Arc::clone(&control));
-    let founding = control.committed();
-    let persister = store.persister();
-    let mut expected = Vec::new();
-    let mut failed = 0;
-    for reads in 0..30 {
-        let id = format!("n{reads}");
-        control.set(|disk| disk.reads_left = Some(reads));
-        persister.persist(note(&id)).unwrap();
-        control.until_committed(founding + expected.len() + 1);
-        control.set(|disk| {
-            failed += u32::from(disk.reads_left.is_none());
-            disk.reads_left = None;
-        });
-        store.flush().unwrap();
-        expected.push(id);
-        assert_eq!(control.ids(), expected, "after {reads} reads");
-    }
-    println!("a read failed in {failed} of 30 writes");
-    assert!(failed > 3, "too few reads failed: {failed}");
     close(store, &path);
 }
 

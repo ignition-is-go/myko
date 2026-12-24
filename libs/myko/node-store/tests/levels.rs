@@ -219,6 +219,31 @@ fn a_rewrite_that_stopped_halfway_is_finished_and_nothing_of_it_shows_before() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A build that raised the level without its rows leaves them as they were.
+#[test]
+fn a_row_left_at_the_major_before_is_not_loaded_until_it_is_written_again() {
+    let folder = common::founded_at("older-left", here() - 1);
+    write(&folder, here() - 1, "a", "one", "7");
+    {
+        let build = Build::opaque().reading(PACKAGE, here());
+        let (mut node, root) = common::node_of(&folder, build);
+        common::raise(&mut node, root, PACKAGE, here());
+    }
+    let (store, server, _) = start(&folder, Readers::default());
+    assert_eq!(read(&server, "a"), None, "read as if it were of this major");
+    assert_eq!(store.status().undecodable.values().sum::<u64>(), 1);
+    // The same bytes. They mean something else at another major.
+    let before = store.status().entries;
+    server.ctx().set(&note("a", "one", 7)).unwrap();
+    store.flush().unwrap();
+    assert_eq!(store.status().entries, before + 1);
+    stop(store, server);
+    let (store, server, _) = start(&folder, Readers::default());
+    assert_eq!(read(&server, "a"), Some(note("a", "one", 7)));
+    stop(store, server);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Starts this build on a store whose rows it cannot take, and checks that it
 /// holds them: kept, counted, not shown, and no write accepted.
 fn is_held(folder: &Path, readers: Readers, at: u32, rows: u64, why: &str) {

@@ -15,10 +15,13 @@ workspace = true
 [dependencies]
 myko-entry.workspace = true
 myko-journal.workspace = true
-redb = "4.6"
+# Exact, because src/header.rs reads redb's header by offset and `open` relies on
+# what this release's integrity check does. Raise it only with the tests passing.
+redb = "=4.6.0"
 thiserror = "2"
 
 [dev-dependencies]
+myko-node.workspace = true
 tempfile = "3"
 
 [features]

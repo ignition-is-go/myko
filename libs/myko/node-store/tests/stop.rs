@@ -39,7 +39,11 @@ use common::{
 };
 use myko::{
     client::{ConnectionStatus, MykoClient},
-    entities::framework_reports::GetPersistHealth,
+    entities::{
+        client::{Client, ClientId},
+        framework_reports::GetPersistHealth,
+        server::{Server, ServerId},
+    },
     hyphae::Gettable as _,
     request::RequestContext,
 };
@@ -57,6 +61,10 @@ const IN_FLIGHT: usize = 200;
 /// `hang` hangs it, and a number is how long each commit takes at least, in
 /// milliseconds. With no such file the store runs on the disk as it is.
 const DISK: &str = "disk";
+
+/// The file beside the data folder that makes the child's `main` return, so
+/// that its runtime is dropped with the connections that are open.
+const RETURNS: &str = "returns";
 
 const WRITES_ENV: &str = "MYKO_NODE_STORE_STOP_WRITES";
 /// How many commands are answered before the stop. The server answers many
@@ -77,6 +85,7 @@ fn child() {
         .with_writer(std::io::stderr)
         .init();
     let address: SocketAddr = std::env::var(ADDRESS_ENV).unwrap().parse().unwrap();
+    let returns = folder.with_extension(RETURNS).exists();
     let disk = folder.with_extension(DISK);
     let store = if disk.exists() {
         let faults = Faults::new(0);
@@ -103,6 +112,9 @@ fn child() {
     let ended = runtime.block_on(server.run());
     if let Err(error) = &ended {
         eprintln!("ENDED {error}");
+    }
+    if returns {
+        drop(runtime);
     }
     // No destructor runs from here on.
     std::process::exit(i32::from(ended.is_err()));
@@ -245,7 +257,7 @@ fn missing(folder: &Path, ok: &BTreeSet<String>) -> BTreeSet<String> {
 
 fn remove(folder: &Path) {
     std::fs::remove_dir_all(folder).unwrap();
-    for beside in [DISK, "log"] {
+    for beside in [DISK, RETURNS, "log"] {
         let _ = std::fs::remove_file(folder.with_extension(beside));
     }
 }
@@ -536,6 +548,103 @@ fn a_server_whose_future_is_dropped_closes_its_store_and_logs_what_is_not_stored
     drop(server);
     drop(store);
     std::fs::remove_dir_all(&path).unwrap();
+}
+
+/// The connection of a client is open when the server stops. That is no
+/// fault, and the server writes no ERROR line for it.
+#[test]
+fn a_stop_with_a_client_connected_logs_no_error() {
+    let folder = common::folder("stop-quiet");
+    std::fs::write(folder.with_extension(RETURNS), "").unwrap();
+    let address = free_address();
+    let mut server = spawn(&folder, address);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _entered = runtime.enter();
+    let connection = MykoClient::new_with_auto_reconnect(false);
+    connection.set_address(Some(format!("ws://{address}/myko")));
+    let answer = {
+        let deadline = Instant::now() + LIMIT;
+        while !connected(&connection) {
+            assert!(Instant::now() < deadline, "the client did not connect");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        connection.send_command::<_, ()>(&PutNote {
+            id: "n1".into(),
+            title: "one".into(),
+        })
+    };
+    let deadline = Instant::now() + LIMIT;
+    while answer.get().is_none() {
+        assert!(Instant::now() < deadline, "no answer");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    server.signal("-TERM");
+    let ended = server.ended();
+    let log = log(&folder);
+    assert!(ended.success(), "{ended}: {log:#?}");
+    assert_eq!(lines_with(&log, "ERROR"), Vec::<&String>::new());
+    remove(&folder);
+}
+
+/// Where a peer registry keeps the server's own row, a client of the last run
+/// has its parent. Its connection ended all the same.
+#[test]
+fn a_start_clears_the_clients_of_the_last_run_and_keeps_those_of_other_servers() {
+    let (store, control, path) = held::open("ended-clients", StoreOptions::default());
+    let build = |store: &Arc<NodeStore>| {
+        MykoServer::builder()
+            .with_bind_addr(([127, 0, 0, 1], 0).into())
+            .with_store(store.clone())
+            .build()
+    };
+    let server = build(&store);
+    server.load_store().unwrap();
+    let here = server.host_id.to_string();
+    for (of, client) in [(here.as_str(), "ended"), ("peer", "of-a-peer")] {
+        server
+            .ctx()
+            .set(&Server {
+                id: ServerId(of.into()),
+                version: "1".into(),
+                address: "127.0.0.1".into(),
+                port: 1,
+                started_at: "t".into(),
+            })
+            .unwrap();
+        server
+            .ctx()
+            .set(&Client {
+                id: ClientId(client.into()),
+                server_id: ServerId(of.into()),
+                address: None,
+                windback: None,
+            })
+            .unwrap();
+    }
+    drop(server);
+    store.close().unwrap();
+    drop(store);
+
+    let store = open_again(&control, &path, StoreOptions::default());
+    let server = build(&store);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let serving = server.run();
+        tokio::pin!(serving);
+        // Long enough to listen.
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut serving).await;
+        assert!(early.is_err(), "the server ended: {early:?}");
+    });
+    let has = |id: &str| {
+        server
+            .ctx()
+            .entity_snapshot::<Client>(&ClientId(id.into()))
+            .is_some()
+    };
+    assert!(!has("ended"), "the client of the last run is still there");
+    assert!(has("of-a-peer"));
+    drop(server);
+    held::close(store, &path);
 }
 
 fn row(id: &str) -> StoreNote {

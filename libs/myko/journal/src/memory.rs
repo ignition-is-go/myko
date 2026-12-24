@@ -20,6 +20,13 @@ impl MemoryJournal {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Every record the journal stores, in entry id order. A test reads the
+    /// whole of a node's disk by it. The [`Journal`] trait has no such
+    /// read, since a node never needs one.
+    pub fn records(&self) -> impl Iterator<Item = &Record> {
+        self.records.values()
+    }
 }
 
 impl Journal for MemoryJournal {

@@ -25,7 +25,7 @@ use myko_journal::Journal;
 pub use myko_node::Upgrade;
 use myko_node::{Build, LevelReading, Node, WriteError};
 
-use crate::{folder::StartError, grouped::Grouped};
+use crate::{folder::StartError, grouped::Shared};
 
 /// What reads the values of an older major: for each package and major, the
 /// function that gives a value as the next major has it.
@@ -93,7 +93,7 @@ pub fn packages() -> Result<BTreeMap<&'static str, u32>, StartError> {
 ///
 /// Returns an error if the journal fails or the decision is not accepted.
 pub fn settle<J: Journal, S: Signer>(
-    node: &mut Node<Grouped<J>, S>,
+    node: &mut Node<Shared<J>, S>,
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
 ) -> Result<BTreeMap<&'static str, String>, StartError> {
@@ -102,7 +102,21 @@ pub fn settle<J: Journal, S: Signer>(
     let mut moved = Vec::new();
     let mut held = BTreeMap::new();
     for (package, reads) in packages {
-        match node.level(&root, package) {
+        let level = node.level(&root, package);
+        if let LevelReading::At(from) = level
+            && from < *reads
+        {
+            // Said before anything is written, so that whoever finds a level
+            // raised by a process that died finds the reason too.
+            tracing::warn!(
+                package,
+                from,
+                to = reads,
+                "raising the package's level if every row can be read; this cannot be undone, \
+                 and a build of the older major holds the package's rows from then on"
+            );
+        }
+        match level {
             LevelReading::Unrecorded => {
                 raises.insert(Arc::from(*package), *reads);
             }
@@ -133,6 +147,7 @@ pub fn settle<J: Journal, S: Signer>(
                     ),
                 );
             }
+            LevelReading::Stopped => return Err(stopped(node)),
             LevelReading::At(_) | LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {}
         }
     }
@@ -147,13 +162,7 @@ pub fn settle<J: Journal, S: Signer>(
     node.journal().flush()?;
     // Said only now that it is on the disk.
     for (package, from, to, changes) in moved {
-        tracing::warn!(
-            package,
-            from,
-            to,
-            changes,
-            "raised the package's level; a build of the older major holds its rows from here on"
-        );
+        tracing::warn!(package, from, to, changes, "raised the package's level");
     }
     for why in held.values() {
         tracing::error!(
@@ -165,17 +174,30 @@ pub fn settle<J: Journal, S: Signer>(
     Ok(held)
 }
 
+/// Why a node that answers [`LevelReading::Stopped`] is stopped.
+fn stopped<J: Journal, S: Signer>(node: &Node<Shared<J>, S>) -> StartError {
+    let why = node.failure().map(ToString::to_string).unwrap_or_default();
+    StartError::Level(format!("the node is stopped: {why}"))
+}
+
 /// `ty` at the level its package has under `root`. `None` when it has none.
+///
+/// # Errors
+///
+/// Returns an error if the node is stopped, which says nothing of the level.
 pub fn at_level<J: Journal, S: Signer>(
-    node: &Node<Grouped<J>, S>,
+    node: &Node<Shared<J>, S>,
     root: &Root,
     ty: &TypeName,
-) -> Option<TypeName> {
+) -> Result<Option<TypeName>, StartError> {
     match node.level(root, &ty.package) {
-        LevelReading::At(level) => Some(TypeName {
+        LevelReading::At(level) => Ok(Some(TypeName {
             major: level,
             ..ty.clone()
-        }),
-        _ => None,
+        })),
+        LevelReading::Stopped => Err(stopped(node)),
+        LevelReading::Unrecorded | LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {
+            Ok(None)
+        }
     }
 }

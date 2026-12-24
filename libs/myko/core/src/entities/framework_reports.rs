@@ -390,15 +390,15 @@ impl ReportHandler for GetPersistHealth {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let stalled = health.stalled();
-                let healthy = consecutive_errors == 0 && stalled.is_none();
+                let trouble = health.trouble();
+                let healthy = consecutive_errors == 0 && trouble.is_none();
                 let writes_per_second = health.writes_per_second();
                 Arc::new(PersistHealthStatus {
                     queued,
                     total_persisted,
                     total_errors,
                     consecutive_errors,
-                    last_error: last_error.or(stalled),
+                    last_error: last_error.or(trouble),
                     healthy,
                     writes_per_second,
                 })

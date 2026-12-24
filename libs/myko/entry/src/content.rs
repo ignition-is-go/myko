@@ -12,13 +12,14 @@ use crate::{
     header::{ChainHead, ContentHash, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
     subject::{Payload, Subject, TypeName},
 };
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/2";
+const CHANGE: &str = "myko/change/4";
 const RECEIPT: &str = "myko/receipt/1";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 const FINISHED: &str = "myko/finished/1";
@@ -89,7 +90,10 @@ impl Sealed {
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
             FINISHED => Content::Finished(Finished::read(&mut reader)?),
-            unknown => return Ok(Opened::UnknownKind(unknown.to_owned())),
+            other => match Statement::read(other, &mut reader)? {
+                Some(statement) => Content::Statement(Box::new(statement)),
+                None => return Ok(Opened::UnknownKind(other.to_owned())),
+            },
         };
         reader.finish()?;
         Ok(Opened::Content(content))
@@ -120,6 +124,7 @@ pub enum Content {
     Receipt(Receipt),
     ChangeNodes(ListChange),
     Finished(Finished),
+    Statement(Box<Statement>),
 }
 
 impl Content {
@@ -160,6 +165,7 @@ impl Content {
                 finished.write(&mut writer);
                 writer.finish()
             }
+            Self::Statement(statement) => statement.encode(),
         }
     }
 }
@@ -201,13 +207,20 @@ pub struct FoundThing {
     pub ty: TypeName,
 }
 
-/// The evidence a writer names for acting for a principal.
+/// The one statement a change is written under. It stands or falls with that
+/// statement, and no other brings it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActsBy {
-    /// The writer is on the owner's node list at this version.
+    /// The change is made for the root's owner, and the writer is on the
+    /// owner's node list at this version. The list is the owner's own
+    /// statement, so nothing else is named.
     Designation(ListVersion),
-    /// The statement entry the writer relied on.
+    /// The entry that lets the writer's node act for the root's owner: an
+    /// acts-for statement, a grant to the node, or a lending.
     Statement(EntryId),
+    /// The change is made for a principal that holds this grant, and the
+    /// writer is on that principal's node list at this version.
+    Grant { grant: EntryId, list: ListVersion },
 }
 
 /// How far a change sits above the changes it names: one more than the
@@ -640,6 +653,7 @@ impl Change {
         match &self.by {
             ActsBy::Designation(list) => writer.tag(1).u64(list.get()),
             ActsBy::Statement(entry) => writer.tag(2).text(&entry.to_string()),
+            ActsBy::Grant { grant, list } => writer.tag(3).text(&grant.to_string()).u64(list.get()),
         };
         writer.bytes(&self.group.0);
         match &self.origin {
@@ -674,6 +688,10 @@ impl Change {
             by: match reader.tag("the acting evidence")? {
                 1 => ActsBy::Designation(ListVersion::read(reader)?),
                 2 => ActsBy::Statement(EntryId::parse(reader.text("the statement")?)?),
+                3 => ActsBy::Grant {
+                    grant: EntryId::parse(reader.text("the grant")?)?,
+                    list: ListVersion::read(reader)?,
+                },
                 tag => {
                     return Err(Malformed::UnknownTag {
                         what: "acting evidence",

@@ -4,8 +4,8 @@
 //! the package takes it from here, so two types of one package cannot be at
 //! different levels. It is the greatest of the majors that the root's
 //! founding and its level decisions name. It is a function of the entries
-//! held and of the shelf each is on, and of nothing else, so it is the same
-//! in every order of arrival and after a restart.
+//! the standing function permits, and of nothing else, so it is the same in
+//! every order of arrival and after a restart.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,11 +15,11 @@ use std::{
 
 use myko_entry::{
     Authority, Content, Control, Delivery, Entry, EntryId, MigrationId, NodeId, Opened,
-    PrincipalId, PublicKey, RecordVersion, Root, TypeName,
+    RecordVersion, Root, TypeName,
 };
-use myko_journal::{Record, Shelf};
+use myko_journal::Record;
 
-use crate::checks::Owner;
+use crate::standing::Standing;
 
 /// Reads one field's value of a type at one major and gives it as the next
 /// major has it. `None` when the value is not one the type can hold.
@@ -246,11 +246,16 @@ pub enum LevelReading {
     /// Neither the root's founding nor a decision names the package, so it
     /// has no level yet. Nothing of it is shown or written.
     Unrecorded,
+    /// The node's journal failed, so the node answers nothing until it is
+    /// opened again.
+    Stopped,
 }
 
 /// Why a node did not write a value, a migration or a level.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LevelRefused {
+    #[error("the node's journal failed. Open the node again first")]
+    Stopped,
     #[error("the root records no level for the package {0}. Decide one first")]
     Unrecorded(Arc<str>),
     #[error("the root is at level {level} and the change is of {ty}. A node writes at the level")]
@@ -338,8 +343,8 @@ impl Readiness {
 #[derive(Debug, Clone, Copy)]
 pub struct At<'a> {
     pub level: u32,
-    /// Every major that the founding or a counted decision names for the
-    /// package.
+    /// Every major that the founding or a decision that stands names for
+    /// the package.
     pub published: &'a BTreeSet<u32>,
 }
 
@@ -367,19 +372,9 @@ impl At<'_> {
     }
 }
 
-/// One held entry that bears on levels: a founding, or a strict change of a
-/// control type.
-#[derive(Debug, Clone)]
-struct Said {
-    content: Content,
-    key: PublicKey,
-    /// Whether the owner's founding allows it.
-    counts: bool,
-}
-
 #[derive(Debug, Default, Clone)]
 struct RootLevels {
-    /// Every major the founding and the counted decisions name.
+    /// Every major the founding and the decisions that stand name.
     majors: BTreeMap<Arc<str>, BTreeSet<u32>>,
     /// The latest version of the level record.
     record: Option<RecordVersion>,
@@ -387,34 +382,36 @@ struct RootLevels {
     others: BTreeSet<Arc<str>>,
 }
 
-/// The levels of each root, as a function of the entries held and the shelf
-/// each is on, whatever their order.
+/// The levels of each root, as a function of the entries that the standing
+/// function permits, whatever their order.
 ///
-/// An entry bears on levels while it is held in full and out of quarantine.
-/// One whose key forked still does, since the voters made the decision and
-/// not its carrier. Such an entry counts when the founding of the root's
-/// owner, held the same way, allows it. So an entry that arrives before the
-/// founding is kept here and judged again when the founding comes.
+/// This index judges nothing. An entry bears on levels while it is kept
+/// with its content and the standing function permits it. The shelf does not
+/// tell, since a refused entry is held for the chain that goes on past it.
+/// So who may
+/// found a thing, who may carry a decision and whose votes decide one are
+/// asked in one place, the standing rules. A permitted entry that is held,
+/// because its carrier's chain forked or the statement its carrier wrote
+/// under lapsed, still bears: the owner's voters made the decision, their
+/// votes are in it, and permission checked them.
 #[derive(Debug, Default, Clone)]
 pub struct Levels {
-    said: BTreeMap<Root, BTreeMap<EntryId, Said>>,
+    said: BTreeMap<Root, BTreeMap<EntryId, Content>>,
     roots: BTreeMap<Root, RootLevels>,
 }
 
 /// What `record` says of levels.
-fn says(record: &Record) -> Option<Content> {
-    let (true, Delivery::Full(entry)) = (record.shelf != Shelf::Quarantined, record.delivery())
-    else {
+fn says(record: &Record, standing: &Standing) -> Option<Content> {
+    let (true, Delivery::Full(entry)) = (standing.is_permitted(), record.delivery()) else {
         return None;
     };
     let Ok(Opened::Content(content)) = entry.open() else {
         return None;
     };
     let bears = match &content {
-        Content::FoundPrincipal(_) | Content::FoundThing(_) => true,
+        Content::FoundThing(_) => true,
         Content::Change(change) => {
             matches!(change.authority, Authority::Strict(_))
-                && change.is_at_one_level()
                 && matches!(Control::of(change), Ok(Some(_)))
         }
         _ => false,
@@ -423,101 +420,21 @@ fn says(record: &Record) -> Option<Content> {
 }
 
 impl Levels {
-    /// Brings the levels in line with what `record` now is. `allows` is the
-    /// node's own check of a content against the owner's founding.
-    pub fn index(
-        &mut self,
-        root: Root,
-        key: &PublicKey,
-        record: &Record,
-        allows: impl Fn(&Owner, &Content, &PublicKey, &Root) -> bool,
-    ) {
+    /// Brings the levels of `root` in line with what `record` now is.
+    pub fn index(&mut self, root: Root, record: &Record, standing: &Standing) {
         let id = record.header().id();
         let entries = self.said.entry(root).or_default();
-        let was = entries.remove(&id);
-        let is = says(record);
-        // NOTE(ts): a founding decides who may write under its root, and a
-        // principal's does so for every thing the principal owns.
-        let (only, owned) = match is
-            .as_ref()
-            .or_else(|| was.as_ref().map(|said| &said.content))
-        {
-            None => return,
-            Some(Content::Change(_)) => (Some(id), None),
-            Some(Content::FoundPrincipal(_)) => (None, Some(root)),
-            Some(_) => (None, None),
-        };
+        let was = entries.remove(&id).is_some();
+        let is = says(record, standing);
+        if !was && is.is_none() {
+            return;
+        }
         if let Some(content) = is {
-            let said = Said {
-                content,
-                key: *key,
-                counts: false,
-            };
-            entries.insert(id, said);
+            entries.insert(id, content);
         }
-        self.judge(root, only, &allows);
-        if let Some(owner) = owned {
-            let things: Vec<Root> = self
-                .said
-                .keys()
-                .filter(|other| {
-                    **other != root && self.owner_of(other).map(Root::Principal) == Some(owner)
-                })
-                .copied()
-                .collect();
-            for thing in things {
-                self.judge(thing, None, &allows);
-            }
-        }
-    }
-
-    fn owner_of(&self, root: &Root) -> Option<PrincipalId> {
-        match root {
-            Root::Principal(id) => Some(*id),
-            Root::Thing(_) => self
-                .said
-                .get(root)?
-                .values()
-                .find_map(|said| match &said.content {
-                    Content::FoundThing(founding) => Some(founding.owner),
-                    _ => None,
-                }),
-        }
-    }
-
-    fn owner(&self, root: &Root) -> Option<Owner> {
-        let id = self.owner_of(root)?;
-        self.said
-            .get(&Root::Principal(id))?
-            .values()
-            .find_map(|said| match &said.content {
-                Content::FoundPrincipal(founding) => Some(Owner {
-                    id,
-                    nodes: founding.nodes.clone(),
-                }),
-                _ => None,
-            })
-    }
-
-    /// Judges what is held of `root`, or `only` one entry of it, and works
-    /// the root's levels out again.
-    fn judge(
-        &mut self,
-        root: Root,
-        only: Option<EntryId>,
-        allows: impl Fn(&Owner, &Content, &PublicKey, &Root) -> bool,
-    ) {
-        let owner = self.owner(&root);
         let mut levels = RootLevels::default();
-        for (id, said) in self.said.entry(root).or_default() {
-            if only.is_none_or(|only| only == *id) {
-                said.counts = owner
-                    .as_ref()
-                    .is_some_and(|owner| allows(owner, &said.content, &said.key, &root));
-            }
-            if said.counts {
-                levels.take(&said.content);
-            }
+        for content in entries.values() {
+            levels.take(content);
         }
         self.roots.insert(root, levels);
     }
@@ -602,6 +519,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::verdict::{Awaiting, Refusal, Verdict};
 
     fn founding(kind: RootKind, content: &Content) -> Result<(Root, Durable), Box<dyn Error>> {
         let key = Keypair::from_seed(&[1; 32]);
@@ -621,12 +539,13 @@ mod tests {
         }
     }
 
-    /// The checks decide the shelf, and it can change either way. The levels
-    /// follow it, and keep nothing of what they said before.
+    /// The standing function decides what counts, and the levels follow it
+    /// either way. A refused founding is held like one past a fork, and
+    /// names no level.
     #[test]
-    fn a_level_follows_the_shelf_of_each_entry_it_rests_on() -> Result<(), Box<dyn Error>> {
+    fn a_level_follows_the_standing_of_each_entry_it_rests_on() -> Result<(), Box<dyn Error>> {
         let key = Keypair::from_seed(&[1; 32]).public();
-        let (principal, first) = founding(
+        let (principal, _) = founding(
             RootKind::Principal,
             &Content::FoundPrincipal(FoundPrincipal {
                 nodes: NodeList::new(vec![Member {
@@ -652,22 +571,26 @@ mod tests {
             }),
         )?;
         let mut levels = Levels::default();
-        let shelves = [Shelf::Quarantined, Shelf::Held, Shelf::Accepted];
-        for by_owner in shelves.into_iter().chain(shelves.into_iter().rev()) {
-            for by_thing in shelves.into_iter().chain(shelves.into_iter().rev()) {
-                for (root, durable, shelf) in
-                    [(principal, &first, by_owner), (thing, &second, by_thing)]
-                {
-                    let record = Record::new(durable.clone(), shelf);
-                    levels.index(root, &key, &record, |_, _, _, _| true);
-                }
-                let counts = ![by_owner, by_thing].contains(&Shelf::Quarantined);
-                assert_eq!(
-                    levels.of(&thing, "package").map(|at| at.level),
-                    counts.then_some(4),
-                    "{by_owner:?} {by_thing:?}"
-                );
-            }
+        let verdicts = [
+            (Verdict::Pending(Awaiting::Founding(principal)), false),
+            (Verdict::Refused(Refusal::NotDesignated), false),
+            (Verdict::Held, true),
+            (Verdict::Accepted, true),
+        ];
+        for (verdict, counts) in verdicts.iter().chain(verdicts.iter().rev()) {
+            let standing = Standing {
+                in_chain: true,
+                verdict: verdict.clone(),
+                provisional: false,
+                lacks: None,
+            };
+            let record = Record::new(second.clone(), standing.shelf());
+            levels.index(thing, &record, &standing);
+            assert_eq!(
+                levels.of(&thing, "package").map(|at| at.level),
+                counts.then_some(4),
+                "{verdict:?}"
+            );
         }
         Ok(())
     }
