@@ -2075,3 +2075,174 @@ fn an_ask_lists_as_many_chains_as_there_is_room_for() -> Outcome {
     assert_eq!(gaps(&w, b, &Part::All)?, []);
     Ok(())
 }
+
+/// An asker with two headers of one chain, and a node of the owner that says
+/// something of both by number. `answer` is what it says, given the head of
+/// the first one. Answers the gaps in `part` after it.
+fn told_of_two(part: &Part, answer: impl Fn(ChainHead) -> Reply) -> Outcome<Vec<Gap>> {
+    let (mut w, [a, _, asker]) = World::trio()?;
+    let (first, second) = (
+        w.mesh.write(a, w.project, "b", "title", b"one")?,
+        w.mesh.write(a, w.project, "b", "title", b"two")?,
+    );
+    want(&mut w, asker, std::slice::from_ref(part))?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(asker)?.walk(w.project, source);
+    let said = answer(head_of(&first)?);
+    let from_first = first.header().number().ok_or("no number")?;
+    let mut is_told = false;
+    while w
+        .mesh
+        .step_changed(
+            &mut walk,
+            a,
+            asker,
+            ROOM,
+            |_| (),
+            |ask, reply| {
+                if let Ask::Named { runs, .. } = ask {
+                    // The two are all that is asked about in their chain.
+                    is_told |= runs.iter().any(|(chain, runs)| {
+                        *chain == first.header().chain()
+                            && runs.first().is_some_and(|(from, _)| *from == from_first)
+                    });
+                    *reply = said.clone();
+                }
+            },
+        )?
+        .is_some()
+    {}
+    assert!(is_told);
+    assert_eq!(whole(&w, asker, &second)?, Some(false));
+    gaps(&w, asker, part)
+}
+
+/// A source speaks by number up to the entry that it names, and no further.
+/// Past it the chain that it holds may be another branch.
+#[test]
+fn what_a_source_says_past_the_entry_it_names_is_not_taken() -> Outcome {
+    let left = told_of_two(&one("a"), |head| {
+        Reply::decode(&all_outside(2, 2, vec![head])).unwrap_or(Reply::Nothing)
+    })?;
+    assert!(
+        left.iter()
+            .any(|gap| matches!(gap, Gap::Withheld { number, .. } if number.get() > 1)),
+        "{left:?}"
+    );
+    Ok(())
+}
+
+/// What an entity contains changes, so nobody can say for good that an entry
+/// is outside of it. Only which entity the entry changes settles that.
+#[test]
+fn no_entry_is_outside_of_what_an_entity_contains() -> Outcome {
+    let left = told_of_two(&Part::Under(at("a")), |head| Reply::Named {
+        entries: Vec::new(),
+        by: vec![ChainHead {
+            number: head.number.next().unwrap_or(head.number),
+            ..head
+        }],
+        outside: vec![(0, vec![(0, 9)]), (1, vec![(0, 9)])],
+        labels: Vec::new(),
+        done: 9,
+    })?;
+    assert!(!left.is_empty());
+    Ok(())
+}
+
+/// A walk asks in several windows, and the source can lose in between what
+/// it knew. A part is walked only when it was known in each.
+#[test]
+fn a_part_is_walked_only_when_every_window_says_so() -> Outcome {
+    for lost in [false, true] {
+        let (mut w, [a, b, asker]) = World::trio()?;
+        for who in [a, b] {
+            w.mesh.write(who, w.project, "a", "title", b"one")?;
+        }
+        walk_servers(&mut w, a, b)?;
+        walk_servers(&mut w, b, a)?;
+        want(&mut w, asker, &[one("a")])?;
+        walk(&mut w, a, asker)?;
+        // It keeps both chains and forgets that it walked, so it lists them
+        // in two windows.
+        w.mesh.node_mut(asker)?.stop_copying(w.project)?;
+        want(&mut w, asker, &[one("a")])?;
+        let source = w.mesh.node(a)?.key();
+        let mut walk = w.mesh.node(asker)?.walk(w.project, source);
+        let mut windows = 0_u32;
+        while w
+            .mesh
+            .step_changed(
+                &mut walk,
+                a,
+                asker,
+                1,
+                |_| (),
+                |_, reply| {
+                    if let Reply::Entries { walked, more, .. } = reply
+                        && !*more
+                    {
+                        windows = windows.saturating_add(1);
+                        if lost && windows > 1 {
+                            walked.clear();
+                        }
+                    }
+                },
+            )?
+            .is_some()
+        {}
+        assert!(windows > 1);
+        let left = gaps(&w, asker, &one("a"))?;
+        assert_eq!(left.contains(&Gap::NeverWalked), lost, "{left:?}");
+    }
+    Ok(())
+}
+
+/// A source whose word is not noted still says what moved through an entity,
+/// and the asker fetches the history of it in the same walk.
+#[test]
+fn what_moved_through_is_fetched_from_a_source_that_is_not_believed() -> Outcome {
+    let (mut w, [a, b, asker]) = World::trio()?;
+    let relay = w.mesh.start("relay")?;
+    w.join(relay)?;
+    let everything = grant_to(&w, relay, Access::Read, Scope::Root)?;
+    w.mesh.node_mut(b)?.state(w.project, everything)?;
+    walk_servers(&mut w, b, a)?;
+    let mut moved = Vec::new();
+    for (id, inside) in [("m", "x"), ("k", "m"), ("k", "y"), ("m", "y")] {
+        moved.push(w.mesh.write_seen(a, w.project, &put(id, inside)?)?);
+    }
+    want(&mut w, relay, &[Part::Of(Scope::Root)])?;
+    walk(&mut w, a, relay)?;
+    want(&mut w, asker, &[Part::Under(at("x"))])?;
+    walk(&mut w, relay, asker)?;
+    for entry in &moved {
+        assert_eq!(whole(&w, asker, entry)?, Some(true));
+    }
+    Ok(())
+}
+
+/// A source of a build that does not know what places a note says too little
+/// of a change of one. The asker fetches the change and reads it itself.
+#[test]
+fn a_change_that_the_source_cannot_place_is_fetched() -> Outcome {
+    let (mut w, [a, asker]) = World::pair()?;
+    let part = Part::Under(at("x"));
+    want(&mut w, asker, std::slice::from_ref(&part))?;
+    // It is told what this changes, and has no reason yet to fetch it.
+    let title = w
+        .mesh
+        .write_seen(a, w.project, &relaxed("m", "title", b"one")?)?;
+    walk(&mut w, a, asker)?;
+    assert_eq!(whole(&w, asker, &title)?, Some(false));
+    let inside = w.mesh.write_seen(a, w.project, &put("m", "x")?)?;
+    let blind = Build::storing().reading(&note().package, note().major);
+    w.mesh.install(a, blind)?;
+    walk(&mut w, a, asker)?;
+    for entry in [&title, &inside] {
+        assert_eq!(whole(&w, asker, entry)?, Some(true));
+    }
+    assert_eq!(gaps(&w, asker, &part)?, []);
+    assert_eq!(w.mesh.node(asker)?.list(w.project, &part).value.len(), 1);
+    Ok(())
+}
