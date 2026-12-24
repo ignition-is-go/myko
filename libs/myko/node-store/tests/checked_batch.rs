@@ -99,10 +99,12 @@ fn child() {
     let store = NodeStore::open(Path::new(&folder)).unwrap();
     let first = store.status().head.unwrap().number.get() * 10;
     let persister = store.persister();
+    write(&persister, size, first);
+    store.flush().unwrap();
     std::fs::write(Path::new(&folder).join("ready"), "").unwrap();
     // An end for a child whose parent is gone.
     let until = Instant::now() + Duration::from_secs(20);
-    for version in first.. {
+    for version in first + 1.. {
         write(&persister, size, version);
         if version % 4 == 0 {
             store.flush().unwrap();
@@ -121,6 +123,10 @@ fn a_kill_never_splits_a_checked_batch() {
     for size in SIZES {
         let folder = common::folder(&format!("checked-kill-{size}"));
         for kill in 0..kills.div_ceil(2) {
+            if kill % 10 == 9 {
+                // A short journal opens fast.
+                std::fs::remove_dir_all(&folder).unwrap();
+            }
             drop(std::fs::remove_file(folder.join("ready")));
             let mut child = Command::new("sh")
                 .args(["-c", r#"ulimit -c 0; exec "$0" "$@""#])
@@ -136,7 +142,7 @@ fn a_kill_never_splits_a_checked_batch() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             draw = draw.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            std::thread::sleep(Duration::from_micros((draw >> 33) % 60_000));
+            std::thread::sleep(Duration::from_micros((draw >> 33) % 30_000));
             child.kill().unwrap();
             child.wait().unwrap();
             let found = versions(&Arc::new(NodeStore::open(&folder).unwrap()), size);

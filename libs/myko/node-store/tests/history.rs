@@ -811,6 +811,56 @@ fn a_receipt_counts_only_for_the_user_who_undid() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Only the undo of a transaction can make its receipt, and only by writing
+/// the row that has its id. A user without a name has no transactions.
+#[test]
+fn a_receipt_is_the_row_of_the_transaction_that_the_command_undoes() {
+    let folder = common::folder("undo-receipt-rows");
+    let store = NodeStore::open(&folder).unwrap();
+    let persister = store.persister();
+    let write = |tx: &str, user: &str, undoes: Option<&str>, mut event: MEvent| {
+        event.tx = tx.into();
+        let mut provenance = provenance(tx, user, "Edit");
+        provenance.undo_of_tx = undoes.map(Arc::from);
+        let provenance = Some(provenance);
+        persister
+            .persist_record(EventRecord { event, provenance })
+            .unwrap();
+    };
+    let receipt = |of: &str| {
+        let mut row = held::note(of);
+        row.item_type = "TransactionUndo".into();
+        row
+    };
+    for tx in ["one", "two", "three"] {
+        write(tx, "ann", None, held::note(tx));
+        persister.complete_transaction(tx, &"ann".into()).unwrap();
+    }
+    write("nameless", "", None, held::note("nameless"));
+    persister
+        .complete_transaction("nameless", &"".into())
+        .unwrap();
+    // It says that it undoes `one`, and writes the row of `two`. Then it takes
+    // away the row of `three`, which it says it undoes.
+    write("writer", "ann", Some("one"), receipt("two"));
+    persister
+        .complete_transaction("writer", &"ann".into())
+        .unwrap();
+    write("maker", "ann", None, receipt("three"));
+    let mut removal = receipt("three");
+    removal.change_type = MEventType::DEL;
+    write("remover", "ann", Some("three"), removal);
+    persister
+        .complete_transaction("remover", &"ann".into())
+        .unwrap();
+    store.flush().unwrap();
+    let history = store.history().unwrap();
+    assert_eq!(pages(&*history, "ann"), ["three", "two", "one"]);
+    assert_eq!(pages(&*history, ""), Vec::<String>::new());
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// A row that is made again has nothing of the row that was removed.
 #[test]
 fn a_field_from_before_a_removal_is_not_in_the_row_made_after_it() {
