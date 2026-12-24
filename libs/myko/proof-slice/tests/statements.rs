@@ -784,6 +784,8 @@ fn a_first_key_states_its_own_node_id_and_no_other() -> Outcome {
     for (receiver, wrong) in [
         (peer, stated(other_id, guest_key)),
         (third, stated(guest_id, other_key)),
+        // True of the other node, and signed by a key that is not its.
+        (granter, stated(other_id, other_key)),
     ] {
         let entry = forged(&w, guest, w.project, wrong)?;
         assert_eq!(

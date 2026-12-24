@@ -604,42 +604,217 @@ fn a_node_opens_on_stale_shelves_as_if_it_never_stopped() -> Outcome {
     Ok(())
 }
 
+/// A principal with a node, and a way to grant it the whole project.
+struct Person {
+    node: Who,
+    id: PrincipalId,
+    founding: Entry,
+}
+
+fn person(b: &mut Base) -> Outcome<Person> {
+    let node = b.guest;
+    let (id, founding) = b.w.mesh.found_principal(node, &[(node, EVERY_ROLE)])?;
+    Ok(Person { node, id, founding })
+}
+
+fn grant_all(b: &mut Base, to: &Person, not_after: Option<u64>) -> Outcome<Entry> {
+    let grant = Statement::Grant(myko_entry::Grant {
+        holder: myko_entry::Holder::Principal(to.id),
+        access: myko_entry::Access::Write,
+        scope: myko_entry::Scope::Root,
+        not_before: None,
+        not_after: not_after.map(WallTime),
+    });
+    Ok(b.w.mesh.node_mut(b.granter)?.state(b.w.project, grant)?)
+}
+
+fn write_for(b: &Base, by: &Person) -> Outcome<Entry> {
+    let change = b.w.mesh.change(by.node, by.id, note_of(b"1")?)?;
+    b.w.mesh
+        .forge_content(by.node, b.w.project, &Content::Change(Box::new(change)))
+}
+
 #[test]
 fn a_grant_without_an_end_makes_final_what_another_left_open() -> Outcome {
+    // A node reads a principal's grants in the order of their ids. Both
+    // orders are tried, since the first grant in force ends the reading.
+    let (mut ending_first, mut open_first) = (0, 0);
+    for end in 100..108 {
+        let mut b = base()?;
+        let [one, other] = b.receivers;
+        let holder = person(&mut b)?;
+        let ending = grant_all(&mut b, &holder, Some(end))?;
+        let open = grant_all(&mut b, &holder, None)?;
+        let write = write_for(&b, &holder)?;
+        if ending.header().id() < open.header().id() {
+            ending_first += 1;
+        } else {
+            open_first += 1;
+        }
+        hand(&mut b.w, one, &[&holder.founding, &ending, &write])?;
+        assert_eq!(stands(&b.w, one, &write)?, FOR_NOW);
+        hand(&mut b.w, one, &[&open])?;
+        hand(&mut b.w, other, &[&holder.founding, &ending, &open, &write])?;
+        for node in [one, other] {
+            assert_eq!(stands(&b.w, node, &write)?, FINAL);
+        }
+    }
+    assert!(ending_first > 0 && open_first > 0);
+    Ok(())
+}
+
+#[test]
+fn a_grant_that_was_removed_hides_no_grant_that_still_runs() -> Outcome {
+    for swap in [false, true] {
+        let mut b = base()?;
+        let [one, _] = b.receivers;
+        let holder = person(&mut b)?;
+        let (first, second) = if swap {
+            (Some(100), None)
+        } else {
+            (None, Some(100))
+        };
+        let first = grant_all(&mut b, &holder, first)?;
+        let second = grant_all(&mut b, &holder, second)?;
+        // The grant with no end is removed, with nothing left standing.
+        let removed = if swap { &second } else { &first };
+        let granter = b.granter;
+        let removal = remove(&mut b.w, granter, removed, Vec::new())?;
+        let write = write_for(&b, &holder)?;
+        b.w.mesh.set_now(50);
+        hand(
+            &mut b.w,
+            one,
+            &[&holder.founding, &first, &second, &removal, &write],
+        )?;
+        // The other grant runs to 100, and the clock reads 50.
+        assert_eq!(stands(&b.w, one, &write)?, FOR_NOW, "swap {swap}");
+        b.w.mesh.set_now(101);
+        b.w.mesh.expire(one)?;
+        // Past that end no grant runs. Which of the two lapses is named
+        // follows the order of the grants' ids.
+        assert!(
+            matches!(
+                stands(&b.w, one, &write)?,
+                Some((Verdict::NotInForce(_), false))
+            ),
+            "swap {swap}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_entry_that_stands_for_now_by_a_removal_is_still_held_when_its_statement_ended() -> Outcome {
     let Base {
         mut w,
         granter,
-        guest: person_node,
-        receivers: [one, other],
+        guest,
+        receivers: [one, _],
         ..
     } = base()?;
-    let (person, founding) = w
-        .mesh
-        .found_principal(person_node, &[(person_node, EVERY_ROLE)])?;
-    let granted = |not_after| {
-        Statement::Grant(myko_entry::Grant {
-            holder: myko_entry::Holder::Principal(person),
-            access: myko_entry::Access::Write,
-            scope: myko_entry::Scope::Root,
-            not_before: None,
-            not_after,
-        })
-    };
-    let ending = w
-        .mesh
-        .node_mut(granter)?
-        .state(w.project, granted(Some(WallTime(100))))?;
-    let open = w.mesh.node_mut(granter)?.state(w.project, granted(None))?;
-    let change = w.mesh.change(person_node, person, note_of(b"1")?)?;
+    let statement = w.mesh.acts_for(granter, w.project, guest, WallTime(100))?;
     let write = w
         .mesh
-        .forge_content(person_node, w.project, &Content::Change(Box::new(change)))?;
-    hand(&mut w, one, &[&founding, &ending, &write])?;
+        .write_under(guest, &statement, w.project, &note_of(b"1")?)?;
+    // The removal names an entry at number 2 that nobody holds.
+    let mut unheld = head_of(&write)?;
+    unheld.number = Sequence::new(2).ok_or("two")?;
+    unheld.entry = EntryId::parse(&format!("entry-blake3:{}", "2".repeat(64)))?;
+    let removal = remove(&mut w, granter, &statement, vec![unheld])?;
+    w.mesh.set_now(50);
+    hand(&mut w, one, &[&statement, &write, &removal])?;
     assert_eq!(stands(&w, one, &write)?, FOR_NOW);
-    hand(&mut w, one, &[&open])?;
-    hand(&mut w, other, &[&founding, &ending, &open, &write])?;
+    // Waiting for the named entry does not carry the write past the end.
+    w.mesh.set_now(500);
+    w.mesh.expire(one)?;
+    assert_eq!(
+        stands(&w, one, &write)?,
+        Some(lapsed(Lapse::Expired {
+            statement: statement.header().id(),
+        }))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_head_on_one_branch_reaches_nothing_on_the_other() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        second,
+        third,
+        guest,
+        receivers: [one, other],
+    } = base()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let below = w
+        .mesh
+        .write_under(guest, &grant, w.project, &note_of(b"1")?)?;
+    // The guest's chain forks at 2. Each branch has two entries.
+    let mut branches = Vec::new();
+    for branch in [b"a", b"b"] {
+        let mut before = below.clone();
+        for step in [b"2", b"3"] {
+            let value = [branch.as_slice(), step.as_slice()].concat();
+            let mut change = w.mesh.change(guest, w.owner, note_of(&value)?)?;
+            change.by = ActsBy::Statement(grant.header().id());
+            before = w.mesh.forge_at(
+                guest,
+                Place::Next(Link::after(&head_of(&before)?).ok_or("the chain is full")?),
+                &Content::Change(Box::new(change)),
+            )?;
+            branches.push(before.clone());
+        }
+    }
+    let [covered_2, covered_3, other_2, other_3] = branches.as_slice() else {
+        return Err("four entries".into());
+    };
+    // Two voters of three name the tip of the first branch.
+    let receipts = [
+        receipt(&w, second, (w.owner, w.project), &[covered_3], 1)?,
+        receipt(&w, third, (w.owner, w.project), &[covered_3], 1)?,
+    ];
+    let all = [
+        &grant,
+        &below,
+        covered_2,
+        covered_3,
+        other_2,
+        other_3,
+        &receipts[0],
+        &receipts[1],
+    ];
+    hand(&mut w, one, &all)?;
+    let mut reversed = all;
+    reversed[2..].reverse();
+    hand(&mut w, other, &reversed)?;
+    hand(&mut w, other, &reversed)?;
     for node in [one, other] {
-        assert_eq!(stands(&w, node, &write)?, FINAL);
+        for entry in [&below, covered_2, covered_3] {
+            assert_eq!(stands(&w, node, entry)?, FINAL);
+        }
+        // The tip the receipts name has a higher number than this entry
+        // of the other branch, and does not link back to it.
+        for entry in [other_2, other_3] {
+            assert!(matches!(
+                stands(&w, node, entry)?,
+                Some((Verdict::Forked(_), false))
+            ));
+        }
+    }
+    // A removal that names the tip of the branch that does not stand cuts
+    // the branch that does, and leaves what both branches share.
+    let removal = remove(&mut w, granter, &grant, vec![head_of(other_3)?])?;
+    let cut = Some(lapsed(Lapse::Removed {
+        statement: grant.header().id(),
+        removal: removal.header().id(),
+    }));
+    for node in [one, other] {
+        w.mesh.deliver(node, &removal)?;
+        assert_eq!(stands(&w, node, &below)?, FINAL);
+        assert_eq!(stands(&w, node, covered_2)?, cut);
+        assert_eq!(stands(&w, node, covered_3)?, cut);
     }
     Ok(())
 }
@@ -724,6 +899,255 @@ fn a_write_under_a_statement_still_carries_its_strict_proof() -> Outcome {
     assert!(matches!(
         w.mesh.deliver(one, &forged)?,
         Verdict::Refused(Refusal::NoMajority(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_second_acceptance_judges_again_what_the_removal_of_the_first_cut() -> Outcome {
+    let Base {
+        mut w,
+        second: lent,
+        guest,
+        receivers: [one, other],
+        ..
+    } = base()?;
+    let (borrower, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+    let under_borrower = Root::Principal(borrower);
+    w.mesh.deliver(lent, &founding)?;
+    let lending = w.mesh.lend(lent, borrower)?;
+    w.mesh.deliver(guest, &lending)?;
+    let first = w.mesh.accept_lending(guest, &lending)?;
+    let write = w
+        .mesh
+        .act_for(lent, borrower, &lending, under_borrower, &note_of(b"1")?)?;
+    // The borrower withdraws its half, and then accepts again.
+    let withdrawn =
+        Removal::new(Removed::Statement(first.header().id()), Vec::new()).ok_or("a removal")?;
+    let removal = w
+        .mesh
+        .node_mut(guest)?
+        .state(under_borrower, Statement::Removal(withdrawn))?;
+    let again = w.mesh.accept_lending(guest, &lending)?;
+    hand(
+        &mut w,
+        one,
+        &[&founding, &lending, &first, &write, &removal],
+    )?;
+    assert_eq!(
+        stands(&w, one, &write)?,
+        Some(lapsed(Lapse::Removed {
+            statement: first.header().id(),
+            removal: removal.header().id(),
+        }))
+    );
+    hand(&mut w, one, &[&again])?;
+    hand(
+        &mut w,
+        other,
+        &[&founding, &lending, &first, &removal, &again, &write],
+    )?;
+    for node in [one, other] {
+        assert_eq!(stands(&w, node, &write)?, FINAL);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_fork_lower_in_a_chain_holds_the_entries_between() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        guest,
+        receivers: [one, other],
+        ..
+    } = base()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let mut line = Vec::new();
+    for value in [b"1", b"2", b"3", b"4"] {
+        line.push(
+            w.mesh
+                .write_under(guest, &grant, w.project, &note_of(value)?)?,
+        );
+    }
+    let [first, second, third, fourth] = line.as_slice() else {
+        return Err("four writes".into());
+    };
+    let twin_after = |before: &Entry, value: &[u8]| -> Outcome<Entry> {
+        let mut change = w.mesh.change(guest, w.owner, note_of(value)?)?;
+        change.by = ActsBy::Statement(grant.header().id());
+        w.mesh.forge_at(
+            guest,
+            Place::Next(Link::after(&head_of(before)?).ok_or("the chain is full")?),
+            &Content::Change(Box::new(change)),
+        )
+    };
+    let twin_of_fourth = twin_after(third, b"4, again")?;
+    let twin_of_second = twin_after(first, b"2, again")?;
+    // The chain forks at 4 and then at 2, or at 2 and then at 4.
+    hand(
+        &mut w,
+        one,
+        &[
+            &grant,
+            first,
+            second,
+            third,
+            fourth,
+            &twin_of_fourth,
+            &twin_of_second,
+        ],
+    )?;
+    hand(
+        &mut w,
+        other,
+        &[
+            &grant,
+            first,
+            &twin_of_second,
+            second,
+            third,
+            fourth,
+            &twin_of_fourth,
+        ],
+    )?;
+    for node in [one, other] {
+        assert_eq!(stands(&w, node, first)?, FINAL);
+        // The third write shares its number with nothing. It sits past the
+        // lower fork all the same.
+        assert_eq!(stands(&w, node, third)?, Some((Verdict::Held, false)));
+        for forked in [second, &twin_of_second, fourth, &twin_of_fourth] {
+            assert!(matches!(
+                stands(&w, node, forked)?,
+                Some((Verdict::Forked(_), false))
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_receipt_past_the_fork_of_its_signers_chain_covers_no_fork() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        second,
+        third,
+        guest,
+        receivers: [one, other],
+    } = base()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let below = w
+        .mesh
+        .write_under(guest, &grant, w.project, &note_of(b"1")?)?;
+    let covered = w
+        .mesh
+        .write_under(guest, &grant, w.project, &note_of(b"2")?)?;
+    let mut change = w.mesh.change(guest, w.owner, note_of(b"2, again")?)?;
+    change.by = ActsBy::Statement(grant.header().id());
+    let twin = w.mesh.forge_at(
+        guest,
+        Place::Next(Link::after(&head_of(&below)?).ok_or("the chain is full")?),
+        &Content::Change(Box::new(change)),
+    )?;
+    // Two voters of three cover one branch.
+    let receipts = [
+        receipt(&w, second, (w.owner, w.project), &[&covered], 1)?,
+        receipt(&w, third, (w.owner, w.project), &[&covered], 1)?,
+    ];
+    hand(
+        &mut w,
+        one,
+        &[&grant, &below, &covered, &twin, &receipts[0], &receipts[1]],
+    )?;
+    assert_eq!(stands(&w, one, &covered)?, FINAL);
+    // One of the two signers forks its own chain at its receipt. The
+    // receipt no longer counts, and one voter of three is no majority.
+    let forks_signer = twin_of_first(&w, third, b"twin")?;
+    hand(&mut w, one, &[&forks_signer])?;
+    hand(
+        &mut w,
+        other,
+        &[
+            &forks_signer,
+            &receipts[1],
+            &receipts[0],
+            &grant,
+            &below,
+            &twin,
+            &covered,
+        ],
+    )?;
+    for node in [one, other] {
+        assert_eq!(stands(&w, node, &below)?, FINAL);
+        for branch in [&covered, &twin] {
+            assert!(matches!(
+                stands(&w, node, branch)?,
+                Some((Verdict::Forked(_), false))
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_whose_own_chain_forked_writes_nothing_more_in_it() -> Outcome {
+    let Base { mut w, second, .. } = base()?;
+    let own = w.mesh.write(second, w.project, "note", "title", b"1")?;
+    let twin = twin_of_first(&w, second, b"twin")?;
+    assert!(matches!(w.mesh.deliver(second, &twin)?, Verdict::Forked(_)));
+    assert_eq!(w.mesh.shelf(second, &own)?, Some(Shelf::Held));
+    let attempt = w.mesh.node_mut(second)?.write(w.project, note_of(b"2")?);
+    assert!(
+        matches!(&attempt, Err(WriteError::NotAccepted(Verdict::Held))),
+        "{attempt:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn refused_content_takes_back_what_its_header_stood_for() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        guest,
+        receivers: [one, other],
+        ..
+    } = base()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    // The guest writes as a designated node, which it is not. Then it
+    // writes under its grant.
+    let change = w.mesh.change(guest, w.owner, note_of(b"1")?)?;
+    let refused = w
+        .mesh
+        .forge_content(guest, w.project, &Content::Change(Box::new(change)))?;
+    let mut change = w.mesh.change(guest, w.owner, note_of(b"2")?)?;
+    change.by = ActsBy::Statement(grant.header().id());
+    let after = w.mesh.forge_at(
+        guest,
+        Place::Next(Link::after(&head_of(&refused)?).ok_or("the chain is full")?),
+        &Content::Change(Box::new(change)),
+    )?;
+    // A header alone continues its chain, and the next entry stands on it.
+    w.mesh.deliver(one, &grant)?;
+    assert_eq!(w.mesh.deliver_header(one, &refused)?, Verdict::Withheld);
+    assert_eq!(w.mesh.deliver(one, &after)?, Verdict::Accepted);
+    // The content arrives and is refused. The node keeps it, since it held
+    // the header, and nothing stands on it any more.
+    let not_designated = Verdict::Refused(Refusal::NotDesignated);
+    assert_eq!(w.mesh.deliver(one, &refused)?, not_designated);
+    assert_eq!(
+        stands(&w, one, &refused)?,
+        Some((not_designated.clone(), false))
+    );
+    assert_eq!(w.mesh.shelf(one, &refused)?, Some(Shelf::Quarantined));
+    assert_eq!(w.mesh.shelf(one, &after)?, Some(Shelf::Quarantined));
+    // A node that saw the content first keeps neither.
+    w.mesh.deliver(other, &grant)?;
+    assert_eq!(w.mesh.deliver(other, &refused)?, not_designated);
+    assert!(matches!(
+        w.mesh.deliver(other, &after)?,
+        Verdict::Refused(Refusal::UnknownChain(_))
     ));
     Ok(())
 }
