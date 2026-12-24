@@ -162,6 +162,7 @@ So `provisional` says whether to wait for more, and `Standing::is_settled` says 
 **Step three, force.** Each permitted entry is judged by reading the permitted set.
 
 - **A fork.** An entry below the fork of its chain is judged as if there were no fork, whenever its grant arrives. An entry at or past it stands only when receipts from a majority of the owner's voters cover it. Otherwise it is held. Key replacement (unit 4) decides the branches.
+- **Two reasons at once.** An entry may lapse for two reasons that different people could undo. It names a header that could give it back only while somebody of each kind hides one.
 - **Evidence past a fork.** A statement, a removal or a receipt at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain covers nothing and dates nothing.
 - **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. A chain the removal does not name keeps nothing written under the removed statement, except as the next rule says. Every removal of a statement cuts, so two removals leave what both leave.
 - **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal. A signer has seen what its own chain holds up to that receipt, and what any receipt in its chain up to that one names or reaches. So a signer that named a removal once has seen it in every later receipt. A receipt that names a head this node cannot link counts as having seen the removal until the head arrives. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
@@ -201,7 +202,7 @@ The page must know the login before it asks for the sign-in. It learns it from a
 
 **Nobody speaks for a principal but that principal.** An owner can state any login, with a provider of its own, and name anybody in it. So a login counts for what the person does under that owner's roots, as the owner's guest. It lets the person use the grants the owner gave them there, and end their own sessions there. It does not let them state anything for the principal it names, unless that principal is the owner itself. A lending speaks for the lender, so no session under the borrower states or removes one. The lender's own node does.
 
-**What needs a fresh proof.** A statement, and a change of a control type. The person signs in again on a proof page. The nonce is the hash of the content, its place in the chain, the page and the login, so a proof is good for one entry. The provider must say when it last asked for the person, and that must be no longer before the token than the page allows. So a silent sign-in proves nothing, even one that names the change.
+**What needs a fresh proof.** A statement, and a change of a control type. Both only under a root the session lists, or under the owner's own. The person signs in again on a proof page. The nonce is the hash of the content, its place in the chain, the page and the login, so a proof is good for one entry. The provider must say when it last asked for the person, and that must be no longer before the token than the page allows. So a silent sign-in proves nothing, even one that names the change.
 
 **The proof page is not on the edge.** It is on a node of the owner's list with that role, and not on the node whose page the session began on. An owner with one node cannot meet that, and is let off. A voter also refuses a proof from any node that serves a page for sessions.
 
@@ -209,7 +210,7 @@ The page must know the login before it asks for the sign-in. It learns it from a
 
 A token says when it was made, and whoever holds a provider's old key can write any date. So no node judges a proof by its date alone.
 
-**What a voter does.** An entry with a proof arrives at a voter of the owner. The voter reads its own clock and what it knows at that moment. It refuses the proof when the person was last asked longer ago than the page allows, or that much ahead of its clock. It refuses when it knows that the session has ended, or that the page, the login or the provider's keys were withdrawn. Otherwise it signs a statement of its own that names the entry, `ProofAccepted`, under the same root (`Node::accept_proof`). It is asked once, when the entry arrives. An acceptance is never withdrawn. What the entry stated is, by a removal of its own.
+**What a voter does.** An entry with a proof arrives at a voter of the owner. The voter reads its own clock and what it knows at that moment. It refuses the proof when the person was last asked longer ago than the page allows, or that much ahead of its clock. It refuses when it knows that the session has ended, or that the page, the login or the provider's keys were withdrawn. It refuses an entry that its other checks do not let in yet. Otherwise it signs a statement of its own that names the entry, `ProofAccepted`, under the same root (`Node::accept_proof`). It is asked once, when the entry arrives. An acceptance is never withdrawn. What the entry stated is, by a removal of its own.
 
 **What every other node does.** It checks what does not change: the provider's signature, the nonce, the page, the account. It reads no clock. The entry stands once the acceptance of one voter is held and in force. Until then it is kept, it answers `Pending(Awaiting::ProofAcceptance)`, and it shows nothing. The two arrive in either order.
 
@@ -232,7 +233,7 @@ One voter is enough, as for any statement until strict commit (unit 5). A voter 
 
 **Ending is final.** A session is its terms, not the entry that states them. An end counts as soon as its signer may make it. It counts past a fork of its signer's chain, where a removal of any other statement counts for nothing. It ends every statement of the same terms, held already or stated later, with the same keys of the provider or with others. A person who comes back signs in for new terms.
 
-**What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. A fork names nothing. After one, a write of the key stands only when receipts of a majority of the owner's voters cover it, below the fork too, and under every root. A voter that knows of the fork names no later head for any chain of that key. So what the voters had seen stands and nothing new does.
+**What stays.** Each end names the last entry of each chain it leaves, and what those reach stands. Every end cuts, so two leave what both leave. A fork names nothing. After one, a write of the key stands only when receipts of a majority of the owner's voters cover it, below the fork too, and under every root. A voter that knows of the fork names no later head for any chain of that key, once the key has written in a session. Terms can name any key without a word of its holder, so naming alone changes nothing for a key. So what the voters had seen stands and nothing new does.
 
 Until an offline node hears of an end it shows what a stolen session writes, and no longer than the session's time.
 
@@ -1099,7 +1100,7 @@ Closed by unit 1, Statements, each by strengthening the body in its own commit:
 
 Closed by unit 10, Sessions, by tests of their own. The bodies did not change:
 
-- Hostile edge. The body's silent proof names no change, and all of its deciders hold every role. `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` uses a silent proof that names the change. `a_proof_page_is_on_a_node_of_the_owner_with_that_role` makes the proof on a listed node without the role (`tests/sessions.rs`).
+- Hostile edge. The body's silent proof names no change, and all of its deciders hold every role. `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` uses a silent proof that names the change. `a_proof_page_is_on_a_node_of_the_owner_with_that_role` makes the proof on a listed node without the role (`tests/sessions.rs`). When a decider receives an attempt with a proof, `Mesh::deliver` has it judge the proof with `Node::accept_proof` and hands its word to the other nodes. A build whose nodes accept a proof with no voter's word passes the body. `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` fails on it.
 
 Untested before and after (inferred):
 

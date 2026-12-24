@@ -2226,3 +2226,105 @@ fn nobody_freezes_a_voter_by_naming_its_key_in_a_session() -> Outcome {
     );
     Ok(())
 }
+
+/// The last moment that is still in time, at each of the limits.
+#[test]
+fn every_limit_of_a_session_includes_its_last_moment() -> Outcome {
+    let mut desk = Desk::new()?;
+    let (edge, owner) = (desk.edge, desk.w.owner);
+    let proving = desk.session("proving")?;
+    // The token is dated at the end of the keys, and the session lasts the
+    // longest that the page allows.
+    let keys = desk.issuer_keys(0, 1, NOW)?;
+    let good = desk.terms("tab");
+    let until = |end: u64, key: &str| {
+        SessionTerms::new(
+            (good.page, good.login),
+            browser(key).public(),
+            good.rights().to_vec(),
+            WallTime(end),
+        )
+    };
+    let signed = |desk: &mut Desk, terms: SessionTerms| -> Outcome<(SessionTerms, Arc<str>)> {
+        let said = desk.said("sessions", terms.nonce().to_string());
+        Ok((terms, desk.providers[0].issue(1, said)?))
+    };
+    let (terms, token) = signed(&mut desk, until(NOW + LONGEST, "tab"))?;
+    let session = Session { terms, keys, token };
+    assert_eq!(desk.judged(edge, session)?, Verdict::Accepted);
+    // The edge begins one at the end of the keys, that ends at this moment.
+    let signed_in = signed(&mut desk, until(NOW, "next"))?;
+    let node = desk.w.mesh.node(edge)?;
+    let begun = begin(
+        node.sign_ins(&owner),
+        &node.id(),
+        signed_in,
+        WallTime(NOW),
+        SLACK,
+    );
+    assert_eq!(begun.map(|session| session.keys), Ok(keys));
+
+    // A proof dated at the end of its session.
+    desk.w.mesh.set_now(NOW + 50_000);
+    let removal = Desk::removal(proving, &[])?;
+    let home = desk.home();
+    let entry = desk.through(("proving", proving), (home, None), removal, |_, _| {})?;
+    let [a, ..] = desk.voters;
+    desk.accept(a, &entry)?;
+    assert_eq!(desk.verdict(a, &entry)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// One node serves two pages with the same client at the provider.
+#[test]
+fn a_sign_in_for_reading_is_good_for_its_own_page() -> Outcome {
+    let mut desk = Desk::new()?;
+    let one = desk.page[0];
+    let page = Statement::SignInPage(SignInPage {
+        node: desk.w.mesh.node(desk.edge)?.id(),
+        issuer: desk.issuer(0)?,
+        client: "sessions".into(),
+        signs_in_for: SignsInFor::Sessions {
+            longest: Millis(10 * LONGEST),
+        },
+    });
+    let other = desk.state(desk.home(), page)?;
+    let welcome = Welcome {
+        node: desk.w.mesh.node(desk.edge)?.id(),
+        challenge: [1; 32],
+    };
+    let said = desk.said("sessions", welcome.nonce(&one).to_string());
+    let token = desk.providers[0].issue(0, said)?;
+    let node = desk.w.mesh.node(desk.edge)?;
+    let owner = desk.w.owner;
+    let read = |page: &EntryId| {
+        read_only(
+            node.sign_ins(&owner),
+            &welcome,
+            page,
+            &token,
+            WallTime(NOW),
+            SLACK,
+        )
+        .map(|reading| reading.until)
+    };
+    assert_eq!(read(&one), Ok(WallTime(NOW + LONGEST)));
+    assert_eq!(read(&other), Err(NotBegun::Token(BadToken::Nonce)));
+    Ok(())
+}
+
+/// Another browser of the same person has a session of its own, and writes
+/// under its own name in the session of the first.
+#[test]
+fn a_session_is_used_by_its_own_key_alone() -> Outcome {
+    let mut desk = Desk::new()?;
+    let first = desk.session("tab")?;
+    desk.session("other-tab")?;
+    let write = desk.write("other-tab", first, None, "one")?;
+    let [a, ..] = desk.voters;
+    assert_eq!(
+        desk.w.mesh.deliver(a, &write)?,
+        Verdict::Refused(Refusal::NotTheSessionKey)
+    );
+    Ok(())
+}
