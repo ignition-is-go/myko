@@ -15,7 +15,7 @@ use myko_entry::{
     SessionTerms, SignInPage, Signature, SignsInFor, Statement, WallTime, Writer,
 };
 
-use crate::token::{BadToken, Claims, check};
+use crate::token::{BadToken, Claims, check, names_the_person};
 
 const WELCOME: &str = "myko/page-welcome/1";
 const SAID: &str = "myko/page-said/1";
@@ -230,13 +230,19 @@ pub enum NotBegun {
     NobodyByIt { issuer: Arc<str>, subject: String },
     #[error("the owner says that the account is more than one person")]
     SeveralByIt,
+    #[error("the terms name another login than the one of this account")]
+    AnotherLogin,
+    /// The page asks for `openid` alone, and the provider adds this anyway.
+    #[error("the token names the person: turn off the claim {claim} for this page at the provider")]
+    NamesThePerson { claim: String },
     #[error("the session would last longer than the page allows, or is over")]
     TooLong,
 }
 
 struct Known {
     person: PrincipalId,
-    login: EntryId,
+    /// Every login the owner states for the account.
+    logins: Vec<EntryId>,
     keys: EntryId,
     claims: Claims,
     longest: Millis,
@@ -270,7 +276,7 @@ fn known<'a>(
     {
         return Err(NotBegun::OutOfTime);
     }
-    let mut people = stated.iter().filter_map(|(id, statement)| match statement {
+    let people = stated.iter().filter_map(|(id, statement)| match statement {
         Statement::Login(Login {
             principal,
             issuer,
@@ -278,7 +284,8 @@ fn known<'a>(
         }) if *issuer == served.issuer && **subject == *claims.subject => Some((*principal, *id)),
         _ => None,
     });
-    let Some((person, login)) = people.next() else {
+    let (people, logins): (Vec<PrincipalId>, Vec<EntryId>) = people.unzip();
+    let Some(person) = people.first().copied() else {
         return Err(NotBegun::NobodyByIt {
             issuer: Arc::clone(&served.issuer),
             subject: claims.subject,
@@ -286,12 +293,12 @@ fn known<'a>(
     };
     // NOTE(ts): when an account passes to somebody else and the owner has
     // not yet withdrawn the old statement, nobody gets in by it.
-    if people.any(|(other, _)| other != person) {
+    if people.iter().any(|other| *other != person) {
         return Err(NotBegun::SeveralByIt);
     }
     Ok(Known {
         person,
-        login,
+        logins,
         keys,
         claims,
         longest,
@@ -347,13 +354,18 @@ pub fn begin<'a>(
         now,
         slack,
     )?;
+    if !known.logins.contains(&terms.login) {
+        return Err(NotBegun::AnotherLogin);
+    }
+    if let Some(claim) = names_the_person(&token)? {
+        return Err(NotBegun::NamesThePerson { claim });
+    }
     let last = known.claims.issued.0.saturating_add(known.longest.0);
     if terms.not_after < now || terms.not_after.0 > last {
         return Err(NotBegun::TooLong);
     }
     Ok(Session {
         terms,
-        login: known.login,
         keys: known.keys,
         token,
     })

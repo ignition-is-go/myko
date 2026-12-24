@@ -5238,6 +5238,7 @@ dependencies = [
  "blake3",
  "myko-entry",
  "myko-journal",
+ "myko-journal-redb",
  "myko-node",
  "myko-sign-in",
  "rsa",

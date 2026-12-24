@@ -118,6 +118,8 @@ enum Step {
     Write,
     /// The node's own receipt.
     Receipt,
+    /// The node's own word, as a voter, on the proof in an entry.
+    Accept(EntryId),
 }
 
 /// A node on a disk that can fail, with what the test turns to make it.
@@ -176,6 +178,7 @@ impl<'a> Bench<'a> {
                 return node.write(self.root, draft).map(drop);
             }
             Step::Receipt => return node.sign_receipt(self.root).map(drop),
+            Step::Accept(entry) => return node.accept_proof(entry).map(drop),
         };
         Ok(())
     }
@@ -192,7 +195,8 @@ impl<'a> Bench<'a> {
                 }
                 for record in found {
                     let id = record.header().id();
-                    entries.push((id, record.shelf, node.standing_of(&id)));
+                    let is_session = node.session(&id).is_some();
+                    entries.push((id, record.shelf, node.standing_of(&id), is_session));
                 }
                 at = number.next();
             }
@@ -200,7 +204,8 @@ impl<'a> Bench<'a> {
         }
         let subject = myko_entry::Subject::Entity("note".into());
         Ok(format!(
-            "{entries:?} {:?} {:?}",
+            "{entries:?} {:?} {:?} {:?}",
+            node.sign_ins(&self.w.owner),
             node.level(&self.root, &note().package),
             node.shown(self.root, &note(), &subject, "title"),
         ))
@@ -215,6 +220,10 @@ impl<'a> Bench<'a> {
         let asked = self.commits.get();
         assert!(node.failure().is_some());
         assert_eq!(node.standing_of(&id), None);
+        for held in self.w.mesh.node(self.who)?.journal().records() {
+            assert_eq!(node.session(&held.header().id()), None);
+        }
+        assert_eq!(node.sign_ins(&self.w.owner), Vec::new());
         assert_eq!(node.shown(root, &note(), &subject, "title"), Shown::Stopped);
         assert_eq!(node.level(&root, &note().package), LevelReading::Stopped);
         assert!(!node.serves(&root));
@@ -235,7 +244,14 @@ impl<'a> Bench<'a> {
         let writes = [
             node.write(root, draft.clone()).map(drop),
             node.write_seen(root, draft.clone()).map(drop),
-            node.write_under(root, id, draft).map(drop),
+            node.write_under(root, id, draft.clone()).map(drop),
+            node.write_in_session(root, id, draft).map(drop),
+            node.accept_proof(&id).map(drop),
+            node.state(
+                root,
+                Statement::ProofAccepted(myko_entry::ProofAccepted { entry: id }),
+            )
+            .map(drop),
             node.sign_receipt(root).map(drop),
             node.migrate(root, &note().package, 2).map(drop),
             node.state_reads(root).map(drop),
@@ -263,7 +279,7 @@ impl<'a> Bench<'a> {
         self.take(&mut unfailed, step)?;
         let after = self.answers(&unfailed)?;
         assert_ne!(before, after, "the step changes nothing");
-        let own = matches!(step, Step::Write | Step::Receipt);
+        let own = matches!(step, Step::Write | Step::Receipt | Step::Accept(_));
         for fault in [Fault::Lost, Fault::Stored, Fault::Read] {
             self.now.set(start);
             *self.drawn.borrow_mut() = 0;
@@ -440,4 +456,51 @@ fn an_own_write_that_is_not_stored_is_no_head_to_sign_after() -> Outcome {
     let disk = s.w.mesh.snapshot(s.reader)?;
     bench.each_fault(&disk, &Step::Write, &s.grant)?;
     bench.each_fault(&disk, &Step::Receipt, &s.grant)
+}
+
+#[test]
+fn what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session() -> Outcome {
+    let (mut w, [page, reader]) = World::pair()?;
+    let edge = w.mesh.start("edge")?;
+    w.join(edge)?;
+    let session = w.mesh.session(edge, w.owner, &[(w.project, note())])?;
+    let known = w.foundings.first().ok_or("a founding")?.clone();
+    let now = w.mesh.now().0;
+    let before = w.mesh.snapshot(reader)?;
+    Bench::of(&w, reader, now).each_fault(
+        &before,
+        &Step::Entry(session.statement.clone()),
+        &known,
+    )?;
+
+    // A statement with a proof waits. The reader's own word on it and
+    // another voter's each let it in.
+    w.mesh.deliver(reader, &session.statement)?;
+    w.mesh.deliver(page, &session.statement)?;
+    let attempt = myko_proof_slice::EdgeAttempt::ChangeGrant;
+    let proof = w.mesh.fresh_proof(page, &session, attempt)?;
+    let grant = w.mesh.edge_attempt(&session, attempt, Some(&proof))?;
+    let bytes = Delivery::Full(grant.clone()).encode();
+    for voter in [page, reader] {
+        w.mesh.deliver_bytes(voter, &bytes)?;
+    }
+    let grant = grant.header().id();
+    let accepted = w.mesh.node_mut(page)?.accept_proof(&grant)?;
+    let waiting = w.mesh.snapshot(reader)?;
+    let bench = Bench::of(&w, reader, now);
+    bench.each_fault(&waiting, &Step::Accept(grant), &known)?;
+    bench.each_fault(&waiting, &Step::Entry(accepted), &known)?;
+
+    // The end of the session.
+    let ended = Removal::new(
+        Removed::Statement(session.statement.header().id()),
+        Vec::new(),
+    )
+    .ok_or("a removal")?;
+    let home = Root::Principal(w.owner);
+    let ended = w
+        .mesh
+        .node_mut(edge)?
+        .state(home, Statement::Removal(ended))?;
+    Bench::of(&w, reader, now).each_fault(&waiting, &Step::Entry(ended), &known)
 }

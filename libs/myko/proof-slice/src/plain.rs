@@ -133,6 +133,18 @@ pub fn session_holds<'a>(
     settled(kept, now, providers).session_holds(id)
 }
 
+/// Whether a voter that holds this set and reads this clock accepts the proof
+/// in the entry `id`.
+#[must_use]
+pub fn voter_accepts<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+    providers: &[Provider],
+    id: EntryId,
+) -> bool {
+    settled(kept, now, providers).voter_accepts(id)
+}
+
 fn settled<'a, 'p>(
     kept: impl IntoIterator<Item = &'a Durable>,
     now: WallTime,
@@ -413,12 +425,15 @@ impl Set<'_> {
                     })
             }
             Content::Statement(statement) => self.may_state(one, statement, owner, None),
-            Content::Through(through) => self.may_say_through(one, says, through, owner),
+            Content::Through(through) => {
+                self.may_say_through(one, says, through, owner) && self.is_accepted(one)
+            }
             Content::Change(change) => {
                 change.is_at_one_level()
                     && Control::of(change).is_ok()
                     && self.may_change(one, change, owner)
                     && self.is_decided(one, change, owner)
+                    && self.is_accepted(one)
             }
             _ => false,
         }
@@ -431,19 +446,7 @@ impl Set<'_> {
         through: &Through,
         owner: PrincipalId,
     ) -> bool {
-        let home = Root::Principal(owner);
-        let reaches = match self.statement(home, through.session) {
-            Some(Statement::Session(session)) => {
-                one.root == home
-                    || session
-                        .terms
-                        .rights()
-                        .iter()
-                        .any(|right| right.root == one.root)
-            }
-            _ => false,
-        };
-        reaches
+        self.is_in_reach(one, through.session, owner)
             && self
                 .person(one, through.session, owner)
                 .is_some_and(|person| {
@@ -453,6 +456,206 @@ impl Set<'_> {
     }
 
     // Sessions.
+
+    /// Whether the session lists the root of the entry at all. The owner's
+    /// own root needs no listing.
+    fn is_in_reach(&self, one: &One, session: EntryId, owner: PrincipalId) -> bool {
+        let home = Root::Principal(owner);
+        matches!(self.statement(home, session), Some(Statement::Session(session))
+            if one.root == home
+                || session.terms.rights().iter().any(|right| right.root == one.root))
+    }
+
+    /// Whether only a person's proof carries the entry: a statement through a
+    /// session, or a control change in one.
+    fn needs_a_voter(one: &One) -> bool {
+        match &one.says {
+            Some(Content::Through(_)) => true,
+            Some(Content::Change(change)) => {
+                matches!(change.by, ActsBy::Session { .. })
+                    && !matches!(Control::of(change), Ok(None))
+            }
+            _ => false,
+        }
+    }
+
+    /// The statements under the same root that a voter accepts the proof.
+    fn proof_acceptances(&self, one: &One) -> Vec<&One> {
+        self.stated(one.root)
+            .filter(|(_, statement)| {
+                matches!(statement, Statement::ProofAccepted(accepted) if accepted.entry == one.id)
+            })
+            .map(|(by, _)| by)
+            .collect()
+    }
+
+    fn is_accepted(&self, one: &One) -> bool {
+        !Self::needs_a_voter(one) || !self.proof_acceptances(one).is_empty()
+    }
+
+    /// Whether everything but the word of a voter allows the entry.
+    fn lacks_a_voter(&self, one: &One, owner: PrincipalId) -> bool {
+        Self::needs_a_voter(one)
+            && !self.is_accepted(one)
+            && match &one.says {
+                Some(says @ Content::Through(through)) => {
+                    self.may_say_through(one, says, through, owner)
+                }
+                Some(Content::Change(change)) => {
+                    change.is_at_one_level()
+                        && Control::of(change).is_ok()
+                        && self.may_change(one, change, owner)
+                        && self.is_decided(one, change, owner)
+                }
+                _ => false,
+            }
+    }
+
+    fn voter_accepts(&self, id: EntryId) -> bool {
+        let Some(one) = self.all.get(&id).filter(|_| self.linked.contains(&id)) else {
+            return false;
+        };
+        let Some(owner) = self.owner(one.root) else {
+            return false;
+        };
+        let home = Root::Principal(owner);
+        let (session, proof) = match &one.says {
+            Some(Content::Through(through)) => (through.session, through.proof.as_deref()),
+            Some(Content::Change(change)) => match &change.by {
+                ActsBy::Session { session, proof, .. } => (*session, proof.as_deref()),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(proof) = proof.filter(|_| Self::needs_a_voter(one)) else {
+            return false;
+        };
+        let is_good = |id: EntryId| {
+            self.all.get(&id).is_some_and(|on| self.in_force(on))
+                && self.statement(home, id).is_some()
+                && self.removals(home, id).is_empty()
+        };
+        let Some((page, said)) = self.signed_in(home, proof) else {
+            return false;
+        };
+        let SignsInFor::Proofs { within } = page.signs_in_for else {
+            return false;
+        };
+        let alone = self
+            .principal(owner)
+            .is_some_and(|founding| founding.nodes.members().len() == 1);
+        let serves_sessions = self.stated(home).any(|(by, statement)| {
+            matches!(statement, Statement::SignInPage(other)
+                if other.node == page.node
+                    && matches!(other.signs_in_for, SignsInFor::Sessions { .. }))
+                && is_good(by.id)
+        });
+        // A token gives whole seconds.
+        let seen = said
+            .person_seen
+            .map(|seen| seen.0.saturating_sub(seen.0 % 1000));
+        (self.permitted.contains(&id) || self.lacks_a_voter(one, owner))
+            && self.session_holds(session)
+            && [proof.page, proof.login, proof.keys]
+                .into_iter()
+                .all(is_good)
+            && (alone || !serves_sessions)
+            && seen.is_some_and(|seen| seen.abs_diff(self.now.0) <= within.0)
+    }
+
+    /// Whether the entry counts as evidence: its place counts, and where it
+    /// needs the word of a voter, so does the place of one such word.
+    fn in_force(&self, one: &One) -> bool {
+        self.counts(one)
+            && (!Self::needs_a_voter(one)
+                || self.proof_acceptances(one).iter().any(|by| self.counts(by)))
+    }
+
+    /// Every statement whose removal ends the session `id`: those of the same
+    /// terms, and what each of them names.
+    fn ended_with(&self, home: Root, id: EntryId) -> BTreeSet<EntryId> {
+        let Some(Statement::Session(session)) = self.statement(home, id) else {
+            return BTreeSet::new();
+        };
+        self.stated(home)
+            .filter_map(|(by, statement)| match statement {
+                Statement::Session(same) if same.terms == session.terms => {
+                    Some([by.id, same.keys, same.terms.page, same.terms.login])
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// The removals that end the session, whether or not they are past a fork.
+    fn ends(&self, home: Root, id: EntryId) -> Vec<&Removal> {
+        self.ended_with(home, id)
+            .into_iter()
+            .flat_map(|with| self.removals(home, with))
+            .map(|(_, removal)| removal)
+            .collect()
+    }
+
+    /// Whether the key signed two linked entries with one number anywhere.
+    fn is_copied(&self, key: PublicKey) -> bool {
+        let signed: Vec<&One> = self
+            .linked
+            .iter()
+            .filter_map(|id| self.all.get(id))
+            .filter(|one| one.key == key)
+            .collect();
+        signed.iter().any(|a| {
+            signed
+                .iter()
+                .any(|b| a.id != b.id && a.chain == b.chain && a.number == b.number)
+        })
+    }
+
+    /// Whether the session allows the entry. `Ok(false)` for now, and `Err`
+    /// as [`Set::leaves`] says.
+    fn session_leaves(
+        &self,
+        one: &One,
+        (home, id): (Root, EntryId),
+        (voters_hide, signers_hide, ends_hide): (bool, bool, bool),
+    ) -> Result<bool, bool> {
+        let Some(Statement::Session(session)) = self.statement(home, id) else {
+            return Err(false);
+        };
+        let mut sure = true;
+        for end in self.ends(home, id) {
+            match end.last().iter().find(|head| head.chain == one.chain) {
+                None => return Err(false),
+                Some(head) => match self.reaches(head, one) {
+                    Some(true) => {}
+                    Some(false) => return Err(false),
+                    None => sure = false,
+                },
+            }
+        }
+        // Each reason that could come undone, and whether something hidden
+        // could undo it. The answer changes when all of them do.
+        let mut lapses = Vec::new();
+        if self.is_copied(session.terms.key) && !self.is_covered(one) {
+            lapses.push(voters_hide);
+        }
+        for on in [id, session.terms.page, session.terms.login, session.keys] {
+            if !self.all.get(&on).is_some_and(|on| self.in_force(on)) {
+                lapses.push(ends_hide);
+            }
+        }
+        match self.in_time(one, home, id) {
+            Some(true) => {}
+            Some(false) => lapses.push(signers_hide),
+            None => sure = false,
+        }
+        if lapses.is_empty() {
+            Ok(sure)
+        } else {
+            Err(lapses.iter().all(|undone| *undone))
+        }
+    }
 
     /// Whose account a login names.
     fn login(&self, home: Root, login: EntryId) -> Option<(PrincipalId, &str, &str)> {
@@ -467,7 +670,7 @@ impl Set<'_> {
         let home = Root::Principal(owner);
         match self.statement(home, session)? {
             Statement::Session(session) if session.terms.key == one.key => {
-                Some(self.login(home, session.login)?.0)
+                Some(self.login(home, session.terms.login)?.0)
             }
             _ => None,
         }
@@ -521,9 +724,9 @@ impl Set<'_> {
         let person = |login| self.login(home, login).map(|(person, ..)| person);
         said.nonce
             == says
-                .proof_nonce(&proof.page, &one.chain, one.before.as_ref())
+                .proof_nonce((&proof.page, &proof.login), &one.chain, one.before.as_ref())
                 .to_string()
-            && person(proof.login) == person(session.login)
+            && person(proof.login) == person(session.terms.login)
             && said.issued <= session.terms.not_after
             && said.person_seen.is_some_and(|seen| {
                 seen <= said.issued && said.issued.0 <= seen.0.saturating_add(within.0)
@@ -534,6 +737,10 @@ impl Set<'_> {
                     .members()
                     .iter()
                     .any(|member| member.node == page.node && member.roles.hosts_proof_page)
+                    // Not where the session began, unless there is no other.
+                    && (founding.nodes.members().len() == 1
+                        || !matches!(self.statement(home, session.terms.page),
+                            Some(Statement::SignInPage(began)) if began.node == page.node))
             })
     }
 
@@ -558,15 +765,7 @@ impl Set<'_> {
             }
             ActsBy::Session { session, grant, .. } => {
                 let home = Root::Principal(self.owner(one.root)?);
-                let Statement::Session(stated) = self.statement(home, *session)? else {
-                    return None;
-                };
-                let mut on = vec![
-                    (home, *session),
-                    (home, stated.login),
-                    (home, stated.keys),
-                    (home, stated.terms.page),
-                ];
+                let mut on = vec![(home, *session)];
                 on.extend(grant.map(|grant| (one.root, grant)));
                 on
             }
@@ -583,11 +782,12 @@ impl Set<'_> {
         let speaks = |principal| {
             person.map_or_else(
                 || self.votes(principal, one.key),
-                |person| person == principal,
+                |person| person == principal && principal == owner,
             )
         };
         let home = Root::Principal(owner);
         match statement {
+            Statement::ProofAccepted(_) => person.is_none() && speaks(owner),
             Statement::Login(_) | Statement::SignInPage(_) | Statement::IssuerKeys(_) => {
                 one.root == home && speaks(owner)
             }
@@ -614,13 +814,20 @@ impl Set<'_> {
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
                 match self.statement(one.root, removed) {
-                    None | Some(Statement::Removal(_) | Statement::NodeKey(_)) => false,
+                    None
+                    | Some(
+                        Statement::Removal(_) | Statement::NodeKey(_) | Statement::ProofAccepted(_),
+                    ) => false,
                     Some(Statement::Lending(lending)) => speaks(lending.lender),
                     Some(Statement::Session(session)) => {
+                        let theirs = self.login(home, session.terms.login);
                         speaks(owner)
-                            || self
-                                .login(home, session.login)
-                                .is_some_and(|(theirs, ..)| speaks(theirs))
+                            || theirs.is_some_and(|(theirs, ..)| {
+                                person.map_or_else(
+                                    || self.votes(theirs, one.key),
+                                    |person| person == theirs,
+                                )
+                            })
                             || person.is_none()
                                 && (session.terms.key == one.key
                                     || self.all.get(&removed).is_some_and(|by| by.key == one.key))
@@ -657,7 +864,8 @@ impl Set<'_> {
                             && right.ty.name == change.ty.name
                     }))
                 } else {
-                    self.is_proven(one, &says, proof.as_deref(), session, owner)
+                    self.is_in_reach(one, session, owner)
+                        && self.is_proven(one, &says, proof.as_deref(), session, owner)
                 };
                 self.person(one, session, owner) == Some(change.made_for)
                     && change.writer == NodeId::of_first_key(&one.key)
@@ -732,9 +940,12 @@ impl Set<'_> {
     /// Below the fork of its chain, or covered by the last word on that
     /// chain of a majority of the owner's voters.
     fn counts(&self, one: &One) -> bool {
-        if !self.past_a_fork(one) {
-            return true;
-        }
+        !self.past_a_fork(one) || self.is_covered(one)
+    }
+
+    /// Whether the last word of a majority of the owner's voters on the chain
+    /// reaches the entry.
+    fn is_covered(&self, one: &One) -> bool {
         let Some(owner) = self.owner(one.root).and_then(|owner| self.principal(owner)) else {
             return false;
         };
@@ -796,7 +1007,9 @@ impl Set<'_> {
             if hidden { Plain::Unproven } else { Plain::Held }
         };
         if one.malformed || one.says.is_some() && !self.permitted.contains(&one.id) {
-            return if voters_hide && self.lacks_an_acceptance(one, owner) {
+            return if voters_hide
+                && (self.lacks_an_acceptance(one, owner) || self.lacks_a_voter(one, owner))
+            {
                 Plain::Unproven
             } else {
                 Plain::Refused
@@ -813,7 +1026,16 @@ impl Set<'_> {
         if !self.counts(one) {
             return down(voters_hide);
         }
-        let mut unread = forked && voters_hide;
+        if !self.in_force(one) {
+            return down(voters_hide);
+        }
+        let mut unread = forked && voters_hide
+            || voters_hide
+                && Self::needs_a_voter(one)
+                && self
+                    .proof_acceptances(one)
+                    .iter()
+                    .all(|by| self.past_a_fork(by));
         let mut for_now = false;
         let signers_hide = self.hides(one.root, owner, signs);
         // What does not allow the entry, and whether each could come undone.
@@ -823,11 +1045,17 @@ impl Set<'_> {
             _ => Vec::new(),
         };
         for (home, under) in rests {
-            let ends_hide = home != one.root && self.hides_an_end(home, owner, under)
-                || matches!(self.statement(home, under), Some(Statement::Session(_)))
-                    && self.hides_an_end(home, owner, under);
-            let taken_back_hides = voters_hide && home == one.root;
-            unread |= ends_hide || taken_back_hides;
+            if let Some(Statement::Session(session)) = self.statement(home, under) {
+                let ends_hide = self.hides_an_end(home, owner, under);
+                let hidden = (voters_hide, signers_hide, ends_hide);
+                match self.session_leaves(one, (home, under), hidden) {
+                    Ok(sure) => for_now |= !sure,
+                    Err(undone) => lapses.push(undone),
+                }
+                unread |= ends_hide || voters_hide && self.is_copied(session.terms.key);
+                continue;
+            }
+            unread |= voters_hide;
             match self.leaves(one, home, under, voters_hide, signers_hide) {
                 Ok(sure) => for_now |= !sure,
                 Err(undone) => {
@@ -892,12 +1120,12 @@ impl Set<'_> {
         let halves = self.acceptances(one.root, lending);
         let left: Vec<Option<bool>> = halves
             .iter()
-            .filter(|half| self.counts(half))
+            .filter(|half| self.in_force(half))
             .map(|half| {
                 let mut left = Some(true);
                 for of in &halves {
                     for (signed, removal) in self.removals(one.root, of.id) {
-                        if !self.counts(signed) || of.id != half.id && !self.saw(half, signed) {
+                        if !self.in_force(signed) || of.id != half.id && !self.saw(half, signed) {
                             continue;
                         }
                         let named = removal.last().iter().find(|head| head.chain == one.chain);
@@ -926,7 +1154,7 @@ impl Set<'_> {
             .removals(home, lending)
             .iter()
             .any(|(signed, removal)| {
-                self.counts(signed) && !removal.last().iter().any(|head| head.chain == one.chain)
+                self.in_force(signed) && !removal.last().iter().any(|head| head.chain == one.chain)
             })
     }
 
@@ -941,14 +1169,14 @@ impl Set<'_> {
         voters_hide: bool,
         signers_hide: bool,
     ) -> Result<bool, bool> {
-        if !self.all.get(&under).is_some_and(|it| self.counts(it)) {
+        if !self.all.get(&under).is_some_and(|it| self.in_force(it)) {
             return Err(voters_hide);
         }
         let mut sure = true;
         let lent = matches!(self.statement(home, under), Some(Statement::Lending(_)));
         let mut cuts = Vec::new();
         for (signed, removal) in self.removals(home, under) {
-            if !self.counts(signed) {
+            if !self.in_force(signed) {
                 continue;
             }
             let undone = self.past_a_fork(signed) && voters_hide;
@@ -982,7 +1210,9 @@ impl Set<'_> {
         let Some(Statement::Session(session)) = self.statement(home, under) else {
             return false;
         };
-        let person = self.login(home, session.login).map(|(person, ..)| person);
+        let person = self
+            .login(home, session.terms.login)
+            .map(|(person, ..)| person);
         let edge = self.all.get(&under).map(|by| by.key);
         self.all.values().any(|other| {
             other.says.is_none()
@@ -1007,35 +1237,13 @@ impl Set<'_> {
         let Some(Statement::Session(session)) = began.says.as_ref().and_then(states) else {
             return false;
         };
-        let (key, root) = (session.terms.key, began.root);
-        let chain = ChainId::of(&key, &root);
-        let line = || {
-            self.linked
+        let home = began.root;
+        self.ends(home, id).is_empty()
+            && !self.is_copied(session.terms.key)
+            && self.now <= session.terms.not_after
+            && [id, session.terms.page, session.terms.login, session.keys]
                 .iter()
-                .filter_map(|id| self.all.get(id))
-                .filter(|one| one.chain == chain)
-        };
-        if line().any(|one| self.past_a_fork(one)) {
-            return false;
-        }
-        let last = line().max_by_key(|one| one.number);
-        let next = One {
-            // No removal names a session as an entry written in one.
-            id,
-            chain,
-            key,
-            root,
-            number: last.map_or(1, |last| last.number.saturating_add(1)),
-            before: last.map(|last| last.id),
-            founds: None,
-            current_rules: true,
-            says: None,
-            is_header: true,
-            malformed: false,
-        };
-        [id, session.login, session.keys, session.terms.page]
-            .into_iter()
-            .all(|on| self.leaves(&next, root, on, false, false).is_ok())
+                .all(|on| self.all.get(on).is_some_and(|on| self.in_force(on)))
     }
 
     /// Whether an entry of this key could speak for `principal`: it is a
@@ -1047,7 +1255,7 @@ impl Set<'_> {
                 self.stated(home).any(|(_, statement)| {
                     matches!(statement, Statement::Session(session)
                         if session.terms.key == other.key
-                            && self.login(home, session.login).is_some_and(|(person, ..)| person == principal))
+                            && self.login(home, session.terms.login).is_some_and(|(person, ..)| person == principal))
                 })
             })
     }

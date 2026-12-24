@@ -746,6 +746,7 @@ const fn ending(standing: &Standing) -> &'static str {
         Verdict::NotInForce(Lapse::NotYet { .. }) => "not yet started",
         Verdict::NotInForce(Lapse::SetAside { .. }) => "under a statement set aside",
         Verdict::NotInForce(Lapse::Removed { .. }) => "removed",
+        Verdict::NotInForce(Lapse::KeyForked { .. }) => "after a fork of a session key",
         Verdict::Refused(_) => "refused",
     }
 }

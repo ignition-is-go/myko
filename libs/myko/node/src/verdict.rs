@@ -57,6 +57,9 @@ pub enum Awaiting {
     /// The content of an entry the node holds as a header alone. It may be
     /// the acceptance a lent write needs, and the node cannot tell.
     Content(EntryId),
+    /// A voter of the owner that accepts the proof in this entry. The proof
+    /// is made for it. Whether it is fresh is for a voter to say.
+    ProofAcceptance(EntryId),
     /// Something accepted that names the entry's signer, whose first key
     /// gives this node id: the owner's list, or a statement under the root.
     Naming(NodeId),
@@ -75,9 +78,14 @@ pub enum Lapse {
     /// The statement sits at or past a fork of its own chain, and receipts
     /// from a majority of the owner's voters do not cover it.
     SetAside { statement: EntryId },
+    /// The key of the session signed two entries with one number, under this
+    /// root or another, and receipts from a majority of the owner's voters do
+    /// not cover the entry.
+    KeyForked { session: EntryId },
     /// The statement was removed, and the entry is not the entry the removal
     /// names for its chain nor one that entry links back to. A receipt plays
-    /// no part.
+    /// no part. Of a session it is any statement the session rests on, or
+    /// another one of the same terms.
     Removed {
         statement: EntryId,
         removal: EntryId,
@@ -141,6 +149,17 @@ pub enum Refusal {
     /// to this change, and carries none that is.
     #[error("no fresh proof made on a designated node's page names the change")]
     NoFreshProof,
+    /// The rest are said by a voter that is asked to accept a proof.
+    #[error("the person was last asked too long ago, or ahead of this node's clock")]
+    StaleProof,
+    #[error("the session of the proof does not hold now")]
+    SessionOver,
+    #[error("the page, the login or the provider's keys of the proof were withdrawn")]
+    SignInWithdrawn { statement: EntryId },
+    #[error("the entry carries no proof to accept")]
+    NothingToAccept,
+    #[error("the token names the person: turn off the claim {claim} for the page at the provider")]
+    NamesThePerson { claim: String },
     /// The token in a session is not a sign-in of the account it names, on
     /// the page it names, for these terms.
     #[error("the person did not sign in for the session: {0}")]

@@ -23,6 +23,9 @@ rsa = { version = "0.9", default-features = false, features = ["sha2"] }
 serde_json.workspace = true
 thiserror = "2"
 
+[dev-dependencies]
+myko-journal-redb = { path = "../journal-redb" }
+
 [features]
 # flux runs every crate's tests with `--features ci`.
 ci = []

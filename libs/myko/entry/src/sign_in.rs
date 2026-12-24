@@ -3,7 +3,8 @@
 //! A person signs in with an outside provider. The provider signs a token,
 //! and its nonce is the hash of what the person signed in for. So a sign-in
 //! is evidence that any holder can check, and it says one thing only: this
-//! session, or this one change.
+//! session, or this one change. What it says names the login, so a sign-in
+//! stays with the principal it was made for.
 //!
 //! All of these statements sit under the principal that owns the data. One
 //! set serves every thing it owns.
@@ -53,7 +54,8 @@ pub enum SignsInFor {
     /// A session. It ends no later than `longest` after the sign-in.
     Sessions { longest: Millis },
     /// One change. The provider asked for the person no more than `within`
-    /// before it issued the token, so a silent sign-in proves nothing.
+    /// before it issued the token, so a silent sign-in proves nothing. A
+    /// voter accepts the proof while that is no longer ago by its own clock.
     Proofs { within: Millis },
 }
 
@@ -239,6 +241,8 @@ pub struct Right {
 pub struct SessionTerms {
     /// The page the person signs in on.
     pub page: EntryId,
+    /// The login the person signs in as.
+    pub login: EntryId,
     /// The key the browser made for this session.
     pub key: PublicKey,
     rights: Vec<Right>,
@@ -247,11 +251,17 @@ pub struct SessionTerms {
 
 impl SessionTerms {
     #[must_use]
-    pub fn new(page: EntryId, key: PublicKey, mut rights: Vec<Right>, not_after: WallTime) -> Self {
+    pub fn new(
+        (page, login): (EntryId, EntryId),
+        key: PublicKey,
+        mut rights: Vec<Right>,
+        not_after: WallTime,
+    ) -> Self {
         rights.sort();
         rights.dedup();
         Self {
             page,
+            login,
             key,
             rights,
             not_after,
@@ -280,6 +290,7 @@ impl SessionTerms {
     pub fn write(&self, writer: &mut Writer) {
         writer
             .text(&self.page.to_string())
+            .text(&self.login.to_string())
             .text(&self.key.to_string())
             .list(&self.rights, |writer, right| {
                 writer.text(&right.root.to_string());
@@ -293,6 +304,7 @@ impl SessionTerms {
     /// Refuses terms that are not in their one form.
     pub fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         let page = EntryId::parse(reader.text("the page")?)?;
+        let login = EntryId::parse(reader.text("the login")?)?;
         let key = PublicKey::parse(reader.text("the session's key")?)?;
         let rights = reader.list("the rights", |reader| {
             Ok(Right {
@@ -303,27 +315,28 @@ impl SessionTerms {
         strictly_ascending(&rights, Clone::clone, "rights are ordered")?;
         Ok(Self {
             page,
+            login,
             key,
             rights,
             not_after: WallTime(reader.u64("the end")?),
         })
     }
 
-    /// The nonce of the sign-in for these terms.
+    /// The nonce of the sign-in for these terms. It names the session too:
+    /// two statements of the same terms are one session.
     #[must_use]
     pub fn nonce(&self) -> Digest {
-        let mut writer = Writer::new("myko/session-terms/1");
+        let mut writer = Writer::new("myko/session-terms/2");
         self.write(&mut writer);
-        Digest::of("myko/session-nonce/1", &writer.finish())
+        Digest::of("myko/session-nonce/2", &writer.finish())
     }
 }
 
-/// A session: the terms, the sign-in for them, and which account and keys
-/// the serving node checked it against. The serving node signs it.
+/// A session: the terms, the sign-in for them, and which keys the serving
+/// node checked it against. The serving node signs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub terms: SessionTerms,
-    pub login: EntryId,
     pub keys: EntryId,
     pub token: Arc<str>,
 }
@@ -333,11 +346,18 @@ impl Session {
     pub fn sign_in(&self) -> SignIn {
         SignIn {
             page: self.terms.page,
-            login: self.login,
+            login: self.terms.login,
             keys: self.keys,
             token: Arc::clone(&self.token),
         }
     }
+}
+
+/// A voter of the owner judged the proof in this entry when it arrived, and
+/// accepts it. The entry stands on this, and on no date of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProofAccepted {
+    pub entry: EntryId,
 }
 
 /// A statement a person makes through a session. The session key signs the
@@ -351,10 +371,16 @@ pub struct Through {
 
 impl Content {
     /// The nonce of a fresh proof for this content as the entry after
-    /// `before` in `chain`, made on `page`. It covers all the content says
-    /// but the proof. So a proof is good for one entry at one place.
+    /// `before` in `chain`, made on `page` by whoever `login` names. It
+    /// covers all the content says but the proof. So a proof is good for one
+    /// entry at one place.
     #[must_use]
-    pub fn proof_nonce(&self, page: &EntryId, chain: &ChainId, before: Option<&EntryId>) -> Digest {
+    pub fn proof_nonce(
+        &self,
+        (page, login): (&EntryId, &EntryId),
+        chain: &ChainId,
+        before: Option<&EntryId>,
+    ) -> Digest {
         let mut bare = self.clone();
         match &mut bare {
             Self::Through(through) => through.proof = None,
@@ -365,13 +391,16 @@ impl Content {
             }
             _ => {}
         }
-        let mut writer = Writer::new("myko/proof/1");
-        writer.text(&page.to_string()).text(&chain.to_string());
+        let mut writer = Writer::new("myko/proof/2");
+        writer
+            .text(&page.to_string())
+            .text(&login.to_string())
+            .text(&chain.to_string());
         match before {
             Some(before) => writer.tag(1).text(&before.to_string()),
             None => writer.tag(0),
         };
         writer.bytes(&bare.encode());
-        Digest::of("myko/proof-nonce/1", &writer.finish())
+        Digest::of("myko/proof-nonce/2", &writer.finish())
     }
 }

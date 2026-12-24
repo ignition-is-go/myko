@@ -14,8 +14,8 @@ use crate::{
     key::PublicKey,
     level::CONTROL,
     sign_in::{
-        IssuerKey, IssuerKeys, Login, Right, Session, SessionTerms, SignIn, SignInPage, SignsInFor,
-        Through,
+        IssuerKey, IssuerKeys, Login, ProofAccepted, Right, Session, SessionTerms, SignIn,
+        SignInPage, SignsInFor, Through,
     },
     statement::{
         Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
@@ -294,6 +294,7 @@ fn terms(before: Spelled) -> Outcome<(SessionTerms, Spelled)> {
     let root = principal('1')?.to_string();
     let bytes = before
         .text(&entry('8')?.to_string())
+        .text(&entry('3')?.to_string())
         .text(KEY)
         .u64(2)
         .text(&root)
@@ -304,7 +305,7 @@ fn terms(before: Spelled) -> Outcome<(SessionTerms, Spelled)> {
         .u32(1)
         .u64(9_000);
     let terms = SessionTerms::new(
-        entry('8')?,
+        (entry('8')?, entry('3')?),
         PublicKey::parse(KEY)?,
         vec![task, note.clone(), note],
         WallTime(9_000),
@@ -315,8 +316,8 @@ fn terms(before: Spelled) -> Outcome<(SessionTerms, Spelled)> {
 /// One value of each kind that a sign-in rests on, and a session.
 fn session_vectors() -> Outcome<Vec<Vector>> {
     let node = NodeId::parse(NODE)?;
-    let (one, login, keys) = (principal('1')?, entry('3')?, entry('4')?);
-    let (terms, session) = terms(Spelled::kind("myko/session/1"))?;
+    let (one, keys) = (principal('1')?, entry('4')?);
+    let (terms, session) = terms(Spelled::kind("myko/session/2"))?;
     let page = |signs_in_for| {
         Statement::SignInPage(SignInPage {
             node,
@@ -379,15 +380,16 @@ fn session_vectors() -> Outcome<Vec<Vector>> {
         Vector {
             statement: Statement::Session(Session {
                 terms,
-                login,
                 keys,
                 token: "a.b.c".into(),
             }),
-            bytes: session
-                .text(&login.to_string())
-                .text(&keys.to_string())
-                .text("a.b.c"),
-            hash: "blake3:af3951976482cafc0de828a81ae6e4c3f44a8ec43dc6a887d79a144da118ae9a",
+            bytes: session.text(&keys.to_string()).text("a.b.c"),
+            hash: "blake3:de0d71e6f6a2e836553003814d83caeee8f8fdd424a09b3e22893ccfca94d983",
+        },
+        Vector {
+            statement: Statement::ProofAccepted(ProofAccepted { entry: entry('6')? }),
+            bytes: Spelled::kind("myko/proof-accepted/1").text(&entry('6')?.to_string()),
+            hash: "blake3:d2e2aa9fea09fc8ab1c9d16b3d70a688c8874217b8e4bfd0b018205226bb5445",
         },
     ])
 }
@@ -683,9 +685,14 @@ fn a_removal_names_one_last_entry_for_each_chain_in_chain_order() -> Outcome {
 fn a_later_version_of_a_statement_kind_is_an_unknown_kind() -> Outcome {
     for statement in statements()? {
         let bytes = seal(&statement).bytes;
-        let edited = splice(&bytes, b"/1", b"/2")?;
+        let version: &[u8] = if matches!(statement, Statement::Session(_)) {
+            b"/2"
+        } else {
+            b"/1"
+        };
+        let edited = splice(&bytes, version, b"/9")?;
         assert!(
-            matches!(open(&edited), Ok(Opened::UnknownKind(kind)) if kind.ends_with("/2")),
+            matches!(open(&edited), Ok(Opened::UnknownKind(kind)) if kind.ends_with("/9")),
             "{statement:?}"
         );
     }
@@ -835,15 +842,18 @@ fn a_statement_that_ends_before_it_starts_is_refused() -> Outcome {
 
 #[test]
 fn the_terms_of_a_session_have_one_form_and_one_nonce() -> Outcome {
-    let (terms, bytes) = terms(Spelled::kind("myko/session-terms/1"))?;
+    let (terms, bytes) = terms(Spelled::kind("myko/session-terms/2"))?;
     assert_eq!(
         terms.nonce().to_string(),
-        "blake3:218ae931fc0c716585e7137566097888e44712091fb1e3bc357257cbbebb144d"
+        "blake3:6905fd66972e4134d597c6e8052cb91410c2daa7fff6728cf6a88951fc095cd0"
     );
     let unordered = |rights: [&str; 2]| -> Outcome<_> {
         let root = principal('1')?.to_string();
-        let bytes = written("myko/session/1", |writer| {
-            writer.text(&terms.page.to_string()).text(KEY);
+        let bytes = written("myko/session/2", |writer| {
+            writer
+                .text(&terms.page.to_string())
+                .text(&terms.login.to_string())
+                .text(KEY);
             writer.list(&rights, |writer, name| {
                 writer.text(&root).text("vectors").text(name).u32(1);
             });
@@ -856,20 +866,21 @@ fn the_terms_of_a_session_have_one_form_and_one_nonce() -> Outcome {
             Err(Malformed::Invalid("rights are ordered"))
         );
     }
-    let mut reader = Reader::new(&bytes.0, "myko/session-terms/1")?;
+    let mut reader = Reader::new(&bytes.0, "myko/session-terms/2")?;
     assert_eq!(SessionTerms::read(&mut reader)?, terms);
     reader.finish()?;
     // Everything in the terms is in the nonce.
-    let mut others = vec![terms.clone(); 3];
-    if let [page, key, end] = others.as_mut_slice() {
+    let mut others = vec![terms.clone(); 4];
+    if let [page, login, key, end] = others.as_mut_slice() {
         page.page = entry('9')?;
+        login.login = entry('9')?;
         key.key = PublicKey::parse(
             "ed25519:3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
         )?;
         end.not_after = WallTime(9_001);
     }
     others.push(SessionTerms::new(
-        terms.page,
+        (terms.page, terms.login),
         terms.key,
         vec![right('1', "Note")?],
         terms.not_after,
@@ -1017,24 +1028,26 @@ fn a_proof_names_one_statement_at_one_place_on_one_page() -> Outcome {
         })))
     };
     let chain = |digit| ChainId::parse(&format!("chain-blake3:{}", digits(digit)));
-    let (page, here, before) = (entry('8')?, chain('1')?, entry('7')?);
+    let (page, login) = (entry('8')?, entry('3')?);
+    let (here, before) = (chain('1')?, entry('7')?);
     let content = said('5', '6', None)?;
-    let nonce = content.proof_nonce(&page, &here, Some(&before));
+    let nonce = content.proof_nonce((&page, &login), &here, Some(&before));
     assert_eq!(
         nonce.to_string(),
-        "blake3:bf94501a6499c450978a78e968eee8e9836c9a3f72c4938f982300c9aeb1dea7"
+        "blake3:064cf086cfa6a79077afe8430786d0fb0eba73cae0c3efdb7a306516822917fe"
     );
     assert_eq!(
-        said('5', '6', Some("a.b.c"))?.proof_nonce(&page, &here, Some(&before)),
+        said('5', '6', Some("a.b.c"))?.proof_nonce((&page, &login), &here, Some(&before)),
         nonce
     );
     for other in [
-        said('6', '6', None)?.proof_nonce(&page, &here, Some(&before)),
-        said('5', '7', None)?.proof_nonce(&page, &here, Some(&before)),
-        content.proof_nonce(&entry('9')?, &here, Some(&before)),
-        content.proof_nonce(&page, &chain('2')?, Some(&before)),
-        content.proof_nonce(&page, &here, Some(&entry('9')?)),
-        content.proof_nonce(&page, &here, None),
+        said('6', '6', None)?.proof_nonce((&page, &login), &here, Some(&before)),
+        said('5', '7', None)?.proof_nonce((&page, &login), &here, Some(&before)),
+        content.proof_nonce((&entry('9')?, &login), &here, Some(&before)),
+        content.proof_nonce((&page, &entry('9')?), &here, Some(&before)),
+        content.proof_nonce((&page, &login), &chain('2')?, Some(&before)),
+        content.proof_nonce((&page, &login), &here, Some(&entry('9')?)),
+        content.proof_nonce((&page, &login), &here, None),
     ] {
         assert_ne!(other, nonce);
     }

@@ -41,8 +41,8 @@ pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
 pub use sign_in::{
-    IssuerKey, IssuerKeys, Login, Right, Session, SessionTerms, SignIn, SignInPage, SignsInFor,
-    Through,
+    IssuerKey, IssuerKeys, Login, ProofAccepted, Right, Session, SessionTerms, SignIn, SignInPage,
+    SignsInFor, Through,
 };
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,

@@ -6,11 +6,19 @@
 //! makes them. About one in four things a history says is wrong in one way.
 //! Three nodes take the set in orders of their own, with restarts and a
 //! clock that moves both ways. A fourth never sees some of the content, and
-//! a fifth is offline until the end.
+//! a fifth is offline until the end. In some histories a sixth keeps its
+//! journal in redb, on storage that fails now and then, and opens again
+//! after each failure.
+//!
+//! Among what the histories hold: sessions stated twice, with the same or
+//! another login and keys, acceptances of proofs by voters and by others,
+//! before and after what they accept, accounts that pass on, logins in which
+//! an owner names somebody else, and lendings said through them.
 //!
 //! Each node's answer is compared with [`mod@plain`], which shares no code
 //! with the node and never checks a token's signature: it asks the provider
-//! whether it issued the token. Then pages talk to the nodes, and every
+//! whether it issued the token. Each node is also asked to accept proofs,
+//! as a voter that reads its clock would. Then pages talk to the nodes, and every
 //! message is also said again, to another node and on another connection.
 //!
 //! `MYKO_HISTORIES` sets how many histories run, `MYKO_HISTORY_THREADS` on
@@ -19,22 +27,30 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    io::Error,
+    ops::Range,
+    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use myko_entry::{
     Access, ActsBy, ActsFor, CONTROL, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant,
-    Group, Holder, IssuerKeys, Keypair, Link, ListVersion, Login, Millis, NodeId, Opens, Place,
-    Placed, PrincipalId, Receipt, Removal, Removed, Right, Roles, Root, Scope, Session,
-    SessionTerms, SignIn, SignInPage, Signer as _, Signs, SignsInFor, Statement, Through, TypeName,
-    Unverified, WallTime,
+    Group, Holder, IssuerKeys, Keypair, Lending, Link, ListVersion, Login, Millis, NodeId, Opens,
+    Place, Placed, PrincipalId, ProofAccepted, Receipt, Removal, Removed, Right, Roles, Root,
+    Scope, Sequence, Session, SessionTerms, SignIn, SignInPage, Signer as _, Signs, SignsInFor,
+    Statement, Through, TypeName, Unverified, WallTime,
 };
-use myko_journal::Record;
-use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
+use myko_journal::{Journal, JournalError, Record};
+use myko_journal_redb::{Options, RedbJournal, StorageBackend};
+use myko_node::{
+    Awaiting, Build, Clock, Entropy, Env, Identity, Lapse, Node, Refusal, Standing, Verdict,
+    WriteError, standing,
+};
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who, World, head_of, note,
-    plain::{Plain, plain_with, session_holds},
+    plain::{Plain, plain_with, session_holds, voter_accepts},
     provider::{Provider, Said},
     relaxed,
 };
@@ -102,7 +118,8 @@ struct History {
     cast: Vec<Who>,
     receivers: Vec<Who>,
     person: PrincipalId,
-    /// The owner's own root, two things of the owner, and one of the person.
+    /// The owner's own root, two things of the owner, a thing of the
+    /// person's, and the person's own root.
     roots: Vec<Root>,
     providers: Vec<Provider>,
     lines: BTreeMap<(usize, usize), Vec<Vec<Entry>>>,
@@ -113,6 +130,11 @@ struct History {
     /// The place of the session's key among the signers, and its terms.
     sessions: Vec<(EntryId, usize, SessionTerms, EntryId)>,
     grants: Vec<(EntryId, usize)>,
+    begun: Vec<Session>,
+    /// Whether what is signed in for next is right in all things.
+    careful: bool,
+    /// The entries with a proof, and the roots they are under.
+    proven: Vec<(EntryId, usize)>,
     /// Every statement, with the root it is under.
     stated: Vec<(EntryId, usize)>,
 }
@@ -162,6 +184,7 @@ impl History {
             keys.push(Keypair::from_seed(seed.as_bytes()));
         }
         w.mesh.unaudited = true;
+        let lone_founding = person_founding.clone();
         let made = [
             (&person_founding, DEVICE),
             (&their_founding, DEVICE),
@@ -182,6 +205,7 @@ impl History {
             ((0, 1), vec![vec![project_founding]]),
             ((0, 2), vec![vec![second_founding]]),
             ((DEVICE, 3), vec![vec![their_founding]]),
+            ((DEVICE, 4), vec![vec![lone_founding]]),
         ]);
         Ok(Self {
             roots: vec![
@@ -189,6 +213,7 @@ impl History {
                 w.project,
                 Root::Thing(second),
                 Root::Thing(theirs),
+                Root::Principal(person),
             ],
             w,
             keys,
@@ -206,6 +231,9 @@ impl History {
             issuer_keys: Vec::new(),
             sessions: Vec::new(),
             grants: Vec::new(),
+            begun: Vec::new(),
+            careful: false,
+            proven: Vec::new(),
             stated: Vec::new(),
         })
     }
@@ -275,16 +303,31 @@ impl History {
         let forkable: Vec<_> = self
             .lines
             .iter()
-            .filter(|(_, branches)| {
-                branches.len() < 2 && branches.first().is_some_and(|first| first.len() > 1)
+            .filter(|((by, _), branches)| {
+                let least = usize::from(*by < SIGNERS);
+                branches.len() < 2 && branches.first().is_some_and(|first| first.len() > least)
             })
             .map(|(line, _)| *line)
             .collect();
-        if let Ok(line) = dice.pick(&forkable)
+        let browsers: Vec<_> = forkable
+            .iter()
+            .filter(|(by, _)| *by >= SIGNERS)
+            .copied()
+            .collect();
+        let from = if dice.chance(50) && !browsers.is_empty() {
+            &browsers
+        } else {
+            &forkable
+        };
+        if let Ok(line) = dice.pick(from)
             && let Some(branches) = self.lines.get_mut(&line)
             && let Some(first) = branches.first()
         {
-            let cut = dice.below(first.len().saturating_sub(1)).saturating_add(1);
+            // A founding is one of a kind, and a browser's first entry is not.
+            let least = usize::from(line.0 < SIGNERS);
+            let cut = dice
+                .below(first.len().saturating_sub(least))
+                .saturating_add(least);
             branches.push(first.iter().take(cut).cloned().collect());
         }
     }
@@ -315,6 +358,13 @@ impl History {
         }
     }
 
+    fn under(&self, id: &EntryId) -> usize {
+        self.stated
+            .iter()
+            .find(|(stated, _)| stated == id)
+            .map_or(0, |(_, at)| *at)
+    }
+
     /// Mostly a voter, now and then somebody whose word is not the owner's.
     fn stater(dice: &mut Dice) -> usize {
         if dice.chance(90) {
@@ -325,7 +375,7 @@ impl History {
     }
 
     fn home(dice: &mut Dice) -> usize {
-        if dice.chance(96) { 0 } else { dice.below(4) }
+        if dice.chance(96) { 0 } else { dice.below(5) }
     }
 
     fn a_login(&self, dice: &mut Dice) -> Outcome<Statement> {
@@ -395,17 +445,26 @@ impl History {
     fn sign_in(
         &mut self,
         dice: &mut Dice,
-        proofs: bool,
+        (home, proofs): (usize, bool),
         person: Option<PrincipalId>,
-        nonce: impl FnOnce(&EntryId) -> String,
+        nonce: impl FnOnce((&EntryId, &EntryId)) -> String,
     ) -> Outcome<(SignIn, WallTime)> {
         let of_kind: Vec<_> = self
             .pages
             .iter()
-            .filter(|(_, page)| matches!(page.signs_in_for, SignsInFor::Proofs { .. }) == proofs)
+            .filter(|(id, page)| {
+                self.under(id) == home
+                    && matches!(page.signs_in_for, SignsInFor::Proofs { .. }) == proofs
+            })
             .cloned()
             .collect();
-        let (page_id, page) = if dice.chance(95) {
+        let careful = self.careful;
+        let (page_id, page) = if careful {
+            of_kind
+                .first()
+                .cloned()
+                .map_or_else(|| dice.pick(&self.pages), Ok)
+        } else if dice.chance(95) && !of_kind.is_empty() {
             dice.pick(&of_kind)
         } else {
             dice.pick(&self.pages)
@@ -416,10 +475,15 @@ impl History {
         let logins: Vec<_> = self
             .logins
             .iter()
-            .filter(|(_, login)| fitting(login))
+            .filter(|(id, login)| self.under(id) == home && fitting(login))
             .cloned()
             .collect();
-        let (login_id, login) = if dice.chance(93) {
+        let (login_id, login) = if careful {
+            logins
+                .first()
+                .cloned()
+                .map_or_else(|| dice.pick(&self.logins), Ok)
+        } else if dice.chance(93) && !logins.is_empty() {
             dice.pick(&logins)
         } else {
             dice.pick(&self.logins)
@@ -427,15 +491,19 @@ impl History {
         let keys: Vec<_> = self
             .issuer_keys
             .iter()
-            .filter(|(_, keys)| keys.issuer == page.issuer)
+            .filter(|(id, keys)| self.under(id) == home && keys.issuer == page.issuer)
             .cloned()
             .collect();
-        let (keys_id, _) = if dice.chance(95) {
+        let (keys_id, _) = if careful {
+            keys.first()
+                .cloned()
+                .map_or_else(|| dice.pick(&self.issuer_keys), Ok)
+        } else if dice.chance(95) && !keys.is_empty() {
             dice.pick(&keys)
         } else {
             dice.pick(&self.issuer_keys)
         }?;
-        let issued = WallTime(if dice.chance(70) {
+        let issued = WallTime(if careful || dice.chance(70) {
             dice.pick(&[20_000, 60_000])?
         } else {
             dice.pick(&TIMES)?
@@ -443,11 +511,11 @@ impl History {
         let mut said = Said {
             client: Arc::clone(&page.client),
             subject: Arc::clone(&login.subject),
-            nonce: nonce(&page_id),
+            nonce: nonce((&page_id, &login_id)),
             issued,
             person_seen: Some(WallTime(issued.0.saturating_sub(3000))),
         };
-        match dice.below(40) {
+        match if careful { 40 } else { dice.below(40) } {
             0 => said.client = "another page".into(),
             1 => said.subject = "nobody".into(),
             2 => "something else".clone_into(&mut said.nonce),
@@ -457,7 +525,11 @@ impl History {
             _ => {}
         }
         let provider = usize::from(*page.issuer != *self.issuer(0)?);
-        let provider = if dice.chance(97) { provider } else { 0 };
+        let provider = if careful || dice.chance(97) {
+            provider
+        } else {
+            0
+        };
         let token = self
             .providers
             .get_mut(provider)
@@ -475,11 +547,12 @@ impl History {
     }
 
     fn begin(&mut self, dice: &mut Dice, step: usize) -> Outcome {
+        let home = if dice.chance(90) { 0 } else { 4 };
         let which = SIGNERS.saturating_add(dice.below(SESSIONS));
         let key = self.key(which)?.public();
         let mut rights = Vec::new();
         for at in 1..4 {
-            if dice.chance(if at == 3 { 25 } else { 70 }) {
+            if dice.chance(if (at == 3) == (home == 4) { 70 } else { 25 }) {
                 rights.push(Right {
                     root: self.root(at)?,
                     ty: if dice.chance(80) { note() } else { task() },
@@ -492,15 +565,20 @@ impl History {
             dice.pick(&ENDS)?
         });
         let mut terms = None;
-        let (sign_in, _) = self.sign_in(dice, false, None, |page| {
-            let made = SessionTerms::new(*page, key, rights.clone(), end);
+        let (sign_in, _) = self.sign_in(dice, (home, false), None, |(page, login)| {
+            let made = SessionTerms::new((*page, *login), key, rights.clone(), end);
             let nonce = made.nonce().to_string();
             terms = Some(made);
             nonce
         })?;
         let terms = if dice.chance(5) {
             // An edge that gives itself more than the person signed in for.
-            SessionTerms::new(sign_in.page, key, rights, WallTime(end.0.saturating_add(1)))
+            SessionTerms::new(
+                (sign_in.page, sign_in.login),
+                key,
+                rights,
+                WallTime(end.0.saturating_add(1)),
+            )
         } else {
             terms.ok_or("the terms")?
         };
@@ -517,17 +595,145 @@ impl History {
         } else {
             dice.below(SIGNERS)
         };
-        let at = Self::home(dice);
+        let at = if dice.chance(97) {
+            home
+        } else {
+            dice.pick(&[0, 4])?
+        };
         let session = Session {
             terms: terms.clone(),
-            login: sign_in.login,
             keys: sign_in.keys,
             token: sign_in.token,
         };
         let name = format!("{step}: session of {which} until {}", terms.not_after.0);
+        self.begun.push(session.clone());
         let id = self.state(dice, (by, at), &name, Statement::Session(session))?;
         self.sessions.push((id, which, terms, sign_in.login));
         Ok(())
+    }
+
+    /// The same terms and token again, now and then with another login or
+    /// with other keys, by whoever hosts the page and by others.
+    fn restate(&mut self, dice: &mut Dice, step: usize) -> Outcome {
+        let Ok(mut session) = dice.pick(&self.begun) else {
+            return Ok(());
+        };
+        if dice.chance(30) {
+            session.keys = dice.pick(&self.issuer_keys)?.0;
+        }
+        if dice.chance(10) {
+            session.terms.login = dice.pick(&self.logins)?.0;
+        }
+        let of_page = self.pages.iter().find(|(id, _)| *id == session.terms.page);
+        let host = (0..SIGNERS)
+            .find(|by| {
+                self.node(*by)
+                    .is_ok_and(|node| of_page.is_some_and(|(_, page)| page.node == node))
+            })
+            .unwrap_or(3);
+        let by = if dice.chance(90) {
+            host
+        } else {
+            dice.below(SIGNERS)
+        };
+        let which = (SIGNERS..self.keys.len())
+            .find(|at| {
+                self.key(*at)
+                    .is_ok_and(|key| key.public() == session.terms.key)
+            })
+            .ok_or("the browser")?;
+        let at = self.under(&session.terms.page);
+        let terms = session.terms.clone();
+        let name = format!("{step}: session of {which} again");
+        let id = self.state(dice, (by, at), &name, Statement::Session(session))?;
+        self.sessions.push((id, which, terms.clone(), terms.login));
+        Ok(())
+    }
+
+    /// A voter's word on a proof, or somebody else's, wherever it arrives.
+    fn accept(&mut self, dice: &mut Dice, step: usize) -> Outcome {
+        let Ok((entry, at)) = dice.pick(&self.proven) else {
+            return Ok(());
+        };
+        self.accept_one(dice, step, (entry, at))
+    }
+
+    fn accept_one(
+        &mut self,
+        dice: &mut Dice,
+        step: usize,
+        (entry, at): (EntryId, usize),
+    ) -> Outcome {
+        let by = match dice.below(100) {
+            0..=3 => dice.below(self.keys.len()),
+            _ if at > 2 => DEVICE,
+            _ => dice.below(2),
+        };
+        let at = if dice.chance(97) { at } else { dice.below(5) };
+        let word = Statement::ProofAccepted(ProofAccepted { entry });
+        self.state(dice, (by, at), &format!("{step}: acceptance"), word)?;
+        Ok(())
+    }
+
+    /// The device lent to the owner, or taken by it.
+    fn a_lending(&self) -> Outcome<Statement> {
+        Ok(Statement::Lending(Lending {
+            lender: self.person,
+            node: self.node(DEVICE)?,
+            borrower: self.w.owner,
+            not_before: None,
+            not_after: None,
+        }))
+    }
+
+    /// Two good sessions, one of the person and one of the owner.
+    fn begin_well(&mut self, dice: &mut Dice) -> Outcome {
+        self.careful = true;
+        for (which, person) in [(SIGNERS, self.person), (SIGNERS + 1, self.w.owner)] {
+            let key = self.key(which)?.public();
+            let rights = [1, 2]
+                .into_iter()
+                .map(|at| {
+                    Ok(Right {
+                        root: self.root(at)?,
+                        ty: note(),
+                    })
+                })
+                .collect::<Outcome<Vec<_>>>()?;
+            let mut terms = None;
+            let (sign_in, _) = self.sign_in(dice, (0, false), Some(person), |(page, login)| {
+                let made = SessionTerms::new((*page, *login), key, rights, WallTime(200_000));
+                let nonce = made.nonce().to_string();
+                terms = Some(made);
+                nonce
+            })?;
+            let session = Session {
+                terms: terms.ok_or("the terms")?,
+                keys: sign_in.keys,
+                token: sign_in.token,
+            };
+            let terms = session.terms.clone();
+            self.begun.push(session.clone());
+            let id = self.state(
+                dice,
+                (3, 0),
+                "0: a good session",
+                Statement::Session(session),
+            )?;
+            self.sessions.push((id, which, terms, sign_in.login));
+        }
+        self.careful = false;
+        Ok(())
+    }
+
+    /// Any session, and mostly one of the good two.
+    fn some_session(&self, dice: &mut Dice) -> Outcome<(EntryId, usize, SessionTerms, EntryId)> {
+        if dice.chance(60) {
+            let good: Vec<_> = self.sessions.iter().take(2).cloned().collect();
+            dice.pick(&good)
+        } else {
+            dice.pick(&self.sessions)
+        }
     }
 
     fn person_of(&self, login: &EntryId) -> PrincipalId {
@@ -538,11 +744,16 @@ impl History {
     }
 
     fn write(&mut self, dice: &mut Dice, step: usize) -> Outcome {
-        let Ok((session, which, _, login)) = dice.pick(&self.sessions) else {
+        let Ok((session, which, _, login)) = self.some_session(dice) else {
             return Ok(());
         };
         let person = self.person_of(&login);
-        let at = if dice.chance(90) { 1 } else { dice.below(4) };
+        let home = self.under(&session);
+        let at = if dice.chance(90) {
+            if home == 4 { 3 } else { 1 }
+        } else {
+            dice.below(5)
+        };
         let control = dice.chance(15);
         let mut change = self.w.mesh.change(
             *self.cast.first().ok_or("a node")?,
@@ -571,7 +782,7 @@ impl History {
             .filter(|(_, under)| *under == at)
             .map(|(id, _)| *id)
             .collect();
-        let owns = person == self.w.owner;
+        let owns = person == if at < 3 { self.w.owner } else { self.person };
         let grant = match dice.pick(&here) {
             Ok(grant) if !owns || dice.chance(10) => Some(grant),
             _ => None,
@@ -582,14 +793,14 @@ impl History {
             grant: grant.filter(|_| dice.chance(95)),
             proof: None,
         };
-        self.sign(
+        let id = self.sign(
             dice,
             (by, at),
             &format!("{step}: write in {session}, control {control}"),
             |history, dice, chain, before| {
                 let bare = Content::Change(Box::new(change.clone()));
                 if proved {
-                    let proof = history.prove(dice, person, &bare, chain, before)?;
+                    let proof = history.prove(dice, (home, person), &bare, chain, before)?;
                     if let ActsBy::Session { proof: carried, .. } = &mut change.by {
                         *carried = Some(Box::new(proof));
                     }
@@ -597,34 +808,56 @@ impl History {
                 Ok(Content::Change(Box::new(change)))
             },
         )?;
+        self.proved(dice, step, (id, at), proved)
+    }
+
+    /// Most proofs find a voter at once. The rest wait, some of them for
+    /// good.
+    fn proved(
+        &mut self,
+        dice: &mut Dice,
+        step: usize,
+        entry: (EntryId, usize),
+        proved: bool,
+    ) -> Outcome {
+        if proved || dice.chance(20) {
+            self.proven.push(entry);
+            if dice.chance(75) {
+                self.accept_one(dice, step, entry)?;
+            }
+        }
         Ok(())
     }
 
     fn prove(
         &mut self,
         dice: &mut Dice,
-        person: PrincipalId,
+        (home, person): (usize, PrincipalId),
         bare: &Content,
         chain: &ChainId,
         before: Option<&EntryId>,
     ) -> Outcome<SignIn> {
-        let before = before.filter(|_| dice.chance(95));
-        let (proof, _) = self.sign_in(dice, true, Some(person), |page| {
-            bare.proof_nonce(page, chain, before).to_string()
-        })?;
-        Ok(proof)
+        self.careful = dice.chance(60);
+        let before = before.filter(|_| self.careful || dice.chance(95));
+        let proof = self.sign_in(dice, (home, true), Some(person), |names| {
+            bare.proof_nonce(names, chain, before).to_string()
+        });
+        self.careful = false;
+        Ok(proof?.0)
     }
 
     /// A statement a person makes in a session, mostly with a proof.
     fn state_through(&mut self, dice: &mut Dice, step: usize) -> Outcome {
-        let Ok((session, which, _, login)) = dice.pick(&self.sessions) else {
+        let Ok((session, which, _, login)) = self.some_session(dice) else {
             return Ok(());
         };
         let person = self.person_of(&login);
-        let (statement, at) = match dice.below(7) {
+        let home = self.under(&session);
+        let (statement, at) = match dice.below(8) {
             0 => (self.a_login(dice)?, Self::home(dice)),
             1 => (self.a_page(dice)?, Self::home(dice)),
             2 | 3 => (self.a_grant(), dice.below(4)),
+            7 => (self.a_lending()?, home),
             4 => (
                 Statement::ActsFor(ActsFor {
                     node: self.node(3)?,
@@ -653,14 +886,14 @@ impl History {
                 };
                 if proved {
                     let bare = Content::Through(Box::new(through.clone()));
-                    let proof = history.prove(dice, person, &bare, chain, before)?;
+                    let proof = history.prove(dice, (home, person), &bare, chain, before)?;
                     through.proof = Some(Box::new(proof));
                 }
                 Ok(Content::Through(Box::new(through)))
             },
         )?;
         self.note_statement(id, at, kept);
-        Ok(())
+        self.proved(dice, step, (id, at), proved)
     }
 
     const fn a_grant(&self) -> Statement {
@@ -720,8 +953,16 @@ impl History {
     }
 
     fn receipt(&mut self, dice: &mut Dice, step: usize) -> Outcome {
-        let at = dice.below(3);
-        let by = dice.below(3);
+        let at = if dice.chance(85) {
+            dice.below(3)
+        } else {
+            dice.pick(&[3, 4])?
+        };
+        let (by, owner) = if at < 3 {
+            (dice.below(3), self.w.owner)
+        } else {
+            (DEVICE, self.person)
+        };
         let mut heads = Vec::new();
         for ((_, under), branches) in &self.lines {
             if *under == at && dice.chance(85) {
@@ -735,20 +976,54 @@ impl History {
             }
         }
         let time = WallTime(dice.pick(&TIMES)?);
-        let receipt = Receipt::new(
-            self.w.owner,
-            ListVersion::FIRST,
-            self.node(by)?,
-            heads,
-            time,
-        )
-        .ok_or("a receipt")?;
+        let receipt = Receipt::new(owner, ListVersion::FIRST, self.node(by)?, heads, time)
+            .ok_or("a receipt")?;
         self.sign(
             dice,
             (by, at),
             &format!("{step}: receipt at {}", time.0),
             |_, _, _, _| Ok(Content::Receipt(receipt)),
         )?;
+        Ok(())
+    }
+
+    /// The person's own root. Its one node serves both pages. It names the
+    /// person, and the owner of the other roots as well.
+    fn grow_the_persons_own(&mut self, dice: &mut Dice) -> Outcome {
+        let issuer = self.issuer(0)?;
+        let mut stated = vec![Statement::IssuerKeys(
+            IssuerKeys::new(
+                Arc::clone(&issuer),
+                vec![Provider::key(0)?, Provider::key(1)?],
+                WallTime(400_000),
+            )
+            .ok_or("keys")?,
+        )];
+        for principal in [self.person, self.w.owner] {
+            stated.push(Statement::Login(Login {
+                principal,
+                issuer: Arc::clone(&issuer),
+                subject: format!("{principal}").into(),
+            }));
+        }
+        for signs_in_for in [
+            SignsInFor::Sessions {
+                longest: Millis(200_000),
+            },
+            SignsInFor::Proofs {
+                within: Millis(5000),
+            },
+        ] {
+            stated.push(Statement::SignInPage(SignInPage {
+                node: self.node(DEVICE)?,
+                issuer: Arc::clone(&issuer),
+                client: format!("{signs_in_for:?}").into(),
+                signs_in_for,
+            }));
+        }
+        for statement in stated {
+            self.state(dice, (DEVICE, 4), "the person's own", statement)?;
+        }
         Ok(())
     }
 
@@ -801,6 +1076,8 @@ impl History {
         }
         let grant = self.a_grant();
         self.state(dice, (0, 1), "grant", grant)?;
+        self.grow_the_persons_own(dice)?;
+        self.begin_well(dice)?;
         for step in 0..size {
             match dice.below(100) {
                 0..=4 => {
@@ -823,9 +1100,16 @@ impl History {
                     let place = (Self::stater(dice), dice.below(4));
                     self.state(dice, place, &format!("{step}: grant"), grant)?;
                 }
-                17..=34 => self.begin(dice, step)?,
-                35..=64 => self.write(dice, step)?,
-                65..=76 => self.state_through(dice, step)?,
+                17..=30 => self.begin(dice, step)?,
+                31..=36 => self.restate(dice, step)?,
+                37..=60 => self.write(dice, step)?,
+                61..=73 => self.state_through(dice, step)?,
+                74 => self.accept(dice, step)?,
+                75 | 76 => {
+                    let lending = self.a_lending()?;
+                    let by = dice.pick(&[DEVICE, DEVICE, 0])?;
+                    self.state(dice, (by, 0), &format!("{step}: lending"), lending)?;
+                }
                 77..=84 => self.remove(dice, step)?,
                 85..=94 => self.receipt(dice, step)?,
                 _ => self.fork(dice),
@@ -856,6 +1140,9 @@ struct Tally {
     restarts: u64,
     audits: u64,
     said: u64,
+    /// Histories on redb, and how many of its commits failed.
+    on_disk: u64,
+    failed: u64,
     endings: BTreeMap<&'static str, u64>,
 }
 
@@ -872,6 +1159,8 @@ impl Tally {
             (&mut self.restarts, other.restarts),
             (&mut self.audits, other.audits),
             (&mut self.said, other.said),
+            (&mut self.on_disk, other.on_disk),
+            (&mut self.failed, other.failed),
         ] {
             *into = into.saturating_add(from);
         }
@@ -887,10 +1176,12 @@ const fn ending(standing: &Standing) -> &'static str {
     match &standing.verdict {
         Verdict::Accepted if standing.provisional => "accepted for now",
         Verdict::Accepted => "accepted",
+        Verdict::Pending(Awaiting::ProofAcceptance(_)) => "waiting for a voter",
         Verdict::Pending(_) => "waiting",
         Verdict::Held | Verdict::Forked(_) => "past a fork",
         Verdict::NotInForce(Lapse::Expired { .. }) => "after the end",
         Verdict::NotInForce(Lapse::Removed { .. }) => "after a removal",
+        Verdict::NotInForce(Lapse::KeyForked { .. }) => "after a fork of the key",
         Verdict::NotInForce(_) => "under a statement set aside",
         Verdict::Refused(Refusal::NoFreshProof) => "without a proof",
         Verdict::Refused(Refusal::NotTheSessionKey) => "by another key",
@@ -989,6 +1280,206 @@ fn deliver(
         }
         dice.shuffle(&mut order);
     }
+    Ok(failures)
+}
+
+/// Asks a node to accept every proof, at the moment it was made and now. The
+/// node is no voter, so what it would accept fails for that reason alone.
+fn judge_proofs(history: &mut History, at: Who, tally: &mut Tally) -> Outcome<Vec<String>> {
+    let mut failures = Vec::new();
+    let set = disk(&history.w.mesh, at)?;
+    let later = history.w.mesh.now();
+    for now in [19_000, 58_000, later.0] {
+        history.w.mesh.set_now(now);
+        for (entry, _) in &history.proven {
+            let plainly = voter_accepts(&set, WallTime(now), &history.providers, *entry);
+            let stands = history.w.mesh.node(at)?.standing_of(entry);
+            let said = history.w.mesh.node_mut(at)?.accept_proof(entry);
+            let theirs = Verdict::Refused(Refusal::NotTheirStatement);
+            let would = matches!(&said, Err(WriteError::NotAccepted(why)) if *why == theirs)
+                && stands
+                    .as_ref()
+                    .is_none_or(|standing| standing.verdict != theirs);
+            if would != plainly || said.is_ok() {
+                failures.push(format!(
+                    "proof in {entry} at {now}: plainly {plainly}, the node {said:?}, {stands:?}"
+                ));
+            }
+            tally.count(if plainly {
+                "a proof accepted"
+            } else {
+                "a proof not accepted"
+            });
+        }
+    }
+    history.w.mesh.set_now(later.0);
+    Ok(failures)
+}
+
+/// Storage in memory that fails at one step, counted from when it is armed.
+#[derive(Debug, Clone, Default)]
+struct Faulty {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    fails_in: Arc<Mutex<Option<usize>>>,
+}
+
+fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
+    it.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Faulty {
+    fn step(&self) -> Result<(), Error> {
+        let mut left = locked(&self.fails_in);
+        let fails = *left == Some(0);
+        *left = left.and_then(|left| left.checked_sub(1));
+        drop(left);
+        if fails {
+            Err(Error::other("the disk failed"))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn range(offset: u64, len: usize) -> Range<usize> {
+        let from = usize::try_from(offset).unwrap_or(usize::MAX);
+        from..from.saturating_add(len)
+    }
+}
+
+impl StorageBackend for Faulty {
+    fn len(&self) -> Result<u64, Error> {
+        Ok(u64::try_from(locked(&self.bytes).len()).unwrap_or(u64::MAX))
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), Error> {
+        let range = Self::range(offset, out.len());
+        let bytes = locked(&self.bytes);
+        out.copy_from_slice(bytes.get(range).ok_or_else(|| Error::other("the end"))?);
+        drop(bytes);
+        Ok(())
+    }
+    fn set_len(&self, len: u64) -> Result<(), Error> {
+        self.step()?;
+        locked(&self.bytes).resize(usize::try_from(len).unwrap_or(usize::MAX), 0);
+        Ok(())
+    }
+    fn sync_data(&self) -> Result<(), Error> {
+        self.step()
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.step()?;
+        locked(&self.bytes)
+            .get_mut(Self::range(offset, data.len()))
+            .ok_or_else(|| Error::other("the end"))?
+            .copy_from_slice(data);
+        Ok(())
+    }
+}
+
+struct Told(Rc<Cell<u64>>);
+
+impl Clock for Told {
+    fn now(&self) -> WallTime {
+        WallTime(self.0.get())
+    }
+}
+
+/// The node writes nothing of its own here.
+struct Nothing;
+
+impl Entropy for Nothing {
+    fn fill(&mut self, _: &mut [u8]) {}
+}
+
+fn stored(journal: &RedbJournal) -> Result<Vec<Durable>, JournalError> {
+    let mut found = Vec::new();
+    for chain in journal.chains()? {
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at {
+            let records = journal.at(&chain, number)?;
+            at = number.next().filter(|_| !records.is_empty());
+            found.extend(records.iter().map(|record| record.durable().clone()));
+        }
+    }
+    for record in journal.set_aside()? {
+        found.push(record.durable().clone());
+    }
+    found.sort_by_key(|one| one.header().id());
+    found.dedup_by_key(|one| one.header().id());
+    Ok(found)
+}
+
+/// One more node takes the history on redb, whose storage fails at any step
+/// of a commit. After each failure it is stopped, says nothing of what it
+/// held, and opens again. At the end it answers as a node that never failed.
+fn on_redb(history: &History, dice: &mut Dice, tally: &mut Tally) -> Outcome<Vec<String>> {
+    let storage = Faulty::default();
+    let clock = Rc::new(Cell::new(0));
+    let open = || -> Outcome<Node<RedbJournal, Keypair>> {
+        Ok(Node::open(
+            Identity::first(Keypair::from_seed(&[9; 32])),
+            RedbJournal::open_backend(storage.clone(), Options::default())?,
+            Build::storing(),
+            Env {
+                clock: Box::new(Told(Rc::clone(&clock))),
+                entropy: Box::new(Nothing),
+            },
+        )?)
+    };
+    let mut entries: Vec<Entry> = history.w.foundings.to_vec();
+    entries.extend(history.made.iter().map(|made| made.entry.clone()));
+    let sessions: Vec<EntryId> = history.sessions.iter().map(|(id, ..)| *id).collect();
+    let mut failures = Vec::new();
+    let mut node = open()?;
+    let mut compare = |node: &Node<RedbJournal, Keypair>, now: u64| -> Outcome<usize> {
+        let set = stored(node.journal())?;
+        for (id, plainly) in plain_with(&set, WallTime(now), &history.providers) {
+            let said = node.standing_of(&id);
+            if said.as_ref().map(Plain::of) != Some(plainly) {
+                failures.push(format!("on redb {id}: plainly {plainly:?}, {said:?}"));
+            }
+        }
+        for id in &sessions {
+            let plainly = session_holds(&set, WallTime(now), &history.providers, *id);
+            if node.session(id).is_some() != plainly {
+                failures.push(format!("on redb, session {id}: plainly holds {plainly}"));
+            }
+        }
+        Ok(set.len())
+    };
+    let mut held = None;
+    for pass in 0_u32.. {
+        dice.shuffle(&mut entries);
+        for entry in &entries {
+            if dice.chance(5) {
+                clock.set(dice.pick(&CLOCKS)?);
+            }
+            let fails = pass == 0 && dice.chance(10);
+            *locked(&storage.fails_in) = fails.then(|| dice.below(12));
+            let taken = node.receive(&Delivery::Full(entry.clone()).encode());
+            *locked(&storage.fails_in) = None;
+            if taken.is_err() {
+                if sessions.iter().any(|id| node.session(id).is_some())
+                    || !node.sign_ins(&history.w.owner).is_empty()
+                {
+                    return Err("a stopped node answered".into());
+                }
+                tally.failed = tally.failed.saturating_add(1);
+                drop(node);
+                node = open()?;
+                compare(&node, clock.get())?;
+            }
+        }
+        node.expire()?;
+        let now_held = compare(&node, clock.get())?;
+        if pass > 0 && held == Some(now_held) {
+            break;
+        }
+        held = Some(now_held);
+    }
+    if !node.audit()?.is_empty() {
+        failures.push("the audit on redb".to_owned());
+    }
+    tally.on_disk = tally.on_disk.saturating_add(1);
     Ok(failures)
 }
 
@@ -1160,6 +1651,12 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
             tally.count(ending(standing));
         }
     }
+    for at in [one, late, partial] {
+        failures.extend(judge_proofs(&mut history, at, tally)?);
+    }
+    if seed.is_multiple_of(10) {
+        failures.extend(on_redb(&history, &mut dice, tally)?);
+    }
     failures.extend(talk(&history, &mut dice, tally)?);
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
@@ -1219,12 +1716,15 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
         failures.extend(failed);
     }
     println!(
-        "histories {}, deliveries {}, restarts {}, audits {}, messages {}, disagreements {}",
+        "histories {}, deliveries {}, restarts {}, audits {}, messages {}, on redb {}, \
+         failed commits {}, disagreements {}",
         tally.histories,
         tally.deliveries,
         tally.restarts,
         tally.audits,
         tally.said,
+        tally.on_disk,
+        tally.failed,
         failures.len()
     );
     for (ending, seen) in &tally.endings {
@@ -1250,6 +1750,10 @@ fn every_node_judges_sessions_as_the_plain_function_does() -> Outcome {
             "not theirs to say",
             "misplaced",
             "sure beside headers",
+            "waiting for a voter",
+            "after a fork of the key",
+            "a proof accepted",
+            "a proof not accepted",
             "a request heard",
             "a request not heard",
         ] {

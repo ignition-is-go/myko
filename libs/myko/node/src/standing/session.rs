@@ -1,22 +1,32 @@
 //! The rules of sessions: what a person who has no node may do through one.
 //!
-//! A session rests on four statements of the owner's: itself, the page it was
-//! begun on, the login and the provider's keys. A change under it stands
-//! while none of the four was withdrawn before it, inside the session's time.
-//! A person that does not own the root needs their grant as well. So a
-//! session is never worth more than what the person holds.
+//! A session is its terms, whichever entry states them. It rests on four
+//! statements of the owner's: itself, the page it was begun on, the login and
+//! the provider's keys. A change under it stands while none of the four was
+//! withdrawn before it, inside the session's time. A person that does not own
+//! the root needs their grant as well. So a session is never worth more than
+//! what the person holds.
+//!
+//! Ending is final. An end counts as soon as it is permitted, and permission
+//! only grows. So neither a fork of its signer's chain nor another statement
+//! of the same terms brings a session back.
+//!
+//! A proof is evidence with a date that its maker chose. So its date alone
+//! proves nothing here. A voter judges it once, by its own clock, and the
+//! entry stands on that voter's word.
 
 use myko_entry::{
-    Content, Digest, EntryId, Login, PrincipalId, PublicKey, Root, Session, SessionTerms, SignIn,
-    SignInPage, SignsInFor, Statement, WallTime,
+    ActsBy, CONTROL, Content, Digest, EntryId, Login, PrincipalId, PublicKey, Removal, Root,
+    Session, SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
 };
-use myko_sign_in::token::{BadToken, Claims, check};
+use myko_sign_in::token::{BadToken, Claims, check, names_the_person};
 
 use super::{
-    Force, Kept, NodeId, Owner, Reads, View, designated_as, hidden_word_of, named, owner,
-    principal, under, votes,
+    Admission, Body, Force, Kept, NodeId, Owner, Reach, Reads, Rests, View, admit, counts, covered,
+    designated_as, hidden_word_of, in_force, in_span, is_past_fork, link, named, owner, principal,
+    reach, votes,
 };
-use crate::verdict::{Awaiting, Refusal, Verdict};
+use crate::verdict::{Awaiting, Lapse, Refusal, Verdict};
 
 /// A session that the signer of an entry holds the key of.
 pub struct Used<'a> {
@@ -40,13 +50,13 @@ pub fn used<'a, V: View>(
     Ok(Used {
         terms: &session.terms,
         person: person_of(view, session)
-            .ok_or(Verdict::Pending(Awaiting::Statement(session.login)))?,
+            .ok_or(Verdict::Pending(Awaiting::Statement(session.terms.login)))?,
     })
 }
 
 /// The person of a session. A permitted session has one.
 pub fn person_of<V: View>(view: &V, session: &Session) -> Option<PrincipalId> {
-    match view.kept(&session.login)?.statement()? {
+    match view.kept(&session.terms.login)?.statement()? {
         Statement::Login(login) => Some(login.principal),
         _ => None,
     }
@@ -141,11 +151,23 @@ pub fn proven<V: View>(
     let SignsInFor::Proofs { within } = page.signs_in_for else {
         return Err(unproven());
     };
-    let hosts = owner
-        .nodes
-        .member(&page.node)
-        .is_some_and(|member| member.roles.hosts_proof_page);
-    let nonce = content.proof_nonce(&proof.page, &kept.chain, kept.before.as_ref());
+    // NOTE(ts): the node that serves the session runs in the browser while the
+    // person is there, so its own page would prove nothing against it. An
+    // owner with one node has no other.
+    let is_the_edge = self::page(view, &used.terms.page, owner)
+        .map_err(or_unproven)?
+        .node
+        == page.node;
+    let hosts = (!is_the_edge || is_alone(owner))
+        && owner
+            .nodes
+            .member(&page.node)
+            .is_some_and(|member| member.roles.hosts_proof_page);
+    let nonce = content.proof_nonce(
+        (&proof.page, &proof.login),
+        &kept.chain,
+        kept.before.as_ref(),
+    );
     let (login, claims) = signed_in(view, proof, page, &nonce, owner).map_err(or_unproven)?;
     if hosts
         && login.principal == used.person
@@ -155,6 +177,131 @@ pub fn proven<V: View>(
         Ok(())
     } else {
         Err(unproven())
+    }
+}
+
+fn is_alone(owner: Owner<'_>) -> bool {
+    owner.nodes.members().len() == 1
+}
+
+/// The session and the proof of an entry that needs one.
+fn proof_of(kept: &Kept) -> Option<(&EntryId, Option<&SignIn>)> {
+    match &kept.body {
+        Body::Read(Content::Through(through)) => Some((&through.session, through.proof.as_deref())),
+        Body::Read(Content::Change(change)) if &*change.ty.package == CONTROL => match &change.by {
+            ActsBy::Session { session, proof, .. } => Some((session, proof.as_deref())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The acceptances of the proof in `kept` by voters of its own root. Whoever
+/// founds a root votes there, and has no word here.
+fn acceptances<'a, V: View>(view: &'a V, kept: &Kept) -> impl Iterator<Item = &'a Kept> {
+    view.proofs_accepted(&kept.id)
+        .into_iter()
+        .filter_map(|id| view.kept(&id))
+        .filter(|accepted| accepted.root == kept.root)
+}
+
+/// Whether a voter accepted the proof in `kept`, where it needs one.
+pub fn accepted<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
+    if proof_of(kept).is_none() || acceptances(view, kept).next().is_some() {
+        Ok(())
+    } else {
+        Err(Verdict::Pending(Awaiting::ProofAcceptance(kept.id)))
+    }
+}
+
+/// The acceptance that a permitted entry with a proof stands on.
+pub struct Acceptance {
+    pub statement: EntryId,
+    pub is_in_force: bool,
+    /// It sits past a fork of its signer's chain, and so does every other.
+    pub is_past_fork: bool,
+}
+
+/// The best acceptance of the proof in `kept`. `None` when it needs none.
+pub fn acceptance<V: View>(view: &V, kept: &Kept) -> Option<Acceptance> {
+    proof_of(kept)?;
+    acceptances(view, kept)
+        .map(|accepted| Acceptance {
+            statement: accepted.id,
+            is_in_force: counts(view, accepted),
+            is_past_fork: is_past_fork(view, accepted),
+        })
+        .min_by_key(|one| (!one.is_in_force, one.is_past_fork, one.statement))
+}
+
+/// Whether the statement `id` is in force and nobody withdrew it. A
+/// withdrawal counts past a fork too, as the end of a session does.
+pub fn is_current<V: View>(view: &V, id: &EntryId) -> bool {
+    view.is_permitted(id)
+        && view.kept(id).is_some_and(|kept| in_force(view, kept))
+        && view.removals_of(id).is_empty()
+}
+
+/// Whether a voter that knows what `view` holds accepts the proof in `kept`
+/// at `now`. `serves_sessions` says whether a node has a page for them.
+///
+/// This is the one place where the age of a proof is judged.
+pub fn acceptable<V: View>(
+    view: &V,
+    kept: &Kept,
+    serves_sessions: impl Fn(&NodeId) -> bool,
+    now: WallTime,
+) -> Result<(), Verdict> {
+    let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
+    link(view, kept)?;
+    // The checks as they stand for any arrival, but for the word asked here.
+    match admit(view, kept) {
+        Admission::Permitted | Admission::Not(Verdict::Pending(Awaiting::ProofAcceptance(_))) => {}
+        Admission::Unnamed(verdict) | Admission::Not(verdict) => return Err(verdict),
+    }
+    let Some((session, Some(proof))) = proof_of(kept) else {
+        return refused(Refusal::NothingToAccept);
+    };
+    if !holds_now(view, session, now) {
+        return refused(Refusal::SessionOver);
+    }
+    for statement in [proof.page, proof.login, proof.keys] {
+        if !is_current(view, &statement) {
+            return refused(Refusal::SignInWithdrawn { statement });
+        }
+    }
+    let owner = owner(view, &kept.root).map_err(Verdict::Pending)?;
+    let page = page(view, &proof.page, owner)?;
+    let (SignsInFor::Proofs { within }, Body::Read(content)) = (page.signs_in_for, &kept.body)
+    else {
+        return refused(Refusal::NoFreshProof);
+    };
+    if serves_sessions(&page.node) && !is_alone(owner) {
+        return refused(Refusal::NoFreshProof);
+    }
+    let nonce = content.proof_nonce(
+        (&proof.page, &proof.login),
+        &kept.chain,
+        kept.before.as_ref(),
+    );
+    let (_, claims) = signed_in(view, proof, page, &nonce, owner)?;
+    // NOTE(ts): a date ahead of this clock would let its maker keep the
+    // proof until then, so the limit runs both ways.
+    if claims
+        .person_seen
+        .is_none_or(|seen| now.0.abs_diff(seen.0) > within.0)
+    {
+        return refused(Refusal::StaleProof);
+    }
+    without_a_name(&proof.token)
+}
+
+/// Refuses a token that names its person.
+pub fn without_a_name(token: &str) -> Result<(), Verdict> {
+    match names_the_person(token) {
+        Ok(None) => Ok(()),
+        Ok(Some(claim)) => Err(Verdict::Refused(Refusal::NamesThePerson { claim })),
+        Err(bad) => Err(Verdict::Refused(Refusal::NotSignedIn(bad))),
     }
 }
 
@@ -203,10 +350,42 @@ pub fn may_end<V: View>(
 
 /// The statements a session rests on, itself first.
 pub const fn rests_on(id: EntryId, session: &Session) -> [EntryId; 4] {
-    [id, session.terms.page, session.login, session.keys]
+    [id, session.terms.page, session.terms.login, session.keys]
+}
+
+fn stated<'a, V: View>(view: &'a V, id: &EntryId) -> Option<&'a Session> {
+    match view.kept(id)?.statement()? {
+        Statement::Session(session) => Some(session),
+        _ => None,
+    }
+}
+
+/// Every end of the session that `id` states: the removals of any statement
+/// of its terms, and of what each of those rests on.
+///
+/// The removals are permitted, and nothing asks whether they are in force.
+/// So a fork of the signer's chain undoes no end.
+fn ends<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
+    view.same_session(id)
+        .iter()
+        .filter_map(|same| Some(rests_on(*same, stated(view, same)?)))
+        .flatten()
+        .flat_map(|on| view.removals_of(&on))
+        .filter_map(|removal| {
+            let removing = view.kept(&removal)?;
+            match removing.statement()? {
+                Statement::Removal(removal) => Some((removing, removal)),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// Whether the session `id` allowed `kept` at its point in its chain.
+///
+/// Every end cuts what it does not reach. After a fork of the session's key,
+/// whatever the root, only what a majority of the voters cover stands, since
+/// a fork says nothing of which entries came before it.
 pub fn holds<V: View>(
     view: &V,
     kept: &Kept,
@@ -214,15 +393,67 @@ pub fn holds<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
-    let Some(Statement::Session(session)) = view.kept(id).and_then(Kept::statement) else {
-        // A permitted change names a session, so this is never reached.
-        return under(view, kept, id, now, reads);
+    let doubtful = Rests {
+        session: Some(*id),
+        ..Rests::NOBODY
     };
-    rests_on(*id, session)
-        .iter()
-        .fold(Force::FINAL, |force, on| {
-            force.and(under(view, kept, on, now, reads))
-        })
+    let set_aside = |statement| Force::lapsed(Lapse::SetAside { statement }, doubtful);
+    let Some(session) = stated(view, id) else {
+        // A permitted change names a session, so this is never reached.
+        return set_aside(*id);
+    };
+    let mut force = Force {
+        rests: doubtful,
+        ..Force::FINAL
+    };
+    for (removing, removal) in ends(view, id) {
+        let myko_entry::Removed::Statement(statement) = removal.removes;
+        force = force.and(match reach(view, removal.last_in(&kept.chain), kept) {
+            Reach::On => Force::FINAL,
+            Reach::Unknown => Force {
+                provisional: true,
+                ..Force::FINAL
+            },
+            Reach::Off => Force::lapsed(
+                Lapse::Removed {
+                    statement,
+                    removal: removing.id,
+                },
+                Rests::NOBODY,
+            ),
+        });
+    }
+    if view.is_key_forked(&session.terms.key) {
+        force = force.and(if covered(view, kept) {
+            Force {
+                rests: Rests::VOTERS,
+                ..Force::FINAL
+            }
+        } else {
+            Force::lapsed(Lapse::KeyForked { session: *id }, Rests::VOTERS)
+        });
+    }
+    for on in rests_on(*id, session) {
+        if !view.kept(&on).is_some_and(|on| in_force(view, on)) {
+            force = force.and(set_aside(on));
+        }
+    }
+    let span = Statement::Session(session.clone()).span();
+    force.and(in_span(view, kept, id, span, now, reads))
+}
+
+/// Whether the session `id` holds at `now`: nobody ended it, its key signed
+/// no two entries with one number, and its time is not over.
+pub fn holds_now<V: View>(view: &V, id: &EntryId, now: WallTime) -> bool {
+    let Some(session) = stated(view, id).filter(|_| view.is_permitted(id)) else {
+        return false;
+    };
+    ends(view, id).is_empty()
+        && !view.is_key_forked(&session.terms.key)
+        && rests_on(*id, session)
+            .iter()
+            .all(|on| view.kept(on).is_some_and(|on| in_force(view, on)))
+        && now <= session.terms.not_after
 }
 
 /// An entry under the owner that this node holds as a header alone, signed by

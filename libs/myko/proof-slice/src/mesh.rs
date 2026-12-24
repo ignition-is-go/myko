@@ -334,7 +334,8 @@ impl Mesh {
 
     /// Hands `to` an entry with its content.
     pub fn deliver(&mut self, to: Who, entry: &Entry) -> Outcome<Verdict> {
-        self.deliver_bytes(to, &Delivery::Full(entry.clone()).encode())
+        let verdict = self.deliver_bytes(to, &Delivery::Full(entry.clone()).encode())?;
+        self.judge_on_arrival(to, verdict)
     }
 
     /// Hands `to` an entry's header and withholds its content.

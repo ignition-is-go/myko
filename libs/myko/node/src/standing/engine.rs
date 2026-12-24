@@ -29,15 +29,15 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder, NodeId,
-    PrincipalId, PublicKey, Removed, Root, Sequence, Session, Statement, Subject, TypeName,
-    WallTime,
+    Access, ActsBy, ChainHead, ChainId, Content, Digest, EntryId, FoundPrincipal, Grant, Holder,
+    NodeId, PrincipalId, PublicKey, Removed, Root, Sequence, Session, SignsInFor, Statement,
+    Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Owner, Reads, Standing, Verdict, View, admit,
-    answer, in_force, judge, judge_force, link, owner, session, under, unlinked,
+    answer, judge, judge_force, link, owner, session, under, unlinked,
 };
 
 /// A question linking and permission ask whose answer can change. An entry
@@ -53,7 +53,12 @@ enum Asked {
     /// Whether a statement under a root names a node itself.
     Node(Root, NodeId),
     Acceptances(EntryId),
+    /// Whether a voter accepts the proof in an entry.
+    Proof(EntryId),
 }
+
+/// A session, by the root it is stated under and the hash of its terms.
+type Terms = (Root, Digest);
 
 /// What a newly linked entry does to the shape of its chain.
 #[derive(Clone, Copy)]
@@ -102,6 +107,16 @@ struct Facts {
     reaching: BTreeMap<Root, BTreeSet<EntryId>>,
     /// The keys of a person's sessions under an owner, the owner first.
     session_keys: BTreeMap<(PrincipalId, PrincipalId), BTreeSet<PublicKey>>,
+    /// The acceptances of the proof in an entry.
+    proofs: BTreeMap<EntryId, BTreeSet<EntryId>>,
+    /// The session each statement of one states.
+    terms: BTreeMap<EntryId, Terms>,
+    /// The statements of each session.
+    stating: BTreeMap<Terms, BTreeSet<EntryId>>,
+    /// The sessions that rest on a statement.
+    sessions_on: BTreeMap<EntryId, BTreeSet<Terms>>,
+    /// The keys with a fork in any chain.
+    forked_keys: BTreeSet<PublicKey>,
     /// What an owner stated of how people sign in.
     sign_ins: BTreeMap<PrincipalId, BTreeSet<EntryId>>,
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
@@ -150,6 +165,7 @@ impl Facts {
             Reshaped::Nothing
         } else if was.is_none_or(|was| kept.number < was) {
             self.forks.insert(kept.chain, kept.number);
+            self.forked_keys.insert(kept.key);
             Reshaped::Forked { was }
         } else {
             Reshaped::Twinned
@@ -334,6 +350,10 @@ impl Facts {
                 self.name_node(root, page.node, changed);
             }
             Statement::Session(session) => self.permit_session(id, root, session, changed),
+            Statement::ProofAccepted(accepted) => {
+                self.proofs.entry(accepted.entry).or_default().insert(id);
+                changed.push(Asked::Proof(accepted.entry));
+            }
         }
     }
 
@@ -361,6 +381,12 @@ impl Facts {
                 .entry((owner, person))
                 .or_default()
                 .insert(session.terms.key);
+        }
+        let terms = (root, session.terms.nonce());
+        self.terms.insert(id, terms);
+        self.stating.entry(terms).or_default().insert(id);
+        for on in session::rests_on(id, session) {
+            self.sessions_on.entry(on).or_default().insert(terms);
         }
         self.name_key(root, session.terms.key, changed);
         for right in session.terms.rights() {
@@ -465,6 +491,23 @@ impl View for Facts {
             .collect()
     }
 
+    fn proofs_accepted(&self, entry: &EntryId) -> Vec<EntryId> {
+        self.ask(Asked::Proof(*entry));
+        Self::listed(self.proofs.get(entry))
+    }
+
+    fn same_session(&self, session: &EntryId) -> Vec<EntryId> {
+        let stating = self
+            .terms
+            .get(session)
+            .and_then(|terms| self.stating.get(terms));
+        Self::listed(stating)
+    }
+
+    fn is_key_forked(&self, key: &PublicKey) -> bool {
+        self.forked_keys.contains(key)
+    }
+
     fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey> {
         Self::listed(self.session_keys.get(&(*owner, *person)))
     }
@@ -491,6 +534,9 @@ impl View for Facts {
 struct Dependents {
     /// The changes that name a statement.
     users: BTreeMap<EntryId, BTreeSet<EntryId>>,
+    /// The changes made in a session, by the session and by its key.
+    in_session: BTreeMap<Terms, BTreeSet<EntryId>>,
+    by_session_key: BTreeMap<PublicKey, BTreeSet<EntryId>>,
     /// The receipts and removals that name an entry as a head.
     naming: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The entries of a chain whose judgment read the receipts naming it.
@@ -671,21 +717,45 @@ impl Engine {
         })
     }
 
-    /// The session `id` and its person, while an entry written under it now
-    /// would stand.
-    pub(crate) fn session(&self, id: &EntryId) -> Option<(&Session, PrincipalId)> {
-        let kept = self.facts.kept.get(id)?;
-        let Statement::Session(session) = kept.statement()? else {
+    /// The session `id` and its person, while it holds at `now`.
+    pub(crate) fn session(&self, id: &EntryId, now: WallTime) -> Option<(&Session, PrincipalId)> {
+        let Statement::Session(session) = self.facts.kept.get(id)?.statement()? else {
             return None;
         };
-        if !self.facts.permitted.contains(id) {
-            return None;
-        }
-        let next = self.next(&session.terms.key, &kept.root)?;
-        let force = session::holds(&self.facts, &next, id, self.now, &mut Reads::default());
-        let forked = self.facts.fork_point(&next.chain).is_some();
-        (!forked && force.lapse.is_none())
+        session::holds_now(&self.facts, id, now)
             .then(|| Some((session, session::person_of(&self.facts, session)?)))?
+    }
+
+    /// Whether this node, as a voter, accepts the proof in the entry `id` at
+    /// `now`, and the root the entry is under.
+    pub(crate) fn acceptable(&self, id: &EntryId, now: WallTime) -> Result<Root, Verdict> {
+        let kept = self
+            .facts
+            .kept
+            .get(id)
+            .ok_or(Verdict::Pending(Awaiting::Statement(*id)))?;
+        let owner = owner(&self.facts, &kept.root).map_err(Verdict::Pending)?;
+        let pages = self.sign_ins(&owner.id);
+        let serves_sessions = |node: &NodeId| {
+            pages.iter().any(|(_, statement)| {
+                matches!(statement, Statement::SignInPage(page)
+                    if page.node == *node
+                        && matches!(page.signs_in_for, SignsInFor::Sessions { .. }))
+            })
+        };
+        session::acceptable(&self.facts, kept, serves_sessions, now).map(|()| kept.root)
+    }
+
+    /// Whether `chain` is of a key that forked any of its chains and signed
+    /// something in a session.
+    ///
+    // NOTE(ts): the terms of a session name any key, with no word of its
+    // holder. So it is what a key signed that counts, or anybody who signs in
+    // could name the key of a voter that was once copied.
+    pub(crate) fn is_session_forked(&self, chain: &ChainId) -> bool {
+        self.openings.get(chain).is_some_and(|(key, _)| {
+            self.facts.is_key_forked(key) && self.dependents.by_session_key.contains_key(key)
+        })
     }
 
     /// The pages, logins and provider's keys that `owner` stated and did not
@@ -696,17 +766,8 @@ impl Engine {
             .get(owner)
             .into_iter()
             .flatten()
-            .filter_map(|id| self.facts.kept.get(id))
-            .filter(|kept| {
-                in_force(&self.facts, kept)
-                    && !self.facts.removals_of(&kept.id).iter().any(|removal| {
-                        self.facts
-                            .kept
-                            .get(removal)
-                            .is_some_and(|removal| in_force(&self.facts, removal))
-                    })
-            })
-            .filter_map(|kept| Some((kept.id, kept.statement()?)))
+            .filter(|id| session::is_current(&self.facts, id))
+            .filter_map(|id| Some((*id, self.facts.kept.get(id)?.statement()?)))
             .collect()
     }
 
@@ -876,7 +937,20 @@ impl Engine {
         };
         let heads = match (&kept.body, kept.statement()) {
             (Body::Read(Content::Change(change)), _) => {
-                for named in self.named_by(&change.by) {
+                let named = match &change.by {
+                    ActsBy::Designation(_) => None,
+                    ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } => Some(*named),
+                    ActsBy::Session { session, grant, .. } => {
+                        if let Some(terms) = self.facts.terms.get(session) {
+                            let written = &mut self.dependents.in_session;
+                            written.entry(*terms).or_default().insert(*id);
+                        }
+                        let signed = &mut self.dependents.by_session_key;
+                        signed.entry(kept.key).or_default().insert(*id);
+                        *grant
+                    }
+                };
+                if let Some(named) = named {
                     self.dependents.users.entry(named).or_default().insert(*id);
                 }
                 return;
@@ -891,25 +965,6 @@ impl Engine {
                 .entry(head.entry)
                 .or_default()
                 .insert(*id);
-        }
-    }
-
-    /// The statements a change rests on.
-    fn named_by(&self, by: &ActsBy) -> Vec<EntryId> {
-        match by {
-            ActsBy::Designation(_) => Vec::new(),
-            ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } => vec![*named],
-            ActsBy::Session { session, grant, .. } => {
-                let stated = self.facts.kept.get(session).and_then(Kept::statement);
-                let mut named = match stated {
-                    Some(Statement::Session(stated)) => {
-                        session::rests_on(*session, stated).to_vec()
-                    }
-                    _ => vec![*session],
-                };
-                named.extend(grant);
-                named
-            }
         }
     }
 
@@ -931,6 +986,13 @@ impl Engine {
         };
         for other in newly_past.into_iter().flatten().flat_map(|(_, at)| at) {
             self.mark(*other, dirty);
+        }
+        // NOTE(ts): a fork ends the sessions of its key under every root.
+        if matches!(reshaped, Reshaped::Forked { was: None }) {
+            let signed = self.dependents.by_session_key.get(&kept.key);
+            for write in signed.into_iter().flatten() {
+                self.mark(*write, dirty);
+            }
         }
         // NOTE(ts): a receipt or a removal that named this entry before it
         // was linked reaches it only now.
@@ -994,13 +1056,18 @@ impl Engine {
         }
     }
 
+    /// The entries of a chain that need cover: those from its fork up, and
+    /// all of them where a session's key forked any of its chains.
     fn past_fork(&self, chain: &ChainId) -> Vec<EntryId> {
-        match (self.facts.forks.get(chain), self.facts.lines.get(chain)) {
-            (Some(fork), Some(line)) => line
-                .range(*fork..)
-                .flat_map(|(_, at)| at)
-                .copied()
-                .collect(),
+        let from = if self.is_session_forked(chain) {
+            Some(Sequence::FIRST)
+        } else {
+            self.facts.forks.get(chain).copied()
+        };
+        match (from, self.facts.lines.get(chain)) {
+            (Some(from), Some(line)) => {
+                line.range(from..).flat_map(|(_, at)| at).copied().collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -1053,23 +1120,40 @@ impl Engine {
     fn resting_on_statement(&self, id: &EntryId, statement: &Statement) -> Vec<EntryId> {
         let users = |id: &EntryId| Facts::listed(self.dependents.users.get(id));
         match statement {
-            Statement::Grant(_)
-            | Statement::ActsFor(_)
-            | Statement::Lending(_)
-            | Statement::Login(_)
+            Statement::Grant(_) | Statement::ActsFor(_) | Statement::Lending(_) => users(id),
+            Statement::Login(_)
             | Statement::SignInPage(_)
             | Statement::IssuerKeys(_)
-            | Statement::Session(_) => users(id),
+            | Statement::Session(_) => self.written_on(id),
+            Statement::ProofAccepted(accepted) => vec![accepted.entry],
             Statement::LendingAccepted(accepted) => users(&accepted.lending),
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
                 match self.facts.kept.get(&removed).and_then(Kept::statement) {
                     Some(Statement::LendingAccepted(accepted)) => users(&accepted.lending),
+                    Some(
+                        Statement::Login(_)
+                        | Statement::SignInPage(_)
+                        | Statement::IssuerKeys(_)
+                        | Statement::Session(_),
+                    ) => self.written_on(&removed),
                     _ => users(&removed),
                 }
             }
             Statement::NodeKey(_) => Vec::new(),
         }
+    }
+
+    /// The changes made in every session that rests on the statement `id`.
+    fn written_on(&self, id: &EntryId) -> Vec<EntryId> {
+        let sessions = self.facts.sessions_on.get(id);
+        sessions
+            .into_iter()
+            .flatten()
+            .filter_map(|terms| self.dependents.in_session.get(terms))
+            .flatten()
+            .copied()
+            .collect()
     }
 
     /// Judges again an entry whose force counts. The verdict of any other

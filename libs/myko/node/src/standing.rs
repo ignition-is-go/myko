@@ -264,6 +264,17 @@ pub trait View {
     /// The receipts that name a head for `chain` at `number` or later.
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
 
+    /// The permitted statements, under whatever root, that a voter accepts the
+    /// proof in `entry`.
+    fn proofs_accepted(&self, entry: &EntryId) -> Vec<EntryId>;
+
+    /// The permitted statements of a session with the terms that `session`
+    /// states, under its root. `session` is one of them.
+    fn same_session(&self, session: &EntryId) -> Vec<EntryId>;
+
+    /// Whether any chain that `key` signs, under whatever root, has a fork.
+    fn is_key_forked(&self, key: &PublicKey) -> bool;
+
     /// The keys of the sessions of `person` under `owner`.
     fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey>;
 
@@ -492,11 +503,13 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
                 &through.statement,
                 owner,
                 Voice::Person(used.person),
-            )
+            )?;
+            session::accepted(view, kept)
         }
         Content::Change(change) => {
             permit_change(view, kept, change, owner)?;
-            agreed(change, owner, &kept.root)
+            agreed(change, owner, &kept.root)?;
+            session::accepted(view, kept)
         }
     }
 }
@@ -521,11 +534,13 @@ fn permit_statement<V: View>(
     let (key, root) = (&kept.key, &kept.root);
     // NOTE(ts): a statement for a principal is signed by one of its voters.
     // One signature is enough until strict commit asks for a majority. A
-    // node that only signs receipts speaks for nobody.
+    // node that only signs receipts speaks for nobody. A person speaks for
+    // the owner alone: a login under this root is the owner's word, and
+    // nobody but a principal says who speaks for it.
     let signed_by = |principal: &PrincipalId, nodes: &NodeList| {
         if match voice {
             Voice::Key => votes(nodes, key),
-            Voice::Person(person) => person == *principal,
+            Voice::Person(person) => person == *principal && *principal == owner.id,
         } {
             Ok(())
         } else {
@@ -560,6 +575,12 @@ fn permit_statement<V: View>(
         Statement::Login(_) | Statement::SignInPage(_) | Statement::IssuerKeys(_) => {
             signed_by(&owner.id, owner.nodes)
         }
+        // NOTE(ts): a voter judges a proof by its own clock and by what it
+        // knows, so it says so with its own key.
+        Statement::ProofAccepted(_) => match voice {
+            Voice::Key => signed_by(&owner.id, owner.nodes),
+            Voice::Person(_) => Err(Verdict::Refused(Refusal::NotTheirStatement)),
+        },
         Statement::Session(stated) => session::signed_in_for(view, kept, stated, owner),
         Statement::Lending(lending) if lending.borrower != owner.id => {
             Err(Verdict::Refused(Refusal::Misplaced))
@@ -592,7 +613,11 @@ fn permit_statement<V: View>(
                 Statement::NodeKey(_) => Err(Verdict::Unjudged(Missing::KeyReplacement)),
                 // NOTE(ts): a removal is never withdrawn. A write it cut
                 // would stand again.
-                Statement::Removal(_) => Err(Verdict::Refused(Refusal::NotAStatement)),
+                // What a voter accepted is withdrawn itself, and its
+                // acceptance never is.
+                Statement::Removal(_) | Statement::ProofAccepted(_) => {
+                    Err(Verdict::Refused(Refusal::NotAStatement))
+                }
                 Statement::Session(session) => {
                     let by = match voice {
                         Voice::Key => session::Ends::Key(key),
@@ -676,8 +701,12 @@ fn permit_change<V: View>(
             }
             // NOTE(ts): a control type decides who decides, so the word of
             // a session is not enough. The rights list never names one, and
-            // the proof stands in for it.
+            // the proof stands in for it. The list still says which roots
+            // the key signs under.
             if &*change.ty.package == CONTROL {
+                if *root != Root::Principal(owner.id) && !used.terms.reaches(root) {
+                    return refused(Refusal::OutsideSessionRights);
+                }
                 let content = Content::Change(Box::new(change.clone()));
                 session::proven(view, kept, &content, proof.as_deref(), owner, &used)?;
             } else if !used.terms.allows(root, &change.ty) {
@@ -788,6 +817,10 @@ pub struct Rests {
     lender: Option<PrincipalId>,
     /// Everybody who may end this session or withdraw what it rests on.
     session: Option<EntryId>,
+    /// The entry does not stand for more than one reason, and each needs a
+    /// word of its own. So the content of one entry is of use only where
+    /// somebody of every kind here hides one.
+    all: bool,
 }
 
 impl Rests {
@@ -796,6 +829,7 @@ impl Rests {
         signers: false,
         lender: None,
         session: None,
+        all: false,
     };
     const VOTERS: Self = Self {
         voters: true,
@@ -812,6 +846,21 @@ impl Rests {
             signers: self.signers || other.signers,
             lender: self.lender.or(other.lender),
             session: self.session.or(other.session),
+            all: self.all || other.all,
+        }
+    }
+
+    /// Those who could undo two lapses, when each could undo one. Every
+    /// voter signs receipts, so a lapse that rests on both rests on the
+    /// signers.
+    fn both(self, other: Self) -> Self {
+        let one = |rests: Self| Self {
+            voters: rests.voters && (rests.all || !rests.signers),
+            ..rests
+        };
+        Self {
+            all: true,
+            ..one(self).or(one(other))
         }
     }
 }
@@ -861,14 +910,15 @@ impl Judged {
 
 /// The standing in `judged`, with the entry whose content could change it.
 ///
-/// A lent write waits for that content when it may be the acceptance it
-/// needs. An accepted entry is provisional while the content could take it
-/// back, until a receipt of a voter covers the entry.
+/// A lent write, or an entry with a proof, waits for that content when it may
+/// be the acceptance it needs. An accepted entry is provisional while the
+/// content could take it back, until a receipt of a voter covers the entry.
 pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     let mut standing = judged.standing.clone();
     let mut rests = judged.rests;
     match &standing.verdict {
-        Verdict::Refused(Refusal::NoAcceptance) => rests.voters = true,
+        Verdict::Refused(Refusal::NoAcceptance)
+        | Verdict::Pending(Awaiting::ProofAcceptance(_)) => rests.voters = true,
         Verdict::Accepted | Verdict::Held | Verdict::Forked(_) | Verdict::NotInForce(_) => {}
         _ => return standing,
     }
@@ -883,20 +933,35 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
             .find_map(|member| view.hidden_in(&kept.root, &member.key))
     };
     // NOTE(ts): every voter signs receipts, so the signers include them.
-    standing.lacks = if rests.signers {
-        hidden(owner.nodes, Roles::signs_receipts)
-    } else if rests.voters {
-        hidden(owner.nodes, Roles::votes)
+    let mut asked = [
+        rests
+            .signers
+            .then(|| hidden(owner.nodes, Roles::signs_receipts)),
+        rests.voters.then(|| hidden(owner.nodes, Roles::votes)),
+        rests.lender.map(|lender| {
+            principal(view, &lender).and_then(|lender| hidden(&lender.nodes, Roles::votes))
+        }),
+        rests
+            .session
+            .map(|session| session::hidden_end(view, &session)),
+    ]
+    .into_iter()
+    .flatten();
+    standing.lacks = if rests.all {
+        // The first hidden entry of each kind, and none unless each has one.
+        asked
+            .collect::<Option<Vec<_>>>()
+            .and_then(|each| each.first().copied())
     } else {
-        None
-    }
-    .or_else(|| hidden(&principal(view, &rests.lender?)?.nodes, Roles::votes))
-    .or_else(|| session::hidden_end(view, &rests.session?));
+        asked.find_map(|one| one)
+    };
     let Some(lacked) = standing.lacks else {
         return standing;
     };
     match standing.verdict {
-        Verdict::Refused(_) => standing.verdict = Verdict::Pending(Awaiting::Content(lacked)),
+        Verdict::Refused(_) | Verdict::Pending(_) => {
+            standing.verdict = Verdict::Pending(Awaiting::Content(lacked));
+        }
         Verdict::Accepted if !standing.provisional => {
             standing.provisional =
                 !covering(view, kept).any(|(signed, _)| votes(owner.nodes, &signed.key));
@@ -957,8 +1022,12 @@ impl Force {
             (None, Some(_)) => other,
             (Some(_), Some(_)) if self.rests == Rests::NOBODY => self,
             (Some(_), Some(_)) if other.rests == Rests::NOBODY => other,
-            _ => Self {
-                lapse: self.lapse,
+            (Some(_), Some(_)) => Self {
+                rests: self.rests.both(other.rests),
+                ..self
+            },
+            (None, None) => Self {
+                lapse: None,
                 provisional: self.provisional || other.provisional,
                 rests: self.rests.or(other.rests),
             },
@@ -1021,6 +1090,15 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
         },
     );
     judged.rests.voters = past_fork;
+    if let Some(proof) = session::acceptance(view, kept) {
+        judged.rests.voters |= proof.is_past_fork;
+        if !proof.is_in_force {
+            judged.standing.verdict = Verdict::NotInForce(Lapse::SetAside {
+                statement: proof.statement,
+            });
+            return judged;
+        }
+    }
     let Body::Read(Content::Change(change)) = &kept.body else {
         return judged;
     };
@@ -1049,8 +1127,15 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether a permitted entry is in force as evidence: it sits below the fork
-/// of its chain, or a majority covers it.
+/// of its chain, or a majority covers it. One with a proof needs the
+/// acceptance of the proof in force as well.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
+    counts(view, kept)
+        && session::acceptance(view, kept).is_none_or(|acceptance| acceptance.is_in_force)
+}
+
+/// Whether an entry sits below the fork of its chain, or a majority covers it.
+fn counts<V: View>(view: &V, kept: &Kept) -> bool {
     !is_past_fork(view, kept) || covered(view, kept)
 }
 
@@ -1164,19 +1249,13 @@ fn force_of<V: View>(
         ActsBy::Designation(_) => return Force::FINAL,
         ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => id,
         ActsBy::Session { session, grant, .. } => {
-            let force = session::holds(view, kept, session, now, reads).and(Force {
-                rests: Rests {
-                    session: Some(*session),
-                    ..Rests::NOBODY
-                },
-                ..Force::FINAL
-            });
-            return match grant {
-                Some(grant) => force
-                    .and(under(view, kept, grant, now, reads))
-                    .and(withdrawn_by(None)),
-                None => force,
+            let force = session::holds(view, kept, session, now, reads);
+            let Some(grant) = grant else {
+                return force;
             };
+            return force
+                .and(under(view, kept, grant, now, reads))
+                .and(withdrawn_by(None));
         }
     };
     let force = under(view, kept, id, now, reads);
@@ -1228,9 +1307,13 @@ fn borrowed<V: View>(view: &V, kept: &Kept, lending: &EntryId, reads: &mut Reads
             Rests::VOTERS,
         )
     });
-    // Whatever ended these, another voter of the borrower may have accepted.
+    // Whatever ended these, another voter of the borrower may have accepted,
+    // and that alone is enough.
     Force {
-        rests: force.rests.or(Rests::VOTERS),
+        rests: Rests {
+            all: false,
+            ..force.rests.or(Rests::VOTERS)
+        },
         ..force
     }
 }

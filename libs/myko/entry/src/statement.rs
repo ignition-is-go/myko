@@ -16,7 +16,7 @@ use crate::{
     header::{ChainHead, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId},
     key::PublicKey,
-    sign_in::{IssuerKeys, Login, Session, SessionTerms, SignInPage},
+    sign_in::{IssuerKeys, Login, ProofAccepted, Session, SessionTerms, SignInPage},
     subject::{Subject, TypeName},
 };
 
@@ -29,7 +29,8 @@ const REMOVAL: &str = "myko/removal/1";
 const LOGIN: &str = "myko/login/1";
 const SIGN_IN_PAGE: &str = "myko/sign-in-page/1";
 const ISSUER_KEYS: &str = "myko/issuer-keys/1";
-const SESSION: &str = "myko/session/1";
+const SESSION: &str = "myko/session/2";
+const PROOF_ACCEPTED: &str = "myko/proof-accepted/1";
 
 /// Every kind of statement this build reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub enum Statement {
     SignInPage(SignInPage),
     IssuerKeys(IssuerKeys),
     Session(Session),
+    ProofAccepted(ProofAccepted),
 }
 
 /// This key signs for this node, and this endpoint reaches it.
@@ -258,6 +260,13 @@ impl Span {
     }
 }
 
+/// A statement of `kind` that says nothing but which entry it is about.
+fn about(kind: &str, entry: &EntryId) -> Vec<u8> {
+    let mut writer = Writer::new(kind);
+    writer.text(&entry.to_string());
+    writer.finish()
+}
+
 impl Statement {
     /// When the statement is valid. A kind with no start and no end is
     /// always valid.
@@ -275,7 +284,8 @@ impl Statement {
             | Self::Removal(_)
             | Self::Login(_)
             | Self::SignInPage(_)
-            | Self::IssuerKeys(_) => (None, None),
+            | Self::IssuerKeys(_)
+            | Self::ProofAccepted(_) => (None, None),
         };
         Span {
             not_before,
@@ -313,11 +323,7 @@ impl Statement {
                 self.span().write(&mut writer);
                 writer.finish()
             }
-            Self::LendingAccepted(accepted) => {
-                let mut writer = Writer::new(LENDING_ACCEPTED);
-                writer.text(&accepted.lending.to_string());
-                writer.finish()
-            }
+            Self::LendingAccepted(accepted) => about(LENDING_ACCEPTED, &accepted.lending),
             Self::Grant(grant) => {
                 let mut writer = Writer::new(GRANT);
                 match &grant.holder {
@@ -376,12 +382,10 @@ impl Statement {
             Self::Session(session) => {
                 let mut writer = Writer::new(SESSION);
                 session.terms.write(&mut writer);
-                writer
-                    .text(&session.login.to_string())
-                    .text(&session.keys.to_string())
-                    .text(&session.token);
+                writer.text(&session.keys.to_string()).text(&session.token);
                 writer.finish()
             }
+            Self::ProofAccepted(accepted) => about(PROOF_ACCEPTED, &accepted.entry),
         }
     }
 
@@ -437,9 +441,11 @@ impl Statement {
             ISSUER_KEYS => Self::IssuerKeys(IssuerKeys::read(reader)?),
             SESSION => Self::Session(Session {
                 terms: SessionTerms::read(reader)?,
-                login: EntryId::parse(reader.text("the login")?)?,
                 keys: EntryId::parse(reader.text("the issuer's keys")?)?,
                 token: reader.text("the token")?.into(),
+            }),
+            PROOF_ACCEPTED => Self::ProofAccepted(ProofAccepted {
+                entry: EntryId::parse(reader.text("the entry")?)?,
             }),
             _ => return Ok(None),
         }))

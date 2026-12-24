@@ -7,8 +7,9 @@ use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
     ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
-    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, SessionTerms,
-    Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
+    ProofAccepted, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen,
+    Sequence, SessionTerms, Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned,
+    Unverified, Vote,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -19,6 +20,7 @@ use crate::{
         Kept, Standing,
         engine::{Engine, Moves},
         reference::{openings, standing},
+        session,
     },
     state::{Shown, State},
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
@@ -549,11 +551,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// What a session says and whose it is, while it holds by what this node
-    /// has heard and by its clock at its last reading.
+    /// has heard and by its clock now. A stopped node knows of none.
     #[must_use]
     pub fn session(&self, session: &EntryId) -> Option<(&SessionTerms, PrincipalId)> {
         self.engine
-            .session(session)
+            .session(session, self.env.clock.now())
             .map(|(session, person)| (&session.terms, person))
     }
 
@@ -569,11 +571,44 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// Returns an error if this node may not state it, or could not make it
-    /// durable. Nothing is written then.
+    /// durable. Nothing is written then. Refuses a session whose token names
+    /// the person, and the acceptance of a proof that [`Node::accept_proof`]
+    /// would not make.
     pub fn state(&mut self, root: Root, statement: Statement) -> Result<Entry, WriteError> {
+        self.running()?;
+        let refused = match &statement {
+            Statement::Session(session) => session::without_a_name(&session.token),
+            Statement::ProofAccepted(accepted) => self
+                .engine
+                .acceptable(&accepted.entry, self.env.clock.now())
+                .map(|_| ()),
+            _ => Ok(()),
+        };
+        refused.map_err(WriteError::NotAccepted)?;
         self.append(
             &Target::Under(root),
             &Content::Statement(Box::new(statement)),
+        )
+    }
+
+    /// Accepts the proof in `entry` as a voter of the owner, and says so in an
+    /// entry of its own. This node judges the proof by its clock now and by
+    /// what it has heard, so it is called when the entry arrives.
+    ///
+    /// # Errors
+    ///
+    /// Says why the proof is not accepted. Nothing is written then.
+    pub fn accept_proof(&mut self, entry: &EntryId) -> Result<Entry, WriteError> {
+        self.running()?;
+        let root = self
+            .engine
+            .acceptable(entry, self.env.clock.now())
+            .map_err(WriteError::NotAccepted)?;
+        self.append(
+            &Target::Under(root),
+            &Content::Statement(Box::new(Statement::ProofAccepted(ProofAccepted {
+                entry: *entry,
+            }))),
         )
     }
 
@@ -1091,6 +1126,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .chains_under(&root)
             .into_iter()
             .filter_map(|chain| match self.read_head(&chain) {
+                // NOTE(ts): a fork ends a session under every root, so a
+                // signer vouches for nothing more of its key.
+                HeadReading::Current(_) | HeadReading::Behind { .. }
+                    if self.engine.is_session_forked(&chain) =>
+                {
+                    self.engine.counted_head(&own, &chain)
+                }
                 HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
                 // NOTE(ts): a signer names one entry at one number, so for a
                 // forked chain it repeats what it named before the fork.

@@ -1,7 +1,10 @@
 //! The verbs of sessions: a person signs in on a page, and a browser acts
 //! for them.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Authority, CONTROL, Change, Content, Entry, EntryId, Grant, Holder,
@@ -9,7 +12,7 @@ use myko_entry::{
     SessionTerms, SignIn, SignInPage, Signer as _, SignsInFor, Statement, Through, TypeName,
     WallTime,
 };
-use myko_node::{Draft, Verdict};
+use myko_node::{Awaiting, Draft, Verdict, WriteError};
 use myko_sign_in::talk::begin;
 
 use crate::{
@@ -55,6 +58,8 @@ pub struct SignIns {
     /// The entry each owner's node wrote for each statement, so nothing is
     /// stated twice.
     stated: Vec<(PrincipalId, Statement, EntryId)>,
+    /// The entries with a proof that a voter judges when they arrive.
+    to_judge: BTreeSet<EntryId>,
 }
 
 impl Default for SignIns {
@@ -63,6 +68,7 @@ impl Default for SignIns {
             provider: Provider::new("https://provider.example"),
             begun: BTreeMap::new(),
             stated: Vec::new(),
+            to_judge: BTreeSet::new(),
         }
     }
 }
@@ -187,7 +193,7 @@ impl Mesh {
             .node(edge)?
             .owner_of(root)?
             .ok_or("the edge does not hold the root")?;
-        self.login_and_keys(owner, person)?;
+        let (login, _) = self.login_and_keys(owner, person)?;
         let longest = Millis(HOUR);
         let (page, client) = self.page(owner, edge, SignsInFor::Sessions { longest })?;
         let seed =
@@ -195,7 +201,7 @@ impl Mesh {
         let key = Keypair::from_seed(&seed).public();
         let now = self.now();
         let terms = SessionTerms::new(
-            page,
+            (page, login),
             key,
             rights
                 .iter()
@@ -425,7 +431,7 @@ impl Mesh {
         session: &Session,
         root: Root,
         content: &Content,
-        page: &EntryId,
+        names: (&EntryId, &EntryId),
     ) -> Outcome<String> {
         let place = self.next_place(self.begun(session)?.edge, &session.key, root)?;
         let before = match place {
@@ -434,7 +440,7 @@ impl Mesh {
         };
         let chain = myko_entry::ChainId::of(&session.key, &root);
         Ok(content
-            .proof_nonce(page, &chain, before.as_ref())
+            .proof_nonce(names, &chain, before.as_ref())
             .to_string())
     }
 
@@ -448,11 +454,9 @@ impl Mesh {
     ) -> Outcome<SignIn> {
         // The page's statement may be new, and is made first so that its id
         // is known.
-        let page_id = self
-            .proof_with(page, session, |_| String::new(), None)?
-            .page;
+        let blank = self.proof_with(page, session, |_| String::new(), None)?;
         let (root, content) = self.attempted(session, attempt)?;
-        let nonce = self.nonce_of(session, root, &content, &page_id)?;
+        let nonce = self.nonce_of(session, root, &content, (&blank.page, &blank.login))?;
         self.proof_with(page, session, |_| nonce, person_seen)
     }
 
@@ -494,6 +498,38 @@ impl Mesh {
             }
             _ => {}
         }
-        self.forge_in_session(session, root, &content)
+        let entry = self.forge_in_session(session, root, &content)?;
+        if proof.is_some() {
+            self.sign_ins.to_judge.insert(entry.header().id());
+        }
+        Ok(entry)
+    }
+
+    /// What a voter does when an entry with a proof arrives: it judges the
+    /// proof by its clock, and says so to every node that holds the root.
+    /// Whoever is no voter leaves the entry waiting.
+    pub(crate) fn judge_on_arrival(&mut self, at: Who, verdict: Verdict) -> Outcome<Verdict> {
+        let Verdict::Pending(Awaiting::ProofAcceptance(entry)) = verdict else {
+            return Ok(verdict);
+        };
+        if !self.sign_ins.to_judge.contains(&entry) {
+            return Ok(verdict);
+        }
+        let accepted = match self.node_mut(at)?.accept_proof(&entry) {
+            Ok(accepted) => accepted,
+            Err(WriteError::NotAccepted(refused)) => return Ok(refused),
+            Err(other) => return Err(other.into()),
+        };
+        let root = self.root_of(at, &accepted)?;
+        for who in self.all() {
+            if who != at && self.node(who)?.owner_of(&root)?.is_some() {
+                self.deliver(who, &accepted)?;
+            }
+        }
+        Ok(self
+            .node(at)?
+            .standing_of(&entry)
+            .ok_or("the entry is held")?
+            .verdict)
     }
 }

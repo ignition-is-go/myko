@@ -235,6 +235,7 @@ impl View for Set {
                     | Statement::Lending(_)
                     | Statement::Removal(_)
                     | Statement::IssuerKeys(_)
+                    | Statement::ProofAccepted(_)
                     | Statement::Session(_) => false,
                 })
             || super::owner(self, root).is_ok_and(|owner| {
@@ -243,6 +244,40 @@ impl View for Set {
                     session.terms.key == *key && (*root == of_owner || session.terms.reaches(root))
                 })
             })
+    }
+
+    fn proofs_accepted(&self, entry: &EntryId) -> Vec<EntryId> {
+        self.statements()
+            .filter(|(_, statement)| {
+                matches!(
+                    statement,
+                    Statement::ProofAccepted(accepted) if accepted.entry == *entry
+                )
+            })
+            .map(|(kept, _)| kept.id)
+            .collect()
+    }
+
+    fn same_session(&self, session: &EntryId) -> Vec<EntryId> {
+        let Some((under, Statement::Session(session))) = self
+            .kept
+            .get(session)
+            .and_then(|kept| Some((kept.root, kept.statement()?)))
+        else {
+            return Vec::new();
+        };
+        self.statements()
+            .filter(|(kept, statement)| {
+                kept.root == under
+                    && matches!(statement, Statement::Session(other) if other.terms == session.terms)
+            })
+            .map(|(kept, _)| kept.id)
+            .collect()
+    }
+
+    fn is_key_forked(&self, key: &PublicKey) -> bool {
+        self.linked()
+            .any(|kept| kept.key == *key && self.has_twin(kept))
     }
 
     fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey> {

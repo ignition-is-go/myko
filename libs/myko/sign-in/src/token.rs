@@ -62,6 +62,65 @@ impl Claims {
     }
 }
 
+/// The claims that say who a person is to somebody who does not know the
+/// account: those of `OpenID` Connect Core section 5.1, and the names that
+/// common providers give the same things.
+const PERSONAL: [&str; 29] = [
+    "address",
+    "birthdate",
+    "email",
+    "email_verified",
+    "emails",
+    "family_name",
+    "first_name",
+    "full_name",
+    "gender",
+    "given_name",
+    "last_name",
+    "login",
+    "mail",
+    "middle_name",
+    "mobile",
+    "name",
+    "nickname",
+    "phone",
+    "phone_number",
+    "phone_number_verified",
+    "picture",
+    "preferred_username",
+    "profile",
+    "surname",
+    "unique_name",
+    "upn",
+    "username",
+    "verified_email",
+    "website",
+];
+
+/// The first claim in `token` that names the person, if any does. An entry
+/// is kept for good, and a token cannot be cut without breaking its
+/// signature, so such a token goes into none.
+///
+/// A claim with a prefix, as `https://example.com/email`, counts by its last
+/// part. A mail address counts in any claim, the subject among them.
+///
+/// # Errors
+///
+/// Refuses what is not in the form of a token.
+pub fn names_the_person(token: &str) -> Result<Option<String>, BadToken> {
+    let payload = token.split('.').nth(1).ok_or(BadToken::Form)?;
+    let claims: serde_json::Map<String, serde_json::Value> = read(payload)?;
+    Ok(claims
+        .into_iter()
+        .find(|(claim, value)| {
+            let name = claim.rsplit(['/', ':']).next().unwrap_or(claim);
+            let is_address = value.as_str().is_some_and(|text| text.contains('@'))
+                && !matches!(claim.as_str(), "iss" | "aud" | "azp" | "nonce");
+            PERSONAL.contains(&name.to_ascii_lowercase().as_str()) || is_address
+        })
+        .map(|(claim, _)| claim))
+}
+
 #[derive(Deserialize)]
 struct Head {
     alg: String,
