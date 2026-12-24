@@ -5,10 +5,10 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
-    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, SignedHeader,
-    Signer, Starts, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
+    Edit, Entry, EntryId, FieldEdit, FieldEdits, Finish, Finished, FoundPrincipal, FoundThing,
+    Group, Link, ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Origin, Payload, Place,
+    Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen,
+    Sequence, SignedHeader, Signer, Starts, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -264,6 +264,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// when that read fails the entry is in the journal and in the state, and
     /// the error is [`WriteError::Journal`].
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.write_from(root, draft, None)
+    }
+
+    fn write_from(
+        &mut self,
+        root: Root,
+        draft: Draft,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         if &*draft.ty.package != CONTROL {
             let level = self.readable_level(&root, &draft.ty.package)?.level;
             if draft.ty.major != level {
@@ -275,10 +284,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
         }
         let group = self.group();
-        self.change(root, draft, group)
+        self.change(root, draft, group, origin)
     }
 
-    fn change(&mut self, root: Root, draft: Draft, group: Group) -> Result<Entry, WriteError> {
+    fn change(
+        &mut self,
+        root: Root,
+        draft: Draft,
+        group: Group,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
         let edit = draft.edit.map_seen(|field, seen| {
             let height = self
@@ -291,6 +306,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             made_for: owner.id,
             by: ActsBy::Designation(ListVersion::FIRST),
             group,
+            origin,
             ty: draft.ty,
             subject: draft.subject,
             edit,
@@ -308,7 +324,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// As [`Node::write`].
-    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+    pub fn write_seen(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        self.write_seen_from(root, draft, None)
+    }
+
+    /// As [`Node::write_seen`], for a change that is part of the transaction
+    /// `origin` names. The node signs for what it says there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_seen_from(
+        &mut self,
+        root: Root,
+        mut draft: Draft,
+        origin: Option<Origin>,
+    ) -> Result<Entry, WriteError> {
         let Draft {
             ty, subject, edit, ..
         } = &draft;
@@ -325,7 +356,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ),
             (None, Some(at)) => self.state.seen_by_removal(root, ty, subject, at),
         });
-        self.write(root, draft)
+        self.write_from(root, draft, origin)
+    }
+
+    /// States under `root` that `transactions` are at their end: every entry
+    /// of them before this one in this node's chain is all there is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`], and when `transactions` is empty or names one
+    /// twice.
+    pub fn finish(&mut self, root: Root, transactions: Vec<Finish>) -> Result<Entry, WriteError> {
+        let finished = Finished::new(self.identity.node, transactions).ok_or(
+            WriteError::Unbuildable("a statement names each finished transaction once"),
+        )?;
+        self.append(&Target::Under(root), &Content::Finished(finished))
     }
 
     /// What this node shows for one field of one subject under `root`, at
@@ -520,7 +565,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let id = MigrationId::of(&root, &package, to);
         if to >= at.level {
             for (draft, group) in self.rewrites(root, &package, at, to)? {
-                self.change(root, draft, group)?;
+                self.change(root, draft, group, None)?;
             }
         }
         let mut values = Vec::new();

@@ -147,6 +147,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
             }
             Content::ChangeNodes(_) => Verdict::Unjudged(Missing::ListChange),
+            Content::Finished(finished) => {
+                if signs_as(&finished.writer).is_some() {
+                    Verdict::Accepted
+                } else {
+                    Verdict::Refused(Refusal::NotDesignated)
+                }
+            }
             Content::Receipt(receipt) => {
                 if receipt.list != ListVersion::FIRST {
                     Verdict::Unjudged(Missing::ListChange)

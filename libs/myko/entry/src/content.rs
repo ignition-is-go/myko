@@ -18,9 +18,10 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/1";
+const CHANGE: &str = "myko/change/2";
 const RECEIPT: &str = "myko/receipt/1";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
+const FINISHED: &str = "myko/finished/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
 /// confirm a guess at the content. It also keeps two foundings with equal
@@ -87,6 +88,7 @@ impl Sealed {
             CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
+            FINISHED => Content::Finished(Finished::read(&mut reader)?),
             unknown => return Ok(Opened::UnknownKind(unknown.to_owned())),
         };
         reader.finish()?;
@@ -117,6 +119,7 @@ pub enum Content {
     Change(Box<Change>),
     Receipt(Receipt),
     ChangeNodes(ListChange),
+    Finished(Finished),
 }
 
 impl Content {
@@ -150,6 +153,11 @@ impl Content {
             Self::ChangeNodes(change) => {
                 let mut writer = Writer::new(CHANGE_NODES);
                 change.write(&mut writer);
+                writer.finish()
+            }
+            Self::Finished(finished) => {
+                let mut writer = Writer::new(FINISHED);
+                finished.write(&mut writer);
                 writer.finish()
             }
         }
@@ -441,6 +449,159 @@ pub enum Authority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FreshProof(pub Arc<[u8]>);
 
+/// Where a change came from, as the node that wrote it says.
+///
+/// The node signs for all of it. Nothing here proves that the person asked
+/// for the change: a reader trusts it as far as it trusts the node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The transaction the change is part of. Its changes may be in several
+    /// entries, and it is the same transaction in every chain that names it.
+    pub transaction: Arc<str>,
+    /// `None` for a change that no command made.
+    pub operation: Option<Operation>,
+}
+
+/// The command that made a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Operation {
+    pub command: Arc<str>,
+    /// The user the node had signed in.
+    pub user: Option<Arc<str>>,
+    /// The transaction this change reverses a part of.
+    pub undoes: Option<Arc<str>>,
+    /// The connection the command came in on. It names no person.
+    pub client: Option<Arc<str>>,
+    /// The commands that led to this one, the first of them first.
+    pub lineage: Vec<Arc<str>>,
+}
+
+impl Origin {
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.transaction);
+        let Some(operation) = &self.operation else {
+            writer.tag(0);
+            return;
+        };
+        writer.tag(1).text(&operation.command);
+        for text in [&operation.user, &operation.undoes, &operation.client] {
+            write_text_if(writer, text.as_ref());
+        }
+        writer.list(&operation.lineage, |writer, command| {
+            writer.text(command);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            transaction: reader.text("the transaction")?.into(),
+            operation: match reader.tag("the operation")? {
+                0 => None,
+                1 => Some(Operation {
+                    command: reader.text("the command")?.into(),
+                    user: read_text_if(reader, "the user")?,
+                    undoes: read_text_if(reader, "the transaction undone")?,
+                    client: read_text_if(reader, "the connection")?,
+                    lineage: reader.list("the lineage", |reader| {
+                        Ok(reader.text("a command of the lineage")?.into())
+                    })?,
+                }),
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "operation",
+                        tag,
+                    });
+                }
+            },
+        })
+    }
+}
+
+fn write_text_if(writer: &mut Writer, text: Option<&Arc<str>>) {
+    match text {
+        Some(text) => writer.tag(1).text(text),
+        None => writer.tag(0),
+    };
+}
+
+fn read_text_if(
+    reader: &mut Reader<'_>,
+    what: &'static str,
+) -> Result<Option<Arc<str>>, Malformed> {
+    match reader.tag(what)? {
+        0 => Ok(None),
+        1 => Ok(Some(reader.text(what)?.into())),
+        tag => Err(Malformed::UnknownTag { what, tag }),
+    }
+}
+
+/// A node's statement that transactions it carried out are at their end.
+///
+/// It covers every entry of each transaction that is before it in its own
+/// chain. A later entry of one of them there takes the statement back until
+/// another says it again. It says nothing of entries in other chains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finished {
+    pub writer: NodeId,
+    transactions: Vec<Finish>,
+}
+
+/// One transaction that is at its end, and the user it was for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Finish {
+    pub transaction: Arc<str>,
+    pub user: Arc<str>,
+}
+
+impl Finished {
+    /// `None` when no transaction is named, or one is named twice.
+    #[must_use]
+    pub fn new(writer: NodeId, mut transactions: Vec<Finish>) -> Option<Self> {
+        transactions.sort();
+        strictly_ascending(&transactions, |finish| finish.transaction.clone(), "once").ok()?;
+        (!transactions.is_empty()).then_some(Self {
+            writer,
+            transactions,
+        })
+    }
+
+    #[must_use]
+    pub fn transactions(&self) -> &[Finish] {
+        &self.transactions
+    }
+
+    fn write(&self, writer: &mut Writer) {
+        writer.text(&self.writer.to_string());
+        writer.list(&self.transactions, |writer, finish| {
+            writer.text(&finish.transaction).text(&finish.user);
+        });
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let writer = NodeId::parse(reader.text("the writer")?)?;
+        let transactions = reader.list("the transactions", |reader| {
+            Ok(Finish {
+                transaction: reader.text("a transaction")?.into(),
+                user: reader.text("its user")?.into(),
+            })
+        })?;
+        strictly_ascending(
+            &transactions,
+            |finish| finish.transaction.clone(),
+            "finished transactions are ordered",
+        )?;
+        if transactions.is_empty() {
+            return Err(Malformed::Invalid(
+                "a statement names at least one finished transaction",
+            ));
+        }
+        Ok(Self {
+            writer,
+            transactions,
+        })
+    }
+}
+
 /// One change to one entity or edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -448,6 +609,8 @@ pub struct Change {
     pub made_for: PrincipalId,
     pub by: ActsBy,
     pub group: Group,
+    /// `None` for a change the node made by itself, as a migration does.
+    pub origin: Option<Origin>,
     pub ty: TypeName,
     pub subject: Subject,
     pub edit: Edit,
@@ -479,6 +642,12 @@ impl Change {
             ActsBy::Statement(entry) => writer.tag(2).text(&entry.to_string()),
         };
         writer.bytes(&self.group.0);
+        match &self.origin {
+            Some(origin) => origin.write(writer.tag(1)),
+            None => {
+                writer.tag(0);
+            }
+        }
         self.ty.write(writer);
         self.subject.write(writer);
         self.edit.write(writer);
@@ -517,6 +686,16 @@ impl Change {
                 .try_into()
                 .map(Group)
                 .map_err(|_| Malformed::Invalid("a group is 16 bytes"))?,
+            origin: match reader.tag("the origin")? {
+                0 => None,
+                1 => Some(Origin::read(reader)?),
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "origin",
+                        tag,
+                    });
+                }
+            },
             ty: TypeName::read(reader)?,
             subject: Subject::read(reader)?,
             edit: Edit::read(reader)?,

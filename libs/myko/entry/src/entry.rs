@@ -45,7 +45,12 @@ impl Entry {
         let content_founds = match &opened {
             Opened::Content(Content::FoundPrincipal(_)) => Some(RootKind::Principal),
             Opened::Content(Content::FoundThing(_)) => Some(RootKind::Thing),
-            Opened::Content(Content::Change(_) | Content::Receipt(_) | Content::ChangeNodes(_))
+            Opened::Content(
+                Content::Change(_)
+                | Content::Receipt(_)
+                | Content::ChangeNodes(_)
+                | Content::Finished(_),
+            )
             | Opened::UnknownKind(_) => None,
         };
         if founds == content_founds {
