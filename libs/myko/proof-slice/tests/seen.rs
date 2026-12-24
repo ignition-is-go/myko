@@ -441,6 +441,65 @@ fn a_voters_receipt_ends_the_wait_beside_a_header() -> Outcome {
     Ok(())
 }
 
+/// A removal that waits for an entry cuts nothing yet, and leaves the write
+/// unsettled. The write names the entry that is missing, and the arrival of
+/// that one ends it.
+#[test]
+fn a_removal_that_waits_for_an_entry_leaves_the_write_unsettled() -> Outcome {
+    // By a voter of the lender or of the borrower, held whole or as a header.
+    // Then the removal of an acceptance that is not held, or waits itself.
+    for case in 0..6 {
+        let mut l = Loan::new(None)?;
+        let write = l.write(b"1")?;
+        let [first, second] = l.voters;
+        let mut held = vec![l.lending.clone(), l.accepted.clone(), write.clone()];
+        let (missing, removal) = match case {
+            0..4 => {
+                let (by, of) = if case < 2 {
+                    (l.lender, l.lending.clone())
+                } else {
+                    (first, l.accepted.clone())
+                };
+                (l.data(by)?, l.remove(by, &of, &[])?)
+            }
+            4 => {
+                let other = l.accept(second)?;
+                let removal = l.remove(first, &other, &[])?;
+                (other, removal)
+            }
+            _ => {
+                held.push(l.data(second)?);
+                let missing = l.data(second)?;
+                let other = l.accept(second)?;
+                held.push(other.clone());
+                (missing, l.remove(first, &other, &[])?)
+            }
+        };
+        l.hand(&held.iter().collect::<Vec<_>>())?;
+        let as_header = matches!(case, 1 | 3);
+        if case < 4 {
+            assert_eq!(l.stands(&write)?, FINAL, "case {case}");
+        }
+        if as_header {
+            l.w.mesh.deliver_header(l.reader, &removal)?;
+        } else {
+            l.hand(&[&removal])?;
+        }
+        let beside = l.stands(&write)?;
+        assert_eq!(beside.verdict, Verdict::Accepted, "case {case}");
+        assert_eq!(beside.lacks, Some(missing.header().id()), "case {case}");
+        l.hand(&[&missing, &removal])?;
+        assert!(
+            matches!(
+                l.stands(&write)?.verdict,
+                Verdict::NotInForce(Lapse::Removed { .. })
+            ),
+            "case {case}"
+        );
+    }
+    Ok(())
+}
+
 /// A lent write is not refused while the acceptance it needs may be an entry
 /// held as a header.
 #[test]
