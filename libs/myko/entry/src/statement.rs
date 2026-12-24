@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
-    content::{Millis, WallTime},
+    content::WallTime,
     header::{ChainHead, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId},
     key::PublicKey,
-    sign_in::{IssuerKeys, Login, Session, SessionTerms, SignInPage, SignsInFor},
+    sign_in::{IssuerKeys, Login, Session, SessionTerms, SignInPage},
     subject::{Subject, TypeName},
 };
 
@@ -360,22 +360,12 @@ impl Statement {
             }
             Self::Login(login) => {
                 let mut writer = Writer::new(LOGIN);
-                writer
-                    .text(&login.principal.to_string())
-                    .text(&login.issuer)
-                    .text(&login.subject);
+                login.write(&mut writer);
                 writer.finish()
             }
             Self::SignInPage(page) => {
                 let mut writer = Writer::new(SIGN_IN_PAGE);
-                writer
-                    .text(&page.node.to_string())
-                    .text(&page.issuer)
-                    .text(&page.client);
-                match page.signs_in_for {
-                    SignsInFor::Sessions { longest } => writer.tag(1).u64(longest.0),
-                    SignsInFor::Proofs { within } => writer.tag(2).u64(within.0),
-                };
+                page.write(&mut writer);
                 writer.finish()
             }
             Self::IssuerKeys(keys) => {
@@ -442,30 +432,8 @@ impl Statement {
             }),
             GRANT => Self::read_grant(reader)?,
             REMOVAL => Self::read_removal(reader)?,
-            LOGIN => Self::Login(Login {
-                principal: PrincipalId::parse(reader.text("the principal")?)?,
-                issuer: reader.text("the issuer")?.into(),
-                subject: reader.text("the subject")?.into(),
-            }),
-            SIGN_IN_PAGE => Self::SignInPage(SignInPage {
-                node: NodeId::parse(reader.text("the node")?)?,
-                issuer: reader.text("the issuer")?.into(),
-                client: reader.text("the client")?.into(),
-                signs_in_for: match reader.tag("what a page signs in for")? {
-                    1 => SignsInFor::Sessions {
-                        longest: Millis(reader.u64("the longest session")?),
-                    },
-                    2 => SignsInFor::Proofs {
-                        within: Millis(reader.u64("the age of a sign-in")?),
-                    },
-                    tag => {
-                        return Err(Malformed::UnknownTag {
-                            what: "sign-in page",
-                            tag,
-                        });
-                    }
-                },
-            }),
+            LOGIN => Self::Login(Login::read(reader)?),
+            SIGN_IN_PAGE => Self::SignInPage(SignInPage::read(reader)?),
             ISSUER_KEYS => Self::IssuerKeys(IssuerKeys::read(reader)?),
             SESSION => Self::Session(Session {
                 terms: SessionTerms::read(reader)?,

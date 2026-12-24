@@ -122,7 +122,7 @@ fn signed_with(key: &IssuerKey, signed: &str, signature: &[u8]) -> Result<(), Ba
 }
 
 /// Reads `token` as a sign-in at `client` for `nonce`, signed with one of
-/// `held`, keys that were not too old when the provider issued it.
+/// `known`, keys that were not too old when the provider issued it.
 ///
 /// It reads no clock. Whether the token is still good to start something new
 /// is for the node that is handed it: see [`Claims::expires`].
@@ -132,7 +132,7 @@ fn signed_with(key: &IssuerKey, signed: &str, signature: &[u8]) -> Result<(), Ba
 /// Says which check failed.
 pub fn check(
     token: &str,
-    held: &IssuerKeys,
+    known: &IssuerKeys,
     client: &str,
     nonce: &str,
 ) -> Result<Claims, BadToken> {
@@ -142,7 +142,7 @@ pub fn check(
     if head.alg != "RS256" || head.crit.is_some() {
         return Err(BadToken::Algorithm);
     }
-    let key = match (&head.kid, held.keys()) {
+    let key = match (&head.kid, known.keys()) {
         (Some(id), keys) => keys.iter().find(|key| *key.id == **id),
         (None, [only]) => Some(only),
         (None, _) => None,
@@ -153,7 +153,7 @@ pub fn check(
         .map_err(|_| BadToken::Form)?;
     signed_with(key, signed, &signature)?;
     let payload: Payload = read(payload)?;
-    if payload.iss != *held.issuer {
+    if payload.iss != *known.issuer {
         return Err(BadToken::Issuer);
     }
     if !payload.is_for(client) {
@@ -169,7 +169,7 @@ pub fn check(
             .ok_or(BadToken::Form)
     };
     let issued = time(payload.iat)?;
-    if issued > held.not_after {
+    if issued > known.not_after {
         return Err(BadToken::StaleKeys);
     }
     Ok(Claims {

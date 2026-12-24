@@ -30,6 +30,23 @@ pub struct Login {
     pub subject: Arc<str>,
 }
 
+impl Login {
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        writer
+            .text(&self.principal.to_string())
+            .text(&self.issuer)
+            .text(&self.subject);
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            principal: PrincipalId::parse(reader.text("the principal")?)?,
+            issuer: reader.text("the issuer")?.into(),
+            subject: reader.text("the subject")?.into(),
+        })
+    }
+}
+
 /// What a person signs in for on a page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignsInFor {
@@ -48,6 +65,41 @@ pub struct SignInPage {
     pub issuer: Arc<str>,
     pub client: Arc<str>,
     pub signs_in_for: SignsInFor,
+}
+
+impl SignInPage {
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        writer
+            .text(&self.node.to_string())
+            .text(&self.issuer)
+            .text(&self.client);
+        match self.signs_in_for {
+            SignsInFor::Sessions { longest } => writer.tag(1).u64(longest.0),
+            SignsInFor::Proofs { within } => writer.tag(2).u64(within.0),
+        };
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        Ok(Self {
+            node: NodeId::parse(reader.text("the node")?)?,
+            issuer: reader.text("the issuer")?.into(),
+            client: reader.text("the client")?.into(),
+            signs_in_for: match reader.tag("what a page signs in for")? {
+                1 => SignsInFor::Sessions {
+                    longest: Millis(reader.u64("the longest session")?),
+                },
+                2 => SignsInFor::Proofs {
+                    within: Millis(reader.u64("the age of a sign-in")?),
+                },
+                tag => {
+                    return Err(Malformed::UnknownTag {
+                        what: "sign-in page",
+                        tag,
+                    });
+                }
+            },
+        })
+    }
 }
 
 /// An RSA key a provider signs with. Both numbers are big-endian, with no

@@ -7,8 +7,8 @@
 //! session is never worth more than what the person holds.
 
 use myko_entry::{
-    Content, Digest, EntryId, IssuerKeys, Login, PrincipalId, PublicKey, Root, Session,
-    SessionTerms, SignIn, SignInPage, SignsInFor, Statement, WallTime,
+    Content, Digest, EntryId, Login, PrincipalId, PublicKey, Root, Session, SessionTerms, SignIn,
+    SignInPage, SignsInFor, Statement, WallTime,
 };
 use myko_sign_in::token::{BadToken, Claims, check};
 
@@ -71,15 +71,14 @@ fn signed_in<'a, V: View>(
     page: &SignInPage,
     nonce: &Digest,
     owner: Owner<'_>,
-) -> Result<(&'a Login, &'a IssuerKeys, Claims), Verdict> {
+) -> Result<(&'a Login, Claims), Verdict> {
     let root = Root::Principal(owner.id);
     let not_so = |bad| Verdict::Refused(Refusal::NotSignedIn(bad));
-    let (login, keys) = match (
+    let (Statement::Login(login), Statement::IssuerKeys(keys)) = (
         named(view, &sign_in.login, &root)?,
         named(view, &sign_in.keys, &root)?,
-    ) {
-        (Statement::Login(login), Statement::IssuerKeys(keys)) => (login, keys),
-        _ => return Err(Verdict::Refused(Refusal::NotAStatement)),
+    ) else {
+        return Err(Verdict::Refused(Refusal::NotAStatement));
     };
     if keys.issuer != page.issuer {
         return Err(not_so(BadToken::Issuer));
@@ -88,7 +87,7 @@ fn signed_in<'a, V: View>(
     if login.issuer != page.issuer || *login.subject != *claims.subject {
         return Err(not_so(BadToken::Account));
     }
-    Ok((login, keys, claims))
+    Ok((login, claims))
 }
 
 /// Whether a session is what a person signed in for, on a page of the node
@@ -108,7 +107,7 @@ pub fn signed_in_for<V: View>(
     {
         return Err(Verdict::Refused(Refusal::NotTheirStatement));
     }
-    let (.., claims) = signed_in(
+    let (_, claims) = signed_in(
         view,
         &session.sign_in(),
         page,
@@ -147,7 +146,7 @@ pub fn proven<V: View>(
         .member(&page.node)
         .is_some_and(|member| member.roles.hosts_proof_page);
     let nonce = content.proof_nonce(&proof.page, &kept.chain, kept.before.as_ref());
-    let (login, _, claims) = signed_in(view, proof, page, &nonce, owner).map_err(or_unproven)?;
+    let (login, claims) = signed_in(view, proof, page, &nonce, owner).map_err(or_unproven)?;
     if hosts
         && login.principal == used.person
         && claims.person_was_there(within)
@@ -160,6 +159,7 @@ pub fn proven<V: View>(
 }
 
 /// Who ends a session.
+#[derive(Clone, Copy)]
 pub enum Ends<'a> {
     Key(&'a PublicKey),
     Person(PrincipalId),
@@ -202,7 +202,7 @@ pub fn may_end<V: View>(
 }
 
 /// The statements a session rests on, itself first.
-pub fn rests_on(id: EntryId, session: &Session) -> [EntryId; 4] {
+pub const fn rests_on(id: EntryId, session: &Session) -> [EntryId; 4] {
     [id, session.terms.page, session.login, session.keys]
 }
 

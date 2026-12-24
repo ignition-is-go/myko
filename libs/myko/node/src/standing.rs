@@ -52,8 +52,6 @@ use myko_entry::{
 };
 use myko_journal::Shelf;
 
-use session::Used;
-
 use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, Verdict};
 
 /// How one kept entry stands.
@@ -188,8 +186,7 @@ impl Kept {
                 .chain([self.root])
                 .map(|root| (ChainId::of(&terms.key, &root), (terms.key, root)))
         });
-        [(self.chain, (self.key, self.root))]
-            .into_iter()
+        std::iter::once((self.chain, (self.key, self.root)))
             .chain(reached)
             .collect()
     }

@@ -107,6 +107,29 @@ pub fn plain_with<'a>(
     now: WallTime,
     providers: &[Provider],
 ) -> BTreeMap<EntryId, Plain> {
+    let set = settled(kept, now, providers);
+    set.all
+        .values()
+        .map(|one| (one.id, set.stands(one)))
+        .collect()
+}
+
+/// Whether what the key of the session `id` writes next would stand.
+#[must_use]
+pub fn session_holds<'a>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+    providers: &[Provider],
+    id: EntryId,
+) -> bool {
+    settled(kept, now, providers).session_holds(id)
+}
+
+fn settled<'a, 'p>(
+    kept: impl IntoIterator<Item = &'a Durable>,
+    now: WallTime,
+    providers: &'p [Provider],
+) -> Set<'p> {
     let kept: Vec<&Durable> = kept.into_iter().collect();
     let mut openings: BTreeMap<ChainId, (PublicKey, Root)> = kept
         .iter()
@@ -168,10 +191,7 @@ pub fn plain_with<'a>(
         permitted: BTreeSet::new(),
     };
     set.settle();
-    set.all
-        .values()
-        .map(|one| (one.id, set.stands(one)))
-        .collect()
+    set
 }
 
 impl Set<'_> {
@@ -826,6 +846,52 @@ impl Set<'_> {
         } else {
             Plain::Final
         }
+    }
+
+    fn session_holds(&self, id: EntryId) -> bool {
+        let Some(began) = self
+            .all
+            .get(&id)
+            .filter(|one| self.permitted.contains(&one.id))
+        else {
+            return false;
+        };
+        let Some(Statement::Session(session)) = began.says.as_ref().and_then(states) else {
+            return false;
+        };
+        let (key, root) = (session.terms.key, began.root);
+        let chain = ChainId::of(&key, &root);
+        let line = || {
+            self.linked
+                .iter()
+                .filter_map(|id| self.all.get(id))
+                .filter(|one| one.chain == chain)
+        };
+        if line().any(|one| self.past_a_fork(one)) {
+            return false;
+        }
+        let last = line().max_by_key(|one| one.number);
+        let next = One {
+            // No removal names a session as an entry written in one.
+            id,
+            chain,
+            key,
+            root,
+            number: last.map_or(1, |last| last.number.saturating_add(1)),
+            before: last.map(|last| last.id),
+            founds: None,
+            current_rules: true,
+            says: None,
+            is_header: true,
+            malformed: false,
+        };
+        [id, session.login, session.keys, session.terms.page]
+            .into_iter()
+            .all(|on| {
+                self.all.get(&on).is_some_and(|on| self.counts(on))
+                    && self.uncut(&next, root, on) != Some(false)
+                    && self.in_time(&next, root, on) != Some(false)
+            })
     }
 
     /// Whether an entry of this key could speak for `principal`: it is a

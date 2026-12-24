@@ -20,6 +20,7 @@ use crate::{
     id::{ChainId, EntryId, MigrationId, NodeId, PrincipalId, Root, ThingId},
     key::{Keypair, PublicKey, Signature, Signer as _},
     level::{CONTROL, Control, Majors},
+    sign_in::SignIn,
     strict::{
         Ballot, Cast, Decision, InvalidList, ListChangeRefused, ListProposal, ListVersion,
         MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote,
@@ -614,11 +615,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:f41b56844003fe5d47367adeb860eb2c8c8cfc20b0fd9f6604a9f50eb0f7c691",
+            "blake3:28c7daecdebe0a8577b706880b347a088275bd3b1d23c2e127bdf562f543fbee",
         ),
         (
             Edit::Remove(seen),
-            "blake3:3366df951add13bf5baffc31125479fb2164c3c7e638e1da81ea78ada799dbc0",
+            "blake3:f949a17b6169d3f9444041aa8a25cb6cc14f4e0bf2661fa1465e4fadf091c5e4",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -643,14 +644,14 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(1).u64(2);
             }),
-            "blake3:bdf90a4cb6f24a39f4f5e0674cf869d3384b68f8faad6aa317069df1ca6bac69",
+            "blake3:40bda6b1ad85e0041b2eed4c34af4d53b1dc9833bf6bfd5dff52a0b9232c8584",
         ),
         (
             ActsBy::Statement(statement),
             raw(|writer| {
                 writer.tag(2).text(&named);
             }),
-            "blake3:1f1364df692657a1ad2479eb4465e948d34c274102eeedb780fd8a6bd0611648",
+            "blake3:268c621e83fc9fd8b25c0a144fc6d9b144b1f531eded5d3df224176ec26fc3cf",
         ),
         (
             ActsBy::Grant {
@@ -660,7 +661,35 @@ fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
             raw(|writer| {
                 writer.tag(3).text(&named).u64(2);
             }),
-            "blake3:aec7976c93d08c64dfdbb48743023a655f22cdd1861600499b9300eae9e813df",
+            "blake3:ac59791a22b97d79fe2edd453d9c6d699c1e278f7c81a32c5da4ffc79fb09b12",
+        ),
+        (
+            ActsBy::Session {
+                session: statement,
+                grant: None,
+                proof: None,
+            },
+            raw(|writer| {
+                writer.tag(4).text(&named).tag(0).tag(0);
+            }),
+            "blake3:bd791cda90a187f0edc5b132134abc3b89eb1d4cd090f78698435f295b6dec55",
+        ),
+        (
+            ActsBy::Session {
+                session: statement,
+                grant: Some(statement),
+                proof: Some(Box::new(SignIn {
+                    page: statement,
+                    login: statement,
+                    keys: statement,
+                    token: "a.b.c".into(),
+                })),
+            },
+            raw(|writer| {
+                writer.tag(4).text(&named).tag(1).text(&named).tag(1);
+                writer.text(&named).text(&named).text(&named).text("a.b.c");
+            }),
+            "blake3:6ec34e5d8b8119a0bd46f7a7c5ea740e084783566ff927d72f7491e96c65ace6",
         ),
     ] {
         let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)
@@ -1181,7 +1210,7 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
             .hash()
             .0
             .to_string(),
-        "blake3:7fb78a40a212cb6c07f6c3e0cc66de7cc61ea17716e2ec764443342dc8cf5874"
+        "blake3:a4e9c8ba106e1af4b9f3bdc6c2fba759080062fa4a76ec3f69637b2ee164b511"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);

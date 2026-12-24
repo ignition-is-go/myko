@@ -218,7 +218,7 @@ fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcom
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/2")
+            .position(|window| window == b"myko/change/3")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
