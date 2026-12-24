@@ -595,11 +595,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .acceptable(&accepted.entry, self.env.clock.now())
                 .map_err(WriteError::NotAccepted)?;
         }
-        let content = Content::Statement(Box::new(statement));
-        if let Some(refusal) = session::breach(&content) {
-            return Err(WriteError::NotAccepted(Verdict::Refused(refusal)));
-        }
-        self.append(&Target::Under(root), &content)
+        self.append(
+            &Target::Under(root),
+            &Content::Statement(Box::new(statement)),
+        )
     }
 
     /// Accepts the proof in `entry` as a voter of the owner, and says so in an
@@ -1440,6 +1439,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     fn append(&mut self, target: &Target, content: &Content) -> Result<Entry, WriteError> {
+        if let Some(refusal) = session::breach(content) {
+            return Err(WriteError::NotAccepted(Verdict::Refused(refusal)));
+        }
         self.expire()?;
         let key = self.key();
         let place = match target {
