@@ -601,6 +601,13 @@ fn a_node_that_cannot_read_the_level_holds() -> Outcome {
                     level: 2
                 }
             );
+            // A reader of the whole row learns no more than one of a field.
+            for (field, shown) in w.mesh.node(b)?.fields(project, &ty, &entity("n"))? {
+                assert!(
+                    matches!(shown, Shown::NeedsNewer { .. }),
+                    "{field}: {shown:?}"
+                );
+            }
             for major in [1, 2] {
                 assert_eq!(
                     refused(

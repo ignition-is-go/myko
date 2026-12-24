@@ -133,9 +133,14 @@ pub struct Disagreement {
     pub shelf: Option<Shelf>,
 }
 
-/// Every record of `journal`.
+/// Every record of `journal`, each once.
+///
+/// The records of a chain come in the order of their numbers. What stands
+/// does not depend on the order, but the work does: an entry that arrives
+/// before the one it links to waits and is tried again.
 fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
-    let mut records = BTreeMap::new();
+    let mut records = Vec::new();
+    let mut listed = BTreeSet::new();
     for chain in journal.chains()? {
         // NOTE(ts): an entry leaves quarantine only after every one before
         // it is stored, so nothing past the first empty number is off the
@@ -148,11 +153,8 @@ fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
             if found.is_empty() {
                 break;
             }
-            records.extend(
-                found
-                    .into_iter()
-                    .map(|record| (record.header().id(), record)),
-            );
+            listed.extend(found.iter().map(|record| record.header().id()));
+            records.extend(found);
             at = number.next();
         }
     }
@@ -160,9 +162,9 @@ fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
         journal
             .set_aside()?
             .into_iter()
-            .map(|record| (record.header().id(), record)),
+            .filter(|record| !listed.contains(&record.header().id())),
     );
-    Ok(records.into_values().collect())
+    Ok(records)
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -656,13 +658,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Some(at) = self.state_level(&root, ty) else {
             return Shown::Unknown;
         };
-        let level = at.level;
-        if &*ty.package != CONTROL
-            && let Err(reads) = self.build.reads(&ty.package, level)
-        {
-            return Shown::NeedsNewer { reads, level };
+        self.above(ty, at.level)
+            .unwrap_or_else(|| self.state.shown(root, ty, subject, field, at))
+    }
+
+    /// What is shown for every field of `ty` when this build does not read
+    /// `level`.
+    fn above(&self, ty: &TypeName, level: u32) -> Option<Shown> {
+        if &*ty.package == CONTROL {
+            return None;
         }
-        self.state.shown(root, ty, subject, field, at)
+        let reads = self.build.reads(&ty.package, level).err()?;
+        Some(Shown::NeedsNewer { reads, level })
     }
 
     /// The level state of `ty` is read at. No level governs a control type,
@@ -1130,6 +1137,47 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .vote(self.identity.node, &self.identity.key))
     }
 
+    /// Every field of one subject that this node holds an accepted change of,
+    /// ordered by name, with what it shows for each. A field that was deleted
+    /// is there, and so is one whose subject was removed. Nothing is there
+    /// while the package has no level.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed. A stopped node holds
+    /// nothing, and an empty answer would read as a subject that is not
+    /// there.
+    pub fn fields(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Result<impl Iterator<Item = (&str, Shown)>, JournalError> {
+        self.running()?;
+        let at = self.state_level(&root, ty);
+        let held = at.and_then(|at| self.above(ty, at.level));
+        Ok(at
+            .into_iter()
+            .flat_map(move |at| self.state.fields(root, ty, subject, at))
+            .map(move |(field, shown)| (field, held.clone().unwrap_or(shown))))
+    }
+
+    /// Every subject under `root` that this node holds an accepted change
+    /// of, ordered by type. A removed subject is there. The major in a type
+    /// is 0, since a subject is the same at every major.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed, as for
+    /// [`Node::fields`].
+    pub fn subjects(
+        &self,
+        root: Root,
+    ) -> Result<impl Iterator<Item = (&TypeName, &Subject)>, JournalError> {
+        self.running()?;
+        Ok(self.state.subjects(root))
+    }
+
     /// Signs a receipt for every chain head this node holds under `root`. A
     /// chain whose key nothing permitted names is left out.
     ///
@@ -1333,6 +1381,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Some(known) if known.number > copy.number => HeadReading::Behind { copy, known },
             _ => HeadReading::Current(copy),
         }
+    }
+
+    /// The lowest number of `chain` whose content this node does not hold.
+    /// `None` when it holds every entry of the chain whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn first_withheld(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        self.running()?;
+        Ok(self.engine.first_withheld(chain))
     }
 
     /// Compares another node's head of a chain with this node's copy.

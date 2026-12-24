@@ -329,6 +329,37 @@ fn holds(registry: &StoreRegistry, kind: &str, id: &str) -> bool {
         .is_some_and(|store| store.get_value(&Arc::from(id)).is_some())
 }
 
+/// A row this host cannot decode is not absent, so a start removes nothing that belongs
+/// to it. The table knows the row's id where the row itself does not state one.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_start_keeps_the_children_of_rows_it_cannot_decode_and_removes_orphans() -> TestResult {
+    let fx = Fixture::new("start_undecodable_parent")?;
+    myko_server::postgres::migrate(&fx.config)?;
+    let mut client = fx.client()?;
+    for (id, item) in [
+        ("renamed", serde_json::json!({ "id": "renamed", "name": 7 })),
+        ("nameless", serde_json::json!({ "name": 7 })),
+    ] {
+        let mut event = MEvent::from_item(&status(id, id), MEventType::SET, &fx.source);
+        event.item = item;
+        insert_event(&mut client, &fx.config.table, &fx.source, id, &event, None)?;
+    }
+    for id in ["renamed", "nameless", "orphan"] {
+        let kind = DemoTask::ENTITY_NAME_STATIC;
+        let event = event_of(kind, id, &uuid::Uuid::new_v4().to_string(), &fx.source);
+        insert_event(&mut client, &fx.config.table, &fx.source, id, &event, None)?;
+    }
+    let host = fx.host()?;
+    host.establish_relations();
+    let ctx = host.ctx();
+    let kept = |id: &str| holds(&ctx.registry, DemoTask::ENTITY_NAME_STATIC, id);
+    assert!(kept("renamed"));
+    assert!(kept("nameless"));
+    assert!(!kept("orphan"));
+    Ok(())
+}
+
 /// Services sharing one table name nothing about each other: each loads every row of
 /// the types it registers, whoever wrote it, and skips the rest. Checked for every set
 /// of two registered types and one unregistered type that one transaction holds, in the
