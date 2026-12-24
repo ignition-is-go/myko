@@ -6,11 +6,12 @@
 
 use myko_entry::{
     ActsBy, Authority, ChainHead, Content, Decision, Delivery, Entry, Keypair, Lifetime, Link,
-    ListVersion, Receipt, RecordVersion, Roles, Root, Sequence, Signer as _, Signs, Unverified,
+    ListVersion, Place, Receipt, RecordVersion, Roles, Root, Sequence, Signer as _, Signs,
+    Unverified,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, World, head_of, note, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, World, head_of, note, relaxed};
 
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
@@ -526,5 +527,56 @@ fn a_receipt_on_a_forked_chain_repeats_the_head_named_before() -> Outcome {
         return Err("a receipt opens as a receipt".into());
     };
     assert!(receipt.heads().contains(&head_of(&left)?));
+    Ok(())
+}
+
+/// A designated writer signs an entry that no node can accept, here with a
+/// height of 0, and one after it. A node given the first whole and a node
+/// given its header stand the second alike.
+#[test]
+fn a_refused_entry_and_its_header_leave_the_same_place() -> Outcome {
+    let (mut w, [a, whole, header]) = World::trio()?;
+    let key = w.mesh.key(a)?;
+    let good = w.mesh.write(a, w.project, "n", "title", b"a value")?;
+    let height = 1_u64.to_be_bytes();
+    let bad = tamper(
+        &good,
+        &key,
+        |_| {},
+        |content| {
+            if let Some(at) = content
+                .windows(height.len())
+                .rposition(|window| window == height)
+            {
+                content.splice(at..at.saturating_add(height.len()), [0; 8]);
+            }
+        },
+    )?;
+    let first = Unverified::decode(&bad)?.header().clone();
+    let refused = w.mesh.deliver_bytes(whole, &bad)?;
+    assert!(
+        matches!(refused, Verdict::Refused(Refusal::Malformed(_))),
+        "{refused:?}"
+    );
+    let after = ChainHead {
+        chain: first.chain(),
+        number: first.number().ok_or("no number")?,
+        entry: first.id(),
+    };
+    let withheld = Delivery::Withheld(first).encode();
+    assert_eq!(w.mesh.deliver_bytes(header, &withheld)?, Verdict::Withheld);
+    let next = w.mesh.change(a, w.owner, relaxed("m", "title", b"next")?)?;
+    let next = w.mesh.forge_at(
+        a,
+        Place::Next(Link::after(&after).ok_or("the chain is full")?),
+        &Content::Change(Box::new(next)),
+    )?;
+    for node in [whole, header] {
+        assert_eq!(w.mesh.deliver(node, &next)?, Verdict::Accepted);
+        assert_eq!(
+            w.mesh.shown(node, w.project, "m", "title")?,
+            Shown::Value(b"next".to_vec())
+        );
+    }
     Ok(())
 }
