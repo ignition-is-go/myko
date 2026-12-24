@@ -810,6 +810,16 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 371 | myko-node | That holds for a level decision | `a_level_decision_that_is_not_stored_raises_nothing` (`tests/journal_failure.rs`) | yes |
 | 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
 | 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
+| 600 | myko-node | A copy of a voter's disk that writes on brings back nothing the voter took away | `a_copy_of_a_voters_disk_brings_back_nothing_the_voter_took_away` (`tests/removal_is_final.rs`) | yes |
+| 601 | myko-node | Receipts on either branch of a fork bring nothing back | `receipts_on_either_branch_bring_back_nothing` (`tests/removal_is_final.rs`) | yes |
+| 602 | myko-node | A voter restored from a backup brings nothing back | `a_voter_restored_from_a_backup_brings_back_nothing` (`tests/removal_is_final.rs`) | yes |
+| 603 | myko-node | A header that may be a removal past a fork leaves the write unsettled | `a_header_of_a_forked_removal_leaves_the_write_unsettled` (`tests/removal_is_final.rs`) | yes |
+| 604 | myko-node | Only a new grant lets in again, and it does | `a_removal_on_a_branch_nobody_covers_cuts_until_a_new_grant` (`tests/removal_is_final.rs`) | yes |
+| 605 | myko-node | A fork leaves the last entry that each removal names | `a_fork_leaves_the_last_entry_of_each_removal` (`tests/removal_is_final.rs`) | yes |
+| 606 | myko-node | A lender's fork brings back no lent node | `a_lenders_fork_brings_back_no_lent_node` (`tests/removal_is_final.rs`) | yes |
+| 607 | myko-node | A lending whose acceptance was removed is not accepted again | `a_removed_acceptance_is_not_given_again` (`tests/removal_is_final.rs`) | yes |
+| 608 | myko-node | A receipt on a branch of its signer finishes no withdrawn work, wherever the removal is named | `a_receipt_on_another_branch_finishes_no_withdrawn_work` (`tests/removal_is_final.rs`) | yes |
+| 609 | myko-node | A removal is the reason that is given, though the statement expired too | `an_expired_lending_shows_that_its_acceptance_was_removed` (`tests/removal_is_final.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -845,6 +855,8 @@ Rows 336 to 353, and the reworded rows among 61 to 330, came when structure and 
 Rows 354 to 373 came from a second review, from the lead's answer to it and from a journal that failed. 38 breaks were made one at a time, and each made its named test fail (measured). `tests/journal_failure.rs` fails each step in three ways: the commit is lost, the commit is stored and still returns an error, or the read of a record to move fails.
 
 After that change histories 0 to 119,999 ended with no disagreement (measured). 82,337 held a fork, and they made 20,670,144 deliveries, 827,315 restarts and 551,139 restarts on a stale disk. A fourth node is never given the content of some entries, and a fifth joins last and is given each entry once. No answer of the fourth contradicted a full holder.
+
+Rows 600 to 609, and the reworded rows 223, 279, 356, 357 and 362, came when a removal was made final. 20 rules were broken alone against that code, with the random histories switched off, and each made a rule test fail (measured). Histories 0 to 61,999 then ended with no disagreement (measured). 49,841 held a fork, and they made 11,326,572 deliveries, 453,970 restarts and 303,234 restarts on a stale disk. 31,049 of them were also grown by one entry at a time, and none showed a cut entry again. 20,000 histories of `tests/lendings.rs`, with 339,648 entries, gave no disagreement (measured).
 
 `tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
