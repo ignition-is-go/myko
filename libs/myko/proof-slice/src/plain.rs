@@ -460,8 +460,8 @@ impl Set {
         receipt.heads().iter().find(|head| head.chain == chain)
     }
 
-    /// Below the fork of its chain, or covered by the last word on that
-    /// chain of a majority of the owner's voters.
+    /// Below the fork of its chain, or covered by the first word on that
+    /// number of a majority of the owner's voters.
     fn counts(&self, one: &One) -> bool {
         if !self.past_a_fork(one) {
             return true;
@@ -483,20 +483,20 @@ impl Set {
                     .filter_map(|(signed, receipt)| {
                         Some((signed.number, Self::head_of(receipt, one.chain)?))
                     })
-                    .max_by_key(|(number, _)| *number)
+                    .filter(|(_, head)| head.number.get() >= one.number)
+                    .min_by_key(|(number, _)| *number)
                     .is_some_and(|(_, head)| self.reaches(head, one) == Some(true))
             })
             .count();
         agree > voters.len() / 2
     }
 
-    /// The receipts that count and cover the entry, with the entry each is.
+    /// The receipts that cover the entry, with the entry each is.
     fn covering(&self, one: &One) -> Vec<(&One, &Receipt)> {
         self.receipts(one.root)
-            .filter(|(signed, receipt)| {
+            .filter(|(_, receipt)| {
                 Self::head_of(receipt, one.chain)
                     .is_some_and(|head| self.reaches(head, one) == Some(true))
-                    && self.counts(signed)
             })
             .collect()
     }
@@ -549,7 +549,7 @@ impl Set {
         if let Content::Change(change) = says
             && let ActsBy::Statement(under) | ActsBy::Grant { grant: under, .. } = change.by
         {
-            unread |= voters_hide;
+            unread |= voters_hide || self.a_removal_waits(one, under, owner);
             let signers_hide = self.hides(one.root, owner, signs);
             let lending = match self.statement(one.root, under) {
                 Some(Statement::Lending(lending)) => Some(lending),
@@ -563,13 +563,11 @@ impl Set {
                 for (signed, removal) in self.removals(one.root, removed) {
                     let named = removal.last().iter().find(|head| head.chain == one.chain);
                     match named {
-                        None if lending.is_some() && removed == under => {
-                            unread |= signers_hide;
-                            if !self.was_finished(one, signed) {
-                                cuts.push(signers_hide);
+                        None => {
+                            if !self.was_finished(one, signed, owner) {
+                                cuts.push(voters_hide);
                             }
                         }
-                        None => cuts.push(false),
                         Some(head) => match self.reaches(head, one) {
                             Some(true) => {}
                             Some(false) => cuts.push(false),
@@ -652,25 +650,83 @@ impl Set {
         line
     }
 
-    /// Whether the signer of `one` had seen `what`, for all this node can
-    /// tell: it is earlier in the same chain, or a receipt at or before `one`
-    /// names a head that reaches it, or may.
-    fn saw(&self, one: &One, what: &One) -> bool {
-        self.back_from(one).iter().any(|earlier| {
-            earlier.id == what.id
-                || self.permitted.contains(&earlier.id)
-                    && matches!(&earlier.says, Some(Content::Receipt(receipt))
-                        if Self::head_of(receipt, what.chain)
-                            .is_some_and(|head| self.reaches(head, what) != Some(false)))
+    /// Whether a voter's receipt covers the entry, and neither that receipt
+    /// nor one before it names the removal.
+    fn was_finished(&self, one: &One, removal: &One, owner: PrincipalId) -> bool {
+        self.covering(one).iter().any(|(signed, _)| {
+            self.votes(owner, signed.key)
+                && !self.back_from(signed).iter().any(|earlier| {
+                    self.permitted.contains(&earlier.id)
+                        && matches!(&earlier.says, Some(Content::Receipt(receipt))
+                            if receipt.removals().contains(&removal.id))
+                })
         })
     }
 
-    /// Whether a receipt covers the entry whose signer had not seen the
-    /// removal. A signer with two branches does not say.
-    fn was_finished(&self, one: &One, removal: &One) -> bool {
-        self.covering(one)
-            .iter()
-            .any(|(signed, _)| !self.past_a_fork(signed) && !self.saw(signed, removal))
+    /// Whether the node holds a removal that would withdraw the statement
+    /// `under`, or an acceptance of it, once entries arrive that it does not
+    /// hold. What it cannot read may be one.
+    fn a_removal_waits(&self, one: &One, under: EntryId, owner: PrincipalId) -> bool {
+        let lender = match self.statement(one.root, under) {
+            Some(Statement::Lending(lending)) => Some(lending.lender),
+            _ => None,
+        };
+        self.all.values().any(|removal| {
+            if removal.says.is_none() && !removal.malformed {
+                return removal.root == one.root
+                    && !self.linked.contains(&removal.id)
+                    && self.may_yet_link(removal)
+                    && (self.votes(owner, removal.key)
+                        || lender.is_some_and(|lender| self.votes(lender, removal.key)));
+            }
+            let Some(Content::Statement(says)) = &removal.says else {
+                return false;
+            };
+            let Statement::Removal(what) = &**says else {
+                return false;
+            };
+            let Removed::Statement(removed) = what.removes;
+            if removal.root != one.root
+                || self.permitted.contains(&removal.id)
+                || !self.may_yet_link(removal)
+            {
+                return false;
+            }
+            if removed == under {
+                return self.votes(lender.unwrap_or(owner), removal.key)
+                    && !self.linked.contains(&removal.id);
+            }
+            if lender.is_none() || !self.votes(owner, removal.key) {
+                return false;
+            }
+            let Some(half) = self.all.get(&removed) else {
+                return true;
+            };
+            let may_accept = match &half.says {
+                Some(Content::Statement(says)) => matches!(&**says,
+                    Statement::LendingAccepted(accepted) if accepted.lending == under),
+                Some(_) => false,
+                None => !half.malformed,
+            };
+            half.root == one.root
+                && self.votes(owner, half.key)
+                && may_accept
+                && self.may_yet_link(half)
+                && !(self.linked.contains(&removal.id) && self.linked.contains(&half.id))
+        })
+    }
+
+    /// Whether the entry is linked, or some arrival could link it.
+    fn may_yet_link(&self, one: &One) -> bool {
+        self.linked.contains(&one.id)
+            || !one.current_rules
+            || one.before.is_some_and(|before| {
+                self.all.get(&before).is_none_or(|it| {
+                    it.chain == one.chain
+                        && it.number.checked_add(1) == Some(one.number)
+                        && self.may_yet_link(it)
+                })
+            })
     }
 
     /// Whether the entry was written in the time of `statement`. `None` when

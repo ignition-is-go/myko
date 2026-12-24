@@ -214,19 +214,25 @@ impl View for Set {
         })
     }
 
-    fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
+    fn waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        self.kept
+            .values()
+            .filter(|kept| kept.root == *root && kept.key == *key)
+            .filter(|kept| {
+                kept.removes().is_some() && !self.permitted.contains(&kept.id)
+                    || kept.is_hidden() && !self.in_chain.contains(&kept.id)
+            })
+            .map(|kept| kept.id)
+            .collect()
+    }
+
+    fn word(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Option<ChainHead> {
         let fork = self.fork_point(signer);
         self.permitted()
             .filter(|kept| kept.chain == *signer && fork.is_none_or(|fork| kept.number < fork))
-            .filter_map(|kept| {
-                let head = kept
-                    .receipt()?
-                    .heads()
-                    .iter()
-                    .find(|head| head.chain == *chain)?;
-                Some((kept.number, *head))
-            })
-            .max_by_key(|(number, _)| *number)
+            .filter_map(|kept| Some((kept.number, *kept.receipt()?.head_in(chain)?)))
+            .filter(|(_, head)| head.number >= number)
+            .min_by_key(|(signed, _)| *signed)
             .map(|(_, head)| head)
     }
 
@@ -245,12 +251,12 @@ impl View for Set {
             .collect()
     }
 
-    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId> {
         self.permitted()
-            .filter(|kept| kept.chain == *signer && kept.number <= number)
+            .filter(|kept| kept.chain == *signer)
             .filter(|kept| {
                 kept.receipt()
-                    .is_some_and(|receipt| receipt.heads().iter().any(|head| head.chain == *chain))
+                    .is_some_and(|receipt| receipt.removals().contains(removal))
             })
             .map(|kept| kept.id)
             .collect()

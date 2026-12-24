@@ -19,7 +19,8 @@
 //! node, so its answer is compared with [`mod@plain`], which shares nothing.
 //! Then, the node that holds headers knows less than the others and never
 //! says otherwise. Last, the set grows by one entry at a time in an order of
-//! its own, and no entry that a removal cut is shown again.
+//! its own. No entry that a removal cut is shown again, and no settled answer
+//! changes but for a removal or a fork.
 //!
 //! `MYKO_HISTORIES` sets how many histories run, and `MYKO_HISTORY_THREADS`
 //! on how many threads.
@@ -41,7 +42,7 @@ use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
     EVERY_ROLE, Outcome, Who, World,
-    finality::given_back,
+    finality::grow,
     head_of, note,
     plain::{Plain, plain},
     reference, relaxed,
@@ -682,6 +683,21 @@ impl History {
                 heads.push(head);
             }
         }
+        // Some signers know every removal under the root, some know a few, and
+        // some name an entry that is no removal.
+        let share = dice.pick(&[0, 0, 50, 100, 100])?;
+        let mut known: Vec<EntryId> = self
+            .removals
+            .iter()
+            .filter(|(_, under)| *under == root)
+            .map(|(removal, _)| removal.header().id())
+            .collect();
+        known.retain(|_| dice.chance(share));
+        if dice.chance(5)
+            && let Ok(other) = dice.pick(&self.made)
+        {
+            known.push(other.entry.header().id());
+        }
         let time = dice.pick(&RECEIPT_TIMES)?;
         let named: Vec<(u64, EntryId)> = heads
             .iter()
@@ -694,13 +710,14 @@ impl History {
             heads,
             WallTime(time),
         )
-        .ok_or("a receipt names each chain once")?;
+        .ok_or("a receipt names each chain once")?
+        .naming(known.clone());
         self.sign(
             dice,
             by,
             root,
             &Content::Receipt(receipt),
-            format!("{step}: receipt at {time} by {by}, naming {named:?}"),
+            format!("{step}: receipt at {time} by {by}, naming {named:?}, knowing {known:?}"),
         )?;
         Ok(())
     }
@@ -742,6 +759,8 @@ struct Tally {
     forked_histories: u64,
     /// Histories whose set was grown one entry at a time.
     grown: u64,
+    /// How often a settled answer changed there, by what arrived.
+    changed: BTreeMap<&'static str, u64>,
     /// Histories where the node that holds headers lacks the content of
     /// changes alone.
     only_changes_withheld: u64,
@@ -764,7 +783,15 @@ impl Tally {
         *seen = seen.saturating_add(1);
     }
 
+    fn changed(&mut self, changed: &BTreeMap<&'static str, u64>) {
+        for (why, seen) in changed {
+            let total = self.changed.entry(why).or_default();
+            *total = total.saturating_add(*seen);
+        }
+    }
+
     fn add(&mut self, other: &Self) {
+        self.changed(&other.changed);
         self.histories = self.histories.saturating_add(other.histories);
         self.deliveries = self.deliveries.saturating_add(other.deliveries);
         self.restarts = self.restarts.saturating_add(other.restarts);
@@ -1231,7 +1258,9 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
         for made in &order {
             arrivals.push(durable(made)?);
         }
-        failures.extend(given_back(&arrivals, w.mesh.now()));
+        let grown = grow(&arrivals, w.mesh.now());
+        failures.extend(grown.wrong);
+        tally.changed(&grown.changed);
         tally.grown = tally.grown.saturating_add(1);
     }
     tally.histories = tally.histories.saturating_add(1);
@@ -1329,6 +1358,7 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
     for (ending, seen) in &tally.endings {
         println!("  {ending}: {seen}");
     }
+    println!("settled answers that changed: {:?}", tally.changed);
     if let Some(first) = failures.iter().min_by_key(|failure| failure.len()) {
         println!("{first}");
         return Err(format!("{} histories disagree", failures.len()).into());

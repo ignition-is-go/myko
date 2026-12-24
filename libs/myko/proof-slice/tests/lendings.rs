@@ -30,7 +30,7 @@ use myko_entry::{
 use myko_node::{Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who,
-    finality::given_back,
+    finality::grow,
     head_of,
     plain::{Plain, plain},
     relaxed,
@@ -91,6 +91,7 @@ struct Loan {
     made: Vec<(usize, Entry, String)>,
     lendings: Vec<EntryId>,
     acceptances: Vec<EntryId>,
+    removals: Vec<EntryId>,
 }
 
 impl Loan {
@@ -133,6 +134,7 @@ impl Loan {
             made: Vec::new(),
             lendings: Vec::new(),
             acceptances: Vec::new(),
+            removals: Vec::new(),
         })
     }
 
@@ -257,12 +259,13 @@ impl Loan {
         };
         let name = format!("removal of {target} naming {last:?}");
         let removal = Removal::new(Removed::Statement(target), last).ok_or("each chain once")?;
-        self.state(
+        let id = self.state(
             dice,
             by.ok_or("a voter")?,
             Statement::Removal(removal),
             &name,
         )?;
+        self.removals.push(id);
         Ok(())
     }
 
@@ -280,7 +283,10 @@ impl Loan {
             }
         }
         let time = dice.pick(&DATES).ok_or("a date")?;
-        let name = format!("receipt at {time} naming {heads:?}");
+        let share = dice.pick(&[0, 0, 50, 100]).ok_or("a share")?;
+        let mut known = self.removals.clone();
+        known.retain(|_| dice.chance(share));
+        let name = format!("receipt at {time} naming {heads:?}, knowing {known:?}");
         let receipt = Receipt::new(
             self.borrower,
             ListVersion::FIRST,
@@ -288,7 +294,8 @@ impl Loan {
             heads,
             WallTime(time),
         )
-        .ok_or("each chain once")?;
+        .ok_or("each chain once")?
+        .naming(known);
         self.sign(dice, by, &Content::Receipt(receipt), &name)?;
         Ok(())
     }
@@ -402,6 +409,8 @@ struct Tally {
     /// Entries that a voter's receipt covers beside a missing content and
     /// that a full holder does not show.
     covered_and_withdrawn: u64,
+    /// How often a settled answer changed as a set grew, by what arrived.
+    changed: BTreeMap<&'static str, u64>,
 }
 
 fn count(endings: &mut BTreeMap<Plain, u64>, ending: Plain) {
@@ -502,11 +511,17 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
         }
         tally.entries = tally.entries.saturating_add(1);
     }
-    // The set grows one entry at a time. Nothing a removal cut comes back.
+    // The set grows one entry at a time. Nothing a removal cut comes back,
+    // and nothing settled changes but for a removal or a fork.
     let mut order = set;
     dice.shuffle(&mut order);
     order.sort_by_key(|entry| entry.header().founds().is_none());
-    wrong.extend(given_back(&order, loan.mesh.now()));
+    let grown = grow(&order, loan.mesh.now());
+    wrong.extend(grown.wrong);
+    for (why, seen) in grown.changed {
+        let total = tally.changed.entry(why).or_default();
+        *total = total.saturating_add(seen);
+    }
     tally.histories = tally.histories.saturating_add(1);
     if wrong.is_empty() {
         return Ok(());
@@ -567,6 +582,10 @@ fn every_node_judges_a_lending_as_the_rules_read() -> Outcome {
         total.covered_and_withdrawn = total
             .covered_and_withdrawn
             .saturating_add(tally.covered_and_withdrawn);
+        for (why, seen) in tally.changed {
+            let sum = total.changed.entry(why).or_default();
+            *sum = sum.saturating_add(seen);
+        }
         for (into, from) in [
             (&mut total.endings, tally.endings),
             (&mut total.beside_headers, tally.beside_headers),
@@ -580,13 +599,15 @@ fn every_node_judges_a_lending_as_the_rules_read() -> Outcome {
     }
     println!(
         "histories {}, entries {}, disagreements {}\n  held whole: {:?}\n  with headers: {:?}\n  \
-         covered beside a header, and withdrawn for a full holder: {}",
+         covered beside a header, and withdrawn for a full holder: {}\n  \
+         settled answers that changed: {:?}",
         total.histories,
         total.entries,
         failures.len(),
         total.endings,
         total.beside_headers,
-        total.covered_and_withdrawn
+        total.covered_and_withdrawn,
+        total.changed
     );
     if let Some(shortest) = failures.iter().min_by_key(|failure| failure.len()) {
         println!("{shortest}");

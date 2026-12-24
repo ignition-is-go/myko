@@ -1,15 +1,16 @@
 //! A removal is final: what the rules say of a set that grows.
 //!
 //! The other checks compare answers about one set. This one hands the
-//! standing function a set that grows by one entry, and fails when an entry
-//! that a removal had cut is shown again.
+//! standing function a set that grows by one entry. It fails when an entry
+//! that a removal had cut is shown again, and when a settled answer changes
+//! for no reason that the rules give.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Content, Delivery, Durable, EntryId, Opened, Place, Removal, Removed, Statement, WallTime,
+    ActsBy, ChainId, Content, Delivery, Durable, EntryId, Opened, Place, Statement, WallTime,
 };
-use myko_node::{Lapse, Verdict, standing};
+use myko_node::{Lapse, Standing, Verdict, standing};
 
 type Set<'a> = BTreeMap<EntryId, &'a Durable>;
 
@@ -30,17 +31,14 @@ fn statement(set: &Set<'_>, id: &EntryId) -> Option<Statement> {
     }
 }
 
-/// Whether a receipt may still show that `cut` was finished before `removal`:
-/// the removal withdraws a lending, and names no entry of the chain of
-/// `cut`.
+/// Whether a receipt may still show that `cut` was finished before `removal`,
+/// which names no entry of the chain of `cut` then.
 fn may_be_finished(set: &Set<'_>, removal: &EntryId, cut: &EntryId) -> bool {
     let (Some(Statement::Removal(removal)), Some(cut)) = (statement(set, removal), set.get(cut))
     else {
         return false;
     };
-    let names = |removal: &Removal| removal.last_in(&cut.header().chain()).is_some();
-    let Removed::Statement(removed) = removal.removes;
-    matches!(statement(set, &removed), Some(Statement::Lending(_))) && !names(&removal)
+    removal.last_in(&cut.header().chain()).is_none()
 }
 
 /// Whether a receipt names `entry`, or an entry that links back to it. The
@@ -63,20 +61,126 @@ fn a_receipt_waited_for(set: &Set<'_>, entry: &EntryId) -> bool {
     })
 }
 
-/// The entries that a removal cut at some point of `arrivals` and that are
-/// shown at a later one, with what they were told each time.
+/// The chains whose fork can hold `entry` back: its own, that of the
+/// statement it is written under, and those of the acceptances of that one.
+fn rests_on_chains(set: &Set<'_>, entry: &EntryId) -> BTreeSet<ChainId> {
+    let Some(kept) = set.get(entry) else {
+        return BTreeSet::new();
+    };
+    let mut chains = BTreeSet::from([kept.header().chain()]);
+    let Some(Content::Change(change)) = content(kept) else {
+        return chains;
+    };
+    let (ActsBy::Statement(under) | ActsBy::Grant { grant: under, .. }) = change.by else {
+        return chains;
+    };
+    chains.extend(set.get(&under).map(|stated| stated.header().chain()));
+    chains.extend(set.iter().filter_map(|(id, kept)| {
+        matches!(statement(set, id), Some(Statement::LendingAccepted(accepted))
+            if accepted.lending == under)
+        .then(|| kept.header().chain())
+    }));
+    chains
+}
+
+/// Whether two kept entries of `chain` share a number.
+fn is_forked(set: &Set<'_>, chain: &ChainId) -> bool {
+    let mut numbers = BTreeSet::new();
+    set.values()
+        .filter(|kept| kept.header().chain() == *chain)
+        .any(|kept| !numbers.insert(kept.number()))
+}
+
+/// What a set that grew showed.
+#[derive(Debug, Default)]
+pub struct Grown {
+    /// What broke the rules of this module.
+    pub wrong: Vec<String>,
+    /// How often a settled answer changed, by what arrived.
+    pub changed: BTreeMap<&'static str, u64>,
+}
+
+/// Why a settled entry that the last arrival took back may be taken back.
+/// `None` when the rules give no reason.
+fn reason(
+    set: &Set<'_>,
+    arrival: &Durable,
+    forks: bool,
+    entry: &EntryId,
+    now: &Standing,
+) -> Option<&'static str> {
+    let id = arrival.header().id();
+    if matches!(&now.verdict, Verdict::NotInForce(Lapse::Removed { removal, .. }) if *removal == id)
+    {
+        return Some("a removal");
+    }
+    if !forks {
+        return None;
+    }
+    let chain = arrival.header().chain();
+    let chains = rests_on_chains(set, entry);
+    if chains.contains(&chain) {
+        Some("a fork of a chain it rests on")
+    } else if chains.iter().any(|chain| is_forked(set, chain)) {
+        // The entry is past a fork, and stood by the word of this signer.
+        Some("a fork of the chain of a voter whose word held it")
+    } else {
+        None
+    }
+}
+
+/// Why a settled entry that is still shown may be less sure after an arrival.
+fn doubt(arrival: &Durable) -> Option<&'static str> {
+    match (arrival.delivery(), content(arrival)) {
+        (Delivery::Withheld(_), _) => Some("still shown, beside a header"),
+        (_, None) => Some("still shown, beside content this build does not read"),
+        (_, Some(Content::Statement(statement))) if matches!(*statement, Statement::Removal(_)) => {
+            Some("still shown, beside a removal that lacks an entry")
+        }
+        _ => None,
+    }
+}
+
+/// The arrivals in the order a node takes them. A node keeps no entry of a
+/// chain before the first entry of that chain, since it has no key to check it
+/// with. Its sender hands it over again, here right after that first entry.
+/// Without this a removal would seem to be held, and to say nothing, until an
+/// entry that is no removal opened its chain.
+fn as_a_node_takes_them(arrivals: &[Durable]) -> Vec<&Durable> {
+    let mut taken = Vec::new();
+    let mut opened = BTreeSet::new();
+    let mut early: BTreeMap<ChainId, Vec<&Durable>> = BTreeMap::new();
+    for arrival in arrivals {
+        let chain = arrival.header().chain();
+        let opens = arrival.header().opening().is_some();
+        if !opens && !opened.contains(&chain) {
+            early.entry(chain).or_default().push(arrival);
+            continue;
+        }
+        taken.push(arrival);
+        if opens && opened.insert(chain) {
+            taken.extend(early.remove(&chain).into_iter().flatten());
+        }
+    }
+    taken
+}
+
+/// Grows a set by `arrivals`, in order, and reads each answer at each step.
+/// One that arrives as a header may arrive again with its content.
 ///
-/// `arrivals` are the entries a node takes, in order. One that arrives as a
-/// header may arrive again with its content. Lent work that a removal cut may
-/// be shown again when a receipt says that it was finished: the receipt
-/// arrives, or an entry it waited for. A second entry with one number that no
-/// receipt waited for shows nothing again.
+/// An entry that a removal cut is shown again only when a receipt says that
+/// it was finished: the receipt arrives, or an entry it waited for. A second
+/// entry with one number that no receipt waited for shows nothing again.
+///
+/// A settled entry is taken back only when a removal arrives, or a second
+/// entry with one number in a chain that it rests on.
 #[must_use]
-pub fn given_back(arrivals: &[Durable], now: WallTime) -> Vec<String> {
+pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
     let mut set = Set::new();
     let mut cut: BTreeMap<EntryId, EntryId> = BTreeMap::new();
-    let mut found = Vec::new();
-    for arrival in arrivals {
+    let mut settled: BTreeSet<EntryId> = BTreeSet::new();
+    let mut grown = Grown::default();
+    for arrival in as_a_node_takes_them(arrivals) {
         let id = arrival.header().id();
         let forks = set.values().any(|kept| {
             kept.header().id() != id
@@ -94,12 +198,31 @@ pub fn given_back(arrivals: &[Durable], now: WallTime) -> Vec<String> {
                         && (!may_be_finished(&set, &removal, &entry)
                             || forks && !a_receipt_waited_for(&set, &id))
                     {
-                        found.push(format!("{id} brings back {entry}, which {removal} cut"));
+                        grown
+                            .wrong
+                            .push(format!("{id} brings back {entry}, which {removal} cut"));
                     }
                 }
                 _ => {}
             }
+            if stands.is_settled() {
+                settled.insert(entry);
+            } else if settled.remove(&entry) {
+                let why = if stands.verdict == Verdict::Accepted {
+                    doubt(arrival)
+                } else {
+                    reason(&set, arrival, forks, &entry, &stands)
+                };
+                if let Some(why) = why {
+                    let seen = grown.changed.entry(why).or_default();
+                    *seen = seen.saturating_add(1);
+                } else {
+                    grown
+                        .wrong
+                        .push(format!("{id} takes back {entry}: {stands:?}"));
+                }
+            }
         }
     }
-    found
+    grown
 }

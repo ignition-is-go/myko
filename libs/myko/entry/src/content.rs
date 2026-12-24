@@ -20,7 +20,7 @@ use crate::{
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
 const CHANGE: &str = "myko/change/2";
-const RECEIPT: &str = "myko/receipt/1";
+const RECEIPT: &str = "myko/receipt/2";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
@@ -569,12 +569,18 @@ impl Change {
 /// It is an entry in the signer's own chain under that root, so it travels
 /// beside the entries it covers, and two receipts that disagree are a fork of
 /// the signer's chain.
+///
+/// It also names the removals its signer holds. A signer names each of them
+/// once in its chain, in the next receipt it signs, so what it knew at a
+/// receipt is what that receipt and those before it name. An id it cannot
+/// read may be named as well, since it may be a removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub owner: PrincipalId,
     pub list: ListVersion,
     pub signer: NodeId,
     heads: Vec<ChainHead>,
+    removals: Vec<EntryId>,
     pub time: WallTime,
 }
 
@@ -595,13 +601,40 @@ impl Receipt {
             list,
             signer,
             heads,
+            removals: Vec::new(),
             time,
         })
+    }
+
+    /// This receipt, naming `removals` as those its signer holds and had not
+    /// named before.
+    #[must_use]
+    pub fn naming(mut self, mut removals: Vec<EntryId>) -> Self {
+        removals.sort();
+        removals.dedup();
+        self.removals = removals;
+        self
     }
 
     #[must_use]
     pub fn heads(&self) -> &[ChainHead] {
         &self.heads
+    }
+
+    /// The head this receipt names for `chain`.
+    #[must_use]
+    pub fn head_in(&self, chain: &ChainId) -> Option<&ChainHead> {
+        let at = self
+            .heads
+            .binary_search_by(|head| head.chain.cmp(chain))
+            .ok()?;
+        self.heads.get(at)
+    }
+
+    /// The removals this receipt names, in the order of their ids.
+    #[must_use]
+    pub fn removals(&self) -> &[EntryId] {
+        &self.removals
     }
 
     fn write(&self, writer: &mut Writer) {
@@ -614,6 +647,9 @@ impl Receipt {
                 .text(&head.chain.to_string())
                 .u64(head.number.get())
                 .text(&head.entry.to_string());
+        });
+        writer.list(&self.removals, |writer, removal| {
+            writer.text(&removal.to_string());
         });
         writer.u64(self.time.0);
     }
@@ -631,11 +667,16 @@ impl Receipt {
             })
         })?;
         strictly_ascending(&heads, |head| head.chain, "heads are ordered by chain")?;
+        let removals = reader.list("the removals", |reader| {
+            EntryId::parse(reader.text("a removal")?)
+        })?;
+        strictly_ascending(&removals, |removal| *removal, "removals are ordered by id")?;
         Ok(Self {
             owner,
             list,
             signer,
             heads,
+            removals,
             time: WallTime(reader.u64("the time")?),
         })
     }

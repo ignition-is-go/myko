@@ -1075,6 +1075,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Signs a receipt for every chain head this node holds under `root`. A
     /// chain whose key nothing permitted names is left out.
     ///
+    /// The receipt also names each removal under `root` that this node holds
+    /// and that no earlier receipt in its chain names, so that what it covers
+    /// from now on is not taken for work that was finished before.
+    ///
     /// # Errors
     ///
     /// Returns an error if this node is not a receipt signer for the root's
@@ -1091,7 +1095,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
                 // NOTE(ts): a signer names one entry at one number, so for a
                 // forked chain it repeats what it named before the fork.
-                HeadReading::Forked(_) => self.engine.counted_head(&own, &chain),
+                HeadReading::Forked(_) => self.engine.furthest_head(&own, &chain),
                 HeadReading::Unknown => None,
             })
             .collect();
@@ -1102,7 +1106,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             heads,
             self.env.clock.now(),
         )
-        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?;
+        .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
+        .naming(self.engine.removals_to_name(&root, &own));
         self.append(&Target::Under(root), &Content::Receipt(receipt))
     }
 
@@ -1244,7 +1249,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 number,
             });
         }
-        // NOTE(ts): the latest head each receipt signer of the root's owner
+        // NOTE(ts): the furthest head each receipt signer of the root's owner
         // named, below the fork of the signer's own chain.
         let known = self.engine.owner(&root).ok().and_then(|owner| {
             owner
@@ -1253,7 +1258,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .iter()
                 .filter_map(|member| {
                     self.engine
-                        .counted_head(&ChainId::of(&member.key, &root), chain)
+                        .furthest_head(&ChainId::of(&member.key, &root), chain)
                 })
                 .max_by_key(|head| head.number)
         });
