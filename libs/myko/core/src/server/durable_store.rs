@@ -27,8 +27,8 @@ pub trait DurableStore: Send + Sync + 'static {
     fn load(&self, load: &mut LogLoad) -> Result<(), String>;
 
     /// Makes every write the persister accepted durable, and takes no more.
-    /// The server calls it once it stops serving. The store bounds its own
-    /// wait. The default does nothing, for a store whose writes are durable
+    /// The server calls it once it stops serving. The store decides when a
+    /// disk that takes nothing in is given up. The default does nothing, for a store whose writes are durable
     /// when `persist` returns.
     ///
     /// # Errors

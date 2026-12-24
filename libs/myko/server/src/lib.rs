@@ -1140,7 +1140,9 @@ impl MykoServer {
     /// [`with_store`](MykoServerBuilder::with_store) also stops on SIGTERM or
     /// SIGINT (Ctrl-C elsewhere than on Unix): it closes the store, so every
     /// write a client was answered Ok for is durable, and returns. The caller
-    /// then lets the process end. The store is closed as well when serving
+    /// then lets the process end. A second signal changes nothing: it is
+    /// logged, and the close goes on until all is stored or the store gives
+    /// up. The store is closed as well when serving
     /// ends on an error or the caller drops this future. Commands that arrive
     /// after the close began are answered with an error. Events a client sent
     /// into a buffered type's ingest window are never answered, and those
@@ -1149,7 +1151,9 @@ impl MykoServer {
     /// # Errors
     ///
     /// Returns an error when the server cannot initialize or accept
-    /// connections, or when its store did not close cleanly.
+    /// connections, or when its store did not close cleanly. A caller that
+    /// returns it from `main` makes the process exit non-zero, so whoever
+    /// runs it learns that writes were lost.
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use tokio::net::TcpListener;
 
@@ -1401,8 +1405,27 @@ impl MykoServer {
                 } => {
                     tracing::info!("asked to stop; closing the store");
                     // Off this thread, so connections still get their answers.
-                    tokio::task::spawn_blocking(move || store.close()).await??;
-                    return Ok(());
+                    let mut closing = tokio::task::spawn_blocking(move || store.close());
+                    loop {
+                        tokio::select! {
+                            closed = &mut closing => {
+                                closed??;
+                                return Ok(());
+                            }
+                            // NOTE(ts): a supervisor and a terminal can each
+                            // send one, so a second signal must not drop
+                            // writes that a working disk is taking in.
+                            () = async {
+                                match &mut signal {
+                                    Some(signal) => signal.asked().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => tracing::warn!(
+                                "asked again to stop; the store is still closing and goes on. \
+                                 Kill the process to end it now and lose what is not stored"
+                            ),
+                        }
+                    }
                 }
                 accepted = listener.accept() => Some(accepted),
                 _ = cache_sweep.tick() => {
