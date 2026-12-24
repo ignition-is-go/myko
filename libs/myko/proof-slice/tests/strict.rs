@@ -891,6 +891,7 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
                 };
                 asked.extend(asks(&step.send));
                 there_and_back += 1;
+                assert!(there_and_back <= trips, "it asks without end: {asked:?}");
                 let answer = counted.nodes[other].answer(ids[by], message)?;
                 let (_, answer) = answer.send.into_iter().next().ok_or("no answer")?;
                 step = counted.nodes[by].answer(ids[other], answer)?;
@@ -906,6 +907,31 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
         };
         assert_eq!(asked, all);
     }
+    Ok(())
+}
+
+/// A voter that asks to finish what others left, when nothing was left,
+/// learns the newest version. Its try is over then and waits for nobody.
+#[test]
+fn a_try_with_nothing_to_finish_is_over() -> Outcome {
+    let mut counted = Counted::new(3)?;
+    counted.decide(1)?;
+    let record = record(counted.root)?;
+    let ids = [0, 1].map(|at| counted.nodes[at].id());
+    let mut asks = counted.nodes[1].finish(record.clone())?;
+    let mut learned = None;
+    while learned.is_none() {
+        asks.send.retain(|(to, _)| *to == ids[0]);
+        let (_, message) = asks.send.pop().ok_or("it asks nobody")?;
+        let answer = counted.nodes[0].answer(ids[1], message)?;
+        let (_, answer) = answer.send.into_iter().next().ok_or("no answer")?;
+        asks = counted.nodes[1].answer(ids[0], answer)?;
+        learned = asks.outcome.take();
+    }
+    let newest = counted.nodes[0].newest(&record).map(Box::new);
+    assert!(newest.is_some());
+    assert_eq!(learned, Some(Learned::NotNext(newest)));
+    assert_eq!(counted.nodes[1].waiting(), []);
     Ok(())
 }
 
