@@ -392,6 +392,76 @@ fn a_chain_that_nobody_named_leaves_every_answer_as_sure_as_it_was() -> Outcome 
     Ok(())
 }
 
+/// A node of the owner may give headers of a chain whose signer this node was
+/// shown no name for. A later header there that nobody explained can hide a
+/// change to what is copied.
+#[test]
+fn a_chain_given_by_the_owner_counts_though_its_signer_is_not_named() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let guest = guest(&mut w, b, "guest", &["a"])?;
+    let writer = w.mesh.start("writer")?;
+    w.join(writer)?;
+    let grant = w.mesh.grant(b, w.project, writer, "c")?;
+    walk_servers(&mut w, a, b)?;
+    want(&mut w, guest, &[one("a")])?;
+    walk(&mut w, a, guest)?;
+    let write = |w: &mut World, value: &[u8]| -> Outcome<Entry> {
+        let draft = relaxed("c", "title", value)?;
+        let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+        assert_eq!(w.mesh.deliver(a, &entry)?, Verdict::Accepted);
+        Ok(entry)
+    };
+    let first = write(&mut w, b"one")?;
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(guest)?;
+    let mut walking = node.walk(w.project, source);
+    node.ask(&mut walking, ROOM).ok_or("no ask")?;
+    let given = Reply::Entries {
+        entries: vec![Delivery::Withheld(first.header().clone()).encode()],
+        whole: vec![one("a"), Part::Evidence],
+        upto: vec![head_of(&first)?],
+        moved: Vec::new(),
+        heads: Vec::new(),
+        more: false,
+    };
+    node.take_reply(&mut walking, &given.encode())?;
+    assert_eq!(whole(&w, guest, &grant)?, Some(false));
+    assert_eq!(gaps(&w, guest, &one("a"))?, []);
+    let second = write(&mut w, b"two")?;
+    w.mesh.deliver_header(guest, &second)?;
+    assert_eq!(whole(&w, guest, &second)?, Some(false));
+    assert!(!gaps(&w, guest, &one("a"))?.is_empty());
+    walk(&mut w, a, guest)?;
+    assert_eq!(gaps(&w, guest, &one("a"))?, []);
+    Ok(())
+}
+
+/// A source spoke of the branch it held. A header on another one has a number
+/// that was explained, and can hide a change all the same.
+#[test]
+fn a_header_on_another_branch_is_not_explained_by_its_number() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    want(&mut w, b, &[one("a")])?;
+    let opens = w.mesh.write(c, w.project, "a", "title", b"one")?;
+    let start = w.mesh.snapshot(c)?;
+    let held = w.mesh.write(c, w.project, "z", "title", b"one")?;
+    for entry in [&opens, &held] {
+        w.mesh.deliver(a, entry)?;
+    }
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &held)?, Some(false));
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
+    w.mesh.roll_back(c, start)?;
+    let twin = w.mesh.write(c, w.project, "a", "title", b"two")?;
+    w.mesh.deliver_header(b, &twin)?;
+    assert!(!gaps(&w, b, &one("a"))?.is_empty());
+    w.mesh.deliver(a, &twin)?;
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &twin)?, Some(true));
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
+    Ok(())
+}
+
 /// What the owner's node never gave cannot be made sure by a source that is
 /// not one, whatever it says.
 #[test]
@@ -522,6 +592,41 @@ fn a_number_is_noted_only_with_the_entry_it_names() -> Outcome {
     walk(&mut w, a, b)?;
     assert_eq!(whole(&w, b, &hidden)?, Some(true));
     assert!(gaps(&w, b, &Part::All)?.is_empty());
+    Ok(())
+}
+
+/// The evidence says whose changes stand. A source that has a part whole and
+/// not the evidence makes no answer over the part complete.
+#[test]
+fn a_part_is_complete_only_with_the_evidence() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    want(&mut w, b, &[one("a")])?;
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walking = node.walk(w.project, source);
+    node.ask(&mut walking, ROOM).ok_or("no ask")?;
+    let only = Reply::Entries {
+        entries: Vec::new(),
+        whole: vec![one("a")],
+        upto: Vec::new(),
+        moved: Vec::new(),
+        heads: Vec::new(),
+        more: false,
+    };
+    node.take_reply(&mut walking, &only.encode())?;
+    while let Some(ask) = node.ask(&mut walking, ROOM) {
+        assert!(matches!(Ask::decode(&ask)?, Ask::Named { .. }));
+        let rest = Reply::Named {
+            entries: Vec::new(),
+            of: vec![one("a")],
+            outside: Vec::new(),
+            done: 1,
+        };
+        node.take_reply(&mut walking, &rest.encode())?;
+    }
+    assert!(!gaps(&w, b, &one("a"))?.is_empty());
+    walk(&mut w, a, b)?;
+    assert_eq!(gaps(&w, b, &one("a"))?, []);
     Ok(())
 }
 
@@ -937,6 +1042,45 @@ fn an_entity_that_moves_in_brings_its_history_and_one_that_moves_out_takes_it() 
     Ok(())
 }
 
+/// A node learns what moved in before it has the history of it. Wherever the
+/// walk stops in between, the node says that its answer is not complete.
+#[test]
+fn a_walk_that_stops_while_entities_move_in_is_not_complete() -> Outcome {
+    let (mut w, [a, _, phone]) = World::trio()?;
+    let part = Part::Under(at("x"));
+    w.mesh.write(a, w.project, "x", "title", b"start")?;
+    for id in ["m", "n"] {
+        for value in [b"one", b"two"] {
+            w.mesh.write(a, w.project, id, "title", value)?;
+        }
+    }
+    want(&mut w, phone, std::slice::from_ref(&part))?;
+    walk(&mut w, a, phone)?;
+    for id in ["m", "n"] {
+        w.mesh.write_seen(a, w.project, &put(id, "x")?)?;
+    }
+    let all = w.mesh.node(a)?.list(w.project, &part).value;
+    assert_eq!(all.len(), 3);
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(phone)?.walk(w.project, source);
+    let mut short = 0_u32;
+    while w.mesh.step(&mut walk, a, phone, 1, |_| ())?.is_some() {
+        let shown = w.mesh.node(phone)?.list(w.project, &part);
+        let mut is_same = shown.value == all;
+        for id in ["m", "n"] {
+            is_same &= w.mesh.shown(phone, w.project, id, "title")?
+                == w.mesh.shown(a, w.project, id, "title")?;
+        }
+        if !is_same {
+            short = short.saturating_add(1);
+            assert!(!shown.is_complete(), "it shows {:?}", shown.value);
+        }
+    }
+    assert!(short > 2);
+    assert!(w.mesh.node(phone)?.list(w.project, &part).is_complete());
+    Ok(())
+}
+
 #[test]
 fn an_entity_moved_here_is_shown_as_not_yet_complete() -> Outcome {
     let (mut w, [a, _, phone]) = World::trio()?;
@@ -956,8 +1100,8 @@ fn an_entity_moved_here_is_shown_as_not_yet_complete() -> Outcome {
     Ok(())
 }
 
-/// Receipts of most voters keep one branch of a fork standing, and no number explains what
-/// stands past a fork. A node that was handed such an entry shows its entity
+/// Receipts of most voters keep one branch of a fork standing, and no number
+/// explains what stands past a fork. A node that was handed such an entry shows its entity
 /// where a later change took it away, until a source says so.
 #[test]
 fn an_entity_shown_by_an_entry_past_a_fork_is_settled_by_a_walk() -> Outcome {
