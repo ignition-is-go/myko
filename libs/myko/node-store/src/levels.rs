@@ -175,12 +175,11 @@ pub fn settle<J: Journal, S: Signer>(
             LevelReading::Held { .. } | LevelReading::NotLinked { .. } => {}
         }
     }
-    for (package, level, until) in moves::to_leave(node, root, packages, &held)? {
+    for (package, until) in moves::to_leave(node, root, packages, &held)? {
         tracing::warn!(
             package,
-            from = level,
             to = until,
-            "raising the level of a package whose types moved to another; this cannot be undone"
+            "raising the level of a package whose types another one has now; this cannot be undone"
         );
         raises.insert(Arc::from(package), until);
     }

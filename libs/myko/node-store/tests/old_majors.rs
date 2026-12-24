@@ -42,9 +42,9 @@ fn number(name: &str, default: u64) -> u64 {
 #[test]
 fn a_missing_reader_fails_the_check_and_is_named() {
     for build in BUILDS {
-        for package in ["notes", "unread", "tags"] {
+        for package in ["notes", "unread", "tags", "early", "first"] {
             let folder = build.folder().join(package);
-            if !folder.exists() {
+            if !folder.join("stored-types.txt").exists() {
                 continue;
             }
             let checked = Running::start(build).ask(&json!({
@@ -77,6 +77,7 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         ("Draft", &json!({ "id": "a", "body": "b" })),
         ("Tag", &json!({ "id": "a", "label": "l" })),
         ("Loose", &json!({ "id": "a", "size": 3 })),
+        ("Mark", &json!({ "id": "a", "at": 9 })),
     ] {
         one.set(ty, row).unwrap();
     }
@@ -92,6 +93,7 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
             "Dropped": { "a": { "id": "a", "text": "x" } },
             "Draft": { "a": { "id": "a", "body": "b", "pinned": null } },
             "Tag": { "a": { "id": "a", "label": "l" } },
+            "Mark": { "a": { "id": "a", "at": 9 } },
         })
     );
     assert_eq!(found["held"], json!({ "fixture-unread/Loose@1": 1 }));
@@ -101,13 +103,17 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         .set("Loose", &json!({ "id": "a", "size": "4" }))
         .unwrap_err();
     assert!(why.contains("Loose changed from major 1 to 2"), "{why}");
+    two.set("Early", &json!({ "id": "a", "count": 5 })).unwrap();
     two.close();
 
     // An older build holds what a newer one raised, and loses nothing of it.
     let found = one.open(&folder);
     assert_eq!(
         found["rows"],
-        json!({ "Loose": { "a": { "id": "a", "size": 3 } } })
+        json!({
+            "Loose": { "a": { "id": "a", "size": 3 } },
+            "Mark": { "a": { "id": "a", "at": 9 } },
+        })
     );
     assert_eq!(found["held"].as_object().unwrap().len(), 5, "{found}");
     let why = one.set("Plain", &plain).unwrap_err();
@@ -120,6 +126,8 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         "Page": { "a": { "id": "a", "body": "b", "pinned": false } },
         "Tag": { "a": { "id": "a", "label": "l", "weight": 0 } },
         "Loose": { "a": { "id": "a", "size": "3" } },
+        "Early": { "a": { "id": "a", "count": 5 } },
+        "Mark": { "a": { "id": "a", "at": "9" } },
     });
     // A release that changed nothing and the one before it take turns.
     for build in [Build::Three, Build::Four, Build::Three] {
@@ -134,7 +142,60 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
         assert_eq!(found["health"], "None");
         running.close();
     }
+    // The crate that `Mark` left is not linked any more, and a build that
+    // knows it there says so all the same.
+    let found = one.open(&folder);
+    let health = found["health"].as_str().unwrap();
+    assert!(
+        health.contains("rows of fixture-first are at major 2"),
+        "{health}"
+    );
+    one.close();
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn an_old_export_goes_through_the_same_readers() {
+    let entity = |ty: &str, data: Value| json!({ "entityType": ty, "data": data });
+    let export = |written_at: Value| {
+        json!({ "do": "read", "export": {
+            "version": 1, "rootType": "Plain", "rootId": "a", "exportedAt": "",
+            "writtenAt": written_at,
+            "entities": [
+                entity("Ranked", json!({ "id": "a", "rank": 7, "note": "n" })),
+                entity("Draft", json!({ "id": "a", "body": "b" })),
+                entity("Tag", json!({ "id": "a", "label": "l" })),
+                entity("Loose", json!({ "id": "a", "size": 3 })),
+                entity("Elsewhere", json!({ "id": "a" })),
+            ],
+        }})
+    };
+    let now = json!([
+        entity(
+            "Ranked",
+            json!({ "id": "a", "rank": { "value": 7, "unit": "Steps" } })
+        ),
+        entity("Page", json!({ "id": "a", "body": "b" })),
+        entity("Tag", json!({ "id": "a", "label": "l" })),
+        entity("Loose", json!({ "id": "a", "size": "3" })),
+        entity("Elsewhere", json!({ "id": "a" })),
+    ]);
+    let notes = json!({ "package": "fixture-notes", "major": 1 });
+    let said = json!({
+        "Ranked": notes, "Draft": notes, "Tag": notes,
+        "Loose": { "package": "fixture-unread", "major": 1 },
+    });
+    let mut three = Running::start(Build::Three);
+    assert_eq!(three.ask(&export(said)), Ok(now.clone()));
+    // One that does not say is of the first shapes that were recorded.
+    assert_eq!(three.ask(&export(json!({}))), Ok(now));
+    let newer = json!({ "Ranked": { "package": "fixture-notes", "major": 4 } });
+    let why = three.ask(&export(newer)).unwrap_err();
+    assert!(why.contains("reads up to 3"), "{why}");
+    let why = Running::start(Build::Two)
+        .ask(&export(json!({})))
+        .unwrap_err();
+    assert!(why.contains("of Loose@1"), "{why}");
 }
 
 /// Splitmix64.
@@ -177,8 +238,10 @@ fn home(build: Build, ty: &str) -> Option<(&'static str, u32)> {
     };
     match ty {
         "Loose" => Some(("fixture-unread", notes.min(2))),
+        "Early" => Some(("fixture-early", u32::from(notes == 3))).filter(|_| notes > 1),
         "Page" => (notes == 3).then_some(("fixture-notes", 3)),
-        "Tag" if notes == 3 => Some(("fixture-tags", 1)),
+        "Mark" if notes < 3 => Some(("fixture-first", 1)),
+        "Tag" | "Mark" if notes == 3 => Some(("fixture-tags", 1)),
         "Draft" | "Dropped" if notes == 3 => None,
         _ => Some(("fixture-notes", notes)),
     }
@@ -188,7 +251,7 @@ impl Model {
     /// The packages `build` holds.
     fn held(&self, build: Build) -> BTreeSet<&'static str> {
         let mut held = BTreeSet::new();
-        for ty in NOTES.into_iter().chain(["Page", "Loose"]) {
+        for ty in NOTES.into_iter().chain(["Page", "Loose", "Early", "Mark"]) {
             if let Some((package, major)) = home(build, ty)
                 && (self.levels.get(package).is_some_and(|level| *level > major)
                     || (build, package) == (Build::Two, "fixture-unread"))
@@ -202,7 +265,7 @@ impl Model {
     /// What an open by `build` makes of the store.
     fn open(&mut self, build: Build) {
         let held = self.held(build);
-        for ty in NOTES.into_iter().chain(["Page", "Loose"]) {
+        for ty in NOTES.into_iter().chain(["Page", "Loose", "Early", "Mark"]) {
             let Some((package, major)) = home(build, ty).filter(|(home, _)| !held.contains(home))
             else {
                 continue;
@@ -210,6 +273,7 @@ impl Model {
             self.levels.insert(package, major);
         }
         if build >= Build::Three {
+            self.levels.insert("fixture-first", 2);
             self.rows = std::mem::take(&mut self.rows)
                 .into_iter()
                 .map(|((ty, id), mut said)| {
@@ -238,6 +302,9 @@ impl Model {
     fn stored(&self, ty: &str) -> &'static str {
         match ty {
             "Loose" => "fixture-unread",
+            "Early" => "fixture-early",
+            "Mark" if !self.levels.contains_key("fixture-tags") => "fixture-first",
+            "Mark" => "fixture-tags",
             "Tag" if self.levels.contains_key("fixture-tags") => "fixture-tags",
             _ => "fixture-notes",
         }
@@ -302,6 +369,9 @@ fn row(build: Build, ty: &str, id: &str, said: &Said) -> Value {
         ("Tag", _) => {
             json!({ "id": id, "label": number.to_string(), "weight": more.unwrap_or_default() })
         }
+        ("Mark", Build::One | Build::Two) => json!({ "id": id, "at": number }),
+        ("Mark", _) => json!({ "id": id, "at": number.to_string() }),
+        ("Early", _) => json!({ "id": id, "count": number }),
         ("Loose", Build::One) => json!({ "id": id, "size": number }),
         ("Loose", _) => json!({ "id": id, "size": number.to_string() }),
         _ => panic!("{ty} in {build:?}"),
@@ -351,9 +421,9 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
         }
         for _ in 0..dice.below(8) {
             let types = [
-                "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose",
+                "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
             ];
-            let ty = types[usize::try_from(dice.below(7)).unwrap()];
+            let ty = types[usize::try_from(dice.below(9)).unwrap()];
             let Some((package, _)) = home(build, ty) else {
                 continue;
             };

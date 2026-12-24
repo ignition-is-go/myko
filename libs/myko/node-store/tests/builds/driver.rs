@@ -7,11 +7,18 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "early")]
+use fixture_early as _;
+#[cfg(not(feature = "split"))]
+use fixture_first as _;
 use fixture_notes as _;
 #[cfg(feature = "split")]
 use fixture_tags as _;
 use fixture_unread as _;
-use myko::{common::to_value::ToValue as _, event::MEvent, server::DurableStore, stored};
+use myko::{
+    common::to_value::ToValue as _, event::MEvent, report::EntityTreeExport, server::DurableStore,
+    stored,
+};
 use myko_node_store::NodeStore;
 use myko_server::MykoServer;
 use serde_json::{Value, json};
@@ -28,7 +35,7 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
     let registry = &server.ctx().registry;
     let mut rows: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
     for ty in [
-        "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose",
+        "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
     ] {
         for (id, item) in registry.get(ty).into_iter().flat_map(|all| all.snapshot()) {
             rows.entry(ty.to_owned())
@@ -83,6 +90,11 @@ fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
             store.close().map(|()| Value::Null)
         }
         "check" => stored::check_crate(text("package"), text("folder")).map(|()| Value::Null),
+        "read" => {
+            let export: EntityTreeExport = serde_json::from_value(command["export"].clone())
+                .map_err(|error| error.to_string())?;
+            export.read().map(|entities| json!(entities))
+        }
         "problems" => Ok(json!(stored::problems())),
         other => Err(format!("no such command: {other}")),
     }

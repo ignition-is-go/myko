@@ -8,7 +8,9 @@
 //! | `Dropped` | | same | gone | gone |
 //! | `Draft` | | changed | changed, and named `Page` | same |
 //! | `Tag` | | same | of `fixture-tags`, and changed | same |
+//! | `Mark` | of `fixture-first` | same | of `fixture-tags`, and changed | same |
 //! | `Loose` | | changed without a reader | with the reader | same |
+//! | `Early` | not linked | in a crate at 0 without a file | with one | same |
 //!
 //! Each is a workspace of its own, because a workspace holds one version of a
 //! package. They share one target folder, where cargo tells a crate of one

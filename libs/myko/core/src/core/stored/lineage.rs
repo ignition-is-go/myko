@@ -6,6 +6,8 @@ use std::{
     sync::OnceLock,
 };
 
+use serde_json::{Map, Value};
+
 use super::{
     Reads, StoredItem, StoredTypes, Was,
     check::Code,
@@ -267,6 +269,30 @@ impl Linked {
         }
     }
 
+    /// A whole row of `name`, a type of this crate, written at `major`.
+    fn read_row(&self, name: &str, major: u32, row: Row) -> Result<Row, String> {
+        let newest = self.major.unwrap_or_default();
+        if major > newest {
+            return Err(format!(
+                "the row of {name} is at major {major}, and this build reads up to {newest}"
+            ));
+        }
+        let read_field = |(field, value): (String, Value)| {
+            let mut value = value.to_string().into_bytes();
+            for at in major..newest {
+                match self.read(name, at, &field, &value) {
+                    Ok(Some(next)) => value = next,
+                    Ok(None) => return None,
+                    Err(Unread) => {
+                        return Some(Err(format!("nothing reads field {field} of {name}@{at}")));
+                    }
+                }
+            }
+            Some(json(&value).map(|value| (field, value)))
+        };
+        row.into_iter().filter_map(read_field).collect()
+    }
+
     /// Where rows of this crate's types can be under an earlier name.
     #[must_use]
     pub fn sources(&self, package: &str) -> Vec<Source> {
@@ -297,6 +323,16 @@ impl Linked {
             }));
         }
         found
+    }
+
+    /// The oldest major that rows under `source` are read from.
+    fn first_of(&self, source: &Source) -> u32 {
+        let there = source.was.and_then(|was| was.moved);
+        let first = there.map_or_else(
+            || self.file.history(&source.name).first().map(|one| one.major),
+            |from| from.reads.iter().map(|one| one.from).min(),
+        );
+        first.unwrap_or_default()
     }
 
     /// The value of one field of a row under `source`, written at `major` of
@@ -386,6 +422,68 @@ fn lacks(shape: &Recorded<'_>, field: &str) -> bool {
 fn apply(reads: Reads, field: &str, value: &[u8]) -> Option<Vec<u8>> {
     let read = (reads.read)(field, serde_json::from_slice(value).ok()?)?;
     serde_json::to_vec(&read).ok()
+}
+
+type Row = Map<String, Value>;
+
+fn json(value: &[u8]) -> Result<Value, String> {
+    serde_json::from_slice(value).map_err(|error| error.to_string())
+}
+
+/// Each earlier name of a linked type, with the crate that defines it now.
+pub fn sources() -> impl Iterator<Item = (&'static str, Source)> {
+    linked().iter().flat_map(|(package, linked)| {
+        linked
+            .sources(package)
+            .into_iter()
+            .map(move |source| (*package, source))
+    })
+}
+
+/// A row that was taken out of a store, as an export has it, through the same
+/// readers as the rows in one. Answers with the name of its type now.
+///
+/// `written` is the crate that defined the type and the major the row is at.
+/// An export from before crates recorded their shapes does not say. Its rows
+/// are read as the first shape that is recorded. A row of a type that no
+/// linked crate records is returned as it is.
+///
+/// # Errors
+///
+/// Says what nothing reads.
+pub fn read_row(
+    written: Option<(&str, u32)>,
+    name: &str,
+    row: Row,
+) -> Result<(String, Row), String> {
+    let moved = sources().find(|(_, source)| {
+        source.name == name && written.is_none_or(|(package, _)| package == source.package)
+    });
+    if let Some((package, source)) = moved
+        && let Some(linked) = linked().get(package)
+    {
+        let major = written.map_or_else(|| linked.first_of(&source), |(_, major)| major);
+        let mut read = Row::new();
+        for (field, value) in row {
+            if let Some(value) =
+                linked.bring(&source, major, &field, value.to_string().as_bytes())?
+            {
+                read.insert(field, json(&value)?);
+            }
+        }
+        return Ok((source.now.to_owned(), read));
+    }
+    let here = linked().iter().find(|(package, linked)| {
+        written.is_none_or(|(by, _)| by == **package) && !linked.file.history(name).is_empty()
+    });
+    let Some((_, linked)) = here else {
+        return Ok((name.to_owned(), row));
+    };
+    let major = written.map_or_else(
+        || linked.file.history(name).first().map_or(0, |one| one.major),
+        |(_, major)| major,
+    );
+    Ok((name.to_owned(), linked.read_row(name, major, row)?))
 }
 
 /// Every linked crate that states its stored types.

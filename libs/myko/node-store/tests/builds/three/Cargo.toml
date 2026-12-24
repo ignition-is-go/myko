@@ -16,6 +16,7 @@ name = "fixture-build-three"
 path = "../driver.rs"
 
 [dependencies]
+fixture-early = { path = "early" }
 fixture-notes = { path = "notes" }
 fixture-tags = { path = "tags" }
 fixture-unread = { path = "unread" }
@@ -25,5 +26,6 @@ myko-server = { path = "../../../../server", default-features = false }
 serde_json.workspace = true
 
 [features]
-default = ["split"]
+default = ["early", "split"]
+early = []
 split = []

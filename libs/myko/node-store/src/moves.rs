@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use myko::stored::{self, Linked, Source};
+use myko::stored::{self, Linked, Source, sources};
 use myko_entry::{Authority, Edit, Root, Signer, Subject, TypeName};
 use myko_journal::Journal;
 use myko_node::{Draft, LevelReading, Node};
@@ -33,16 +33,6 @@ pub struct Moved {
     from: TypeName,
     subject: Subject,
     row: Map<String, Value>,
-}
-
-/// Each earlier name of a linked type, with the package that defines it now.
-fn sources() -> impl Iterator<Item = (&'static str, Source)> {
-    stored::linked().iter().flat_map(|(package, linked)| {
-        linked
-            .sources(package)
-            .into_iter()
-            .map(move |source| (*package, source))
-    })
 }
 
 /// The type that rows of `package` and `name` are of now, and its package.
@@ -79,7 +69,7 @@ pub fn find<J: Journal, S: Signer>(
     packages: &BTreeMap<&'static str, u32>,
     held: &mut HeldPackages,
 ) -> Result<Vec<Moved>, StartError> {
-    let sources: BTreeMap<_, _> = sources()
+    let earlier: BTreeMap<_, _> = sources()
         .map(|(package, source)| {
             (
                 (source.package.clone(), source.name.clone()),
@@ -88,14 +78,14 @@ pub fn find<J: Journal, S: Signer>(
         })
         .collect();
     let mut found = Vec::new();
-    if sources.is_empty() {
+    if earlier.is_empty() {
         return Ok(found);
     }
     // For each package, the packages it takes rows of.
     let mut taken: BTreeMap<&'static str, Vec<Source>> = BTreeMap::new();
     for (plain, subject) in node.subjects(root)? {
         let key = (plain.package.to_string(), plain.name.to_string());
-        let (Some((package, source)), Subject::Entity(id)) = (sources.get(&key), subject) else {
+        let (Some((package, source)), Subject::Entity(id)) = (earlier.get(&key), subject) else {
             continue;
         };
         let (Some(from), Some(linked)) =
@@ -189,7 +179,7 @@ fn brought(
 }
 
 /// The raise of each package that types left and that this program does not
-/// link, from its level to the first major without them.
+/// link, to the first major without them.
 ///
 /// # Errors
 ///
@@ -199,16 +189,17 @@ pub fn to_leave<J: Journal, S: Signer>(
     root: Root,
     packages: &BTreeMap<&'static str, u32>,
     held: &HeldPackages,
-) -> Result<Vec<(&'static str, u32, u32)>, StartError> {
+) -> Result<Vec<(&'static str, u32)>, StartError> {
     let mut raises = Vec::new();
     for (package, until) in left_behind(packages) {
         let waits =
             sources().any(|(to, source)| source.package == package && held.contains_key(to));
         match node.level(&root, package) {
-            LevelReading::At(level) if level < until && !waits => {
-                raises.push((package, level, until));
-            }
             LevelReading::Stopped => return Err(stopped(node)),
+            LevelReading::At(level) if level < until && !waits => raises.push((package, until)),
+            // A store that this build began. An older one would otherwise
+            // write rows under the old name beside those it does not see.
+            LevelReading::Unrecorded if !waits => raises.push((package, until)),
             _ => {}
         }
     }
