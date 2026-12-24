@@ -655,3 +655,61 @@ fn the_other_branch_of_a_chain_comes_by_walks_that_are_cut() -> Outcome {
     println!("{windows} replies until the other branch came, {least} for a whole walk");
     Ok(())
 }
+
+/// A source that was not asked before goes on where another one was.
+#[test]
+fn another_source_goes_on_where_the_first_one_was() -> Outcome {
+    let mut s = setting(60)?;
+    let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
+    s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
+    s.half(one, to, |_| ())?;
+    let held = s.w.mesh.node(to)?.journal().records().count();
+    let source = s.w.mesh.node(two)?.key();
+    let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+    window(&mut s.w, &mut walk, two, to)?;
+    assert!(s.w.mesh.node(to)?.journal().records().count() > held);
+    Ok(())
+}
+
+/// What a source that is not believed says of headers explains none, so they
+/// all stay in question. Walks that are cut go on past them, to the grants
+/// that the wanted changes wait for.
+#[test]
+fn headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut() -> Outcome {
+    let mut s = setting(200)?;
+    let (root, [one, _]) = (s.w.project, s.sources);
+    let relay = guest(&mut s.w, one, "relay")?;
+    let to = guest(&mut s.w, one, "asker")?;
+    s.w.mesh
+        .node_mut(relay)?
+        .want(root, [Part::Of(Scope::Root)])?;
+    uncut(&mut s.w, one, relay)?;
+    let signer = ChainId::of(&s.w.mesh.node(one)?.key(), &root);
+    s.w.mesh.relay(one, relay, &signer, None)?;
+    let part = Part::subject(&note(), &Subject::Entity("a".into()));
+    s.w.mesh.node_mut(to)?.want(root, [part])?;
+    let wanted: Vec<EntryId> = s
+        .writers
+        .iter()
+        .step_by(3)
+        .filter_map(|writer| Some(writer.last.as_ref()?.header().id()))
+        .collect();
+    let source = s.w.mesh.node(relay)?.key();
+    for windows in 0..400_u32 {
+        let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+        window(&mut s.w, &mut walk, relay, to)?;
+        s.w.mesh.restart(to)?;
+        let node = s.w.mesh.node(to)?;
+        let mut left = 0_u32;
+        for id in &wanted {
+            if node.verdict_of(id)? != Some(Verdict::Accepted) {
+                left = left.saturating_add(1);
+            }
+        }
+        if left == 0 {
+            println!("{windows} replies until all is judged");
+            return Ok(());
+        }
+    }
+    Err("the walks never came to what the changes wait for".into())
+}
