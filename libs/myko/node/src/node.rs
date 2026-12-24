@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
     EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
-    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
-    Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
+    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Seen, Sequence,
+    SignedHeader, Signer, Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -121,7 +121,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     break;
                 }
                 for record in records {
-                    node.reindex(&record)?;
+                    let root = node.root_of(record.header())?;
+                    node.reindex(root, &record);
                 }
                 at = number.next();
             }
@@ -226,7 +227,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// Returns an error if this node would not accept the entry from another,
-    /// or could not make it durable. Nothing is written then.
+    /// or could not make it durable. Nothing is written then, with one
+    /// exception. The journal is read once more after it took the entry, and
+    /// when that read fails the entry is in the journal and in the state, and
+    /// the error is [`WriteError::Journal`].
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
         let edit = draft.edit.map_seen(|field, seen| {
@@ -279,6 +283,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
         self.state.shown(root, ty, subject, field)
+    }
+
+    /// Every field of one subject that this node holds an accepted change of,
+    /// ordered by name, with what it shows for each. A field that was deleted
+    /// is there, and so is one whose subject was removed.
+    pub fn fields(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> impl Iterator<Item = (&str, Shown)> {
+        self.state.fields(root, ty, subject)
+    }
+
+    /// Every subject under `root` that this node holds an accepted change
+    /// of, ordered by type. A removed subject is there.
+    pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {
+        self.state.subjects(root)
     }
 
     /// Signs a receipt for every chain head this node holds under `root`.
@@ -486,8 +508,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let header = durable.header().clone();
         let number = durable.number();
         let record = Record::new(durable, onto);
+        // NOTE(ts): read before the commit, so nothing between the commit and
+        // the index can fail and leave the state without a stored entry.
+        let under = self.root_of(&header)?;
         self.journal.commit(vec![record.clone()])?;
-        self.reindex(&record)?;
+        self.reindex(under, &record);
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }
@@ -526,8 +551,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
+    /// The root of the chain an entry sits in, when its first entry is held
+    /// or is this one.
+    fn root_of(&self, header: &SignedHeader) -> Result<Option<Root>, JournalError> {
+        let opening = match header.opening() {
+            Some(opening) => Some(opening),
+            None => self.opening(&header.chain())?,
+        };
+        Ok(opening.map(|(_, root)| root))
+    }
+
     /// Brings the indexes in memory in line with what `record` now is.
-    fn reindex(&mut self, record: &Record) -> Result<(), JournalError> {
+    fn reindex(&mut self, under: Option<Root>, record: &Record) {
         if record.shelf != Shelf::Quarantined {
             let number = record.number();
             self.reached
@@ -535,10 +570,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .and_modify(|reached| *reached = number.max(*reached))
                 .or_insert(number);
         }
-        if let Some((_, root)) = self.opening(&record.header().chain())? {
+        if let Some(root) = under {
             self.state.index(root, record);
         }
-        Ok(())
     }
 
     fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
@@ -553,8 +587,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut moved = record.clone();
         moved.shelf = onto;
         let header = moved.header().clone();
+        let under = self.root_of(&header)?;
         self.journal.commit(vec![moved.clone()])?;
-        self.reindex(&moved)?;
+        self.reindex(under, &moved);
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }
