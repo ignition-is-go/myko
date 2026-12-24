@@ -860,7 +860,9 @@ fn span_of_histories(from: u64, to: u64) -> (Tally, Vec<String>) {
             .unwrap_or(14);
         let seed = number.wrapping_mul(7919).wrapping_add(17);
         if let Err(failure) = run(seed, size, &mut tally) {
-            failures.push(failure.to_string());
+            failures.push(format!(
+                "history {number}, seed {seed}, size {size}\n{failure}"
+            ));
         }
     }
     (tally, failures)
@@ -877,11 +879,14 @@ fn setting(name: &str, default: u64) -> u64 {
 fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome {
     let histories = setting("MYKO_HISTORIES", DEFAULT_HISTORIES);
     let threads = setting("MYKO_HISTORY_THREADS", 2).max(1);
+    // The number of the first history, to run one again by its number.
+    let first = setting("MYKO_HISTORY_FROM", 0);
     let share = histories.div_ceil(threads);
     let mut workers = Vec::new();
     for thread in 0..threads {
         let from = thread.saturating_mul(share).min(histories);
         let to = from.saturating_add(share).min(histories);
+        let (from, to) = (first.saturating_add(from), first.saturating_add(to));
         workers.push(std::thread::spawn(move || span_of_histories(from, to)));
     }
     let mut tally = Tally::default();

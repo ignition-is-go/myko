@@ -1151,3 +1151,94 @@ fn refused_content_takes_back_what_its_header_stood_for() -> Outcome {
     ));
     Ok(())
 }
+
+#[test]
+fn refused_content_of_a_header_that_nothing_rests_on_is_refused() -> Outcome {
+    let Base {
+        mut w,
+        guest,
+        receivers: [one, _],
+        ..
+    } = base()?;
+    let change = w.mesh.change(guest, w.owner, note_of(b"1")?)?;
+    let refused = w
+        .mesh
+        .forge_content(guest, w.project, &Content::Change(Box::new(change)))?;
+    assert_eq!(w.mesh.deliver_header(one, &refused)?, Verdict::Withheld);
+    let not_designated = Verdict::Refused(Refusal::NotDesignated);
+    assert_eq!(w.mesh.deliver(one, &refused)?, not_designated);
+    assert_eq!(stands(&w, one, &refused)?, Some((not_designated, false)));
+    assert_eq!(w.mesh.shelf(one, &refused)?, Some(Shelf::Quarantined));
+    Ok(())
+}
+
+#[test]
+fn content_does_not_rest_on_what_its_own_header_let_in() -> Outcome {
+    let Base {
+        mut w,
+        second: lent,
+        guest,
+        receivers: [one, other],
+        ..
+    } = base()?;
+    let (borrower, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+    let under_borrower = Root::Principal(borrower);
+    w.mesh.deliver(lent, &founding)?;
+    // The lent node writes under its lending before any acceptance, and
+    // then lends itself a second time.
+    let lending = w.mesh.lend(lent, borrower)?;
+    let write = w
+        .mesh
+        .act_for(lent, borrower, &lending, under_borrower, &note_of(b"1")?)?;
+    let again = Statement::Lending(myko_entry::Lending {
+        lender: w.owner,
+        node: w.mesh.node(lent)?.id(),
+        borrower,
+        not_before: None,
+        not_after: Some(WallTime(5_000)),
+    });
+    let second_lending = w.mesh.forge_at(
+        lent,
+        Place::Next(Link::after(&head_of(&write)?).ok_or("the chain is full")?),
+        &Content::Statement(Box::new(again)),
+    )?;
+    // The borrower accepts the second lending, and after that the first.
+    // So its acceptance of the first rests on the write, through the
+    // second lending.
+    let accepts = |lending: &Entry| {
+        Content::Statement(Box::new(Statement::LendingAccepted(
+            myko_entry::LendingAccepted {
+                lending: lending.header().id(),
+            },
+        )))
+    };
+    let accepted_second = w
+        .mesh
+        .forge_content(guest, under_borrower, &accepts(&second_lending))?;
+    let accepted_first = w.mesh.forge_at(
+        guest,
+        Place::Next(Link::after(&head_of(&accepted_second)?).ok_or("the chain is full")?),
+        &accepts(&lending),
+    )?;
+    let after = [&second_lending, &accepted_second, &accepted_first];
+
+    // The write's header alone lets the rest in.
+    hand(&mut w, one, &[&founding, &lending])?;
+    assert_eq!(w.mesh.deliver_header(one, &write)?, Verdict::Withheld);
+    for entry in after {
+        assert_eq!(w.mesh.deliver(one, entry)?, Verdict::Accepted);
+    }
+    // Its content needs the acceptance, which needs the write. Neither
+    // stands, as on a node that held the write whole from the start.
+    let no_acceptance = Verdict::Refused(Refusal::NoAcceptance);
+    assert_eq!(w.mesh.deliver(one, &write)?, no_acceptance);
+    for entry in after {
+        assert_eq!(w.mesh.shelf(one, entry)?, Some(Shelf::Quarantined));
+    }
+    hand(&mut w, other, &[&founding, &lending])?;
+    assert_eq!(w.mesh.deliver(other, &write)?, no_acceptance);
+    for entry in after {
+        assert!(matches!(w.mesh.deliver(other, entry)?, Verdict::Pending(_)));
+    }
+    Ok(())
+}

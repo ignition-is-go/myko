@@ -296,6 +296,9 @@ pub struct Engine {
     waits: BTreeMap<Asked, BTreeSet<EntryId>>,
     waiting: BTreeMap<EntryId, Vec<Asked>>,
     dependents: Dependents,
+    /// The entries held as a header alone whose admission another entry's
+    /// admission read.
+    leaned: BTreeSet<EntryId>,
     judgments: u64,
 }
 
@@ -315,6 +318,7 @@ impl Engine {
             waits: BTreeMap::new(),
             waiting: BTreeMap::new(),
             dependents: Dependents::default(),
+            leaned: BTreeSet::new(),
             judgments: 0,
         }
     }
@@ -397,10 +401,14 @@ impl Engine {
     pub(crate) fn arrive(&mut self, kept: Kept) -> Moves {
         let id = kept.id;
         let was_admitted = self.facts.admitted.contains(&id);
-        if was_admitted && admit(&self.facts, &kept).is_err() {
-            // NOTE(ts): the header was admitted alone, and its content is
-            // not. Admission shrinks only here, so the whole answer is made
-            // again from the set.
+        if was_admitted && (self.leaned.contains(&id) || admit(&self.facts, &kept).is_err()) {
+            // NOTE(ts): the header was admitted alone. Its content is not,
+            // or an entry was admitted by reading the header's admission.
+            // Such an entry may be what the content needs, as when a write
+            // under a lending is followed in its chain by what the only
+            // acceptance rests on. Then each would admit the other, and
+            // the standing function admits neither. Admission shrinks only
+            // here, so the whole answer is made again from the set.
             self.facts.kept.insert(id, kept);
             return self.rebuild();
         }
@@ -495,6 +503,7 @@ impl Engine {
             self.stop_waiting(&id);
             match outcome {
                 Ok(()) => {
+                    self.lean(&asked);
                     let changed = self.facts.add(id);
                     queue.extend(self.woken(&changed));
                     fresh.push(id);
@@ -519,6 +528,22 @@ impl Engine {
             self.rejudge(id, &mut before);
         }
         self.moves(before)
+    }
+
+    /// Notes each header held alone that an admission read as admitted.
+    fn lean(&mut self, asked: &[Asked]) {
+        for asked in asked {
+            let on = match asked {
+                Asked::Entry(id) => Some(id),
+                Asked::Founding(root) => self.facts.roots.get(root),
+                _ => None,
+            };
+            if let Some(on) = on.filter(|on| self.facts.admitted.contains(on))
+                && self.facts.kept.get(on).is_some_and(|kept| !kept.is_full())
+            {
+                self.leaned.insert(*on);
+            }
+        }
     }
 
     fn stop_waiting(&mut self, id: &EntryId) {
