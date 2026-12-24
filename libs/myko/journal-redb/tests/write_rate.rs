@@ -134,3 +134,71 @@ fn read_check_cost() {
             / stored_bytes.len()
     );
 }
+
+/// Measures how long `open` takes on a finished journal of
+/// `MYKO_JOURNAL_OPEN_ENTRIES` entries, first with its pages dropped from the
+/// kernel's cache (Linux, through `dd`), and then with them in it.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn open_cost() {
+    let wanted: u64 = std::env::var("MYKO_JOURNAL_OPEN_ENTRIES")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(18_000);
+    let dir = common::scratch();
+    let path = dir.path().join("open.redb");
+    let size = || std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    let mut chains: Vec<_> = (0..8)
+        .map(|seed| {
+            let chain = common::Chain::new(50 + seed);
+            let last = chain.founding.clone();
+            (chain, last)
+        })
+        .collect();
+    let mut journal =
+        RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| panic!("{error}"));
+    journal
+        .commit(
+            chains
+                .iter()
+                .map(|(chain, first)| chain.record(first, Shelf::Accepted))
+                .collect(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut entries = 8_u64;
+    while entries < wanted {
+        let mut batch = Vec::new();
+        for (chain, last) in &mut chains {
+            for _ in 0..250 {
+                *last = chain.after(last, entries);
+                entries += 1;
+                batch.push(chain.record(last, Shelf::Accepted));
+            }
+        }
+        journal
+            .commit(batch)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    drop(journal);
+    for round in 0..6 {
+        let cold = round % 2 == 0;
+        if cold {
+            let dropped = std::process::Command::new("dd")
+                .arg(format!("if={}", path.display()))
+                .args(["iflag=nocache", "count=0"])
+                .stderr(std::process::Stdio::null())
+                .status();
+            assert!(dropped.is_ok_and(|status| status.success()), "no dd");
+        }
+        let started = Instant::now();
+        let journal =
+            RedbJournal::open(&path, Options::default()).unwrap_or_else(|error| panic!("{error}"));
+        let seconds = started.elapsed().as_secs_f64();
+        println!(
+            "{} bytes, {entries} entries, {}: open {seconds:.3} s",
+            size(),
+            if cold { "cold" } else { "warm" }
+        );
+        drop(journal);
+    }
+}

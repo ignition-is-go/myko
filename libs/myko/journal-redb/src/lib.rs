@@ -5,7 +5,7 @@
 //! returns, or none of it is.
 //!
 //! Each table is an index the trait reads through, so no call loads the whole
-//! history, and neither does opening the file.
+//! history. Opening the file reads all of it once, to check it for damage.
 //!
 //! | Table | Key | Value |
 //! | --- | --- | --- |
@@ -25,7 +25,7 @@ mod probe;
 
 use std::{
     fs::{File, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Read as _},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -40,7 +40,7 @@ use probe::{Probe, Shared};
 pub use redb::StorageBackend;
 use redb::{
     Builder, Database, DatabaseError, Durability, MultimapTableDefinition, ReadableDatabase,
-    ReadableMultimapTable, ReadableTable, TableDefinition, WriteTransaction,
+    ReadableMultimapTable, ReadableTable, StorageError, TableDefinition, WriteTransaction,
 };
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -74,8 +74,14 @@ pub enum OpenError {
     /// changed.
     #[error("the journal is in use: another process or handle holds it open")]
     Locked,
-    #[error("the file is not a readable redb database: {0}")]
+    /// The file does not start as a redb file does, or could not be read.
+    #[error("the file is not a readable redb database, and was not changed: {0}")]
     Unreadable(String),
+    /// The file is a redb database, and a checksum in it does not match. It is
+    /// never repaired, because a repair would drop entries without a word, and
+    /// the node would sign their numbers again.
+    #[error("the journal file is damaged and was not changed: {0}")]
+    Damaged(String),
     #[error("the file is empty; a journal file is never empty, so this one was not made here")]
     Empty,
     #[error("the file is a redb database that this crate did not write")]
@@ -194,15 +200,17 @@ impl RedbJournal {
     /// Refuses with [`OpenError::Locked`] while another process or handle
     /// holds the lock, without touching anything. Refuses an empty file, a
     /// file that is not redb, a redb file this crate did not write, a layout
-    /// this build does not know, and a file so damaged that redb panics
-    /// reading it ([`OpenError::Unreadable`]). A refused file is not changed.
+    /// this build does not know, and a damaged file ([`OpenError::Damaged`]).
+    /// A refused file is not changed.
+    ///
+    /// Every page is checked, so the time this takes grows with the file.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self, OpenError> {
         let path = path.as_ref();
         let lock = lock(&lock_path(path)?)?;
         let mut journal = catch_unwind(AssertUnwindSafe(|| Self::open_locked(path, options)))
             .map_err(|panic| {
-                OpenError::Unreadable(format!(
-                    "redb panicked reading the file: {}",
+                OpenError::Damaged(format!(
+                    "redb panicked reading it: {}",
                     panic_text(panic.as_ref())
                 ))
             })??;
@@ -225,6 +233,7 @@ impl RedbJournal {
             .write(true)
             .open(path)
             .map_err(open_failed)?;
+        read_ahead(&file).map_err(open_failed)?;
         let backend = redb::backends::FileBackend::new(file).map_err(database_error)?;
         Self::open_shared(Arc::new(backend), options, false)?.ok_or(OpenError::Empty)
     }
@@ -274,8 +283,8 @@ impl RedbJournal {
     }
 
     /// Checks the storage through a probe, which changes nothing, and opens it
-    /// for real only if it holds this crate's journal, or is empty and
-    /// `make_if_empty` is set. Returns `None` for empty storage otherwise.
+    /// for real only if it holds this crate's journal undamaged, or is empty
+    /// and `make_if_empty` is set. Returns `None` for empty storage otherwise.
     fn open_shared<B: StorageBackend>(
         backend: Arc<B>,
         options: Options,
@@ -284,14 +293,25 @@ impl RedbJournal {
         if backend.len().map_err(open_failed)? == 0 && !make_if_empty {
             return Ok(None);
         }
-        {
-            let probe = Probe::new(Arc::clone(&backend)).map_err(open_failed)?;
-            let db = builder(options)
-                .create_with_backend(probe)
-                .map_err(database_error)?;
-            if matches!(identify(&db)?, Found::Empty) && !make_if_empty {
-                return Ok(None);
+        // The file must hold up as it stands before anything else is tried.
+        let mut found = inspect(&backend, options, None)?;
+        if let Some(flags) = spare_commit_is_newer(backend.as_ref())? {
+            match inspect(&backend, options, Some(flags)) {
+                Ok(Found::Journal) => {
+                    backend
+                        .write(FLAGS_AT, &[flags])
+                        .and_then(|()| backend.sync_data())
+                        .map_err(open_failed)?;
+                    found = Found::Journal;
+                }
+                // The newer commit is not whole, so it never finished and was
+                // never reported. Any other failure says nothing about it.
+                Ok(Found::Empty) | Err(OpenError::Damaged(_)) => {}
+                Err(error) => return Err(error),
             }
+        }
+        if matches!(found, Found::Empty) && !make_if_empty {
+            return Ok(None);
         }
         let db = builder(options)
             .create_with_backend(Shared(backend))
@@ -404,6 +424,88 @@ fn lock(path: &Path) -> Result<File, OpenError> {
     }
 }
 
+/// Where redb keeps its first bytes, its flags, and the transaction id of each
+/// of its two commit slots (read from redb 4.6.0, file format 3).
+const REDB_MAGIC: &[u8] = b"redb\x1a\x0a\xa9\x0d\x0a";
+const FLAGS_AT: u64 = 9;
+const SLOT_IDS_AT: [u64; 2] = [64 + 104, 64 + 128 + 104];
+const PRIMARY_BIT: u8 = 1;
+
+/// The flags that open the newer of redb's two commits, when the stored flags
+/// open the older. `None` when the stored flags are right.
+///
+/// redb writes a commit into the spare slot, flushes, and then flips the
+/// primary bit. A kill between the two leaves a newer commit in the spare
+/// slot that was never reported. One flipped bit in the file of a killed
+/// process looks the same, but there the newer commit was reported, and
+/// opening the older one would hide it and let its numbers be used again. The
+/// two cannot be told apart, so the newer commit is taken in both, if it is
+/// whole.
+fn spare_commit_is_newer(backend: &impl StorageBackend) -> Result<Option<u8>, OpenError> {
+    let mut magic = [0; REDB_MAGIC.len()];
+    let mut flags = [0];
+    let mut ids = [[0; 8]; 2];
+    if backend.len().map_err(open_failed)? < SLOT_IDS_AT[1].saturating_add(8) {
+        return Ok(None);
+    }
+    backend.read(0, &mut magic).map_err(open_failed)?;
+    if magic != REDB_MAGIC {
+        return Ok(None);
+    }
+    backend.read(FLAGS_AT, &mut flags).map_err(open_failed)?;
+    for (id, at) in ids.iter_mut().zip(SLOT_IDS_AT) {
+        backend.read(at, id).map_err(open_failed)?;
+    }
+    let [first, second] = ids.map(u64::from_le_bytes);
+    let [flags] = flags;
+    let spare_is_newer = if flags & PRIMARY_BIT == 0 {
+        second > first
+    } else {
+        first > second
+    };
+    Ok(spare_is_newer.then_some(flags ^ PRIMARY_BIT))
+}
+
+/// Opens the storage through a probe, which changes nothing, checks every page
+/// of it, and says what it holds. `flags` stands in for the stored flags.
+///
+/// redb verifies the checksum of every page it can reach before it reads what
+/// the page says. A plain open trusts the pages instead. A damaged index page
+/// can then hide the top of a chain, and the node would sign a used number, or
+/// make redb panic inside a drop, which ends the process.
+fn inspect<B: StorageBackend>(
+    backend: &Arc<B>,
+    options: Options,
+    flags: Option<u8>,
+) -> Result<Found, OpenError> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let probe = Probe::new(Arc::clone(backend)).map_err(open_failed)?;
+        if let Some(byte) = flags {
+            probe.write(FLAGS_AT, &[byte]).map_err(open_failed)?;
+        }
+        let db = builder(options)
+            .set_check_integrity_on_open(true)
+            .create_with_backend(probe)
+            .map_err(database_error)?;
+        identify(&db)
+    }))
+    .unwrap_or_else(|panic| {
+        Err(OpenError::Damaged(format!(
+            "redb panicked reading it: {}",
+            panic_text(panic.as_ref())
+        )))
+    })
+}
+
+/// Reads the whole file in order, so the operating system has it in memory
+/// when the check reads the same pages one at a time and out of order. On a
+/// cold file this is most of the time `open` takes.
+fn read_ahead(mut file: &File) -> std::io::Result<()> {
+    let mut buffer = vec![0; 1 << 20];
+    while file.read(&mut buffer)? > 0 {}
+    Ok(())
+}
+
 fn builder(options: Options) -> Builder {
     let mut builder = Builder::new();
     if let Some(bytes) = options.cache_size {
@@ -471,7 +573,16 @@ fn decode_stored(id: &str, value: &[u8]) -> Result<(Shelf, Durable), JournalErro
 fn database_error(error: DatabaseError) -> OpenError {
     match error {
         DatabaseError::DatabaseAlreadyOpen => OpenError::Locked,
+        DatabaseError::Storage(StorageError::Corrupted(why)) => OpenError::Damaged(why),
+        DatabaseError::Storage(StorageError::Io(error))
+            if error.kind() == ErrorKind::UnexpectedEof =>
+        {
+            OpenError::Damaged(error.to_string())
+        }
         DatabaseError::Storage(storage) => OpenError::Unreadable(storage.to_string()),
+        DatabaseError::UpgradeRequired(version) => OpenError::Damaged(format!(
+            "it names redb file format {version}, which this crate never writes"
+        )),
         other => OpenError::Storage(other.to_string()),
     }
 }
