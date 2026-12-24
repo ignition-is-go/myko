@@ -5,11 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PublicKey,
-    Root, Sequence, Statement, WallTime,
+    ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PrincipalId,
+    PublicKey, Root, Sequence, Session, Statement, WallTime,
 };
 
-use super::{Admission, Kept, Standing, View, admit, answer, judge, link, principal};
+use super::{
+    Admission, Kept, Standing, View, admit, answer, judge, link, principal, session::person_of,
+};
 
 /// How each entry of `kept` stands at `now`.
 ///
@@ -22,10 +24,7 @@ pub fn standing<'a>(
     now: WallTime,
 ) -> BTreeMap<EntryId, Standing> {
     let durables: Vec<&Durable> = kept.into_iter().collect();
-    let openings: BTreeMap<ChainId, (PublicKey, Root)> = durables
-        .iter()
-        .filter_map(|durable| Some((durable.header().chain(), durable.header().opening()?)))
-        .collect();
+    let openings = openings(&durables);
     let set = Set {
         kept: durables
             .iter()
@@ -43,6 +42,32 @@ pub fn standing<'a>(
         .values()
         .map(|kept| (kept.id, answer(&set, kept, &judge(&set, kept, now))))
         .collect()
+}
+
+/// The key and the root of each chain that an entry of `kept` opens. A
+/// session opens the chains of its key, so their first entry may be missing.
+pub fn openings(kept: &[&Durable]) -> BTreeMap<ChainId, (PublicKey, Root)> {
+    let mut openings: BTreeMap<_, _> = kept
+        .iter()
+        .filter_map(|durable| Some((durable.header().chain(), durable.header().opening()?)))
+        .collect();
+    loop {
+        let known = openings.len();
+        if kept
+            .iter()
+            .all(|durable| openings.contains_key(&durable.header().chain()))
+        {
+            return openings;
+        }
+        for durable in kept {
+            if let Some(opening) = openings.get(&durable.header().chain()) {
+                openings.extend(Kept::of(durable, *opening).openings());
+            }
+        }
+        if openings.len() == known {
+            return openings;
+        }
+    }
 }
 
 /// A kept set, the entries of it that are linked, and those that are in
@@ -120,6 +145,14 @@ impl Set {
         self.permitted()
             .filter_map(|kept| Some((kept, kept.statement()?)))
     }
+
+    fn sessions(&self, under: &Root) -> impl Iterator<Item = &Session> {
+        self.statements()
+            .filter_map(|(kept, statement)| match statement {
+                Statement::Session(session) if kept.root == *under => Some(session),
+                _ => None,
+            })
+    }
 }
 
 impl View for Set {
@@ -195,8 +228,27 @@ impl View for Set {
                             _ => false,
                         }
                     }
-                    Statement::NodeKey(_) | Statement::Lending(_) | Statement::Removal(_) => false,
+                    Statement::SignInPage(page) => page.node == node,
+                    Statement::NodeKey(_)
+                    | Statement::Lending(_)
+                    | Statement::Removal(_)
+                    | Statement::Login(_)
+                    | Statement::IssuerKeys(_)
+                    | Statement::Session(_) => false,
                 })
+            || super::owner(self, root).is_ok_and(|owner| {
+                let of_owner = Root::Principal(owner.id);
+                self.sessions(&of_owner).any(|session| {
+                    session.terms.key == *key && (*root == of_owner || session.terms.reaches(root))
+                })
+            })
+    }
+
+    fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey> {
+        self.sessions(&Root::Principal(*owner))
+            .filter(|session| person_of(self, session) == Some(*person))
+            .map(|session| session.terms.key)
+            .collect()
     }
 
     fn fork_point(&self, chain: &ChainId) -> Option<Sequence> {

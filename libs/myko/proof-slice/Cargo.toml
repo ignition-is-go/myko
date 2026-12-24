@@ -13,10 +13,14 @@ tasks = ["check", "test", "lint"]
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 blake3 = { version = "1", default-features = false }
 myko-entry.workspace = true
 myko-journal.workspace = true
 myko-node.workspace = true
+myko-sign-in.workspace = true
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+serde_json.workspace = true
 thiserror = "2"
 
 [features]

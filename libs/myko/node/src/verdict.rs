@@ -4,6 +4,7 @@ use myko_entry::{
     ChainHead, ChainId, EntryId, ListChangeRefused, MajorityRefused, Malformed, NodeId,
     PrincipalId, PublicKey, Root, RuleSet, Sequence, Unsound,
 };
+use myko_sign_in::token::BadToken;
 
 /// A part of the model this build does not have. Each is one unit of work.
 ///
@@ -29,8 +30,6 @@ pub enum Missing {
     Leases,
     #[error("transient entries: lifetimes, time remaining, and the newest by start count")]
     Transient,
-    #[error("sessions: session statements, their list of rights, and fresh proofs")]
-    Sessions,
     #[error("keyless clients: a client with no key behind a node that signs for it")]
     KeylessClients,
     #[error("checkpoints: a cut across the chains of a thing, trimming, and links to a cut")]
@@ -139,6 +138,12 @@ pub enum Refusal {
     /// to this change, and carries none that is.
     #[error("no fresh proof made on a designated node's page names the change")]
     NoFreshProof,
+    /// The token in a session is not a sign-in of the account it names, on
+    /// the page it names, for these terms.
+    #[error("the person did not sign in for the session: {0}")]
+    NotSignedIn(BadToken),
+    #[error("the session lasts longer after the sign-in than its page allows")]
+    SessionTooLong,
     #[error("the session's list of rights does not cover the entry")]
     OutsideSessionRights,
     #[error("the entry claims a session it was not signed by")]

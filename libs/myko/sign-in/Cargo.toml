@@ -1,0 +1,25 @@
+[package]
+name = "myko-sign-in"
+version = "8.1.0"
+edition = "2024"
+description = "Checks a person's sign-in from held keys, and the messages between a page and the node that serves it"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "check-wasm"]
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+myko-entry.workspace = true
+rsa = { version = "0.9", default-features = false, features = ["sha2"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

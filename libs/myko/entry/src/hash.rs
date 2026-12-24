@@ -15,7 +15,8 @@ const TAG: &str = "blake3:";
 impl Digest {
     /// Hashes `bytes` under a domain, so a hash made for one purpose is never
     /// a valid hash for another.
-    pub(crate) fn of(domain: &str, bytes: &[u8]) -> Self {
+    #[must_use]
+    pub fn of(domain: &str, bytes: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(domain.as_bytes());
         hasher.update(b"\n");

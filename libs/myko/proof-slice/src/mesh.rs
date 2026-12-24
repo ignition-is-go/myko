@@ -10,15 +10,17 @@ use myko_entry::{
     Access, ActsBy, ActsFor, Authority, CONTROL, ChainHead, ChainId, Change, Content, Decision,
     Delivery, Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Grant, Group, Holder,
     Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, Member, Millis, NodeList,
-    Opens, Payload, Place, PrincipalId, RecordVersion, Removal, Removed, Roles, Root, RootKind,
-    RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs, Statement, Subject, ThingId,
-    TypeName, Unsigned, WallTime, is_majority,
+    Opens, Payload, Place, PrincipalId, PublicKey, RecordVersion, Removal, Removed, Roles, Root,
+    RootKind, RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs, Statement, Subject,
+    ThingId, TypeName, Unsigned, WallTime, is_majority,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
     Migration, Node, Refusal, Shown, Standing, Verdict, WriteError, standing,
 };
+
+use crate::sessions::SignIns;
 
 /// What a case returns. A case that reaches a part of the model this build
 /// does not have fails with the `Missing` unit as its error.
@@ -27,7 +29,7 @@ pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 pub type TestNode = Node<MemoryJournal, Keypair>;
 
 /// One node of a mesh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Who(usize);
 
 /// Every role a designated node can hold.
@@ -92,6 +94,7 @@ pub struct Mesh {
     /// A case that measures cost, or holds very many entries, sets this.
     /// Every other delivery is followed by [`Mesh::audit`].
     pub unaudited: bool,
+    pub(crate) sign_ins: SignIns,
 }
 
 impl Mesh {
@@ -459,7 +462,6 @@ impl Mesh {
             subject: draft.subject,
             edit: draft.edit,
             authority: draft.authority,
-            fresh_proof: None,
             time: WallTime(self.clock.get()),
         })
     }
@@ -533,9 +535,22 @@ impl Mesh {
     /// that `by` does not hold count, so a case signs several in a row and
     /// forks no chain. [`Mesh::forge_at`] forks one on purpose.
     pub fn forge_content(&self, by: Who, root: Root, content: &Content) -> Outcome<Entry> {
-        let key = self.key(by)?.public();
-        let chain = ChainId::of(&key, &root);
-        let own = match self.node(by)?.head(&chain)? {
+        let place = self.next_place(by, &self.key(by)?.public(), root)?;
+        let entry = self.forge_at(by, place, content)?;
+        self.note_forged(&entry)?;
+        Ok(entry)
+    }
+
+    /// Every node of the mesh.
+    pub fn all(&self) -> impl Iterator<Item = Who> + use<> {
+        (0..self.seats.len()).map(Who)
+    }
+
+    /// The place after the last entry of `key` under `root` that `at` holds,
+    /// or that was signed here without a node's checks.
+    pub fn next_place(&self, at: Who, key: &PublicKey, root: Root) -> Outcome<Place> {
+        let chain = ChainId::of(key, &root);
+        let own = match self.node(at)?.head(&chain)? {
             HeadReading::Unknown => None,
             HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
             HeadReading::Forked(_) => return Err("the chain is forked".into()),
@@ -544,16 +559,22 @@ impl Mesh {
             .into_iter()
             .chain(self.forged.borrow().get(&chain).copied())
             .max_by_key(|head| head.number);
-        let place = match last {
+        Ok(match last {
             None => Place::First {
-                key,
+                key: *key,
                 opens: Opens::Under(root),
             },
             Some(head) => Place::Next(Link::after(&head).ok_or("the chain is full")?),
-        };
-        let entry = self.forge_at(by, place, content)?;
-        self.forged.borrow_mut().insert(chain, head_of(&entry)?);
-        Ok(entry)
+        })
+    }
+
+    /// Notes an entry signed without a node's checks, so the next one of its
+    /// chain follows it.
+    pub(crate) fn note_forged(&self, entry: &Entry) -> Outcome {
+        self.forged
+            .borrow_mut()
+            .insert(entry.header().chain(), head_of(entry)?);
+        Ok(())
     }
 
     /// A transient entry from `by` under `root`, as bytes for a receiver.
@@ -576,7 +597,6 @@ impl Mesh {
             subject: draft.subject,
             edit: draft.edit,
             authority: draft.authority,
-            fresh_proof: None,
             time: WallTime(self.clock.get()),
         }));
         let place = Place::Transient {
@@ -805,7 +825,7 @@ impl Mesh {
     }
 
     /// The root an entry sits under, read from `at`'s copy of its chain.
-    fn root_of(&self, at: Who, entry: &Entry) -> Outcome<Root> {
+    pub(crate) fn root_of(&self, at: Who, entry: &Entry) -> Outcome<Root> {
         let first = self
             .node(at)?
             .journal()

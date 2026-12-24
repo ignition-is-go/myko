@@ -105,7 +105,6 @@ impl Chain {
                 subject: Subject::Entity("note".into()),
                 edit: Edit::Remove(Seen::default()),
                 authority: Authority::Relaxed,
-                fresh_proof: None,
                 time: WallTime(0),
             })),
             Salt(bytes),

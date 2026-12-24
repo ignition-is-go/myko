@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
-    content::WallTime,
+    content::{Millis, WallTime},
     header::{ChainHead, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId},
     key::PublicKey,
+    sign_in::{IssuerKeys, Login, Session, SessionTerms, SignInPage, SignsInFor},
     subject::{Subject, TypeName},
 };
 
@@ -25,6 +26,10 @@ const LENDING: &str = "myko/lending/1";
 const LENDING_ACCEPTED: &str = "myko/lending-accepted/1";
 const GRANT: &str = "myko/grant/1";
 const REMOVAL: &str = "myko/removal/1";
+const LOGIN: &str = "myko/login/1";
+const SIGN_IN_PAGE: &str = "myko/sign-in-page/1";
+const ISSUER_KEYS: &str = "myko/issuer-keys/1";
+const SESSION: &str = "myko/session/1";
 
 /// Every kind of statement this build reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +40,10 @@ pub enum Statement {
     LendingAccepted(LendingAccepted),
     Grant(Grant),
     Removal(Removal),
+    Login(Login),
+    SignInPage(SignInPage),
+    IssuerKeys(IssuerKeys),
+    Session(Session),
 }
 
 /// This key signs for this node, and this endpoint reaches it.
@@ -258,7 +267,15 @@ impl Statement {
             Self::ActsFor(acts) => (acts.not_before, acts.not_after),
             Self::Lending(lending) => (lending.not_before, lending.not_after),
             Self::Grant(grant) => (grant.not_before, grant.not_after),
-            Self::NodeKey(_) | Self::LendingAccepted(_) | Self::Removal(_) => (None, None),
+            Self::Session(session) => (None, Some(session.terms.not_after)),
+            // NOTE(ts): the end of a provider's keys is read against the
+            // date of a token, and never against that of an entry.
+            Self::NodeKey(_)
+            | Self::LendingAccepted(_)
+            | Self::Removal(_)
+            | Self::Login(_)
+            | Self::SignInPage(_)
+            | Self::IssuerKeys(_) => (None, None),
         };
         Span {
             not_before,
@@ -341,6 +358,40 @@ impl Statement {
                 });
                 writer.finish()
             }
+            Self::Login(login) => {
+                let mut writer = Writer::new(LOGIN);
+                writer
+                    .text(&login.principal.to_string())
+                    .text(&login.issuer)
+                    .text(&login.subject);
+                writer.finish()
+            }
+            Self::SignInPage(page) => {
+                let mut writer = Writer::new(SIGN_IN_PAGE);
+                writer
+                    .text(&page.node.to_string())
+                    .text(&page.issuer)
+                    .text(&page.client);
+                match page.signs_in_for {
+                    SignsInFor::Sessions { longest } => writer.tag(1).u64(longest.0),
+                    SignsInFor::Proofs { within } => writer.tag(2).u64(within.0),
+                };
+                writer.finish()
+            }
+            Self::IssuerKeys(keys) => {
+                let mut writer = Writer::new(ISSUER_KEYS);
+                keys.write(&mut writer);
+                writer.finish()
+            }
+            Self::Session(session) => {
+                let mut writer = Writer::new(SESSION);
+                session.terms.write(&mut writer);
+                writer
+                    .text(&session.login.to_string())
+                    .text(&session.keys.to_string())
+                    .text(&session.token);
+                writer.finish()
+            }
         }
     }
 
@@ -391,6 +442,37 @@ impl Statement {
             }),
             GRANT => Self::read_grant(reader)?,
             REMOVAL => Self::read_removal(reader)?,
+            LOGIN => Self::Login(Login {
+                principal: PrincipalId::parse(reader.text("the principal")?)?,
+                issuer: reader.text("the issuer")?.into(),
+                subject: reader.text("the subject")?.into(),
+            }),
+            SIGN_IN_PAGE => Self::SignInPage(SignInPage {
+                node: NodeId::parse(reader.text("the node")?)?,
+                issuer: reader.text("the issuer")?.into(),
+                client: reader.text("the client")?.into(),
+                signs_in_for: match reader.tag("what a page signs in for")? {
+                    1 => SignsInFor::Sessions {
+                        longest: Millis(reader.u64("the longest session")?),
+                    },
+                    2 => SignsInFor::Proofs {
+                        within: Millis(reader.u64("the age of a sign-in")?),
+                    },
+                    tag => {
+                        return Err(Malformed::UnknownTag {
+                            what: "sign-in page",
+                            tag,
+                        });
+                    }
+                },
+            }),
+            ISSUER_KEYS => Self::IssuerKeys(IssuerKeys::read(reader)?),
+            SESSION => Self::Session(Session {
+                terms: SessionTerms::read(reader)?,
+                login: EntryId::parse(reader.text("the login")?)?,
+                keys: EntryId::parse(reader.text("the issuer's keys")?)?,
+                token: reader.text("the token")?.into(),
+            }),
             _ => return Ok(None),
         }))
     }

@@ -77,7 +77,6 @@ const PROOF_ATTEMPTS: [EdgeAttempt; 5] = [
 /// under its own key with no proof, and is refused when it goes beyond that
 /// grant
 #[test]
-#[ignore = "needs sessions: fresh proofs made on a designated node's page"]
 fn hostile_edge() -> Outcome {
     let (mut w, deciders) = World::trio()?;
     let [page, ..] = deciders;
@@ -189,7 +188,6 @@ fn hostile_edge() -> Outcome {
 /// session’s name. Every receiver refuses all three. An entry inside the list
 /// is accepted
 #[test]
-#[ignore = "needs sessions: session statements and their list of rights"]
 fn edge_session_beyond_its_rights() -> Outcome {
     let (mut w, [first, second]) = World::pair()?;
     let edge = w.mesh.start("edge")?;

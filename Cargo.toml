@@ -19,6 +19,7 @@ members = [
   "libs/myko/journal-redb",
   "libs/myko/node",
   "libs/myko/proof-slice",
+  "libs/myko/sign-in",
   "libs/autosocket",
 ]
 
@@ -34,6 +35,11 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# RSA in a debug build is some hundred times slower, and nobody steps through
+# it.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -141,6 +147,7 @@ myko-server = { version = "8.1.0", path = "libs/myko/server" }
 myko-entry = { path = "libs/myko/entry" }
 myko-journal = { path = "libs/myko/journal" }
 myko-node = { path = "libs/myko/node" }
+myko-sign-in = { path = "libs/myko/sign-in" }
 
 [patch.crates-io]
 # Test the Git-distributed GPUI bridge against this workspace's Myko core.

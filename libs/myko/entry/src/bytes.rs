@@ -37,9 +37,11 @@ fn length(len: usize) -> u64 {
     u64::try_from(len).unwrap_or(u64::MAX)
 }
 
+/// Writes a value in its one byte form.
 pub struct Writer(Vec<u8>);
 
 impl Writer {
+    #[must_use]
     pub fn new(kind: &str) -> Self {
         let mut writer = Self(Vec::new());
         writer.text(kind);
@@ -79,15 +81,20 @@ impl Writer {
         self
     }
 
+    #[must_use]
     pub fn finish(self) -> Vec<u8> {
         self.0
     }
 }
 
+/// Reads a value field by field, in the order it was written.
 pub struct Reader<'a> {
     rest: &'a [u8],
 }
 
+// NOTE(ts): every one of these fails for one reason, that the bytes are not
+// what the caller asked for, and `Malformed` says which.
+#[allow(clippy::missing_errors_doc)]
 impl<'a> Reader<'a> {
     /// Opens a value of one known kind.
     pub fn new(bytes: &'a [u8], kind: &'static str) -> Result<Self, Malformed> {

@@ -6,9 +6,9 @@
 //! and give them bodies in `mesh.rs`.
 
 use myko_entry::{
-    Ballot, ChainHead, ChainId, Entry, EntryId, FreshProof, KeylessId, Keypair, ListChange,
-    ListProposal, ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, RecordVersion, Roles,
-    Root, Sequence, TypeName, Vote,
+    Ballot, ChainHead, ChainId, Entry, EntryId, KeylessId, Keypair, ListChange, ListProposal,
+    ListVersion, NodeId, Outgoing, PrincipalId, PublicKey, RecordVersion, Roles, Root, Sequence,
+    Vote,
 };
 use myko_journal::MemoryJournal;
 pub use myko_node::Shown;
@@ -45,28 +45,10 @@ pub enum JobResult {
     Done(Vec<u8>),
 }
 
-/// A session: a throwaway key, and the statement that lists its rights.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Session {
-    pub key: PublicKey,
-    pub statement: Entry,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Client {
     pub id: KeylessId,
     pub behind: NodeId,
-}
-
-/// What an edge that holds a valid session tries. Each one changes authority
-/// or identity, so it needs a fresh proof.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EdgeAttempt {
-    BindLogin,
-    DelegateToSelf,
-    ChangeGrant,
-    ChangeRole,
-    ChangeOwner,
 }
 
 /// Where a resumed walk starts: after this number of the chain.
@@ -219,22 +201,6 @@ unbuilt! {
 
     /// The transient status `at` shows for a note. `None` once it lapsed.
     Transient: fn status(at: Who, root: Root, entity: &str) -> Option<Vec<u8>>;
-
-    /// A session for `person` held by `edge`, whose list of rights covers
-    /// these roots and types.
-    Sessions: fn session(edge: Who, person: PrincipalId, rights: &[(Root, TypeName)]) -> Session;
-    Sessions: fn session_write(session: &Session, root: Root, draft: &Draft) -> Entry;
-    /// An entry the edge signs with its own key in the session's name.
-    Sessions: fn write_in_session_name(edge: Who, session: &Session, root: Root, draft: &Draft) -> Entry;
-    /// A fresh proof from the session's person, made on `page`'s proof page,
-    /// bound to `attempt`.
-    Sessions: fn fresh_proof(page: Who, session: &Session, attempt: EdgeAttempt) -> FreshProof;
-    /// The proof a silent sign-in obtains on `page`'s proof page, with no
-    /// person present. It names no change.
-    Sessions: fn silent_proof(page: Who, session: &Session) -> FreshProof;
-    /// The entry for `attempt`, signed with the session key. It carries
-    /// `proof` when one is given.
-    Sessions: fn edge_attempt(session: &Session, attempt: EdgeAttempt, proof: Option<&FreshProof>) -> Entry;
 
     /// The voters in `voters` make a checkpoint of everything they hold
     /// under `root`.

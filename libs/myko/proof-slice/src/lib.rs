@@ -11,13 +11,16 @@
 
 mod mesh;
 pub mod plain;
+pub mod provider;
 pub mod reference;
+mod sessions;
 mod unbuilt;
 
 pub use mesh::{
     EVERY_ROLE, Mesh, Outcome, TestNode, Who, World, draft, head_of, named, note, relaxed, removal,
 };
+pub use sessions::{EdgeAttempt, Session};
 pub use unbuilt::{
-    Claim, Client, Commit, Cursor, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,
-    Migration, Replacement, Session, Shown, StartCheck,
+    Claim, Client, Commit, Cursor, EffectRun, Handover, Job, JobResult, LevelReading, Migration,
+    Replacement, Shown, StartCheck,
 };

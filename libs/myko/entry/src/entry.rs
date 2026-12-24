@@ -49,7 +49,8 @@ impl Entry {
                 Content::Change(_)
                 | Content::Receipt(_)
                 | Content::ChangeNodes(_)
-                | Content::Statement(_),
+                | Content::Statement(_)
+                | Content::Through(_),
             )
             | Opened::UnknownKind(_) => None,
         };

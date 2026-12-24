@@ -5192,6 +5192,7 @@ version = "8.1.0"
 dependencies = [
  "myko-entry",
  "myko-journal",
+ "myko-sign-in",
  "thiserror 2.0.20",
 ]
 
@@ -5232,10 +5233,14 @@ dependencies = [
 name = "myko-proof-slice"
 version = "8.1.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "myko-entry",
  "myko-journal",
  "myko-node",
+ "myko-sign-in",
+ "rsa",
+ "serde_json",
  "thiserror 2.0.20",
 ]
 
@@ -5279,6 +5284,18 @@ dependencies = [
  "tungstenite",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "myko-sign-in"
+version = "8.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "myko-entry",
+ "rsa",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -7790,6 +7807,7 @@ dependencies = [
  "pkcs1",
  "pkcs8 0.10.2",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature 2.2.0",
  "spki 0.7.3",
  "subtle",

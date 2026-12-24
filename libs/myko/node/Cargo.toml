@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 myko-entry.workspace = true
 myko-journal.workspace = true
+myko-sign-in.workspace = true
 thiserror = "2"
 
 [features]

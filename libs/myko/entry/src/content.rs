@@ -12,6 +12,7 @@ use crate::{
     header::{ChainHead, ContentHash, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    sign_in::{SignIn, Through},
     statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
     subject::{Payload, Subject, TypeName},
@@ -19,9 +20,10 @@ use crate::{
 
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
-const CHANGE: &str = "myko/change/2";
+const CHANGE: &str = "myko/change/3";
 const RECEIPT: &str = "myko/receipt/1";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
+const THROUGH: &str = "myko/through-session/1";
 
 /// A random value hashed with the content, so a holder of the header cannot
 /// confirm a guess at the content. It also keeps two foundings with equal
@@ -88,6 +90,20 @@ impl Sealed {
             CHANGE => Content::Change(Box::new(Change::read(&mut reader)?)),
             RECEIPT => Content::Receipt(Receipt::read(&mut reader)?),
             CHANGE_NODES => Content::ChangeNodes(ListChange::read(&mut reader)?),
+            THROUGH => {
+                let session = EntryId::parse(reader.text("the session")?)?;
+                let proof = SignIn::read_proof(&mut reader)?;
+                let (kind, mut inner) = Reader::any(reader.bytes("the statement")?)?;
+                let Some(statement) = Statement::read(kind, &mut inner)? else {
+                    return Ok(Opened::UnknownKind(kind.to_owned()));
+                };
+                inner.finish()?;
+                Content::Through(Box::new(Through {
+                    session,
+                    proof,
+                    statement,
+                }))
+            }
             other => match Statement::read(other, &mut reader)? {
                 Some(statement) => Content::Statement(Box::new(statement)),
                 None => return Ok(Opened::UnknownKind(other.to_owned())),
@@ -122,10 +138,11 @@ pub enum Content {
     Receipt(Receipt),
     ChangeNodes(ListChange),
     Statement(Box<Statement>),
+    Through(Box<Through>),
 }
 
 impl Content {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         match self {
             Self::FoundPrincipal(founding) => {
                 let mut writer = Writer::new(FOUND_PRINCIPAL);
@@ -158,6 +175,13 @@ impl Content {
                 writer.finish()
             }
             Self::Statement(statement) => statement.encode(),
+            Self::Through(through) => {
+                let mut writer = Writer::new(THROUGH);
+                writer.text(&through.session.to_string());
+                SignIn::write_proof(through.proof.as_deref(), &mut writer);
+                writer.bytes(&through.statement.encode());
+                writer.finish()
+            }
         }
     }
 }
@@ -201,7 +225,7 @@ pub struct FoundThing {
 
 /// The one statement a change is written under. It stands or falls with that
 /// statement, and no other brings it back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActsBy {
     /// The change is made for the root's owner, and the writer is on the
     /// owner's node list at this version. The list is the owner's own
@@ -213,6 +237,14 @@ pub enum ActsBy {
     /// The change is made for a principal that holds this grant, and the
     /// writer is on that principal's node list at this version.
     Grant { grant: EntryId, list: ListVersion },
+    /// The change is made for the person of this session, and the session's
+    /// key signs it. A person that does not own the root names their grant.
+    /// A change of a control type carries a fresh proof.
+    Session {
+        session: EntryId,
+        grant: Option<EntryId>,
+        proof: Option<Box<SignIn>>,
+    },
 }
 
 /// How far a change sits above the changes it names: one more than the
@@ -450,10 +482,6 @@ pub enum Authority {
     Strict(Decision),
 }
 
-/// A person's proof, made for one change, as the provider issued it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FreshProof(pub Arc<[u8]>);
-
 /// One change to one entity or edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
@@ -465,7 +493,6 @@ pub struct Change {
     pub subject: Subject,
     pub edit: Edit,
     pub authority: Authority,
-    pub fresh_proof: Option<FreshProof>,
     pub time: WallTime,
 }
 
@@ -491,6 +518,19 @@ impl Change {
             ActsBy::Designation(list) => writer.tag(1).u64(list.get()),
             ActsBy::Statement(entry) => writer.tag(2).text(&entry.to_string()),
             ActsBy::Grant { grant, list } => writer.tag(3).text(&grant.to_string()).u64(list.get()),
+            ActsBy::Session {
+                session,
+                grant,
+                proof,
+            } => {
+                writer.tag(4).text(&session.to_string());
+                match grant {
+                    Some(grant) => writer.tag(1).text(&grant.to_string()),
+                    None => writer.tag(0),
+                };
+                SignIn::write_proof(proof.as_deref(), writer);
+                &mut *writer
+            }
         };
         writer.bytes(&self.group.0);
         self.ty.write(writer);
@@ -505,10 +545,6 @@ impl Change {
                 decision.write(writer);
             }
         }
-        match &self.fresh_proof {
-            Some(proof) => writer.tag(1).bytes(&proof.0),
-            None => writer.tag(0),
-        };
         writer.u64(self.time.0);
     }
 
@@ -522,6 +558,15 @@ impl Change {
                 3 => ActsBy::Grant {
                     grant: EntryId::parse(reader.text("the grant")?)?,
                     list: ListVersion::read(reader)?,
+                },
+                4 => ActsBy::Session {
+                    session: EntryId::parse(reader.text("the session")?)?,
+                    grant: match reader.tag("the grant")? {
+                        0 => None,
+                        1 => Some(EntryId::parse(reader.text("the grant")?)?),
+                        tag => return Err(Malformed::UnknownTag { what: "grant", tag }),
+                    },
+                    proof: SignIn::read_proof(reader)?,
                 },
                 tag => {
                     return Err(Malformed::UnknownTag {
@@ -544,16 +589,6 @@ impl Change {
                 tag => {
                     return Err(Malformed::UnknownTag {
                         what: "authority",
-                        tag,
-                    });
-                }
-            },
-            fresh_proof: match reader.tag("the fresh proof")? {
-                0 => None,
-                1 => Some(FreshProof(reader.bytes("the fresh proof")?.into())),
-                tag => {
-                    return Err(Malformed::UnknownTag {
-                        what: "fresh proof",
                         tag,
                     });
                 }

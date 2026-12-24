@@ -30,7 +30,6 @@ fn change(writer: NodeId, owner: PrincipalId) -> Content {
         subject: Subject::Entity("note".into()),
         edit: Edit::Remove(Seen::default()),
         authority: Authority::Relaxed,
-        fresh_proof: None,
         time: WallTime(0),
     }))
 }

@@ -42,14 +42,17 @@
 
 pub mod engine;
 pub mod reference;
+pub mod session;
 
 use myko_entry::{
-    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList, Opened,
-    Place, PrincipalId, PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span, Statement,
-    WallTime, is_majority,
+    Access, ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery,
+    Durable, EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList,
+    Opened, Place, PrincipalId, PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span,
+    Statement, WallTime, is_majority,
 };
 use myko_journal::Shelf;
+
+use session::Used;
 
 use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, Verdict};
 
@@ -164,8 +167,31 @@ impl Kept {
     pub(crate) fn statement(&self) -> Option<&Statement> {
         match &self.body {
             Body::Read(Content::Statement(statement)) => Some(statement),
+            Body::Read(Content::Through(through)) => Some(&through.statement),
             _ => None,
         }
+    }
+
+    /// The chains this entry opens: its own, when it is the first of one,
+    /// and those of a session's key under each root the session reaches. A
+    /// chain id is the hash of a key and a root, so whoever says it is right.
+    pub(crate) fn openings(&self) -> Vec<(ChainId, (PublicKey, Root))> {
+        let session = match self.statement() {
+            Some(Statement::Session(session)) => Some(&session.terms),
+            _ => None,
+        };
+        let reached = session.into_iter().flat_map(|terms| {
+            terms
+                .rights()
+                .iter()
+                .map(|right| right.root)
+                .chain([self.root])
+                .map(|root| (ChainId::of(&terms.key, &root), (terms.key, root)))
+        });
+        [(self.chain, (self.key, self.root))]
+            .into_iter()
+            .chain(reached)
+            .collect()
     }
 
     pub(crate) const fn receipt(&self) -> Option<&Receipt> {
@@ -204,8 +230,9 @@ pub trait View {
 
     /// Whether something permitted names `key` as a signer under `root`: the
     /// owner's node list, an acts-for statement or a grant of its node, a
-    /// grant to a principal that lists it, or a lending the owner accepted,
-    /// which names the lent node and the lender's voters.
+    /// grant to a principal that lists it, a lending the owner accepted,
+    /// which names the lent node and the lender's voters, a page the owner's
+    /// people sign in on, or a session of the owner that reaches the root.
     fn is_named(&self, root: &Root, key: &PublicKey) -> bool;
 
     /// The borrower's halves of a lending.
@@ -219,6 +246,9 @@ pub trait View {
 
     /// The receipts that name a head for `chain` at `number` or later.
     fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
+
+    /// The keys of the sessions of `person` under `owner`.
+    fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey>;
 
     /// Whether the chain of `key` under `root` has an entry whose content
     /// this node does not know.
@@ -346,23 +376,24 @@ pub fn admit<V: View>(view: &V, kept: &Kept) -> Admission {
 }
 
 /// Whether a permitted entry needs nothing else to name its signer. A
-/// founding is signed before anything under its root is. A lender speaks
-/// under a root that is not its own, and its founding names who signs.
+/// founding is signed before anything under its root is. A lender, and a
+/// person who ends a session, speaks under a root that is not its own, and
+/// its founding names who signs.
 ///
 /// Such an entry names nobody for the rest of its chain. A lending does so
 /// once the borrower accepts it.
 fn introduces_its_signer<V: View>(view: &V, kept: &Kept) -> bool {
-    let lends = |statement: &Statement| matches!(statement, Statement::Lending(_));
     match &kept.body {
         Body::Read(Content::FoundPrincipal(_) | Content::FoundThing(_)) => true,
         Body::Read(Content::Statement(statement)) => match &**statement {
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
-                view.kept(&removed)
-                    .and_then(Kept::statement)
-                    .is_some_and(lends)
+                matches!(
+                    view.kept(&removed).and_then(Kept::statement),
+                    Some(Statement::Lending(_) | Statement::Session(_))
+                )
             }
-            statement => lends(statement),
+            statement => matches!(statement, Statement::Lending(_)),
         },
         _ => false,
     }
@@ -428,12 +459,35 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
                     .is_some_and(|member| member.key == *key && member.roles.signs_receipts()),
             Refusal::NotAReceiptSigner,
         ),
-        Content::Statement(statement) => permit_statement(view, kept, statement, owner),
+        Content::Statement(statement) => permit_statement(view, kept, statement, owner, Voice::Key),
+        Content::Through(through) => {
+            let used = session::used(view, kept, &through.session, owner)?;
+            if kept.root != Root::Principal(owner.id) && !used.terms.reaches(&kept.root) {
+                return Err(Verdict::Refused(Refusal::OutsideSessionRights));
+            }
+            session::proven(view, kept, content, through.proof.as_deref(), owner, &used)?;
+            permit_statement(
+                view,
+                kept,
+                &through.statement,
+                owner,
+                Voice::Person(used.person),
+            )
+        }
         Content::Change(change) => {
             permit_change(view, kept, change, owner)?;
             agreed(change, owner, &kept.root)
         }
     }
+}
+
+/// Who speaks in a statement.
+#[derive(Clone, Copy)]
+enum Voice {
+    /// The key that signed the entry.
+    Key,
+    /// A person, whose proof in the entry names the statement.
+    Person(PrincipalId),
 }
 
 /// Whether the signer of a statement may state it under the root.
@@ -442,13 +496,17 @@ fn permit_statement<V: View>(
     kept: &Kept,
     statement: &Statement,
     owner: Owner<'_>,
+    voice: Voice,
 ) -> Result<(), Verdict> {
     let (key, root) = (&kept.key, &kept.root);
     // NOTE(ts): a statement for a principal is signed by one of its voters.
     // One signature is enough until strict commit asks for a majority. A
     // node that only signs receipts speaks for nobody.
-    let signed_by = |nodes: &NodeList| {
-        if votes(nodes, key) {
+    let signed_by = |principal: &PrincipalId, nodes: &NodeList| {
+        if match voice {
+            Voice::Key => votes(nodes, key),
+            Voice::Person(person) => person == *principal,
+        } {
             Ok(())
         } else {
             Err(Verdict::Refused(Refusal::NotTheirStatement))
@@ -468,7 +526,21 @@ fn permit_statement<V: View>(
         Statement::ActsFor(acts) if acts.principal != owner.id => {
             Err(Verdict::Refused(Refusal::Misplaced))
         }
-        Statement::ActsFor(_) | Statement::Grant(_) => signed_by(owner.nodes),
+        Statement::ActsFor(_) | Statement::Grant(_) => signed_by(&owner.id, owner.nodes),
+        // NOTE(ts): these serve every thing of an owner, so they sit with
+        // the owner and under none of the things.
+        Statement::Login(_)
+        | Statement::SignInPage(_)
+        | Statement::IssuerKeys(_)
+        | Statement::Session(_)
+            if *root != Root::Principal(owner.id) =>
+        {
+            Err(Verdict::Refused(Refusal::Misplaced))
+        }
+        Statement::Login(_) | Statement::SignInPage(_) | Statement::IssuerKeys(_) => {
+            signed_by(&owner.id, owner.nodes)
+        }
+        Statement::Session(stated) => session::signed_in_for(view, kept, stated, owner),
         Statement::Lending(lending) if lending.borrower != owner.id => {
             Err(Verdict::Refused(Refusal::Misplaced))
         }
@@ -476,7 +548,7 @@ fn permit_statement<V: View>(
             let lender = principal(view, &lending.lender).ok_or(Verdict::Pending(
                 Awaiting::Founding(Root::Principal(lending.lender)),
             ))?;
-            signed_by(&lender.nodes)?;
+            signed_by(&lending.lender, &lender.nodes)?;
             if lender.nodes.member(&lending.node).is_some() {
                 Ok(())
             } else {
@@ -486,7 +558,7 @@ fn permit_statement<V: View>(
         // NOTE(ts): the signer is checked before the lending is read, so a
         // node that is not the borrower's learns nothing by asking.
         Statement::LendingAccepted(accepted) => {
-            signed_by(owner.nodes)?;
+            signed_by(&owner.id, owner.nodes)?;
             match named(view, &accepted.lending, root)? {
                 Statement::Lending(_) => Ok(()),
                 _ => Err(Verdict::Refused(Refusal::NotAStatement)),
@@ -501,7 +573,20 @@ fn permit_statement<V: View>(
                 // NOTE(ts): a removal is never withdrawn. A write it cut
                 // would stand again.
                 Statement::Removal(_) => Err(Verdict::Refused(Refusal::NotAStatement)),
-                removed => signed_by(speaker(view, removed, owner).map_err(Verdict::Pending)?),
+                Statement::Session(session) => {
+                    let by = match voice {
+                        Voice::Key => session::Ends::Key(key),
+                        Voice::Person(person) => session::Ends::Person(person),
+                    };
+                    session::may_end(view, &removed, session, owner, by)
+                }
+                Statement::Lending(lending) => {
+                    let lender = principal(view, &lending.lender).ok_or(Verdict::Pending(
+                        Awaiting::Founding(Root::Principal(lending.lender)),
+                    ))?;
+                    signed_by(&lending.lender, &lender.nodes)
+                }
+                _ => signed_by(&owner.id, owner.nodes),
             }
         }
     }
@@ -522,23 +607,9 @@ fn named<'a, V: View>(view: &'a V, id: &EntryId, root: &Root) -> Result<&'a Stat
     }
     match &kept.body {
         Body::Read(Content::Statement(statement)) => Ok(statement),
+        Body::Read(Content::Through(through)) => Ok(&through.statement),
         Body::Read(_) => Err(Verdict::Refused(Refusal::NotAStatement)),
         Body::Withheld | Body::Unread(_) | Body::Malformed(_) => Err(waiting),
-    }
-}
-
-/// The node list of the principal a statement speaks for. A lending speaks
-/// for its lender, and every other statement for the owner of its root.
-fn speaker<'a, V: View>(
-    view: &'a V,
-    statement: &Statement,
-    owner: Owner<'a>,
-) -> Result<&'a NodeList, Awaiting> {
-    match statement {
-        Statement::Lending(lending) => principal(view, &lending.lender)
-            .map(|lender| &lender.nodes)
-            .ok_or(Awaiting::Founding(Root::Principal(lending.lender))),
-        _ => Ok(owner.nodes),
     }
 }
 
@@ -553,13 +624,6 @@ fn permit_change<V: View>(
 ) -> Result<(), Verdict> {
     let (key, root) = (&kept.key, &kept.root);
     let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
-    let covers = |grant: &Grant| {
-        if grant.allows(Access::Write, &change.ty, &change.subject) {
-            Ok(())
-        } else {
-            refused(Refusal::OutsideGrant)
-        }
-    };
     match &change.by {
         ActsBy::Designation(_) if change.made_for != owner.id => refused(Refusal::NamesNoGrant),
         ActsBy::Designation(list) | ActsBy::Grant { list, .. } if *list != ListVersion::FIRST => {
@@ -579,14 +643,30 @@ fn permit_change<V: View>(
             if !designated_as(&theirs.nodes, &change.writer, key) {
                 return refused(Refusal::NotDesignated);
             }
-            match named(view, grant, root)? {
-                Statement::Grant(grant) => {
-                    if grant.holder != Holder::Principal(change.made_for) {
-                        return refused(Refusal::NotTheStatedActor);
-                    }
-                    covers(grant)
-                }
-                _ => refused(Refusal::NotAStatement),
+            granted(view, grant, root, change)
+        }
+        ActsBy::Session {
+            session,
+            grant,
+            proof,
+        } => {
+            let used = session::used(view, kept, session, owner)?;
+            if NodeId::of_first_key(key) != change.writer || used.person != change.made_for {
+                return refused(Refusal::NotTheStatedActor);
+            }
+            // NOTE(ts): a control type decides who decides, so the word of
+            // a session is not enough. The rights list never names one, and
+            // the proof stands in for it.
+            if &*change.ty.package == CONTROL {
+                let content = Content::Change(Box::new(change.clone()));
+                session::proven(view, kept, &content, proof.as_deref(), owner, &used)?;
+            } else if !used.terms.allows(root, &change.ty) {
+                return refused(Refusal::OutsideSessionRights);
+            }
+            match grant {
+                Some(grant) => granted(view, grant, root, change),
+                None if change.made_for == owner.id => Ok(()),
+                None => refused(Refusal::NamesNoGrant),
             }
         }
         ActsBy::Statement(id) => {
@@ -615,7 +695,7 @@ fn permit_change<V: View>(
                         return refused(Refusal::NotAStatement);
                     };
                     actor(holder, owner.id)?;
-                    covers(grant)
+                    covers(grant, change)
                 }
                 Statement::Lending(lending) => {
                     actor(lending.node, lending.borrower)?;
@@ -628,11 +708,35 @@ fn permit_change<V: View>(
                         Ok(())
                     }
                 }
-                Statement::NodeKey(_) | Statement::LendingAccepted(_) | Statement::Removal(_) => {
-                    refused(Refusal::NotAStatement)
-                }
+                _ => refused(Refusal::NotAStatement),
             }
         }
+    }
+}
+
+/// Whether `grant` is held by the principal a change is made for, and covers
+/// the change.
+fn granted<V: View>(
+    view: &V,
+    grant: &EntryId,
+    root: &Root,
+    change: &Change,
+) -> Result<(), Verdict> {
+    let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
+    match named(view, grant, root)? {
+        Statement::Grant(grant) if grant.holder != Holder::Principal(change.made_for) => {
+            refused(Refusal::NotTheStatedActor)
+        }
+        Statement::Grant(grant) => covers(grant, change),
+        _ => refused(Refusal::NotAStatement),
+    }
+}
+
+fn covers(grant: &Grant, change: &Change) -> Result<(), Verdict> {
+    if grant.allows(Access::Write, &change.ty, &change.subject) {
+        Ok(())
+    } else {
+        Err(Verdict::Refused(Refusal::OutsideGrant))
     }
 }
 
@@ -659,6 +763,8 @@ pub struct Rests {
     owner: bool,
     /// The voters of this lender, by a removal.
     lender: Option<PrincipalId>,
+    /// Everybody who may end this session or withdraw what it rests on.
+    session: Option<EntryId>,
 }
 
 /// What a permitted entry's judgment read of the clock and of receipts.
@@ -707,21 +813,30 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     if standing.verdict != Verdict::Accepted || standing.provisional {
         return standing;
     }
-    let hides = |nodes: &NodeList| {
-        nodes
-            .members()
-            .iter()
-            .any(|member| member.roles.votes() && view.hides(&kept.root, &member.key))
-    };
     let Rests {
         owner: rests,
         lender,
+        session,
     } = judged.rests;
-    standing.provisional = rests && owner(view, &kept.root).is_ok_and(|owner| hides(owner.nodes))
-        || lender
-            .and_then(|lender| principal(view, &lender))
-            .is_some_and(|lender| hides(&lender.nodes));
+    let hides = |id: &PrincipalId| hides_the_word_of(view, &kept.root, id);
+    standing.provisional = rests && owner(view, &kept.root).is_ok_and(|owner| hides(&owner.id))
+        || lender.is_some_and(|lender| hides(&lender))
+        || session.is_some_and(|session| session::hides_an_end(view, &session));
     standing
+}
+
+/// Whether an entry that speaks for `id` under `root` is held here as a
+/// header alone: one of a voter, or of the principal's own session.
+fn hides_the_word_of<V: View>(view: &V, root: &Root, id: &PrincipalId) -> bool {
+    let voters = principal(view, id)
+        .into_iter()
+        .flat_map(|founding| founding.nodes.members())
+        .filter(|member| member.roles.votes())
+        .map(|member| member.key);
+    let sessions = owner(view, root)
+        .into_iter()
+        .flat_map(|owner| view.session_keys(&owner.id, id));
+    voters.chain(sessions).any(|key| view.hides(root, &key))
 }
 
 /// Whether a statement allowed an entry at its point in its chain.
@@ -748,12 +863,29 @@ impl Force {
 /// How `kept` stands, whether or not the view holds it.
 pub fn judge<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
     if let Err(verdict) = link(view, kept) {
-        return Judged::of(false, verdict);
+        return Judged::of(false, unlinked(view, kept, verdict));
     }
     match admit(view, kept) {
         Admission::Unnamed(verdict) => Judged::of(false, verdict),
         Admission::Permitted | Admission::Not(Verdict::Withheld) => judge_force(view, kept, now),
         Admission::Not(verdict) => Judged::of(true, verdict),
+    }
+}
+
+/// The answer to an entry that is not linked for the reason in `verdict`.
+///
+/// Whether a session allows an entry is read from the entry and the session
+/// alone, and a session never changes. So one it does not allow is refused at
+/// once, and nobody waits for the entries before it.
+pub fn unlinked<V: View>(view: &V, kept: &Kept, verdict: Verdict) -> Verdict {
+    if !matches!(verdict, Verdict::Pending(Awaiting::Predecessor { .. })) {
+        return verdict;
+    }
+    match permit(view, kept) {
+        Err(
+            refused @ Verdict::Refused(Refusal::OutsideSessionRights | Refusal::NotTheSessionKey),
+        ) => refused,
+        _ => verdict,
     }
 }
 
@@ -908,6 +1040,16 @@ fn force_of<V: View>(
         // A designated node of the root's owner rests on nothing.
         ActsBy::Designation(_) => return Force::Final,
         ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => id,
+        ActsBy::Session { session, grant, .. } => {
+            judged.rests.owner |= grant.is_some();
+            judged.rests.session = Some(*session);
+            let reads = &mut judged.reads;
+            let force = session::holds(view, kept, session, now, reads);
+            return match grant {
+                Some(grant) => force.and(under(view, kept, grant, now, reads)),
+                None => force,
+            };
+        }
     };
     judged.rests.owner = true;
     let reads = &mut judged.reads;

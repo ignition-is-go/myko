@@ -7,8 +7,8 @@ use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
     ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
-    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
-    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
+    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, SessionTerms,
+    Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -18,7 +18,7 @@ use crate::{
     standing::{
         Kept, Standing,
         engine::{Engine, Moves},
-        reference::standing,
+        reference::{openings, standing},
     },
     state::{Shown, State},
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
@@ -75,7 +75,7 @@ pub enum WriteError {
 }
 
 /// Whom a write is made for, and what lets this node make it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Acting {
     made_for: PrincipalId,
     by: ActsBy,
@@ -174,10 +174,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let starts = journal.start()?;
         let records = load(&journal)?;
         let mut engine = Engine::new(env.clock.now());
-        let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
-            .iter()
-            .filter_map(|record| Some((record.header().chain(), record.header().opening()?)))
-            .collect();
+        let openings = openings(&records.iter().map(Record::durable).collect::<Vec<_>>());
         for record in &records {
             if let Some(opening) = openings.get(&record.header().chain()) {
                 engine.arrive(Kept::of(record.durable(), *opening));
@@ -468,6 +465,60 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.change(root, acting, draft, group)
     }
 
+    /// Writes one change under `root` in a session, as the person who signed
+    /// in for it. This node is the one that holds the session's key.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write_for`]. Refuses a session that has ended, and a change
+    /// outside its rights.
+    pub fn write_in_session(
+        &mut self,
+        root: Root,
+        session: EntryId,
+        draft: Draft,
+    ) -> Result<Entry, WriteError> {
+        self.at_level(&root, &draft.ty)?;
+        self.expire()?;
+        let (_, person) =
+            self.session(&session)
+                .ok_or(WriteError::NotAccepted(Verdict::Pending(
+                    Awaiting::Statement(session),
+                )))?;
+        let grant = if self.owner_or_refuse(&root)? == person {
+            None
+        } else {
+            self.engine
+                .grant_for(&root, &person, &self.key(), &draft.ty, &draft.subject)
+        };
+        let acting = Acting {
+            made_for: person,
+            by: ActsBy::Session {
+                session,
+                grant,
+                proof: None,
+            },
+        };
+        let group = self.group();
+        self.change(root, acting, draft, group)
+    }
+
+    /// What a session says and whose it is, while it holds by what this node
+    /// has heard and by its clock at its last reading.
+    #[must_use]
+    pub fn session(&self, session: &EntryId) -> Option<(&SessionTerms, PrincipalId)> {
+        self.engine
+            .session(session)
+            .map(|(session, person)| (&session.terms, person))
+    }
+
+    /// The pages, logins and providers' keys that `owner` stated and did not
+    /// withdraw. A sign-in is checked against these.
+    #[must_use]
+    pub fn sign_ins(&self, owner: &PrincipalId) -> Vec<(EntryId, &Statement)> {
+        self.engine.sign_ins(owner)
+    }
+
     /// Writes a statement under `root`.
     ///
     /// # Errors
@@ -532,7 +583,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             subject: draft.subject,
             edit,
             authority: draft.authority,
-            fresh_proof: None,
             time: self.env.clock.now(),
         }))
     }
@@ -764,7 +814,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if to >= at.level {
             let acting = self.for_owner(&root)?;
             for (draft, group) in self.rewrites(root, &package, at, to)? {
-                self.change(root, acting, draft, group)?;
+                self.change(root, acting.clone(), draft, group)?;
             }
         }
         let mut values = Vec::new();

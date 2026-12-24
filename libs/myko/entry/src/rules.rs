@@ -116,7 +116,6 @@ fn change(edit: Edit, authority: Authority) -> Content {
         subject: Subject::Entity("note".into()),
         edit,
         authority,
-        fresh_proof: None,
         time: WallTime(0),
     }))
 }
@@ -1042,7 +1041,6 @@ fn control((ty, subject): (TypeName, Subject), edit: Edit, authority: Authority)
         subject,
         edit,
         authority,
-        fresh_proof: None,
         time: WallTime(0),
     }
 }

@@ -17,16 +17,17 @@ mod key;
 mod level;
 #[cfg(test)]
 mod rules;
+mod sign_in;
 mod statement;
 #[cfg(test)]
 mod statement_rules;
 mod strict;
 mod subject;
 
-pub use bytes::Malformed;
+pub use bytes::{Malformed, Reader, Writer};
 pub use content::{
     ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
-    FreshProof, Group, Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+    Group, Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
 };
 pub use entry::{
     Delivery, Durable, Entry, Placed, Transient, Unsigned, Unsound, Unverified, Verified, stored,
@@ -39,6 +40,10 @@ pub use header::{
 pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
+pub use sign_in::{
+    IssuerKey, IssuerKeys, Login, Right, Session, SessionTerms, SignIn, SignInPage, SignsInFor,
+    Through,
+};
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
     Span, Statement,

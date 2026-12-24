@@ -30,13 +30,14 @@ use std::{
 
 use myko_entry::{
     Access, ActsBy, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder, NodeId,
-    PrincipalId, PublicKey, Removed, Root, Sequence, Statement, Subject, TypeName, WallTime,
+    PrincipalId, PublicKey, Removed, Root, Sequence, Session, Statement, Subject, TypeName,
+    WallTime,
 };
 use myko_journal::Shelf;
 
 use super::{
     Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Standing, Verdict, View,
-    admit, answer, judge, judge_force, link, owner, under,
+    admit, answer, in_force, judge, judge_force, link, owner, session, under, unlinked,
 };
 
 /// A question linking and permission ask whose answer can change. An entry
@@ -97,6 +98,12 @@ struct Facts {
     /// The grants a principal holds under a root.
     grants: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     acceptances: BTreeMap<EntryId, BTreeSet<EntryId>>,
+    /// The sessions that reach a root, whoever owns it.
+    reaching: BTreeMap<Root, BTreeSet<EntryId>>,
+    /// The keys of a person's sessions under an owner, the owner first.
+    session_keys: BTreeMap<(PrincipalId, PrincipalId), BTreeSet<PublicKey>>,
+    /// What an owner stated of how people sign in.
+    sign_ins: BTreeMap<PrincipalId, BTreeSet<EntryId>>,
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The receipts that name a head for a chain, by the head's number.
     receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
@@ -249,6 +256,9 @@ impl Facts {
             Content::FoundThing(founding) => {
                 let owner = founding.owner;
                 self.name_list(root, &owner, false, &mut changed);
+                for session in Self::listed(self.reaching.get(&root)) {
+                    self.name_session(root, &session, &mut changed);
+                }
             }
             Content::Receipt(receipt) => {
                 for head in receipt.heads() {
@@ -266,6 +276,10 @@ impl Facts {
             }
             Content::Statement(statement) => {
                 let statement = statement.clone();
+                self.permit_statement(id, root, &statement, &mut changed);
+            }
+            Content::Through(through) => {
+                let statement = through.statement.clone();
                 self.permit_statement(id, root, &statement, &mut changed);
             }
             Content::Change(_) | Content::ChangeNodes(_) => {}
@@ -310,6 +324,53 @@ impl Facts {
             }
             // A lending names nobody until the borrower accepts it.
             Statement::Lending(_) | Statement::NodeKey(_) => {}
+            Statement::Login(_) | Statement::IssuerKeys(_) => self.sign_in_by(root, id),
+            Statement::SignInPage(page) => {
+                self.sign_in_by(root, id);
+                self.name_node(root, page.node, changed);
+            }
+            Statement::Session(session) => self.permit_session(id, root, session, changed),
+        }
+    }
+
+    fn sign_in_by(&mut self, root: Root, id: EntryId) {
+        if let Root::Principal(owner) = root {
+            self.sign_ins.entry(owner).or_default().insert(id);
+        }
+    }
+
+    fn permit_session(
+        &mut self,
+        id: EntryId,
+        root: Root,
+        session: &Session,
+        changed: &mut Vec<Asked>,
+    ) {
+        if let (Root::Principal(owner), Some(person)) = (root, session::person_of(self, session)) {
+            self.session_keys
+                .entry((owner, person))
+                .or_default()
+                .insert(session.terms.key);
+        }
+        self.name_key(root, session.terms.key, changed);
+        for right in session.terms.rights() {
+            self.reaching.entry(right.root).or_default().insert(id);
+            self.name_session(right.root, &id, changed);
+        }
+    }
+
+    /// Names the key of a session under a root it reaches, once the root's
+    /// owner is known to be the one the session is under. Else a stranger
+    /// could name keys under what it does not own.
+    fn name_session(&mut self, root: Root, id: &EntryId, changed: &mut Vec<Asked>) {
+        if let Some((began, Statement::Session(session))) = self
+            .kept
+            .get(id)
+            .and_then(|kept| Some((kept, kept.statement()?)))
+            && owner(self, &root).is_ok_and(|owner| began.root == Root::Principal(owner.id))
+        {
+            let key = session.terms.key;
+            self.name_key(root, key, changed);
         }
     }
 
@@ -394,6 +455,10 @@ impl View for Facts {
             .collect()
     }
 
+    fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey> {
+        Self::listed(self.session_keys.get(&(*owner, *person)))
+    }
+
     fn hides(&self, root: &Root, key: &PublicKey) -> bool {
         self.hidden
             .get(&(*root, *key))
@@ -428,6 +493,10 @@ pub struct Engine {
     dependents: Dependents,
     judgments: u64,
 }
+
+/// An id no entry has, short of a hash that is all zeros.
+const NO_ENTRY: &str =
+    "entry-blake3:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The shelf of each entry that an arrival or the clock put on a new one.
 pub type Moves = Vec<(EntryId, Shelf)>;
@@ -542,8 +611,7 @@ impl Engine {
         ty: &TypeName,
         subject: &Subject,
     ) -> Option<EntryId> {
-        let chain = ChainId::of(key, root);
-        let after = self.last(&chain);
+        let next = self.next(key, root)?;
         self.facts
             .grants
             .get(&(*root, *holder))
@@ -551,19 +619,6 @@ impl Engine {
             .flatten()
             .filter_map(|id| match self.facts.kept.get(id)?.statement()? {
                 Statement::Grant(grant) if grant.allows(Access::Write, ty, subject) => {
-                    // The next entry of the writer's chain. Nothing holds it,
-                    // so its own id reads nothing.
-                    let next = Kept {
-                        id: *id,
-                        chain,
-                        number: after.map_or(Some(Sequence::FIRST), |head| head.number.next())?,
-                        key: *key,
-                        root: *root,
-                        rules: myko_entry::RuleSet::CURRENT,
-                        before: after.map(|head| head.entry),
-                        founds: None,
-                        body: Body::Withheld,
-                    };
                     let force = under(&self.facts, &next, id, self.now, &mut Reads::default());
                     let allows = !matches!(force, Force::Lapsed(_));
                     let end = grant.not_after.map_or(u64::MAX, |end| end.0);
@@ -575,6 +630,63 @@ impl Engine {
             .map(|(_, _, Reverse(id))| id)
     }
 
+    /// The next entry of the chain of `key` under `root`. Nothing holds it,
+    /// so its id is of no entry, and its content is not known.
+    fn next(&self, key: &PublicKey, root: &Root) -> Option<Kept> {
+        let chain = ChainId::of(key, root);
+        let after = self.last(&chain);
+        Some(Kept {
+            id: EntryId::parse(NO_ENTRY).ok()?,
+            chain,
+            number: after.map_or(Some(Sequence::FIRST), |head| head.number.next())?,
+            key: *key,
+            root: *root,
+            rules: myko_entry::RuleSet::CURRENT,
+            before: after.map(|head| head.entry),
+            founds: None,
+            body: Body::Withheld,
+        })
+    }
+
+    /// The session `id` and its person, while an entry written under it now
+    /// would stand.
+    pub(crate) fn session(&self, id: &EntryId) -> Option<(&Session, PrincipalId)> {
+        let kept = self.facts.kept.get(id)?;
+        let Statement::Session(session) = kept.statement()? else {
+            return None;
+        };
+        if !self.facts.permitted.contains(id) {
+            return None;
+        }
+        let next = self.next(&session.terms.key, &kept.root)?;
+        let force = session::holds(&self.facts, &next, id, self.now, &mut Reads::default());
+        let forked = self.facts.fork_point(&next.chain).is_some();
+        (!forked && !matches!(force, Force::Lapsed(_)))
+            .then(|| Some((session, session::person_of(&self.facts, session)?)))?
+    }
+
+    /// The pages, logins and provider's keys that `owner` stated and did not
+    /// withdraw.
+    pub(crate) fn sign_ins(&self, owner: &PrincipalId) -> Vec<(EntryId, &Statement)> {
+        self.facts
+            .sign_ins
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.facts.kept.get(id))
+            .filter(|kept| {
+                in_force(&self.facts, kept)
+                    && !self.facts.removals_of(&kept.id).iter().any(|removal| {
+                        self.facts
+                            .kept
+                            .get(removal)
+                            .is_some_and(|removal| in_force(&self.facts, removal))
+                    })
+            })
+            .filter_map(|kept| Some((kept.id, kept.statement()?)))
+            .collect()
+    }
+
     /// How `kept` would stand if it arrived now. Nothing changes.
     pub(crate) fn would(&self, kept: &Kept) -> Standing {
         answer(&self.facts, kept, &judge(&self.facts, kept, self.now))
@@ -584,9 +696,7 @@ impl Engine {
     /// its header alone.
     pub(crate) fn arrive(&mut self, kept: Kept) -> Moves {
         let id = kept.id;
-        self.openings
-            .entry(kept.chain)
-            .or_insert((kept.key, kept.root));
+        self.openings.extend(kept.openings());
         self.facts.uncover(&id);
         // The entry is placed again, now with what it says.
         self.facts.in_chain.remove(&id);
@@ -675,7 +785,9 @@ impl Engine {
         self.judgments = self.judgments.saturating_add(1);
         let mut changed = Vec::new();
         if !self.facts.linked.contains(&id) {
-            let (linked, asked) = self.facts.trace(|facts| link(facts, kept));
+            let (linked, asked) = self
+                .facts
+                .trace(|facts| link(facts, kept).map_err(|verdict| unlinked(facts, kept, verdict)));
             if let Err(verdict) = linked {
                 self.wait(id, asked);
                 self.set(id, Judged::of(false, verdict), before);
@@ -736,21 +848,18 @@ impl Engine {
     /// Lists a newly permitted entry under the statement it names, or under
     /// the heads it names.
     fn register(&mut self, id: &EntryId) {
-        let Some(Body::Read(content)) = self.facts.kept.get(id).map(|kept| &kept.body) else {
+        let Some(kept) = self.facts.kept.get(id) else {
             return;
         };
-        let heads = match content {
-            Content::Change(change) => {
-                if let ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } = &change.by {
-                    self.dependents.users.entry(*named).or_default().insert(*id);
+        let heads = match (&kept.body, kept.statement()) {
+            (Body::Read(Content::Change(change)), _) => {
+                for named in self.named_by(&change.by) {
+                    self.dependents.users.entry(named).or_default().insert(*id);
                 }
                 return;
             }
-            Content::Receipt(receipt) => receipt.heads(),
-            Content::Statement(statement) => match &**statement {
-                Statement::Removal(removal) => removal.last(),
-                _ => return,
-            },
+            (Body::Read(Content::Receipt(receipt)), _) => receipt.heads(),
+            (_, Some(Statement::Removal(removal))) => removal.last(),
             _ => return,
         };
         for head in heads {
@@ -759,6 +868,25 @@ impl Engine {
                 .entry(head.entry)
                 .or_default()
                 .insert(*id);
+        }
+    }
+
+    /// The statements a change rests on.
+    fn named_by(&self, by: &ActsBy) -> Vec<EntryId> {
+        match by {
+            ActsBy::Designation(_) => Vec::new(),
+            ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } => vec![*named],
+            ActsBy::Session { session, grant, .. } => {
+                let stated = self.facts.kept.get(session).and_then(Kept::statement);
+                let mut named = match stated {
+                    Some(Statement::Session(stated)) => {
+                        session::rests_on(*session, stated).to_vec()
+                    }
+                    _ => vec![*session],
+                };
+                named.extend(grant);
+                named
+            }
         }
     }
 
@@ -855,8 +983,11 @@ impl Engine {
         if !self.facts.permitted.contains(id) {
             return Vec::new();
         }
-        match self.facts.kept.get(id).map(|kept| &kept.body) {
-            Some(Body::Read(Content::Receipt(receipt))) => {
+        let Some(kept) = self.facts.kept.get(id) else {
+            return Vec::new();
+        };
+        match (&kept.body, kept.statement()) {
+            (Body::Read(Content::Receipt(receipt)), _) => {
                 let mut resting = Vec::new();
                 for head in receipt.heads() {
                     // The entries past the fork of a chain it names, which
@@ -873,9 +1004,7 @@ impl Engine {
                 }
                 resting
             }
-            Some(Body::Read(Content::Statement(statement))) => {
-                self.resting_on_statement(id, statement)
-            }
+            (_, Some(statement)) => self.resting_on_statement(id, statement),
             _ => Vec::new(),
         }
     }
@@ -883,7 +1012,13 @@ impl Engine {
     fn resting_on_statement(&self, id: &EntryId, statement: &Statement) -> Vec<EntryId> {
         let users = |id: &EntryId| Facts::listed(self.dependents.users.get(id));
         match statement {
-            Statement::Grant(_) | Statement::ActsFor(_) | Statement::Lending(_) => users(id),
+            Statement::Grant(_)
+            | Statement::ActsFor(_)
+            | Statement::Lending(_)
+            | Statement::Login(_)
+            | Statement::SignInPage(_)
+            | Statement::IssuerKeys(_)
+            | Statement::Session(_) => users(id),
             Statement::LendingAccepted(accepted) => users(&accepted.lending),
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
