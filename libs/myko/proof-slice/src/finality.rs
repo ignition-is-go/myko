@@ -41,8 +41,8 @@ fn may_be_finished(set: &Set<'_>, removal: &EntryId, cut: &EntryId) -> bool {
     removal.last_in(&cut.header().chain()).is_none()
 }
 
-/// Whether a receipt names `entry`, or an entry that links back to it. The
-/// receipt then says more once `entry` is held.
+/// Whether a receipt comes after `entry` in its chain, or names it or an entry
+/// that links back to it. The receipt then says more once `entry` is held.
 fn a_receipt_waited_for(set: &Set<'_>, entry: &EntryId) -> bool {
     let links_back = |head: EntryId| {
         std::iter::successors(Some(head), |at| {
@@ -55,7 +55,8 @@ fn a_receipt_waited_for(set: &Set<'_>, entry: &EntryId) -> bool {
     };
     set.values().any(|kept| match content(kept) {
         Some(Content::Receipt(receipt)) => {
-            receipt.heads().iter().any(|head| links_back(head.entry))
+            links_back(kept.header().id())
+                || receipt.heads().iter().any(|head| links_back(head.entry))
         }
         _ => false,
     })

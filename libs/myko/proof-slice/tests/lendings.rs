@@ -13,6 +13,10 @@
 //! disk. At the end the function is compared with [`mod@plain`], which shares
 //! no code with it, on the whole set and on what the third node holds.
 //!
+//! A fourth voter of the borrower signs receipts through its own node, first
+//! when it holds part of the history and then when it holds all. A receipt of
+//! it shows nothing again that a removal cut which it held.
+//!
 //! `MYKO_LENDINGS` sets how many histories run, and `MYKO_HISTORY_THREADS` on
 //! how many threads.
 //!
@@ -27,7 +31,7 @@ use myko_entry::{
     ListVersion, Opens, Place, Placed, PrincipalId, Receipt, Removal, Removed, Roles, Root,
     Signer as _, Signs, Statement, Unverified, WallTime,
 };
-use myko_node::{Refusal, Standing, Verdict, standing};
+use myko_node::{Lapse, Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
     EVERY_ROLE, Mesh, Outcome, Who,
     finality::grow,
@@ -43,7 +47,10 @@ const LENDERS: [usize; 2] = [0, 1];
 const LENT: usize = 2;
 const BORROWERS: [usize; 3] = [3, 4, 5];
 const SIGNER: usize = 6;
-const CAST: usize = 7;
+/// A voter of the borrower that signs nothing in a history. It then signs
+/// receipts through its own node.
+const HONEST: usize = 7;
+const CAST: usize = 8;
 
 const CLOCKS: [u64; 4] = [0, 50, 150, 1_000];
 const DATES: [u64; 3] = [20, 100, 300];
@@ -108,8 +115,8 @@ impl Loan {
         let cast: Vec<Who> = (0..CAST)
             .map(|at| mesh.start(&format!("cast-{at}")))
             .collect::<Outcome<_>>()?;
-        let [l0, l1, lent, b0, b1, b2, signer] = cast[..] else {
-            return Err("a cast of seven".into());
+        let [l0, l1, lent, b0, b1, b2, signer, honest] = cast[..] else {
+            return Err("a cast of eight".into());
         };
         let (lender, theirs) =
             mesh.found_principal(l0, &[(l0, EVERY_ROLE), (l1, EVERY_ROLE), (lent, nothing)])?;
@@ -120,6 +127,7 @@ impl Loan {
                 (b1, EVERY_ROLE),
                 (b2, EVERY_ROLE),
                 (signer, receipts),
+                (honest, EVERY_ROLE),
             ],
         )?;
         let [first_lender, _] = LENDERS;
@@ -387,16 +395,79 @@ impl Loan {
             .iter()
             .map(|(by, entry, _)| (by, entry))
             .chain(self.foundings.iter().map(|(by, entry)| (by, entry)))
-            .map(|(by, entry)| {
-                let verified = Unverified::from(Delivery::Full(entry.clone()))
-                    .verify(&self.mesh.key(self.who(*by)?)?.public())
-                    .map_err(|unsound| format!("{unsound:?}"))?;
-                match verified.placed() {
-                    Placed::Durable(durable) => Ok(durable),
-                    Placed::Transient(_) => Err("no transient entry".into()),
-                }
-            })
+            .map(|(by, entry)| self.durable(*by, entry))
             .collect()
+    }
+
+    fn durable(&self, by: usize, entry: &Entry) -> Outcome<Durable> {
+        let verified = Unverified::from(Delivery::Full(entry.clone()))
+            .verify(&self.mesh.key(self.who(by)?)?.public())
+            .map_err(|unsound| format!("{unsound:?}"))?;
+        match verified.placed() {
+            Placed::Durable(durable) => Ok(durable),
+            Placed::Transient(_) => Err("no transient entry".into()),
+        }
+    }
+
+    /// A node signs a receipt when it holds part of the history, and another
+    /// when it holds all of it. Gives back what a receipt shows again though
+    /// its signer held the removal that cut it, and how often a receipt showed
+    /// something again.
+    fn honest_receipts(&mut self, dice: &mut Dice, set: &[Durable]) -> Outcome<(Vec<String>, u64)> {
+        let who = self.who(HONEST)?;
+        for (_, founding) in self.foundings.clone() {
+            self.mesh.deliver(who, &founding)?;
+        }
+        let mut entries: Vec<Entry> = self
+            .made
+            .iter()
+            .map(|(_, entry, _)| entry.clone())
+            .collect();
+        if dice.chance(50) {
+            dice.shuffle(&mut entries);
+        }
+        let share = dice.pick(&[30, 60, 90]).ok_or("a share")?;
+        for entry in &entries {
+            if dice.chance(share) {
+                if dice.chance(20) {
+                    self.mesh.deliver_header(who, entry)?;
+                } else {
+                    self.mesh.deliver(who, entry)?;
+                }
+            }
+        }
+        let mut set = set.to_vec();
+        let mut before = standing(set.iter(), self.mesh.now());
+        let (mut wrong, mut again) = (Vec::new(), 0_u64);
+        for _ in 0..2 {
+            let root = Root::Principal(self.borrower);
+            let receipt = self.mesh.receipt(who, root)?;
+            set.push(self.durable(HONEST, &receipt)?);
+            let after = standing(set.iter(), self.mesh.now());
+            for (id, stood) in &before {
+                let Verdict::NotInForce(Lapse::Removed { removal, .. }) = &stood.verdict else {
+                    continue;
+                };
+                if after.get(id).map(|now| &now.verdict) != Some(&Verdict::Accepted) {
+                    continue;
+                }
+                again = again.saturating_add(1);
+                if self.mesh.node(who)?.standing_of(removal).is_some() {
+                    wrong.push(format!(
+                        "{} shows {id} again, and its signer held {removal}",
+                        receipt.header().id()
+                    ));
+                }
+            }
+            before = after;
+            for pass in 0..2 {
+                entries.sort_by_key(|entry| pass > 0 && entry.header().opening().is_none());
+                for entry in &entries {
+                    self.mesh.deliver(who, entry)?;
+                }
+            }
+        }
+        Ok((wrong, again))
     }
 }
 
@@ -409,6 +480,9 @@ struct Tally {
     /// Entries that a voter's receipt covers beside a missing content and
     /// that a full holder does not show.
     covered_and_withdrawn: u64,
+    /// How often the receipt of a voter that did not hold a removal showed
+    /// what that one cut.
+    shown_by_a_voter: u64,
     /// How often a settled answer changed as a set grew, by what arrived.
     changed: BTreeMap<&'static str, u64>,
 }
@@ -511,6 +585,9 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
         }
         tally.entries = tally.entries.saturating_add(1);
     }
+    let (dishonest, again) = loan.honest_receipts(&mut dice, &set)?;
+    wrong.extend(dishonest);
+    tally.shown_by_a_voter = tally.shown_by_a_voter.saturating_add(again);
     // The set grows one entry at a time. Nothing a removal cut comes back,
     // and nothing settled changes but for a removal or a fork.
     let mut order = set;
@@ -526,7 +603,12 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
     if wrong.is_empty() {
         return Ok(());
     }
-    let listed: Vec<String> = loan
+    Err(format!("{}\n{}", listed(&loan, &headers), wrong.join("\n")).into())
+}
+
+/// The entries of a history, one on each line.
+fn listed(loan: &Loan, headers: &BTreeSet<EntryId>) -> String {
+    let lines: Vec<String> = loan
         .made
         .iter()
         .map(|(_, entry, name)| {
@@ -540,7 +622,7 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
             format!("  {name} = {id} at {number:?}{form}")
         })
         .collect();
-    Err(format!("{}\n{}", listed.join("\n"), wrong.join("\n")).into())
+    lines.join("\n")
 }
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -582,6 +664,9 @@ fn every_node_judges_a_lending_as_the_rules_read() -> Outcome {
         total.covered_and_withdrawn = total
             .covered_and_withdrawn
             .saturating_add(tally.covered_and_withdrawn);
+        total.shown_by_a_voter = total
+            .shown_by_a_voter
+            .saturating_add(tally.shown_by_a_voter);
         for (why, seen) in tally.changed {
             let sum = total.changed.entry(why).or_default();
             *sum = sum.saturating_add(seen);
@@ -600,6 +685,7 @@ fn every_node_judges_a_lending_as_the_rules_read() -> Outcome {
     println!(
         "histories {}, entries {}, disagreements {}\n  held whole: {:?}\n  with headers: {:?}\n  \
          covered beside a header, and withdrawn for a full holder: {}\n  \
+         shown again by a voter that did not hold the removal: {}\n  \
          settled answers that changed: {:?}",
         total.histories,
         total.entries,
@@ -607,6 +693,7 @@ fn every_node_judges_a_lending_as_the_rules_read() -> Outcome {
         total.endings,
         total.beside_headers,
         total.covered_and_withdrawn,
+        total.shown_by_a_voter,
         total.changed
     );
     if let Some(shortest) = failures.iter().min_by_key(|failure| failure.len()) {
