@@ -274,22 +274,40 @@ async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
     // shorter: 2540 ms at the most and 1270 ms at the least.
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(1270), "{took:?}");
-    // One that lasted longer than the wait that was next begins anew.
-    let (connection, _) = tokio::time::timeout(MOST, next()).await??;
-    tokio::time::sleep(Duration::from_millis(6000)).await;
-    connection.close(VarInt::from_u32(1), b"");
-    let dropped = Instant::now();
-    let (_, came) = tokio::time::timeout(MOST, next()).await??;
-    let took = came.duration_since(dropped);
+    // The key of that endpoint moves to a node that calls. It was in, so when
+    // it is gone it is dialed as soon as at first.
+    rude.close().await;
+    drop(rude);
+    let two = station(folder.path(), 9, 0, quick()).await?;
+    two.handle
+        .dial(one.key(), one.address()?, About::Everything)
+        .await?;
+    let is_in = async || {
+        let peers = one.handle.peers().await?;
+        Outcome::Ok(peers.iter().any(|peer| peer.link.is_some()))
+    };
+    until("it called", MOST, &is_in).await?;
+    two.stop().await?;
+    until("it is gone", MOST, async || Ok(!is_in().await?)).await?;
+    let gone = Instant::now();
+    let rude = loop {
+        // The socket is closed a moment after the endpoint.
+        match endpoint(9, port).await {
+            Ok(rude) => break rude,
+            Err(error) if gone.elapsed() > Duration::from_millis(500) => return Err(error),
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    };
+    rude.set_alpns(vec![ALPN.to_vec()]);
+    let incoming = tokio::time::timeout(MOST, rude.accept()).await?;
+    incoming.ok_or("closed")?.await?;
+    let took = gone.elapsed();
     assert!(took < Duration::from_millis(1000), "{took:?}");
     one.stop().await
 }
 
 /// Waits until the program is told that a stranger was turned away for `cause`.
-async fn turned_away(
-    events: &mut myko_iroh::Events,
-    cause: Closing,
-) -> Outcome {
+async fn turned_away(events: &mut myko_iroh::Events, cause: Closing) -> Outcome {
     loop {
         let event = tokio::time::timeout(MOST, events.recv()).await??;
         if let Event::TurnedAway { why, count } = event {

@@ -48,8 +48,12 @@ impl Hand {
     }
 
     pub fn give(&self, hub: &mut TestHub, frame: &Frame) -> Released {
-        hub.received(self.link, &frame.encode(), 1);
-        let released = hub.release(1);
+        self.give_at(hub, frame, 1)
+    }
+
+    pub fn give_at(&self, hub: &mut TestHub, frame: &Frame, now: u64) -> Released {
+        hub.received(self.link, &frame.encode(), now);
+        let released = hub.release(now);
         for out in &released.out {
             if let Out::Send(link, _) = out {
                 hub.sent(*link);

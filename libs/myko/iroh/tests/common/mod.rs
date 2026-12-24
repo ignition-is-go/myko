@@ -428,7 +428,7 @@ pub fn hear_only(endpoint: &Endpoint, ports: &[u16]) -> Outcome {
     }
     steps.push(socket2::SockFilter::new(ANSWER, 0, 0, 0));
     let own = endpoint.bound_sockets();
-    let mut found = 0;
+    let mut found = false;
     for file in std::fs::read_dir("/proc/self/fd")? {
         let number = file?.file_name().to_string_lossy().parse()?;
         // SAFETY: it is used only while this process, which holds the
@@ -444,10 +444,10 @@ pub fn hear_only(endpoint: &Endpoint, ports: &[u16]) -> Outcome {
             .is_ok_and(|kind| kind == socket2::Type::DGRAM);
         if is_udp && address.is_some_and(|address| own.contains(&address)) {
             socket.attach_filter(&steps)?;
-            found += 1;
+            found = true;
         }
     }
-    if found == 0 {
+    if !found {
         return Err("the socket of the endpoint was not found".into());
     }
     Ok(())
@@ -475,10 +475,10 @@ async fn delay(
     let mut bytes = vec![0; 65536];
     while let Ok((size, client)) = from.recv_from(&mut bytes).await {
         let datagram = bytes.get(..size).unwrap_or_default().to_vec();
-        if to
-            .send((tokio::time::Instant::now() + lag, client, datagram))
-            .is_err()
-        {
+        let Some(due) = tokio::time::Instant::now().checked_add(lag) else {
+            return;
+        };
+        if to.send((due, client, datagram)).is_err() {
             return;
         }
     }
@@ -496,7 +496,10 @@ impl Lag {
             let mut backs: BTreeMap<SocketAddr, Arc<tokio::net::UdpSocket>> = BTreeMap::new();
             while let Some((due, client, datagram)) = forth.recv().await {
                 tokio::time::sleep_until(due).await;
-                if !backs.contains_key(&client) {
+                let known = backs.get(&client).map(Arc::clone);
+                let back = if let Some(back) = known {
+                    back
+                } else {
                     let Ok(back) = tokio::net::UdpSocket::bind("127.0.0.1:0").await else {
                         return;
                     };
@@ -510,11 +513,10 @@ impl Lag {
                             front.send_to(&datagram, client).await.ok();
                         }
                     });
-                    backs.insert(client, back);
-                }
-                if let Some(back) = backs.get(&client) {
-                    back.send_to(&datagram, ("127.0.0.1", target)).await.ok();
-                }
+                    backs.insert(client, Arc::clone(&back));
+                    back
+                };
+                back.send_to(&datagram, ("127.0.0.1", target)).await.ok();
             }
         });
         Ok(Self { port, task })

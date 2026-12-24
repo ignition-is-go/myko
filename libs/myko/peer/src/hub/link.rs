@@ -60,9 +60,8 @@ impl Course {
     /// longer each time.
     pub(super) fn brought_nothing(&mut self, now: u64, patience: Patience) {
         self.empty = self.empty.saturating_add(1);
-        let beyond = self.empty.saturating_sub(patience.free);
-        if beyond > 0 {
-            self.wait(now, patience.wait(beyond, 0));
+        if let Some(beyond) = self.empty.checked_sub(patience.free) {
+            self.wait(now, patience.wait(beyond.saturating_add(1), 0));
         }
     }
 
@@ -75,10 +74,8 @@ impl Course {
 
     /// Whether there is something to ask now, if the peer may be asked.
     pub(super) fn is_ready(&self, now: u64) -> bool {
-        let has_more = match &self.running {
-            Some(running) => running.again,
-            None => self.due,
-        };
+        let running = self.running.as_ref();
+        let has_more = running.map_or(self.due, |running| running.again);
         has_more && self.after <= now && !self.barred
     }
 
@@ -389,8 +386,7 @@ impl Link {
             return;
         };
         let size = message.bytes.len();
-        let mut part = None;
-        if message.gone > 0 || size > most {
+        let part = if message.gone > 0 || size > most {
             let from = message.gone;
             let to = from
                 .saturating_add(most.saturating_sub(OVERHEAD).max(1))
@@ -408,8 +404,10 @@ impl Link {
                 return self.hand_over(id, bytes, 0, None);
             }
             self.in_parts = None;
-            part = Some(bytes);
-        }
+            Some(bytes)
+        } else {
+            None
+        };
         if let Some(message) = self.pop(&kind) {
             let answered = message.answers.map(|_| kind);
             self.hand_over(id, part.unwrap_or(message.bytes), message.told, answered);

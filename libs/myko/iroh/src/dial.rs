@@ -92,8 +92,8 @@ pub async fn keep<J: Journal, S: Signer>(
             return;
         };
         let is_lost = if open.borrow_and_update().contains(&peer) {
-            let gone = open.wait_for(|open| !open.contains(&peer)).await;
-            if gone.is_err() {
+            let gone = open.wait_for(|open| !open.contains(&peer));
+            if gone.await.is_err() {
                 return;
             }
             true

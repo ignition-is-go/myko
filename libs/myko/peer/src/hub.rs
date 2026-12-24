@@ -755,14 +755,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Whose turn it is to wait for whom, for a connection that is attached.
     #[must_use]
     pub fn class(&self, id: LinkId) -> Class {
-        match self.links.get(&id) {
-            Some(link) => match &link.stage {
-                Stage::Open(_) if self.is_trusted(id) => Class::Named,
-                Stage::Open(_) => Class::Guest,
-                Stage::Dialed(_) => Class::Named,
-                Stage::Listening => self.class_of(link.origin),
-            },
-            None => Class::Proving,
+        let Some(link) = self.links.get(&id) else {
+            return Class::Proving;
+        };
+        match &link.stage {
+            Stage::Open(_) if self.is_trusted(id) => Class::Named,
+            Stage::Open(_) => Class::Guest,
+            Stage::Dialed(_) => Class::Named,
+            Stage::Listening => self.class_of(link.origin),
         }
     }
 

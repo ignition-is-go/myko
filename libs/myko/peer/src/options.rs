@@ -213,7 +213,7 @@ impl Options {
 
 /// How long to wait before a peer is asked the same again.
 #[derive(Clone, Copy)]
-pub(crate) struct Patience {
+pub struct Patience {
     first: u64,
     most: u64,
     later: u64,

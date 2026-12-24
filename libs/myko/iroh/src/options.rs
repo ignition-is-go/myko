@@ -69,7 +69,11 @@ impl Options {
     /// so do the times that tokio waits.
     pub(crate) fn without_zeros(mut self) -> Self {
         self.peer = self.peer.without_zeros();
-        for time in [&mut self.dial_most_ms, &mut self.work_ms, &mut self.round_ms] {
+        for time in [
+            &mut self.dial_most_ms,
+            &mut self.work_ms,
+            &mut self.round_ms,
+        ] {
             if *time == 0 {
                 *time = u64::MAX;
             }
@@ -94,7 +98,7 @@ impl Options {
 }
 
 /// A window of so many bytes, where 0 is no limit.
-pub fn window(bytes: u32) -> VarInt {
+pub const fn window(bytes: u32) -> VarInt {
     if bytes == 0 {
         VarInt::MAX
     } else {
