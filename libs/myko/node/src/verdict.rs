@@ -154,7 +154,9 @@ pub enum Refusal {
     StaleProof,
     #[error("the session of the proof does not hold now")]
     SessionOver,
-    #[error("the page, the login or the provider's keys of the proof were withdrawn or are set aside")]
+    #[error(
+        "the page, the login or the provider's keys of the proof were withdrawn or are set aside"
+    )]
     SignInWithdrawn { statement: EntryId },
     #[error("the entry carries no proof to accept")]
     NothingToAccept,

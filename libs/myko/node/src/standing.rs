@@ -275,7 +275,8 @@ pub trait View {
     /// Whether any chain that `key` signs, under whatever root, has a fork.
     fn is_key_forked(&self, key: &PublicKey) -> bool;
 
-    /// The keys of the sessions of `person` under `owner`.
+    /// The keys of the sessions of `person` under `owner`, in order and each
+    /// once. The first with a hidden entry is the one an answer names.
     fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey>;
 
     /// The receipts in the chain of `signer`, up to `number` there, that name

@@ -284,6 +284,8 @@ impl View for Set {
         self.sessions(&Root::Principal(*owner))
             .filter(|session| person_of(self, session) == Some(*person))
             .map(|session| session.terms.key)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 

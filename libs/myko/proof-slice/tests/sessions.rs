@@ -2584,3 +2584,23 @@ fn a_write_lost_twice_waits_for_nobody_who_could_undo_one() -> Outcome {
     assert!(lacks(&desk)?.is_some());
     Ok(())
 }
+
+/// Many browsers of one person each signed something a node cannot read. The
+/// engine and the slow reference name the same one.
+#[test]
+fn of_several_hidden_entries_every_node_names_the_same() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let write = desk.write("tab", session, None, "one")?;
+    let [a, ..] = desk.voters;
+    desk.hear(&write, &[a])?;
+    let home = desk.home();
+    for name in ["red", "green", "blue", "white", "black", "gray"] {
+        let other = desk.session(name)?;
+        let out = Content::Statement(Box::new(Desk::removal(other, &[])?));
+        let out = desk.said_by(name, home, None, &out)?;
+        desk.w.mesh.deliver_header(a, &out)?;
+        desk.w.mesh.audited(a)?;
+    }
+    Ok(())
+}
