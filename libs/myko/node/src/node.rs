@@ -1152,6 +1152,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(self.again(&id));
         }
         let kept = Kept::of(&durable, opening);
+        if held != Some(true)
+            && let Some(lender) = self.uninvited(&kept)
+        {
+            return Ok(Verdict::NotCopied(lender));
+        }
         // NOTE(ts): an entry with no place in its chain is not kept. One
         // whose content is refused is, since the entries after it link to
         // it, and a node that holds its header alone keeps them.

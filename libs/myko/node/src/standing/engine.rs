@@ -1143,12 +1143,24 @@ impl Engine {
         self.unjudged.get(chain).into_iter().flatten()
     }
 
-    /// Whether something this node keeps waits for the founding of `root`, or
-    /// a permitted grant names the principal it founds.
+    /// Whether this node takes the founding of `root` for what it holds: the
+    /// founding of a thing that `root` owns waits for it, or an offer that was
+    /// taken, or a permitted grant names the principal it founds.
+    ///
+    /// Any key can sign an entry that names a principal, so nothing else that
+    /// waits brings a founding in.
     pub(crate) fn awaits_founding(&self, root: &Root) -> bool {
         let is_granted = |id| self.facts.granting.contains_key(id);
-        self.waits.contains_key(&Asked::Founding(*root))
-            || matches!(root, Root::Principal(id) if is_granted(id))
+        matches!(root, Root::Principal(id) if is_granted(id))
+            || self
+                .waits
+                .get(&Asked::Founding(*root))
+                .into_iter()
+                .flatten()
+                .filter_map(|id| self.facts.kept.get(id))
+                .any(|kept| {
+                    kept.founds.is_some() || matches!(kept.statement(), Some(Statement::Lending(_)))
+                })
     }
 
     /// Whether the statement `id` lets its holder act now, by this node's

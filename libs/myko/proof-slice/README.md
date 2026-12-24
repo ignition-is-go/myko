@@ -2,7 +2,7 @@
 
 The proof slice is the smallest end-to-end version of the federated model. Its thirty-one failure cases gate the entry format. Nothing else is built on the format until they pass.
 
-This is the first unit of it. It holds the shape of the code and the cases as tests. Twelve cases pass. Nineteen are ignored, and each names the unit of work it waits for.
+This is the first unit of it. It holds the shape of the code and the cases as tests. Fifteen cases pass. Sixteen are ignored, and each names the unit of work it waits for.
 
 | Crate | Holds |
 | --- | --- |
@@ -205,6 +205,9 @@ top(chain)           the highest number stored
 chains()
 forks()              every place that holds more than one entry
 set_aside()          every record that is not on the accepted shelf
+shed(batch)          drop the content of these entries, and keep their headers
+note(notes)          keep, replace or remove small values by key, all or none
+notes()              every note, ordered by key
 ```
 
 A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined and held. The journal stores and indexes. The node judges. Reads go by id and by place, so nothing loads the whole history.
@@ -261,7 +264,7 @@ The votes of a strict change cover its edit with the heights. So votes are gathe
 
 #### What Merge does not decide
 
-- **Whether a subject is complete.** A header hides its subject by design. So a node that holds a header alone cannot tell which subject lacks a change, and marks none. State is exact for a subject only when every change to that subject is held in full. A node that lacks one can show a replaced value as current, with no mark. Serving every change of a subject in full is the job of Walks (unit 3).
+- **Whether a subject is complete.** A header hides its subject by design. State is exact for a subject only when every change to that subject is held in full. The section on walks says how a node knows, and `Node::shown` answers with what is lacking.
 
 #### What a claimed number costs
 
@@ -329,8 +332,7 @@ A type's version is the major of the package that defines it. A root has one lev
 
 - **A program states its `Build` when it opens a node.** `Build::storing` reads no package. `Build::opaque` hands bytes to a caller that reads them itself.
 - **A program decides the first level of each package it stores.** A principal's own root gives none, and a thing's founding gives one.
-- **Holders that are not designated do not say what they read.** They need a statement to write under the root. So automatic raising counts designated nodes only for now, until the unit that decides who holds a root (Walks) adds the rest. No product code may drive it before that. With one designated node of five, upgrading that one makes `ready` answer yes, and the raise would hold the other four.
-- **`Node::serves` gates what is sent.** Walks calls it.
+- **A level waits for every holder.** `Node::ready` counts the owner's nodes, each node that a statement names, and the nodes of each principal with a grant. Each can state what it reads, whatever its grant covers. A partial copy can lack a holder, so its answer lists gaps, and a level is raised only on an answer without one.
 - **A header alone hides a decision.** A node that was refused the content of a level decision does not learn the level, as with any change.
 - **Two majors that declare one shape are not joined.** A node that reads the first is held at the second. The declaration and its fingerprint are not built.
 - **Publishers are not pinned.** The level record names packages and no publisher.
@@ -339,6 +341,60 @@ A type's version is the major of the package that defines it. A root has one lev
 - **A type that moves to another package is not built.** Its values stay under the package they were written in, and no migration takes them across.
 - **Two level decisions that race are not ordered.** Each can name a major the other's writer did not know of. The level is the greatest, and one node publishing 2 while another that does not know publishes 3 leaves both migrated values in a collision (measured). One line of versions for the record, which Strict commit brings, rules this out (inferred).
 - **A dishonest majority can still name a level that no build reads.** Every node then holds that package under that root for good. No data is lost, since every entry is kept and passed on. The way out is a new root.
+
+### Walks
+
+A walk copies what a node wants of a root from one other node. It is a function from an ask to a reply on `Node`. It reads no clock, opens no connection and needs no runtime.
+
+```text
+want(root, parts)          what this node copies from now on
+walk(root, source)         start a walk from the node with that key
+ask(walk, space)           the next ask, or nothing when the walk is done
+serve(asker, ask, space)   the source's reply, of about that many bytes
+take_reply(walk, reply)    take what it brought
+gaps(root, part)           what this node knows it lacks
+```
+
+A part is everything, the open evidence, a scope as a grant has it, or an entity with all it contains. A server, a phone and a browser differ in their parts and in nothing else.
+
+**Which roots a node keeps.** It keeps entries under a root that it founded and under one it was told to copy with `want`. For everything else the answer is `NotCopied`, before the signature is checked, and nothing is stored. A grant brings no root in, since anyone can found a root, list any key in it and sign that key a grant.
+
+Taking up an invitation is a call to `want` with the root that the invitation names. For a grant that is the root shared. For a lent node it is the root of the lender, and the offer itself sits under the borrower's root. So a node refuses an offer, although it copies the root it sits under, until it copies the lender's root. The next walk of the borrower's root from the lender's node brings the offer and the lender's founding. The borrower's other nodes take both from the first one, since a node of the owner gave them.
+
+The founding of a principal comes in without a call to `want` in three cases: a founding that is kept names it as the owner, a permitted grant names it, or an offer that was taken names it as the lender. That is one entry for each. How a node hears of a new root of its own owner is not built.
+
+**What a source gives.** A source judges each ask by the statements that stand at it then. It gives content only where the asker asked for it and may read it, and where the source itself may read it or wrote it. Every other entry of a chain it tells of goes as a header. Open evidence goes to every reader. It is the foundings, receipts, removals, acceptances and level decisions. A grant goes whole to its holder, and to a node that holds a write under it and cannot judge the write.
+
+**What an outsider learns.** One reply, `Nothing`, answers for a root that does not exist, that the source does not hold or may not serve, that the asker may not read, and for an ask that is malformed. A reader of a part learns from headers how many entries each chain has and when a key started again. It learns no subject, type or reader. A part it was not granted is left out of the reply in the same way as one that does not exist.
+
+**How a node knows that its copy is complete.** For each part and each chain it keeps the number up to which a source gave everything of the part, and the ids past that number that a source said are outside. A header that neither explains may hide a change, and is a gap. So is an entry that a receipt names and the node lacks, one it cannot judge, and an entity that moved in and whose history is still to come. An answer with no gap is complete as of the last source walked. Only a node on the owner's list is believed about what a header hides. Entries from anyone carry their own proof.
+
+**A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
+
+**A part that changes.** A wider part fetches the content of headers the node has already. A narrower one first notes what it does, then drops content and keeps every header. A stop in between is finished at the next start. A node keeps the content of an entry that no node of the owner is known to have. Containment is read from the state. When an entity moves, the source says that the members differ, the asker lists them again, fetches the history of what moved in and drops what moved out.
+
+**A sweep** removes what a removed entity contained, at any depth. It runs only on a node of the owner, and only where the node has no gap for the container and for the entity in it.
+
+`Node::holders` lists every node that may hold something of a root, with the time of the newest change or receipt it wrote. When a grant is for a principal whose founding the node lacks, it cannot name the nodes, and the grant is listed as a gap. A holder that keeps a level from rising and was silent for long shows there. A person decides about it, and removing its grant takes it off the list. That time is when it last wrote. When it was last connected is for the transport to say.
+
+A quarantine limit goes with one rule. An entry that a walk brings from a node on the owner's list needs no room. Such a source gives only chains that something named there, and the asker may not be shown what names them. Without the rule a node with a narrow part refuses the headers of such a chain, cannot check what follows them, and is never complete. In a scratch copy that kept nothing of a signer that nothing names, 8,000 histories passed with the rule. With a note of each refused entry in its place, 17 of 4,000 failed (measured). An entry refused outside a walk leaves no trace, and the next walk brings it from the first of its chain on, since an ask lists what the node holds.
+
+A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more.
+
+#### What a walk costs
+
+Counted at 100 and at 1,000 entries held besides, with the same counts at both (measured, `tests/walk_cost.rs`).
+
+| Walk | Asks | Entries given | Reads of the source's journal | Reads of the asker's journal |
+| --- | --- | --- | --- | --- |
+| Nothing missing | 1 | 0 | 0 | 0 |
+| 5 entries missing | 1 | 5 | 5 | 0 |
+| 10 entries missing | 1 | 10 | 10 | 0 |
+| One subject more in the parts | 1 | 1 | 1 | 0 |
+| An entity with two entries moves in | 3 | 3 | 3 | 0 |
+| It moves out | 3 | 1 | 1 | 2 |
+
+An ask that claims to have nothing, or a number no chain has, costs the source one reply of the space given. Finding what to give also takes steps in memory. They are bounded by what the asker may read and asks for again.
 
 ### The test mesh
 
@@ -356,7 +412,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | A key outside the process | `Signer`, or `signing_bytes` then `signed` | A key store that signs elsewhere or asynchronously. |
 | A second algorithm | `PublicKey`, `Signature` and the hash name in each id | Each is an enum with one variant, and its text names the algorithm. |
 | A durable journal | `Journal` and `conformance` | A journal on disk, or one for a browser. |
-| The transport | `Node::receive` and `Delivery::encode` | Nodes exchange bytes. An endpoint calls `receive`. |
+| The transport | `Node::ask`, `Node::serve` and `Node::take_reply` | Nodes exchange bytes. An endpoint proves the key of the other end and carries an ask one way and a reply back. |
 | Rule set versions | `RuleSet` | An entry under an unknown rule set is quarantined and says so. |
 | Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The six statement kinds came in this way. |
 | Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session statement is a new statement kind. |
@@ -395,7 +451,10 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **Judging a write under a statement with a start or an end reads every receipt that names its chain** (read from code). A principal's write reads the one grant it names. Choosing the grant for a node's own write reads every grant to that principal under the root. All are reads of memory. One write costs no journal read and two judgments at ten grants and at a thousand, and with a hundred strangers' entries in quarantine (measured, `tests/statement_cost.rs`).
 - **A node key statement is accepted only from the key it states.** A later key for the same node id answers `Unjudged(Missing::KeyReplacement)`, and so does the removal of a node key.
 - **A grant has no role as holder.** The roadmap's Grant row says "This principal may read or write this thing and what it contains". The scope of one subject comes from the case bodies, not from that row.
-- **Who may read is not judged.** `Access::Read` is in the grant. The serving gate that uses it is unit 3.
+- **A grant covers one subject and not what it contains.** The roadmap says "Access follows edges" and that a grant on a project covers what the project contains. The scopes built here are a root, a type and a subject. A walk of what an entity contains needs the right to every entity of the root. A scope that follows containment has to say who may move something into it.
+- **Two nodes that each vouch for the other can both let go.** A node drops content once a node of the owner is known to have had it. Two partial copies can each learn that from the other and both narrow, and then nobody holds it. A rule for how many copies stay is not built. One entry written on one of two nodes, copied by the other, was held whole by neither after both narrowed (measured).
+- **A walk lists the newest entry of every chain.** An ask grows with the number of chains under the root, and with the members a batch names. It does not grow with entries.
+- **A copy of a part serves no guest whose grant it was not shown.** Grants are given to their holder and to who copies everything. Any other node holds them as headers, so it answers that guest with nothing.
 - **A write that names a grant the node does not hold waits in quarantine.** It is never shown. A write for a principal that names no grant is refused.
 
 ## Carried from the prior art, and left
@@ -825,8 +884,8 @@ The last column is what each body asserts of its roadmap text.
 
 | Case | Status | Needs next | Asserts |
 | --- | --- | --- | --- |
-| Filtered replay | ignored | Walks with a cursor. | Validates and resumes after an interruption from a cursor without B's content. Tells withheld from lost. |
-| Widening | ignored | Walks. | After the narrow walk B2 is a header and the head is A3. After widening B2 arrives in full. |
+| Filtered replay | passing |  | Validates and resumes after an interruption from a cursor without B's content. Tells withheld from lost. |
+| Widening | passing |  | After the narrow walk B2 is a header and the head is A3. After widening B2 arrives in full. |
 | Removal and replay order | passing |  | Both replicas show the two writes up to the named one and hold the write after the removal, in either order. |
 | Reverse replay | passing |  | The exact reverse order gives the same state. The body is its value and the titles collide. |
 | Concurrent offline edits | passing |  | A collision of the two latest values, the same on both nodes. |
@@ -836,7 +895,7 @@ The last column is what each body asserts of its roadmap text.
 | Stale completion | ignored | Work, for claim generations and a claim's expiry. | Refused for a stale generation, and again after the stale holder learns of the newer claim and proposes at the next record version. The current claim's result stands. |
 | Mixed versions | passing |  | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
 | Keyless client | ignored | Keyless clients. | The client's entry matches the node's own write of the same change in chain and content, and reads the same value. |
-| Partial copy with local children | ignored | Walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
+| Partial copy with local children | passing |  | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
 | Late old-shape write | passing |  | The migrated and the old-shape values collide on the migrator and on the writer. |
 | Hostile edge | ignored | Sessions with fresh proofs. | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
 | Three-voter handover | ignored | Strict commit, then node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
@@ -857,7 +916,7 @@ The last column is what each body asserts of its roadmap text.
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 12, ignored 19, failing 0 (measured). Run with `--ignored`, each of the 19 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 15, ignored 16, failing 0 (measured). Run with `--ignored`, each of the 16 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
@@ -875,7 +934,6 @@ Wrong builds that would still pass (inferred):
 - Designated-node change (Node list change). A `sign_incoming` that only checks the casts are present passes, because no voter that lacks the entries is asked (`src/unbuilt.rs:212`, `voting.rs:536`). Ask `absent` and expect `None`.
 - Restore then write (Key replacement). A build where the guard lifts once the node caught up passes. Add a `try_write` after `chain.rs:305` and expect `RolledBack`.
 - Hostile edge (Sessions). A build with no freshness check passes, because the silent proof names no change, so the check at `authority.rs:122` is the same as the one at `authority.rs:132`. Use a silent proof that names the change. A page on the list without the proof page role also passes, since all three deciders hold every role; give one decider no proof page role and make the proof there.
-- Partial copy with local children (Walks). A build with no partial rule that sweeps wherever a removal arrives passes, because the partial copy never receives a removal, so `replay.rs:403` is vacuous. Grant it `other` and deliver `removed` (`replay.rs:383`).
 - Forked chain and cloned machine (Key replacement). A build that accepts exactly the entries at the forked number passes, since both removals name those (`chain.rs:231`, `chain.rs:436`). Name `past_left` in one case.
 - Header privacy (passing, owned by the unit that gives a write its group from the command). The check is in its interim form: two rewrites from one restored disk share rules, start count and place, and their salts must differ. A salt made from the content alone still passes (measured), because the two contents differ by their random group. Once a case can fix the group, compare the two content hashes instead (`chain.rs:128` to `chain.rs:166`).
 
@@ -891,6 +949,10 @@ Closed by unit 1, Statements, each by strengthening the body in its own commit:
 - Late write. The signer now signs a receipt after the expiry that covers the late entry, and both receivers accept it. A build that takes any covering receipt, ignoring its date, fails (measured, row 233).
 - Filtered replay, Widening, Partial copy and Removal and replay order. The Statements unit places a grant and a removal on its signer's chain under the thing, as the bodies assume. No delivery moved.
 
+Held by a test beside the case, by unit 3, Walks:
+
+- Partial copy with local children. The body passes on a build that sweeps wherever a removal arrives, because the partial copy never receives one. The body is left as it was. `a_partial_copy_that_sees_a_parent_removed_sweeps_nothing` in `tests/walks.rs` grants `other`, delivers the removal to two partial copies and expects no sweep on either.
+
 Untested before and after (inferred):
 
 - Competing workers, Stale completion and Dead writer (Work). A voter that accepted a result promises no later generation (roadmap line 641). No case asserts it. Add a claim at a later generation after a result stands and expect it refused.
@@ -904,7 +966,7 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | --- | --- | --- |
 | 1. Statements (built) | Node key, acts-for, lending with both halves, grant and removal as content kinds, each with a start and an end where it has one. Standing as a function of the entries held. Start and end judged by receipts. | Unwilling borrower, Late write, Removal and replay order |
 | 2. Merge | State by field from what each change had seen. Collisions. Writes that name what they saw. | Reverse replay, Concurrent offline edits |
-| 3. Walks | The serving gate, widening and a partial copy. Needs 1 and 2. | Filtered replay, Widening, Partial copy with local children |
+| 3. Walks (built) | The serving gate, widening and a partial copy. Needs 1 and 2. | Filtered replay, Widening, Partial copy with local children |
 | 4. Key replacement | The start check, a new key under the same node id, and the removal that closes a fork. Needs 1 and 2. | Forked chain, Restore then write, Cloned machine |
 | 5. Strict commit | Votes gathered between nodes. A voter's promise kept durably. One line of versions for each record. Needs 2. | Two separate groups |
 | 6. Node list change and recovery | Applying a `ListChange`, walking list versions, recovery keys and the undo window. Needs 5. | Designated-node change, Three-voter handover, Recovery inside the undo window |
@@ -913,7 +975,7 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
 | 10. Sessions and keyless clients | Session statements with a list of rights, fresh proofs, and a client with no key. Needs 1. | Hostile edge, Edge session beyond its rights, Keyless client |
 
-Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. A transport calls `Node::receive`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill a node's quarantine.
+Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. A transport carries `Node::ask` to `Node::serve` and the reply to `Node::take_reply`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill a node's quarantine.
 
 ## Turning a case green
 
@@ -927,6 +989,7 @@ Three more units turn no case green. A journal on disk goes behind `Journal` and
 cargo test -p myko-entry -p myko-journal -p myko-node -p myko-proof-slice --features ci
 cargo test -p myko-proof-slice --features ci --test cases -- --ignored
 MYKO_HISTORIES=70000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test histories -- --nocapture
+MYKO_HISTORIES=50000 MYKO_HISTORY_THREADS=6 cargo test --release -p myko-proof-slice --features ci --test walk_histories -- --nocapture
 ```
 
 The first line runs 400 random histories. The third runs as many as it is told and prints what it tried.

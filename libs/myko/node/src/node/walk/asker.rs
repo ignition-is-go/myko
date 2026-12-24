@@ -7,7 +7,8 @@ use std::{
 
 use myko_entry::{
     Ask, ChainHead, ChainId, Content, Digest, Edit, EntityRef, EntryId, Extent, Part, PublicKey,
-    Reply, Root, Seen, Sequence, Signer, Subject, Unverified, Wanted, encode_refs, members_digest,
+    Reply, Root, Seen, Sequence, Signer, Statement, Subject, Unverified, Wanted, encode_refs,
+    members_digest,
 };
 use myko_journal::{Journal, JournalError, Note, Record};
 
@@ -434,7 +435,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .unjudged(chain)
                 .filter_map(|id| self.engine.kept(id))
                 .filter(|kept| {
-                    change_of(kept).is_some()
+                    let is_offer = matches!(kept.statement(), Some(Statement::Lending(_)));
+                    (is_offer || change_of(kept).is_some())
                         && self.engine.is_linked(&kept.id)
                         && waits_for_basis(
                             self.engine
@@ -442,7 +444,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                                 .map(|now| now.verdict)
                                 .as_ref(),
                         )
-                        && spans.iter().any(|span| is_of(kept, &span.part, &members))
+                        && (is_offer || spans.iter().any(|span| is_of(kept, &span.part, &members)))
                 })
                 .map(|kept| Name {
                     rests: true,

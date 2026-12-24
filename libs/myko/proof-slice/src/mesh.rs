@@ -12,7 +12,7 @@ use myko_entry::{
     Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, Member,
     Millis, NodeList, Opened, Opens, Part, Payload, Place, PrincipalId, RecordVersion, Removal,
     Removed, Roles, Root, RootKind, RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs,
-    Statement, Subject, ThingId, TypeName, Unsigned, Unverified, WallTime, is_majority,
+    Statement, Subject, ThingId, TypeName, Unsigned, WallTime, is_majority,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
@@ -404,10 +404,6 @@ impl Mesh {
         let journal = self.snapshot(from)?;
         let mut verdicts = Vec::new();
         let mut at = Some(Sequence::FIRST);
-        let first = journal.at(chain, Sequence::FIRST)?;
-        if let Some((_, root)) = first.iter().find_map(|record| record.header().opening()) {
-            self.copy(to, root)?;
-        }
         while let Some(number) = at.filter(|number| through.is_none_or(|last| *number <= last)) {
             let records = journal.at(chain, number)?;
             if records.is_empty() {
@@ -416,7 +412,7 @@ impl Mesh {
             for record in records {
                 if record.shelf == Shelf::Accepted {
                     let bytes = record.delivery().encode();
-                    verdicts.push(self.node_mut(to)?.receive(&bytes)?);
+                    verdicts.push(self.hand(to, &bytes)?);
                 }
             }
             at = number.next();
@@ -803,26 +799,25 @@ impl Mesh {
     }
 
     /// Hands `to` bytes as they came off the wire. A case that hands over an
-    /// entry has the node copy its root first, as a person would have asked.
+    /// entry has the node copy the root it lacks first, as a person would have
+    /// told it to.
     pub fn deliver_bytes(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
-        if let Ok(unverified) = Unverified::decode(bytes)
-            && let Some((_, root)) = unverified.header().opening()
-        {
-            self.copy(to, root)?;
-        }
-        self.deliver_unasked(to, bytes)
+        let verdict = self.hand(to, bytes)?;
+        self.audited(to)?;
+        Ok(verdict)
     }
 
-    /// Has `who` keep what it is handed under `root`.
-    pub fn copy(&mut self, who: Who, root: Root) -> Outcome {
-        let node = self.node_mut(who)?;
-        if !node.copies(&root) {
-            node.want(root, [])?;
+    fn hand(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
+        let node = self.node_mut(to)?;
+        loop {
+            match node.receive(bytes)? {
+                Verdict::NotCopied(root) if !node.copies(&root) => node.want(root, [])?,
+                verdict => return Ok(verdict),
+            }
         }
-        Ok(())
     }
 
-    /// Hands `to` bytes of a root that nobody may have told it to copy.
+    /// Hands `to` bytes that nobody may have told it to take.
     pub fn deliver_unasked(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
         let verdict = self.node_mut(to)?.receive(bytes)?;
         self.audited(to)?;

@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part, PublicKey,
-    Root, Scope, Sequence, Signer, Subject, TypeName, decode_refs, encode_refs,
+    Root, Scope, Sequence, Signer, Statement, Subject, TypeName, decode_refs, encode_refs,
 };
 use myko_journal::{Journal, JournalError, Note, Noted};
 
@@ -542,6 +542,24 @@ impl<J: Journal, S: Signer> Node<J, S> {
     #[must_use]
     pub fn copies(&self, root: &Root) -> bool {
         self.walks.wants.contains_key(root) || self.founded(root)
+    }
+
+    /// The root of the lender, when `kept` is an offer that nobody here asked
+    /// for. Anyone can found a principal and offer its node to anyone. An
+    /// offer is taken when this node was told to copy the lender's root, as
+    /// when a person takes up an invitation, or when a node of the owner gave
+    /// it in a walk.
+    pub(super) fn uninvited(&self, kept: &Kept) -> Option<Root> {
+        let Some(Statement::Lending(lending)) = kept.statement() else {
+            return None;
+        };
+        let lender = Root::Principal(lending.lender);
+        let is_given = self
+            .walks
+            .given
+            .get(&kept.root)
+            .is_some_and(|given| given.contains(&kept.chain));
+        (!is_given && kept.key != self.key() && !self.copies(&lender)).then_some(lender)
     }
 
     /// What this node lacks to know all of `part` by `extent`.

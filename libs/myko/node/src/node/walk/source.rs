@@ -280,7 +280,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
             },
             Some(Statement::ActsFor(acts)) => acts.node == node,
-            Some(Statement::Lending(lending)) => lending.node == node,
+            // An offer is for the borrower to accept, on any of its nodes.
+            Some(Statement::Lending(lending)) => {
+                lending.node == node || self.engine.lists(&kept.root, asker)
+            }
             _ => false,
         }
     }
@@ -344,7 +347,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         parts: &[Served],
         tips: &BTreeMap<ChainId, Vec<EntryId>>,
     ) -> BTreeSet<ChainId> {
-        let named: BTreeSet<ChainId> = self.engine.chains_under(root).into_iter().collect();
+        let mut named: BTreeSet<ChainId> = self.engine.chains_under(root).into_iter().collect();
+        // NOTE(ts): nothing names a lender before its offer is accepted. It
+        // gives the offer itself.
+        let own = ChainId::of(&self.key(), root);
+        if self.engine.last(&own).is_some() {
+            named.insert(own);
+        }
         if parts.iter().any(|served| served.part == Part::All) {
             return named;
         }
@@ -631,7 +640,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             if full {
                 break;
             }
-            if let Some(kept) = kept(id).filter(|kept| served.iter().any(|part| part.has(kept))) {
+            if let Some(kept) = kept(id).filter(|kept| {
+                served.iter().any(|part| part.has(kept)) || self.is_about(kept, asker.key)
+            }) {
                 // NOTE(ts): all or none, so an asker with little room gets
                 // the whole basis of one entry with each reply.
                 let mut basis = Vec::new();
@@ -674,21 +685,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// What `kept` rests on: for a change the statement it names and what that
-    /// in turn needs, and for a grant the founding of whom it is for.
+    /// in turn needs, and for a grant or an offer the founding of whom it is for
+    /// or from.
     fn basis(&self, kept: &Kept) -> Vec<EntryId> {
         let founding = |principal| self.engine.foundings(&Root::Principal(principal));
         let Some(change) = change_of(kept) else {
-            if let Some(Statement::Grant(grant)) = kept.statement()
-                && let Holder::Principal(principal) = grant.holder
-            {
-                return founding(principal);
-            }
-            return Vec::new();
+            return match kept.statement() {
+                Some(Statement::Grant(grant)) => match grant.holder {
+                    Holder::Principal(principal) => founding(principal),
+                    Holder::Node(_) => Vec::new(),
+                },
+                Some(Statement::Lending(lending)) => founding(lending.lender),
+                _ => Vec::new(),
+            };
         };
-        let mut basis = founding(change.made_for);
+        // NOTE(ts): the statement first. An asker takes the founding of a
+        // principal once it holds what names that principal.
+        let mut basis = Vec::new();
+        let mut foundings = founding(change.made_for);
         if let ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } = &change.by {
             if let Some(Statement::Lending(lending)) = self.engine.statement(id) {
-                basis.extend(founding(lending.lender));
+                foundings.extend(founding(lending.lender));
             }
             if self
                 .engine
@@ -698,6 +715,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 basis.push(*id);
             }
         }
+        basis.extend(foundings);
         basis
     }
 }

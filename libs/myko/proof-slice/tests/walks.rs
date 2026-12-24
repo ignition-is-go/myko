@@ -496,6 +496,88 @@ fn a_source_can_make_a_node_store_only_what_it_asked_for() -> Outcome {
     Ok(())
 }
 
+/// A number says something only of the branch it was said of, so a node notes
+/// one when it holds the entry the source names with it.
+#[test]
+fn a_number_is_noted_only_with_the_entry_it_names() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    want(&mut w, b, &[Part::All])?;
+    walk(&mut w, a, b)?;
+    let hidden = w.mesh.write(a, w.project, "a", "title", b"one")?;
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walking = node.walk(w.project, source);
+    assert!(node.ask(&mut walking, ROOM).is_some());
+    let early = Reply::Entries {
+        entries: Vec::new(),
+        whole: vec![Part::All, Part::Evidence],
+        upto: vec![head_of(&hidden)?],
+        moved: Vec::new(),
+        heads: Vec::new(),
+        more: false,
+    };
+    node.take_reply(&mut walking, &early.encode())?;
+    w.mesh.deliver_header(b, &hidden)?;
+    assert!(!gaps(&w, b, &Part::All)?.is_empty());
+    walk(&mut w, a, b)?;
+    assert_eq!(whole(&w, b, &hidden)?, Some(true));
+    assert!(gaps(&w, b, &Part::All)?.is_empty());
+    Ok(())
+}
+
+/// An offer sits under the borrower's own root, so a node that copies that
+/// root is handed offers from anyone. It takes one when a person took up the
+/// lender's invitation, which names the lender's root.
+#[test]
+fn an_offer_is_taken_only_from_a_lender_that_was_asked_for() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let root = Root::Principal(w.owner);
+    for who in [a, b] {
+        w.mesh.node_mut(who)?.want(root, [Part::All])?;
+        w.mesh.walk(a, who, root)?;
+    }
+    let mut offers = Vec::new();
+    for number in 0..4 {
+        let lender = w.mesh.start(&format!("lender {number}"))?;
+        let every = myko_proof_slice::EVERY_ROLE;
+        let (id, founding) = w.mesh.found_principal(lender, &[(lender, every)])?;
+        w.join(lender)?;
+        let offer = w.mesh.lend(lender, w.owner)?;
+        offers.push((lender, id, founding, offer));
+    }
+    let before = w.mesh.snapshot(b)?;
+    for (_, id, founding, offer) in &offers {
+        for entry in [founding, offer, founding] {
+            assert_eq!(
+                w.mesh
+                    .deliver_unasked(b, &Delivery::Full(entry.clone()).encode())?,
+                Verdict::NotCopied(Root::Principal(*id))
+            );
+        }
+    }
+    let after = w.mesh.snapshot(b)?;
+    assert_eq!(after.records().count(), before.records().count());
+    assert_eq!(after.notes()?, before.notes()?);
+
+    // A person takes up the first one's invitation, and a walk brings it.
+    let (lender, id, founding, offer) = offers.first().ok_or("no offer")?;
+    w.mesh.walk(*lender, b, root)?;
+    assert_eq!(whole(&w, b, offer)?, None, "a walk brings no other offer");
+    w.mesh.node_mut(b)?.want(Root::Principal(*id), [])?;
+    w.mesh.walk(*lender, b, root)?;
+    assert_eq!(whole(&w, b, offer)?, Some(true));
+    assert_eq!(whole(&w, b, founding)?, Some(true));
+    w.mesh.accept_lending(b, offer)?;
+
+    // The owner's other node takes it from this one and asks nobody.
+    w.mesh.walk(b, a, root)?;
+    assert_eq!(whole(&w, a, offer)?, Some(true));
+    let lent = w.mesh.node(*lender)?.id();
+    let holders = w.mesh.node(a)?.holders(&root);
+    assert!(holders.value.contains_key(&lent) && holders.is_complete());
+    Ok(())
+}
+
 /// Every reply of a source that lies about how far it is, or how much there
 /// is, ends the walk or gets it further.
 /// Anyone can found a root, list any node in it and sign that node a grant.
