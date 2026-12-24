@@ -255,8 +255,9 @@ fn receipts_on_either_branch_bring_back_nothing() -> Outcome {
         let [one, _, other] = s.voters;
         let mut words = Vec::new();
         // Last, the voters go back to a head below the fork.
-        let [below, ..] = &s.line;
-        for named in [&branch, &other_branch, below] {
+        // After that they go on where they were.
+        let [below, .., last] = &s.line;
+        for named in [&branch, &other_branch, below, last] {
             let mut covers = Vec::new();
             for by in [one, other] {
                 let receipt = receipt_of(&s.w, by, s.w.owner, &[named])?;
@@ -286,6 +287,12 @@ fn receipts_on_either_branch_bring_back_nothing() -> Outcome {
                 Verdict::Accepted
             );
         }
+        let [.., last] = s.line.clone();
+        assert_eq!(
+            stands(&s.w, reader, &last)?.verdict == Verdict::Accepted,
+            removal_first,
+            "the last entry follows the removal"
+        );
     }
     Ok(())
 }

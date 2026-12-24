@@ -193,6 +193,13 @@ const FINAL: Standing = standing(Verdict::Accepted, false, None);
 /// leaves it out finishes no work, and the receipts it signed before do.
 #[test]
 fn a_signer_that_named_a_removal_knows_of_it_in_every_later_receipt() -> Outcome {
+    for removal_last in [false, true] {
+        named_removal(removal_last)?;
+    }
+    Ok(())
+}
+
+fn named_removal(removal_last: bool) -> Outcome {
     let mut l = Loan::new(None)?;
     let [granter, signer] = l.voters;
     let before = l.write(b"before")?;
@@ -206,14 +213,16 @@ fn a_signer_that_named_a_removal_knows_of_it_in_every_later_receipt() -> Outcome
         l.accepted.clone(),
         before.clone(),
         after.clone(),
-        removal.clone(),
         first,
     ];
     l.hand(&common.iter().collect::<Vec<_>>())?;
+    if !removal_last {
+        l.hand(&[&removal])?;
+    }
     // The receipt that named the removal is held as a header at first, so
     // the later one seems to come from a signer that knew of none.
     l.w.mesh.deliver_header(l.reader, &honest)?;
-    l.hand(&[&forgetful])?;
+    l.hand(&[&forgetful, &removal])?;
     let beside = l.stands(&after)?;
     assert_eq!(beside.verdict, Verdict::Accepted);
     assert_eq!(beside.lacks, Some(honest.header().id()));
