@@ -416,7 +416,7 @@ After each reply the asker also notes where the walk goes on. That is after a ch
 - A walk that went on in the middle goes to the end and then once through all of it. Only then is its end `Through`. That second pass costs as much as a walk that brings nothing.
 - The place also says which parts each reply so far called known from the founding on. A place taken over from a source that is not believed says that of none.
 
-With 1,000 chains, replies of 4,000 bytes and one entry in each chain, a walk that was not cut took 417 replies. Walks cut after each reply took 417, also with a restart after every 40. With two sources in turn and a restart after every 30 they took 457. What was held was the same, byte for byte (measured, `tests/walk_cuts.rs`).
+With 1,000 chains, replies of 4,000 bytes and one entry in each chain, a walk that was not cut took 417 replies. Walks cut after each reply took 417, also with a restart after each. With two sources in turn and a restart after every 5 they took 457. What was held was the same, byte for byte (measured, `tests/walk_cuts.rs`).
 
 **A part that changes.** A wider part fetches the content of headers the node has already. A narrower one asks for less from then on and drops nothing, since no node can tell yet how many others keep a copy. `Node::stop_copying` ends the copying of a root, forgets what was noted of it and keeps every entry. To drop content needs a role that says who keeps it, and unit 8, Trimming, brings that.
 

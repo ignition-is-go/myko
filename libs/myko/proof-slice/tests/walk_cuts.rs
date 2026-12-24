@@ -103,6 +103,8 @@ struct Setting {
 
 fn setting(chains: u16) -> Outcome<Setting> {
     let (mut w, [one, two, cut, whole]) = World::of(["one", "two", "cut", "whole"])?;
+    // An audit reads all that a node holds. The large test asks for its own.
+    w.mesh.unaudited = chains >= CHAINS;
     let root = w.project;
     let mut writers = (0..chains)
         .map(|number| Writer::new(&mut w, one, number))
@@ -270,19 +272,20 @@ const ALL_CUTS: [Cuts; 4] = [
         kill: u32::MAX,
         turn: u32::MAX,
     },
+    // The asker is stopped after every reply.
     Cuts {
         each: 1,
-        kill: 40,
+        kill: 1,
         turn: u32::MAX,
     },
     Cuts {
         each: 1,
-        kill: 30,
+        kill: 5,
         turn: 7,
     },
     Cuts {
         each: 3,
-        kill: 20,
+        kill: 4,
         turn: 1,
     },
 ];
