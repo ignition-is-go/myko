@@ -12,9 +12,9 @@ use myko_entry::{
 };
 use myko_journal::{Journal as _, MemoryJournal, Shelf};
 use myko_node::{
-    Build, Draft, LevelReading, LevelRefused, Migration, Refusal, Verdict, WriteError,
+    Build, Draft, LevelReading, LevelRefused, Migration, Readiness, Refusal, Verdict, WriteError,
 };
-use myko_proof_slice::{Outcome, Shown, Who, World, head_of, note, removal};
+use myko_proof_slice::{Outcome, Shown, TestNode, Who, World, head_of, note, removal};
 
 const LAMPS: &str = "proof-slice-lamps";
 
@@ -815,11 +815,30 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
     };
     say(&mut w, a, 3)?;
     say(&mut w, b, 3)?;
-    // The third has not said anything, so nothing rises.
+    // The third has not said anything, so nothing rises, and it shows.
+    let ids = [a, b, c].map(|who| w.mesh.node(who).map(TestNode::id));
+    let [_, _, third] = ids;
+    let third = third?;
+    let ready = |w: &World| -> Outcome<Readiness> {
+        Ok(w.mesh
+            .node(a)?
+            .ready(&project)?
+            .remove(&notes())
+            .ok_or("notes have a level")?)
+    };
+    let blocked = |to, reads| Readiness {
+        level: 1,
+        to,
+        blocking: BTreeMap::from([(third, reads)]),
+    };
+    assert_eq!(ready(&w)?, blocked(None, None));
     assert_eq!(w.mesh.raise_when_ready(a, project)?, None);
     say(&mut w, c, 1)?;
+    assert_eq!(ready(&w)?, blocked(None, Some(1)));
     assert_eq!(w.mesh.raise_when_ready(a, project)?, None);
     say(&mut w, c, 2)?;
+    // It can rise to 2, and the third keeps it from 3.
+    assert_eq!(ready(&w)?, blocked(Some(2), Some(2)));
     w.mesh
         .raise_when_ready(a, project)?
         .ok_or("every node reads 2")?;
@@ -831,6 +850,14 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
         .raise_when_ready(a, project)?
         .ok_or("every node reads 3")?;
     assert_eq!(title(&w, a, "n")?, value(b"OLD!"));
+    assert_eq!(
+        ready(&w)?,
+        Readiness {
+            level: 3,
+            to: None,
+            blocking: BTreeMap::new()
+        }
+    );
     // One node goes back to an older build. The level stays and it holds.
     w.mesh.install(c, reader_of(&notes(), 1))?;
     sync(&mut w, a, c)?;
@@ -1203,5 +1230,435 @@ fn a_migration_reads_each_value_from_the_major_it_was_written_at() -> Outcome {
     let three = migrate(&mut w, a, 3)?;
     w.mesh.publish_level(a, &three)?;
     assert_eq!(title(&w, a, "n")?, value(b"ONE!"));
+    Ok(())
+}
+
+/// Two copies of one node said two things at once. The least counts.
+#[test]
+fn a_node_that_said_two_things_reads_the_least() -> Outcome {
+    let (mut w, [a]) = World::of(["a"])?;
+    let project = w.project;
+    let (ty, subject) = Control::reads(&w.mesh.node(a)?.id());
+    for newest in [3, 2] {
+        let edit = Majors::new(raises(&[(&notes(), newest)]))
+            .and_then(|majors| majors.edit())
+            .ok_or("one package")?;
+        write(
+            &mut w,
+            a,
+            Draft {
+                ty: ty.clone(),
+                subject: subject.clone(),
+                edit,
+                authority: Authority::Relaxed,
+            },
+        )?;
+    }
+    let ready = w.mesh.node(a)?.ready(&project)?;
+    assert_eq!(ready.get(&notes()).and_then(|ready| ready.to), Some(2));
+    Ok(())
+}
+
+/// A build that hands out bytes says nothing of what its caller reads until
+/// it states it. It drafts and signs no level above that.
+#[test]
+fn a_voter_signs_only_a_level_its_build_reads() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let project = w.project;
+    let to_two = raises(&[(&notes(), 2)]);
+    let (draft, record) = w.mesh.node(a)?.draft_levels(project, &to_two)?;
+    let unstated = LevelRefused::Unstated {
+        package: notes(),
+        level: 2,
+    };
+    let too_new = LevelRefused::NeedsNewer {
+        package: notes(),
+        reads: Some(1),
+        level: 2,
+    };
+    let unlinked = LevelRefused::NeedsNewer {
+        package: notes(),
+        reads: None,
+        level: 2,
+    };
+    for (build, refused) in [
+        (Build::opaque(), unstated),
+        (Build::opaque().reading(&notes(), 1), too_new.clone()),
+        (Build::storing().reading(&notes(), 1), too_new.clone()),
+        (Build::storing(), unlinked),
+    ] {
+        w.mesh.install(b, build)?;
+        let node = w.mesh.node(b)?;
+        assert_eq!(
+            node.draft_levels(project, &to_two).err(),
+            Some(refused.clone())
+        );
+        assert_eq!(
+            node.vote(project, &draft, record).err(),
+            Some(WriteError::Level(refused))
+        );
+        // It still votes on what is not a level.
+        let other = set(&note(), &entity("n"), "title", Some(b"x"), &[])?;
+        assert!(node.vote(project, &other, record).is_ok());
+    }
+    // One package it does not read is enough.
+    let both = raises(&[(LAMPS, 1), (&notes(), 2)]);
+    let (both, record) = w.mesh.node(a)?.draft_levels(project, &both)?;
+    w.mesh
+        .install(b, Build::storing().reading(LAMPS, 1).reading(&notes(), 1))?;
+    assert_eq!(
+        w.mesh.node(b)?.vote(project, &both, record).err(),
+        Some(WriteError::Level(too_new.clone()))
+    );
+    for reads in [2, 3] {
+        for build in [Build::opaque(), Build::storing()] {
+            w.mesh.install(b, build.reading(&notes(), reads))?;
+            assert!(w.mesh.node(b)?.vote(project, &draft, record).is_ok());
+        }
+    }
+    // With two of three refusing, nothing is decided, and the reason is told.
+    for who in [b, c] {
+        w.mesh.install(who, Build::storing().reading(&notes(), 1))?;
+    }
+    let refused = w
+        .mesh
+        .raise(a, project, &[(&notes(), 2)])
+        .err()
+        .ok_or("two voters refuse")?;
+    assert_eq!(
+        refused.downcast_ref::<WriteError>(),
+        Some(&WriteError::Level(too_new))
+    );
+    assert_eq!(level(&w, a, &notes())?, LevelReading::At(1));
+    Ok(())
+}
+
+/// What a node shows once the level is 3, after one migration or two.
+fn at_three() -> Vec<String> {
+    let two = [
+        (Some(b"LEFT!".as_slice()), 3_u32),
+        (Some(b"RIGHT!".as_slice()), 3),
+    ];
+    vec![
+        format!("{:?}", value(b"NEXT!")),
+        format!("{:?}", value(b"BODY!")),
+        format!("{:?}", value(b"JOB!")),
+        format!("{two:?}"),
+        format!("{:?}", Shown::Absent),
+        format!("{:?}", Shown::Absent),
+    ]
+}
+
+/// `a` migrates to 2 and stops after any entry, and nothing is published.
+/// `b`, that holds what `a` wrote or does not, migrates to 3 and stops after
+/// any entry. Any of the three nodes finishes and publishes 3. Every node
+/// ends with the values of 3 alone.
+#[test]
+fn a_migration_replaces_an_earlier_one_never_published() -> Outcome {
+    let (mut w, nodes) = upgrading_world()?;
+    let [a, b, c] = nodes;
+    let project = w.project;
+    for who in [b, c] {
+        w.mesh.install(who, reader_of(&notes(), 3))?;
+    }
+    varied(&mut w, nodes)?;
+    sync(&mut w, a, b)?;
+    sync(&mut w, a, c)?;
+    let top = |w: &World, who: Who| -> Outcome<u64> {
+        let own = myko_entry::ChainId::of(&w.mesh.node(who)?.key(), &project);
+        Ok(w.mesh
+            .snapshot(who)?
+            .top(&own)?
+            .map_or(0, myko_entry::Sequence::get))
+    };
+    let (start_a, start_b) = (top(&w, a)?, top(&w, b)?);
+    let clean = [w.mesh.snapshot(b)?, w.mesh.snapshot(c)?];
+    let before = plain(&w, a)?;
+    assert_eq!(migrate(&mut w, a, 2)?.values.len(), 4);
+    let to_two = w.mesh.snapshot(a)?;
+    // Every pair of stops, each with `b` told and not, in 50 runs. The node
+    // that finishes changes from run to run.
+    let mut finishers = nodes.into_iter().cycle();
+    for (done_two, done_three) in (0..=4).flat_map(|two| (0..=4).map(move |three| (two, three))) {
+        for told in [false, true] {
+            let finisher = finishers.next().ok_or("a cycle has no end")?;
+            let run = format!("{done_two} at 2, {done_three} at 3, told {told}");
+            let [disk_b, disk_c] = clean.clone();
+            let disk_a = cut_disk(&w, a, &to_two, start_a.saturating_add(done_two))?;
+            w.mesh.roll_back(a, disk_a)?;
+            w.mesh.roll_back(b, disk_b)?;
+            w.mesh.roll_back(c, disk_c)?;
+            if told {
+                sync(&mut w, a, b)?;
+            }
+            migrate(&mut w, b, 3)?;
+            let disk = w.mesh.snapshot(b)?;
+            let cut = cut_disk(&w, b, &disk, start_b.saturating_add(done_three))?;
+            w.mesh.roll_back(b, cut)?;
+            if finisher != b {
+                sync(&mut w, b, finisher)?;
+            }
+            assert_eq!(plain(&w, finisher)?, before);
+            let three = migrate(&mut w, finisher, 3)?;
+            w.mesh.publish_level(finisher, &three)?;
+            assert_eq!(plain(&w, finisher)?, at_three(), "{run}");
+            for (from, to) in [(a, c), (b, c), (c, a), (c, b)] {
+                sync(&mut w, from, to)?;
+            }
+            for who in nodes {
+                assert_eq!(plain(&w, who)?, at_three(), "{run}");
+                w.mesh.restart(who)?;
+                assert_eq!(plain(&w, who)?, at_three(), "{run}");
+                assert_eq!(w.mesh.node(who)?.unpublished(project), []);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn seen_of(entry: &Entry) -> Outcome<Vec<myko_entry::EntryId>> {
+    let Edit::Fields(edits) = change_of(entry)?.edit else {
+        return Err("a change of fields".into());
+    };
+    Ok(edits
+        .edits()
+        .iter()
+        .flat_map(|edit| edit.seen.entries().to_vec())
+        .collect())
+}
+
+/// It names its source and what an earlier migration made from that source,
+/// and its id covers them. Two concurrent values keep apart: a migrated value
+/// does not name what was made from the other, so publishing the earlier
+/// major in between loses neither.
+#[test]
+fn a_migration_change_names_what_it_is_made_from() -> Outcome {
+    let (mut w, [a, b, _]) = upgrading_world()?;
+    let project = w.project;
+    let left = w.mesh.write(a, project, "n", "title", b"left")?;
+    let right = w.mesh.write(b, project, "n", "title", b"right")?;
+    take(&mut w, a, &[&right])?;
+    let two = migrate(&mut w, a, 2)?;
+    let two_disk = w.mesh.snapshot(a)?;
+    let three = migrate(&mut w, a, 3)?;
+    assert_eq!((two.values.len(), three.values.len()), (2, 2));
+    let mut groups = Vec::new();
+    for later in &three.values {
+        let names = seen_of(later)?;
+        let source = [&left, &right]
+            .into_iter()
+            .find(|source| names.contains(&source.header().id()))
+            .ok_or("it names a source")?;
+        let earlier: Vec<_> = two
+            .values
+            .iter()
+            .filter(|earlier| {
+                seen_of(earlier).is_ok_and(|names| names.contains(&source.header().id()))
+            })
+            .collect();
+        let [earlier] = earlier.as_slice() else {
+            return Err("one value at 2 for each source".into());
+        };
+        let mut expected = vec![source.header().id(), earlier.header().id()];
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        let change = change_of(later)?;
+        assert_eq!(change.migration(&project), Some(three.id));
+        assert_ne!(change.group, change_of(earlier)?.group);
+        groups.push(change.group);
+    }
+    assert_ne!(groups.first(), groups.last());
+    let last = three.values.last().ok_or("two values")?;
+    let disk = w.mesh.snapshot(a)?;
+
+    // The same run from the same disk gives the same ids.
+    w.mesh.roll_back(a, two_disk)?;
+    let again = migrate(&mut w, a, 3)?;
+    assert_eq!(again.id, three.id);
+    let ids = |of: &Migration| -> Outcome<Vec<_>> {
+        of.values
+            .iter()
+            .map(|entry| Ok(change_of(entry)?.group))
+            .collect()
+    };
+    assert_eq!(ids(&again)?, groups);
+
+    // Stopped after the first value of 3. Then 2 is published, and 3 after.
+    let number = last.header().number().ok_or("it has a number")?.get();
+    w.mesh
+        .roll_back(a, cut_disk(&w, a, &disk, number.saturating_sub(1))?)?;
+    w.mesh.publish_level(a, &two)?;
+    let resumed = migrate(&mut w, a, 3)?;
+    w.mesh.publish_level(a, &resumed)?;
+    assert_eq!(
+        members(&title(&w, a, "n")?)?,
+        [(Some(b"LEFT!".as_slice()), 3), (Some(b"RIGHT!"), 3)]
+    );
+    Ok(())
+}
+
+/// An unread migration to 2 and a level raised past it by hand. The old value
+/// stands, in its own shape, as if the migration had not run.
+#[test]
+fn a_migration_never_published_takes_no_part_above() -> Outcome {
+    let (mut w, [a, b, _]) = upgrading_world()?;
+    let project = w.project;
+    let old = w.mesh.write(a, project, "n", "title", b"old")?;
+    let two = migrate(&mut w, a, 2)?;
+    let raised = w.mesh.raise(b, project, &[(&notes(), 3)])?;
+    let made: Vec<&Entry> = two.values.iter().collect();
+    let older = Shown::Older {
+        value: b"old".to_vec(),
+        major: 1,
+    };
+    take(&mut w, a, &[&raised])?;
+    assert_eq!(title(&w, a, "n")?, older);
+    let node = w.mesh.node_mut(a)?;
+    let next = node.write_seen(
+        project,
+        set(&at(&note(), 3), &entity("n"), "title", Some(b"NEXT!"), &[])?,
+    )?;
+    assert_eq!(seen_of(&next)?, [old.header().id()]);
+    take(&mut w, b, &[&old])?;
+    take(&mut w, b, &made)?;
+    take(&mut w, b, &[&next])?;
+    for who in [a, b] {
+        assert_eq!(title(&w, who, "n")?, value(b"NEXT!"));
+        w.mesh.restart(who)?;
+        assert_eq!(title(&w, who, "n")?, value(b"NEXT!"));
+    }
+    Ok(())
+}
+
+/// Written offline at 1, and arrived after the level rose to 2. A fresh
+/// subject, a fresh field and two concurrent values of one are migrated when
+/// the migration runs again. A value beside one of 2 is left as it is.
+#[test]
+fn an_offline_edit_in_the_old_shape_is_lifted() -> Outcome {
+    let (mut w, [a, b, c]) = upgrading_world()?;
+    let project = w.project;
+    w.mesh.install(b, reader_of(&notes(), 3))?;
+    let base = w.mesh.write(a, project, "n", "title", b"base")?;
+    let doomed = w.mesh.write(a, project, "gone", "title", b"doomed")?;
+    take(&mut w, b, &[&base, &doomed])?;
+    let subject = w.mesh.write(b, project, "m", "title", b"subject")?;
+    let field = w.mesh.write(b, project, "n", "body", b"field")?;
+    let left = w.mesh.write(b, project, "two", "title", b"left")?;
+    let right = w.mesh.write(c, project, "two", "title", b"right")?;
+    let late = write(
+        &mut w,
+        b,
+        set(&note(), &entity("n"), "title", Some(b"late"), &[&base])?,
+    )?;
+    let edit = write(
+        &mut w,
+        b,
+        set(&note(), &entity("gone"), "title", Some(b"edit"), &[&doomed])?,
+    )?;
+
+    let two = migrate(&mut w, a, 2)?;
+    w.mesh.publish_level(a, &two)?;
+    let gone = w.mesh.node_mut(a)?.write_seen(
+        project,
+        set(&at(&note(), 2), &entity("gone"), "title", None, &[])?,
+    )?;
+    sync(&mut w, a, b)?;
+    let edits = [&subject, &field, &left, &right, &late, &edit];
+    for who in [a, b] {
+        take(&mut w, who, &edits)?;
+        assert_eq!(
+            title(&w, who, "m")?,
+            Shown::Older {
+                value: b"subject".to_vec(),
+                major: 1
+            }
+        );
+    }
+    // Each lifts apart from the other, and then they agree.
+    let lifted = |w: &World, who: Who| -> Outcome {
+        assert_eq!(title(w, who, "m")?, value(b"SUBJECT"));
+        assert_eq!(shows(w, who, &note(), "n", "body")?, value(b"FIELD"));
+        assert_eq!(
+            members(&title(w, who, "two")?)?,
+            [(Some(b"LEFT".as_slice()), 2), (Some(b"RIGHT"), 2)]
+        );
+        assert_eq!(
+            members(&title(w, who, "n")?)?,
+            [(Some(b"BASE".as_slice()), 2), (Some(b"late"), 1)]
+        );
+        assert_eq!(
+            members(&title(w, who, "gone")?)?,
+            [(None, 2), (Some(b"edit".as_slice()), 1)]
+        );
+        Ok(())
+    };
+    for who in [a, b] {
+        migrate(&mut w, who, 2)?;
+        lifted(&w, who)?;
+        let head = w.mesh.node(who)?.head(&gone.header().chain())?;
+        let own = migrate(&mut w, who, 2)?;
+        assert_eq!(migrate(&mut w, who, 2)?, own, "a second run writes nothing");
+        assert_eq!(w.mesh.node(who)?.head(&gone.header().chain())?, head);
+    }
+    sync(&mut w, a, b)?;
+    sync(&mut w, b, a)?;
+    for who in [a, b] {
+        lifted(&w, who)?;
+        w.mesh.restart(who)?;
+        lifted(&w, who)?;
+    }
+    // A major below the level lifts nothing.
+    let low = w.mesh.write(c, project, "low", "title", b"low")?;
+    take(&mut w, a, &[&low])?;
+    let head = w.mesh.node(a)?.head(&gone.header().chain())?;
+    migrate(&mut w, a, 1)?;
+    assert_eq!(w.mesh.node(a)?.head(&gone.header().chain())?, head);
+    Ok(())
+}
+
+/// An edge between two packages. The end of the package that is not migrated
+/// is named at that package's own level.
+#[test]
+fn a_migrated_edge_names_the_other_package_at_its_level() -> Outcome {
+    let (mut w, [a, ..]) = upgrading_world()?;
+    let project = w.project;
+    w.mesh
+        .install(a, reader_of(&notes(), 3).reading(LAMPS, 2))?;
+    w.mesh.raise(a, project, &[(LAMPS, 1)])?;
+    let edge = |notes, lamps| Subject::Edge {
+        from: EntityRef {
+            ty: at(&note(), notes),
+            id: "n".into(),
+        },
+        to: EntityRef {
+            ty: at(&lamp(), lamps),
+            id: "l".into(),
+        },
+    };
+    let link = TypeName::new(&notes(), "Link", 1);
+    write(
+        &mut w,
+        a,
+        set(&link, &edge(1, 1), "why", Some(b"old"), &[])?,
+    )?;
+    w.mesh.raise(a, project, &[(LAMPS, 2)])?;
+    let two = migrate(&mut w, a, 2)?;
+    let [value] = two.values.as_slice() else {
+        return Err("one value".into());
+    };
+    assert_eq!(change_of(value)?.subject, edge(2, 2));
+    Ok(())
+}
+
+/// A migration is unpublished until the level is its major, and not after.
+#[test]
+fn a_published_migration_is_not_listed_as_unpublished() -> Outcome {
+    let (mut w, [a, ..]) = upgrading_world()?;
+    let project = w.project;
+    w.mesh.write(a, project, "n", "title", b"old")?;
+    let two = migrate(&mut w, a, 2)?;
+    assert_eq!(w.mesh.node(a)?.unpublished(project), [(notes(), 2)]);
+    w.mesh.publish_level(a, &two)?;
+    assert_eq!(w.mesh.node(a)?.unpublished(project), []);
     Ok(())
 }

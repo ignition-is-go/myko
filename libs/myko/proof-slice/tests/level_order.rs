@@ -1,18 +1,19 @@
-//! A level is a function of the entries a node accepted. Nodes of four
-//! builds take one set of entries in many orders. After every delivery, and
-//! after a restart, each is at the level its accepted decisions give, and two
-//! types of one package are at one level.
+//! A level is a function of the entries a node holds. Nodes of four builds
+//! take one set of entries in many orders. After every delivery, and after a
+//! restart, each is at the level that `reference::level` works out from its
+//! journal, and two types of one package are at one level.
 
 #![allow(clippy::panic_in_result_fn)]
 
 use std::sync::Arc;
 
 use myko_entry::{
-    Authority, Edit, Entry, EntryId, FieldEdit, FieldEdits, Payload, Roles, Seen, Subject, TypeName,
+    Authority, Content, Edit, Entry, FieldEdit, FieldEdits, Opens, Payload, Place, Roles, Seen,
+    Signer as _, Subject, TypeName,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Build, Draft, LevelReading, Verdict};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, Who, World, note};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, Who, World, note, reference};
 
 fn typed(name: &str, major: u32) -> TypeName {
     TypeName::new(&note().package, name, major)
@@ -54,29 +55,10 @@ fn builds() -> [Build; 4] {
     [reader(1), reader(2), reader(3), Build::opaque()]
 }
 
-/// Entries, and for each decision among them the level it gives.
 struct Set {
     /// What every receiver holds from the start.
     given: Vec<Entry>,
     entries: Vec<Entry>,
-    decisions: Vec<(EntryId, u32)>,
-}
-
-impl Set {
-    /// The level that the entries `who` accepted give, worked out here from
-    /// its journal and the list above.
-    fn expected(&self, w: &World, who: Who) -> Outcome<u32> {
-        let journal = w.mesh.node(who)?.journal();
-        let mut level = 1;
-        for (id, to) in &self.decisions {
-            if let Some(record) = journal.entry(id)?
-                && record.shelf == Shelf::Accepted
-            {
-                level = level.max(*to);
-            }
-        }
-        Ok(level)
-    }
 }
 
 /// Three designated nodes of which one votes, so each decision carries one
@@ -87,8 +69,9 @@ fn one_voter() -> Outcome<(World, [Who; 3])> {
 }
 
 /// What must hold of `who` at any moment. `newest` is what its build reads.
-fn check(w: &World, who: Who, newest: Option<u32>, set: &Set) -> Outcome {
-    let level = set.expected(w, who)?;
+fn check(w: &World, who: Who, newest: Option<u32>) -> Outcome {
+    let held = reference::held(w.mesh.node(who)?.journal())?;
+    let level = reference::level(&held, &w.project, &note().package).ok_or("a founding")?;
     let expected = match newest {
         Some(reads) if reads < level => LevelReading::Held { reads, root: level },
         _ => LevelReading::At(level),
@@ -163,7 +146,7 @@ fn run(w: &mut World, set: &Set, order: &[usize], stops: usize) -> Outcome<Vec<V
         for entry in &set.given {
             w.mesh.deliver(who, entry)?;
         }
-        check(w, who, newest, set)?;
+        check(w, who, newest)?;
         // NOTE(ts): an entry whose chain is not yet known is refused, so a
         // second pass hands back what the first refused.
         let mut refused = false;
@@ -175,11 +158,11 @@ fn run(w: &mut World, set: &Set, order: &[usize], stops: usize) -> Outcome<Vec<V
                 .mesh
                 .deliver(who, set.entries.get(*at).ok_or("no such entry")?)?;
             refused |= matches!(verdict, Verdict::Refused(_));
-            check(w, who, newest, set)?;
+            check(w, who, newest)?;
             if step == stops {
                 let before = state(w, who)?;
                 w.mesh.restart(who)?;
-                check(w, who, newest, set)?;
+                check(w, who, newest)?;
                 assert_eq!(state(w, who)?, before);
             }
         }
@@ -194,7 +177,7 @@ fn run(w: &mut World, set: &Set, order: &[usize], stops: usize) -> Outcome<Vec<V
     let from = last.ok_or("four builds")?;
     for chain in w.mesh.snapshot(from)?.chains()? {
         w.mesh.relay(from, late, &chain, None)?;
-        check(w, late, None, set)?;
+        check(w, late, None)?;
     }
     states.push(state(w, late)?);
     Ok(states)
@@ -263,13 +246,11 @@ fn small(w: &mut World, [a, b, c]: [Who; 3]) -> Outcome<Set> {
     let to_two = w.mesh.publish_level(a, &two)?;
     let to_three = w.mesh.raise(c, root, &[(&package, 3)])?;
     let late = write(w, b, set(typed("Note", 1), "one", b"late", &[&first])?)?;
-    let decisions = vec![(to_two.header().id(), 2), (to_three.header().id(), 3)];
     let mut entries = two.values;
     entries.extend([to_two, to_three, late]);
     Ok(Set {
         given: vec![first, task],
         entries,
-        decisions,
     })
 }
 
@@ -298,7 +279,7 @@ fn large(w: &mut World, [a, b, c]: [Who; 3]) -> Outcome<Set> {
     let two = w.mesh.node_mut(a)?.migrate(root, &package, 2)?;
     let to_two = w.mesh.publish_level(a, &two)?;
     entries.extend(two.values);
-    entries.push(to_two.clone());
+    entries.push(to_two);
     let late = write(w, c, set(typed("Task", 1), "one", b"late", &[])?)?;
     let at_two = write(w, a, set(typed("Note", 2), "two", b"AT TWO", &[])?)?;
     entries.extend([late.clone(), at_two]);
@@ -306,11 +287,10 @@ fn large(w: &mut World, [a, b, c]: [Who; 3]) -> Outcome<Set> {
     let three = w.mesh.node_mut(a)?.migrate(root, &package, 3)?;
     let to_three = w.mesh.publish_level(a, &three)?;
     entries.extend(three.values);
-    entries.push(to_three.clone());
+    entries.push(to_three);
     Ok(Set {
         given: Vec::new(),
         entries,
-        decisions: vec![(to_two.header().id(), 2), (to_three.header().id(), 3)],
     })
 }
 
@@ -368,5 +348,87 @@ fn held_alike(states: &[Vec<Shown>]) -> Outcome {
     assert_eq!(three, opaque);
     assert_eq!(three, late);
     assert!(three.iter().any(|shown| *shown != Shown::Unknown));
+    Ok(())
+}
+
+/// The level of notes on `who`, by its index and by the reference, which must
+/// agree. `None` before there is one.
+fn agreed(w: &World, who: Who) -> Outcome<Option<u32>> {
+    let node = w.mesh.node(who)?;
+    let held = reference::held(node.journal())?;
+    let package = note().package;
+    let level = reference::level(&held, &w.project, &package);
+    let read = match node.level(&w.project, &package) {
+        LevelReading::At(level) => Some(level),
+        LevelReading::Unrecorded => None,
+        other => return Err(format!("this build reads every level: {other:?}").into()),
+    };
+    assert_eq!(read, level);
+    Ok(level)
+}
+
+/// The carrier of a decision forks at the decision's own number. A node takes
+/// the two branches and the two foundings in every order, so in some it holds
+/// the decision before it can tell who the owner's voters are.
+#[test]
+fn a_forked_decision_gives_one_level_in_every_order() -> Outcome {
+    let (mut w, [_, carrier, _]) = one_voter()?;
+    let root = w.project;
+    let disk = w.mesh.snapshot(carrier)?;
+    let raised = w.mesh.raise(carrier, root, &[(&note().package, 2)])?;
+    w.mesh.roll_back(carrier, disk)?;
+    let other = write(
+        &mut w,
+        carrier,
+        set(typed("Note", 1), "one", b"other branch", &[])?,
+    )?;
+    let [owner, thing] = w.foundings.clone();
+    let entries = [owner, thing, raised, other];
+    for order in permutations(&[0, 1, 2, 3]) {
+        let who = w.mesh.start("receiver")?;
+        for at in &order {
+            let entry = entries.get(*at).ok_or("no such entry")?;
+            w.mesh.deliver(who, entry)?;
+            let level = agreed(&w, who)?;
+            w.mesh.restart(who)?;
+            assert_eq!(agreed(&w, who)?, level, "{order:?}");
+        }
+        // An entry whose chain opens with one not yet held is refused.
+        for entry in &entries {
+            w.mesh.deliver(who, entry)?;
+        }
+        assert_eq!(agreed(&w, who)?, Some(2), "{order:?}");
+    }
+    Ok(())
+}
+
+/// The founder's key forks at the founding's number, by a second first entry
+/// in the thing's own chain. The founding is set aside then. It still says
+/// who the owner is and gives the first level, before a restart and after.
+#[test]
+fn a_founding_that_is_set_aside_keeps_its_levels() -> Outcome {
+    let (mut w, [founder, carrier, reader]) = one_voter()?;
+    let root = w.project;
+    let raised = w.mesh.raise(carrier, root, &[(&note().package, 2)])?;
+    let [_, thing] = w.foundings.clone();
+    let key = w.mesh.key(founder)?.public();
+    let change = w
+        .mesh
+        .change(founder, w.owner, set(typed("Note", 1), "one", b"x", &[])?)?;
+    let other = w.mesh.forge_at(
+        founder,
+        Place::First {
+            key,
+            opens: Opens::Under(root),
+        },
+        &Content::Change(Box::new(change)),
+    )?;
+    assert_eq!(other.header().chain(), thing.header().chain());
+    w.mesh.deliver(reader, &raised)?;
+    w.mesh.deliver(reader, &other)?;
+    assert_eq!(w.mesh.shelf(reader, &thing)?, Some(Shelf::Held));
+    assert_eq!(agreed(&w, reader)?, Some(2));
+    w.mesh.restart(reader)?;
+    assert_eq!(agreed(&w, reader)?, Some(2));
     Ok(())
 }
