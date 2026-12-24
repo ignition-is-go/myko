@@ -699,6 +699,29 @@ fn a_later_change_with_the_id_of_a_transaction_is_in_its_way() {
     done(&folder, life);
 }
 
+/// An undo under an id that is taken would be a part of nothing, and nobody
+/// could tell what it undid.
+#[test]
+fn an_undo_under_an_id_that_is_taken_is_refused() {
+    let folder = common::folder("undo-taken");
+    let life = Life::open(&folder);
+    life.edit("ann", "made", &[("a", 1)]);
+    life.edit("ben", "bens", &[("b", 1)]);
+    life.edit("ann", "gone", &[("c", 1)]);
+    life.undo("ann", "gone", "undone").unwrap();
+    let life = and_after_a_restart(&folder, life, |life| {
+        for taken in ["made", "bens", "gone", "undone"] {
+            let refused = life.undo("ann", "made", taken).unwrap_err();
+            assert!(refused.contains("fresh transaction ID"), "{refused}");
+        }
+        assert_eq!(life.value("a"), Some(1));
+        assert_eq!(life.list("ann"), ["made"]);
+    });
+    life.undo("ann", "made", "free").unwrap();
+    assert_eq!(life.value("a"), None);
+    done(&folder, life);
+}
+
 /// A range passes over the changes of the transactions that it undoes, and
 /// over no other change that only has the id of one. The row has the value that
 /// `ann` left, so nothing else refuses.
