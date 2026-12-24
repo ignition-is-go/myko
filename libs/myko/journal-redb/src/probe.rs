@@ -125,7 +125,10 @@ impl<B: StorageBackend> StorageBackend for Probe<B> {
             .checked_add(u64::try_from(out.len()).map_err(|_| other("length overflow"))?)
             .ok_or_else(|| other("offset overflow"))?;
         if end > overlay.len {
-            return Err(other("read past the end of the storage"));
+            return Err(BackendIoError::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "read past the end of the storage",
+            ));
         }
         Self::spans(offset, out.len(), |index, inside, outside| {
             let base;
