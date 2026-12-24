@@ -1164,6 +1164,7 @@ impl<J: Disk> History<J> {
             open.latest.as_ref().map(|(latest, _)| *latest),
             &key,
         );
+        let shown = own.latest;
         let mut promises: Vec<Promise> = open.heard.values().map(|heard| heard.promise).collect();
         promises.push(own);
         let obliged = open
@@ -1187,6 +1188,12 @@ impl<J: Disk> History<J> {
         }
         if self.dice.chance(10) {
             promises.push(own);
+        }
+        // It keeps no count of the votes it cast for others, so its own
+        // promise may hide one as well.
+        if lies == Lies::InSignatures {
+            let said = (record, self.round(&term.round)?, self.cast(shown)?);
+            self.hidden.push(said);
         }
         for to in others {
             if self.dice.chance(25) {
@@ -1631,7 +1638,8 @@ impl<J: Disk> History<J> {
     }
 
     /// A level that is half decided is finished by nodes that need not read
-    /// it. Now and then none of them reads anything.
+    /// it. Now and then none of them reads anything. When a majority shows no
+    /// vote for it, it binds nobody, and the version is open.
     fn finish_a_level(&mut self, live: &[usize]) -> Outcome {
         if self.dice.chance(50) {
             for at in live {
@@ -1653,6 +1661,13 @@ impl<J: Disk> History<J> {
             let learned = self.settle(live, proposer, learned)?;
             if self.is_split {
                 return Ok(());
+            }
+            if matches!(learned, Some(Learned::NotNext(None))) {
+                return if self.decided(LEVELS, 1).is_empty() {
+                    Ok(())
+                } else {
+                    Err("a decided level is taken for an open version".into())
+                };
             }
             if let Some(Learned::Decided { finished, entry }) = learned {
                 let is_unread = level_of(&finished.motion) > Some(self.reads[proposer]);
@@ -1679,7 +1694,7 @@ impl<J: Disk> History<J> {
             {
                 Ok(entry) => {
                     self.entries.push(entry);
-                    return Ok(());
+                    return self.knows(*at);
                 }
                 Err(WriteError::NotAccepted(_)) => {}
                 Err(error) => return Err(error.into()),
@@ -1819,7 +1834,7 @@ fn no_version_is_decided_two_ways_and_every_one_can_be_decided() -> Outcome {
     }
     println!("{tally:?}, mismatches {}", failures.len());
     assert_eq!(
-        failures.iter().take(5).collect::<Vec<_>>(),
+        failures.iter().take(20).collect::<Vec<_>>(),
         Vec::<&String>::new()
     );
     Ok(())
