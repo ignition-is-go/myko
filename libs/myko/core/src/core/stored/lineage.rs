@@ -73,6 +73,33 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
             if *from != name || before.shape().is_same_as(&after.shape()) {
                 continue;
             }
+            for (alias, of) in before.entry.def.aliases() {
+                // A row keeps the name it was written with, and a reader
+                // cannot give a field another one.
+                if !lacks(after, of) && lacks(after, alias) {
+                    wrong.push(format!(
+                        "{to} does not read its field {of} from {alias} any more, and rows may \
+                         still have it under that name. Keep the alias"
+                    ));
+                }
+            }
+            for field in after.entry.def.needed() {
+                let aliases = after.entry.def.aliases();
+                let is_there = std::iter::once(field)
+                    .chain(
+                        aliases
+                            .filter(|(_, of)| *of == field)
+                            .map(|(alias, _)| alias),
+                    )
+                    .any(|name| !lacks(before, name));
+                if !is_there {
+                    wrong.push(format!(
+                        "{to} has the field {field} since major {}, and the older rows have no \
+                         value for it. Give it a default, or make it optional",
+                        after.major
+                    ));
+                }
+            }
             let last = latest(file, name);
             let is_known = readers
                 .get(name)
@@ -87,9 +114,26 @@ pub(super) fn unread(file: &File, code: &Code) -> Vec<String> {
                         before.major
                     )
                 };
+                let lost: Vec<_> = before
+                    .entry
+                    .def
+                    .fields()
+                    .into_iter()
+                    .flatten()
+                    .filter(|field| lacks(after, field))
+                    .collect();
+                let lost = if lost.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ". The rows lose what they have in {}. If a field only has another name \
+                         now, give it the old one as a serde alias",
+                        lost.join(", ")
+                    )
+                };
                 wrong.push(format!(
                     "{from} changed from major {} to {} ({to}), and nothing reads the older rows. \
-                     Name a reader: {place}. `myko::stored::as_is` reads them as they are",
+                     Name a reader: {place}. `myko::stored::as_is` reads them as they are{lost}",
                     before.major, after.major
                 ));
             }

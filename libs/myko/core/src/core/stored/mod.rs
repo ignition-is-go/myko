@@ -57,7 +57,7 @@ pub use shape::{Body, Probe, Probed, Shapes, Stored};
 /// A field that the next shape does not have is taken away without a call. A
 /// field that it adds has no older value to read, so it needs a default or to
 /// be optional. A field that changes its name keeps the old one as a serde
-/// alias.
+/// alias for good, since rows keep the name they were written with.
 pub type ReadField = fn(field: &str, value: Value) -> Option<Value>;
 
 /// The reader of a shape whose values the next one reads as they are, such as

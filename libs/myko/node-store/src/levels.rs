@@ -160,16 +160,15 @@ pub fn settle<J: Journal, S: Signer>(
                          older major holds the package's rows from then on"
                     );
                     raises.insert(Arc::from(*package), *writes);
-                }
-                // At the level, a value that no reader takes stays as it is.
-                // Its row is one that does not decode.
-                let left = node.left_to_migrate(root, package, *writes);
-                if matches!(left, Ok(1..)) {
+                    let migration = node
+                        .migrate(root, package, *writes)
+                        .map_err(|error| failed(&error))?;
+                    done.push((*package, level, *writes, migration.values.len()));
+                } else if matches!(node.left_to_migrate(root, package, *writes), Ok(1..)) {
+                    // A value that no reader takes stays as it is, and its row
+                    // is one that does not decode.
                     node.migrate(root, package, *writes)
                         .map_err(|error| failed(&error))?;
-                }
-                if level < *writes {
-                    done.push((*package, level, *writes, left.unwrap_or_default()));
                 }
             }
             LevelReading::Stopped => return Err(stopped(node)),

@@ -25,6 +25,8 @@ shapes! {
     Three { id: String, rank: u32, #[serde(default)] note: Option<String> }
     Tag { id: String }
     Wrapped { inner: Kind }
+    Grade { id: String, #[serde(alias = "rank")] grade: i64 }
+    GradeOnly { id: String, grade: i64 }
 }
 
 #[derive(Serialize, Deserialize, Stored)]
@@ -207,6 +209,26 @@ fn a_type_that_vanishes_is_accounted_for() -> Checked {
     let file = written(&gone, &base)?;
     assert_eq!(gone.problems(&file), Vec::<String>::new());
     assert_eq!(file.newest().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_field_that_took_another_name_keeps_the_old_one_as_an_alias() -> Checked {
+    const FIRST: &[Reads] = &[reads(1)];
+    const READS: &[Reads] = &[reads(1), reads(2)];
+    let one = code("1.0.0", vec![item::<One>("Note", &[], &[])], &[]);
+    let base = written(&one, &File::default())?;
+    let silent = code("1.0.0", vec![item::<GradeOnly>("Note", &[], &[])], &[]);
+    let wrong = silent.problems(&written(&silent, &base)?).concat();
+    assert!(wrong.contains("lose what they have in rank"), "{wrong}");
+    assert!(wrong.contains("have no value for it"), "{wrong}");
+
+    let both = code("1.0.0", vec![item::<Grade>("Note", FIRST, &[])], &[]);
+    let file = written(&both, &base)?;
+    assert_eq!(both.problems(&file), Vec::<String>::new());
+    let later = code("2.0.0", vec![item::<GradeOnly>("Note", READS, &[])], &[]);
+    let wrong = later.problems(&written(&later, &file)?).concat();
+    assert!(wrong.contains("Keep the alias"), "{wrong}");
     Ok(())
 }
 

@@ -299,6 +299,35 @@ impl Def {
     }
 }
 
+impl Def {
+    /// The names a field is read from besides its own, each with that one.
+    pub(super) fn aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.lines
+            .iter()
+            .filter_map(|line| line.split_once(": alias of "))
+    }
+
+    /// The fields that a value must have to be read.
+    pub(super) fn needed(&self) -> impl Iterator<Item = &str> {
+        let all_default = self.head.contains(" or ") || self.head.starts_with("or ");
+        self.lines.iter().filter_map(move |line| {
+            let (name, form) = line.split_once(": ")?;
+            let form = form
+                .strip_suffix(", written under another name")
+                .unwrap_or(form);
+            let form = form.strip_suffix(", never written").unwrap_or(form);
+            let may_lack = all_default
+                || name == ".."
+                || form.starts_with("alias of ")
+                || form.ends_with('?')
+                || form.ends_with(" or default")
+                || form.ends_with(", never read")
+                || (form.contains(" or \"") && form.ends_with('"'));
+            (!may_lack).then_some(name)
+        })
+    }
+}
+
 /// A type and the definitions its lines name.
 #[derive(Clone, Copy)]
 pub(super) struct Shape<'a> {
@@ -408,6 +437,22 @@ mod tests {
                 Piece::Text(">"),
             ]
         );
+    }
+
+    #[test]
+    fn a_field_may_be_missing_when_serde_says_so() {
+        let lines = [
+            "..: @Inner",
+            "a: string?",
+            "b: u32 or default",
+            "c: u32 or \"path::to\"",
+            "d: u32 or default, never written",
+            "e: alias of f",
+            "f: list<u32?>",
+            "g: custom \"x\"",
+        ];
+        assert_eq!(def("", &lines).needed().collect::<Vec<_>>(), ["f", "g"]);
+        assert_eq!(def("or default", &lines).needed().count(), 0);
     }
 
     #[test]
