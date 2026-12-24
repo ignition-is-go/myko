@@ -66,12 +66,12 @@ impl EntityRef {
         self.id == other.id && self.ty.is_same_type(&other.ty)
     }
 
-    fn write(&self, writer: &mut Writer) {
+    pub(crate) fn write(&self, writer: &mut Writer) {
         self.ty.write(writer);
         writer.text(&self.id);
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
             ty: TypeName::read(reader)?,
             id: reader.text("an entity id")?.into(),

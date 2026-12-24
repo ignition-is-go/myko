@@ -273,6 +273,19 @@ impl Durable {
     pub const fn number(&self) -> Sequence {
         self.number
     }
+
+    /// The delivery with its content left out.
+    #[must_use]
+    pub fn withhold(self) -> Self {
+        let header = match self.delivery {
+            Delivery::Full(entry) => entry.header().clone(),
+            Delivery::Withheld(header) => header,
+        };
+        Self {
+            delivery: Delivery::Withheld(header),
+            number: self.number,
+        }
+    }
 }
 
 impl Durable {

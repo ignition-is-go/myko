@@ -101,7 +101,7 @@ impl Access {
 }
 
 /// What a grant covers under the root it sits in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Scope {
     /// Every entity under the root. An edge is covered only by a grant of
     /// its type, so a grant on a root reaches into no other thing.
@@ -125,6 +125,37 @@ impl Scope {
                 ty: covered,
                 subject: one,
             } => covered.is_same_type(ty) && one.is_same_subject(subject),
+        }
+    }
+}
+
+impl Scope {
+    pub(crate) fn write(&self, writer: &mut Writer) {
+        match self {
+            Self::Root => {
+                writer.tag(1);
+            }
+            Self::Type(ty) => {
+                writer.tag(2);
+                ty.write(writer);
+            }
+            Self::Subject { ty, subject } => {
+                writer.tag(3);
+                ty.write(writer);
+                subject.write(writer);
+            }
+        }
+    }
+
+    pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
+        match reader.tag("the scope")? {
+            1 => Ok(Self::Root),
+            2 => Ok(Self::Type(TypeName::read(reader)?)),
+            3 => Ok(Self::Subject {
+                ty: TypeName::read(reader)?,
+                subject: Subject::read(reader)?,
+            }),
+            tag => Err(Malformed::UnknownTag { what: "scope", tag }),
         }
     }
 }
@@ -311,20 +342,7 @@ impl Statement {
                     Access::Read => 1,
                     Access::Write => 2,
                 });
-                match &grant.scope {
-                    Scope::Root => {
-                        writer.tag(1);
-                    }
-                    Scope::Type(ty) => {
-                        writer.tag(2);
-                        ty.write(&mut writer);
-                    }
-                    Scope::Subject { ty, subject } => {
-                        writer.tag(3);
-                        ty.write(&mut writer);
-                        subject.write(&mut writer);
-                    }
-                }
+                grant.scope.write(&mut writer);
                 self.span().write(&mut writer);
                 writer.finish()
             }
@@ -416,15 +434,7 @@ impl Statement {
                 });
             }
         };
-        let scope = match reader.tag("the scope")? {
-            1 => Scope::Root,
-            2 => Scope::Type(TypeName::read(reader)?),
-            3 => Scope::Subject {
-                ty: TypeName::read(reader)?,
-                subject: Subject::read(reader)?,
-            },
-            tag => return Err(Malformed::UnknownTag { what: "scope", tag }),
-        };
+        let scope = Scope::read(reader)?;
         let span = Span::read(reader)?;
         Ok(Self::Grant(Grant {
             holder,

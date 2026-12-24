@@ -42,6 +42,7 @@ pub struct Sequence(NonZeroU64);
 
 impl Sequence {
     pub const FIRST: Self = Self(NonZeroU64::MIN);
+    pub const LAST: Self = Self(NonZeroU64::MAX);
 
     #[must_use]
     pub const fn new(number: u64) -> Option<Self> {

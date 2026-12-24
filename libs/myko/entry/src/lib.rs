@@ -22,6 +22,7 @@ mod statement;
 mod statement_rules;
 mod strict;
 mod subject;
+mod walk;
 
 pub use bytes::Malformed;
 pub use content::{
@@ -48,3 +49,4 @@ pub use strict::{
     MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote, is_majority,
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};
+pub use walk::{Ask, Extent, Part, Reply, Wanted, decode_refs, encode_refs, members_digest};
