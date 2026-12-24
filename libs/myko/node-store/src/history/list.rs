@@ -245,7 +245,11 @@ impl Live {
             refill.push(Arc::clone(&finish.user));
         }
         for publication in publications {
-            publication.publish();
+            // That list would say for a moment that nobody is in the way. It
+            // comes out once it is read again.
+            if !(crossed && publication.actor() == &*finish.user) {
+                publication.publish();
+            }
         }
         for user in refill {
             drop(self.jobs.send(Job::Hydrate(user)));

@@ -249,10 +249,16 @@ impl Accumulator {
 
 /// Publish only after releasing the engine lock; subscribers must never run in it.
 pub struct UndoListPublication {
+    actor: Arc<str>,
     cell: Cell<Arc<UndoLogSnapshot>, CellMutable>,
     value: Arc<UndoLogSnapshot>,
 }
 impl UndoListPublication {
+    /// Whose list it is.
+    #[must_use]
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
     pub fn publish(self) {
         self.cell.set(self.value);
     }
@@ -342,6 +348,7 @@ impl UndoListEngine {
             .get(actor)
             .and_then(|user| (user.stream)())
             .map(|cell| UndoListPublication {
+                actor: actor.into(),
                 cell,
                 value: Arc::new(UndoLogSnapshot {
                     page: None,
@@ -560,6 +567,7 @@ impl UndoListEngine {
             .then(|| user.rows.first_key_value().map(|(first, _)| *first))
             .flatten();
         Some(UndoListPublication {
+            actor: actor.into(),
             cell,
             value: Arc::new(UndoLogSnapshot {
                 page: Some(UndoLogPage {
