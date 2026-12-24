@@ -71,7 +71,9 @@ pub struct RowPlan {
     pub ty: TypeName,
     pub subject: Subject,
     /// The row without the transaction and without what came after it. No
-    /// field has a value when there was no row.
+    /// field has a value when there was no row. A field that was a collision
+    /// is one again here, when the transaction settled it. An undo writes one
+    /// value, so it writes the one that was displayed, the first.
     pub before: Vec<(Box<str>, Shown)>,
     /// The row as the transaction left it, with what is concurrent to it. The
     /// undo is made only when the row is still this.

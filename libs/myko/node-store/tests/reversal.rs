@@ -268,7 +268,7 @@ impl Mesh {
             let edits: Vec<(&str, Option<&str>)> = fields
                 .into_iter()
                 .filter(|field| before.get(*field) != last.get(*field))
-                .map(|field| (field.as_str(), before.get(field).map(text)))
+                .map(|field| (field.as_str(), before.get(field).and_then(text)))
                 .collect();
             if !edits.is_empty() {
                 self.change(at, &by, row_type(), id_of(row), values(edits.into_iter()));
@@ -308,11 +308,14 @@ fn values<'a>(fields: impl Iterator<Item = (&'a str, Option<&'a str>)>) -> Edit 
     Edit::Fields(FieldEdits::new(edits).unwrap())
 }
 
-fn text(shown: &Shown) -> &str {
-    let Shown::Value(value) = shown else {
-        panic!("{shown:?} is no single value");
+/// The value that a node displays.
+fn text(shown: &Shown) -> Option<&str> {
+    let value = match shown {
+        Shown::Value(value) => value,
+        Shown::Collision(sides) => sides.first()?.value.as_ref()?,
+        _ => return None,
     };
-    std::str::from_utf8(value).unwrap()
+    Some(std::str::from_utf8(value).unwrap())
 }
 
 fn id_of(row: &RowPlan) -> &str {
@@ -320,6 +323,13 @@ fn id_of(row: &RowPlan) -> &str {
         panic!("a row is an entity");
     };
     id
+}
+
+fn displayed(fields: &BTreeMap<String, Shown>) -> BTreeMap<&str, &str> {
+    fields
+        .iter()
+        .filter_map(|(field, shown)| Some((field.as_str(), text(shown)?)))
+        .collect()
 }
 
 /// The fields that have a value.
@@ -855,7 +865,7 @@ fn play(seed: u64) -> usize {
                     if mesh.undo(at, user, tx, &format!("u{step}")).is_ok() {
                         undone += 1;
                         for (id, before) in wanted {
-                            assert_eq!(mesh.shown(at, &id), before);
+                            assert_eq!(displayed(&mesh.shown(at, &id)), displayed(&before));
                         }
                         assert!(mesh.histories(at).is_undone(tx));
                     }

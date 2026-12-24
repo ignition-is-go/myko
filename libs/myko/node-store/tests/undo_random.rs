@@ -587,9 +587,22 @@ impl Life {
         while !self.running.is_empty() {
             self.end(0);
         }
+        self.check();
+        let before = self.shown_lists();
         self.let_go(true);
         self.stored = self.diary.log.len();
         self.open();
+        assert_eq!(self.shown_lists(), before, "the lists after a restart");
+    }
+
+    /// The live list of each user, whole: also who is in the way of what.
+    fn shown_lists(&self) -> Vec<Value> {
+        let history = self.history();
+        let list = |user: &&str| {
+            let cell = history.undo_list_source(&UserId::from(*user)).unwrap();
+            value(&cell.get().page)
+        };
+        USERS.iter().map(list).collect()
     }
 
     fn kill(&mut self) {

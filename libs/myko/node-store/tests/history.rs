@@ -571,6 +571,68 @@ fn a_journal_with_the_chain_of_another_node_refuses_undo_and_serves_its_rows() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+// ---- the index file ----
+
+#[test]
+fn an_index_of_another_journal_is_made_again() {
+    let open = |name: &str, tx: &str| {
+        let folder = common::folder(name);
+        let (store, server) = serve(NodeStore::open(&folder).unwrap());
+        let context = command(&server, "ann", tx);
+        context.emit_set(&note("a", tx, 1)).unwrap();
+        drop(context);
+        drop(server);
+        store.close().unwrap();
+        folder
+    };
+    let (one, other) = (open("undo-one", "mine"), open("undo-other", "theirs"));
+    std::fs::copy(other.join("history.redb"), one.join("history.redb")).unwrap();
+    let store = NodeStore::open(&one).unwrap();
+    assert_eq!(pages(&*store.history().unwrap(), "ann"), ["mine"]);
+    store.close().unwrap();
+    drop(store);
+    for folder in [one, other] {
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+/// Two changes that do not name each other collide. The history shows the one
+/// that the server shows.
+#[test]
+fn the_history_of_a_row_that_collides_is_what_the_node_shows() {
+    let folder = common::folder("undo-collision");
+    NodeStore::open(&folder).unwrap().close().unwrap();
+    let ty = TypeName::new(PACKAGE, "UndoNote", here());
+    let id = ("id", "\"a\"");
+    let titles = ["\"one\"", "\"two\"", "\"three\"", "\"four\""];
+    for title in titles {
+        common::write_row(&folder, &ty, "a", &[id, ("title", title), ("rank", "1")]);
+    }
+    let (store, server) = serve(NodeStore::open(&folder).unwrap());
+    let shown = read(&server, "a").unwrap();
+    let key = HistoryEntityKey::new("UndoNote", "a");
+    let window = QueryWindow {
+        offset: 0,
+        limit: 10,
+    };
+    let history = store.history().unwrap();
+    let page = history.entity_history_page(&key, &window).unwrap();
+    assert_eq!(page.events.len(), titles.len());
+    let last: UndoNote =
+        serde_json::from_value(page.events.first().unwrap().event.item.clone()).unwrap();
+    assert_eq!(last, shown);
+    // The command writes the row that it saw, and nothing that was in it.
+    let context = command(&server, "ann", "settled");
+    context.emit_set(&note("a", "five", 1)).unwrap();
+    drop(context);
+    store.flush().unwrap();
+    undo(&server, "ann", "settled", "u").unwrap();
+    assert_eq!(read(&server, "a"), Some(shown));
+    drop(server);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn a_record_that_names_two_transactions_is_refused() {
     let folder = common::folder("undo-two-names");
