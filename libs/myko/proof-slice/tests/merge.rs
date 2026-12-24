@@ -5,11 +5,11 @@
 #![allow(clippy::panic_in_result_fn)]
 
 use myko_entry::{
-    ActsBy, Change, Content, Edit, Entry, EntryId, FieldEdits, Height, Opened, Root, Subject,
-    TypeName,
+    ActsBy, ChainId, Change, Content, Edit, Entry, EntryId, FieldEdits, Height, Link, Opened,
+    Opens, Place, Root, Signer as _, Subject, TypeName,
 };
 use myko_journal::Shelf;
-use myko_node::{Awaiting, Draft, Missing, Verdict};
+use myko_node::{Awaiting, Draft, HeadReading, Verdict};
 use myko_proof_slice::{Outcome, Shown, Who, World, named, note, removal};
 
 /// A collision's members in the order they are shown. `None` is an absence.
@@ -56,14 +56,23 @@ fn claiming(mut draft: Draft, height: u64) -> Outcome<Draft> {
 /// A concurrent write of `title` by `by`, not yet delivered to anyone, whose
 /// entry id `wanted` takes. An id is a hash, so a few values are tried.
 fn title_with_id(w: &World, by: Who, wanted: impl Fn(EntryId) -> bool) -> Outcome<Entry> {
+    // Each try takes the same place, and the caller hands on only one.
+    let key = w.mesh.key(by)?.public();
+    let place = match w.mesh.node(by)?.head(&ChainId::of(&key, &w.project))? {
+        HeadReading::Current(head) => Place::Next(Link::after(&head).ok_or("the chain is full")?),
+        _ => Place::First {
+            key,
+            opens: Opens::Under(w.project),
+        },
+    };
     for attempt in 0..1000_u32 {
         let value = format!("try {attempt}").into_bytes();
-        let entry = w.mesh.forge(
-            by,
-            w.owner,
-            w.project,
-            named("n", "title", Some(&value), &[])?,
-        )?;
+        let change = w
+            .mesh
+            .change(by, w.owner, named("n", "title", Some(&value), &[])?)?;
+        let entry = w
+            .mesh
+            .forge_at(by, place, &Content::Change(Box::new(change)))?;
         if wanted(entry.header().id()) {
             return Ok(entry);
         }
@@ -591,13 +600,15 @@ fn an_entry_off_the_accepted_shelf_is_not_in_the_state() -> Outcome {
         w.owner,
         named("n", "title", Some(b"unjudged"), &[&base])?,
     )?;
-    change.by = ActsBy::Statement(base.header().id());
+    // NOTE(ts): it names an entry the reader holds in quarantine, so the
+    // statement it rests on is not there to judge it by.
+    change.by = ActsBy::Statement(waiting.header().id());
     let unjudged = w
         .mesh
         .forge_content(stranger, root, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(reader, &unjudged)?,
-        Verdict::Unjudged(Missing::Statements)
+        Verdict::Pending(Awaiting::Statement(waiting.header().id()))
     );
 
     // Held, because its key forked.

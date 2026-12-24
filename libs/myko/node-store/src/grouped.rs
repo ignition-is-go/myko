@@ -1,6 +1,10 @@
 //! Group commit: a journal that holds commits in memory until it is flushed.
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Deref,
+    rc::Rc,
+};
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, MemoryJournal, Record};
@@ -125,22 +129,92 @@ impl<J: Journal> Grouped<J> {
         *self.waiting.borrow_mut() = Waiting::default();
         Ok(count)
     }
+
+    fn count_start(&self) -> Result<Starts, JournalError> {
+        self.inner.borrow_mut().as_mut().ok_or_else(closed)?.start()
+    }
+
+    fn take_in(&self, batch: Vec<Record>) -> Result<(), JournalError> {
+        let mut waiting = self.waiting.borrow_mut();
+        waiting.index.commit(batch.clone())?;
+        waiting.batch.extend(batch);
+        let count = waiting.batch.len();
+        drop(waiting);
+        if self.spill.get().is_some_and(|full| count >= full) {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// One [`Grouped`] journal that a node holds and its owner keeps hold of.
+///
+/// A node whose journal failed is stopped for good, and a new one is opened on
+/// the same journal. The entries that wait are signed and on no disk, so they
+/// must outlive both the stopped node and a new one that does not open.
+pub struct Shared<J>(Rc<Grouped<J>>);
+
+impl<J> Shared<J> {
+    pub fn new(journal: Grouped<J>) -> Self {
+        Self(Rc::new(journal))
+    }
+}
+
+impl<J> Clone for Shared<J> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<J> Deref for Shared<J> {
+    type Target = Grouped<J>;
+
+    fn deref(&self) -> &Grouped<J> {
+        &self.0
+    }
+}
+
+impl<J: Journal> Journal for Shared<J> {
+    fn start(&mut self) -> Result<Starts, JournalError> {
+        self.0.count_start()
+    }
+
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.0.take_in(batch)
+    }
+
+    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+        self.0.entry(id)
+    }
+
+    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+        self.0.at(chain, number)
+    }
+
+    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        self.0.top(chain)
+    }
+
+    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        self.0.chains()
+    }
+
+    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+        self.0.forks()
+    }
+
+    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+        self.0.set_aside()
+    }
 }
 
 impl<J: Journal> Journal for Grouped<J> {
     fn start(&mut self) -> Result<Starts, JournalError> {
-        self.inner.get_mut().as_mut().ok_or_else(closed)?.start()
+        self.count_start()
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        let waiting = self.waiting.get_mut();
-        waiting.index.commit(batch.clone())?;
-        waiting.batch.extend(batch);
-        let full = |count| waiting.batch.len() >= count;
-        if self.spill.get().is_some_and(full) {
-            self.flush()?;
-        }
-        Ok(())
+        self.take_in(batch)
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {

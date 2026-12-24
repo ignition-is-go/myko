@@ -39,58 +39,147 @@ repair. A batch is in the file whole when `commit` returns, or none of it is.
   single flipped bit into a silent change of standing; two that must agree
   turn it into a refusal.
 - **A file the journal refuses is not changed.** Opening first reads the file
-  through an overlay that keeps every write redb makes in memory. A foreign
-  redb file, an unknown layout, an empty, truncated or text file is refused
-  byte for byte unchanged (`refusals` tests).
-- **A stored record damaged on disk is refused, not served.** Every read
-  rebuilds the entry with `myko_entry::stored::read_own_committed`, which
+  through an overlay that keeps every write redb makes in memory. A damaged
+  file, a foreign redb file, an unknown layout, an empty, truncated or text
+  file is refused byte for byte unchanged (`refusals` and `flips` tests).
+- **A damaged file is refused at open.** `open` checks the checksum of every
+  page redb can reach before it trusts any of them, and refuses with
+  `OpenError::Damaged` ("the journal file is damaged and was not changed"). It
+  never repairs or truncates one. A repair would drop entries without a word,
+  and the node above would sign their numbers again, because it takes its next
+  number from the top of its chain here. See "The check at open".
+- **The newer of two commits is opened.** redb writes a commit beside the last
+  one and then flips one bit to switch to it. No checksum covers that bit. If
+  the file names the older commit and the newer one is whole, `open` takes the
+  newer. After a kill between the two writes this keeps a whole commit that was
+  not reported. After damage to the bit it keeps one that was. `open` writes
+  the whole file over itself and flushes it before it checks that commit and
+  writes the bit, and flushes the bit before the journal is used. If a flush
+  fails it refuses with `OpenError::NotDurable`, and when the first one fails
+  the bit is not touched. An open that finds no newer commit writes nothing
+  again.
+- **A flush that failed once.** After a failed flush Linux can count the lost
+  pages as written, so a later flush reports success without them, and they are
+  gone once the cache is (inferred, not tested on a real disk). `open` can find
+  the commit of that flush whole in the cache. Because it writes the file again
+  first, a commit it takes is on the disk. `lost_flush` simulates such a
+  kernel. In 245 runs 70 took the commit and none lost it. Without the second
+  writing, 35 of the 245 went wrong (measured).
+- **A power loss in the open that follows a kill.** `power` simulates a disk
+  that keeps what was flushed and any part of the rest, in any order. It stops
+  a process at every step of its commits, then cuts the power at every step of
+  the next open. In 30,016 such double crashes every journal opened with every
+  reported batch whole (measured). Without the first flush, 280 of 30,004 did
+  not (measured).
+- **A header this build does not know is refused.** The crate reads redb's
+  header by offset to find the newer commit. A header that is not laid out as
+  redb 4.6.0 lays it out gets `OpenError::UnknownHeader`. The crate depends on
+  exactly that release, and the tests fail if another moves the fields.
+- **A write that failed is not forgotten.** A commit that returns an error can
+  be in the file whole, and the next open finds it (3 of the 16 steps at which
+  `failed_commit` makes one fail, measured). redb would go on answering reads
+  from its cache with the top from before the commit, and a node would sign
+  that number again. So after a write that redb could not finish, every call
+  refuses until the journal is opened again. A node opened on it then
+  continues after the failed entry if that is stored. If it is not stored, the
+  number is free, so an entry must not leave the process before its commit
+  returned Ok.
+- **A stored record damaged while the journal is open is refused, not
+  served.** Every read rebuilds the entry with `myko_entry::stored::read_own_committed`, which
   checks that the header hashes to the entry id the record is stored under and
   that the content matches the header. The rest of the journal still answers.
 
-## What is not protected
+## Memory
 
-The journal does not try to detect arbitrary damage to its file. Entries
-verify themselves by id, standing is cross-checked, and the rest belongs to the
-storage layer. In 3,000 random single-bit flips of a closed journal of 301
-entries (measured), 2,280 made some calls refuse, 6 made `open` refuse (2 of
-them panics inside redb), 77 made redb panic in a later call, 246 made `entry`
-answer `None` for a stored entry, 262 gave a wrong index or start answer, and
-129 had no effect. No flip served an entry with other content or another
-standing, and no panic left the journal.
+The page cache holds at most 64 MiB. `Options::cache_size` sets another size,
+and so does the environment variable `MYKO_JOURNAL_CACHE_BYTES`. A value that
+is not a number is refused. redb's own default is 1 GiB, and a journal that
+large fills it and keeps it for as long as it is open.
+
+Measured on a journal of 1.14 GB and 600,008 entries, in a release build, on
+an NVMe disk with ext4, with the file in the kernel's cache, as the range of
+three rounds:
+
+| Cache | Reads of any entry | Reads among 2% | Commits of 1 | Commits of 100 | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| 16 MiB | 83,000 to 97,000/s | 116,000 to 145,000/s | 1,396 to 1,515/s | 243 to 305/s | 59 MB |
+| 64 MiB | 97,000 to 106,000/s | 143,000 to 166,000/s | 1,260 to 1,455/s | 198 to 227/s | 110 MB |
+| 256 MiB | 89,000 to 107,000/s | 156,000 to 172,000/s | 1,425 to 1,484/s | 232 to 269/s | 307 MB |
+| 1 GiB | 118,000 to 137,000/s | 148,000 to 172,000/s | 1,398 to 1,606/s | 221 to 280/s | 1,101 MB |
+
+Other work ran on the machine, and the commit rates of one size differ between
+rounds by as much as the sizes do.
+
+The check at open takes at most 16 MiB of cache. That file opened with a peak
+of 21 MB, and opened and answered a read of every entry in a control group
+limited to 128 MB. `memory` repeats this.
+
+## The check at open
+
+The check reads the whole file at every open, so the time grows with the file.
+Measured in a release build on an NVMe disk with ext4, where cold means the
+file was dropped from the kernel's cache first:
+
+| File | Entries | Cold | Warm |
+| --- | --- | --- | --- |
+| 39 MB | 18,008 | 0.05 to 0.13 s | 0.02 s |
+| 329 MB | 180,008 | 0.43 to 0.48 s | 0.21 to 0.24 s |
+| 1.26 GB | 700,008 | 2.2 to 2.4 s | 1.3 to 1.4 s |
+| 2.28 GB | 836,008 | 3.0 to 3.1 s | 1.9 to 2.2 s |
+
+An open that takes the newer of two commits checks twice and writes the file
+again. With the 1.26 GB file warm that took 2.4 s, and a plain open 1.2 s
+(measured).
+
+`open_cost` in `tests/write_rate.rs` repeats the measurement.
+
+`open` first reads the file once in order. Without that, the check reads cold
+pages one at a time and took 3.2 s on a 286 MB file (measured).
+
+The check has no setting that turns it off. A cheaper guard compares each
+chain's top at open with a copy kept elsewhere. It takes about a millisecond,
+and with a copy that was itself never damaged it stopped every reused number.
+It still let 11 of 18,293 flips end the process, because redb goes on to read
+damaged pages and can panic twice inside a drop (measured). What would make the check cheaper is one pass
+over the pages where redb makes several, or checking pages on several threads.
+Both belong in redb.
+
+In 157,848 single-bit flips of a journal of 312 entries (measured, release
+build), `open` refused 131,508 and changed none of those files. The other
+26,340 did no harm: every read, a commit of 200 more entries and a reopen gave
+the right answers. No flip hid a chain's top, gave a wrong answer or ended the
+process. 154,848 of the flips were aimed at the header, the index keys and the
+start of each page, and 3,000 were random. Half of each hit a closed file, and
+half hit a file as a killed process leaves it. `flips` runs a sample of them.
+
+## What is not protected
 
 - **A node needs a writable data folder.** `open` makes the lock file, the
   temporary file and a new journal there, and removes a stale temporary file.
   In a read-only folder it refuses unless the lock file is already there and
   nothing needs to be removed.
-- **redb can panic on a damaged file.** `open` catches a panic and refuses
-  with `OpenError::Unreadable`. Every journal call catches one too and returns
-  an error; after that the journal refuses every later call, because redb's
-  state after a panic is not trusted. Reopen to try again. The panic message
-  still reaches the process's panic hook, which prints it by default.
-  `damage_that_makes_redb_panic_comes_back_as_an_error` flips bytes that made
-  redb panic and requires that no panic leaves the journal.
-  This needs a build that unwinds. With `panic = "abort"`, and on wasm32, a
-  panic inside redb still ends the process.
-- **A damaged key makes `entry` answer `None`.** The record is still in the
-  file under a key that no longer matches, so a lookup by id misses it
-  (measured). Damage to the place index can also hide a chain's top, and the
-  node above takes its next entry number from that top (read from code).
-- **A damaged start count repeats a start.** A flip that lowers the stored
-  count makes `start` return a count already used. A start count only marks
-  the run that wrote an entry: an entry's number comes from the top of its
-  chain in the journal, and its id includes a random salt (read from code).
-  So a repeated start cannot reuse an entry number or an id. It can make two
-  runs' entries carry the same start count. A flip that raises the count only
-  skips counts.
-
+- **Damage after the file is open.** The check runs at open only, and redb's
+  ordinary reads check no page checksum (read from redb 4.6.0 source). Damage
+  to a record's bytes or its standing is still refused on the read. Damage to
+  an index page that redb then reads from disk can make a call fail, miss an
+  entry, or hide a chain's top. The next open refuses the file, unless a commit
+  has rewritten the page and given the damage a fresh checksum (inferred).
+- **redb can panic on a page damaged while it is open.** Every journal call
+  catches a panic and returns an error. After that the journal refuses every
+  later call, because redb's state after a panic is not trusted. The panic
+  message still reaches the process's panic hook. A panic inside a drop during
+  another panic cannot be caught and ends the process, and so does any panic in
+  a build with `panic = "abort"` or on wasm32.
+- **An older copy of the whole file.** A journal restored from a backup is
+  undamaged, and a node that opens it signs used numbers again.
+- **Damage in several places at once.** The tests flip one bit at a time.
+  Damage that also clears redb's two-phase flag, or that hits both the flag
+  that picks the commit and the newer commit itself, can open the older commit
+  (read from redb 4.6.0 source).
 - **A disk that lies about flush.** A disk or virtual disk that acknowledges a
-  flush it did not make can lose committed data on power loss. The tests kill a
-  process; the kernel still holds its writes. They do not cut power.
-- **Later damage to index pages.** redb's quick repair skips the checksum walk
-  at open, and ordinary reads check no page checksum (read from redb 4.6.0
-  source). Damage to a record's bytes is caught by the entry id check above.
-  Damage to the `places`, `forks`, `set_aside` or `chains` pages, or to redb's
-  own tree pages, is not detected and can make reads wrong or fail.
-- **Turning off two-phase commit or quick repair is not something the tests can
-  detect.** Both only matter for a torn write or a crash inside redb's own
-  commit sequence that a process kill does not reproduce. Keep both on.
+  flush it did not make can lose committed data on power loss. The tests kill
+  real processes, and cut the power of a simulated disk only.
+- **Turning off quick repair is not something the tests detect.** It decides
+  how much of the file the next open of a killed journal walks. Keep it on.
+  With two-phase commit off too, `a_stop_after_any_write_opens` and `power`
+  fail.

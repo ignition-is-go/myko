@@ -307,5 +307,6 @@ fn every_reported_write_survives_a_kill() {
         node.unwrap()
     );
     drop(journal);
+    common::assert_all_stand(&folder);
     std::fs::remove_dir_all(&folder).unwrap();
 }

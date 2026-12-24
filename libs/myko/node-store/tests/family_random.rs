@@ -456,7 +456,7 @@ fn stored(records: MemoryJournal) -> BTreeMap<(String, String, String), Value> {
     let node = other(records, Build::opaque());
     let root = root_of(&node);
     let mut rows = BTreeMap::new();
-    for (ty, subject) in node.subjects(root) {
+    for (ty, subject) in node.subjects(root).unwrap() {
         let Subject::Entity(id) = subject else {
             continue;
         };
@@ -465,6 +465,7 @@ fn stored(records: MemoryJournal) -> BTreeMap<(String, String, String), Value> {
         }
         let fields: serde_json::Map<String, Value> = node
             .fields(root, ty, subject)
+            .unwrap()
             .filter_map(|(field, shown)| match shown {
                 Shown::Value(value) => {
                     Some((field.to_owned(), serde_json::from_slice(&value).unwrap()))

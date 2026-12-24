@@ -119,13 +119,13 @@ fn a_server_that_rewrites_removes_and_restarts_never_collides_with_itself() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// One row is rewritten and removed in turn, and the read that fails moves
-/// one further in each time, before and after the entry is made. Then the
-/// commits fail.
+/// One row is rewritten and removed in turn. Each commit fails, in turn with
+/// nothing stored and with all of it stored, and more is written before the
+/// store finds out which.
 #[test]
 fn a_write_tried_again_after_a_failure_does_not_collide_with_its_first_try() {
     let options = StoreOptions {
-        retry_delay: Duration::from_millis(1),
+        retry_delay: Duration::from_secs(3600),
         ..StoreOptions::default()
     };
     let (store, control, path) = held::open("retried-rewrite", options);
@@ -140,33 +140,15 @@ fn a_write_tried_again_after_a_failure_does_not_collide_with_its_first_try() {
     };
     persister.persist(titled("n", "first")).unwrap();
     store.flush().unwrap();
-    let mut entries = control.committed();
-    let mut failed = 0;
-    for step in 0..36 {
-        control.set(|disk| disk.reads_left = Some(step / 3));
-        persister.persist(write(step)).unwrap();
-        control.until_committed(entries + 1);
+    for step in 0..48 {
+        let lands = step % 2 == 0;
         control.set(|disk| {
-            failed += u32::from(disk.reads_left.is_none());
-            disk.reads_left = None;
+            disk.fail = !lands;
+            disk.lands_and_fails = lands;
         });
-        store.flush().unwrap();
-        entries += 1;
-        assert_eq!(control.committed(), entries, "step {step}");
-        assert_eq!(
-            common::collisions(control.records()),
-            Vec::<String>::new(),
-            "step {step}"
-        );
-    }
-    println!("a read failed in {failed} of 36 writes");
-    assert!(failed > 12, "too few reads failed: {failed}");
-
-    for step in 36..48 {
-        control.set(|disk| disk.fail = true);
         persister.persist(write(step)).unwrap();
-        store.flush().unwrap_err();
-        // Taken in while the disk fails.
+        control.until_failures(u64::from(step) + 1);
+        // Taken in while the disk fails, or after it came back.
         persister.persist(titled("n", "during")).unwrap();
         control.set(|disk| disk.fail = false);
         store.flush().unwrap();

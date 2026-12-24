@@ -10,6 +10,7 @@
 #![allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
 
 mod mesh;
+pub mod plain;
 pub mod reference;
 mod unbuilt;
 

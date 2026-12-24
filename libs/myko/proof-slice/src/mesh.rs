@@ -1,16 +1,23 @@
-use std::{cell::Cell, collections::BTreeMap, error::Error, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    error::Error,
+    rc::Rc,
+    sync::Arc,
+};
 
 use myko_entry::{
-    ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Decision, Delivery, Edit,
-    Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Keypair, Lifetime, Link,
-    ListVersion, Member, Millis, NodeList, Opens, Payload, Place, PrincipalId, RecordVersion,
-    Roles, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer as _, Signs, Subject, ThingId,
+    Access, ActsBy, ActsFor, Authority, CONTROL, ChainHead, ChainId, Change, Content, Decision,
+    Delivery, Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Grant, Group, Holder,
+    Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, Member, Millis, NodeList,
+    Opens, Payload, Place, PrincipalId, RecordVersion, Removal, Removed, Roles, Root, RootKind,
+    RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs, Statement, Subject, ThingId,
     TypeName, Unsigned, WallTime, is_majority,
 };
-use myko_journal::{Journal as _, MemoryJournal, Shelf};
+use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
-    Build, Clock, Draft, Entropy, Env, HeadReading, Identity, LevelReading, Migration, Node, Shown,
-    Verdict, WriteError,
+    Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
+    Migration, Node, Refusal, Shown, Standing, Verdict, WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -78,6 +85,13 @@ pub struct Mesh {
     /// random bytes. Two copies of one machine then write different entries.
     opened: u64,
     seats: Vec<Seat>,
+    /// The last entry signed for each chain without its node's own checks.
+    /// The node does not hold it, so the next one cannot be placed from the
+    /// node's journal.
+    forged: RefCell<BTreeMap<ChainId, ChainHead>>,
+    /// A case that measures cost, or holds very many entries, sets this.
+    /// Every other delivery is followed by [`Mesh::audit`].
+    pub unaudited: bool,
 }
 
 impl Mesh {
@@ -197,6 +211,22 @@ impl Mesh {
         self.clock.set(self.clock.get().saturating_add(millis));
     }
 
+    /// Sets every node's clock, forward or back.
+    pub fn set_now(&self, millis: u64) {
+        self.clock.set(millis);
+    }
+
+    /// What every node's clock reads.
+    pub fn now(&self) -> WallTime {
+        WallTime(self.clock.get())
+    }
+
+    /// Has `who` read its clock and judge again what the clock decides.
+    pub fn expire(&mut self, who: Who) -> Outcome {
+        self.node_mut(who)?.expire()?;
+        self.audited(who)
+    }
+
     /// Stops a node and starts it again on the same journal.
     pub fn restart(&mut self, who: Who) -> Outcome {
         let journal = self.snapshot(who)?;
@@ -214,7 +244,7 @@ impl Mesh {
         let (seed, build) = (*seed, build.clone());
         let node = self.open(seed, disk, build)?;
         self.seat_mut(who)?.node = node;
-        Ok(())
+        self.audited(who)
     }
 
     /// Starts a second node from a copy of a node's disk, with the same key.
@@ -301,14 +331,56 @@ impl Mesh {
 
     /// Hands `to` an entry with its content.
     pub fn deliver(&mut self, to: Who, entry: &Entry) -> Outcome<Verdict> {
-        let bytes = Delivery::Full(entry.clone()).encode();
-        Ok(self.node_mut(to)?.receive(&bytes)?)
+        self.deliver_bytes(to, &Delivery::Full(entry.clone()).encode())
     }
 
     /// Hands `to` an entry's header and withholds its content.
     pub fn deliver_header(&mut self, to: Who, entry: &Entry) -> Outcome<Verdict> {
-        let bytes = Delivery::Withheld(entry.header().clone()).encode();
-        Ok(self.node_mut(to)?.receive(&bytes)?)
+        self.deliver_bytes(to, &Delivery::Withheld(entry.header().clone()).encode())
+    }
+
+    /// Where the standing a node answers, or the shelf its journal stores,
+    /// differs from the standing function applied to every record on the
+    /// node's disk. A correct node gives none.
+    ///
+    /// The disk is read whole here, without the node's own loader, and the
+    /// node's own audit is added.
+    pub fn audit(&mut self, who: Who) -> Outcome<Vec<Disagreement>> {
+        let mut found = self.node_mut(who)?.audit()?;
+        let now = WallTime(self.clock.get());
+        let node = self.node(who)?;
+        let records: Vec<&Record> = node.journal().records().collect();
+        let reference = standing(records.iter().map(|record| record.durable()), now);
+        for record in records {
+            let entry = record.header().id();
+            let expected = reference.get(&entry);
+            let answered = node.standing_of(&entry);
+            let shelved = expected.is_some_and(|expected| expected.shelf() == record.shelf);
+            if (expected != answered.as_ref() || !shelved)
+                && found.iter().all(|one| one.entry != entry)
+            {
+                found.push(Disagreement {
+                    entry,
+                    reference: expected.cloned(),
+                    node: answered,
+                    shelf: Some(record.shelf),
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fails the case unless the node agrees with the standing function.
+    pub fn audited(&mut self, who: Who) -> Outcome {
+        if self.unaudited {
+            return Ok(());
+        }
+        match self.audit(who)?.as_slice() {
+            [] => Ok(()),
+            found => {
+                Err(format!("the node disagrees with the standing function: {found:#?}").into())
+            }
+        }
     }
 
     /// Passes on what `from` accepted of `chain`, in order, as a relay does.
@@ -375,7 +447,8 @@ impl Mesh {
         self.forge_content(by, root, &content)
     }
 
-    /// The change `by` would write for `owner` as a designated node.
+    /// The change `by` would write for the root's `owner` as a designated
+    /// node.
     pub fn change(&self, by: Who, owner: PrincipalId, draft: Draft) -> Outcome<Change> {
         Ok(Change {
             writer: self.node(by)?.id(),
@@ -389,6 +462,23 @@ impl Mesh {
             fresh_proof: None,
             time: WallTime(self.clock.get()),
         })
+    }
+
+    /// The change a person would write under `grant`, on `by`, a node on that
+    /// person's own list. Nothing checks it.
+    pub fn change_as(
+        &self,
+        by: Who,
+        person: PrincipalId,
+        grant: &Entry,
+        draft: Draft,
+    ) -> Outcome<Change> {
+        let mut change = self.change(by, person, draft)?;
+        change.by = ActsBy::Grant {
+            grant: grant.header().id(),
+            list: ListVersion::FIRST,
+        };
+        Ok(change)
     }
 
     /// As `forge`, claiming designation on the node list at `list`.
@@ -438,30 +528,32 @@ impl Mesh {
         .sign(key))
     }
 
-    /// Any content signed with `by`'s key, placed after the head of `by`'s
-    /// chain under `root`, without `by`'s own checks.
+    /// Any content signed with `by`'s key after the last entry of `by`'s
+    /// chain under `root`, without `by`'s own checks. The ones signed here
+    /// that `by` does not hold count, so a case signs several in a row and
+    /// forks no chain. [`Mesh::forge_at`] forks one on purpose.
     pub fn forge_content(&self, by: Who, root: Root, content: &Content) -> Outcome<Entry> {
-        let key = self.key(by)?;
-        let node = self.node(by)?;
-        let chain = ChainId::of(&key.public(), &root);
-        let place = match node.head(&chain)? {
-            HeadReading::Unknown => Place::First {
-                key: key.public(),
-                opens: Opens::Under(root),
-            },
-            HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => {
-                Place::Next(Link::after(&head).ok_or("the chain is full")?)
-            }
+        let key = self.key(by)?.public();
+        let chain = ChainId::of(&key, &root);
+        let own = match self.node(by)?.head(&chain)? {
+            HeadReading::Unknown => None,
+            HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
             HeadReading::Forked(_) => return Err("the chain is forked".into()),
         };
-        Ok(Unsigned::new(
-            RuleSet::CURRENT,
-            node.starts(),
-            place,
-            content,
-            Salt([9; 32]),
-        )
-        .sign(&key))
+        let last = own
+            .into_iter()
+            .chain(self.forged.borrow().get(&chain).copied())
+            .max_by_key(|head| head.number);
+        let place = match last {
+            None => Place::First {
+                key,
+                opens: Opens::Under(root),
+            },
+            Some(head) => Place::Next(Link::after(&head).ok_or("the chain is full")?),
+        };
+        let entry = self.forge_at(by, place, content)?;
+        self.forged.borrow_mut().insert(chain, head_of(&entry)?);
+        Ok(entry)
     }
 
     /// A transient entry from `by` under `root`, as bytes for a receiver.
@@ -525,13 +617,17 @@ impl Mesh {
         .sign(&key))
     }
 
-    /// The shelf `at` keeps `entry` on. `None` when it does not hold it.
+    /// The shelf `at` keeps `entry` on. `None` when it does not hold it, or
+    /// refuses it and holds its place in its chain alone. A refused entry
+    /// that lies on the accepted shelf is a fault, and is answered as it is.
     pub fn shelf(&self, at: Who, entry: &Entry) -> Outcome<Option<Shelf>> {
-        Ok(self
-            .node(at)?
-            .journal()
-            .entry(&entry.header().id())?
-            .map(|record| record.shelf))
+        let (node, id) = (self.node(at)?, entry.header().id());
+        let refused = |standing: Standing| matches!(&standing.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance);
+        let lies_on = node.journal().entry(&id)?.map(|record| record.shelf);
+        if lies_on != Some(Shelf::Accepted) && node.standing_of(&id).is_some_and(refused) {
+            return Ok(None);
+        }
+        Ok(lies_on)
     }
 
     /// What `at` shows for one field of a note.
@@ -695,7 +791,214 @@ impl Mesh {
 
     /// Hands `to` bytes as they came off the wire.
     pub fn deliver_bytes(&mut self, to: Who, bytes: &[u8]) -> Outcome<Verdict> {
-        Ok(self.node_mut(to)?.receive(bytes)?)
+        let verdict = self.node_mut(to)?.receive(bytes)?;
+        self.audited(to)?;
+        Ok(verdict)
+    }
+}
+
+/// The verbs of statements: who may write what, said by signed entries.
+impl Mesh {
+    fn owner_of(&self, at: Who, root: Root) -> Outcome<PrincipalId> {
+        Ok(self
+            .node(at)?
+            .owner_of(&root)?
+            .ok_or("the node does not hold the root's founding")?)
+    }
+
+    /// The root an entry sits under, read from `at`'s copy of its chain.
+    fn root_of(&self, at: Who, entry: &Entry) -> Outcome<Root> {
+        let first = self
+            .node(at)?
+            .journal()
+            .at(&entry.header().chain(), Sequence::FIRST)?;
+        Ok(entry
+            .header()
+            .opening()
+            .or_else(|| first.iter().find_map(|record| record.header().opening()))
+            .map(|(_, root)| root)
+            .ok_or("the node does not hold the start of the entry's chain")?)
+    }
+
+    /// `by`, for the root's owner, grants the node `to` the note named by
+    /// `scope`, to read and to write under its own key. A scope names one
+    /// entity, not the ones under it.
+    pub fn grant(&mut self, by: Who, root: Root, to: Who, scope: &str) -> Outcome<Entry> {
+        let holder = Holder::Node(self.node(to)?.id());
+        let grant = Grant {
+            holder,
+            access: Access::Write,
+            scope: Scope::Subject {
+                ty: note(),
+                subject: Subject::Entity(scope.into()),
+            },
+            not_before: None,
+            not_after: None,
+        };
+        Ok(self.node_mut(by)?.state(root, Statement::Grant(grant))?)
+    }
+
+    /// `by`, for the root's owner, grants `to` every entity of type `ty`.
+    pub fn grant_type(
+        &mut self,
+        by: Who,
+        root: Root,
+        to: PrincipalId,
+        ty: &TypeName,
+    ) -> Outcome<Entry> {
+        let grant = Grant {
+            holder: Holder::Principal(to),
+            access: Access::Write,
+            scope: Scope::Type(ty.clone()),
+            not_before: None,
+            not_after: None,
+        };
+        Ok(self.node_mut(by)?.state(root, Statement::Grant(grant))?)
+    }
+
+    /// A write by a node that is not designated, under a statement, signed
+    /// without the writer's own checks.
+    pub fn write_under(
+        &mut self,
+        by: Who,
+        evidence: &Entry,
+        root: Root,
+        draft: &Draft,
+    ) -> Outcome<Entry> {
+        let time = WallTime(self.clock.get());
+        self.write_under_dated(by, evidence, root, draft, time)
+    }
+
+    /// As `write_under`, with the entry's time set by the writer.
+    pub fn write_under_dated(
+        &mut self,
+        by: Who,
+        evidence: &Entry,
+        root: Root,
+        draft: &Draft,
+        time: WallTime,
+    ) -> Outcome<Entry> {
+        let owner = self.owner_of(by, root)?;
+        let mut change = self.change(by, owner, draft.clone())?;
+        change.by = ActsBy::Statement(evidence.header().id());
+        change.time = time;
+        self.forge_content(by, root, &Content::Change(Box::new(change)))
+    }
+
+    /// A statement that `node` acts for the root's owner until `expires`.
+    pub fn acts_for(
+        &mut self,
+        by: Who,
+        root: Root,
+        node: Who,
+        expires: WallTime,
+    ) -> Outcome<Entry> {
+        let acts = ActsFor {
+            node: self.node(node)?.id(),
+            principal: self.owner_of(by, root)?,
+            not_before: None,
+            not_after: Some(expires),
+        };
+        Ok(self.node_mut(by)?.state(root, Statement::ActsFor(acts))?)
+    }
+
+    /// `by` removes `statement`. A write under it stands when it is no
+    /// later in its chain than `last_accepted`, and not otherwise. A receipt
+    /// decides nothing here.
+    pub fn remove(
+        &mut self,
+        by: Who,
+        root: Root,
+        statement: &Entry,
+        last_accepted: &Entry,
+    ) -> Outcome<Entry> {
+        let removal = Removal::new(
+            Removed::Statement(statement.header().id()),
+            vec![head_of(last_accepted)?],
+        )
+        .ok_or("a removal names each chain once")?;
+        Ok(self
+            .node_mut(by)?
+            .state(root, Statement::Removal(removal))?)
+    }
+
+    /// Whether `at` shows `entry`: it holds the content, under `root`, as
+    /// accepted.
+    pub fn visible(&self, at: Who, root: Root, entry: &Entry) -> Outcome<bool> {
+        let held = self.node(at)?.journal().entry(&entry.header().id())?;
+        Ok(match held {
+            Some(record) => {
+                record.shelf == Shelf::Accepted
+                    && matches!(record.delivery(), Delivery::Full(_))
+                    && self.root_of(at, entry)? == root
+            }
+            None => false,
+        })
+    }
+
+    /// The owner's half of lending `by` to `borrower`. The owner is the one
+    /// principal that designated `by`. The statement sits under the
+    /// borrower, with what it governs.
+    pub fn lend(&mut self, by: Who, borrower: PrincipalId) -> Outcome<Entry> {
+        let node = self.node(by)?;
+        let mut lenders = Vec::new();
+        for chain in node.journal().chains()? {
+            for record in node.journal().at(&chain, Sequence::FIRST)? {
+                if let (Shelf::Accepted, Some(Root::Principal(principal))) =
+                    (record.shelf, record.header().founds())
+                    && node
+                        .designated(&principal)?
+                        .is_some_and(|nodes| nodes.member(&node.id()).is_some())
+                {
+                    lenders.push(principal);
+                }
+            }
+        }
+        let [lender] = lenders.as_slice() else {
+            return Err("the node is designated by no principal, or by more than one".into());
+        };
+        let lending = Lending {
+            lender: *lender,
+            node: node.id(),
+            borrower,
+            not_before: None,
+            not_after: None,
+        };
+        Ok(self
+            .node_mut(by)?
+            .state(Root::Principal(borrower), Statement::Lending(lending))?)
+    }
+
+    /// The borrower's half: `by`, a designated node of the borrower, accepts
+    /// the owner's offer. A node that may not accept refuses to write it, and
+    /// the entry is then signed without `by`'s own checks.
+    pub fn accept_lending(&mut self, by: Who, offer: &Entry) -> Outcome<Entry> {
+        let root = self.root_of(by, offer)?;
+        let accepted = Statement::LendingAccepted(LendingAccepted {
+            lending: offer.header().id(),
+        });
+        match self.node_mut(by)?.state(root, accepted.clone()) {
+            Ok(entry) => Ok(entry),
+            Err(WriteError::NotAccepted(_)) => {
+                self.forge_content(by, root, &Content::Statement(Box::new(accepted)))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// An entry `by` signs as made for `made_for`, naming `evidence`, without
+    /// `by`'s own checks.
+    pub fn act_for(
+        &mut self,
+        by: Who,
+        made_for: PrincipalId,
+        evidence: &Entry,
+        root: Root,
+        draft: &Draft,
+    ) -> Outcome<Entry> {
+        let mut change = self.change(by, made_for, draft.clone())?;
+        change.by = ActsBy::Statement(evidence.header().id());
+        self.forge_content(by, root, &Content::Change(Box::new(change)))
     }
 }
 

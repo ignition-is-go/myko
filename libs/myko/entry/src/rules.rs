@@ -615,11 +615,11 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
     for (edit, vector) in [
         (
             fields(vec![field("field-one", seen.clone())])?,
-            "blake3:bea067683d9fab15d4253ed719160d7ab309479c1d2e127046fa94a87a6ac3af",
+            "blake3:f41b56844003fe5d47367adeb860eb2c8c8cfc20b0fd9f6604a9f50eb0f7c691",
         ),
         (
             Edit::Remove(seen),
-            "blake3:db280171bc2bc5a20238683c9b43bafc373d8ce9b5e9b35df0f97d6ce828c5d1",
+            "blake3:3366df951add13bf5baffc31125479fb2164c3c7e638e1da81ea78ada799dbc0",
         ),
     ] {
         let content = change(edit, Authority::Relaxed);
@@ -627,6 +627,65 @@ fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
             Sealed::seal(&content, Salt([0; 32])).hash().0.to_string(),
             vector
         );
+    }
+    Ok(())
+}
+
+/// Vectors: what a change names as the statement it is written under, as
+/// bytes, and the content hash of a change that names it.
+#[test]
+fn what_a_change_is_written_under_reproduces_its_vectors() -> Outcome {
+    let statement = EntryId(digest("statement"));
+    let second = ListVersion::FIRST.next().ok_or("a second list")?;
+    let named = statement.to_string();
+    for (by, layout, vector) in [
+        (
+            ActsBy::Designation(second),
+            raw(|writer| {
+                writer.tag(1).u64(2);
+            }),
+            "blake3:bdf90a4cb6f24a39f4f5e0674cf869d3384b68f8faad6aa317069df1ca6bac69",
+        ),
+        (
+            ActsBy::Statement(statement),
+            raw(|writer| {
+                writer.tag(2).text(&named);
+            }),
+            "blake3:1f1364df692657a1ad2479eb4465e948d34c274102eeedb780fd8a6bd0611648",
+        ),
+        (
+            ActsBy::Grant {
+                grant: statement,
+                list: second,
+            },
+            raw(|writer| {
+                writer.tag(3).text(&named).u64(2);
+            }),
+            "blake3:aec7976c93d08c64dfdbb48743023a655f22cdd1861600499b9300eae9e813df",
+        ),
+    ] {
+        let Content::Change(mut change) = change(Edit::Remove(Seen::default()), Authority::Relaxed)
+        else {
+            return Err("a change".into());
+        };
+        change.by = by;
+        // The writer, then whom it writes for, then the statement.
+        let before = raw(|writer| {
+            writer
+                .text(&change.writer.to_string())
+                .text(&change.made_for.to_string());
+        });
+        let content = Content::Change(change);
+        let sealed = Sealed::seal(&content, Salt([0; 32]));
+        let whole = [before, layout].concat();
+        assert!(
+            sealed
+                .bytes
+                .windows(whole.len())
+                .any(|window| window == whole)
+        );
+        assert_eq!(sealed.hash().0.to_string(), vector);
+        assert_eq!(sealed.open()?, Opened::Content(content));
     }
     Ok(())
 }
@@ -1124,7 +1183,7 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
             .hash()
             .0
             .to_string(),
-        "blake3:7fe95ea7a9dc87a11ab42c6bb8c0d0cae0bf83ab6900b45fb7f37cca14906a94"
+        "blake3:7fb78a40a212cb6c07f6c3e0cc66de7cc61ea17716e2ec764443342dc8cf5874"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);

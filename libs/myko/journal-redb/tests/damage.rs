@@ -1,5 +1,6 @@
-//! What the journal does with a file damaged after it was written: a record
-//! whose standing no longer agrees with the set-aside index is refused, a
+//! What the journal does with a file damaged after it was written. `open`
+//! refuses it. Damage that comes while the journal is open is met by the
+//! checks on each read: a record whose standing no longer agrees with the set-aside index is refused, a
 //! batch that fails on a damaged record leaves nothing, and damage that makes
 //! redb panic comes back as an error.
 
@@ -20,7 +21,7 @@ use std::{
 
 use myko_entry::Entry;
 use myko_journal::{Journal, Record, Shelf};
-use myko_journal_redb::{Options, RedbJournal};
+use myko_journal_redb::{OpenError, Options, RedbJournal};
 
 fn open(path: &Path) -> RedbJournal {
     RedbJournal::open(path, Options::default()).unwrap_or_else(|error| panic!("{error}"))
@@ -70,21 +71,39 @@ fn build(path: &Path) -> Built {
     }
 }
 
-fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
-    haystack
-        .windows(needle.len())
-        .enumerate()
-        .filter(|(_, window)| *window == needle)
-        .map(|(at, _)| at)
-        .collect()
-}
-
 /// Every place the stored bytes of `entry` sit in the file.
 fn stored_at(built: &Built, entry: &Entry, shelf: Shelf) -> Vec<usize> {
     let stored = built.chain.record(entry, shelf).durable().stored_bytes();
-    let places = find_all(&built.bytes, &stored);
+    let places = common::find_all(&built.bytes, &stored);
     assert!(!places.is_empty(), "the record was not found in the file");
     places
+}
+
+/// The file is refused as damaged and is not changed.
+fn refused_at_open(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap_or_else(|error| panic!("{error}"));
+    let opened = RedbJournal::open(path, Options::default());
+    let Err(OpenError::Damaged(_)) = &opened else {
+        panic!("a damaged file was not refused as damaged: {opened:?}");
+    };
+    let text = opened.map_or_else(|error| error.to_string(), |_| String::new());
+    assert!(text.contains("damaged and was not changed"), "{text}");
+    let after = std::fs::read(path).unwrap_or_else(|error| panic!("{error}"));
+    assert!(after == bytes, "the refused file changed");
+}
+
+/// A journal whose storage turned into `bytes` after it was opened, with no
+/// page cache to hide the change. What a read does then is all that is left
+/// once the check at open is past.
+fn damaged_while_open(built: &Built, bytes: Vec<u8>) -> RedbJournal {
+    let memory = common::Memory::of(built.bytes.clone());
+    let options = Options {
+        cache_size: Some(0),
+    };
+    let journal = RedbJournal::open_backend(memory.clone(), options)
+        .unwrap_or_else(|error| panic!("{error}"));
+    *memory.bytes() = bytes;
+    journal
 }
 
 #[test]
@@ -106,8 +125,8 @@ fn a_flipped_shelf_byte_is_refused_not_served() {
             for start in stored_at(&built, entry, shelf) {
                 bytes[start - 1] ^= mask;
             }
-            std::fs::write(&path, &bytes).unwrap_or_else(|error| panic!("{error}"));
-            let journal = open(&path);
+            refused_at_open(&path, &bytes);
+            let journal = damaged_while_open(&built, bytes);
             let read = journal.entry(&id);
             assert!(
                 read.is_err(),
@@ -150,7 +169,7 @@ const fn id_chain(built: &Built) -> myko_entry::ChainId {
 }
 
 /// A withheld header for a record damaged on disk fails the whole batch, and
-/// nothing of the batch is stored, before or after a reopen.
+/// nothing of the batch is stored.
 #[test]
 fn a_batch_that_fails_on_a_damaged_record_leaves_nothing() {
     let dir = common::scratch();
@@ -162,8 +181,8 @@ fn a_batch_that_fails_on_a_damaged_record_leaves_nothing() {
     for start in stored_at(&built, victim, *shelf) {
         bytes[start + stored.len() - 3] ^= 1;
     }
-    std::fs::write(&path, &bytes).unwrap_or_else(|error| panic!("{error}"));
-    let mut journal = open(&path);
+    refused_at_open(&path, &bytes);
+    let mut journal = damaged_while_open(&built, bytes);
     assert!(journal.entry(&victim.header().id()).is_err());
     let last = &built.entries[built.entries.len() - 1].0;
     let fresh = built.chain.after(last, 999_999);
@@ -176,58 +195,56 @@ fn a_batch_that_fails_on_a_damaged_record_leaves_nothing() {
         built.chain.record(&fresh2, Shelf::Accepted),
     ]);
     assert!(result.is_err(), "the batch over a damaged record committed");
-    for when in ["after the failed commit", "after a reopen"] {
-        if when == "after a reopen" {
-            drop(journal);
-            journal = open(&path);
-        }
-        assert_eq!(journal.entry(&fresh.header().id()), Ok(None), "{when}");
-        assert_eq!(journal.entry(&fresh2.header().id()), Ok(None), "{when}");
-        assert_eq!(journal.top(&id_chain(&built)), top, "{when}");
-        assert_eq!(
-            journal.set_aside().map(|records| records.len()),
-            aside,
-            "{when}"
-        );
-    }
+    assert_eq!(journal.entry(&fresh.header().id()), Ok(None));
+    assert_eq!(journal.entry(&fresh2.header().id()), Ok(None));
+    assert_eq!(journal.top(&id_chain(&built)), top);
+    assert_eq!(journal.set_aside().map(|records| records.len()), aside);
 }
 
-/// Damage near the metadata that makes redb panic is refused at `open`, or
-/// comes back from the read as an error. No panic leaves the journal.
+/// Damage near the metadata that makes redb panic is refused at `open`. If it
+/// comes while the journal is open, no panic leaves a call.
 #[test]
 fn damage_that_makes_redb_panic_comes_back_as_an_error() {
     let dir = common::scratch();
     let built = build(&dir.path().join("base.redb"));
     let path = dir.path().join("damaged.redb");
-    let at = find_all(&built.bytes, b"format")[0];
+    let at = common::find_all(&built.bytes, b"format")[0];
     let ids: Vec<_> = built
         .entries
         .iter()
         .map(|(entry, _)| entry.header().id())
         .collect();
-    let mut refused = 0;
+    let some_call_fails = |mut journal: RedbJournal| {
+        let mut failed = false;
+        for id in &ids {
+            failed |= journal.entry(id).is_err();
+        }
+        failed |= journal.set_aside().is_err();
+        failed |= journal.forks().is_err();
+        failed |= journal.chains().is_err();
+        failed |= journal.start().is_err();
+        failed
+    };
+    let (mut refused, mut failed) = (0, 0);
     for delta in 1..=32_usize {
         let mut bytes = built.bytes.clone();
         bytes[at - delta] ^= 1;
         std::fs::write(&path, &bytes).unwrap_or_else(|error| panic!("{error}"));
+        match RedbJournal::open(&path, Options::default()) {
+            Err(OpenError::Damaged(_)) => refused += 1,
+            Err(error) => panic!("byte -{delta}: {error}"),
+            Ok(journal) => assert!(
+                !some_call_fails(journal),
+                "byte -{delta} from the metadata: opened, and then a call failed"
+            ),
+        }
         let run = catch_unwind(AssertUnwindSafe(|| {
-            let Ok(mut journal) = RedbJournal::open(&path, Options::default()) else {
-                return true;
-            };
-            let mut failed = false;
-            for id in &ids {
-                failed |= journal.entry(id).is_err();
-            }
-            failed |= journal.set_aside().is_err();
-            failed |= journal.forks().is_err();
-            failed |= journal.chains().is_err();
-            failed |= journal.start().is_err();
-            failed
+            some_call_fails(damaged_while_open(&built, bytes))
         }));
-        let failed = run.unwrap_or_else(|_| {
+        failed += u32::from(run.unwrap_or_else(|_| {
             panic!("byte -{delta} from the metadata: a panic left the journal")
-        });
-        refused += u32::from(failed);
+        }));
     }
-    println!("32 flips near the metadata, {refused} refused at open or on a read");
+    println!("32 flips near the metadata, {refused} refused at open, {failed} failed once open");
+    assert!(refused > 0, "no flip hit a page in use");
 }

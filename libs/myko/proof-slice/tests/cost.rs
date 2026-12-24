@@ -135,7 +135,8 @@ fn visited(number: u64) -> Outcome<(World, Who, Entry)> {
     let mut change = w
         .mesh
         .change(stranger, w.owner, relaxed("note", "title", b"first")?)?;
-    change.by = ActsBy::Statement(w.foundings[0].header().id());
+    // NOTE(ts): it names a statement nobody holds, so it waits.
+    change.by = ActsBy::Statement(EntryId::parse(&format!("entry-blake3:{}", "0".repeat(64)))?);
     let first = w
         .mesh
         .forge_content(stranger, w.project, &Content::Change(Box::new(change)))?;

@@ -1,9 +1,11 @@
 //! The store: a node on its own thread, and the persister that feeds it.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap, VecDeque},
     num::NonZeroU64,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -20,17 +22,17 @@ use myko::{
 use myko_entry::{
     Authority, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, EntryId, FoundPrincipal,
     Keypair, Member, Millis, NodeId, NodeList, Opened, PrincipalId, PublicKey, Roles, Root,
-    Sequence, Signs, Subject, TypeName, WallTime,
+    Sequence, Signature, Signer, Signs, Subject, TypeName, WallTime,
 };
-use myko_journal::{Journal, JournalError, Shelf};
+use myko_journal::{Journal, JournalError, Record};
 use myko_journal_redb::RedbJournal;
-use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, WriteError};
+use myko_node::{Build, Clock, Draft, Entropy, Env, HeadReading, Identity, Node, WriteError};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     folder::{Born, DataFolder, StartError},
-    grouped::{Grouped, Reopen},
+    grouped::{Grouped, Reopen, Shared},
     levels::{self, Readers},
     rows::{Collided, Row},
 };
@@ -523,6 +525,7 @@ impl NodeStore {
         readers: Readers,
     ) -> Result<Self, StartError> {
         let folder = DataFolder::open(path)?;
+        folder.journal_not_gone()?;
         let path = folder.journal_file();
         let open = |path: &PathBuf| RedbJournal::open(path, myko_journal_redb::Options::default());
         let journal = open(&path).map_err(|error| StartError::JournalOpen {
@@ -1246,21 +1249,67 @@ impl Clock for SystemClock {
 /// drawing them cannot fail while the node runs.
 struct SeededEntropy {
     seed: [u8; 32],
-    drawn: u64,
+    /// How many times bytes were drawn. Every node this store opens shares
+    /// it, so a later one never draws what an earlier one drew.
+    drawn: Rc<Cell<u64>>,
 }
 
 impl Entropy for SeededEntropy {
     fn fill(&mut self, bytes: &mut [u8]) {
         blake3::Hasher::new_keyed(&self.seed)
-            .update(&self.drawn.to_le_bytes())
+            .update(&self.drawn.get().to_le_bytes())
             .finalize_xof()
             .fill(bytes);
-        self.drawn = self.drawn.wrapping_add(1);
+        self.drawn.set(self.drawn.get().wrapping_add(1));
+    }
+}
+
+/// The node's key, which every node this store opens signs with.
+#[derive(Clone)]
+struct NodeKey(Rc<Keypair>);
+
+impl Signer for NodeKey {
+    fn public(&self) -> PublicKey {
+        self.0.public()
+    }
+
+    fn sign(&self, message: &[u8]) -> Signature {
+        self.0.sign(message)
+    }
+}
+
+type StoreNode<J> = Node<Shared<J>, NodeKey>;
+
+/// What the store opens its node with. A node whose journal failed answers
+/// nothing more, so the store opens another on the same journal.
+struct Opener<J> {
+    key: NodeKey,
+    journal: Shared<J>,
+    build: Build,
+    seed: [u8; 32],
+    drawn: Rc<Cell<u64>>,
+}
+
+impl<J: Journal> Opener<J> {
+    fn open(&self) -> Result<StoreNode<J>, JournalError> {
+        Node::open(
+            Identity::first(self.key.clone()),
+            self.journal.clone(),
+            self.build.clone(),
+            Env {
+                clock: Box::new(SystemClock),
+                entropy: Box::new(SeededEntropy {
+                    seed: self.seed,
+                    drawn: Rc::clone(&self.drawn),
+                }),
+            },
+        )
     }
 }
 
 struct Worker<J> {
-    node: Node<Grouped<J>, Keypair>,
+    node: StoreNode<J>,
+    opener: Opener<J>,
     owner: PrincipalId,
     names: HashMap<Arc<str>, TypeName>,
     health: Arc<PersistHealth>,
@@ -1328,6 +1377,12 @@ enum Fault {
     Journal(String),
 }
 
+impl From<JournalError> for Fault {
+    fn from(error: JournalError) -> Self {
+        Self::Journal(error.to_string())
+    }
+}
+
 impl From<String> for Fault {
     fn from(error: String) -> Self {
         Self::Refused(error)
@@ -1348,11 +1403,19 @@ impl<J: Journal> Worker<J> {
         retry_delay: Duration,
         until: Step,
     ) -> Result<(Self, Report), StartError> {
-        let env = Env {
-            clock: Box::new(SystemClock),
-            entropy: Box::new(SeededEntropy { seed, drawn: 0 }),
+        let opener = Opener {
+            key: NodeKey(Rc::new(key)),
+            journal: Shared::new(journal),
+            build,
+            seed,
+            drawn: Rc::default(),
         };
-        let mut node = Node::open(Identity::first(key), journal, build, env)?;
+        if let Born::Founded { chain, .. } = born {
+            // A node counts its start in the journal as it opens. So a chain
+            // of another build is refused before.
+            reads_newest(&opener.journal, &chain)?;
+        }
+        let mut node = opener.open()?;
         let (owner, marked) = match born {
             Born::Founded {
                 chain,
@@ -1397,8 +1460,8 @@ impl<J: Journal> Worker<J> {
         node.journal().spill_at(Some(GROUP));
         let held = levels::settle(&mut node, root, packages)?;
         node.journal().spill_at(None);
-        let newest = walk(node.journal(), &chain)?;
-        let rows = rows(&node, root, &held);
+        let newest = head_of(&node, &chain)?;
+        let rows = rows(&node, root, &held)?;
         let stored = Stored {
             head: newest,
             entries: 0,
@@ -1410,6 +1473,7 @@ impl<J: Journal> Worker<J> {
         Ok((
             Self {
                 node,
+                opener,
                 owner,
                 names: HashMap::new(),
                 health,
@@ -1470,7 +1534,7 @@ impl<J: Journal> Worker<J> {
             .into();
         let root = self.root_of(&ty, &id);
         let subject = Subject::Entity(Arc::clone(&id));
-        let held = Row::of(self.node.fields(root, &ty, &subject), ty.major);
+        let held = Row::of(self.node.fields(root, &ty, &subject)?, ty.major);
         let edit = match event.change_type {
             MEventType::SET => {
                 let row = event
@@ -1504,9 +1568,10 @@ impl<J: Journal> Worker<J> {
                 authority: Authority::Relaxed,
             },
         );
-        // The node reads its journal once more after it hands the entry over,
-        // so a write that failed there has its entry all the same. The state
-        // holds it too, so the write changes nothing when it is built again.
+        // What counts is whether the journal took the entry, not what the node
+        // answered. An entry that waits is never signed again: the node that
+        // is opened next holds it, so the write changes nothing when it is
+        // built again.
         if self.node.journal().waiting() > waiting {
             self.head = self.node.journal().newest();
             self.entries = self.entries.saturating_add(1);
@@ -1523,7 +1588,7 @@ impl<J: Journal> Worker<J> {
             }
         }
         written.map(drop).map_err(|error| match error {
-            WriteError::Journal(error) => Fault::Journal(error.to_string()),
+            WriteError::Journal(error) => error.into(),
             error => Fault::Refused(format!("{ty} {id}: {error}")),
         })
     }
@@ -1596,7 +1661,12 @@ impl<J: Journal> Worker<J> {
     }
 
     /// Makes every accepted write durable. After a failure it first opens
-    /// the journal again, and builds the entries of the writes held since.
+    /// the journal again, commits the entries that waited as they were signed,
+    /// and builds the entries of the writes held since.
+    ///
+    /// A commit that failed may be stored all the same. Its entries are then
+    /// committed once more, which changes nothing, since each is stored under
+    /// its id. None is signed again, so no number gets a second entry.
     fn settle(&mut self) -> Answer {
         let outcome = self.try_settle();
         match &outcome {
@@ -1618,6 +1688,9 @@ impl<J: Journal> Worker<J> {
                 .reopen(self.stored.head.map(|head| head.entry).as_ref())
                 .map_err(|error| error.to_string())?;
             self.commit()?;
+            if self.node.failure().is_some() {
+                self.node = self.opener.open().map_err(|error| error.to_string())?;
+            }
             while let Some(event) = self.held.pop_front() {
                 self.build(event)?;
                 if self.is_full() {
@@ -1741,19 +1814,19 @@ impl<J: Journal> Worker<J> {
 /// Every row `node` holds a change of under `root`, as it shows them. `held`
 /// names the packages whose rows this build cannot read.
 fn rows<J: Journal>(
-    node: &Node<Grouped<J>, Keypair>,
+    node: &StoreNode<J>,
     root: Root,
     held: &BTreeMap<&'static str, String>,
-) -> Vec<Found> {
+) -> Result<Vec<Found>, StartError> {
     let mut rows = Vec::new();
-    for (plain, subject) in node.subjects(root) {
+    for (plain, subject) in node.subjects(root)? {
         let Subject::Entity(id) = subject else {
             continue;
         };
         if &*plain.package == CONTROL {
             continue;
         }
-        let Some(ty) = levels::at_level(node, &root, plain) else {
+        let Some(ty) = levels::at_level(node, &root, plain)? else {
             // No decision names the package, so the node shows nothing of it.
             rows.push(Found {
                 ty: plain.clone(),
@@ -1763,7 +1836,7 @@ fn rows<J: Journal>(
             });
             continue;
         };
-        let shown = Row::of(node.fields(root, &ty, subject), ty.major);
+        let shown = Row::of(node.fields(root, &ty, subject)?, ty.major);
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
         let row = shown.value().map(|row| {
             if held.contains_key(&*ty.package) {
@@ -1785,7 +1858,7 @@ fn rows<J: Journal>(
             id: Arc::clone(id),
         });
     }
-    rows
+    Ok(rows)
 }
 
 /// A collision as the log names it: the field, and the entry and the writer
@@ -1817,32 +1890,74 @@ fn writer_of<J: Journal>(journal: &J, id: &EntryId) -> Option<NodeId> {
     }
 }
 
-/// Checks that `chain` is whole, accepted and unforked from its first entry
-/// to its newest, and returns the newest.
-fn walk<J: Journal>(journal: &J, chain: &ChainId) -> Result<Option<ChainHead>, StartError> {
-    let mut head = None;
+/// Refuses `chain` when this build does not read its newest entry, before a
+/// node is opened on it. It changes nothing.
+fn reads_newest<J: Journal>(journal: &J, chain: &ChainId) -> Result<(), StartError> {
     let Some(top) = journal.top(chain)? else {
-        return Ok(head);
+        return Ok(());
     };
-    let mut at = Some(Sequence::FIRST);
-    while let Some(number) = at.filter(|number| *number <= top) {
-        let broken =
-            |what: &str| StartError::Chain(format!("entry {} of {chain} {what}", number.get()));
-        let records = journal.at(chain, number)?;
-        let record = match records.as_slice() {
-            [record] if record.shelf == Shelf::Accepted => record,
-            [] => return Err(broken("is missing")),
-            [_] => return Err(broken("is not accepted")),
-            _ => return Err(broken("is forked")),
-        };
-        let Delivery::Full(entry) = record.delivery() else {
-            return Err(broken("is held without its content"));
-        };
-        entry
-            .open()
-            .map_err(|error| broken(&format!("does not read: {error}")))?;
-        head = record.header().head();
-        at = number.next();
+    journal.at(chain, top)?.iter().try_for_each(readable)
+}
+
+/// Refuses an entry of a kind this build does not read.
+fn readable(record: &Record) -> Result<(), StartError> {
+    if let Delivery::Full(entry) = record.delivery()
+        && let Ok(Opened::UnknownKind(kind)) = entry.open()
+    {
+        return Err(StartError::OtherBuild {
+            number: record.number().get(),
+            kind,
+        });
+    }
+    Ok(())
+}
+
+/// The newest entry of the node's own `chain`, once the chain is whole and
+/// unforked and the node accepts every entry of it with its content.
+///
+/// The node judges each entry again as it opens. One that it does not accept
+/// shows nothing, and it reads none past a number that is missing, so rows
+/// would be absent without a word. What the node corrected in the journal
+/// waits for a flush, so a refusal here leaves the entries on the disk alone.
+fn head_of<J: Journal>(
+    node: &StoreNode<J>,
+    chain: &ChainId,
+) -> Result<Option<ChainHead>, StartError> {
+    let broken = |number: Sequence, what: &str| {
+        StartError::Chain(format!("entry {} of {chain} {what}", number.get()))
+    };
+    let journal = node.journal();
+    if let Some((_, number)) = journal.forks()?.iter().find(|(forked, _)| forked == chain) {
+        return Err(broken(*number, "is forked"));
+    }
+    if let Some(number) = node.first_withheld(chain)? {
+        return Err(broken(number, "is held without its content"));
+    }
+    let mut aside = journal.set_aside()?;
+    aside.retain(|record| record.header().chain() == *chain);
+    aside.sort_by_key(Record::number);
+    let head = match node.head(chain)? {
+        HeadReading::Current(head) => Some(head),
+        HeadReading::Unknown => None,
+        HeadReading::Behind { copy, .. } => return Err(broken(copy.number, "is not the newest")),
+        HeadReading::Forked(fork) => return Err(broken(fork.number, "is forked")),
+    };
+    let reached = head.map(|head| head.number);
+    let next = reached.map_or(Some(Sequence::FIRST), Sequence::next);
+    if journal.top(chain)? > reached
+        && let Some(next) = next
+        && journal.at(chain, next)?.is_empty()
+    {
+        return Err(broken(next, "is missing"));
+    }
+    if let Some(record) = aside.first() {
+        readable(record)?;
+        let standing = node.standing_of(&record.header().id());
+        let verdict = standing.map(|standing| standing.verdict);
+        return Err(broken(
+            record.number(),
+            &format!("is not accepted: {verdict:?}"),
+        ));
     }
     Ok(head)
 }

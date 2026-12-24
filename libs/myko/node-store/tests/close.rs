@@ -400,8 +400,8 @@ fn a_close_after_a_long_idle_time_waits_for_its_whole_limit() {
     close(store, &path);
 }
 
-/// The journal opens again each time, and each time it fails before the
-/// write is an entry. That stores nothing, so it is no progress.
+/// The journal opens again each time, and each time its first read fails.
+/// That stores nothing, so it is no progress.
 #[test]
 fn a_disk_that_only_opens_again_is_given_up() {
     let options = StoreOptions {
@@ -415,9 +415,9 @@ fn a_disk_that_only_opens_again_is_given_up() {
     persister.persist(note("n1")).unwrap();
     store.flush().unwrap();
     control.set(|disk| {
-        disk.reads_left = Some(0);
+        disk.fail = true;
         // The one that looks for the newest entry.
-        disk.reads_each_open = Some(1);
+        disk.reads_each_open = Some(0);
     });
     persister.persist(note("n2")).unwrap();
     let closing = {

@@ -6,7 +6,8 @@
     clippy::expect_used,
     clippy::panic,
     clippy::arithmetic_side_effects,
-    clippy::significant_drop_tightening
+    clippy::significant_drop_tightening,
+    clippy::struct_excessive_bools
 )]
 
 use std::{
@@ -125,11 +126,11 @@ pub fn collisions(journal: impl Journal) -> Vec<String> {
     for chain in node.journal().chains().unwrap() {
         let first = node.journal().at(&chain, Sequence::FIRST).unwrap();
         let (_, root) = first.first().unwrap().header().opening().unwrap();
-        for (ty, subject) in node.subjects(root) {
+        for (ty, subject) in node.subjects(root).unwrap() {
             let Subject::Entity(id) = subject else {
                 panic!("a row is an entity");
             };
-            for (field, shown) in node.fields(root, ty, subject) {
+            for (field, shown) in node.fields(root, ty, subject).unwrap() {
                 if matches!(shown, Shown::Collision(_)) {
                     found.push(format!("{id}.{field}"));
                 }
@@ -287,6 +288,17 @@ pub fn write_key(folder: &Path) {
     }
 }
 
+/// Checks that the node in a closed store's folder accepts every entry the
+/// journal holds and that none is held, refused or past a fork, by the node's
+/// own answer and by the standing function applied to the journal.
+pub fn assert_all_stand(folder: &Path) {
+    let (mut node, root) = node_of(folder, Build::opaque());
+    assert_eq!(node.audit().unwrap(), Vec::new());
+    assert_eq!(node.held(&root).unwrap(), Vec::new());
+    assert_eq!(node.journal().set_aside().unwrap(), Vec::new());
+    assert_eq!(node.journal().forks().unwrap(), Vec::new());
+}
+
 /// The node of a closed store, as another build of the same application opens
 /// it, and the root its rows sit under.
 pub fn node_of(folder: &Path, build: Build) -> (Node<RedbJournal, Keypair>, Root) {
@@ -392,6 +404,8 @@ pub mod held {
         /// Times a commit began to wait on the hold.
         holds: u64,
         pub fail: bool,
+        /// The next commit is stored, and says that it failed.
+        pub lands_and_fails: bool,
         /// Commits that failed.
         failures: u64,
         /// A call failed, so every later one does until the journal is reopened,
@@ -550,7 +564,15 @@ pub mod held {
             let count = batch.len();
             disk.records.commit(batch)?;
             disk.committed += count;
+            let fails = std::mem::take(&mut disk.lands_and_fails);
+            if fails {
+                disk.latched = true;
+                disk.failures += 1;
+            }
             self.control.moved.notify_all();
+            if fails {
+                return Err(JournalError("the disk said nothing more".to_owned()));
+            }
             Ok(())
         }
 

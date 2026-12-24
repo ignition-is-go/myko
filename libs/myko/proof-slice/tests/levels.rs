@@ -248,7 +248,8 @@ fn a_level_stands_when_the_key_that_carried_it_forks() -> Outcome {
         w.mesh.restart(node)?;
         assert_eq!(level(&w, node, &notes())?, LevelReading::At(2));
     }
-    // A held entry that no majority decided gives no level.
+    // An entry past the fork that no majority decided is refused, and gives
+    // no level. Statements judge what an entry says before its fork.
     let (mut draft, record) = w
         .mesh
         .node(b)?
@@ -256,8 +257,10 @@ fn a_level_stands_when_the_key_that_carried_it_forks() -> Outcome {
     draft.authority = w.mesh.decide(w.owner, project, &draft, record, &[a])?;
     let alone = forge(&w, a, draft)?;
     w.mesh.deliver(b, &other)?;
-    w.mesh.deliver(b, &alone)?;
-    assert_eq!(w.mesh.shelf(b, &alone)?, Some(Shelf::Held));
+    assert!(matches!(
+        w.mesh.deliver(b, &alone)?,
+        Verdict::Refused(Refusal::NoMajority(_))
+    ));
     assert_eq!(level(&w, b, &notes())?, LevelReading::At(2));
     Ok(())
 }
@@ -365,7 +368,7 @@ fn a_value_above_the_level_waits_for_it() -> Outcome {
 
     let other = w.mesh.start("other")?;
     w.join(other)?;
-    take(&mut w, other, &[&alone])?;
+    take(&mut w, other, &[&ahead, &alone])?;
     assert_eq!(title(&w, other, "m")?, Shown::Unknown);
     let raised = w.mesh.raise(a, project, &[(&notes(), 2)])?;
     take(&mut w, other, &[&old, &raised])?;
@@ -593,7 +596,7 @@ fn a_node_that_cannot_read_the_level_holds() -> Outcome {
                 }
             );
             // A reader of the whole row learns no more than one of a field.
-            for (field, shown) in w.mesh.node(b)?.fields(project, &ty, &entity("n")) {
+            for (field, shown) in w.mesh.node(b)?.fields(project, &ty, &entity("n"))? {
                 assert!(
                     matches!(shown, Shown::NeedsNewer { .. }),
                     "{field}: {shown:?}"
@@ -701,8 +704,8 @@ fn a_node_that_cannot_read_a_control_type_stops_serving() -> Outcome {
     assert_eq!(w.mesh.shelf(fresh, &later)?, Some(Shelf::Accepted));
     assert!(!w.mesh.serving(fresh, project)?);
 
-    // A held decision was not judged when it came. One that names a package
-    // at two majors is out of shape, and stops nobody.
+    // A decision past a fork that names a package at two majors is out of
+    // shape. It is refused, and stops nobody.
     let holder = w.mesh.start_reading("holder", &note(), 1, &["title"])?;
     w.join(holder)?;
     for text in [b"one", b"two"] {
@@ -723,8 +726,10 @@ fn a_node_that_cannot_read_a_control_type_stops_serving() -> Outcome {
         .mesh
         .decide(w.owner, project, &mixed, RecordVersion(1), &[a, b, c])?;
     let mixed = forge(&w, c, mixed)?;
-    w.mesh.deliver(holder, &mixed)?;
-    assert_eq!(w.mesh.shelf(holder, &mixed)?, Some(Shelf::Held));
+    assert!(matches!(
+        w.mesh.deliver(holder, &mixed)?,
+        Verdict::Refused(Refusal::Malformed(_))
+    ));
     assert!(w.mesh.serving(holder, project)?);
     Ok(())
 }
@@ -853,6 +858,20 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
         }
         Ok(())
     };
+    // Nobody has said anything yet, so all three are in the way.
+    let mut silent = BTreeMap::new();
+    for who in nodes {
+        silent.insert(w.mesh.node(who)?.id(), None);
+    }
+    assert_eq!(
+        w.mesh.node(a)?.ready(&project)?.remove(&notes()),
+        Some(Readiness {
+            level: 1,
+            to: None,
+            blocking: silent
+        })
+    );
+    assert_eq!(w.mesh.raise_when_ready(a, project)?, None);
     say(&mut w, a, 3)?;
     say(&mut w, b, 3)?;
     // The third has not said anything, so nothing rises, and it shows.

@@ -4,10 +4,9 @@
 //!
 //! After every delivery each receiver is at the level `reference::level`
 //! works out from its journal. One of them restarts after every delivery, so
-//! it is compared after every restart too. In the end two receivers that hold
-//! every entry on the same shelf show the same. Two that do not differ in
-//! which entries stand, and that is not for the levels to settle. They are
-//! counted and never skipped in silence.
+//! it is compared after every restart too. In the end every receiver holds
+//! every entry on the same shelf, is at the same level and shows the same,
+//! whatever forked. No pair is left out.
 //!
 //! `LEVEL_SEEDS` sets how many seeds each test runs. It is 12 when not set.
 
@@ -259,7 +258,7 @@ fn compared(w: &World, who: Who, seed: u64) -> Outcome<Levels> {
             let read = match node.level(&root, package) {
                 LevelReading::At(level) | LevelReading::Held { root: level, .. } => Some(level),
                 LevelReading::NotLinked { root } => Some(root),
-                LevelReading::Unrecorded => None,
+                LevelReading::Unrecorded | LevelReading::Stopped => None,
             };
             assert_eq!(
                 read,
@@ -324,12 +323,11 @@ fn deliver(
     }
 }
 
-/// Runs the seeds and answers how many pairs of receivers did not agree on
-/// which entries stand.
-fn run(forks: bool) -> Outcome<usize> {
+/// Runs the seeds. Every pair of receivers must agree in all.
+fn run(forks: bool) -> Outcome {
     let seeds: u64 = std::env::var("LEVEL_SEEDS").map_or(Ok(12), |seeds| seeds.parse())?;
     let mut reached = Reached::default();
-    let (mut checked, mut apart, mut other_level) = (0_usize, 0_usize, 0_usize);
+    let (mut checked, mut pairs) = (0_usize, 0_usize);
     for seed in 0..seeds {
         let (mut w, entries) = history(seed, forks, &mut reached)?;
         let mut random = Random::seeded(seed ^ 0xffff_0000);
@@ -353,34 +351,28 @@ fn run(forks: bool) -> Outcome<usize> {
         }
         for (at, left) in ends.iter().enumerate() {
             for right in ends.iter().skip(at.saturating_add(1)) {
-                if left.0 == right.0 {
-                    assert_eq!(left.1, right.1, "seed {seed}");
-                    assert_eq!(left.2, right.2, "seed {seed}");
-                } else {
-                    apart = apart.saturating_add(1);
-                    if left.1 != right.1 {
-                        other_level = other_level.saturating_add(1);
-                    }
-                }
+                assert_eq!(left.0, right.0, "seed {seed}");
+                assert_eq!(left.1, right.1, "seed {seed}");
+                assert_eq!(left.2, right.2, "seed {seed}");
+                pairs = pairs.saturating_add(1);
             }
         }
     }
     println!(
         "{seeds} seeds, forks {forks}: {reached:?}, {checked} deliveries compared, \
-         {apart} pairs with other shelves, {other_level} of them at other levels"
+         {pairs} pairs of receivers alike"
     );
     assert!(reached.written > 0 && reached.migrated > 0 && reached.raised > 0);
     assert_eq!(reached.forked > 0, forks);
-    Ok(apart)
-}
-
-#[test]
-fn every_seed_without_a_fork_gives_the_reference_level() -> Outcome {
-    assert_eq!(run(false)?, 0, "without a fork every order gives one shelf");
     Ok(())
 }
 
 #[test]
+fn every_seed_without_a_fork_gives_the_reference_level() -> Outcome {
+    run(false)
+}
+
+#[test]
 fn every_seed_with_forks_gives_the_reference_level() -> Outcome {
-    run(true).map(drop)
+    run(true)
 }
