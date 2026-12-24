@@ -403,6 +403,61 @@ fn an_undo_across_a_new_major_gives_rows_of_it_or_is_not_offered() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A newer build that stopped before it raised the level leaves rows of its
+/// own. They count for nobody until the level is raised.
+#[test]
+fn a_rewrite_that_stopped_halfway_is_in_no_history() {
+    let folder = common::folder("undo-halfway");
+    let edit = |server: &MykoServer, tx: &str, rank| {
+        let context = command(server, "ann", tx);
+        context.emit_set(&note("a", "one", rank)).unwrap();
+    };
+    let (store, server) = serve(NodeStore::open(&folder).unwrap());
+    edit(&server, "made", 7);
+    edit(&server, "moved", 9);
+    store.flush().unwrap();
+    drop(server);
+    store.close().unwrap();
+    drop(store);
+    {
+        let newer = here() + 1;
+        let build = Build::opaque().reading(PACKAGE, newer).upgrading(
+            PACKAGE,
+            here(),
+            Arc::new(|_, _, _| Some(b"\"of the newer major\"".to_vec())),
+        );
+        let (mut node, root) = common::node_of(&folder, build);
+        node.migrate(root, PACKAGE, newer).unwrap();
+    }
+
+    let (store, server) = serve(NodeStore::open(&folder).unwrap());
+    let history = store.history().unwrap();
+    assert_eq!(read(&server, "a"), Some(note("a", "one", 9)));
+    assert_eq!(pages(&*history, "ann"), ["moved", "made"]);
+    let now = chrono::Utc::now().to_rfc3339();
+    let rows = history
+        .replay_to_store(&now, &server.ctx().handler_registry)
+        .unwrap();
+    let row = rows
+        .get_or_create("UndoNote")
+        .get_value(&"a".into())
+        .unwrap();
+    let row = row.as_any().downcast_ref::<UndoNote>().unwrap();
+    assert_eq!(*row, note("a", "one", 9));
+    edit(&server, "later", 11);
+    store.flush().unwrap();
+    undo(&server, "ann", "later", "u0").unwrap();
+    assert_eq!(read(&server, "a"), Some(note("a", "one", 9)));
+    undo(&server, "ann", "moved", "u1").unwrap();
+    assert_eq!(read(&server, "a"), Some(note("a", "one", 7)));
+    undo(&server, "ann", "made", "u2").unwrap();
+    assert_eq!(read(&server, "a"), None);
+    drop(history);
+    drop(server);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 // ---- a disk that holds its commits ----
 
 #[test]
@@ -676,31 +731,40 @@ fn the_history_of_a_row_that_collides_is_what_the_node_shows() {
     let folder = common::folder("undo-collision");
     NodeStore::open(&folder).unwrap().close().unwrap();
     let ty = TypeName::new(PACKAGE, "UndoNote", here());
-    let id = ("id", "\"a\"");
-    let titles = ["\"one\"", "\"two\"", "\"three\"", "\"four\""];
-    for title in titles {
-        common::write_row(&folder, &ty, "a", &[id, ("title", title), ("rank", "1")]);
+    let ids: Vec<String> = (0..12).map(|at| format!("a{at}")).collect();
+    let titles = ["one", "two", "three", "four"];
+    for (id, title) in ids.iter().flat_map(|id| titles.map(|title| (id, title))) {
+        let (quoted, title) = (format!("\"{id}\""), format!("\"{title}\""));
+        let fields = [("id", &*quoted), ("title", &*title), ("rank", "1")];
+        common::write_row(&folder, &ty, id, &fields);
     }
     let (store, server) = serve(NodeStore::open(&folder).unwrap());
-    let shown = read(&server, "a").unwrap();
-    let key = HistoryEntityKey::new("UndoNote", "a");
+    let history = store.history().unwrap();
     let window = QueryWindow {
         offset: 0,
         limit: 10,
     };
-    let history = store.history().unwrap();
-    let page = history.entity_history_page(&key, &window).unwrap();
-    assert_eq!(page.events.len(), titles.len());
-    let last: UndoNote =
-        serde_json::from_value(page.events.first().unwrap().event.item.clone()).unwrap();
-    assert_eq!(last, shown);
-    // The command writes the row that it saw, and nothing that was in it.
-    let context = command(&server, "ann", "settled");
-    context.emit_set(&note("a", "five", 1)).unwrap();
-    drop(context);
-    store.flush().unwrap();
-    undo(&server, "ann", "settled", "u").unwrap();
-    assert_eq!(read(&server, "a"), Some(shown));
+    let mut earlier = 0;
+    for id in &ids {
+        let shown = read(&server, id).unwrap();
+        earlier += usize::from(shown.title != "four");
+        let key = HistoryEntityKey::new("UndoNote", &**id);
+        let page = history.entity_history_page(&key, &window).unwrap();
+        assert_eq!(page.events.len(), titles.len());
+        let last: UndoNote =
+            serde_json::from_value(page.events.first().unwrap().event.item.clone()).unwrap();
+        assert_eq!(last, shown);
+        // The command writes the row that it saw, and nothing that was in it.
+        let tx = format!("settled-{id}");
+        let context = command(&server, "ann", &tx);
+        context.emit_set(&note(id, "five", 1)).unwrap();
+        drop(context);
+        store.flush().unwrap();
+        undo(&server, "ann", &tx, &format!("u-{id}")).unwrap();
+        assert_eq!(read(&server, id), Some(shown));
+    }
+    assert!(earlier > 0, "every row shows what was written last");
+    drop(history);
     drop(server);
     store.close().unwrap();
     std::fs::remove_dir_all(&folder).unwrap();

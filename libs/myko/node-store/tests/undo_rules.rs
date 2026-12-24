@@ -458,6 +458,7 @@ fn an_undo_whose_commit_fails_is_stored_whole_or_not_at_all() {
 fn an_undo_while_reads_fail_is_there_whole_or_not_at_all() {
     for reads in (0..60).chain((60..400).step_by(17)) {
         let (life, control, folder) = edited("undo-read-fails", 20);
+        control.forget_largest();
         control.set(|disk| disk.reads_left = Some(reads));
         let answer = life.undo("ann", "edit", "undo");
         whole_or_not(&life, &control, 20, answer.is_ok().then_some(true));
@@ -474,6 +475,8 @@ fn an_undo_while_reads_fail_is_there_whole_or_not_at_all() {
             }
         }
         assert_eq!(state(&life, &ids(20)), (0, false), "after {reads} reads");
+        // Twenty rows, the receipt and the end.
+        assert_eq!(control.largest(), 22, "after {reads} reads");
         whole_or_not(&life, &control, 20, Some(true));
         done(&folder, life);
     }

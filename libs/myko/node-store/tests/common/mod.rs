@@ -524,6 +524,11 @@ pub mod held {
             self.lock().largest
         }
 
+        /// [`Self::largest`] counts from here on.
+        pub fn forget_largest(&self) {
+            self.lock().largest = 0;
+        }
+
         /// Commits that failed.
         pub fn failures(&self) -> u64 {
             self.lock().failures

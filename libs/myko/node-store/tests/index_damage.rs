@@ -262,6 +262,20 @@ fn whatever_happens_to_the_index_file_a_start_gives_the_answers_of_the_journal()
         check(older, &format!("the copy {at}"));
     }
     assert!(check(&[], "an empty file"));
+    // A whole file that another version of the program wrote.
+    std::fs::write(&file, &whole).unwrap();
+    let database = redb::Database::create(&file).unwrap();
+    let write = database.begin_write().unwrap();
+    write
+        .open_table(redb::TableDefinition::<&str, u64>::new("meta"))
+        .unwrap()
+        .insert("form", 1)
+        .unwrap()
+        .unwrap();
+    write.commit().unwrap();
+    drop(database);
+    let other = std::fs::read(&file).unwrap();
+    assert!(check(&other, "a file of another form"));
     // Every byte of the header, which says where everything is.
     for at in (0..320).step_by(320_usize.div_ceil(damages / 4)) {
         let mut bytes = whole.clone();
