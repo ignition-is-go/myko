@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use myko_entry::{ChainId, EntryId, Sequence, Starts};
+use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
 
 use crate::{Journal, JournalError, Record, Shelf};
 
@@ -38,7 +38,18 @@ impl Journal for MemoryJournal {
                 .entry((header.chain(), record.number()))
                 .or_default()
                 .insert(header.id());
-            self.records.insert(header.id(), record);
+            let id = header.id();
+            // A header alone never replaces the whole entry: the content
+            // stays, and only the shelf changes.
+            let record = match (self.records.remove(&id), record.delivery()) {
+                (Some(kept), Delivery::Withheld(_))
+                    if matches!(kept.delivery(), Delivery::Full(_)) =>
+                {
+                    Record::new(kept.durable().clone(), record.shelf)
+                }
+                _ => record,
+            };
+            self.records.insert(id, record);
         }
         Ok(())
     }
