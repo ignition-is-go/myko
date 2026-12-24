@@ -1,0 +1,932 @@
+//! Random histories of commands, undos, faults, kills and restarts, against a
+//! plain list of what happened.
+//!
+//! The rows, the undo list, every transaction and every row's history have to
+//! be what the list says, before a restart and after it. A kill leaves the
+//! journal with what its commits stored, and the index file with what it held
+//! at an earlier moment, or damaged, or gone.
+//!
+//! `MYKO_NODE_STORE_UNDO_HISTORIES` sets how many histories are played, and
+//! `MYKO_NODE_STORE_UNDO_SEED` the first seed. A failure names its seed.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::print_stdout
+)]
+
+mod common;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+
+use common::held::{self, Control};
+use item::UndoRow;
+use myko::{
+    command::{CommandContext, CommandHandler as _},
+    entities::undo::{TransactionUndo, UndoLastTransaction, UndoTransaction, UndoTransactions},
+    hyphae::Gettable as _,
+    identity::UserId,
+    prelude::*,
+    request::RequestContext,
+    server::{HandlerRegistry, HistoryEntityKey, HistoryReplayProvider, MykoServerContext},
+    wire::{MEventType, QueryWindow},
+};
+use myko_auth::{
+    AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
+    PrincipalKind,
+};
+use myko_entry::{Content, Delivery, Opened, Sequence, Subject};
+use myko_journal::Journal as _;
+use myko_node_store::{NodeStore, StoreOptions};
+use myko_server::MykoServer;
+use plain::PlainRow;
+use serde_json::Value;
+
+mod item {
+    use myko::prelude::*;
+
+    #[myko_item(undoable)]
+    pub struct UndoRow {
+        pub name: String,
+        pub x: Option<i64>,
+    }
+}
+
+mod plain {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct PlainRow {
+        pub name: String,
+    }
+}
+
+const USERS: [&str; 3] = ["ann", "ben", "cid"];
+const ROWS: u64 = 6;
+/// The longest the list may take to show what is on the disk.
+const LIMIT: Duration = Duration::from_secs(30);
+
+struct Allow;
+impl Authorizer for Allow {
+    fn authorize(
+        &self,
+        _: &AuthenticatedIdentity,
+        _: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+fn session(user: &str) -> AuthSession {
+    AuthSession::new(
+        AuthenticatedIdentity {
+            user_id: Some(user.into()),
+            principal: Principal {
+                issuer: "test".into(),
+                subject: user.into(),
+                kind: PrincipalKind::User,
+            },
+            client_id: None,
+            scopes: vec![],
+            delegation: vec![],
+            claims: Value::Null,
+            expires_at: SystemTime::now() + Duration::from_hours(1),
+        },
+        Arc::new(Allow),
+    )
+}
+
+struct Draws(u64);
+
+impl Draws {
+    const fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    const fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+
+    const fn one_in(&mut self, odds: u64) -> bool {
+        self.below(odds) == 0
+    }
+
+    fn of<'a, T>(&mut self, from: &'a [T]) -> Option<&'a T> {
+        (!from.is_empty()).then(|| &from[usize::try_from(self.next()).unwrap() % from.len()])
+    }
+}
+
+/// A row: its type, and its id.
+type Key = (&'static str, String);
+
+/// One change, as somebody who wrote it down has it.
+#[derive(Clone, Debug)]
+struct Written {
+    key: Key,
+    /// The row after it, whole. `None` for a removal.
+    after: Option<Value>,
+    tx: Option<String>,
+    user: Option<&'static str>,
+    undo: bool,
+}
+
+/// What happened, in order. Everything it answers it reads off the list.
+#[derive(Clone, Default)]
+struct Diary {
+    log: Vec<Written>,
+    /// How long the log was when each transaction was last at its end.
+    ended: BTreeMap<String, (usize, &'static str)>,
+}
+
+impl Diary {
+    fn row(&self, key: &Key, before: usize) -> Option<Value> {
+        let written = self.log[..before].iter().rev().find(|w| w.key == *key)?;
+        written.after.clone()
+    }
+
+    fn rows(&self) -> BTreeMap<Key, Value> {
+        let keys: BTreeSet<_> = self.log.iter().map(|w| w.key.clone()).collect();
+        keys.into_iter()
+            .filter_map(|key| Some((key.clone(), self.row(&key, self.log.len())?)))
+            .collect()
+    }
+
+    fn parts(&self, tx: &str) -> Vec<usize> {
+        (0..self.log.len())
+            .filter(|at| self.log[*at].tx.as_deref() == Some(tx))
+            .collect()
+    }
+
+    fn complete(&self, tx: &str) -> bool {
+        match (self.ended.get(tx), self.parts(tx).last()) {
+            (Some((ended, _)), Some(last)) => ended > last,
+            _ => false,
+        }
+    }
+
+    fn receipts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.log
+            .iter()
+            .filter(|w| w.key.0 == TransactionUndo::ENTITY_NAME_STATIC && w.undo)
+            .map(|w| (w.key.1.as_str(), w.tx.as_deref().unwrap()))
+            .filter(|(_, by)| self.complete(by))
+    }
+
+    fn undone(&self, tx: &str) -> bool {
+        self.receipts().any(|(undone, _)| undone == tx)
+    }
+
+    fn cancels(&self, tx: &str) -> bool {
+        self.receipts().any(|(undone, by)| undone == tx || by == tx)
+    }
+
+    /// What `user` can undo, the newest first.
+    fn list(&self, user: &str) -> Vec<String> {
+        let mut found: Vec<(usize, String)> = self
+            .ended
+            .iter()
+            .filter(|(tx, (_, by))| {
+                *by == user
+                    && self.complete(tx)
+                    && !self.undone(tx)
+                    && !self.parts(tx).iter().any(|at| self.log[*at].undo)
+            })
+            .map(|(tx, _)| (self.parts(tx)[0], tx.clone()))
+            .collect();
+        found.sort_unstable();
+        found.into_iter().rev().map(|(_, tx)| tx).collect()
+    }
+
+    fn plain(&self, tx: &str, any: bool) -> bool {
+        let is_plain = |at: &usize| self.log[*at].key.0 == PlainRow::ENTITY_NAME_STATIC;
+        let parts = self.parts(tx);
+        if any {
+            parts.iter().any(is_plain)
+        } else {
+            parts.iter().all(is_plain)
+        }
+    }
+
+    fn ends(&self, tx: &str) -> BTreeMap<Key, (usize, usize)> {
+        let mut rows = BTreeMap::new();
+        for at in self.parts(tx) {
+            rows.entry(self.log[at].key.clone()).or_insert((at, at)).1 = at;
+        }
+        rows
+    }
+
+    fn blocked(&self, tx: &str, with: &[String]) -> BTreeSet<Key> {
+        self.ends(tx)
+            .into_iter()
+            .filter(|(key, (first, _))| {
+                self.log[*first + 1..].iter().any(|w| {
+                    let by = w.tx.as_deref().unwrap_or("");
+                    w.key == *key && by != tx && !with.iter().any(|o| o == by) && !self.cancels(by)
+                })
+            })
+            .map(|(key, _)| key)
+            .collect()
+    }
+
+    /// The rows an undo of `txs`, the newest first, changes, and each of them
+    /// after it. `None` when it is refused.
+    fn undo(&self, user: &str, txs: &[String]) -> Option<BTreeMap<Key, Option<Value>>> {
+        let mut rows: BTreeMap<Key, Option<Value>> = BTreeMap::new();
+        for (index, tx) in txs.iter().enumerate() {
+            let listed = self.list(user).contains(tx);
+            if !listed || self.plain(tx, true) || !self.blocked(tx, &txs[..index]).is_empty() {
+                return None;
+            }
+            for (key, (first, last)) in self.ends(tx) {
+                let now = rows
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| self.row(&key, self.log.len()));
+                if now != self.log[last].after {
+                    return None;
+                }
+                rows.insert(key.clone(), self.row(&key, first));
+            }
+        }
+        Some(rows)
+    }
+}
+
+/// A command that still runs.
+struct Running {
+    ctx: CommandContext,
+    user: &'static str,
+    tx: String,
+}
+
+struct Life {
+    draws: Draws,
+    diary: Diary,
+    control: Arc<Control>,
+    folder: PathBuf,
+    store: Option<Arc<NodeStore>>,
+    server: Option<MykoServer>,
+    running: Vec<Running>,
+    /// The index file at an earlier moment.
+    image: Option<Vec<u8>>,
+    names: u64,
+    /// How much of the diary is on the disk for certain.
+    stored: usize,
+    /// The transactions whose end is.
+    stored_ends: BTreeSet<String>,
+    undos: u64,
+    refused: u64,
+    kills: u64,
+}
+
+const fn options() -> StoreOptions {
+    StoreOptions {
+        max_pending: None,
+        retry_delay: Duration::from_millis(1),
+        flush_limit: Some(Duration::from_millis(600)),
+        stall_limit: None,
+    }
+}
+
+impl Life {
+    fn new(seed: u64) -> Self {
+        let mut life = Self {
+            draws: Draws(seed),
+            diary: Diary::default(),
+            control: Arc::default(),
+            folder: common::folder(&format!("undo-random-{seed}")),
+            store: None,
+            server: None,
+            running: Vec::new(),
+            image: None,
+            names: 0,
+            stored: 0,
+            stored_ends: BTreeSet::new(),
+            undos: 0,
+            refused: 0,
+            kills: 0,
+        };
+        life.open();
+        life
+    }
+
+    fn open(&mut self) {
+        let store = held::open_again(&self.control, &self.folder, options());
+        let server = MykoServer::builder().with_store(store.clone()).build();
+        server.load_store().unwrap();
+        self.store = Some(store);
+        self.server = Some(server);
+        self.check();
+    }
+
+    fn ctx(&self) -> Arc<MykoServerContext> {
+        Arc::new(self.server.as_ref().unwrap().ctx())
+    }
+
+    fn store(&self) -> &NodeStore {
+        self.store.as_ref().unwrap()
+    }
+
+    fn history(&self) -> Arc<dyn HistoryReplayProvider> {
+        Arc::clone(self.ctx().history_replay().unwrap())
+    }
+
+    fn command(&mut self, user: &'static str) -> (CommandContext, String) {
+        self.names += 1;
+        let tx = format!("tx-{}", self.names);
+        (self.command_in(user, &tx), tx)
+    }
+
+    fn command_in(&self, user: &str, tx: &str) -> CommandContext {
+        let server = self.ctx();
+        let request = RequestContext::from_client(tx.into(), "socket".into(), server.host_id)
+            .with_auth(Some(session(user)));
+        CommandContext::new("Edit".into(), Arc::new(request), server)
+    }
+
+    fn flush(&mut self) {
+        // The limit counts from the last commit, so after a fault it is over
+        // before the disk is tried again.
+        let deadline = Instant::now() + LIMIT;
+        while let Err(error) = self.store().flush() {
+            assert!(Instant::now() < deadline, "{error}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.stored = self.diary.log.len();
+        self.stored_ends = self.diary.ended.keys().cloned().collect();
+    }
+
+    /// One to three changes by a command that runs on.
+    fn edit(&mut self, index: usize) {
+        for _ in 0..=self.draws.below(3) {
+            let id = format!("r{}", self.draws.below(ROWS));
+            let running = &self.running[index];
+            let (key, after) = if self.draws.one_in(20) {
+                let row = PlainRow {
+                    id: id.as_str().into(),
+                    name: format!("p{}", self.draws.below(3)),
+                };
+                running.ctx.emit_set(&row).unwrap();
+                ((PlainRow::ENTITY_NAME_STATIC, id), Some(value(&row)))
+            } else {
+                let key = (UndoRow::ENTITY_NAME_STATIC, id.clone());
+                let held = self.diary.row(&key, self.diary.log.len());
+                if let Some(held) = held.filter(|_| self.draws.one_in(4)) {
+                    let row: UndoRow = serde_json::from_value(held).unwrap();
+                    running.ctx.emit_del(&row).unwrap();
+                    (key, None)
+                } else {
+                    let row = UndoRow {
+                        id: id.as_str().into(),
+                        name: format!("n{}", self.draws.below(3)),
+                        x: Some(self.draws.below(3).cast_signed()).filter(|x| *x != 0),
+                    };
+                    running.ctx.emit_set(&row).unwrap();
+                    (key, Some(value(&row)))
+                }
+            };
+            self.diary.log.push(Written {
+                key,
+                after,
+                tx: Some(running.tx.clone()),
+                user: Some(running.user),
+                undo: false,
+            });
+        }
+    }
+
+    /// A write by no command. It has no user, and nobody can undo it.
+    fn unattended(&mut self) {
+        let row = UndoRow {
+            id: format!("r{}", self.draws.below(ROWS)).as_str().into(),
+            name: format!("n{}", self.draws.below(3)),
+            x: None,
+        };
+        let key = (UndoRow::ENTITY_NAME_STATIC, row.id.to_string());
+        self.ctx().set(&row).unwrap();
+        // The same row again is no change, so the journal has no entry of it.
+        if self.diary.row(&key, self.diary.log.len()) != Some(value(&row)) {
+            self.diary.log.push(Written {
+                key,
+                after: Some(value(&row)),
+                tx: None,
+                user: None,
+                undo: false,
+            });
+        }
+    }
+
+    fn end(&mut self, index: usize) {
+        let done = self.running.swap_remove(index);
+        drop(done.ctx);
+        // One that wrote nothing is nothing to undo.
+        if !self.diary.parts(&done.tx).is_empty() {
+            let end = self.diary.log.len();
+            self.diary.ended.insert(done.tx, (end, done.user));
+        }
+    }
+
+    fn undo(&mut self) {
+        let user = *self.draws.of(&USERS).unwrap();
+        let busy = self.running.iter().any(|running| running.user == user);
+        let list = self.diary.list(user);
+        let runs = |tx: &String| self.running.iter().any(|running| running.tx == *tx);
+        let kind = self.draws.below(6);
+        let known: Vec<String> = self.diary.ended.keys().cloned().collect();
+        let chosen: Vec<String> = match kind {
+            // The newest one that has a row which can be undone.
+            0 => {
+                let newest = list.iter().find(|tx| !self.diary.plain(tx, false));
+                newest.into_iter().cloned().collect()
+            }
+            // The newest ones together.
+            1 => {
+                let count = 1 + usize::try_from(self.draws.below(3)).unwrap();
+                list.iter()
+                    .filter(|tx| !self.diary.plain(tx, false))
+                    .take(count)
+                    .cloned()
+                    .collect()
+            }
+            // Any one, also of somebody else, and also one that was undone.
+            2 => self.draws.of(&known).cloned().into_iter().collect(),
+            // One that nothing is in the way of, when there is one.
+            _ => {
+                let free: Vec<_> = list
+                    .iter()
+                    .filter(|tx| self.diary.undo(user, std::slice::from_ref(tx)).is_some())
+                    .cloned()
+                    .collect();
+                self.draws.of(&free).cloned().into_iter().collect()
+            }
+        };
+        if chosen.is_empty() {
+            return;
+        }
+        let expected = (!chosen.iter().any(runs) && (kind > 1 || !busy))
+            .then(|| self.diary.undo(user, &chosen))
+            .flatten();
+        let (ctx, tx) = self.command(user);
+        let done = match kind {
+            0 => UndoLastTransaction {}.execute(ctx).map(|done| {
+                assert_eq!(*done.unwrap().transaction_id, *chosen[0]);
+            }),
+            1 => UndoTransactions {
+                transaction_ids: chosen.iter().map(|tx| Arc::from(&**tx)).collect(),
+            }
+            .execute(ctx)
+            .map(drop),
+            _ => UndoTransaction {
+                transaction_id: chosen[0].clone(),
+            }
+            .execute(ctx)
+            .map(drop),
+        };
+        assert_eq!(
+            done.is_ok(),
+            expected.is_some(),
+            "{user} undoes {chosen:?} in {tx}: {done:?}"
+        );
+        // An undo flushes before it decides.
+        self.flush();
+        let Some(rows) = expected else {
+            self.refused += 1;
+            return;
+        };
+        self.undos += 1;
+        let written = |key, after| Written {
+            key,
+            after,
+            tx: Some(tx.clone()),
+            user: Some(user),
+            undo: true,
+        };
+        for (key, after) in rows {
+            // A row that is not there, and was not there, takes no write.
+            if after.is_some() || self.diary.row(&key, self.diary.log.len()).is_some() {
+                self.diary.log.push(written(key, after));
+            }
+        }
+        for undone in &chosen {
+            let receipt = self
+                .ctx()
+                .entity_snapshot::<TransactionUndo>(&(&**undone).into());
+            let key = (TransactionUndo::ENTITY_NAME_STATIC, undone.clone());
+            self.diary
+                .log
+                .push(written(key, Some(value(&*receipt.unwrap()))));
+        }
+        self.stored = self.diary.log.len();
+        self.diary.ended.insert(tx, (self.diary.log.len(), user));
+    }
+
+    /// The disk takes nothing in for a while. Undo refuses, and what was
+    /// accepted is stored later.
+    fn fault(&mut self) {
+        self.flush();
+        self.control.set(|disk| disk.fail = true);
+        if self.running.is_empty() {
+            self.begin();
+        }
+        self.edit(0);
+        let user = USERS[0];
+        if let Some(tx) = self.diary.list(user).first().cloned() {
+            let (ctx, _) = self.command(user);
+            let done = UndoTransaction { transaction_id: tx }.execute(ctx);
+            assert!(done.is_err(), "an undo did not wait for the disk");
+        }
+        self.control.set(|disk| disk.fail = false);
+        self.flush();
+    }
+
+    fn begin(&mut self) {
+        let user = *self.draws.of(&USERS).unwrap();
+        let old: Vec<String> = self
+            .diary
+            .list(user)
+            .into_iter()
+            .filter(|tx| !self.running.iter().any(|running| running.tx == *tx))
+            .collect();
+        // Work can go on in a transaction that was at its end.
+        let (ctx, tx) = match self
+            .draws
+            .of(&old)
+            .cloned()
+            .filter(|_| self.draws.one_in(8))
+        {
+            Some(tx) => (self.command_in(user, &tx), tx),
+            None => self.command(user),
+        };
+        self.running.push(Running { ctx, user, tx });
+    }
+
+    fn index_file(&self) -> PathBuf {
+        self.folder.join("history.redb")
+    }
+
+    fn let_go(&mut self, close: bool) {
+        self.running.clear();
+        self.server = None;
+        let store = self.store.take().unwrap();
+        assert_eq!(store.close().is_ok(), close);
+        drop(store);
+    }
+
+    fn restart(&mut self) {
+        while !self.running.is_empty() {
+            self.end(0);
+        }
+        self.let_go(true);
+        self.stored = self.diary.log.len();
+        self.open();
+    }
+
+    fn kill(&mut self) {
+        self.kills += 1;
+        if self.draws.one_in(2) {
+            self.flush();
+            self.image = Some(std::fs::read(self.index_file()).unwrap());
+        }
+        if self.draws.one_in(2) {
+            if self.running.is_empty() {
+                self.begin();
+            }
+            self.edit(0);
+            if self.draws.one_in(2) {
+                self.end(0);
+            }
+        }
+        self.control.set(|disk| disk.fail = true);
+        // One write that the disk never takes, so the store cannot close.
+        self.begin();
+        let last = self.running.len() - 1;
+        self.edit(last);
+        self.let_go(false);
+        self.control.set(|disk| disk.fail = false);
+
+        let file = self.index_file();
+        match (self.draws.below(8), &self.image) {
+            (0, _) | (_, None) => std::fs::remove_file(&file).unwrap(),
+            (1, _) => std::fs::write(&file, b"not an index").unwrap(),
+            (_, Some(image)) => std::fs::write(&file, image).unwrap(),
+        }
+        self.forget();
+        self.open();
+    }
+
+    /// Takes out of the diary what never reached the disk.
+    fn forget(&mut self) {
+        let journal = self.control.records();
+        let [chain] = journal.chains().unwrap()[..] else {
+            panic!("one chain");
+        };
+        let mut changes: Vec<(String, String)> = Vec::new();
+        let mut ends = BTreeMap::new();
+        let mut at = Some(Sequence::FIRST);
+        while let Some(number) = at {
+            let records = journal.at(&chain, number).unwrap();
+            let Some(record) = records.first() else {
+                break;
+            };
+            let Delivery::Full(entry) = record.delivery() else {
+                panic!("a whole entry");
+            };
+            match entry.open().unwrap() {
+                Opened::Content(Content::Change(change)) => {
+                    if let Subject::Entity(id) = &change.subject
+                        && &*change.ty.package != myko_entry::CONTROL
+                    {
+                        let tx = change.origin.map(|o| o.transaction.to_string());
+                        changes.push((id.to_string(), tx.unwrap_or_default()));
+                    }
+                }
+                Opened::Content(Content::Finished(finished)) => {
+                    for finish in finished.transactions() {
+                        ends.insert(finish.transaction.to_string(), changes.len());
+                    }
+                }
+                _ => {}
+            }
+            at = number.next();
+        }
+        assert!(changes.len() >= self.stored, "a flushed write is gone");
+        assert!(changes.len() <= self.diary.log.len());
+        self.diary.log.truncate(changes.len());
+        for (written, (id, tx)) in self.diary.log.iter().zip(&changes) {
+            assert!(written.undo || written.key.1 == *id);
+            assert!(written.tx.as_ref().is_none_or(|held| held == tx));
+        }
+        for tx in &self.stored_ends {
+            assert!(
+                ends.contains_key(tx),
+                "the end of {tx} was flushed and is gone"
+            );
+        }
+        self.diary.ended.retain(|tx, (end, _)| {
+            ends.get(tx).is_some_and(|stored| {
+                *end = *stored;
+                true
+            })
+        });
+        self.stored = self.diary.log.len();
+    }
+
+    /// Everything the store answers is what the diary says.
+    fn check(&mut self) {
+        self.flush();
+        let ctx = self.ctx();
+        let history = self.history();
+        let rows = self.diary.rows();
+        for (key, row) in &rows {
+            assert_eq!(live(&ctx, key).as_ref(), Some(row), "{key:?}");
+        }
+        for id in 0..ROWS {
+            let key = (UndoRow::ENTITY_NAME_STATIC, format!("r{id}"));
+            assert_eq!(live(&ctx, &key), rows.get(&key).cloned());
+        }
+        for user in USERS {
+            self.check_list(user, &history);
+        }
+        let known: BTreeSet<String> = self
+            .diary
+            .log
+            .iter()
+            .filter_map(|written| written.tx.clone())
+            .collect();
+        for tx in &known {
+            self.check_transaction(tx, &history);
+        }
+        assert!(!history.transaction_exists("nobody").unwrap());
+        assert!(history.transaction_history("nobody").is_err());
+        let keys: BTreeSet<Key> = self.diary.log.iter().map(|w| w.key.clone()).collect();
+        for key in &keys {
+            self.check_row(key, &history);
+        }
+    }
+
+    fn check_list(&self, user: &str, history: &Arc<dyn HistoryReplayProvider>) {
+        let expected = self.diary.list(user);
+        let id = UserId::from(user);
+        let mut paged = Vec::new();
+        let mut before = None;
+        loop {
+            let page = history.user_transaction_page(&id, before, 2).unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = Some(last.first_id);
+            paged.extend(
+                page.into_iter()
+                    .map(|found| found.transaction_id.to_string()),
+            );
+        }
+        assert_eq!(paged, expected, "the pages of {user}");
+        let newest = history.latest_user_transaction(&id).unwrap();
+        assert_eq!(newest.as_deref(), expected.first().map(String::as_str));
+
+        let expected: Vec<_> = expected
+            .into_iter()
+            .filter(|tx| !self.diary.plain(tx, false))
+            .collect();
+        let cell = history.undo_list_source(&id).unwrap();
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let shown = cell.get();
+            let ids: Option<Vec<String>> = shown.page.as_ref().map(|page| {
+                page.entries
+                    .iter()
+                    .map(|entry| entry.transaction_id.to_string())
+                    .collect()
+            });
+            if ids.as_ref() == Some(&expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the list of {user} is {ids:?} {:?}, not {expected:?}",
+                shown.error
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    fn check_transaction(&self, tx: &str, history: &Arc<dyn HistoryReplayProvider>) {
+        assert!(history.transaction_exists(tx).unwrap());
+        let found = history.transaction_history(tx).unwrap();
+        assert_eq!(found.complete, self.diary.complete(tx), "{tx}");
+        assert_eq!(found.already_undone, self.diary.undone(tx), "{tx}");
+        assert!(!found.predates_undo_boundary);
+        let parts = self.diary.parts(tx);
+        assert_eq!(found.records.len(), parts.len(), "{tx}");
+        for record in &found.records {
+            let made = record.provenance.as_ref().unwrap();
+            let user = self.diary.log[parts[0]].user;
+            assert_eq!(made.actor_user_id.as_ref().map(AsRef::as_ref), user);
+            assert_eq!(made.undo_of_tx.is_some(), self.diary.log[parts[0]].undo);
+        }
+        let blocked = self.diary.blocked(tx, &[]);
+        let ends = self.diary.ends(tx);
+        assert_eq!(found.changes.len(), ends.len());
+        for change in found.changes {
+            let (key, (first, last)) = ends
+                .iter()
+                .find(|((ty, id), _)| **ty == *change.key.item_type && **id == *change.key.item_id)
+                .unwrap();
+            let before = change
+                .before
+                .filter(|event| event.change_type == MEventType::SET)
+                .map(|event| event.item);
+            assert_eq!(before, self.diary.row(key, *first), "{tx} {key:?} before");
+            let after = (change.last.change_type == MEventType::SET).then_some(change.last.item);
+            assert_eq!(after, self.diary.log[*last].after, "{tx} {key:?} last");
+            assert_eq!(change.has_conflict, blocked.contains(key), "{tx} {key:?}");
+        }
+    }
+
+    fn check_row(&self, key: &Key, history: &Arc<dyn HistoryReplayProvider>) {
+        let changes: Vec<usize> = (0..self.diary.log.len())
+            .rev()
+            .filter(|at| self.diary.log[*at].key == *key)
+            .collect();
+        let id = HistoryEntityKey::new(key.0, &*key.1);
+        let window = |offset, limit| QueryWindow { offset, limit };
+        let page = history.entity_history_page(&id, &window(0, 100)).unwrap();
+        assert_eq!(page.total_count, changes.len(), "{key:?}");
+        let part = history.entity_history_page(&id, &window(1, 2)).unwrap();
+        assert_eq!(part.total_count, changes.len());
+        assert_eq!(
+            part.events.iter().map(|event| event.id).collect::<Vec<_>>(),
+            page.events
+                .iter()
+                .skip(1)
+                .take(2)
+                .map(|event| event.id)
+                .collect::<Vec<_>>()
+        );
+        for (event, at) in page.events.iter().zip(&changes) {
+            let written = &self.diary.log[*at];
+            let removed = event.event.change_type == MEventType::DEL;
+            assert_eq!(removed, written.after.is_none(), "{key:?}");
+            // A removal carries the row that it removed.
+            let row = written.after.clone().or_else(|| self.diary.row(key, *at));
+            assert_eq!(Some(&event.event.item), row.as_ref(), "{key:?}");
+            let same = history.entity_event_at(&id, event.id).unwrap().unwrap();
+            assert_eq!(same.item, event.event.item);
+        }
+        if let Some(oldest) = page.events.last() {
+            assert!(
+                history
+                    .entity_event_at(&id, oldest.id - 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    /// The rows as they were at a time are the rows of then, also later.
+    fn past(&mut self) -> (String, BTreeMap<Key, Value>) {
+        self.flush();
+        std::thread::sleep(Duration::from_millis(2));
+        let now = chrono::Utc::now().to_rfc3339();
+        std::thread::sleep(Duration::from_millis(2));
+        (now, self.diary.rows())
+    }
+
+    fn check_past(&self, (at, rows): &(String, BTreeMap<Key, Value>)) {
+        let registry = self
+            .history()
+            .replay_to_store(at, &HandlerRegistry::new())
+            .unwrap();
+        for ty in [UndoRow::ENTITY_NAME_STATIC, PlainRow::ENTITY_NAME_STATIC] {
+            let found: BTreeMap<Key, Value> = (0..ROWS)
+                .filter_map(|id| {
+                    let id = format!("r{id}");
+                    let row = registry.get(ty)?.get_value(&Arc::from(&*id))?;
+                    Some(((ty, id), row.to_value()))
+                })
+                .collect();
+            let wanted: BTreeMap<Key, Value> = rows
+                .iter()
+                .filter(|(key, _)| key.0 == ty)
+                .map(|(key, row)| (key.clone(), row.clone()))
+                .collect();
+            assert_eq!(found, wanted, "the rows at {at}");
+        }
+    }
+
+    fn play(&mut self) {
+        let mut past = None;
+        for _ in 0..20 + self.draws.below(30) {
+            match self.draws.below(44) {
+                0 => self.fault(),
+                1 => self.restart(),
+                2 => self.kill(),
+                3..=4 => self.unattended(),
+                5 => self.check(),
+                6 if past.is_none() => past = Some(self.past()),
+                7..=17 => self.undo(),
+                18..=24 => self.begin(),
+                25..=36 if !self.running.is_empty() => {
+                    let index = usize::try_from(self.draws.next()).unwrap() % self.running.len();
+                    self.edit(index);
+                    self.end(index);
+                }
+                _ if !self.running.is_empty() => {
+                    let index = usize::try_from(self.draws.next()).unwrap() % self.running.len();
+                    self.edit(index);
+                }
+                _ => self.begin(),
+            }
+        }
+        self.check();
+        self.restart();
+        if let Some(past) = past {
+            self.check_past(&past);
+        }
+        self.let_go(true);
+        std::fs::remove_dir_all(&self.folder).unwrap();
+    }
+}
+
+fn value(row: &impl serde::Serialize) -> Value {
+    serde_json::to_value(row).unwrap()
+}
+
+fn live(ctx: &MykoServerContext, (ty, id): &Key) -> Option<Value> {
+    let row = ctx.registry.get(ty)?.get_value(&Arc::from(&**id))?;
+    Some(row.to_value())
+}
+
+#[test]
+fn random_histories_are_what_a_plain_list_says() {
+    let number = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |text| text.parse().expect("a number"))
+    };
+    let count = number("MYKO_NODE_STORE_UNDO_HISTORIES", 60);
+    let first = number("MYKO_NODE_STORE_UNDO_SEED", 1);
+    let (mut undos, mut refused, mut kills) = (0, 0, 0);
+    for seed in first..first + count {
+        let mut life = Life::new(seed);
+        let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| life.play()));
+        if let Err(failure) = played {
+            println!("seed {seed} failed");
+            std::panic::resume_unwind(failure);
+        }
+        undos += life.undos;
+        refused += life.refused;
+        kills += life.kills;
+    }
+    println!("{count} histories: {undos} undone, {refused} refused, {kills} kills");
+    assert!(count < 60 || (undos > 0 && refused > 0 && kills > 0));
+}

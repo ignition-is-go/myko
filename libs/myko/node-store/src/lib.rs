@@ -93,7 +93,9 @@
 
 mod folder;
 mod grouped;
+mod history;
 mod levels;
+pub mod reversal;
 mod rows;
 mod store;
 

@@ -1,9 +1,11 @@
 //! The store: a node on its own thread, and the persister that feeds it.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    cell::Cell,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -13,14 +15,19 @@ use std::{
 };
 
 use myko::{
+    entities::undo::{UndoListChange, UndoPreviewInput},
+    identity::UserId,
     item::{item_origin, item_origin_conflicts},
-    server::{DurableStore, LogLoad, NotLoaded, PersistError, PersistHealth, Persister},
+    server::{
+        DurableStore, EventRecord, HistoryReplayProvider, LogLoad, NotLoaded, PersistError,
+        PersistHealth, Persister,
+    },
     wire::{MEvent, MEventType},
 };
 use myko_entry::{
-    Authority, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, EntryId, FoundPrincipal,
-    Keypair, Member, Millis, NodeId, NodeList, Opened, PrincipalId, PublicKey, Roles, Root,
-    Sequence, Signs, Subject, TypeName, WallTime,
+    Authority, CONTROL, ChainHead, ChainId, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
+    FieldEdits, Finish, FoundPrincipal, Keypair, Member, Millis, NodeId, NodeList, Opened, Payload,
+    PrincipalId, PublicKey, Roles, Root, Seen, Sequence, Signs, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal, JournalError, Shelf};
 use myko_journal_redb::RedbJournal;
@@ -31,6 +38,7 @@ use uuid::Uuid;
 use crate::{
     folder::{Born, DataFolder, StartError},
     grouped::{Grouped, Reopen},
+    history::{self, History, Live, Made, Opening, Provider},
     levels::{self, Readers},
     rows::{Collided, Row},
 };
@@ -137,10 +145,23 @@ fn number(name: &str) -> Result<Option<u64>, ()> {
 type Answer = Result<(), String>;
 
 enum Request {
-    Write(MEvent),
+    Work(Work),
     /// Answered once everything sent before it is durable.
     Barrier(flume::Sender<Answer>),
     Stop(flume::Sender<Answer>),
+}
+
+/// What the server asks to be put on the disk.
+enum Work {
+    Write(Box<Write>),
+    /// A user's transaction is at its end.
+    Finish(Finish),
+}
+
+struct Write {
+    record: EventRecord,
+    /// What the undo list shows of the change. It is never stored.
+    preview: Option<Arc<UndoPreviewInput>>,
 }
 
 /// What the store has put on the disk since it opened, and what waits.
@@ -242,6 +263,7 @@ pub struct NodeStore {
     /// The rows the node showed at open, until a server takes them.
     held: Mutex<Option<Vec<Held>>>,
     left: Mutex<Left>,
+    history: Arc<Provider>,
     life: Mutex<Life>,
     folder: DataFolder,
 }
@@ -283,6 +305,8 @@ enum Life {
 
 struct NodePersister {
     requests: flume::Sender<Request>,
+    /// The name of the history these writes are in.
+    history: String,
     health: Arc<PersistHealth>,
     options: StoreOptions,
     gate: Arc<Gate>,
@@ -436,6 +460,8 @@ struct Report {
     marked: bool,
     held: BTreeMap<&'static str, String>,
     rows: Vec<Found>,
+    history: Arc<History>,
+    live: Arc<Live>,
 }
 
 /// One row as the node shows it.
@@ -565,6 +591,7 @@ impl NodeStore {
         };
         let (opened, open) = flume::bounded(1);
         let worker_health = Arc::clone(&health);
+        let path = folder.path().to_owned();
         let worker = std::thread::Builder::new()
             .name("myko-node-store".to_owned())
             .spawn(move || {
@@ -584,6 +611,7 @@ impl NodeStore {
                     gate,
                     retry_delay,
                     until,
+                    path,
                 ) {
                     Ok((worker, report)) => {
                         if opened.send(Ok(report)).is_ok() {
@@ -626,6 +654,7 @@ impl NodeStore {
         Ok(Self {
             persister: Arc::new(NodePersister {
                 requests,
+                history: report.history.identity(),
                 health,
                 options,
                 gate,
@@ -637,6 +666,7 @@ impl NodeStore {
             host_id,
             held: Mutex::new(Some(held)),
             left: Mutex::default(),
+            history: Arc::new(Provider::new(report.history, report.live)),
             life: Mutex::new(Life::Running(worker)),
             folder,
         })
@@ -880,6 +910,11 @@ impl DurableStore for NodeStore {
     fn close(&self) -> Result<(), String> {
         Self::close(self)
     }
+
+    fn history(&self) -> Option<Arc<dyn HistoryReplayProvider>> {
+        let provider: Arc<dyn HistoryReplayProvider> = self.history.clone();
+        Some(provider)
+    }
 }
 
 /// How many rows the log names for each type and reason.
@@ -1051,28 +1086,67 @@ impl NodePersister {
 
 impl Persister for NodePersister {
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        self.persist_record(EventRecord {
+            event,
+            provenance: None,
+        })
+    }
+
+    fn persist_record(&self, record: EventRecord) -> Result<(), PersistError> {
+        self.persist_record_with_preview(record, None)
+    }
+
+    fn wants_undo_preview(&self) -> bool {
+        true
+    }
+
+    fn supports_provenance(&self) -> bool {
+        true
+    }
+
+    fn history_identity(&self) -> Option<String> {
+        Some(self.history.clone())
+    }
+
+    fn complete_transaction(&self, tx: &str, user: &UserId) -> Result<(), String> {
+        let finish = Finish {
+            transaction: tx.into(),
+            user: Arc::from(user.as_ref()),
+        };
+        self.hand_over(&*self.gate.enter()?, Request::Work(Work::Finish(finish)))
+    }
+
+    fn persist_record_with_preview(
+        &self,
+        record: EventRecord,
+        preview: Option<Arc<UndoPreviewInput>>,
+    ) -> Result<(), PersistError> {
+        let event = &record.event;
         let Some(origin) = item_origin(&event.item_type) else {
             return Err(self.refuse(
-                &event,
+                event,
                 "the type does not say which package defines it, so its entries cannot name it. \
                  Define it with #[myko_item]."
                     .to_owned(),
             ));
         };
         if let Some(why) = self.held.get(origin.package) {
-            return Err(self.refuse(&event, why.clone()));
+            return Err(self.refuse(event, why.clone()));
         }
         if event.item.get("id").and_then(Value::as_str).is_none() {
-            return Err(self.refuse(&event, "the row has no text id".to_owned()));
+            return Err(self.refuse(event, "the row has no text id".to_owned()));
+        }
+        if let Err(why) = history::origin_of(&record) {
+            return Err(self.refuse(event, why));
         }
         let mut state = match self.gate.enter() {
             Ok(state) => state,
-            Err(closed) => return Err(self.refuse(&event, closed)),
+            Err(closed) => return Err(self.refuse(event, closed)),
         };
         loop {
             if let Some(why) = state.closed {
                 drop(state);
-                return Err(self.refuse(&event, why.to_owned()));
+                return Err(self.refuse(event, why.to_owned()));
             }
             match self.options.max_pending {
                 Some(max) if state.pending >= max.get() => {
@@ -1084,7 +1158,7 @@ impl Persister for NodePersister {
                             state.pending
                         );
                         drop(state);
-                        return Err(self.refuse(&event, message));
+                        return Err(self.refuse(event, message));
                     }
                     // Woken at times to see whether the disk hangs.
                     let wake = self.options.stall_limit.unwrap_or(STALL_LIMIT_DEFAULT);
@@ -1099,7 +1173,8 @@ impl Persister for NodePersister {
         }
         let entity_type = Arc::clone(&event.item_type);
         self.health.record_enqueue();
-        if let Err(message) = self.hand_over(&state, Request::Write(event)) {
+        let work = Work::Write(Box::new(Write { record, preview }));
+        if let Err(message) = self.hand_over(&state, Request::Work(work)) {
             drop(state);
             self.health.record_error(message.clone());
             return Err(PersistError {
@@ -1165,14 +1240,20 @@ enum Step {
     Marked,
 }
 
-struct SystemClock;
+/// The system's clock. It keeps the time it gave last, which is the time in
+/// the entry the node wrote last.
+struct SystemClock {
+    gave: Rc<Cell<u64>>,
+}
 
 impl Clock for SystemClock {
     fn now(&self) -> WallTime {
         let millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis());
-        WallTime(u64::try_from(millis).unwrap_or(u64::MAX))
+        let millis = u64::try_from(millis).unwrap_or(u64::MAX);
+        self.gave.set(millis);
+        WallTime(millis)
     }
 }
 
@@ -1209,7 +1290,20 @@ struct Worker<J> {
     retry_at: Option<Instant>,
     /// Writes accepted while the disk fails, oldest first. They are built
     /// into entries once the journal can be read again.
-    held: VecDeque<MEvent>,
+    held: VecDeque<Work>,
+    /// Transactions at their end that no entry says yet. One entry says it of
+    /// all of them, before the commit.
+    finishing: Vec<Finish>,
+    /// The transactions of the entries that wait.
+    transactions: HashSet<Arc<str>>,
+    /// What the entries that wait mean for the undo lists.
+    made: Vec<Made>,
+    /// The time in the entry the node wrote last.
+    clock: Rc<Cell<u64>>,
+    /// The host id, which every event names as its source.
+    source: Arc<str>,
+    history: Arc<History>,
+    live: Arc<Live>,
     /// Writes taken in since the last commit that reached the disk.
     uncommitted: u64,
     /// Writes taken in, refused or not, since the last commit that reached
@@ -1268,7 +1362,7 @@ impl From<String> for Fault {
     }
 }
 
-impl<J: Journal> Worker<J> {
+impl<J: Journal + Send + 'static> Worker<J> {
     #[allow(clippy::too_many_arguments, reason = "called once, by the start")]
     fn open(
         journal: Grouped<J>,
@@ -1281,50 +1375,18 @@ impl<J: Journal> Worker<J> {
         gate: Arc<Gate>,
         retry_delay: Duration,
         until: Step,
+        folder: PathBuf,
     ) -> Result<(Self, Report), StartError> {
+        let clock = Rc::new(Cell::new(0));
+        let reads = build.clone();
         let env = Env {
-            clock: Box::new(SystemClock),
+            clock: Box::new(SystemClock {
+                gave: Rc::clone(&clock),
+            }),
             entropy: Box::new(SeededEntropy { seed, drawn: 0 }),
         };
         let mut node = Node::open(Identity::first(key), journal, build, env)?;
-        let (owner, marked) = match born {
-            Born::Founded {
-                chain,
-                owner,
-                marked,
-            } => {
-                if chain != ChainId::of(&node.key(), &Root::Principal(owner)) {
-                    return Err(StartError::Chain(format!(
-                        "chain {chain} is not the chain the node's key opens for {owner}"
-                    )));
-                }
-                (owner, marked)
-            }
-            Born::Unborn => {
-                if until == Step::KeyFile {
-                    return Err(StartError::Founding(
-                        "stopped before the first entry".to_owned(),
-                    ));
-                }
-                let (owner, _) = node
-                    .found_principal(FoundPrincipal {
-                        nodes: NodeList::new(vec![Member {
-                            node: node.id(),
-                            key: node.key(),
-                            roles: Roles {
-                                signs: Signs::Votes,
-                                hosts_proof_page: false,
-                            },
-                        }])
-                        .map_err(|error| StartError::Founding(error.to_string()))?,
-                        recovery: Vec::new(),
-                        undo_window: Millis(0),
-                    })
-                    .map_err(|error| StartError::Founding(error.to_string()))?;
-                node.journal().flush()?;
-                (owner, false)
-            }
-        };
+        let (owner, marked) = owner(&mut node, born, until)?;
         let chain = ChainId::of(&node.key(), &Root::Principal(owner));
         let (id, key) = (node.id(), node.key());
         let root = Root::Principal(owner);
@@ -1333,6 +1395,20 @@ impl<J: Journal> Worker<J> {
         node.journal().spill_at(None);
         let newest = walk(node.journal(), &chain)?;
         let rows = rows(&node, root, &held);
+        let source: Arc<str> = host_id_of(&id).to_string().into();
+        let opening = Opening {
+            folder,
+            chain,
+            root,
+            build: reads,
+            packages: packages.clone(),
+            host: Arc::clone(&source),
+        };
+        let history = opening
+            .open(node.journal(), newest)
+            .map_err(StartError::History)?;
+        let live = Live::start(Arc::clone(&history))
+            .map_err(|error| StartError::Thread(error.to_string()))?;
         let stored = Stored {
             head: newest,
             entries: 0,
@@ -1353,6 +1429,13 @@ impl<J: Journal> Worker<J> {
                 retry_delay,
                 retry_at: None,
                 held: VecDeque::new(),
+                finishing: Vec::new(),
+                transactions: HashSet::new(),
+                made: Vec::new(),
+                clock,
+                source,
+                history: Arc::clone(&history),
+                live: Arc::clone(&live),
                 uncommitted: 0,
                 taken: 0,
                 gathering: Instant::now(),
@@ -1372,6 +1455,8 @@ impl<J: Journal> Worker<J> {
                 marked,
                 held,
                 rows,
+                history,
+                live,
             },
         ))
     }
@@ -1393,17 +1478,29 @@ impl<J: Journal> Worker<J> {
         Ok(name)
     }
 
-    /// Writes the entry for one event, when the event changes anything.
-    fn write(&mut self, event: &MEvent) -> Result<(), Fault> {
+    /// Writes the entry for one event. An event that changes nothing makes
+    /// one only when a command made it: somebody then took the row as it is,
+    /// and an undo of an earlier change must not pass over that.
+    fn write(&mut self, write: &Write) -> Result<(), Fault> {
+        let event = &write.record.event;
         let ty = self.name(&event.item_type)?;
-        let id: Arc<str> = event
-            .item
-            .get("id")
+        let value = event.item.get("id");
+        let id: Arc<str> = value
             .and_then(Value::as_str)
             .ok_or_else(|| format!("a row of {ty} has no text id"))?
             .into();
+        let origin = history::origin_of(&write.record)?;
         let root = self.root_of(&ty, &id);
         let subject = Subject::Entity(Arc::clone(&id));
+        if let Some(origin) = &origin
+            && self
+                .finishing
+                .iter()
+                .any(|finish| finish.transaction == origin.transaction)
+        {
+            // A statement covers what is before it, and this comes after.
+            self.finish()?;
+        }
         let held = Row::of(self.node.fields(root, &ty, &subject), ty.major);
         let edit = match event.change_type {
             MEventType::SET => {
@@ -1416,8 +1513,11 @@ impl<J: Journal> Worker<J> {
             }
             MEventType::DEL => held.remove(),
         };
-        let Some(edit) = edit else {
-            return Ok(());
+        let edit = match edit {
+            Some(edit) => edit,
+            None if write.record.provenance.is_none() => return Ok(()),
+            None if event.change_type == MEventType::DEL => Edit::Remove(Seen::default()),
+            None => same_id(&id)?,
         };
         let settled = held.settled_by(&edit);
         let bytes = match &edit {
@@ -1428,26 +1528,16 @@ impl<J: Journal> Worker<J> {
                 .sum(),
             Edit::Remove(_) => 0,
         };
-        let waiting = self.node.journal().waiting();
-        let written = self.node.write_seen(
-            root,
-            Draft {
-                ty: ty.clone(),
-                subject,
-                edit,
-                authority: Authority::Relaxed,
-            },
-        );
-        // The node reads its journal once more after it hands the entry over,
-        // so a write that failed there has its entry all the same. The state
-        // holds it too, so the write changes nothing when it is built again.
-        if self.node.journal().waiting() > waiting {
-            self.head = self.node.journal().newest();
-            self.entries = self.entries.saturating_add(1);
+        let draft = Draft {
+            ty: ty.clone(),
+            subject,
+            edit,
+            authority: Authority::Relaxed,
+        };
+        let (made, written) = self.append(|node| node.write_seen_from(root, draft, origin.clone()));
+        if let Some(by) = made {
             self.bytes = self.bytes.saturating_add(bytes);
-            if let Some(by) = self.head
-                && !settled.is_empty()
-            {
+            if !settled.is_empty() {
                 self.settled.push(Settled {
                     ty: ty.clone(),
                     id: Arc::clone(&id),
@@ -1455,6 +1545,10 @@ impl<J: Journal> Worker<J> {
                     by,
                 });
             }
+            if let Some(origin) = origin {
+                self.transactions.insert(origin.transaction);
+            }
+            self.made.push(self.listed(write, by.number.get()));
         }
         written.map(drop).map_err(|error| match error {
             WriteError::Journal(error) => Fault::Journal(error.to_string()),
@@ -1462,12 +1556,80 @@ impl<J: Journal> Worker<J> {
         })
     }
 
-    /// Takes in one accepted write: builds its entry, or holds it while the
+    /// The change in entry `number` as the undo lists take it, with the time
+    /// and the source the entry gives it at a later start.
+    fn listed(&self, write: &Write, number: u64) -> Made {
+        let mut record = write.record.clone();
+        record.event.created_at = history::written_at(self.clock.get());
+        record.event.source_id = Some(Arc::clone(&self.source));
+        let number = i64::try_from(number).unwrap_or(i64::MAX);
+        let mut change = UndoListChange::from_record(number, &record);
+        change.preview.clone_from(&write.preview);
+        Made::Change(Box::new(change))
+    }
+
+    /// Has the node write one entry, and gives its place.
+    ///
+    /// The node reads its journal once more after it hands the entry over, so
+    /// a write that failed there has its entry all the same. The state holds
+    /// it too, so a plain write changes nothing when it is built again.
+    fn append(
+        &mut self,
+        write: impl FnOnce(&mut Node<Grouped<J>, Keypair>) -> Result<Entry, WriteError>,
+    ) -> (Option<ChainHead>, Result<Entry, WriteError>) {
+        let waiting = self.node.journal().waiting();
+        let written = write(&mut self.node);
+        if self.node.journal().waiting() == waiting {
+            return (None, written);
+        }
+        self.head = self.node.journal().newest();
+        self.entries = self.entries.saturating_add(1);
+        (self.head, written)
+    }
+
+    /// Writes the entry that says which transactions are at their end.
+    fn finish(&mut self) -> Result<(), Fault> {
+        if self.finishing.is_empty() {
+            return Ok(());
+        }
+        let root = Root::Principal(self.owner);
+        let finishing = self.finishing.clone();
+        let (made, written) = self.append(|node| node.finish(root, finishing));
+        if made.is_some() {
+            self.made
+                .push(Made::Finished(std::mem::take(&mut self.finishing)));
+        }
+        written.map(drop).map_err(|error| match error {
+            WriteError::Journal(error) => Fault::Journal(error.to_string()),
+            error => {
+                // It would be refused again, and nothing may wait behind it.
+                self.finishing.clear();
+                Fault::Refused(format!("the end of transactions: {error}"))
+            }
+        })
+    }
+
+    /// Notes that a transaction is at its end. One with no entry has nothing
+    /// that could be undone, so nothing is said of it.
+    fn end(&mut self, finish: Finish) {
+        let known = self.transactions.contains(&finish.transaction)
+            || self
+                .history
+                .has_transaction(&finish.transaction)
+                .unwrap_or(true);
+        if known {
+            self.finishing
+                .retain(|held| held.transaction != finish.transaction);
+            self.finishing.push(finish);
+        }
+    }
+
+    /// Takes in what was accepted: builds its entry, or holds it while the
     /// journal fails.
-    fn take(&mut self, event: MEvent) {
+    fn take(&mut self, work: Work) {
         if self.retry_at.is_some() {
-            self.held.push_back(event);
-        } else if let Err(error) = self.build(event) {
+            self.held.push_back(work);
+        } else if let Err(error) = self.build(work) {
             self.stall(error);
         } else if self.is_full() {
             // A failure is recorded, and the entries keep waiting.
@@ -1478,6 +1640,7 @@ impl<J: Journal> Worker<J> {
     /// Whether what waits is enough for a commit of its own.
     fn is_full(&self) -> bool {
         self.node.journal().waiting() >= GROUP
+            || self.finishing.len() >= GROUP
             || self.bytes >= GROUP_BYTES
             || usize::try_from(self.taken).is_ok_and(|taken| taken >= GROUP)
             || self.gathering.elapsed() >= GROUP_TIME
@@ -1489,28 +1652,39 @@ impl<J: Journal> Worker<J> {
     /// # Errors
     ///
     /// Returns the journal's error. The write is then the first one held.
-    fn build(&mut self, event: MEvent) -> Answer {
+    fn build(&mut self, work: Work) -> Answer {
         let started = Instant::now();
         if self.taken == 0 {
             self.gathering = started;
         }
-        let outcome = self.write(&event);
+        let outcome = match &work {
+            Work::Write(write) => self.write(write),
+            Work::Finish(finish) => {
+                self.end(finish.clone());
+                return Ok(());
+            }
+        };
         self.writing = self.writing.saturating_add(started.elapsed());
         match outcome {
             Ok(()) => self.uncommitted = self.uncommitted.saturating_add(1),
             Err(Fault::Refused(error)) => {
-                tracing::error!(%error, "the node store refused a write");
                 self.health.record_error(error.clone());
-                let (first, count) = self.refused.take().unwrap_or((error, 0));
-                self.refused = Some((first, count.saturating_add(1)));
+                self.refuse(error);
             }
             Err(Fault::Journal(error)) => {
-                self.held.push_front(event);
+                self.held.push_front(work);
                 return Err(error);
             }
         }
         self.taken = self.taken.saturating_add(1);
         Ok(())
+    }
+
+    /// Counts what cannot be an entry, for the next flush to report.
+    fn refuse(&mut self, error: String) {
+        tracing::error!(%error, "the node store refused a write");
+        let (first, count) = self.refused.take().unwrap_or((error, 0));
+        self.refused = Some((first, count.saturating_add(1)));
     }
 
     /// Records that the journal failed, and sets the time of the next try.
@@ -1552,8 +1726,8 @@ impl<J: Journal> Worker<J> {
                 .reopen(self.stored.head.map(|head| head.entry).as_ref())
                 .map_err(|error| error.to_string())?;
             self.commit()?;
-            while let Some(event) = self.held.pop_front() {
-                self.build(event)?;
+            while let Some(work) = self.held.pop_front() {
+                self.build(work)?;
                 if self.is_full() {
                     self.commit()?;
                 }
@@ -1564,12 +1738,24 @@ impl<J: Journal> Worker<J> {
 
     /// Makes every entry that waits durable in one flush.
     fn commit(&mut self) -> Answer {
-        let started = Instant::now();
-        let flushed = self.node.journal().flush();
-        self.committing = self.committing.saturating_add(started.elapsed());
-        if flushed.map_err(|error| error.to_string())? > 0 {
-            self.commits = self.commits.saturating_add(1);
+        match self.finish() {
+            Ok(()) => {}
+            Err(Fault::Refused(error)) => self.refuse(error),
+            Err(Fault::Journal(error)) => return Err(error),
         }
+        let started = Instant::now();
+        let flushed = self.node.journal().flush_records();
+        self.committing = self.committing.saturating_add(started.elapsed());
+        let records = flushed.map_err(|error| error.to_string())?;
+        if !records.is_empty() {
+            self.commits = self.commits.saturating_add(1);
+            // Before any flush is answered, so whoever flushed reads its own
+            // writes in the history.
+            let head = self.head.map_or(0, |head| head.number.get());
+            self.history.stored(&records, head);
+            self.live.stored(head, std::mem::take(&mut self.made));
+        }
+        self.transactions.clear();
         // Nothing waits now, so everything counted is on the disk.
         self.bytes = 0;
         self.stored = Stored {
@@ -1620,6 +1806,12 @@ impl<J: Journal> Worker<J> {
     }
 
     fn run(mut self, waiting: &flume::Receiver<Request>) {
+        self.serve(waiting);
+        // Nobody reads the history of a closed store, and its files are free.
+        self.history.close();
+    }
+
+    fn serve(&mut self, waiting: &flume::Receiver<Request>) {
         while let Ok(first) = self.next(waiting) {
             let mut barriers = Vec::new();
             let mut stop = None;
@@ -1628,7 +1820,7 @@ impl<J: Journal> Worker<J> {
             let group = waiting.len();
             for request in first.into_iter().chain(waiting.try_iter().take(group)) {
                 match request {
-                    Request::Write(event) => self.take(event),
+                    Request::Work(work) => self.take(work),
                     Request::Barrier(reply) => barriers.push(reply),
                     Request::Stop(reply) => {
                         stop = Some(reply);
@@ -1670,6 +1862,73 @@ impl<J: Journal> Worker<J> {
             tracing::error!(%error, "the node store stopped with writes that are not on the disk");
         }
     }
+}
+
+/// The owner of every row, founded now when the journal is new, and whether
+/// the folder is marked as one with an owner.
+fn owner<J: Journal>(
+    node: &mut Node<Grouped<J>, Keypair>,
+    born: Born,
+    until: Step,
+) -> Result<(PrincipalId, bool), StartError> {
+    match born {
+        Born::Founded {
+            chain,
+            owner,
+            marked,
+        } => {
+            if chain != ChainId::of(&node.key(), &Root::Principal(owner)) {
+                return Err(StartError::Chain(format!(
+                    "chain {chain} is not the chain the node's key opens for {owner}"
+                )));
+            }
+            Ok((owner, marked))
+        }
+        Born::Unborn => {
+            if until == Step::KeyFile {
+                return Err(StartError::Founding(
+                    "stopped before the first entry".to_owned(),
+                ));
+            }
+            let owner = found(node)?;
+            node.journal().flush()?;
+            Ok((owner, false))
+        }
+    }
+}
+
+/// Writes the node's first entry, which founds the owner of every row.
+fn found<J: Journal>(node: &mut Node<Grouped<J>, Keypair>) -> Result<PrincipalId, StartError> {
+    let failed = |error: &dyn std::fmt::Display| StartError::Founding(error.to_string());
+    let nodes = NodeList::new(vec![Member {
+        node: node.id(),
+        key: node.key(),
+        roles: Roles {
+            signs: Signs::Votes,
+            hosts_proof_page: false,
+        },
+    }])
+    .map_err(|error| failed(&error))?;
+    node.found_principal(FoundPrincipal {
+        nodes,
+        recovery: Vec::new(),
+        undo_window: Millis(0),
+    })
+    .map(|(owner, _)| owner)
+    .map_err(|error| failed(&error))
+}
+
+/// An edit that sets the id of a row to the id it has. Its entry says that a
+/// command wrote the row and changed nothing.
+fn same_id(id: &str) -> Result<Edit, String> {
+    let value = serde_json::to_vec(id).map_err(|error| error.to_string())?;
+    FieldEdits::new(vec![FieldEdit {
+        field: "id".into(),
+        value: Some(Payload::new(value)),
+        seen: Seen::default(),
+    }])
+    .map(Edit::Fields)
+    .ok_or_else(|| "one field is a field edit".to_owned())
 }
 
 /// Every row `node` holds a change of under `root`, as it shows them. `held`

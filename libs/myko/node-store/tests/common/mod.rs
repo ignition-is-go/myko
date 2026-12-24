@@ -552,6 +552,7 @@ pub mod held {
         path: &std::path::Path,
         options: StoreOptions,
     ) -> Arc<NodeStore> {
+        control.lock().latched = false;
         let journal = HeldJournal {
             control: Arc::clone(control),
         };

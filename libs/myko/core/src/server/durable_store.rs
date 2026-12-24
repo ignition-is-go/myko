@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use super::{LogLoad, Persister};
+use super::{HistoryReplayProvider, LogLoad, Persister};
 
 /// Durable storage one server owns: where its writes go, the rows it held
 /// when it last stopped, and the id it keeps across starts.
@@ -36,5 +36,12 @@ pub trait DurableStore: Send + Sync + 'static {
     /// Returns how many accepted writes are not durable, and why.
     fn close(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    /// The history of what the persister wrote, for undo, history and
+    /// replay. The server uses it unless it was given another. `None`, the
+    /// default, for a store that keeps none.
+    fn history(&self) -> Option<Arc<dyn HistoryReplayProvider>> {
+        None
     }
 }

@@ -1,6 +1,9 @@
 //! Group commit: a journal that holds commits in memory until it is flushed.
 
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, MemoryJournal, Record};
@@ -13,7 +16,8 @@ use myko_journal::{Journal, JournalError, MemoryJournal, Record};
 /// flush returns, and a crash before it loses the whole group and no part.
 pub struct Grouped<J> {
     /// `None` while a journal that failed is closed and did not open again.
-    inner: RefCell<Option<J>>,
+    /// It is shared with the readers of [`Grouped::stored`].
+    inner: Arc<Mutex<Option<J>>>,
     waiting: RefCell<Waiting>,
     /// How many records may wait before a commit flushes them by itself.
     spill: Cell<Option<usize>>,
@@ -22,6 +26,35 @@ pub struct Grouped<J> {
 
 /// Opens the journal again after it failed. The failed one is dropped first.
 pub type Reopen<J> = Box<dyn FnMut() -> Result<J, JournalError> + Send>;
+
+/// What is on the disk of a [`Grouped`] journal, for a reader on any thread.
+/// It never sees a record that waits.
+pub struct Stored<J>(Arc<Mutex<Option<J>>>);
+
+impl<J: Journal> Stored<J> {
+    /// The record with this number in `chain`. `None` when there is none, or
+    /// more than one.
+    pub fn at(&self, chain: &ChainId, number: Sequence) -> Result<Option<Record>, JournalError> {
+        let mut records = lock(&self.0)
+            .as_ref()
+            .ok_or_else(closed)?
+            .at(chain, number)?;
+        Ok(records.pop().filter(|_| records.is_empty()))
+    }
+
+    pub fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        lock(&self.0).as_ref().ok_or_else(closed)?.chains()
+    }
+
+    /// Lets go of the journal, so its file is free.
+    pub fn close(&self) {
+        drop(lock(&self.0).take());
+    }
+}
+
+fn lock<J>(inner: &Mutex<Option<J>>) -> MutexGuard<'_, Option<J>> {
+    inner.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn closed() -> JournalError {
     JournalError("it is closed after a failure and has not opened again".to_owned())
@@ -38,7 +71,7 @@ struct Waiting {
 impl<J: Journal> Grouped<J> {
     pub fn new(inner: J) -> Self {
         Self {
-            inner: RefCell::new(Some(inner)),
+            inner: Arc::new(Mutex::new(Some(inner))),
             waiting: RefCell::default(),
             spill: Cell::new(None),
             reopen: None,
@@ -67,7 +100,7 @@ impl<J: Journal> Grouped<J> {
             return Ok(());
         };
         // Dropped first, because the open journal holds its own lock.
-        drop(self.inner.borrow_mut().take());
+        drop(lock(&self.inner).take());
         let journal = (reopen.borrow_mut())()?;
         if let Some(newest) = newest
             && journal.entry(newest)?.is_none()
@@ -76,7 +109,7 @@ impl<J: Journal> Grouped<J> {
                 "the journal opened again without the entry {newest}, which it held"
             )));
         }
-        *self.inner.borrow_mut() = Some(journal);
+        *lock(&self.inner) = Some(journal);
         Ok(())
     }
 
@@ -98,8 +131,7 @@ impl<J: Journal> Grouped<J> {
     }
 
     fn read<T>(&self, call: impl FnOnce(&J) -> Result<T, JournalError>) -> Result<T, JournalError> {
-        self.inner
-            .borrow()
+        lock(&self.inner)
             .as_ref()
             .map_or_else(|| Err(closed()), call)
     }
@@ -112,24 +144,31 @@ impl<J: Journal> Grouped<J> {
     /// Returns the journal's error. The records keep waiting, so a later
     /// flush tries them again.
     pub fn flush(&self) -> Result<usize, JournalError> {
+        self.flush_records().map(|records| records.len())
+    }
+
+    /// As [`Self::flush`], and returns the records.
+    pub(crate) fn flush_records(&self) -> Result<Vec<Record>, JournalError> {
         let batch = self.waiting.borrow().batch.clone();
         if batch.is_empty() {
-            return Ok(0);
+            return Ok(batch);
         }
-        let count = batch.len();
-        self.inner
-            .borrow_mut()
+        lock(&self.inner)
             .as_mut()
             .ok_or_else(closed)?
             .commit(batch)?;
-        *self.waiting.borrow_mut() = Waiting::default();
-        Ok(count)
+        Ok(std::mem::take(&mut *self.waiting.borrow_mut()).batch)
+    }
+
+    /// What is on the disk, for a reader on any thread.
+    pub(crate) fn stored(&self) -> Stored<J> {
+        Stored(Arc::clone(&self.inner))
     }
 }
 
 impl<J: Journal> Journal for Grouped<J> {
     fn start(&mut self) -> Result<Starts, JournalError> {
-        self.inner.get_mut().as_mut().ok_or_else(closed)?.start()
+        lock(&self.inner).as_mut().ok_or_else(closed)?.start()
     }
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
