@@ -368,7 +368,7 @@ fn a_value_above_the_level_waits_for_it() -> Outcome {
 
     let other = w.mesh.start("other")?;
     w.join(other)?;
-    take(&mut w, other, &[&alone])?;
+    take(&mut w, other, &[&ahead, &alone])?;
     assert_eq!(title(&w, other, "m")?, Shown::Unknown);
     let raised = w.mesh.raise(a, project, &[(&notes(), 2)])?;
     take(&mut w, other, &[&old, &raised])?;

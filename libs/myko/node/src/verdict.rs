@@ -51,12 +51,12 @@ pub enum Awaiting {
     Reader(String),
     /// The statement the entry names, held with its content and accepted.
     Statement(EntryId),
-    /// A grant, under the entry's root, that lets this principal make the
-    /// change. The entry is made for a principal that does not own the root.
+    /// A grant, under the root, that covers a change this node was asked to
+    /// write for this principal. An entry names its grant, so this is never
+    /// said of one.
     Grant(PrincipalId),
-    /// A statement the entry's signer may not make for itself. A node-key
-    /// statement waits for the owner's list, or an accepted statement under
-    /// the root, to name its node.
+    /// Something accepted that names the entry's signer, whose first key
+    /// gives this node id: the owner's list, or a statement under the root.
     Naming(NodeId),
 }
 
@@ -90,7 +90,12 @@ pub struct Fork {
     pub number: Sequence,
 }
 
-/// Why an entry is not kept at all.
+/// Why an entry is refused.
+///
+/// A node keeps no entry that it cannot place: one that is malformed or
+/// unsound, one of an unknown chain, one with a broken link. An entry whose
+/// content is refused keeps its place in its chain, as its header would, and
+/// shows nothing.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("malformed: {0}")]
@@ -138,7 +143,10 @@ pub enum Refusal {
     OutsideSessionRights,
     #[error("the entry claims a session it was not signed by")]
     NotTheSessionKey,
-    /// The node named to act for a principal has not accepted.
+    #[error("the entry is made for a principal that does not own the root, and names no grant")]
+    NamesNoGrant,
+    /// The one refusal that an arrival can lift. The entry is kept and waits
+    /// for the borrower's half.
     #[error("the borrower has not accepted the lending")]
     NoAcceptance,
     /// A void signed after the undo window closed, as a receipt signer on the
@@ -161,9 +169,11 @@ pub enum Refusal {
 pub enum Verdict {
     /// Every check passed. The entry is held as accepted.
     Accepted,
-    /// The header continues its chain. This node does not hold the content.
+    /// The header continues its chain. This node does not hold the content,
+    /// so it says nothing of what the entry may do.
     Withheld,
-    /// Already held, with nothing new in this delivery.
+    /// Already held, with nothing new in this delivery. An entry that was
+    /// answered as refused is answered again with how it stands.
     Duplicate,
     /// Quarantined until its evidence arrives. Never displayed.
     Pending(Awaiting),

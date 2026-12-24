@@ -211,8 +211,11 @@ fn only_the_voters_decide_a_level_whoever_carries_it() -> Outcome {
     let acts = state(&mut w, a, acts)?;
     take(&mut w, carrier, &[&acts])?;
     take(&mut w, b, &[&acts])?;
+    let other = outsider(&mut w, "other", Build::opaque())?;
+    take(&mut w, other, &[&acts])?;
     for signers in [vec![], vec![a], vec![carrier], vec![a, carrier]] {
         let alone = decision(&w, carrier, &acts, 7, &signers, ListVersion::FIRST)?;
+        w.mesh.deliver(other, &alone)?;
         assert!(matches!(
             w.mesh.deliver(b, &alone)?,
             Verdict::Refused(Refusal::NoMajority(_))
@@ -222,8 +225,6 @@ fn only_the_voters_decide_a_level_whoever_carries_it() -> Outcome {
     // leaves the list by such a change of it.
     let second = ListVersion::FIRST.next().ok_or("a second list")?;
     let later = decision(&w, carrier, &acts, 7, &[a, c], second)?;
-    let other = outsider(&mut w, "other", Build::opaque())?;
-    take(&mut w, other, &[&acts])?;
     assert_eq!(
         w.mesh.deliver(other, &later)?,
         Verdict::Unjudged(Missing::ListChange)
@@ -232,6 +233,8 @@ fn only_the_voters_decide_a_level_whoever_carries_it() -> Outcome {
         assert_eq!(level(&w, who)?, LevelReading::At(1));
     }
 
+    // The chain goes on past every decision that was refused.
+    w.mesh.deliver(b, &later)?;
     let raised = decision(&w, carrier, &acts, 2, &[a, c], ListVersion::FIRST)?;
     take(&mut w, b, &[&raised])?;
     assert_eq!(level(&w, b)?, LevelReading::At(2));

@@ -5,25 +5,35 @@
 //! arrived in plays no part. The node lists it reads are the foundings in
 //! that set.
 //!
-//! The function has two steps, and neither reads its own answer.
+//! The function has three steps, and none reads its own answer.
 //!
-//! Admission. An entry is admitted when its rule set is current, the entry
-//! before it in its chain is admitted, and its content is what its signer may
-//! write: a founding, a designated node's change, a change that rests on an
-//! admitted statement, a statement its signer may make, a receipt of a
-//! receipt signer. Admission only ever asks whether other entries are
-//! admitted, so the admitted set is the smallest one that satisfies the rule
-//! and more entries never shrink it. An entry that is not admitted is
-//! quarantined, and it is evidence of nothing.
+//! Shape, from headers alone. An entry is linked when its rule set is
+//! current and the entry before it in its chain is linked and has the number
+//! before. A chain forks at the lowest number that holds two linked entries.
+//! What an entry says plays no part, so a node that holds an entry whole and
+//! a node that holds its header give one answer about the shape of every
+//! chain.
 //!
-//! Force. A chain forks at the lowest number that holds two admitted entries.
-//! An admitted entry below that number is judged as if there were no fork. An
-//! entry at or past it stands only while receipts from a majority of the
-//! owner's voters cover it, and only a receipt below the fork of its own
-//! signer's chain counts there. A statement, a removal or a receipt is in
-//! force when it is admitted and stands that way. A change stands when what
-//! it rests on is in force, no removal in force cuts it, and its time is
-//! inside the statement's span.
+//! Permission, from content. A linked entry is in its chain when something
+//! permitted names its signer: the owner's node list, a statement under the
+//! root, or for a founding or a lender's statement the entry itself. An
+//! entry in its chain is permitted when its signer may say what it says.
+//! Permission only ever asks whether other entries are permitted, so the
+//! permitted set is the smallest one that satisfies the rule and more
+//! entries never shrink it. An entry that is refused is evidence of nothing,
+//! and the chain goes on past it.
+//!
+//! Force. An entry below the fork of its chain is judged as if there were no
+//! fork. An entry at or past it stands only while receipts from a majority
+//! of the owner's voters cover it, and only a receipt below the fork of its
+//! own signer's chain counts there. A statement, a removal or a receipt is
+//! in force when it is permitted and stands that way. A change stands when
+//! the statement it names is in force, no removal in force cuts it, and its
+//! time is inside the statement's span.
+//!
+//! A node that holds an entry as a header knows less, and says so. What
+//! rests on a statement is provisional while the node holds such a header
+//! from a voter who could have withdrawn it.
 //!
 //! The rules are written once, over [`View`]. [`reference`] answers a view by
 //! reading the whole set each time. [`engine`] answers the same view from
@@ -35,9 +45,9 @@ pub mod reference;
 
 use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntryId, FoundPrincipal, Holder, ListVersion, Malformed, NodeId, NodeList, Opened, Place,
-    PrincipalId, PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span, Statement, WallTime,
-    is_majority,
+    EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList, Opened,
+    Place, PrincipalId, PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span, Statement,
+    WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -46,25 +56,43 @@ use crate::verdict::{Awaiting, Fork, Lapse, Missing, Refusal, Verdict};
 /// How one kept entry stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
+    /// The entry links to the start of its chain, and something permitted
+    /// names its signer. A node that holds the entry as a header alone can
+    /// answer no here only for want of the content of another entry.
+    pub in_chain: bool,
     pub verdict: Verdict,
     /// The entry is accepted, and this node's clock or an entry it does not
-    /// hold yet can still take that back. It is shown as not yet final.
+    /// hold whole can still take that back. It is shown as not yet final.
     pub provisional: bool,
 }
 
 impl Standing {
-    /// The shelf a kept entry with this standing lies on. A kept entry is
-    /// never dropped, so one that is refused now lies in quarantine.
+    /// The shelf a kept entry with this standing lies on. An entry that is
+    /// refused is held as its header would be when it is in its chain, since
+    /// the chain goes on past it.
     #[must_use]
     pub const fn shelf(&self) -> Shelf {
         match self.verdict {
             Verdict::Accepted | Verdict::Withheld => Shelf::Accepted,
             Verdict::Held | Verdict::Forked(_) | Verdict::NotInForce(_) => Shelf::Held,
+            // The borrower may still accept.
+            Verdict::Refused(Refusal::NoAcceptance) => Shelf::Quarantined,
+            Verdict::Refused(_) if self.in_chain => Shelf::Held,
             Verdict::Pending(_)
             | Verdict::Unjudged(_)
             | Verdict::Refused(_)
             | Verdict::Duplicate => Shelf::Quarantined,
         }
+    }
+
+    /// Whether the signer of an entry held whole may say what it says,
+    /// standing or not. The shelf does not tell: a refused entry is held.
+    #[must_use]
+    pub const fn is_permitted(&self) -> bool {
+        matches!(
+            self.verdict,
+            Verdict::Accepted | Verdict::Held | Verdict::Forked(_) | Verdict::NotInForce(_)
+        )
     }
 }
 
@@ -127,6 +155,12 @@ impl Kept {
         !matches!(self.body, Body::Withheld)
     }
 
+    /// Whether this node cannot tell what the entry says, so it may be a
+    /// removal or a receipt.
+    pub(crate) const fn is_hidden(&self) -> bool {
+        matches!(self.body, Body::Withheld | Body::Unread(_))
+    }
+
     pub(crate) fn statement(&self) -> Option<&Statement> {
         match &self.body {
             Body::Read(Content::Statement(statement)) => Some(statement),
@@ -150,41 +184,45 @@ impl Kept {
     }
 }
 
-/// What the rules ask about the kept set. Every answer is about admitted
-/// entries, except [`View::kept`]. Every list is in entry id order.
+/// What the rules ask about the kept set. The first four are answered from
+/// headers alone. The rest are about permitted entries.
 pub trait View {
     fn kept(&self, id: &EntryId) -> Option<&Kept>;
 
-    fn is_admitted(&self, id: &EntryId) -> bool;
+    fn is_linked(&self, id: &EntryId) -> bool;
 
-    /// The admitted founding of `root`.
+    /// The lowest number of `chain` that holds two linked entries.
+    fn fork_point(&self, chain: &ChainId) -> Option<Sequence>;
+
+    /// Whether another linked entry has the chain and the number of `kept`.
+    fn has_twin(&self, kept: &Kept) -> bool;
+
+    fn is_permitted(&self, id: &EntryId) -> bool;
+
+    /// The permitted founding of `root`.
     fn founding(&self, root: &Root) -> Option<&Kept>;
 
-    /// The grants under `root` that a principal holds.
-    fn grants_to(&self, root: &Root, holder: &PrincipalId) -> Vec<EntryId>;
+    /// Whether something permitted names `key` as a signer under `root`: the
+    /// owner's node list, an acts-for statement or a grant of its node, a
+    /// grant to a principal that lists it, or a lending the owner accepted,
+    /// which names the lent node and the lender's voters.
+    fn is_named(&self, root: &Root, key: &PublicKey) -> bool;
 
     /// The borrower's halves of a lending.
     fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId>;
 
     fn removals_of(&self, statement: &EntryId) -> Vec<EntryId>;
 
-    /// Whether a statement under `root` names `node`: an acts-for statement,
-    /// a lending or a grant of that node, or a grant to a principal whose
-    /// founding lists it.
-    fn names(&self, root: &Root, node: &NodeId) -> bool;
-
-    /// The lowest number of `chain` that holds two entries.
-    fn fork_point(&self, chain: &ChainId) -> Option<Sequence>;
-
-    /// Whether another entry has the chain and the number of `kept`.
-    fn has_twin(&self, kept: &Kept) -> bool;
-
     /// The head that the latest receipt below the fork of `signer` names for
     /// `chain`.
     fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead>;
 
-    /// The receipts that name a head for `chain`.
-    fn receipts_naming(&self, chain: &ChainId) -> Vec<EntryId>;
+    /// The receipts that name a head for `chain` at `number` or later.
+    fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId>;
+
+    /// Whether the chain of `key` under `root` has an entry whose content
+    /// this node does not know.
+    fn hides(&self, root: &Root, key: &PublicKey) -> bool;
 }
 
 /// The owner of a root and the nodes it designated.
@@ -253,32 +291,90 @@ fn agreed(change: &Change, owner: Owner<'_>, root: &Root) -> Result<(), Verdict>
     }
 }
 
-/// Whether `kept` is admitted, given what else is. The error is the verdict
-/// of an entry that is not.
-pub fn admit<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
+/// Whether `kept` links to the start of its chain, given what else does. It
+/// reads headers and nothing else.
+pub fn link<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
     if kept.rules != RuleSet::CURRENT {
         return Err(Verdict::Pending(Awaiting::Rules(kept.rules)));
     }
-    if let Some(before) = &kept.before {
-        match view.kept(before) {
-            Some(previous) if view.is_admitted(before) => {
-                if previous.chain != kept.chain || previous.number.next() != Some(kept.number) {
-                    return Err(Verdict::Refused(Refusal::BrokenLink));
-                }
-            }
-            _ => {
-                return Err(Verdict::Pending(Awaiting::Predecessor {
-                    chain: kept.chain,
-                    number: kept.number.previous().unwrap_or(Sequence::FIRST),
-                }));
-            }
-        }
+    let Some(before) = &kept.before else {
+        return Ok(());
+    };
+    let previous = view.kept(before);
+    if previous.is_some_and(|previous| {
+        previous.chain != kept.chain || previous.number.next() != Some(kept.number)
+    }) {
+        return Err(Verdict::Refused(Refusal::BrokenLink));
     }
+    if previous.is_some() && view.is_linked(before) {
+        Ok(())
+    } else {
+        Err(Verdict::Pending(Awaiting::Predecessor {
+            chain: kept.chain,
+            number: kept.number.previous().unwrap_or(Sequence::FIRST),
+        }))
+    }
+}
+
+/// What permission says of a linked entry.
+pub enum Admission {
+    /// Nothing permitted names its signer, so it is not in its chain.
+    Unnamed(Verdict),
+    /// It is in its chain, and its signer may say what it says.
+    Permitted,
+    /// It is in its chain. The verdict is [`Verdict::Withheld`] when the
+    /// node does not hold what it says.
+    Not(Verdict),
+}
+
+/// Judges what a linked entry says, given what else is permitted.
+pub fn admit<V: View>(view: &V, kept: &Kept) -> Admission {
+    let said = permit(view, kept);
+    let named =
+        view.is_named(&kept.root, &kept.key) || said.is_ok() && introduces_its_signer(view, kept);
+    match said {
+        Ok(()) if named => Admission::Permitted,
+        Err(verdict) if named => Admission::Not(verdict),
+        // NOTE(ts): the reason its content gives says more than the want of
+        // a name.
+        Err(verdict) if verdict != Verdict::Withheld => Admission::Unnamed(verdict),
+        _ => Admission::Unnamed(Verdict::Pending(match owner(view, &kept.root) {
+            Ok(_) => Awaiting::Naming(NodeId::of_first_key(&kept.key)),
+            Err(awaiting) => awaiting,
+        })),
+    }
+}
+
+/// Whether a permitted entry needs nothing else to name its signer. A
+/// founding is signed before anything under its root is. A lender speaks
+/// under a root that is not its own, and its founding names who signs.
+///
+/// Such an entry names nobody for the rest of its chain. A lending does so
+/// once the borrower accepts it.
+fn introduces_its_signer<V: View>(view: &V, kept: &Kept) -> bool {
+    let lends = |statement: &Statement| matches!(statement, Statement::Lending(_));
     match &kept.body {
-        Body::Withheld => Ok(()),
+        Body::Read(Content::FoundPrincipal(_) | Content::FoundThing(_)) => true,
+        Body::Read(Content::Statement(statement)) => match &**statement {
+            Statement::Removal(removal) => {
+                let Removed::Statement(removed) = removal.removes;
+                view.kept(&removed)
+                    .and_then(Kept::statement)
+                    .is_some_and(lends)
+            }
+            statement => lends(statement),
+        },
+        _ => false,
+    }
+}
+
+/// Whether the signer of `kept` may say what it says.
+fn permit<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
+    match &kept.body {
+        Body::Withheld => Err(Verdict::Withheld),
         Body::Unread(kind) => Err(Verdict::Pending(Awaiting::Reader(kind.clone()))),
         Body::Malformed(malformed) => Err(Verdict::Refused(Refusal::Malformed(malformed.clone()))),
-        Body::Read(content) => admit_content(view, kept, content),
+        Body::Read(content) => permit_content(view, kept, content),
     }
 }
 
@@ -293,7 +389,7 @@ fn in_shape(change: &Change) -> Result<(), Malformed> {
     Control::of(change).map(|_| ())
 }
 
-fn admit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(), Verdict> {
+fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(), Verdict> {
     let key = &kept.key;
     // NOTE(ts): asked before anything else is read, so a change out of
     // shape is refused whatever the node holds.
@@ -332,16 +428,16 @@ fn admit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<()
                     .is_some_and(|member| member.key == *key && member.roles.signs_receipts()),
             Refusal::NotAReceiptSigner,
         ),
-        Content::Statement(statement) => admit_statement(view, kept, statement, owner),
+        Content::Statement(statement) => permit_statement(view, kept, statement, owner),
         Content::Change(change) => {
-            admit_change(view, kept, change, owner)?;
+            permit_change(view, kept, change, owner)?;
             agreed(change, owner, &kept.root)
         }
     }
 }
 
 /// Whether the signer of a statement may state it under the root.
-fn admit_statement<V: View>(
+fn permit_statement<V: View>(
     view: &V,
     kept: &Kept,
     statement: &Statement,
@@ -363,15 +459,10 @@ fn admit_statement<V: View>(
         // first key proves its own statement. A later key needs the
         // handover that key replacement builds.
         Statement::NodeKey(stated) => {
-            if stated.key != *key || NodeId::of_first_key(key) != stated.node {
-                Err(Verdict::Unjudged(Missing::KeyReplacement))
-            // NOTE(ts): any key can write a well-formed statement of its own
-            // node id. It waits like any ungranted write until the owner's
-            // list or an admitted statement under the root names the node.
-            } else if owner.nodes.member(&stated.node).is_some() || view.names(root, &stated.node) {
+            if stated.key == *key && NodeId::of_first_key(key) == stated.node {
                 Ok(())
             } else {
-                Err(Verdict::Pending(Awaiting::Naming(stated.node)))
+                Err(Verdict::Unjudged(Missing::KeyReplacement))
             }
         }
         Statement::ActsFor(acts) if acts.principal != owner.id => {
@@ -416,7 +507,7 @@ fn admit_statement<V: View>(
     }
 }
 
-/// The statement `id`, when it is admitted under `root` with its content.
+/// The statement `id`, when it is permitted under `root`.
 /// Otherwise the verdict of an entry that rests on it.
 fn named<'a, V: View>(view: &'a V, id: &EntryId, root: &Root) -> Result<&'a Statement, Verdict> {
     let waiting = Verdict::Pending(Awaiting::Statement(*id));
@@ -426,7 +517,7 @@ fn named<'a, V: View>(view: &'a V, id: &EntryId, root: &Root) -> Result<&'a Stat
     if kept.root != *root {
         return Err(Verdict::Refused(Refusal::NotAStatement));
     }
-    if !view.is_admitted(id) {
+    if !view.is_permitted(id) {
         return Err(waiting);
     }
     match &kept.body {
@@ -451,10 +542,10 @@ fn speaker<'a, V: View>(
     }
 }
 
-/// Whether the writer of a change may make it under the root, as far as
-/// admission asks: who it is and what it rests on. Whether what it rests on
-/// is in force is asked later, of an admitted change.
-fn admit_change<V: View>(
+/// Whether the writer of a change may make it under the root: who it is, and
+/// whether the statement it names covers the change. Whether that statement
+/// is in force is asked later, of a permitted change.
+fn permit_change<V: View>(
     view: &V,
     kept: &Kept,
     change: &Change,
@@ -462,30 +553,40 @@ fn admit_change<V: View>(
 ) -> Result<(), Verdict> {
     let (key, root) = (&kept.key, &kept.root);
     let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
+    let covers = |grant: &Grant| {
+        if grant.allows(Access::Write, &change.ty, &change.subject) {
+            Ok(())
+        } else {
+            refused(Refusal::OutsideGrant)
+        }
+    };
     match &change.by {
-        ActsBy::Designation(list) if *list != ListVersion::FIRST => {
+        ActsBy::Designation(_) if change.made_for != owner.id => refused(Refusal::NamesNoGrant),
+        ActsBy::Designation(list) | ActsBy::Grant { list, .. } if *list != ListVersion::FIRST => {
             Err(Verdict::Unjudged(Missing::ListChange))
         }
-        ActsBy::Designation(_) if change.made_for == owner.id => {
+        ActsBy::Designation(_) => {
             if designated_as(owner.nodes, &change.writer, key) {
                 Ok(())
             } else {
                 refused(Refusal::NotDesignated)
             }
         }
-        ActsBy::Designation(_) => {
+        ActsBy::Grant { grant, .. } => {
             let theirs = principal(view, &change.made_for).ok_or(Verdict::Pending(
                 Awaiting::Founding(Root::Principal(change.made_for)),
             ))?;
             if !designated_as(&theirs.nodes, &change.writer, key) {
                 return refused(Refusal::NotDesignated);
             }
-            // NOTE(ts): a grant sits in its signer's chain and the write in
-            // the writer's, so nothing orders their arrival. The write waits.
-            if covering_grants(view, root, change).is_empty() {
-                Err(Verdict::Pending(Awaiting::Grant(change.made_for)))
-            } else {
-                Ok(())
+            match named(view, grant, root)? {
+                Statement::Grant(grant) => {
+                    if grant.holder != Holder::Principal(change.made_for) {
+                        return refused(Refusal::NotTheStatedActor);
+                    }
+                    covers(grant)
+                }
+                _ => refused(Refusal::NotAStatement),
             }
         }
         ActsBy::Statement(id) => {
@@ -509,25 +610,18 @@ fn admit_change<V: View>(
                 Statement::ActsFor(acts) => actor(acts.node, acts.principal),
                 Statement::Grant(grant) => {
                     // A principal's grant is used by its designated nodes,
-                    // which name their designation.
+                    // which name their designation beside it.
                     let Holder::Node(holder) = grant.holder else {
                         return refused(Refusal::NotAStatement);
                     };
                     actor(holder, owner.id)?;
-                    if grant.allows(Access::Write, &change.ty, &change.subject) {
-                        Ok(())
-                    } else {
-                        refused(Refusal::OutsideGrant)
-                    }
+                    covers(grant)
                 }
                 Statement::Lending(lending) => {
                     actor(lending.node, lending.borrower)?;
-                    if principal(view, &lending.lender).is_none() {
-                        let founding = Root::Principal(lending.lender);
-                        return Err(Verdict::Pending(Awaiting::Founding(founding)));
-                    }
                     // NOTE(ts): the lender's half alone lets the node act
-                    // for nobody.
+                    // for nobody. The write is kept, and waits for the
+                    // borrower's half.
                     if view.acceptances_of(id).is_empty() {
                         refused(Refusal::NoAcceptance)
                     } else {
@@ -542,52 +636,96 @@ fn admit_change<V: View>(
     }
 }
 
-/// The grants under `root` that let the principal a change is made for
-/// make it.
-fn covering_grants<V: View>(view: &V, root: &Root, change: &Change) -> Vec<EntryId> {
-    view.grants_to(root, &change.made_for)
-        .into_iter()
-        .filter(|id| {
-            matches!(
-                view.kept(id).and_then(Kept::statement),
-                Some(Statement::Grant(grant))
-                    if grant.allows(Access::Write, &change.ty, &change.subject)
-            )
-        })
-        .collect()
+/// Whether a later receipt can change what receipts said of an entry's time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dating {
+    /// The judgment read no receipt.
+    #[default]
+    Unread,
+    /// A receipt decided it for good. Only the loss of that receipt, by a
+    /// fork of its signer's chain, changes it.
+    Settled,
+    /// Receipts dated after this end cover the entry. One dated no later can
+    /// still save it.
+    Late(WallTime),
+    Open,
 }
 
-/// What an admitted entry's judgment read of the clock and of receipts.
+/// Whose voters could take back an answer by what they said.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rests {
+    /// The voters of the root's owner: by a removal, or by a later receipt
+    /// where a fork is decided by receipts.
+    owner: bool,
+    /// The voters of this lender, by a removal.
+    lender: Option<PrincipalId>,
+}
+
+/// What a permitted entry's judgment read of the clock and of receipts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reads {
     /// The moments at which the answer can change: it differs between a
     /// clock before one of them and a clock at or after it.
     pub wakes: Vec<u64>,
-    /// The judgment read the receipts that name the entry's chain.
-    pub receipts: bool,
+    pub dating: Dating,
+}
+
+impl Reads {
+    fn dated(&mut self, dating: Dating) {
+        self.dating = self.dating.max(dating);
+    }
 }
 
 /// How one kept entry stands, with what its judgment read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Judged {
+    /// The answer, before [`answer`] says whether a header the node holds
+    /// could take it back.
     pub standing: Standing,
     pub reads: Reads,
+    rests: Rests,
 }
 
 impl Judged {
-    fn of(verdict: Verdict) -> Self {
+    pub(crate) fn of(in_chain: bool, verdict: Verdict) -> Self {
         Self {
             standing: Standing {
+                in_chain,
                 verdict,
                 provisional: false,
             },
             reads: Reads::default(),
+            rests: Rests::default(),
         }
     }
 }
 
+/// The standing in `judged`. It is provisional as well while a voter who
+/// could have taken it back has an entry this node holds as a header alone.
+pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
+    let mut standing = judged.standing.clone();
+    if standing.verdict != Verdict::Accepted || standing.provisional {
+        return standing;
+    }
+    let hides = |nodes: &NodeList| {
+        nodes
+            .members()
+            .iter()
+            .any(|member| member.roles.votes() && view.hides(&kept.root, &member.key))
+    };
+    let Rests {
+        owner: rests,
+        lender,
+    } = judged.rests;
+    standing.provisional = rests && owner(view, &kept.root).is_ok_and(|owner| hides(owner.nodes))
+        || lender
+            .and_then(|lender| principal(view, &lender))
+            .is_some_and(|lender| hides(&lender.nodes));
+    standing
+}
+
 /// Whether a statement allowed an entry at its point in its chain.
-enum Force {
+pub enum Force {
     /// It did, and nothing this node lacks decides it.
     Final,
     /// It does by this node's clock, or while an entry a removal names is
@@ -605,41 +743,25 @@ impl Force {
             (Self::Final, Self::Final) => Self::Final,
         }
     }
-
-    /// The force of an entry that needs either. Of two lapses the first is
-    /// reported.
-    const fn or(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Final, _) | (_, Self::Final) => Self::Final,
-            (Self::Provisional, _) | (_, Self::Provisional) => Self::Provisional,
-            (Self::Lapsed(lapse), Self::Lapsed(_)) => Self::Lapsed(lapse),
-        }
-    }
 }
 
-/// How `kept` stands. For an entry that is not admitted, the verdict that
-/// [`admit`] gives it.
+/// How `kept` stands, whether or not the view holds it.
 pub fn judge<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
-    if view.is_admitted(&kept.id) {
-        judge_admitted(view, kept, now)
-    } else {
-        Judged::of(match admit(view, kept) {
-            Err(verdict) => verdict,
-            // NOTE(ts): the admitted set is closed under the rule, so this
-            // arm is never taken. An entry that could be admitted and is
-            // not waits for the entry before it, which is the least it says.
-            Ok(()) => Verdict::Pending(Awaiting::Predecessor {
-                chain: kept.chain,
-                number: kept.number,
-            }),
-        })
+    if let Err(verdict) = link(view, kept) {
+        return Judged::of(false, verdict);
+    }
+    match admit(view, kept) {
+        Admission::Unnamed(verdict) => Judged::of(false, verdict),
+        Admission::Permitted | Admission::Not(Verdict::Withheld) => judge_force(view, kept, now),
+        Admission::Not(verdict) => Judged::of(true, verdict),
     }
 }
 
-/// How an entry stands that is admitted, or would be if it were kept.
-pub fn judge_admitted<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
-    if is_past_fork(view, kept) && !covered(view, kept) {
-        return Judged::of(if view.has_twin(kept) {
+/// How an entry in its chain stands that is permitted, or is a header alone.
+pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
+    let past_fork = is_past_fork(view, kept);
+    if past_fork && !covered(view, kept) {
+        let verdict = if view.has_twin(kept) {
             Verdict::Forked(Fork {
                 key: kept.key,
                 chain: kept.chain,
@@ -647,29 +769,29 @@ pub fn judge_admitted<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
             })
         } else {
             Verdict::Held
-        });
+        };
+        return Judged::of(true, verdict);
     }
-    let change = match &kept.body {
-        Body::Withheld => return Judged::of(Verdict::Withheld),
-        Body::Read(Content::Change(change)) => change,
-        _ => return Judged::of(Verdict::Accepted),
-    };
-    let mut reads = Reads::default();
-    let force = force_of(view, kept, change, now, &mut reads);
-    reads.wakes.sort_unstable();
-    reads.wakes.dedup();
-    let (verdict, provisional) = match force {
-        Force::Final => (Verdict::Accepted, false),
-        Force::Provisional => (Verdict::Accepted, true),
-        Force::Lapsed(lapse) => (Verdict::NotInForce(lapse), false),
-    };
-    Judged {
-        standing: Standing {
-            verdict,
-            provisional,
+    let mut judged = Judged::of(
+        true,
+        if kept.is_full() {
+            Verdict::Accepted
+        } else {
+            Verdict::Withheld
         },
-        reads,
+    );
+    judged.rests.owner = past_fork;
+    let Body::Read(Content::Change(change)) = &kept.body else {
+        return judged;
+    };
+    match force_of(view, kept, change, now, &mut judged) {
+        Force::Final => {}
+        Force::Provisional => judged.standing.provisional = true,
+        Force::Lapsed(lapse) => judged.standing.verdict = Verdict::NotInForce(lapse),
     }
+    judged.reads.wakes.sort_unstable();
+    judged.reads.wakes.dedup();
+    judged
 }
 
 /// Whether `kept` sits at or past the fork of its chain.
@@ -680,7 +802,7 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
             .is_some_and(|fork| kept.number >= fork)
 }
 
-/// Whether an admitted entry is in force as evidence: it sits below the fork
+/// Whether a permitted entry is in force as evidence: it sits below the fork
 /// of its chain, or a majority covers it.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
     !is_past_fork(view, kept) || covered(view, kept)
@@ -712,7 +834,7 @@ fn covered<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether `target` is the entry `head` names or one it links back to. A
-/// head that names an entry this node has not admitted reaches nothing.
+/// head that names an entry this node has not linked reaches nothing.
 fn reaches<V: View>(view: &V, head: &ChainHead, target: &Kept) -> bool {
     matches!(reach(view, Some(head), target), Reach::On)
 }
@@ -722,8 +844,8 @@ enum Reach {
     /// It is that head, or an entry the head links back to.
     On,
     Off,
-    /// The node has not admitted the entry the head names, and the entry
-    /// asked about has a lower number.
+    /// The node has not linked the entry the head names, and the entry asked
+    /// about has a lower number.
     Unknown,
 }
 
@@ -742,10 +864,7 @@ fn reach<V: View>(view: &V, head: Option<&ChainHead>, target: &Kept) -> Reach {
             Reach::Off
         };
     }
-    let Some(tip) = view
-        .kept(&head.entry)
-        .filter(|tip| view.is_admitted(&tip.id))
-    else {
+    let Some(tip) = view.kept(&head.entry).filter(|tip| view.is_linked(&tip.id)) else {
         return Reach::Unknown;
     };
     // NOTE(ts): a head whose id belongs to another chain or another number
@@ -753,8 +872,8 @@ fn reach<V: View>(view: &V, head: Option<&ChainHead>, target: &Kept) -> Reach {
     if tip.chain != head.chain || tip.number != head.number {
         return Reach::Off;
     }
-    // NOTE(ts): an admitted entry links back through admitted entries only,
-    // and below the fork each number holds one. So the walk is needed only
+    // NOTE(ts): a linked entry links back through linked entries only, and
+    // below the fork each number holds one. So the walk is needed only
     // from the fork up.
     if view
         .fork_point(&target.chain)
@@ -776,82 +895,93 @@ fn reach<V: View>(view: &V, head: Option<&ChainHead>, target: &Kept) -> Reach {
     }
 }
 
-/// Whether what an admitted change rests on allowed it.
+/// Whether the statement a permitted change names allowed it. No other
+/// statement is asked, so a later one brings back nothing.
 fn force_of<V: View>(
     view: &V,
     kept: &Kept,
     change: &Change,
     now: WallTime,
-    reads: &mut Reads,
+    judged: &mut Judged,
 ) -> Force {
-    match &change.by {
-        ActsBy::Statement(id) => {
-            let force = under(view, kept, id, now, reads);
-            match view.kept(id).and_then(Kept::statement) {
-                // NOTE(ts): a lent node needs both halves. The borrower's
-                // half has no span, and its own removal still cuts.
-                Some(Statement::Lending(_)) => {
-                    force.and(any_of(view, kept, view.acceptances_of(id), now, reads))
-                }
-                _ => force,
-            }
+    let id = match &change.by {
+        // A designated node of the root's owner rests on nothing.
+        ActsBy::Designation(_) => return Force::Final,
+        ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => id,
+    };
+    judged.rests.owner = true;
+    let reads = &mut judged.reads;
+    let force = under(view, kept, id, now, reads);
+    match view.kept(id).and_then(Kept::statement) {
+        Some(Statement::Lending(lending)) => {
+            judged.rests.lender = Some(lending.lender);
+            force.and(borrowed(view, kept, id, reads))
         }
-        ActsBy::Designation(_) => {
-            match owner(view, &kept.root) {
-                Ok(owner) if owner.id != change.made_for => {}
-                // A designated node of the root's owner rests on nothing.
-                _ => return Force::Final,
-            }
-            any_of(
-                view,
-                kept,
-                covering_grants(view, &kept.root, change),
-                now,
-                reads,
-            )
-        }
+        _ => force,
     }
 }
 
-/// The force of an entry that any one of `statements` allows.
-fn any_of<V: View>(
-    view: &V,
-    kept: &Kept,
-    statements: Vec<EntryId>,
-    now: WallTime,
-    reads: &mut Reads,
-) -> Force {
-    let mut force: Option<Force> = None;
-    for id in statements {
-        let one = under(view, kept, &id, now, reads);
-        force = Some(match force {
-            Some(other) => other.or(one),
-            None => one,
-        });
-        if matches!(force, Some(Force::Final)) {
-            break;
-        }
+/// Whether the borrower's half of a lending allowed `kept`.
+///
+/// One acceptance in force is enough. Every removal of an acceptance cuts,
+/// whichever acceptance it removes. The write names the lending and not the
+/// acceptance, so a borrower that withdrew needs a new lending, and accepting
+/// the old one again brings back nothing.
+fn borrowed<V: View>(view: &V, kept: &Kept, lending: &EntryId, reads: &mut Reads) -> Force {
+    let mut accepted = false;
+    let mut force = Force::Final;
+    for id in view.acceptances_of(lending) {
+        accepted |= view
+            .kept(&id)
+            .is_some_and(|acceptance| in_force(view, acceptance));
+        force = force.and(uncut(view, kept, &id, reads));
     }
-    // NOTE(ts): admission found one, so the list is not empty. If it were,
-    // nothing would allow the entry.
-    force.unwrap_or(Force::Provisional)
+    if accepted {
+        force
+    } else {
+        force.and(Force::Lapsed(Lapse::SetAside {
+            statement: *lending,
+        }))
+    }
 }
 
 /// Whether the statement `id` allowed `kept` at its point in its chain.
-fn under<V: View>(view: &V, kept: &Kept, id: &EntryId, now: WallTime, reads: &mut Reads) -> Force {
-    let Some((stated, statement)) = view
-        .kept(id)
-        .and_then(|stated| Some((stated, stated.statement()?)))
-    else {
-        return Force::Lapsed(Lapse::SetAside { statement: *id });
+pub fn under<V: View>(
+    view: &V,
+    kept: &Kept,
+    id: &EntryId,
+    now: WallTime,
+    reads: &mut Reads,
+) -> Force {
+    let set_aside = Force::Lapsed(Lapse::SetAside { statement: *id });
+    let Some(stated) = view.kept(id) else {
+        return set_aside;
+    };
+    let Some(statement) = stated.statement() else {
+        return set_aside;
     };
     if !in_force(view, stated) {
-        return Force::Lapsed(Lapse::SetAside { statement: *id });
+        return set_aside;
     }
-    // NOTE(ts): each removal in force decides alone. Past the entry it
-    // names for this chain nothing stands, whatever a receipt covers and
-    // whichever arrived first. Two removals leave what both leave.
-    let mut unknown = false;
+    let force = uncut(view, kept, id, reads);
+    let span = statement.span();
+    if !span.is_bounded() || matches!(force, Force::Lapsed(_)) {
+        return force;
+    }
+    force.and(in_span(view, kept, id, span, now, reads))
+}
+
+/// Whether every removal of the statement `id` leaves `kept` standing.
+///
+/// Each removal in force decides alone. Past the entry it names for this
+/// chain nothing stands, whatever a receipt covers and whichever arrived
+/// first. Two removals leave what both leave.
+fn uncut<V: View>(view: &V, kept: &Kept, id: &EntryId, reads: &mut Reads) -> Force {
+    let mut force = Force::Final;
+    let lent = matches!(
+        view.kept(id).and_then(Kept::statement),
+        Some(Statement::Lending(_))
+    );
     for removal_id in view.removals_of(id) {
         let Some((removing, Statement::Removal(removal))) = view
             .kept(&removal_id)
@@ -862,7 +992,13 @@ fn under<V: View>(view: &V, kept: &Kept, id: &EntryId, now: WallTime, reads: &mu
         if !in_force(view, removing) {
             continue;
         }
-        match reach(view, removal.last_in(&kept.chain), kept) {
+        let last = removal.last_in(&kept.chain);
+        let reached = if lent && last.is_none() {
+            finished(view, kept, removing, reads)
+        } else {
+            reach(view, last, kept)
+        };
+        match reached {
             Reach::On => {}
             Reach::Off => {
                 return Force::Lapsed(Lapse::Removed {
@@ -870,19 +1006,56 @@ fn under<V: View>(view: &V, kept: &Kept, id: &EntryId, now: WallTime, reads: &mu
                     removal: removal_id,
                 });
             }
-            Reach::Unknown => unknown = true,
+            Reach::Unknown => force = Force::Provisional,
         }
     }
-    let span = statement.span();
-    let timed = if span.is_bounded() {
-        in_span(view, kept, id, span, now, reads)
-    } else {
-        Force::Final
+    force
+}
+
+/// The receipts in force that cover `kept`, each with the entry it is.
+///
+/// A receipt under another root is signed by that root's signers, whom this
+/// root's owner never trusted, so it is left out.
+fn covering<'a, V: View>(
+    view: &'a V,
+    kept: &'a Kept,
+) -> impl Iterator<Item = (&'a Kept, &'a Receipt)> {
+    view.receipts_from(&kept.chain, kept.number)
+        .into_iter()
+        .filter_map(|id| {
+            let signed = view.kept(&id)?;
+            Some((signed, signed.receipt()?))
+        })
+        .filter(|(signed, receipt)| {
+            signed.root == kept.root
+                && in_force(view, signed)
+                && receipt
+                    .heads()
+                    .iter()
+                    .any(|head| head.chain == kept.chain && reaches(view, head, kept))
+        })
+}
+
+/// Whether work under a lending was finished before its lender withdrew it
+/// with a removal that names no entry of this chain.
+///
+/// It was when a receipt in force of the borrower covers it, and whoever
+/// signed that receipt had not seen the removal: the receipt names no head
+/// of the removal's chain that reaches it. No clock is read.
+fn finished<V: View>(view: &V, kept: &Kept, removing: &Kept, reads: &mut Reads) -> Reach {
+    let before = |receipt: &Receipt| {
+        let head = receipt
+            .heads()
+            .iter()
+            .find(|head| head.chain == removing.chain);
+        matches!(reach(view, head, removing), Reach::Off)
     };
-    if unknown {
-        timed.and(Force::Provisional)
+    if covering(view, kept).any(|(_, receipt)| before(receipt)) {
+        reads.dated(Dating::Settled);
+        Reach::On
     } else {
-        timed
+        reads.dated(Dating::Open);
+        Reach::Off
     }
 }
 
@@ -902,37 +1075,23 @@ fn in_span<V: View>(
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
-    reads.receipts = true;
+    let expired = Force::Lapsed(Lapse::Expired {
+        statement: *statement,
+    });
     let mut late = false;
-    for id in view.receipts_naming(&kept.chain) {
-        let Some((signed, receipt)) = view
-            .kept(&id)
-            .and_then(|signed| Some((signed, signed.receipt()?)))
-        else {
-            continue;
-        };
-        // NOTE(ts): a receipt under another root is signed by that root's
-        // signers, whom this root's owner never trusted with the time.
-        if signed.root != kept.root || !in_force(view, signed) {
-            continue;
-        }
-        let covers = receipt
-            .heads()
-            .iter()
-            .any(|head| head.chain == kept.chain && reaches(view, head, kept));
-        if covers {
-            if span.is_late(receipt.time) {
-                late = true;
-            } else if !span.is_early(receipt.time) {
-                return Force::Final;
-            }
+    for (_, receipt) in covering(view, kept) {
+        if span.is_late(receipt.time) {
+            late = true;
+        } else if !span.is_early(receipt.time) {
+            reads.dated(Dating::Settled);
+            return Force::Final;
         }
     }
-    if late {
-        return Force::Lapsed(Lapse::Expired {
-            statement: *statement,
-        });
+    if let (true, Some(end)) = (late, span.not_after) {
+        reads.dated(Dating::Late(end));
+        return expired;
     }
+    reads.dated(Dating::Open);
     reads.wakes.extend(span.not_before.map(|start| start.0));
     reads
         .wakes
@@ -942,9 +1101,7 @@ fn in_span<V: View>(
             statement: *statement,
         })
     } else if span.is_late(now) {
-        Force::Lapsed(Lapse::Expired {
-            statement: *statement,
-        })
+        expired
     } else {
         Force::Provisional
     }

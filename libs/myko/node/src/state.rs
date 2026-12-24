@@ -45,7 +45,10 @@ use myko_entry::{
 };
 use myko_journal::{Record, Shelf};
 
-use crate::level::{At, Rewrite};
+use crate::{
+    level::{At, Rewrite},
+    standing::Standing,
+};
 
 /// What a node shows for one field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,8 +245,8 @@ impl Contribution {
 pub struct State {
     subjects: BTreeMap<SubjectKey, SubjectState>,
     by_entry: BTreeMap<EntryId, Contribution>,
-    /// The major of each change that this node holds with its content and
-    /// that does not stand. It takes no part in what is shown. A migration
+    /// The major of each permitted change that this node holds with its
+    /// content and that does not stand. It takes no part in what is shown. A migration
     /// reads it, to tell a source that was set aside from one not held.
     set_aside: BTreeMap<EntryId, u32>,
 }
@@ -251,10 +254,12 @@ pub struct State {
 impl State {
     /// Takes `record` into the state when it is an accepted change with its
     /// content, and takes it out otherwise. Running it twice changes nothing.
-    pub fn index(&mut self, root: Root, record: &Record) {
+    pub fn index(&mut self, root: Root, record: &Record, standing: &Standing) {
         let id = record.header().id();
         self.forget(&id);
-        if record.shelf == Shelf::Quarantined {
+        // NOTE(ts): a refused change is held as its header would be, so it
+        // is no source that was set aside.
+        if !standing.is_permitted() {
             return;
         }
         let Delivery::Full(entry) = record.delivery() else {
@@ -264,7 +269,7 @@ impl State {
             return;
         };
         let major = change.ty.major;
-        if record.shelf == Shelf::Held {
+        if standing.shelf() == Shelf::Held {
             self.set_aside.insert(id, major);
             return;
         }

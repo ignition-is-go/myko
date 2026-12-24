@@ -167,22 +167,19 @@ fn a_link_to_an_entry_that_is_not_the_one_before_is_refused() -> Outcome {
 }
 
 #[test]
-fn an_entry_after_a_quarantined_one_waits_for_it() -> Outcome {
+fn an_entry_after_a_quarantined_one_leaves_quarantine_with_it() -> Outcome {
     let (mut w, [_, writer]) = World::pair()?;
     let first = w.mesh.write(writer, w.project, "note", "title", b"one")?;
     let second = w.mesh.write(writer, w.project, "note", "title", b"two")?;
     let early = w.mesh.start("early")?;
-    assert_eq!(
-        w.mesh.deliver(early, &first)?,
-        Verdict::Pending(Awaiting::Founding(w.project))
-    );
-    assert_eq!(
-        w.mesh.deliver(early, &second)?,
-        Verdict::Pending(Awaiting::Predecessor {
-            chain: first.header().chain(),
-            number: head_of(&first)?.number,
-        })
-    );
+    // The second links to the first, which is held. Both wait for the same
+    // founding, and neither for the other.
+    for entry in [&first, &second] {
+        assert_eq!(
+            w.mesh.deliver(early, entry)?,
+            Verdict::Pending(Awaiting::Founding(w.project))
+        );
+    }
     w.join(early)?;
     assert_eq!(w.mesh.shelf(early, &second)?, Some(Shelf::Accepted));
     assert_eq!(w.mesh.deliver(early, &second)?, Verdict::Duplicate);
@@ -221,7 +218,7 @@ fn content_of_an_unknown_kind_waits_and_malformed_content_is_refused() -> Outcom
     let rename = |content: &mut Vec<u8>| {
         if let Some(at) = content
             .windows(13)
-            .position(|window| window == b"myko/change/1")
+            .position(|window| window == b"myko/change/2")
         {
             content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
         }
@@ -290,12 +287,20 @@ fn a_node_stores_and_passes_on_a_statement_of_a_kind_it_does_not_read() -> Outco
 fn a_change_for_another_principal_is_not_judged_as_designation() -> Outcome {
     let (mut w, [writer, peer]) = World::pair()?;
     let (other, _) = w.mesh.found_principal(writer, &[(writer, EVERY_ROLE)])?;
+    let draft = relaxed("note", "t", b"x")?;
+    let forged = w.mesh.forge(writer, other, w.project, draft.clone())?;
+    // The writer is designated by the root's owner. That does not carry to
+    // a change made for another principal, which names no grant.
+    assert_eq!(
+        w.mesh.deliver(peer, &forged)?,
+        Verdict::Refused(Refusal::NamesNoGrant)
+    );
+    // One that names a grant waits for that principal's founding.
+    let [_, named] = w.foundings.clone();
+    let change = w.mesh.change_as(writer, other, &named, draft)?;
     let forged = w
         .mesh
-        .forge(writer, other, w.project, relaxed("note", "t", b"x")?)?;
-    // The writer is designated by the root's owner. That does not carry to
-    // a change made for another principal, which waits for that principal's
-    // founding and then for its grant.
+        .forge_content(writer, w.project, &Content::Change(Box::new(change)))?;
     assert_eq!(
         w.mesh.deliver(peer, &forged)?,
         Verdict::Pending(Awaiting::Founding(Root::Principal(other)))

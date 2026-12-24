@@ -11,12 +11,14 @@
 use std::{cell::Cell, rc::Rc};
 
 use myko_entry::{
-    ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, ListVersion, Opens, Place,
-    PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _, Signs, Starts,
-    Statement, WallTime,
+    ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, ListVersion, Opened,
+    Opens, Place, PrincipalId, Receipt, Removal, Removed, Roles, Root, Sequence, Signer as _,
+    Signs, Starts, Statement, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
-use myko_node::{Clock, Entropy, Env, Identity, Lapse, Node, Refusal, Verdict, WriteError};
+use myko_node::{
+    Awaiting, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Refusal, Verdict, WriteError,
+};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
 
 /// Three designated nodes, a guest, and two nodes that only receive. All
@@ -629,79 +631,129 @@ fn grant_all(b: &mut Base, to: &Person, not_after: Option<u64>) -> Outcome<Entry
     Ok(b.w.mesh.node_mut(b.granter)?.state(b.w.project, grant)?)
 }
 
-fn write_for(b: &Base, by: &Person) -> Outcome<Entry> {
-    let change = b.w.mesh.change(by.node, by.id, note_of(b"1")?)?;
+fn write_for(b: &Base, by: &Person, grant: &Entry) -> Outcome<Entry> {
+    let change = b.w.mesh.change_as(by.node, by.id, grant, note_of(b"1")?)?;
     b.w.mesh
         .forge_content(by.node, b.w.project, &Content::Change(Box::new(change)))
 }
 
 #[test]
-fn a_grant_without_an_end_makes_final_what_another_left_open() -> Outcome {
-    // A node reads a principal's grants in the order of their ids. Both
-    // orders are tried, since the first grant in force ends the reading.
-    let (mut ending_first, mut open_first) = (0, 0);
-    for end in 100..108 {
-        let mut b = base()?;
-        let [one, other] = b.receivers;
-        let holder = person(&mut b)?;
-        let ending = grant_all(&mut b, &holder, Some(end))?;
-        let open = grant_all(&mut b, &holder, None)?;
-        let write = write_for(&b, &holder)?;
-        if ending.header().id() < open.header().id() {
-            ending_first += 1;
-        } else {
-            open_first += 1;
-        }
-        hand(&mut b.w, one, &[&holder.founding, &ending, &write])?;
-        assert_eq!(stands(&b.w, one, &write)?, FOR_NOW);
-        hand(&mut b.w, one, &[&open])?;
-        hand(&mut b.w, other, &[&holder.founding, &ending, &open, &write])?;
-        for node in [one, other] {
-            assert_eq!(stands(&b.w, node, &write)?, FINAL);
-        }
+fn a_write_stands_or_falls_with_the_grant_it_names() -> Outcome {
+    let mut b = base()?;
+    let [one, other] = b.receivers;
+    let holder = person(&mut b)?;
+    let ending = grant_all(&mut b, &holder, Some(100))?;
+    let open = grant_all(&mut b, &holder, None)?;
+    let under_ending = write_for(&b, &holder, &ending)?;
+    let under_open = write_for(&b, &holder, &open)?;
+    let granter = b.granter;
+    let removal = remove(&mut b.w, granter, &open, Vec::new())?;
+    let all = [
+        &holder.founding,
+        &ending,
+        &open,
+        &under_ending,
+        &under_open,
+        &removal,
+    ];
+    hand(&mut b.w, one, &all)?;
+    hand(
+        &mut b.w,
+        other,
+        &[all[0], all[5], all[2], all[1], all[3], all[4]],
+    )?;
+    let cut = Some(lapsed(Lapse::Removed {
+        statement: open.header().id(),
+        removal: removal.header().id(),
+    }));
+    for node in [one, other] {
+        // Each grant covers both writes. The other one decides neither.
+        assert_eq!(stands(&b.w, node, &under_ending)?, FOR_NOW);
+        assert_eq!(stands(&b.w, node, &under_open)?, cut);
     }
-    assert!(ending_first > 0 && open_first > 0);
+    b.w.mesh.set_now(101);
+    b.w.mesh.expire(one)?;
+    assert_eq!(
+        stands(&b.w, one, &under_ending)?,
+        Some(lapsed(Lapse::Expired {
+            statement: ending.header().id(),
+        }))
+    );
     Ok(())
 }
 
+/// A renewal is a new statement. It brings back no write made under the old
+/// one, and the owner can list what stays held.
 #[test]
-fn a_grant_that_was_removed_hides_no_grant_that_still_runs() -> Outcome {
-    for swap in [false, true] {
-        let mut b = base()?;
-        let [one, _] = b.receivers;
-        let holder = person(&mut b)?;
-        let (first, second) = if swap {
-            (Some(100), None)
-        } else {
-            (None, Some(100))
-        };
-        let first = grant_all(&mut b, &holder, first)?;
-        let second = grant_all(&mut b, &holder, second)?;
-        // The grant with no end is removed, with nothing left standing.
-        let removed = if swap { &second } else { &first };
-        let granter = b.granter;
-        let removal = remove(&mut b.w, granter, removed, Vec::new())?;
-        let write = write_for(&b, &holder)?;
-        b.w.mesh.set_now(50);
-        hand(
-            &mut b.w,
-            one,
-            &[&holder.founding, &first, &second, &removal, &write],
-        )?;
-        // The other grant runs to 100, and the clock reads 50.
-        assert_eq!(stands(&b.w, one, &write)?, FOR_NOW, "swap {swap}");
-        b.w.mesh.set_now(101);
-        b.w.mesh.expire(one)?;
-        // Past that end no grant runs. Which of the two lapses is named
-        // follows the order of the grants' ids.
-        assert!(
-            matches!(
-                stands(&b.w, one, &write)?,
-                Some((Verdict::NotInForce(_), false))
-            ),
-            "swap {swap}"
-        );
+fn a_renewal_brings_back_no_write_made_under_the_old_grant() -> Outcome {
+    let mut b = base()?;
+    let [one, _] = b.receivers;
+    let (granter, root) = (b.granter, b.w.project);
+    let holder = person(&mut b)?;
+    let old = grant_all(&mut b, &holder, None)?;
+    let before = write_for(&b, &holder, &old)?;
+    let removal = remove(&mut b.w, granter, &old, Vec::new())?;
+    let renewed = grant_all(&mut b, &holder, None)?;
+    let after = write_for(&b, &holder, &renewed)?;
+    hand(
+        &mut b.w,
+        one,
+        &[&holder.founding, &old, &before, &removal, &renewed, &after],
+    )?;
+    let (cut, _) = lapsed(Lapse::Removed {
+        statement: old.header().id(),
+        removal: removal.header().id(),
+    });
+    assert_eq!(stands(&b.w, one, &before)?, Some((cut.clone(), false)));
+    assert_eq!(stands(&b.w, one, &after)?, FINAL);
+    assert_eq!(
+        b.w.mesh.node(one)?.held(&root)?,
+        [(before.header().id(), cut)]
+    );
+    Ok(())
+}
+
+/// A writer that holds two grants which cover its write names the one that
+/// allows it now and ends last.
+#[test]
+fn a_writer_names_the_grant_in_force_that_ends_last() -> Outcome {
+    let named = |entry: &Entry| match entry.content().open() {
+        Ok(Opened::Content(Content::Change(change))) => match change.by {
+            ActsBy::Grant { grant, .. } => Some(grant),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut b = base()?;
+    let (granter, root) = (b.granter, b.w.project);
+    let holder = person(&mut b)?;
+    let node = holder.node;
+    let write = |b: &mut Base| {
+        b.w.mesh
+            .node_mut(node)?
+            .write_for(root, holder.id, note_of(b"1")?)
+            .map_err(Into::into)
+    };
+    let short = grant_all(&mut b, &holder, Some(100))?;
+    let long = grant_all(&mut b, &holder, Some(200))?;
+    hand(&mut b.w, node, &[&short, &long])?;
+    let entry: Outcome<Entry> = write(&mut b);
+    assert_eq!(named(&entry?), Some(long.header().id()));
+    let open = grant_all(&mut b, &holder, None)?;
+    hand(&mut b.w, node, &[&open])?;
+    let entry: Outcome<Entry> = write(&mut b);
+    assert_eq!(named(&entry?), Some(open.header().id()));
+    // Its owner removes the last two. The first still allows the write.
+    for grant in [&open, &long] {
+        let removal = remove(&mut b.w, granter, grant, Vec::new())?;
+        hand(&mut b.w, node, &[&removal])?;
     }
+    let entry: Outcome<Entry> = write(&mut b);
+    assert_eq!(named(&entry?), Some(short.header().id()));
+    // Past its end no grant allows one, and the refusal says why.
+    b.w.mesh.set_now(101);
+    let entry: Outcome<Entry> = write(&mut b);
+    assert!(entry.is_err());
     Ok(())
 }
 
@@ -864,7 +916,7 @@ fn a_listed_node_writes_under_no_other_nodes_id() -> Outcome {
         .found_principal(guest, &[(guest, EVERY_ROLE), (helper, EVERY_ROLE)])?;
     let theirs = w.mesh.grant_type(granter, w.project, person, &note())?;
     hand(&mut w, one, &[&founding, &theirs])?;
-    let mut change = w.mesh.change(helper, person, note_of(b"3")?)?;
+    let mut change = w.mesh.change_as(helper, person, &theirs, note_of(b"3")?)?;
     change.writer = w.mesh.node(guest)?.id();
     let forged = w
         .mesh
@@ -905,7 +957,7 @@ fn a_write_under_a_statement_still_carries_its_strict_proof() -> Outcome {
 }
 
 #[test]
-fn a_second_acceptance_judges_again_what_the_removal_of_the_first_cut() -> Outcome {
+fn a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut() -> Outcome {
     let Base {
         mut w,
         second: lent,
@@ -935,13 +987,11 @@ fn a_second_acceptance_judges_again_what_the_removal_of_the_first_cut() -> Outco
         one,
         &[&founding, &lending, &first, &write, &removal],
     )?;
-    assert_eq!(
-        stands(&w, one, &write)?,
-        Some(lapsed(Lapse::Removed {
-            statement: first.header().id(),
-            removal: removal.header().id(),
-        }))
-    );
+    let cut = Some(lapsed(Lapse::Removed {
+        statement: first.header().id(),
+        removal: removal.header().id(),
+    }));
+    assert_eq!(stands(&w, one, &write)?, cut);
     hand(&mut w, one, &[&again])?;
     hand(
         &mut w,
@@ -949,7 +999,7 @@ fn a_second_acceptance_judges_again_what_the_removal_of_the_first_cut() -> Outco
         &[&founding, &lending, &first, &removal, &again, &write],
     )?;
     for node in [one, other] {
-        assert_eq!(stands(&w, node, &write)?, FINAL);
+        assert_eq!(stands(&w, node, &write)?, cut);
     }
     Ok(())
 }
@@ -1106,8 +1156,72 @@ fn a_node_whose_own_chain_forked_writes_nothing_more_in_it() -> Outcome {
     Ok(())
 }
 
+/// D1. The chain goes on past an entry whose content is refused. A node that
+/// holds it whole and a node that holds its header say the same of every
+/// other entry, whichever they held first.
 #[test]
-fn refused_content_takes_back_what_its_header_stood_for() -> Outcome {
+fn an_entry_after_a_refused_one_stands_the_same_beside_its_header() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        second,
+        guest,
+        receivers: [one, other],
+        ..
+    } = base()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    // The guest writes as a designated node, which it is not. Then it
+    // writes under its grant.
+    let refused = w.mesh.forge(guest, w.owner, w.project, note_of(b"1")?)?;
+    let after = w
+        .mesh
+        .write_under(guest, &grant, w.project, &note_of(b"2")?)?;
+    let not_designated = Verdict::Refused(Refusal::NotDesignated);
+
+    hand(&mut w, one, &[&grant])?;
+    assert_eq!(w.mesh.deliver_header(one, &refused)?, Verdict::Withheld);
+    assert_eq!(w.mesh.deliver(one, &after)?, Verdict::Accepted);
+    hand(&mut w, other, &[&grant])?;
+    assert_eq!(w.mesh.deliver(other, &refused)?, not_designated);
+    assert_eq!(w.mesh.deliver(other, &after)?, Verdict::Accepted);
+    for node in [one, other] {
+        assert_eq!(stands(&w, node, &after)?, FINAL);
+    }
+
+    // The content reaches the node that held the header. It shows nothing of
+    // it, and what came after stands as it did.
+    assert_eq!(w.mesh.deliver(one, &refused)?, not_designated);
+    for node in [one, other] {
+        w.mesh.restart(node)?;
+        let refused = refused.header().id();
+        let standing = w.mesh.node(node)?.standing_of(&refused).ok_or("kept")?;
+        assert!(standing.in_chain && !standing.is_permitted());
+        let kept = w
+            .mesh
+            .node(node)?
+            .journal()
+            .entry(&refused)?
+            .ok_or("kept")?;
+        assert_eq!(kept.shelf, Shelf::Held);
+        assert_eq!(stands(&w, node, &after)?, FINAL);
+    }
+    // A receipt names the end of the chain at both.
+    w.mesh.deliver(second, &grant)?;
+    w.mesh.deliver(second, &refused)?;
+    w.mesh.deliver(second, &after)?;
+    let receipt = w.mesh.receipt(second, w.project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.content().open()? else {
+        return Err("a receipt".into());
+    };
+    assert!(receipt.heads().contains(&head_of(&after)?));
+    Ok(())
+}
+
+/// D1. Two entries with one number fork their chain, though what one of them
+/// says is refused. A header says no more, so a node that holds headers alone
+/// finds the same fork.
+#[test]
+fn a_refused_entry_forks_its_chain_as_its_header_does() -> Outcome {
     let Base {
         mut w,
         granter,
@@ -1116,130 +1230,421 @@ fn refused_content_takes_back_what_its_header_stood_for() -> Outcome {
         ..
     } = base()?;
     let grant = w.mesh.grant(granter, w.project, guest, "note")?;
-    // The guest writes as a designated node, which it is not. Then it
-    // writes under its grant.
-    let change = w.mesh.change(guest, w.owner, note_of(b"1")?)?;
-    let refused = w
+    let write = w
         .mesh
-        .forge_content(guest, w.project, &Content::Change(Box::new(change)))?;
-    let mut change = w.mesh.change(guest, w.owner, note_of(b"2")?)?;
-    change.by = ActsBy::Statement(grant.header().id());
-    let after = w.mesh.forge_at(
-        guest,
-        Place::Next(Link::after(&head_of(&refused)?).ok_or("the chain is full")?),
-        &Content::Change(Box::new(change)),
-    )?;
-    // A header alone continues its chain, and the next entry stands on it.
-    w.mesh.deliver(one, &grant)?;
-    assert_eq!(w.mesh.deliver_header(one, &refused)?, Verdict::Withheld);
-    assert_eq!(w.mesh.deliver(one, &after)?, Verdict::Accepted);
-    // The content arrives and is refused. The node keeps it, since it held
-    // the header, and nothing stands on it any more.
-    let not_designated = Verdict::Refused(Refusal::NotDesignated);
-    assert_eq!(w.mesh.deliver(one, &refused)?, not_designated);
-    assert_eq!(
-        stands(&w, one, &refused)?,
-        Some((not_designated.clone(), false))
-    );
-    assert_eq!(w.mesh.shelf(one, &refused)?, Some(Shelf::Quarantined));
-    assert_eq!(w.mesh.shelf(one, &after)?, Some(Shelf::Quarantined));
-    // A node that saw the content first keeps neither.
-    w.mesh.deliver(other, &grant)?;
-    assert_eq!(w.mesh.deliver(other, &refused)?, not_designated);
-    assert!(matches!(
-        w.mesh.deliver(other, &after)?,
-        Verdict::Refused(Refusal::UnknownChain(_))
-    ));
+        .write_under(guest, &grant, w.project, &note_of(b"1")?)?;
+    let refused = twin_of_first(&w, guest, b"as a designated node")?;
+    for (node, whole) in [(one, true), (other, false)] {
+        hand(&mut w, node, &[&grant, &write])?;
+        if whole {
+            w.mesh.deliver(node, &refused)?;
+        } else {
+            w.mesh.deliver_header(node, &refused)?;
+        }
+        assert!(matches!(
+            stands(&w, node, &write)?,
+            Some((Verdict::Forked(_), false))
+        ));
+    }
     Ok(())
 }
 
+/// D1. What rests on a statement is not final beside a header that a voter
+/// signed, since that entry may be a removal. When it is, the content says
+/// so, and nothing final was taken back.
 #[test]
-fn refused_content_of_a_header_that_nothing_rests_on_is_refused() -> Outcome {
+fn a_voters_header_keeps_what_rests_on_a_statement_provisional() -> Outcome {
     let Base {
         mut w,
+        granter,
+        second,
         guest,
         receivers: [one, _],
         ..
     } = base()?;
-    let change = w.mesh.change(guest, w.owner, note_of(b"1")?)?;
-    let refused = w
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let write = w
         .mesh
-        .forge_content(guest, w.project, &Content::Change(Box::new(change)))?;
-    assert_eq!(w.mesh.deliver_header(one, &refused)?, Verdict::Withheld);
-    let not_designated = Verdict::Refused(Refusal::NotDesignated);
-    assert_eq!(w.mesh.deliver(one, &refused)?, not_designated);
-    assert_eq!(stands(&w, one, &refused)?, Some((not_designated, false)));
-    assert_eq!(w.mesh.shelf(one, &refused)?, Some(Shelf::Quarantined));
+        .write_under(guest, &grant, w.project, &note_of(b"1")?)?;
+    let own = w.mesh.write(second, w.project, "note", "title", b"own")?;
+    let removal = remove(&mut w, granter, &grant, Vec::new())?;
+    hand(&mut w, one, &[&grant, &write, &own])?;
+    assert_eq!(stands(&w, one, &write)?, FINAL);
+    assert_eq!(w.mesh.deliver_header(one, &removal)?, Verdict::Withheld);
+    assert_eq!(stands(&w, one, &write)?, FOR_NOW);
+    // An owner's own write rests on no statement.
+    assert_eq!(stands(&w, one, &own)?, FINAL);
+    hand(&mut w, one, &[&removal])?;
+    assert_eq!(
+        stands(&w, one, &write)?,
+        Some(lapsed(Lapse::Removed {
+            statement: grant.header().id(),
+            removal: removal.header().id(),
+        }))
+    );
     Ok(())
 }
 
+/// The owner lends its second node to the guest's principal.
+struct Lent {
+    b: Base,
+    under: Root,
+    founding: Entry,
+    lending: Entry,
+    accepted: Entry,
+}
+
+impl Lent {
+    fn write(&mut self, value: &[u8]) -> Outcome<Entry> {
+        let Root::Principal(borrower) = self.under else {
+            return Err("a principal".into());
+        };
+        self.b.w.mesh.act_for(
+            self.b.second,
+            borrower,
+            &self.lending,
+            self.under,
+            &note_of(value)?,
+        )
+    }
+
+    /// The lender withdraws, naming `last`.
+    fn withdraw(&mut self, last: Vec<ChainHead>) -> Outcome<Entry> {
+        let removal = Removal::new(Removed::Statement(self.lending.header().id()), last)
+            .ok_or("a removal names each chain once")?;
+        let granter = self.b.granter;
+        self.b.w.mesh.deliver(granter, &self.founding)?;
+        self.b.w.mesh.deliver(granter, &self.lending)?;
+        Ok(self
+            .b
+            .w
+            .mesh
+            .node_mut(granter)?
+            .state(self.under, Statement::Removal(removal))?)
+    }
+
+    /// The borrower's receipt over `heads`.
+    fn receipt(&self, heads: &[&Entry]) -> Outcome<Entry> {
+        let Root::Principal(borrower) = self.under else {
+            return Err("a principal".into());
+        };
+        receipt(&self.b.w, self.b.guest, (borrower, self.under), heads, 1)
+    }
+}
+
+fn lent() -> Outcome<Lent> {
+    let mut b = base()?;
+    let (guest, second) = (b.guest, b.second);
+    let (borrower, founding) = b.w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
+    b.w.mesh.deliver(second, &founding)?;
+    let lending = b.w.mesh.lend(second, borrower)?;
+    b.w.mesh.deliver(guest, &lending)?;
+    let accepted = b.w.mesh.accept_lending(guest, &lending)?;
+    Ok(Lent {
+        b,
+        under: Root::Principal(borrower),
+        founding,
+        lending,
+        accepted,
+    })
+}
+
+/// D2. The lending, its acceptance and the write under it, each handed over
+/// once, in every order.
 #[test]
-fn content_does_not_rest_on_what_its_own_header_let_in() -> Outcome {
+fn a_lent_write_ends_the_same_in_any_order_of_one_delivery_each() -> Outcome {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let mut l = lent()?;
+        let write = l.write(b"1")?;
+        // Another entry of the lent node's chain comes first, so the write
+        // can arrive before the lending does.
+        let three = [&l.lending, &l.accepted, &write];
+        let one = l.b.receivers[0];
+        l.b.w.mesh.deliver(one, &l.founding)?;
+        l.b.w.mesh.deliver_header(one, &l.lending)?;
+        for index in order {
+            l.b.w.mesh.deliver(one, three[index])?;
+        }
+        for entry in three {
+            assert_eq!(stands(&l.b.w, one, entry)?, FINAL, "{order:?}");
+        }
+    }
+    Ok(())
+}
+
+/// D3. A node keeps the entries of a key that nothing accepted names, whole
+/// or as headers, in quarantine. It names their chain in no receipt. A
+/// statement that names the key has them judged then.
+#[test]
+fn an_unnamed_signers_entries_wait_until_something_accepted_names_it() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        second,
+        guest,
+        receivers: [one, _],
+        ..
+    } = base()?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let mut writes = Vec::new();
+    for value in [b"1", b"2", b"3"] {
+        writes.push(
+            w.mesh
+                .write_under(guest, &grant, w.project, &note_of(value)?)?,
+        );
+    }
+    let waits = Verdict::Pending(Awaiting::Naming(w.mesh.node(guest)?.id()));
+    for node in [one, second] {
+        assert_eq!(w.mesh.deliver_header(node, &writes[0])?, waits);
+        assert!(matches!(
+            w.mesh.deliver(node, &writes[1])?,
+            Verdict::Pending(Awaiting::Statement(_))
+        ));
+        assert_eq!(w.mesh.deliver_header(node, &writes[2])?, waits);
+        for write in &writes {
+            assert_eq!(w.mesh.shelf(node, write)?, Some(Shelf::Quarantined));
+        }
+    }
+    let chain = writes[0].header().chain();
+    // The signer holds an entry of its own, so a receipt has one to name.
+    w.mesh.write(second, w.project, "own", "title", b"own")?;
+    assert!(!names(&w.mesh.receipt(second, w.project)?, chain)?);
+    for node in [one, second] {
+        assert_eq!(w.mesh.deliver(node, &grant)?, Verdict::Accepted);
+        assert_eq!(
+            stands(&w, node, &writes[0])?,
+            Some((Verdict::Withheld, false))
+        );
+        assert_eq!(stands(&w, node, &writes[1])?, FINAL);
+        assert_eq!(
+            stands(&w, node, &writes[2])?,
+            Some((Verdict::Withheld, false))
+        );
+    }
+    assert!(names(&w.mesh.receipt(second, w.project)?, chain)?);
+    Ok(())
+}
+
+/// D3. An offer nobody accepted names nobody: its chain is in no receipt.
+#[test]
+fn a_lending_that_nobody_accepted_puts_its_chain_in_no_receipt() -> Outcome {
     let Base {
         mut w,
         second: lent,
         guest,
-        receivers: [one, other],
         ..
     } = base()?;
     let (borrower, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
-    let under_borrower = Root::Principal(borrower);
+    let root = Root::Principal(borrower);
     w.mesh.deliver(lent, &founding)?;
-    // The lent node writes under its lending before any acceptance, and
-    // then lends itself a second time.
     let lending = w.mesh.lend(lent, borrower)?;
-    let write = w
-        .mesh
-        .act_for(lent, borrower, &lending, under_borrower, &note_of(b"1")?)?;
-    let again = Statement::Lending(myko_entry::Lending {
-        lender: w.owner,
-        node: w.mesh.node(lent)?.id(),
-        borrower,
-        not_before: None,
-        not_after: Some(WallTime(5_000)),
-    });
-    let second_lending = w.mesh.forge_at(
-        lent,
-        Place::Next(Link::after(&head_of(&write)?).ok_or("the chain is full")?),
-        &Content::Statement(Box::new(again)),
-    )?;
-    // The borrower accepts the second lending, and after that the first.
-    // So its acceptance of the first rests on the write, through the
-    // second lending.
-    let accepts = |lending: &Entry| {
-        Content::Statement(Box::new(Statement::LendingAccepted(
-            myko_entry::LendingAccepted {
-                lending: lending.header().id(),
-            },
-        )))
-    };
-    let accepted_second = w
-        .mesh
-        .forge_content(guest, under_borrower, &accepts(&second_lending))?;
-    let accepted_first = w.mesh.forge_at(
-        guest,
-        Place::Next(Link::after(&head_of(&accepted_second)?).ok_or("the chain is full")?),
-        &accepts(&lending),
-    )?;
-    let after = [&second_lending, &accepted_second, &accepted_first];
+    assert_eq!(w.mesh.deliver(guest, &lending)?, Verdict::Accepted);
+    let chain = lending.header().chain();
+    let before = w.mesh.receipt(guest, root)?;
+    assert!(!names(&before, chain)?);
+    w.mesh.accept_lending(guest, &lending)?;
+    let after = w.mesh.receipt(guest, root)?;
+    assert!(names(&after, chain)?);
+    Ok(())
+}
 
-    // The write's header alone lets the rest in.
-    hand(&mut w, one, &[&founding, &lending])?;
-    assert_eq!(w.mesh.deliver_header(one, &write)?, Verdict::Withheld);
-    for entry in after {
-        assert_eq!(w.mesh.deliver(one, entry)?, Verdict::Accepted);
+/// Whether a receipt names a head of `chain`.
+fn names(entry: &Entry, chain: ChainId) -> Outcome<bool> {
+    let Opened::Content(Content::Receipt(receipt)) = entry.content().open()? else {
+        return Err("a receipt".into());
+    };
+    Ok(receipt.heads().iter().any(|head| head.chain == chain))
+}
+
+/// D5. A lender withdraws and names no entry of the lent node's chain. What
+/// the borrower's receipt covered before its signer saw the removal stands,
+/// and nothing else does.
+#[test]
+fn a_lenders_removal_that_names_no_entry_leaves_finished_work() -> Outcome {
+    let mut l = lent()?;
+    let finished = l.write(b"finished")?;
+    let open = l.write(b"open")?;
+    let seen = l.receipt(&[&finished])?;
+    let removal = l.withdraw(Vec::new())?;
+    // The borrower's signer saw the removal, and covers all of the chain.
+    let too_late = l.receipt(&[&open, &removal])?;
+    let [one, other] = l.b.receivers;
+    let cut = Some(lapsed(Lapse::Removed {
+        statement: l.lending.header().id(),
+        removal: removal.header().id(),
+    }));
+    let order = [
+        &l.founding,
+        &l.lending,
+        &l.accepted,
+        &finished,
+        &open,
+        &removal,
+    ];
+    hand(&mut l.b.w, one, &order)?;
+    // No receipt says that any of it was finished.
+    for entry in [&finished, &open] {
+        assert_eq!(stands(&l.b.w, one, entry)?, cut);
     }
-    // Its content needs the acceptance, which needs the write. Neither
-    // stands, as on a node that held the write whole from the start.
-    let no_acceptance = Verdict::Refused(Refusal::NoAcceptance);
-    assert_eq!(w.mesh.deliver(one, &write)?, no_acceptance);
-    for entry in after {
-        assert_eq!(w.mesh.shelf(one, entry)?, Some(Shelf::Quarantined));
+    hand(&mut l.b.w, one, &[&seen, &too_late])?;
+    hand(
+        &mut l.b.w,
+        other,
+        &[
+            &l.founding,
+            &l.lending,
+            &l.accepted,
+            &seen,
+            &removal,
+            &too_late,
+            &finished,
+            &open,
+        ],
+    )?;
+    for node in [one, other] {
+        assert_eq!(stands(&l.b.w, node, &finished)?, FINAL);
+        assert_eq!(stands(&l.b.w, node, &open)?, cut);
     }
-    hand(&mut w, other, &[&founding, &lending])?;
-    assert_eq!(w.mesh.deliver(other, &write)?, no_acceptance);
-    for entry in after {
-        assert!(matches!(w.mesh.deliver(other, entry)?, Verdict::Pending(_)));
-    }
+    Ok(())
+}
+
+/// D5. A removal that names an entry says itself where the work ends, and no
+/// receipt carries a write past it.
+#[test]
+fn a_lenders_removal_that_names_an_entry_ends_the_work_there() -> Outcome {
+    let mut l = lent()?;
+    let first = l.write(b"1")?;
+    let second = l.write(b"2")?;
+    let seen = l.receipt(&[&second])?;
+    let removal = l.withdraw(vec![head_of(&first)?])?;
+    let one = l.b.receivers[0];
+    hand(
+        &mut l.b.w,
+        one,
+        &[
+            &l.founding,
+            &l.lending,
+            &l.accepted,
+            &first,
+            &second,
+            &seen,
+            &removal,
+        ],
+    )?;
+    assert_eq!(stands(&l.b.w, one, &first)?, FINAL);
+    assert!(matches!(
+        stands(&l.b.w, one, &second)?,
+        Some((Verdict::NotInForce(Lapse::Removed { .. }), false))
+    ));
+    Ok(())
+}
+
+/// A receipt names its signer by node and by key. A voter's node named by
+/// another key signs nothing.
+#[test]
+fn a_receipt_is_signed_with_the_key_the_list_gives_its_signer() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        second,
+        third,
+        receivers: [one, _],
+        ..
+    } = base()?;
+    let write = w.mesh.write(granter, w.project, "note", "title", b"1")?;
+    // The third node signs, and names the second as the signer. Both vote.
+    let stolen = Receipt::new(
+        w.owner,
+        ListVersion::FIRST,
+        w.mesh.node(second)?.id(),
+        vec![head_of(&write)?],
+        WallTime(1),
+    )
+    .ok_or("a receipt")?;
+    let stolen = w
+        .mesh
+        .forge_content(third, w.project, &Content::Receipt(stolen))?;
+    hand(&mut w, one, &[&write])?;
+    assert_eq!(
+        w.mesh.deliver(one, &stolen)?,
+        Verdict::Refused(Refusal::NotAReceiptSigner)
+    );
+    Ok(())
+}
+
+/// A link names the entry before it in its own chain. One that names an
+/// entry of another chain, with the right number, is broken.
+#[test]
+fn a_link_into_another_chain_is_broken() -> Outcome {
+    let Base {
+        mut w,
+        granter,
+        second,
+        receivers: [one, other],
+        ..
+    } = base()?;
+    let own = w.mesh.write(second, w.project, "note", "title", b"own")?;
+    let theirs = w.mesh.write(granter, w.project, "note", "title", b"1")?;
+    let mut before = head_of(&own)?;
+    before.entry = theirs.header().id();
+    let change = w.mesh.change(second, w.owner, note_of(b"2")?)?;
+    let crossed = w.mesh.forge_at(
+        second,
+        Place::Next(Link::after(&before).ok_or("the chain is full")?),
+        &Content::Change(Box::new(change)),
+    )?;
+    let broken = Verdict::Refused(Refusal::BrokenLink);
+    hand(&mut w, one, &[&own, &theirs])?;
+    assert_eq!(w.mesh.deliver(one, &crossed)?, broken);
+    // Whichever comes first.
+    hand(&mut w, other, &[&own])?;
+    assert!(matches!(
+        w.mesh.deliver(other, &crossed)?,
+        Verdict::Pending(_)
+    ));
+    hand(&mut w, other, &[&theirs])?;
+    assert_eq!(stands(&w, other, &crossed)?, Some((broken, false)));
+    Ok(())
+}
+
+/// A head counts as known when a receipt signer of the owner named it. One
+/// that any other key named moves nothing.
+#[test]
+fn a_head_that_no_receipt_signer_named_is_not_known() -> Outcome {
+    let silent = Roles {
+        signs: Signs::Nothing,
+        hosts_proof_page: false,
+    };
+    let (mut w, [writer, signer, reader, member]) = World::with([
+        ("a", EVERY_ROLE),
+        ("b", EVERY_ROLE),
+        ("c", EVERY_ROLE),
+        ("silent", silent),
+    ])?;
+    let first = w.mesh.write(writer, w.project, "note", "title", b"1")?;
+    let second = w.mesh.write(writer, w.project, "note", "title", b"2")?;
+    hand(&mut w, reader, &[&first])?;
+    let chain = first.header().chain();
+    let current = HeadReading::Current(head_of(&first)?);
+    let theirs = (w.owner, w.project);
+    let claimed = receipt(&w, member, theirs, &[&second], 1)?;
+    assert_eq!(
+        w.mesh.deliver(reader, &claimed)?,
+        Verdict::Refused(Refusal::NotAReceiptSigner)
+    );
+    assert_eq!(w.mesh.node(reader)?.head(&chain)?, current);
+    let named = receipt(&w, signer, theirs, &[&second], 1)?;
+    hand(&mut w, reader, &[&named])?;
+    assert!(matches!(
+        w.mesh.node(reader)?.head(&chain)?,
+        HeadReading::Behind { .. }
+    ));
     Ok(())
 }

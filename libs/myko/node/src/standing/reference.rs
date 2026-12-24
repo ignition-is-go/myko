@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    ChainHead, ChainId, Content, Durable, EntryId, Holder, NodeId, PrincipalId, PublicKey, Root,
-    Sequence, Statement, WallTime,
+    ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PublicKey,
+    Root, Sequence, Statement, WallTime,
 };
 
-use super::{Kept, Standing, View, admit, judge, principal};
+use super::{Admission, Kept, Standing, View, admit, answer, judge, link, principal};
 
 /// How each entry of `kept` stands at `now`.
 ///
@@ -34,44 +34,68 @@ pub fn standing<'a>(
                 Some((durable.header().id(), Kept::of(durable, *opening)))
             })
             .collect(),
-        admitted: BTreeSet::new(),
+        linked: BTreeSet::new(),
+        in_chain: BTreeSet::new(),
+        permitted: BTreeSet::new(),
     };
-    let set = set.admit_all();
+    let set = set.link_all().permit_all();
     set.kept
         .values()
-        .map(|kept| (kept.id, judge(&set, kept, now).standing))
+        .map(|kept| (kept.id, answer(&set, kept, &judge(&set, kept, now))))
         .collect()
 }
 
-/// A kept set and the entries of it that are admitted.
+/// A kept set, the entries of it that are linked, and those that are in
+/// their chain and permitted.
 struct Set {
     kept: BTreeMap<EntryId, Kept>,
-    admitted: BTreeSet<EntryId>,
+    linked: BTreeSet<EntryId>,
+    in_chain: BTreeSet<EntryId>,
+    permitted: BTreeSet<EntryId>,
 }
 
 impl Set {
-    /// Admits entries until no more can be. Admission asks only whether
-    /// other entries are admitted, and one more admitted entry never takes
-    /// another out, so the order the entries are tried in plays no part.
-    /// They are tried by number, since an entry needs the one before it.
-    fn admit_all(mut self) -> Self {
+    /// Links entries by number, since an entry needs the one before it.
+    fn link_all(mut self) -> Self {
         let mut order: Vec<(Sequence, EntryId)> = self
             .kept
             .values()
             .map(|kept| (kept.number, kept.id))
             .collect();
         order.sort_unstable();
+        for (_, id) in order {
+            if self
+                .kept
+                .get(&id)
+                .is_some_and(|kept| link(&self, kept).is_ok())
+            {
+                self.linked.insert(id);
+            }
+        }
+        self
+    }
+
+    /// Permits linked entries until no more can be. Permission asks only
+    /// whether other entries are permitted, and one more never takes another
+    /// out, so the order the entries are tried in plays no part.
+    fn permit_all(mut self) -> Self {
         loop {
             let mut grew = false;
-            for (_, id) in &order {
-                let admissible = !self.admitted.contains(id)
-                    && self
-                        .kept
-                        .get(id)
-                        .is_some_and(|kept| admit(&self, kept).is_ok());
-                if admissible {
-                    self.admitted.insert(*id);
-                    grew = true;
+            for id in self.linked.clone() {
+                let Some(kept) = self.kept.get(&id) else {
+                    continue;
+                };
+                if self.permitted.contains(&id) {
+                    continue;
+                }
+                match admit(&self, kept) {
+                    Admission::Unnamed(_) => {}
+                    Admission::Not(_) => grew |= self.in_chain.insert(id),
+                    Admission::Permitted => {
+                        self.in_chain.insert(id);
+                        self.permitted.insert(id);
+                        grew = true;
+                    }
                 }
             }
             if !grew {
@@ -80,14 +104,20 @@ impl Set {
         }
     }
 
-    fn admitted(&self) -> impl Iterator<Item = &Kept> {
+    fn linked(&self) -> impl Iterator<Item = &Kept> {
         self.kept
             .values()
-            .filter(|kept| self.admitted.contains(&kept.id))
+            .filter(|kept| self.linked.contains(&kept.id))
+    }
+
+    fn permitted(&self) -> impl Iterator<Item = &Kept> {
+        self.kept
+            .values()
+            .filter(|kept| self.permitted.contains(&kept.id))
     }
 
     fn statements(&self) -> impl Iterator<Item = (&Kept, &Statement)> {
-        self.admitted()
+        self.permitted()
             .filter_map(|kept| Some((kept, kept.statement()?)))
     }
 }
@@ -97,25 +127,16 @@ impl View for Set {
         self.kept.get(id)
     }
 
-    fn is_admitted(&self, id: &EntryId) -> bool {
-        self.admitted.contains(id)
+    fn is_linked(&self, id: &EntryId) -> bool {
+        self.linked.contains(id)
+    }
+
+    fn is_permitted(&self, id: &EntryId) -> bool {
+        self.permitted.contains(id)
     }
 
     fn founding(&self, root: &Root) -> Option<&Kept> {
-        self.admitted().find(|kept| kept.founds == Some(*root))
-    }
-
-    fn grants_to(&self, root: &Root, holder: &PrincipalId) -> Vec<EntryId> {
-        self.statements()
-            .filter(|(kept, statement)| {
-                kept.root == *root
-                    && matches!(
-                        statement,
-                        Statement::Grant(grant) if grant.holder == Holder::Principal(*holder)
-                    )
-            })
-            .map(|(kept, _)| kept.id)
-            .collect()
+        self.permitted().find(|kept| kept.founds == Some(*root))
     }
 
     fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId> {
@@ -143,26 +164,44 @@ impl View for Set {
             .collect()
     }
 
-    fn names(&self, root: &Root, node: &NodeId) -> bool {
-        self.statements()
-            .filter(|(kept, _)| kept.root == *root)
-            .any(|(_, statement)| match statement {
-                Statement::ActsFor(acts) => acts.node == *node,
-                Statement::Lending(lending) => lending.node == *node,
-                Statement::Grant(grant) => match grant.holder {
-                    Holder::Node(holder) => holder == *node,
-                    Holder::Principal(holder) => principal(self, &holder)
-                        .is_some_and(|founding| founding.nodes.member(node).is_some()),
-                },
-                Statement::NodeKey(_) | Statement::LendingAccepted(_) | Statement::Removal(_) => {
-                    false
-                }
-            })
+    fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
+        let node = NodeId::of_first_key(key);
+        let lists = |nodes: &NodeList| nodes.members().iter().any(|member| member.key == *key);
+        let votes = |nodes: &NodeList| {
+            nodes
+                .members()
+                .iter()
+                .any(|member| member.key == *key && member.roles.votes())
+        };
+        super::owner(self, root).is_ok_and(|owner| lists(owner.nodes))
+            || self
+                .statements()
+                .filter(|(kept, _)| kept.root == *root)
+                .any(|(_, statement)| match statement {
+                    Statement::ActsFor(acts) => acts.node == node,
+                    Statement::Grant(Grant { holder, .. }) => match holder {
+                        Holder::Node(holder) => *holder == node,
+                        Holder::Principal(holder) => {
+                            principal(self, holder).is_some_and(|founding| lists(&founding.nodes))
+                        }
+                    },
+                    Statement::LendingAccepted(accepted) => {
+                        match self.kept.get(&accepted.lending).and_then(Kept::statement) {
+                            Some(Statement::Lending(lending)) => {
+                                lending.node == node
+                                    || principal(self, &lending.lender)
+                                        .is_some_and(|founding| votes(&founding.nodes))
+                            }
+                            _ => false,
+                        }
+                    }
+                    Statement::NodeKey(_) | Statement::Lending(_) | Statement::Removal(_) => false,
+                })
     }
 
     fn fork_point(&self, chain: &ChainId) -> Option<Sequence> {
         let mut seen = BTreeSet::new();
-        self.admitted()
+        self.linked()
             .filter(|kept| kept.chain == *chain)
             .filter(|kept| !seen.insert(kept.number))
             .map(|kept| kept.number)
@@ -170,14 +209,14 @@ impl View for Set {
     }
 
     fn has_twin(&self, kept: &Kept) -> bool {
-        self.admitted().any(|other| {
+        self.linked().any(|other| {
             other.chain == kept.chain && other.number == kept.number && other.id != kept.id
         })
     }
 
     fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
         let fork = self.fork_point(signer);
-        self.admitted()
+        self.permitted()
             .filter(|kept| kept.chain == *signer && fork.is_none_or(|fork| kept.number < fork))
             .filter_map(|kept| {
                 let head = kept
@@ -191,16 +230,27 @@ impl View for Set {
             .map(|(_, head)| head)
     }
 
-    fn receipts_naming(&self, chain: &ChainId) -> Vec<EntryId> {
-        self.admitted()
+    fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+        self.permitted()
             .filter(|kept| {
                 matches!(
                     &kept.body,
-                    super::Body::Read(Content::Receipt(receipt))
-                        if receipt.heads().iter().any(|head| head.chain == *chain)
+                    super::Body::Read(Content::Receipt(receipt)) if receipt
+                        .heads()
+                        .iter()
+                        .any(|head| head.chain == *chain && head.number >= number)
                 )
             })
             .map(|kept| kept.id)
             .collect()
+    }
+
+    fn hides(&self, root: &Root, key: &PublicKey) -> bool {
+        self.kept.values().any(|kept| {
+            kept.root == *root
+                && kept.key == *key
+                && kept.is_hidden()
+                && self.in_chain.contains(&kept.id)
+        })
     }
 }

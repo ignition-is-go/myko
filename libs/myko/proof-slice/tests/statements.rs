@@ -10,8 +10,8 @@
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Content, EntityRef, Entry, EntryId, Grant, Holder, Lending,
-    LendingAccepted, Link, ListVersion, NodeKey, Place, PrincipalId, Receipt, Removal, Removed,
-    Root, Scope, Statement, Subject, TypeName, WallTime,
+    LendingAccepted, Link, ListVersion, NodeKey, Opens, Place, PrincipalId, Receipt, Removal,
+    Removed, Root, Scope, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Awaiting, Draft, Lapse, Missing, Refusal, Verdict, WriteError};
@@ -53,8 +53,7 @@ fn forged(w: &World, by: Who, root: Root, statement: Statement) -> Outcome<Entry
 }
 
 /// A write `by` signs for `made_for`, naming `statement`, without `by`'s
-/// own checks. It is the first entry of `by`'s chain each time, since `by`
-/// keeps none of them.
+/// own checks.
 fn under(
     w: &World,
     by: Who,
@@ -237,6 +236,8 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
         Verdict::Refused(Refusal::NotTheirStatement)
     );
     let not_its_node = forged(&w, lent, under_borrower, lending(&w, stranger)?)?;
+    // The lent node keeps what its key signed, so its next entry follows.
+    w.mesh.deliver(lent, &not_its_node)?;
     assert_eq!(
         w.mesh.deliver(other, &not_its_node)?,
         Verdict::Refused(Refusal::NotTheirNode)
@@ -251,6 +252,7 @@ fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borr
     // it is, and waits.
     let late = w.mesh.start("late")?;
     assert_eq!(w.mesh.deliver(late, &borrower_founding)?, Verdict::Accepted);
+    w.mesh.deliver(late, &not_its_node)?;
     assert_eq!(
         w.mesh.deliver(late, &offer)?,
         Verdict::Pending(Awaiting::Founding(Root::Principal(w.owner)))
@@ -359,6 +361,7 @@ fn an_acceptance_of_one_lending_does_not_stand_for_another() -> Outcome {
         Verdict::Refused(Refusal::NoAcceptance)
     );
     // The lent node's own checks give the same two answers.
+    w.mesh.deliver(lent, &unaccepted)?;
     refused_to_write(
         w.mesh
             .node_mut(lent)?
@@ -595,11 +598,7 @@ fn a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant() -> O
     let draft = relaxed("note", "t", b"x")?;
     let waiting = Verdict::Pending(Awaiting::Grant(person));
 
-    // With no grant the write is never shown. It waits, because a grant and
-    // a write sit in two chains and either may arrive first.
-    let write = w.mesh.forge(device, person, w.project, draft.clone())?;
-    assert_eq!(w.mesh.deliver(peer, &write)?, waiting);
-    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Quarantined));
+    // With no grant the person's node writes nothing.
     refused_to_write(
         w.mesh
             .node_mut(device)?
@@ -607,15 +606,13 @@ fn a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant() -> O
         &waiting,
     )?;
 
-    // A node the person did not designate cannot use the person's grant.
-    let not_its_node = w.mesh.forge(stranger, person, w.project, draft)?;
-    assert_eq!(
-        w.mesh.deliver(peer, &not_its_node)?,
-        Verdict::Refused(Refusal::NotDesignated)
-    );
-
-    // A grant of another type, a grant to read, and a grant to a node do
-    // not cover it.
+    // A grant of another type, a grant to read and a grant to a node do not
+    // cover it, and a write that names one of them is refused.
+    let as_person = |w: &World, by: Who, grant: &Entry| -> Outcome<Entry> {
+        let change = w.mesh.change_as(by, person, grant, draft.clone())?;
+        w.mesh
+            .forge_content(by, w.project, &Content::Change(Box::new(change)))
+    };
     let task = TypeName::new(&note().package, "Task", 1);
     let another_type = w.mesh.grant_type(granter, w.project, person, &task)?;
     let to_read = state(
@@ -632,23 +629,33 @@ fn a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant() -> O
     )?;
     let whole = grant_to(&w, device, Access::Write, Scope::Root)?;
     let to_a_node = state(&mut w.mesh, granter, w.project, whole)?;
-    for grant in [&another_type, &to_read, &to_a_node] {
+    for (grant, refusal) in [
+        (&another_type, Refusal::OutsideGrant),
+        (&to_read, Refusal::OutsideGrant),
+        (&to_a_node, Refusal::NotTheStatedActor),
+    ] {
         assert_eq!(w.mesh.deliver(peer, grant)?, Verdict::Accepted);
-        assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Quarantined));
+        let write = as_person(&w, device, grant)?;
+        assert_eq!(w.mesh.deliver(peer, &write)?, Verdict::Refused(refusal));
     }
 
+    // A write waits for the grant it names, since the two sit in two chains
+    // and either may arrive first.
     let grant = w.mesh.grant_type(granter, w.project, person, &note())?;
+    let write = as_person(&w, device, &grant)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &write)?,
+        Verdict::Pending(Awaiting::Statement(grant.header().id()))
+    );
     assert_eq!(w.mesh.deliver(peer, &grant)?, Verdict::Accepted);
     assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
-    assert_eq!(w.mesh.deliver(granter, &write)?, Verdict::Accepted);
 
-    // One grant in force is enough, whatever became of another.
-    let removal = state(&mut w.mesh, granter, w.project, removal_of(&grant, &[])?)?;
-    assert_eq!(w.mesh.deliver(peer, &removal)?, Verdict::Accepted);
-    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Held));
-    let again = w.mesh.grant_type(granter, w.project, person, &note())?;
-    assert_eq!(w.mesh.deliver(peer, &again)?, Verdict::Accepted);
-    assert_eq!(w.mesh.shelf(peer, &write)?, Some(Shelf::Accepted));
+    // A node the person did not designate cannot use the person's grant.
+    let not_its_node = as_person(&w, stranger, &grant)?;
+    assert_eq!(
+        w.mesh.deliver(peer, &not_its_node)?,
+        Verdict::Refused(Refusal::NotDesignated)
+    );
     Ok(())
 }
 
@@ -799,7 +806,13 @@ fn a_first_key_states_its_own_node_id_and_no_other() -> Outcome {
         // True of the other node, and signed by a key that is not its.
         (granter, stated(other_id, other_key)),
     ] {
-        let entry = forged(&w, guest, w.project, wrong)?;
+        let first = Place::First {
+            key: guest_key,
+            opens: Opens::Under(w.project),
+        };
+        let entry = w
+            .mesh
+            .forge_at(guest, first, &Content::Statement(Box::new(wrong)))?;
         assert_eq!(
             w.mesh.deliver(receiver, &entry)?,
             Verdict::Unjudged(Missing::KeyReplacement)
@@ -823,7 +836,8 @@ fn a_node_key_statement_waits_until_something_accepted_names_its_node() -> Outco
         }))
     };
     // Each way a statement under the root names a node: it acts for the
-    // owner, it holds a grant, it is lent, or its principal holds a grant.
+    // owner, it holds a grant, it is lent and accepted, or its principal
+    // holds a grant.
     for way in 0..4 {
         let (mut w, [granter, peer, _], guest) = with_guest()?;
         let unnamed = Verdict::Pending(Awaiting::Naming(w.mesh.node(guest)?.id()));
@@ -855,7 +869,10 @@ fn a_node_key_statement_waits_until_something_accepted_names_its_node() -> Outco
                 // under the owner's own root.
                 let (_, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;
                 let lending = w.mesh.lend(guest, w.owner)?;
-                (Root::Principal(w.owner), vec![founding, lending])
+                w.mesh.deliver(granter, &founding)?;
+                w.mesh.deliver(granter, &lending)?;
+                let accepted = w.mesh.accept_lending(granter, &lending)?;
+                (Root::Principal(w.owner), vec![founding, lending, accepted])
             }
             _ => {
                 let (theirs, founding) = w.mesh.found_principal(guest, &[(guest, EVERY_ROLE)])?;

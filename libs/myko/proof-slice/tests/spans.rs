@@ -92,7 +92,7 @@ fn timed(kind: Kind) -> Outcome<Timed> {
                 not_after,
             });
             let statement = w.mesh.node_mut(granter)?.state(w.project, stated)?;
-            let change = w.mesh.change(guest, person, draft)?;
+            let change = w.mesh.change_as(guest, person, &statement, draft)?;
             let write =
                 w.mesh
                     .forge_content(guest, w.project, &Content::Change(Box::new(change)))?;

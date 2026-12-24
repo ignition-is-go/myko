@@ -10,8 +10,8 @@
 use myko_entry::{
     Authority, ChainId, Content, Control, Delivery, Opened, PublicKey, Root, Sequence, WallTime,
 };
-use myko_journal::{Journal, JournalError, Record, Shelf};
-use myko_node::standing;
+use myko_journal::{Journal, JournalError, Record};
+use myko_node::{Standing, standing};
 
 /// Everything `journal` holds of every chain up to its first gap. What is
 /// past a gap is in quarantine.
@@ -35,10 +35,10 @@ pub fn held(journal: &impl Journal) -> Result<Vec<Record>, JournalError> {
 /// `held`. The shelf of each is not read.
 ///
 /// It is the greatest major that the root's founding or a level decision
-/// names, among the entries that the standing function admits and that are
-/// held with their content. Whether an admitted entry is in force plays no
+/// names, among the entries that the standing function permits and that are
+/// held with their content. Whether a permitted entry is in force plays no
 /// part, so a decision whose carrier forked counts. The clock decides force
-/// and never admission, so the function is asked at time zero.
+/// and never permission, so the function is asked at time zero.
 #[must_use]
 pub fn level(held: &[Record], root: &Root, package: &str) -> Option<u32> {
     let stands = standing(held.iter().map(Record::durable), WallTime(0));
@@ -46,7 +46,7 @@ pub fn level(held: &[Record], root: &Root, package: &str) -> Option<u32> {
         .filter(|record| {
             stands
                 .get(&record.header().id())
-                .is_some_and(|standing| standing.shelf() != Shelf::Quarantined)
+                .is_some_and(Standing::is_permitted)
         })
         .filter(|record| {
             opening(held, &record.header().chain()).is_some_and(|(_, under)| under == *root)

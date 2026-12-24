@@ -1,4 +1,10 @@
-use std::{cell::Cell, collections::BTreeMap, error::Error, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    error::Error,
+    rc::Rc,
+    sync::Arc,
+};
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Authority, CONTROL, ChainHead, ChainId, Change, Content, Decision,
@@ -11,7 +17,7 @@ use myko_entry::{
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
-    Migration, Node, Shown, Verdict, WriteError, standing,
+    Migration, Node, Refusal, Shown, Standing, Verdict, WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -82,7 +88,7 @@ pub struct Mesh {
     /// The last entry signed for each chain without its node's own checks.
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
-    forged: BTreeMap<ChainId, ChainHead>,
+    forged: RefCell<BTreeMap<ChainId, ChainHead>>,
     /// A case that measures cost, or holds very many entries, sets this.
     /// Every other delivery is followed by [`Mesh::audit`].
     pub unaudited: bool,
@@ -441,7 +447,8 @@ impl Mesh {
         self.forge_content(by, root, &content)
     }
 
-    /// The change `by` would write for `owner` as a designated node.
+    /// The change `by` would write for the root's `owner` as a designated
+    /// node.
     pub fn change(&self, by: Who, owner: PrincipalId, draft: Draft) -> Outcome<Change> {
         Ok(Change {
             writer: self.node(by)?.id(),
@@ -455,6 +462,23 @@ impl Mesh {
             fresh_proof: None,
             time: WallTime(self.clock.get()),
         })
+    }
+
+    /// The change a person would write under `grant`, on `by`, a node on that
+    /// person's own list. Nothing checks it.
+    pub fn change_as(
+        &self,
+        by: Who,
+        person: PrincipalId,
+        grant: &Entry,
+        draft: Draft,
+    ) -> Outcome<Change> {
+        let mut change = self.change(by, person, draft)?;
+        change.by = ActsBy::Grant {
+            grant: grant.header().id(),
+            list: ListVersion::FIRST,
+        };
+        Ok(change)
     }
 
     /// As `forge`, claiming designation on the node list at `list`.
@@ -504,30 +528,32 @@ impl Mesh {
         .sign(key))
     }
 
-    /// Any content signed with `by`'s key, placed after the head of `by`'s
-    /// chain under `root`, without `by`'s own checks.
+    /// Any content signed with `by`'s key after the last entry of `by`'s
+    /// chain under `root`, without `by`'s own checks. The ones signed here
+    /// that `by` does not hold count, so a case signs several in a row and
+    /// forks no chain. [`Mesh::forge_at`] forks one on purpose.
     pub fn forge_content(&self, by: Who, root: Root, content: &Content) -> Outcome<Entry> {
-        let key = self.key(by)?;
-        let node = self.node(by)?;
-        let chain = ChainId::of(&key.public(), &root);
-        let place = match node.head(&chain)? {
-            HeadReading::Unknown => Place::First {
-                key: key.public(),
-                opens: Opens::Under(root),
-            },
-            HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => {
-                Place::Next(Link::after(&head).ok_or("the chain is full")?)
-            }
+        let key = self.key(by)?.public();
+        let chain = ChainId::of(&key, &root);
+        let own = match self.node(by)?.head(&chain)? {
+            HeadReading::Unknown => None,
+            HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
             HeadReading::Forked(_) => return Err("the chain is forked".into()),
         };
-        Ok(Unsigned::new(
-            RuleSet::CURRENT,
-            node.starts(),
-            place,
-            content,
-            Salt([9; 32]),
-        )
-        .sign(&key))
+        let last = own
+            .into_iter()
+            .chain(self.forged.borrow().get(&chain).copied())
+            .max_by_key(|head| head.number);
+        let place = match last {
+            None => Place::First {
+                key,
+                opens: Opens::Under(root),
+            },
+            Some(head) => Place::Next(Link::after(&head).ok_or("the chain is full")?),
+        };
+        let entry = self.forge_at(by, place, content)?;
+        self.forged.borrow_mut().insert(chain, head_of(&entry)?);
+        Ok(entry)
     }
 
     /// A transient entry from `by` under `root`, as bytes for a receiver.
@@ -591,13 +617,15 @@ impl Mesh {
         .sign(&key))
     }
 
-    /// The shelf `at` keeps `entry` on. `None` when it does not hold it.
+    /// The shelf `at` keeps `entry` on. `None` when it does not hold it, or
+    /// refuses it and holds its place in its chain alone.
     pub fn shelf(&self, at: Who, entry: &Entry) -> Outcome<Option<Shelf>> {
-        Ok(self
-            .node(at)?
-            .journal()
-            .entry(&entry.header().id())?
-            .map(|record| record.shelf))
+        let (node, id) = (self.node(at)?, entry.header().id());
+        let refused = |standing: Standing| matches!(&standing.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance);
+        if node.standing_of(&id).is_some_and(refused) {
+            return Ok(None);
+        }
+        Ok(node.journal().entry(&id)?.map(|record| record.shelf))
     }
 
     /// What `at` shows for one field of a note.
@@ -790,33 +818,6 @@ impl Mesh {
             .ok_or("the node does not hold the start of the entry's chain")?)
     }
 
-    /// Any content signed with `by`'s key after the last entry of `by`'s
-    /// chain under `root`, counting the ones signed here that `by` does not
-    /// hold. So a case signs several in a row without `by`'s own checks.
-    fn forge_after(&mut self, by: Who, root: Root, content: &Content) -> Outcome<Entry> {
-        let key = self.key(by)?.public();
-        let chain = ChainId::of(&key, &root);
-        let own = match self.node(by)?.head(&chain)? {
-            HeadReading::Unknown => None,
-            HeadReading::Current(head) | HeadReading::Behind { copy: head, .. } => Some(head),
-            HeadReading::Forked(_) => return Err("the chain is forked".into()),
-        };
-        let last = own
-            .into_iter()
-            .chain(self.forged.get(&chain).copied())
-            .max_by_key(|head| head.number);
-        let place = match last {
-            None => Place::First {
-                key,
-                opens: Opens::Under(root),
-            },
-            Some(head) => Place::Next(Link::after(&head).ok_or("the chain is full")?),
-        };
-        let entry = self.forge_at(by, place, content)?;
-        self.forged.insert(chain, head_of(&entry)?);
-        Ok(entry)
-    }
-
     /// `by`, for the root's owner, grants the node `to` the note named by
     /// `scope`, to read and to write under its own key. A scope names one
     /// entity, not the ones under it.
@@ -879,7 +880,7 @@ impl Mesh {
         let mut change = self.change(by, owner, draft.clone())?;
         change.by = ActsBy::Statement(evidence.header().id());
         change.time = time;
-        self.forge_after(by, root, &Content::Change(Box::new(change)))
+        self.forge_content(by, root, &Content::Change(Box::new(change)))
     }
 
     /// A statement that `node` acts for the root's owner until `expires`.
@@ -995,7 +996,7 @@ impl Mesh {
     ) -> Outcome<Entry> {
         let mut change = self.change(by, made_for, draft.clone())?;
         change.by = ActsBy::Statement(evidence.header().id());
-        self.forge_after(by, root, &Content::Change(Box::new(change)))
+        self.forge_content(by, root, &Content::Change(Box::new(change)))
     }
 }
 

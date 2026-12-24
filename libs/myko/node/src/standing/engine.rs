@@ -4,72 +4,92 @@
 //! It answers [`View`] from indexes, so judging one entry reads what that
 //! entry rests on and not the whole set. An arrival is handled in two steps,
 //! as the function is written. First the entries that waited for it are
-//! tried for admission, each waking those that waited for it in turn.
-//! Admission only grows, so the order plays no part. Then every admitted
-//! entry whose force the arrival can change is judged again. Force reads
-//! admission and never another entry's force, so one pass is enough, in any
-//! order.
+//! tried again, each waking those that waited for it in turn. What is linked,
+//! named and permitted only grows, whatever arrives and as header or whole,
+//! so the order plays no part and nothing is ever made again from the start.
+//! Then every entry whose force the arrival can change is judged again.
+//! Force reads permission and never another entry's force, so one pass is
+//! enough, in any order.
 //!
 //! What an arrival can change is found through the dependents of what
 //! changed: the changes that rest on a statement, the entries past a fork
 //! that a receipt may cover, the entries whose time a receipt may settle.
 //! The list errs on the wide side. A wide list costs a judgment that
 //! changes nothing, and a narrow one would leave an old answer in place.
+//!
+//! An entry whose signer nothing permitted names waits for that name and for
+//! nothing else, so it costs one try when it arrives and one when the name
+//! does.
 
 use std::{
     cell::{Cell, RefCell},
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
 };
 
 use myko_entry::{
-    ActsBy, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder, NodeId,
-    PrincipalId, PublicKey, Removed, Root, Sequence, Statement, WallTime,
+    Access, ActsBy, ChainHead, ChainId, Content, EntryId, FoundPrincipal, Grant, Holder, NodeId,
+    PrincipalId, PublicKey, Removed, Root, Sequence, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
 use super::{
-    Awaiting, Body, Judged, Kept, Owner, Standing, Verdict, View, admit, judge, judge_admitted,
-    owner,
+    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Standing, Verdict, View,
+    admit, answer, judge, judge_force, link, owner, under,
 };
 
-/// A question admission asks whose answer can change. An entry that is not
-/// admitted is tried again when the answer to one it asked changes.
+/// A question linking and permission ask whose answer can change. An entry
+/// that is not permitted is tried again when the answer to one it asked
+/// changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Asked {
-    /// Whether an entry is kept, admitted, and held with its content.
+    /// Whether an entry is kept, linked and permitted.
     Entry(EntryId),
     Founding(Root),
-    /// Which principals list a node.
-    Lists(NodeId),
-    Grants(Root, PrincipalId),
+    /// Whether a list, or a lender's vote, names a key under a root.
+    Key(Root, PublicKey),
     /// Whether a statement under a root names a node itself.
-    Naming(Root, NodeId),
+    Node(Root, NodeId),
     Acceptances(EntryId),
 }
 
-/// The kept set, the admitted entries, and indexes over the admitted ones.
+/// The numbers of a chain that a new fork puts past one: from the first,
+/// which is the fork, to before the second, which was the fork until now.
+type NewlyPast = (Sequence, Option<Sequence>);
+
+/// The kept set, what is linked and permitted, and indexes over both.
 #[derive(Default)]
 struct Facts {
     kept: BTreeMap<EntryId, Kept>,
-    admitted: BTreeSet<EntryId>,
-    /// The founding of each root.
-    roots: BTreeMap<Root, EntryId>,
-    /// The principals whose founding lists a node.
-    lists: BTreeMap<NodeId, BTreeSet<PrincipalId>>,
-    /// The entries of each chain by number. A number with two is a fork.
+    linked: BTreeSet<EntryId>,
+    /// The linked entries of each chain by number. A number with two is a
+    /// fork.
     lines: BTreeMap<ChainId, BTreeMap<Sequence, BTreeSet<EntryId>>>,
     /// The lowest forked number of each forked chain.
     forks: BTreeMap<ChainId, Sequence>,
-    frozen: BTreeSet<PublicKey>,
+    /// The linked entries whose signer is named.
+    in_chain: BTreeSet<EntryId>,
+    /// The entry of each chain with the highest number that is in it.
+    tops: BTreeMap<ChainId, ChainHead>,
+    /// The chains under each root whose key is named there.
+    named_chains: BTreeMap<Root, BTreeSet<ChainId>>,
+    /// How many entries in the chain of a key under a root this node cannot
+    /// read.
+    hidden: BTreeMap<(Root, PublicKey), usize>,
+    permitted: BTreeSet<EntryId>,
+    /// The founding of each root.
+    roots: BTreeMap<Root, EntryId>,
+    keys: BTreeSet<(Root, PublicKey)>,
+    nodes: BTreeSet<(Root, NodeId)>,
+    /// The roots where a principal holds a grant.
+    granting: BTreeMap<PrincipalId, BTreeSet<Root>>,
     /// The grants a principal holds under a root.
     grants: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
-    /// The nodes that an acts-for statement, a lending or a grant names.
-    naming: BTreeSet<(Root, NodeId)>,
     acceptances: BTreeMap<EntryId, BTreeSet<EntryId>>,
     removals: BTreeMap<EntryId, BTreeSet<EntryId>>,
-    /// The receipts that name a head for a chain.
-    receipts: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    /// The receipts that name a head for a chain, by the head's number.
+    receipts: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The receipts in a signer's chain that name a head for a chain, by
     /// their number in the signer's chain.
     signed: BTreeMap<(ChainId, ChainId), BTreeMap<Sequence, BTreeSet<EntryId>>>,
@@ -85,23 +105,21 @@ impl Facts {
         }
     }
 
-    /// Tries `kept` for admission, and returns the answer with every
-    /// question it asked.
-    fn try_admit(&self, kept: &Kept) -> (Result<(), Verdict>, Vec<Asked>) {
+    /// The answer `question` gives, with every question it asked in turn.
+    fn trace<T>(&self, question: impl FnOnce(&Self) -> T) -> (T, Vec<Asked>) {
         self.asked.borrow_mut().clear();
         self.tracing.set(true);
-        let outcome = admit(self, kept);
+        let answer = question(self);
         self.tracing.set(false);
-        (outcome, std::mem::take(&mut *self.asked.borrow_mut()))
+        (answer, std::mem::take(&mut *self.asked.borrow_mut()))
     }
 
-    /// Takes a newly admitted entry into the indexes. Returns the
-    /// questions whose answer changed.
-    fn add(&mut self, id: EntryId) -> Vec<Asked> {
-        let Some(kept) = self.kept.get(&id) else {
-            return Vec::new();
-        };
-        self.admitted.insert(id);
+    /// Takes a newly linked entry into its chain's line. Returns the numbers
+    /// whose entries it puts past a fork: from the first to before the
+    /// second, and the first itself.
+    fn link(&mut self, id: EntryId) -> Option<NewlyPast> {
+        let kept = self.kept.get(&id)?;
+        self.linked.insert(id);
         let at = self
             .lines
             .entry(kept.chain)
@@ -109,88 +127,178 @@ impl Facts {
             .entry(kept.number)
             .or_default();
         at.insert(id);
-        if at.len() > 1 {
-            let number = kept.number;
-            self.forks
-                .entry(kept.chain)
-                .and_modify(|fork| *fork = number.min(*fork))
-                .or_insert(number);
-            self.frozen.insert(kept.key);
+        if at.len() < 2 {
+            return None;
         }
-        self.read(id)
+        let was = self.forks.get(&kept.chain).copied();
+        if was.is_none_or(|was| kept.number < was) {
+            self.forks.insert(kept.chain, kept.number);
+        }
+        Some((kept.number, was))
     }
 
-    /// Takes the content of an admitted entry into the indexes. Returns the
-    /// questions whose answer changed.
-    fn read(&mut self, id: EntryId) -> Vec<Asked> {
+    /// Notes that a linked entry is in its chain.
+    fn place(&mut self, id: EntryId) {
         let Some(kept) = self.kept.get(&id) else {
-            return Vec::new();
+            return;
         };
+        if !self.in_chain.insert(id) {
+            return;
+        }
+        let head = kept.head();
+        self.tops
+            .entry(kept.chain)
+            .and_modify(|top| {
+                if top.number < head.number {
+                    *top = head;
+                }
+            })
+            .or_insert(head);
+        if self.is_named(&kept.root, &kept.key) {
+            self.named_chains
+                .entry(kept.root)
+                .or_default()
+                .insert(kept.chain);
+        }
+        if kept.is_hidden() {
+            let hidden = self.hidden.entry((kept.root, kept.key)).or_default();
+            *hidden = hidden.saturating_add(1);
+        }
+    }
+
+    /// Notes that content is about to take the place of a header.
+    fn uncover(&mut self, id: &EntryId) {
+        let Some(kept) = self.kept.get(id) else {
+            return;
+        };
+        if self.in_chain.contains(id)
+            && kept.is_hidden()
+            && let Some(hidden) = self.hidden.get_mut(&(kept.root, kept.key))
+        {
+            *hidden = hidden.saturating_sub(1);
+        }
+    }
+
+    fn name_key(&mut self, root: Root, key: PublicKey, changed: &mut Vec<Asked>) {
+        if self.keys.insert((root, key)) {
+            changed.push(Asked::Key(root, key));
+            // A lender's statements were in the chain before its name was.
+            let chain = ChainId::of(&key, &root);
+            if self.tops.contains_key(&chain) {
+                self.named_chains.entry(root).or_default().insert(chain);
+            }
+        }
+    }
+
+    fn name_list(&mut self, root: Root, id: &PrincipalId, voters: bool, changed: &mut Vec<Asked>) {
+        let keys: Vec<PublicKey> = super::principal(self, id)
+            .into_iter()
+            .flat_map(|founding| founding.nodes.members())
+            .filter(|member| !voters || member.roles.votes())
+            .map(|member| member.key)
+            .collect();
+        for key in keys {
+            self.name_key(root, key, changed);
+        }
+    }
+
+    fn name_node(&mut self, root: Root, node: NodeId, changed: &mut Vec<Asked>) {
+        if self.nodes.insert((root, node)) {
+            changed.push(Asked::Node(root, node));
+        }
+    }
+
+    /// Takes a newly permitted entry into the indexes. Returns the questions
+    /// whose answer changed.
+    fn permit(&mut self, id: EntryId) -> Vec<Asked> {
+        self.permitted.insert(id);
         let mut changed = vec![Asked::Entry(id)];
-        if let Some(root) = kept.founds {
+        let Some(kept) = self.kept.get(&id) else {
+            return changed;
+        };
+        let (root, chain, number, founds) = (kept.root, kept.chain, kept.number, kept.founds);
+        if let Some(root) = founds {
             self.roots.insert(root, id);
             changed.push(Asked::Founding(root));
         }
-        let root = kept.root;
-        match &kept.body {
-            Body::Read(Content::FoundPrincipal(FoundPrincipal { nodes, .. })) => {
-                if let Some(Root::Principal(principal)) = kept.founds {
-                    for member in nodes.members() {
-                        self.lists.entry(member.node).or_default().insert(principal);
-                        changed.push(Asked::Lists(member.node));
+        let Body::Read(content) = &kept.body else {
+            return changed;
+        };
+        match content {
+            Content::FoundPrincipal(FoundPrincipal { .. }) => {
+                if let Some(Root::Principal(principal)) = founds {
+                    let mut under = self.granting.get(&principal).cloned().unwrap_or_default();
+                    under.insert(root);
+                    for root in under {
+                        self.name_list(root, &principal, false, &mut changed);
                     }
                 }
             }
-            Body::Read(Content::Receipt(receipt)) => {
+            Content::FoundThing(founding) => {
+                let owner = founding.owner;
+                self.name_list(root, &owner, false, &mut changed);
+            }
+            Content::Receipt(receipt) => {
                 for head in receipt.heads() {
-                    self.receipts.entry(head.chain).or_default().insert(id);
-                    self.signed
-                        .entry((kept.chain, head.chain))
+                    self.receipts
+                        .entry(head.chain)
                         .or_default()
-                        .entry(kept.number)
+                        .insert((head.number, id));
+                    self.signed
+                        .entry((chain, head.chain))
+                        .or_default()
+                        .entry(number)
                         .or_default()
                         .insert(id);
                 }
             }
-            Body::Read(Content::Statement(statement)) => match &**statement {
-                Statement::Grant(Grant {
-                    holder: Holder::Principal(holder),
-                    ..
-                }) => {
-                    self.grants.entry((root, *holder)).or_default().insert(id);
-                    changed.push(Asked::Grants(root, *holder));
-                }
-                Statement::Grant(Grant {
-                    holder: Holder::Node(node),
-                    ..
-                }) => {
-                    self.naming.insert((root, *node));
-                    changed.push(Asked::Naming(root, *node));
-                }
-                Statement::ActsFor(acts) => {
-                    self.naming.insert((root, acts.node));
-                    changed.push(Asked::Naming(root, acts.node));
-                }
-                Statement::Lending(lending) => {
-                    self.naming.insert((root, lending.node));
-                    changed.push(Asked::Naming(root, lending.node));
-                }
-                Statement::LendingAccepted(accepted) => {
-                    self.acceptances
-                        .entry(accepted.lending)
-                        .or_default()
-                        .insert(id);
-                    changed.push(Asked::Acceptances(accepted.lending));
-                }
-                Statement::Removal(removal) => {
-                    let Removed::Statement(removed) = removal.removes;
-                    self.removals.entry(removed).or_default().insert(id);
-                }
-                Statement::NodeKey(_) => {}
-            },
-            _ => {}
+            Content::Statement(statement) => {
+                let statement = statement.clone();
+                self.permit_statement(id, root, &statement, &mut changed);
+            }
+            Content::Change(_) | Content::ChangeNodes(_) => {}
         }
         changed
+    }
+
+    fn permit_statement(
+        &mut self,
+        id: EntryId,
+        root: Root,
+        statement: &Statement,
+        changed: &mut Vec<Asked>,
+    ) {
+        match statement {
+            Statement::Grant(Grant { holder, .. }) => match holder {
+                Holder::Node(node) => self.name_node(root, *node, changed),
+                Holder::Principal(holder) => {
+                    self.grants.entry((root, *holder)).or_default().insert(id);
+                    self.granting.entry(*holder).or_default().insert(root);
+                    self.name_list(root, holder, false, changed);
+                }
+            },
+            Statement::ActsFor(acts) => self.name_node(root, acts.node, changed),
+            Statement::LendingAccepted(accepted) => {
+                self.acceptances
+                    .entry(accepted.lending)
+                    .or_default()
+                    .insert(id);
+                changed.push(Asked::Acceptances(accepted.lending));
+                if let Some(Statement::Lending(lending)) =
+                    self.kept.get(&accepted.lending).and_then(Kept::statement)
+                {
+                    let (node, lender) = (lending.node, lending.lender);
+                    self.name_node(root, node, changed);
+                    self.name_list(root, &lender, true, changed);
+                }
+            }
+            Statement::Removal(removal) => {
+                let Removed::Statement(removed) = removal.removes;
+                self.removals.entry(removed).or_default().insert(id);
+            }
+            // A lending names nobody until the borrower accepts it.
+            Statement::Lending(_) | Statement::NodeKey(_) => {}
+        }
     }
 
     fn listed<T: Copy>(set: Option<&BTreeSet<T>>) -> Vec<T> {
@@ -204,40 +312,9 @@ impl View for Facts {
         self.kept.get(id)
     }
 
-    fn is_admitted(&self, id: &EntryId) -> bool {
+    fn is_linked(&self, id: &EntryId) -> bool {
         self.ask(Asked::Entry(*id));
-        self.admitted.contains(id)
-    }
-
-    fn founding(&self, root: &Root) -> Option<&Kept> {
-        self.ask(Asked::Founding(*root));
-        self.kept.get(self.roots.get(root)?)
-    }
-
-    fn grants_to(&self, root: &Root, holder: &PrincipalId) -> Vec<EntryId> {
-        self.ask(Asked::Grants(*root, *holder));
-        Self::listed(self.grants.get(&(*root, *holder)))
-    }
-
-    fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId> {
-        self.ask(Asked::Acceptances(*lending));
-        Self::listed(self.acceptances.get(lending))
-    }
-
-    fn removals_of(&self, statement: &EntryId) -> Vec<EntryId> {
-        Self::listed(self.removals.get(statement))
-    }
-
-    fn names(&self, root: &Root, node: &NodeId) -> bool {
-        self.ask(Asked::Naming(*root, *node));
-        self.ask(Asked::Lists(*node));
-        self.naming.contains(&(*root, *node))
-            || self.lists.get(node).into_iter().flatten().any(|principal| {
-                self.ask(Asked::Grants(*root, *principal));
-                self.grants
-                    .get(&(*root, *principal))
-                    .is_some_and(|grants| !grants.is_empty())
-            })
+        self.linked.contains(id)
     }
 
     fn fork_point(&self, chain: &ChainId) -> Option<Sequence> {
@@ -249,6 +326,35 @@ impl View for Facts {
             .get(&kept.chain)
             .and_then(|line| line.get(&kept.number))
             .is_some_and(|at| at.iter().any(|other| *other != kept.id))
+    }
+
+    fn is_permitted(&self, id: &EntryId) -> bool {
+        self.ask(Asked::Entry(*id));
+        self.permitted.contains(id)
+    }
+
+    fn founding(&self, root: &Root) -> Option<&Kept> {
+        self.ask(Asked::Founding(*root));
+        self.kept.get(self.roots.get(root)?)
+    }
+
+    fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
+        self.ask(Asked::Key(*root, *key));
+        if self.keys.contains(&(*root, *key)) {
+            return true;
+        }
+        let node = NodeId::of_first_key(key);
+        self.ask(Asked::Node(*root, node));
+        self.nodes.contains(&(*root, node))
+    }
+
+    fn acceptances_of(&self, lending: &EntryId) -> Vec<EntryId> {
+        self.ask(Asked::Acceptances(*lending));
+        Self::listed(self.acceptances.get(lending))
+    }
+
+    fn removals_of(&self, statement: &EntryId) -> Vec<EntryId> {
+        Self::listed(self.removals.get(statement))
     }
 
     fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
@@ -265,8 +371,21 @@ impl View for Facts {
             .copied()
     }
 
-    fn receipts_naming(&self, chain: &ChainId) -> Vec<EntryId> {
-        Self::listed(self.receipts.get(chain))
+    fn receipts_from(&self, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+        self.receipts
+            .get(chain)
+            .into_iter()
+            .flatten()
+            .rev()
+            .take_while(|(head, _)| *head >= number)
+            .map(|(_, id)| *id)
+            .collect()
+    }
+
+    fn hides(&self, root: &Root, key: &PublicKey) -> bool {
+        self.hidden
+            .get(&(*root, *key))
+            .is_some_and(|hidden| *hidden > 0)
     }
 }
 
@@ -275,13 +394,12 @@ impl View for Facts {
 struct Dependents {
     /// The changes that name a statement.
     users: BTreeMap<EntryId, BTreeSet<EntryId>>,
-    /// The changes a principal's designated nodes made under another
-    /// principal's root. They rest on the grants that principal holds.
-    writers: BTreeMap<(Root, PrincipalId), BTreeSet<EntryId>>,
     /// The receipts and removals that name an entry as a head.
     naming: BTreeMap<EntryId, BTreeSet<EntryId>>,
     /// The entries of a chain whose judgment read the receipts naming it.
-    timed: BTreeMap<ChainId, BTreeSet<EntryId>>,
+    dated: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// Those of them that one more receipt can change.
+    undecided: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// The entries whose judgment read the clock, by the moment at which
     /// their answer can change.
     wakes: BTreeMap<u64, BTreeSet<EntryId>>,
@@ -292,13 +410,10 @@ pub struct Engine {
     openings: BTreeMap<ChainId, (PublicKey, Root)>,
     judged: BTreeMap<EntryId, Judged>,
     now: WallTime,
-    /// The entries that are not admitted, by a question they asked.
+    /// The entries that are not permitted, by a question they asked.
     waits: BTreeMap<Asked, BTreeSet<EntryId>>,
     waiting: BTreeMap<EntryId, Vec<Asked>>,
     dependents: Dependents,
-    /// The entries held as a header alone whose admission another entry's
-    /// admission read.
-    leaned: BTreeSet<EntryId>,
     judgments: u64,
 }
 
@@ -307,6 +422,16 @@ pub type Moves = Vec<(EntryId, Shelf)>;
 
 /// The shelf each touched entry lay on before, `None` for a new one.
 type Before = BTreeMap<EntryId, Option<Shelf>>;
+
+/// What an arrival made new, in the order it did.
+#[derive(Default)]
+struct Fresh {
+    /// The linked entries, each with the numbers its fork reaches.
+    linked: Vec<(EntryId, Option<NewlyPast>)>,
+    /// The headers that are in their chain now.
+    withheld: Vec<EntryId>,
+    permitted: Vec<EntryId>,
+}
 
 impl Engine {
     pub(crate) fn new(now: WallTime) -> Self {
@@ -318,7 +443,6 @@ impl Engine {
             waits: BTreeMap::new(),
             waiting: BTreeMap::new(),
             dependents: Dependents::default(),
-            leaned: BTreeSet::new(),
             judgments: 0,
         }
     }
@@ -336,12 +460,13 @@ impl Engine {
         self.facts.kept.keys()
     }
 
-    pub(crate) fn standing(&self, id: &EntryId) -> Option<&Standing> {
-        self.judged.get(id).map(|judged| &judged.standing)
+    pub(crate) fn standing(&self, id: &EntryId) -> Option<Standing> {
+        let kept = self.facts.kept.get(id)?;
+        Some(answer(&self.facts, kept, self.judged.get(id)?))
     }
 
-    /// How many times an entry was tried for admission or judged, since the
-    /// engine was made. Tests measure the cost of an arrival by it.
+    /// How many times an entry was tried or judged, since the engine was
+    /// made. Tests measure the cost of an arrival by it.
     pub(crate) const fn judgments(&self) -> u64 {
         self.judgments
     }
@@ -358,78 +483,106 @@ impl Engine {
         self.facts.fork_point(chain)
     }
 
-    /// Whether the founding of `root` is admitted.
+    /// Whether the founding of `root` is permitted.
     pub(crate) fn holds_founding(&self, root: &Root) -> bool {
         self.facts.roots.contains_key(root)
     }
 
+    /// Whether a chain of `key` that something permitted names has a fork.
     pub(crate) fn is_frozen(&self, key: &PublicKey) -> bool {
-        self.facts.frozen.contains(key)
+        self.facts.forks.keys().any(|chain| {
+            self.facts.tops.contains_key(chain)
+                && self.openings.get(chain).is_some_and(|(of, _)| of == key)
+        })
     }
 
-    /// The admitted entry with the highest number in a chain with no fork.
+    /// The entry with the highest number that is in `chain`.
     pub(crate) fn tip(&self, chain: &ChainId) -> Option<ChainHead> {
-        let (_, at) = self.facts.lines.get(chain)?.iter().next_back()?;
-        match (at.first(), at.len()) {
-            (Some(id), 1) => self.facts.kept.get(id).map(Kept::head),
-            _ => None,
-        }
+        self.facts.tops.get(chain).copied()
     }
 
-    /// The chains under `root` that hold an admitted entry.
+    /// The linked entry of `chain` with the highest number, whether or not
+    /// anything names its signer. The next entry of the node's own chain
+    /// follows it.
+    pub(crate) fn last(&self, chain: &ChainId) -> Option<ChainHead> {
+        let (_, at) = self.facts.lines.get(chain)?.last_key_value()?;
+        Some(self.facts.kept.get(at.first()?)?.head())
+    }
+
+    /// The chains under `root` whose key something permitted names, and that
+    /// have an entry. A lender's offer alone does not list its chain.
     pub(crate) fn chains_under(&self, root: &Root) -> Vec<ChainId> {
-        self.facts
-            .lines
-            .keys()
-            .filter(|chain| matches!(self.openings.get(chain), Some((_, under)) if under == root))
-            .copied()
-            .collect()
+        Facts::listed(self.facts.named_chains.get(root))
     }
 
     pub(crate) fn counted_head(&self, signer: &ChainId, chain: &ChainId) -> Option<ChainHead> {
         self.facts.counted_head(signer, chain)
     }
 
+    /// The grant that `key` names when it writes one more change of `ty` and
+    /// `subject` under `root` for `holder`: of those that allow the write,
+    /// the one that ends last. When none does, one that covers it, so the
+    /// refusal says why. `None` when no grant covers it.
+    pub(crate) fn grant_for(
+        &self,
+        root: &Root,
+        holder: &PrincipalId,
+        key: &PublicKey,
+        ty: &TypeName,
+        subject: &Subject,
+    ) -> Option<EntryId> {
+        let chain = ChainId::of(key, root);
+        let after = self.last(&chain);
+        self.facts
+            .grants
+            .get(&(*root, *holder))
+            .into_iter()
+            .flatten()
+            .filter_map(|id| match self.facts.kept.get(id)?.statement()? {
+                Statement::Grant(grant) if grant.allows(Access::Write, ty, subject) => {
+                    // The next entry of the writer's chain. Nothing holds it,
+                    // so its own id reads nothing.
+                    let next = Kept {
+                        id: *id,
+                        chain,
+                        number: after.map_or(Some(Sequence::FIRST), |head| head.number.next())?,
+                        key: *key,
+                        root: *root,
+                        rules: myko_entry::RuleSet::CURRENT,
+                        before: after.map(|head| head.entry),
+                        founds: None,
+                        body: Body::Withheld,
+                    };
+                    let force = under(&self.facts, &next, id, self.now, &mut Reads::default());
+                    let allows = !matches!(force, Force::Lapsed(_));
+                    let end = grant.not_after.map_or(u64::MAX, |end| end.0);
+                    Some((allows, end, Reverse(*id)))
+                }
+                _ => None,
+            })
+            .max()
+            .map(|(_, _, Reverse(id))| id)
+    }
+
     /// How `kept` would stand if it arrived now. Nothing changes.
     pub(crate) fn would(&self, kept: &Kept) -> Standing {
-        match admit(&self.facts, kept) {
-            Ok(()) => judge_admitted(&self.facts, kept, self.now).standing,
-            Err(verdict) => Standing {
-                verdict,
-                provisional: false,
-            },
-        }
+        answer(&self.facts, kept, &judge(&self.facts, kept, self.now))
     }
 
     /// Takes one entry into the kept set, or its content when the node held
     /// its header alone.
     pub(crate) fn arrive(&mut self, kept: Kept) -> Moves {
         let id = kept.id;
-        let was_admitted = self.facts.admitted.contains(&id);
-        if was_admitted && (self.leaned.contains(&id) || admit(&self.facts, &kept).is_err()) {
-            // NOTE(ts): the header was admitted alone. Its content is not,
-            // or an entry was admitted by reading the header's admission.
-            // Such an entry may be what the content needs, as when a write
-            // under a lending is followed in its chain by what the only
-            // acceptance rests on. Then each would admit the other, and
-            // the standing function admits neither. Admission shrinks only
-            // here, so the whole answer is made again from the set.
-            self.facts.kept.insert(id, kept);
-            return self.rebuild();
-        }
         self.openings
             .entry(kept.chain)
             .or_insert((kept.key, kept.root));
+        self.facts.uncover(&id);
+        // The entry is placed again, now with what it says.
+        self.facts.in_chain.remove(&id);
         self.facts.kept.insert(id, kept);
-        if was_admitted {
-            let changed = self.facts.read(id);
-            let queue = self.woken(&changed);
-            self.settle(queue, vec![id])
-        } else {
-            let mut queue = self.woken(&[Asked::Entry(id)]);
-            queue.push(id);
-            self.settle(queue, Vec::new())
-        }
+        let mut queue = self.woken(&[Asked::Entry(id)]);
+        queue.push(id);
+        self.settle(queue)
     }
 
     /// Moves the clock, and judges again what read it across a moment at
@@ -454,23 +607,6 @@ impl Engine {
         self.moves(before)
     }
 
-    /// Makes the whole answer again from the kept set.
-    fn rebuild(&mut self) -> Moves {
-        let before: Before = self
-            .judged
-            .iter()
-            .map(|(id, judged)| (*id, Some(judged.standing.shelf())))
-            .collect();
-        let kept = std::mem::take(&mut self.facts.kept);
-        let judgments = self.judgments;
-        *self = Self::new(self.now);
-        self.judgments = judgments;
-        for kept in kept.into_values() {
-            self.arrive(kept);
-        }
-        self.moves(before)
-    }
-
     fn moves(&self, before: Before) -> Moves {
         before
             .into_iter()
@@ -491,43 +627,27 @@ impl Engine {
             .collect()
     }
 
-    /// Tries `queue` for admission until nothing more is admitted, then
-    /// judges again what the newly admitted entries, and `fresh`, can
-    /// change. `fresh` are admitted entries whose content is new.
-    fn settle(&mut self, mut queue: Vec<EntryId>, mut fresh: Vec<EntryId>) -> Moves {
+    /// Tries `queue` until nothing more is linked, named or permitted, then
+    /// judges again what the entries that are new so can change.
+    fn settle(&mut self, mut queue: Vec<EntryId>) -> Moves {
         let mut before = Before::new();
+        let mut fresh = Fresh::default();
         while let Some(id) = queue.pop() {
-            if self.facts.admitted.contains(&id) {
-                continue;
-            }
-            let Some(kept) = self.facts.kept.get(&id) else {
-                continue;
-            };
-            self.judgments = self.judgments.saturating_add(1);
-            let (outcome, asked) = self.facts.try_admit(kept);
-            self.stop_waiting(&id);
-            match outcome {
-                Ok(()) => {
-                    self.lean(&asked);
-                    let changed = self.facts.add(id);
-                    queue.extend(self.woken(&changed));
-                    fresh.push(id);
-                }
-                Err(verdict) => {
-                    for asked in &asked {
-                        self.waits.entry(*asked).or_default().insert(id);
-                    }
-                    self.waiting.insert(id, asked);
-                    self.set(id, Judged::of(verdict), &mut before);
-                }
+            if !self.facts.permitted.contains(&id) {
+                let changed = self.attempt(id, &mut fresh, &mut before);
+                queue.extend(self.woken(&changed));
             }
         }
         let mut dirty = BTreeSet::new();
-        for id in &fresh {
+        for id in &fresh.permitted {
             self.register(id);
         }
-        for id in &fresh {
-            self.mark_fresh(id, &mut dirty);
+        for (id, fork) in &fresh.linked {
+            self.mark_linked(id, *fork, &mut dirty);
+        }
+        dirty.extend(fresh.withheld);
+        for id in &fresh.permitted {
+            self.mark_permitted(id, &mut dirty);
         }
         for id in dirty {
             self.rejudge(id, &mut before);
@@ -535,111 +655,184 @@ impl Engine {
         self.moves(before)
     }
 
-    /// Notes each header held alone that an admission read as admitted.
-    fn lean(&mut self, asked: &[Asked]) {
-        for asked in asked {
-            let on = match asked {
-                Asked::Entry(id) => Some(id),
-                Asked::Founding(root) => self.facts.roots.get(root),
-                _ => None,
-            };
-            if let Some(on) = on.filter(|on| self.facts.admitted.contains(on))
-                && self.facts.kept.get(on).is_some_and(|kept| !kept.is_full())
-            {
-                self.leaned.insert(*on);
+    /// Tries one entry that is not permitted. Returns the questions whose
+    /// answer it changed.
+    fn attempt(&mut self, id: EntryId, fresh: &mut Fresh, before: &mut Before) -> Vec<Asked> {
+        let Some(kept) = self.facts.kept.get(&id) else {
+            return Vec::new();
+        };
+        self.judgments = self.judgments.saturating_add(1);
+        let mut changed = Vec::new();
+        if !self.facts.linked.contains(&id) {
+            let (linked, asked) = self.facts.trace(|facts| link(facts, kept));
+            if let Err(verdict) = linked {
+                self.wait(id, asked);
+                self.set(id, Judged::of(false, verdict), before);
+                return changed;
+            }
+            let fork = self.facts.link(id);
+            fresh.linked.push((id, fork));
+            changed.push(Asked::Entry(id));
+        }
+        let Some(kept) = self.facts.kept.get(&id) else {
+            return changed;
+        };
+        let (admission, asked) = self.facts.trace(|facts| admit(facts, kept));
+        match admission {
+            Admission::Permitted => {
+                self.wait(id, Vec::new());
+                self.facts.place(id);
+                changed.extend(self.facts.permit(id));
+                fresh.permitted.push(id);
+            }
+            Admission::Not(Verdict::Withheld) => {
+                self.wait(id, Vec::new());
+                self.facts.place(id);
+                fresh.withheld.push(id);
+            }
+            Admission::Not(verdict) => {
+                self.wait(id, asked);
+                self.facts.place(id);
+                self.set(id, Judged::of(true, verdict), before);
+            }
+            Admission::Unnamed(verdict) => {
+                self.wait(id, asked);
+                self.set(id, Judged::of(false, verdict), before);
             }
         }
+        changed
     }
 
-    fn stop_waiting(&mut self, id: &EntryId) {
-        for asked in self.waiting.remove(id).into_iter().flatten() {
+    /// Has `id` wait for the questions in `asked` and for no other.
+    fn wait(&mut self, id: EntryId, asked: Vec<Asked>) {
+        for asked in self.waiting.remove(&id).into_iter().flatten() {
             if let Some(waiting) = self.waits.get_mut(&asked) {
-                waiting.remove(id);
+                waiting.remove(&id);
                 if waiting.is_empty() {
                     self.waits.remove(&asked);
                 }
             }
         }
+        if asked.is_empty() {
+            return;
+        }
+        for asked in &asked {
+            self.waits.entry(*asked).or_default().insert(id);
+        }
+        self.waiting.insert(id, asked);
     }
 
-    /// Lists a newly admitted entry under what its standing rests on, and
-    /// under the heads it names.
+    /// Lists a newly permitted entry under the statement it names, or under
+    /// the heads it names.
     fn register(&mut self, id: &EntryId) {
-        let Some(kept) = self.facts.kept.get(id) else {
+        let Some(Body::Read(content)) = self.facts.kept.get(id).map(|kept| &kept.body) else {
             return;
         };
-        match &kept.body {
-            Body::Read(Content::Change(change)) => match &change.by {
-                ActsBy::Statement(named) => {
+        let heads = match content {
+            Content::Change(change) => {
+                if let ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } = &change.by {
                     self.dependents.users.entry(*named).or_default().insert(*id);
                 }
-                ActsBy::Designation(_) => {
-                    let theirs = owner(&self.facts, &kept.root)
-                        .is_ok_and(|owner| owner.id == change.made_for);
-                    if !theirs {
-                        self.dependents
-                            .writers
-                            .entry((kept.root, change.made_for))
-                            .or_default()
-                            .insert(*id);
-                    }
-                }
+                return;
+            }
+            Content::Receipt(receipt) => receipt.heads(),
+            Content::Statement(statement) => match &**statement {
+                Statement::Removal(removal) => removal.last(),
+                _ => return,
             },
-            Body::Read(Content::Receipt(receipt)) => {
-                for head in receipt.heads() {
-                    self.dependents
-                        .naming
-                        .entry(head.entry)
-                        .or_default()
-                        .insert(*id);
-                }
-            }
-            Body::Read(Content::Statement(statement)) => {
-                if let Statement::Removal(removal) = &**statement {
-                    for head in removal.last() {
-                        self.dependents
-                            .naming
-                            .entry(head.entry)
-                            .or_default()
-                            .insert(*id);
-                    }
-                }
-            }
-            _ => {}
+            _ => return,
+        };
+        for head in heads {
+            self.dependents
+                .naming
+                .entry(head.entry)
+                .or_default()
+                .insert(*id);
         }
     }
 
-    /// Marks what a newly admitted entry, or new content, can change.
-    fn mark_fresh(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
-        self.mark(*id, dirty);
+    /// Marks what a newly linked entry can change.
+    fn mark_linked(&self, id: &EntryId, fork: Option<NewlyPast>, dirty: &mut BTreeSet<EntryId>) {
         let Some(kept) = self.facts.kept.get(id) else {
             return;
         };
-        // NOTE(ts): an entry that shares its number forks the chain, or
-        // adds a branch to a fork. Every entry from that number up may now
-        // need cover, and a receipt among them stops counting toward any.
-        if self.facts.has_twin(kept)
+        // NOTE(ts): an entry that shares its number forks the chain, or adds
+        // a branch to a fork. Every entry from that number up to an earlier
+        // fork may now need cover, and a receipt among them stops counting
+        // toward any. Those past the earlier fork needed it before.
+        if let Some((from, was)) = fork
             && let Some(line) = self.facts.lines.get(&kept.chain)
         {
-            for other in line.range(kept.number..).flat_map(|(_, at)| at) {
+            let newly_past = line
+                .range(from..)
+                .take_while(|(number, _)| **number == from || was.is_none_or(|was| **number < was));
+            for other in newly_past.flat_map(|(_, at)| at) {
                 self.mark(*other, dirty);
             }
         }
         // NOTE(ts): a receipt or a removal that named this entry before it
-        // was admitted reaches it only now.
+        // was linked reaches it only now.
         for naming in self.dependents.naming.get(id).into_iter().flatten() {
-            for dependent in self.resting_on(naming) {
+            self.mark_reached(naming, dirty);
+        }
+    }
+
+    /// Marks what a newly permitted entry can change.
+    fn mark_permitted(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+        dirty.insert(*id);
+        self.mark_reached(id, dirty);
+    }
+
+    /// Marks what may change when an entry counts for the first time, or
+    /// reaches further than it did. A receipt then only adds to what receipts
+    /// say of an entry's time, so an entry whose time is settled stays out.
+    fn mark_reached(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
+        let Some(receipt) = self.facts.kept.get(id).and_then(Kept::receipt) else {
+            for dependent in self.resting_on(id) {
                 self.mark(dependent, dirty);
             }
+            return;
+        };
+        for head in receipt.heads() {
+            for past in self.past_fork(&head.chain) {
+                self.mark(past, dirty);
+            }
+            let undecided = self
+                .dependents
+                .undecided
+                .get(&head.chain)
+                .into_iter()
+                .flatten()
+                .take_while(|(number, _)| *number <= head.number)
+                .map(|(_, id)| id)
+                .filter(|id| {
+                    self.judged.get(*id).is_none_or(|judged| {
+                        !matches!(judged.reads.dating, Dating::Late(end) if receipt.time > end)
+                    })
+                });
+            dirty.extend(undecided);
+        }
+    }
+
+    fn past_fork(&self, chain: &ChainId) -> Vec<EntryId> {
+        match (self.facts.forks.get(chain), self.facts.lines.get(chain)) {
+            (Some(fork), Some(line)) => line
+                .range(*fork..)
+                .flat_map(|(_, at)| at)
+                .copied()
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
     /// Marks an entry and everything whose standing rests on it, and on
     /// that in turn.
     fn mark(&self, id: EntryId, dirty: &mut BTreeSet<EntryId>) {
+        let mut seen = BTreeSet::new();
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
-            if dirty.insert(id) {
+            if seen.insert(id) {
+                dirty.insert(id);
                 stack.extend(self.resting_on(&id));
             }
         }
@@ -648,82 +841,80 @@ impl Engine {
     /// The entries whose force reads whether `id` is in force, or what it
     /// says.
     fn resting_on(&self, id: &EntryId) -> Vec<EntryId> {
-        let Some(kept) = self.facts.kept.get(id) else {
+        if !self.facts.permitted.contains(id) {
             return Vec::new();
-        };
-        match &kept.body {
-            Body::Read(Content::Receipt(receipt)) => {
+        }
+        match self.facts.kept.get(id).map(|kept| &kept.body) {
+            Some(Body::Read(Content::Receipt(receipt))) => {
                 let mut resting = Vec::new();
                 for head in receipt.heads() {
                     // The entries past the fork of a chain it names, which
                     // it may cover, and those whose time it may settle.
-                    if let (Some(fork), Some(line)) = (
-                        self.facts.forks.get(&head.chain),
-                        self.facts.lines.get(&head.chain),
-                    ) {
-                        resting.extend(line.range(*fork..).flat_map(|(_, at)| at).copied());
-                    }
-                    resting.extend(Facts::listed(self.dependents.timed.get(&head.chain)));
+                    resting.extend(self.past_fork(&head.chain));
+                    resting.extend(
+                        self.dependents
+                            .dated
+                            .get(&head.chain)
+                            .into_iter()
+                            .flatten()
+                            .map(|(_, id)| *id),
+                    );
                 }
                 resting
             }
-            Body::Read(Content::Statement(statement)) => {
-                self.resting_on_statement(id, statement, &kept.root)
+            Some(Body::Read(Content::Statement(statement))) => {
+                self.resting_on_statement(id, statement)
             }
             _ => Vec::new(),
         }
     }
 
-    fn resting_on_statement(
-        &self,
-        id: &EntryId,
-        statement: &Statement,
-        root: &Root,
-    ) -> Vec<EntryId> {
+    fn resting_on_statement(&self, id: &EntryId, statement: &Statement) -> Vec<EntryId> {
         let users = |id: &EntryId| Facts::listed(self.dependents.users.get(id));
         match statement {
-            Statement::Grant(Grant {
-                holder: Holder::Principal(holder),
-                ..
-            }) => Facts::listed(self.dependents.writers.get(&(*root, *holder))),
             Statement::Grant(_) | Statement::ActsFor(_) | Statement::Lending(_) => users(id),
             Statement::LendingAccepted(accepted) => users(&accepted.lending),
             Statement::Removal(removal) => {
                 let Removed::Statement(removed) = removal.removes;
                 match self.facts.kept.get(&removed).and_then(Kept::statement) {
-                    Some(Statement::Removal(_)) | None => Vec::new(),
-                    Some(statement) => self.resting_on_statement(&removed, statement, root),
+                    Some(Statement::LendingAccepted(accepted)) => users(&accepted.lending),
+                    _ => users(&removed),
                 }
             }
             Statement::NodeKey(_) => Vec::new(),
         }
     }
 
+    /// Judges again an entry whose force counts. The verdict of any other
+    /// follows from what it waits for.
     fn rejudge(&mut self, id: EntryId, before: &mut Before) {
         let Some(kept) = self.facts.kept.get(&id) else {
             return;
         };
+        let withheld = !kept.is_full() && self.facts.in_chain.contains(&id);
+        if !withheld && !self.facts.permitted.contains(&id) {
+            return;
+        }
         self.judgments = self.judgments.saturating_add(1);
-        let judged = judge(&self.facts, kept, self.now);
+        let judged = judge_force(&self.facts, kept, self.now);
         self.set(id, judged, before);
     }
 
     /// Stores a judgment, and lists the entry under what the judgment read.
     fn set(&mut self, id: EntryId, judged: Judged, before: &mut Before) {
-        let Some(chain) = self.facts.kept.get(&id).map(|kept| kept.chain) else {
+        let Some(kept) = self.facts.kept.get(&id) else {
             return;
         };
+        let (chain, place) = (kept.chain, (kept.number, id));
         let old = self.judged.get(&id);
         before
             .entry(id)
             .or_insert_with(|| old.map(|old| old.standing.shelf()));
-        if let Some(old) = old {
-            for wake in &old.reads.wakes {
-                if let Some(waking) = self.dependents.wakes.get_mut(wake) {
-                    waking.remove(&id);
-                    if waking.is_empty() {
-                        self.dependents.wakes.remove(wake);
-                    }
+        for wake in old.into_iter().flat_map(|old| &old.reads.wakes) {
+            if let Some(waking) = self.dependents.wakes.get_mut(wake) {
+                waking.remove(&id);
+                if waking.is_empty() {
+                    self.dependents.wakes.remove(wake);
                 }
             }
         }
@@ -733,8 +924,21 @@ impl Engine {
         // NOTE(ts): an entry is never taken off this list. Listing one
         // that no longer reads receipts costs a judgment that changes
         // nothing.
-        if judged.reads.receipts {
-            self.dependents.timed.entry(chain).or_default().insert(id);
+        if judged.reads.dating != Dating::Unread {
+            self.dependents
+                .dated
+                .entry(chain)
+                .or_default()
+                .insert(place);
+        }
+        if matches!(judged.reads.dating, Dating::Open | Dating::Late(_)) {
+            self.dependents
+                .undecided
+                .entry(chain)
+                .or_default()
+                .insert(place);
+        } else if let Some(undecided) = self.dependents.undecided.get_mut(&chain) {
+            undecided.remove(&place);
         }
         self.judged.insert(id, judged);
     }

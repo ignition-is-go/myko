@@ -21,7 +21,7 @@ use crate::{
         reference::standing,
     },
     state::{Shown, State},
-    verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
+    verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
 /// Who a node is: its id and the key it signs with now.
@@ -100,9 +100,12 @@ pub struct Node<J, S> {
     /// What this program reads.
     build: Build,
     /// The level of each package, rebuilt from the journal at open. It
-    /// reads the shelf the standing function gave each entry, and judges
+    /// reads the answer the standing function gave each entry, and judges
     /// nothing itself.
     levels: Levels,
+    /// The entries this node keeps and last answered as refused. The sender
+    /// of one is told how it stands when it hands it over again.
+    refused: BTreeSet<EntryId>,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -123,9 +126,9 @@ pub struct Disagreement {
 fn load<J: Journal>(journal: &J) -> Result<Vec<Record>, JournalError> {
     let mut records = BTreeMap::new();
     for chain in journal.chains()? {
-        // NOTE(ts): an entry leaves quarantine only after the one before
-        // it, so nothing past the first empty number is off the set-aside
-        // list. The journal's top is no bound: a quarantined entry can
+        // NOTE(ts): an entry leaves quarantine only after every one before
+        // it is stored, so nothing past the first empty number is off the
+        // set-aside list. The journal's top is no bound: a quarantined entry can
         // claim any number. Checkpoints (unit 8) let a chain start later
         // than 1, and then this walk starts at the cut the chain links to.
         let mut at = Some(Sequence::FIRST);
@@ -185,16 +188,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut corrected = Vec::new();
         for mut record in records {
             let id = record.header().id();
-            let Some(shelf) = engine.standing(&id).map(Standing::shelf) else {
+            let Some(standing) = engine.standing(&id) else {
                 continue;
             };
+            let shelf = standing.shelf();
             if record.shelf != shelf {
                 record.shelf = shelf;
                 corrected.push(record.clone());
             }
             if let Some((_, root)) = engine.opening(&record.header().chain()) {
-                state.index(root, &record);
-                levels.index(root, &record);
+                state.index(root, &record, &standing);
+                levels.index(root, &record, &standing);
             }
         }
         if !corrected.is_empty() {
@@ -209,6 +213,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             state,
             build,
             levels,
+            refused: BTreeSet::new(),
         })
     }
 
@@ -238,8 +243,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         &self.journal
     }
 
-    /// Whether this node has seen `key` sign two entries with one number,
-    /// both off quarantine. It is a report. What a fork holds back is
+    /// Whether this node has seen `key`, which something permitted names,
+    /// sign two entries with one number. It is a report. What a fork holds back is
     /// decided for each chain, from the forked number up.
     #[must_use]
     pub fn is_frozen(&self, key: &PublicKey) -> bool {
@@ -247,8 +252,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// Whether this node accepts `entry` for now: by its own clock alone,
-    /// or while it does not hold the entry a removal names. Such an entry
-    /// is shown as not yet final.
+    /// or while it does not hold an entry that could take it back: the one a
+    /// removal names, or one a voter wrote that is held as a header alone.
+    /// Such an entry is shown as not yet final.
     #[must_use]
     pub fn is_provisional(&self, entry: &EntryId) -> bool {
         self.engine
@@ -261,7 +267,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// entry is where it is.
     #[must_use]
     pub fn standing_of(&self, entry: &EntryId) -> Option<Standing> {
-        self.engine.standing(entry).cloned()
+        self.engine.standing(entry)
     }
 
     /// The verdict of [`Node::standing_of`].
@@ -274,8 +280,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.standing_of(entry).map(|standing| standing.verdict))
     }
 
-    /// How many times this node tried an entry for admission or judged
-    /// one, since it opened. The cost of an arrival is counted by it.
+    /// How many times this node tried an entry or judged one, since it
+    /// opened. The cost of an arrival is counted by it.
     #[must_use]
     pub const fn judgments(&self) -> u64 {
         self.engine.judgments()
@@ -298,11 +304,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let expected = reference.get(&id);
             let node = self.engine.standing(&id);
             let shelved = expected.is_some_and(|expected| expected.shelf() == record.shelf);
-            if expected != node || !shelved {
+            if expected != node.as_ref() || !shelved {
                 found.push(Disagreement {
                     entry: id,
                     reference: expected.cloned(),
-                    node: node.cloned(),
+                    node,
                     shelf: Some(record.shelf),
                 });
             }
@@ -312,7 +318,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             found.push(Disagreement {
                 entry: *id,
                 reference: None,
-                node: self.engine.standing(id).cloned(),
+                node: self.engine.standing(id),
                 shelf: None,
             });
         }
@@ -407,9 +413,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes one change under `root` for `made_for`, a principal that this
     /// node is designated by and that holds a grant under the root.
     ///
+    /// The entry names one grant, and stands or falls with it. When several
+    /// cover the write, the node names one that allows it now, and of those
+    /// the one that ends last.
+    ///
     /// # Errors
     ///
-    /// As [`Node::write`]. A grant does not lift the level: a build that
+    /// As [`Node::write`]. Refuses when this node holds no grant that covers
+    /// the write. A grant does not lift the level: a build that
     /// does not read the root's level for the type's package writes nothing
     /// of it, whatever the grant covers.
     pub fn write_for(
@@ -419,9 +430,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         draft: Draft,
     ) -> Result<Entry, WriteError> {
         self.at_level(&root, &draft.ty)?;
+        let grant = self
+            .engine
+            .grant_for(&root, &made_for, &self.key(), &draft.ty, &draft.subject)
+            .ok_or(WriteError::NotAccepted(Verdict::Pending(Awaiting::Grant(
+                made_for,
+            ))))?;
         let acting = Acting {
             made_for,
-            by: ActsBy::Designation(ListVersion::FIRST),
+            by: ActsBy::Grant {
+                grant,
+                list: ListVersion::FIRST,
+            },
         };
         let group = self.group();
         self.change(root, acting, draft, group)
@@ -947,7 +967,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .vote(self.identity.node, &self.identity.key))
     }
 
-    /// Signs a receipt for every chain head this node holds under `root`.
+    /// Signs a receipt for every chain head this node holds under `root`. A
+    /// chain whose key nothing permitted names is left out.
     ///
     /// # Errors
     ///
@@ -1015,23 +1036,65 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if held == Some(true)
             || (held.is_some() && matches!(durable.delivery(), Delivery::Withheld(_)))
         {
-            return Ok(Verdict::Duplicate);
+            return Ok(self.again(&id));
         }
         let kept = Kept::of(&durable, opening);
-        // NOTE(ts): an entry that is refused on arrival is not kept. A kept
-        // entry that is refused later stays, in quarantine, where it is
-        // evidence of nothing. So a node that kept it and a node that
-        // refused it show the same. The content of a header the node holds
-        // is always taken. A header alone stands, and refused content must
-        // take that back.
-        let would = self.engine.would(&kept);
-        if matches!(would.verdict, Verdict::Refused(_)) && held.is_none() {
-            return Ok(would.verdict);
+        // NOTE(ts): an entry with no place in its chain is not kept. One
+        // whose content is refused is, since the entries after it link to
+        // it, and a node that holds its header alone keeps them.
+        if held.is_none()
+            && self.engine.would(&kept).verdict == Verdict::Refused(Refusal::BrokenLink)
+        {
+            return Ok(Verdict::Refused(Refusal::BrokenLink));
         }
         self.take(durable, kept)?;
-        Ok(self
+        let verdict = self
             .standing_of(&id)
-            .map_or(would.verdict, |standing| standing.verdict))
+            .map_or(Verdict::Duplicate, |standing| standing.verdict);
+        if matches!(verdict, Verdict::Refused(_)) {
+            self.refused.insert(id);
+        }
+        Ok(verdict)
+    }
+
+    /// The answer to an entry this node already holds. A sender that was
+    /// told an entry is refused hands it over again, and hears how it stands
+    /// now.
+    fn again(&mut self, id: &EntryId) -> Verdict {
+        match self.engine.standing(id).map(|standing| standing.verdict) {
+            Some(refused @ Verdict::Refused(_)) => {
+                self.refused.insert(*id);
+                refused
+            }
+            Some(verdict) if self.refused.remove(id) => verdict,
+            _ => Verdict::Duplicate,
+        }
+    }
+
+    /// The entries under `root` that this node keeps for the owner and does
+    /// not show, each with the reason: those past a fork, those that the
+    /// statement they name did not allow, and those that are refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the journal cannot be read.
+    pub fn held(&self, root: &Root) -> Result<Vec<(EntryId, Verdict)>, JournalError> {
+        Ok(self
+            .journal
+            .set_aside()?
+            .iter()
+            .filter(|record| {
+                record.shelf == Shelf::Held
+                    && self
+                        .engine
+                        .opening(&record.header().chain())
+                        .is_some_and(|(_, under)| under == *root)
+            })
+            .filter_map(|record| {
+                let id = record.header().id();
+                Some((id, self.engine.standing(&id)?.verdict))
+            })
+            .collect())
     }
 
     /// Reads the clock, and judges again every entry whose standing the
@@ -1060,6 +1123,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let Some((key, root)) = self.engine.opening(chain) else {
             return HeadReading::Unknown;
         };
+        let Some(copy) = self.engine.tip(chain) else {
+            return HeadReading::Unknown;
+        };
         if let Some(number) = self.engine.fork_point(chain) {
             return HeadReading::Forked(Fork {
                 key,
@@ -1067,9 +1133,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 number,
             });
         }
-        let Some(copy) = self.engine.tip(chain) else {
-            return HeadReading::Unknown;
-        };
         // NOTE(ts): the latest head each receipt signer of the root's owner
         // named, below the fork of the signer's own chain.
         let known = self.engine.owner(&root).ok().and_then(|owner| {
@@ -1077,7 +1140,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .nodes
                 .members()
                 .iter()
-                .filter(|member| member.roles.signs_receipts())
                 .filter_map(|member| {
                     self.engine
                         .counted_head(&ChainId::of(&member.key, &root), chain)
@@ -1145,7 +1207,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 if self.engine.fork_point(&chain).is_some() {
                     return Err(WriteError::NotAccepted(Verdict::Held));
                 }
-                match self.engine.tip(&chain) {
+                match self.engine.last(&chain) {
                     None => Place::First {
                         key,
                         opens: Opens::Under(*root),
@@ -1199,7 +1261,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             let onto = self
                 .engine
                 .standing(&durable.header().id())
-                .map_or(Shelf::Quarantined, Standing::shelf);
+                .map_or(Shelf::Quarantined, |standing| standing.shelf());
             batch.push(Record::new(durable, onto));
         }
         for (id, onto) in moves {
@@ -1215,9 +1277,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         self.journal.commit(batch.clone())?;
         for record in &batch {
-            if let Some((_, root)) = self.engine.opening(&record.header().chain()) {
-                self.state.index(root, record);
-                self.levels.index(root, record);
+            if let Some((_, root)) = self.engine.opening(&record.header().chain())
+                && let Some(standing) = self.engine.standing(&record.header().id())
+            {
+                self.state.index(root, record, &standing);
+                self.levels.index(root, record, &standing);
             }
         }
         Ok(())

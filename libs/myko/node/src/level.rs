@@ -4,7 +4,7 @@
 //! the package takes it from here, so two types of one package cannot be at
 //! different levels. It is the greatest of the majors that the root's
 //! founding and its level decisions name. It is a function of the entries
-//! the standing function admits, and of nothing else, so it is the same in
+//! the standing function permits, and of nothing else, so it is the same in
 //! every order of arrival and after a restart.
 
 use std::{
@@ -17,7 +17,9 @@ use myko_entry::{
     Authority, Content, Control, Delivery, Entry, EntryId, MigrationId, NodeId, Opened,
     RecordVersion, Root, TypeName,
 };
-use myko_journal::{Record, Shelf};
+use myko_journal::Record;
+
+use crate::standing::Standing;
 
 /// Reads one field's value of a type at one major and gives it as the next
 /// major has it. `None` when the value is not one the type can hold.
@@ -375,16 +377,17 @@ struct RootLevels {
 }
 
 /// The levels of each root, as a function of the entries that the standing
-/// function admits, whatever their order.
+/// function permits, whatever their order.
 ///
 /// This index judges nothing. An entry bears on levels while it is kept
-/// with its content and is off the quarantined shelf, which is where the
-/// standing function puts every entry it admits and no other. So who may
+/// with its content and the standing function permits it. The shelf does not
+/// tell, since a refused entry is held for the chain that goes on past it.
+/// So who may
 /// found a thing, who may carry a decision and whose votes decide one are
-/// asked in one place, the standing rules. An admitted entry that is held,
+/// asked in one place, the standing rules. A permitted entry that is held,
 /// because its carrier's chain forked or the statement its carrier wrote
 /// under lapsed, still bears: the owner's voters made the decision, their
-/// votes are in it, and admission checked them.
+/// votes are in it, and permission checked them.
 #[derive(Debug, Default, Clone)]
 pub struct Levels {
     said: BTreeMap<Root, BTreeMap<EntryId, Content>>,
@@ -392,9 +395,8 @@ pub struct Levels {
 }
 
 /// What `record` says of levels.
-fn says(record: &Record) -> Option<Content> {
-    let (true, Delivery::Full(entry)) = (record.shelf != Shelf::Quarantined, record.delivery())
-    else {
+fn says(record: &Record, standing: &Standing) -> Option<Content> {
+    let (true, Delivery::Full(entry)) = (standing.is_permitted(), record.delivery()) else {
         return None;
     };
     let Ok(Opened::Content(content)) = entry.open() else {
@@ -413,11 +415,11 @@ fn says(record: &Record) -> Option<Content> {
 
 impl Levels {
     /// Brings the levels of `root` in line with what `record` now is.
-    pub fn index(&mut self, root: Root, record: &Record) {
+    pub fn index(&mut self, root: Root, record: &Record, standing: &Standing) {
         let id = record.header().id();
         let entries = self.said.entry(root).or_default();
         let was = entries.remove(&id).is_some();
-        let is = says(record);
+        let is = says(record, standing);
         if !was && is.is_none() {
             return;
         }
@@ -511,6 +513,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::verdict::{Awaiting, Refusal, Verdict};
 
     fn founding(kind: RootKind, content: &Content) -> Result<(Root, Durable), Box<dyn Error>> {
         let key = Keypair::from_seed(&[1; 32]);
@@ -530,10 +533,11 @@ mod tests {
         }
     }
 
-    /// The standing function decides the shelf, and it can change either
-    /// way. The levels follow it, and keep nothing of what they said before.
+    /// The standing function decides what counts, and the levels follow it
+    /// either way. A refused founding is held like one past a fork, and
+    /// names no level.
     #[test]
-    fn a_level_follows_the_shelf_of_each_entry_it_rests_on() -> Result<(), Box<dyn Error>> {
+    fn a_level_follows_the_standing_of_each_entry_it_rests_on() -> Result<(), Box<dyn Error>> {
         let key = Keypair::from_seed(&[1; 32]).public();
         let (principal, _) = founding(
             RootKind::Principal,
@@ -561,13 +565,24 @@ mod tests {
             }),
         )?;
         let mut levels = Levels::default();
-        let shelves = [Shelf::Quarantined, Shelf::Held, Shelf::Accepted];
-        for shelf in shelves.into_iter().chain(shelves.into_iter().rev()) {
-            levels.index(thing, &Record::new(second.clone(), shelf));
+        let verdicts = [
+            (Verdict::Pending(Awaiting::Founding(principal)), false),
+            (Verdict::Refused(Refusal::NotDesignated), false),
+            (Verdict::Held, true),
+            (Verdict::Accepted, true),
+        ];
+        for (verdict, counts) in verdicts.iter().chain(verdicts.iter().rev()) {
+            let standing = Standing {
+                in_chain: true,
+                verdict: verdict.clone(),
+                provisional: false,
+            };
+            let record = Record::new(second.clone(), standing.shelf());
+            levels.index(thing, &record, &standing);
             assert_eq!(
                 levels.of(&thing, "package").map(|at| at.level),
-                (shelf != Shelf::Quarantined).then_some(4),
-                "{shelf:?}"
+                counts.then_some(4),
+                "{verdict:?}"
             );
         }
         Ok(())

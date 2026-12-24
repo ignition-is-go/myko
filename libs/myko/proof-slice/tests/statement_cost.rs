@@ -316,6 +316,8 @@ fn a_principals_write_costs_the_same_under_ten_grants_and_under_a_thousand() -> 
                 .mesh
                 .found_principal(person_node, &[(person_node, EVERY_ROLE)])?;
             w.mesh.deliver(node, &founding)?;
+            // The last grant to the writer, which is never removed.
+            let mut theirs = founding;
             for number in 0..grants {
                 let other = matches!(spread, Spread::ToOtherHolders) && number > 0;
                 let holder = if other {
@@ -335,6 +337,9 @@ fn a_principals_write_costs_the_same_under_ten_grants_and_under_a_thousand() -> 
                     }),
                 )?;
                 assert_eq!(w.mesh.deliver(node, &grant)?, Verdict::Accepted);
+                if !other {
+                    theirs = grant.clone();
+                }
                 let last = number.saturating_add(1) == grants;
                 if matches!(spread, Spread::AllButOneRemoved) && !last {
                     let removal = Removal::new(Removed::Statement(grant.header().id()), Vec::new())
@@ -346,9 +351,9 @@ fn a_principals_write_costs_the_same_under_ten_grants_and_under_a_thousand() -> 
                     assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);
                 }
             }
-            let change = w
-                .mesh
-                .change(person_node, person, relaxed("note", "t", b"x")?)?;
+            let change =
+                w.mesh
+                    .change_as(person_node, person, &theirs, relaxed("note", "t", b"x")?)?;
             let write =
                 w.mesh
                     .forge_content(person_node, w.project, &Content::Change(Box::new(change)))?;
@@ -384,9 +389,12 @@ fn an_owners_write_costs_the_same_whoever_waits_in_quarantine() -> Outcome {
             assert_eq!(w.mesh.deliver(node, &founding)?, Verdict::Accepted);
             let mut before: Option<Entry> = None;
             for value in 0..if number == 0 { strangers } else { 1 } {
-                let change =
-                    w.mesh
-                        .change(stranger, theirs, relaxed("n", "t", &value.to_be_bytes())?)?;
+                // It names a grant that nobody signed.
+                let draft = relaxed("n", "t", &value.to_be_bytes())?;
+                let mut change = w.mesh.change_as(stranger, theirs, &founding, draft)?;
+                if let ActsBy::Grant { grant, .. } = &mut change.by {
+                    *grant = EntryId::parse(&format!("entry-blake3:{}", "3".repeat(64)))?;
+                }
                 let place = match &before {
                     None => Place::First {
                         key: w.mesh.key(stranger)?.public(),
