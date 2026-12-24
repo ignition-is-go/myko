@@ -42,6 +42,9 @@ An undo is one commit. Its entries, its receipt and the statement that it is at
 its end reach the disk together, before the command answers. A crash leaves all
 of it or none.
 
+An undo whose commit fails answers with an error. It is applied all the same,
+and is stored whole when the disk is back, as every write that was accepted is.
+
 A transaction is an id and a user together, because clients choose the ids. It
 ends once. A later change with the same id and user is no part of it, and is in
 the way of an undo like any other change.

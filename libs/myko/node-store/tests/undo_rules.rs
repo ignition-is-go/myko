@@ -292,6 +292,10 @@ fn a_kill_never_splits_an_undo() {
         let folder = common::folder(&format!("undo-split-{size}"));
         let mut took = Duration::from_millis(20);
         for round in 0..rounds.div_ceil(3) {
+            if round % 10 == 9 {
+                // A short journal opens fast.
+                std::fs::remove_dir_all(&folder).unwrap();
+            }
             draw = draw.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let wait = took.mul_f64(f64::from(u32::try_from(draw >> 33).unwrap()) / 2e9 * 1.2);
             let (said, last) = killed_in_an_undo(&folder, size, wait);

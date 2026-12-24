@@ -589,6 +589,17 @@ impl Life {
             return;
         };
         self.undos += 1;
+        self.write_undo(user, tx, &chosen, rows);
+    }
+
+    /// Writes down an undo that the disk has.
+    fn write_undo(
+        &mut self,
+        user: &'static str,
+        tx: String,
+        chosen: &[String],
+        rows: BTreeMap<Key, Option<Value>>,
+    ) {
         let written = |key, after| Written {
             key,
             after,
@@ -599,7 +610,7 @@ impl Life {
         for (key, after) in rows {
             self.diary.write(written(key, after));
         }
-        for undone in &chosen {
+        for undone in chosen {
             let receipt = self
                 .ctx()
                 .entity_snapshot::<TransactionUndo>(&(&**undone).into());
@@ -623,13 +634,27 @@ impl Life {
         }
         self.edit(0);
         let user = USERS[0];
-        if let Some(tx) = self.diary.list(user).first().cloned() {
-            let (ctx, _) = self.command(user);
-            let done = UndoTransaction { transaction_id: tx }.execute(ctx);
+        let newest = self.diary.list(user).first().cloned();
+        let undone = newest.and_then(|tx| {
+            // An undo flushes before it decides, so it refuses when something
+            // waits. When nothing does, it is made, and only its own commit
+            // fails. It then says so and is stored later, as any write is.
+            let waits = self.diary.log.len() > self.stored;
+            let free = !waits && !self.busy.contains_key(&tx);
+            let rows = free
+                .then(|| self.diary.undo(user, std::slice::from_ref(&tx)))
+                .flatten();
+            let (ctx, by) = self.command(user);
+            let transaction_id = tx.clone();
+            let done = UndoTransaction { transaction_id }.execute(ctx);
             assert!(done.is_err(), "an undo did not wait for the disk");
-        }
+            Some((by, tx, rows?))
+        });
         self.control.set(|disk| disk.fail = false);
         self.flush();
+        if let Some((by, tx, rows)) = undone {
+            self.write_undo(user, by, &[tx], rows);
+        }
     }
 
     fn begin(&mut self) {
@@ -666,7 +691,9 @@ impl Life {
         self.busy.clear();
         self.server = None;
         let store = self.store.take().unwrap();
-        assert_eq!(store.close().is_ok(), close);
+        // A write that changed nothing left nothing for the disk to refuse.
+        let closed = store.close().is_ok();
+        assert!(closed == close || (closed && self.diary.log.len() == self.stored));
         drop(store);
     }
 
