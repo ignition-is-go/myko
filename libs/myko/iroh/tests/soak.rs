@@ -118,17 +118,18 @@ async fn obey(one: &Station, line: &str) -> Outcome<String> {
                 .handle
                 .with(move |node| {
                     let listed: BTreeSet<_> = node
-                        .list(root, &Part::All)
+                        .list(root, &Part::All)?
                         .value
                         .into_iter()
                         .map(|(_, subject)| subject)
                         .collect();
-                    written
+                    let missing = written
                         .lines()
                         .filter(|id| !listed.contains(&Subject::Entity((*id).into())))
-                        .count()
+                        .count();
+                    Ok::<_, myko_journal::JournalError>(missing)
                 })
-                .await?;
+                .await??;
             Ok(format!("{missing}"))
         }
         "peers" => {

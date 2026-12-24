@@ -156,14 +156,9 @@ fn a_creation_left_behind_is_removed_at_the_next_open() {
     assert!(path.exists(), "the journal is not at its path");
 }
 
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// A byte that changes on disk under a stored record makes reads of that
-/// record fail, and leaves every other record readable.
+/// A byte that changes under a stored record makes `open` refuse the file. If
+/// it changes while the journal is open, reads of that record fail, and every
+/// other record stays readable.
 #[test]
 fn a_record_damaged_on_disk_is_refused_and_the_rest_still_answers() {
     let dir = common::scratch();
@@ -178,7 +173,8 @@ fn a_record_damaged_on_disk_is_refused_and_the_rest_still_answers() {
             .record(&entries[at], Shelf::Accepted)
             .durable()
             .stored_bytes();
-        let start = find(&bytes, &stored)
+        let start = common::find_all(&bytes, &stored)
+            .pop()
             .unwrap_or_else(|| panic!("entry {at} is not stored in one piece"));
         let offset = if in_content {
             start + stored.len() - 3
@@ -187,9 +183,17 @@ fn a_record_damaged_on_disk_is_refused_and_the_rest_still_answers() {
         };
         bytes[offset] ^= 0x01;
     }
+    let whole = fs::read(&path).unwrap_or_else(|error| panic!("{error}"));
     fs::write(&path, &bytes).unwrap_or_else(|error| panic!("{error}"));
+    refused_unchanged(&path, |error| matches!(error, OpenError::Damaged(_)));
 
-    let journal = open(&path).unwrap_or_else(|error| panic!("{error}"));
+    let memory = common::Memory::of(whole);
+    let no_cache = Options {
+        cache_size: Some(0),
+    };
+    let journal = RedbJournal::open_backend(memory.clone(), no_cache)
+        .unwrap_or_else(|error| panic!("{error}"));
+    *memory.bytes() = bytes;
     for (at, entry) in entries.iter().enumerate() {
         let number = myko_entry::Sequence::new(u64::try_from(at + 1).unwrap_or(0))
             .unwrap_or_else(|| panic!("number zero"));

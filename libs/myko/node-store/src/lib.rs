@@ -1,0 +1,147 @@
+//! A server's durable store as a node.
+//!
+//! [`NodeStore`] is what a server starts from in place of a shared log. It
+//! opens a data folder, finds or makes the node whose journal is there, and
+//! gives the server a persister, the rows the node shows, and a
+//! host id that is the same on every start. Every durable write becomes a
+//! signed entry in the node's own chain.
+//!
+//! The store runs over any [`myko_journal::Journal`].
+//! [`NodeStore::open`] opens a `myko-journal-redb` journal in the folder.
+//!
+//! # Rows that are not loaded
+//!
+//! A row whose type the server does not register, or that does not decode as
+//! its type, does not stop the start. It is logged, at WARN for each
+//! unregistered type and at ERROR for each type with rows that do not
+//! decode, counted in [`Status`], and left in the journal as it is. A write
+//! to the id of such a row is compared with what the journal holds, like any
+//! other write. Its entry sets the fields that differ, takes away the fields
+//! the new row lacks, and names the entries it replaces. Those entries stay
+//! in the chain.
+//!
+//! A row that is not loaded is not absent. The store names each one to the
+//! server, which removes, changes or refuses nothing for want of it: a start
+//! keeps the children of a parent that is held, that no type is registered
+//! for, or that does not decode. The parent is known by its type's name and
+//! its id, so a row that another package defines under the same name counts
+//! too. While a parent that owns its children by a list is not loaded, no
+//! child of that relation is taken for an orphan. The first start that loads
+//! every parent removes the true orphans.
+//!
+//! # Collisions
+//!
+//! A write names what the node shows as current for each field it changes, so
+//! writes of one server never collide with each other. Changes from another
+//! node that had not seen each other can. A field with a collision then loads
+//! as the change that states the greatest height, and as absent when that is a
+//! removal. The other changes stay in the journal. Each type with such rows is
+//! logged at ERROR, with the entry id and the writer of each value for the
+//! first few, and counted in [`Status::collisions`]. There is no way yet to
+//! look at the alternates or to choose one. A later write that changes the
+//! field, or removes the row, names all of them, and so replaces them. Once
+//! it is on the disk the store logs what it replaced, at WARN.
+//!
+//! # Levels
+//!
+//! The store records one major version for each package that defines a type,
+//! its level, and writes the package's rows at it. A first start records the
+//! majors of the program that starts.
+//!
+//! - A program with a greater major, and a [`Readers`] that reads every row
+//!   of the majors before it, rewrites those rows at the start and raises the
+//!   level. See [`NodeStore::open_reading`]. This cannot be undone: a level
+//!   never goes down.
+//! - A program with a greater major that lacks a reader, or whose reader
+//!   refuses a value, and a program with a lower major, hold the package. Its
+//!   rows stay in the journal, the server does not get them, and a write of
+//!   its types is refused. [`Status::held`] counts them, and the health
+//!   report is unhealthy and says why for as long as the store is open. Other
+//!   packages go on.
+//!
+//! # A folder that is refused
+//!
+//! An open refuses, says why, and writes no entry when another process holds
+//! the folder, when the journal is damaged or gone, when the key file and the
+//! journal do not belong together, when another build wrote entries that this
+//! one does not read, and when the node's own chain has an entry that is
+//! missing, forked, held without its content or not accepted. See
+//! [`StartError`]. A damaged journal file is left byte for byte as it was. A
+//! store written before levels were recorded, or before a change named the
+//! statement it is written under, need not open.
+//!
+//! # A disk that hangs or fails
+//!
+//! The store keeps what it accepts and goes on by itself when the disk is
+//! back. A commit that failed may be stored all the same. The entries that
+//! waited are kept as they were signed and committed again, which changes
+//! nothing where they are stored, so no number is signed twice. A node whose
+//! journal failed in one of its own calls answers nothing more, and the store
+//! opens another on the same journal. [`NodeStore::status`] is read from memory and answers meanwhile. It
+//! gives out only what is on the disk. When writes have waited for
+//! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy. It
+//! is unhealthy too while writes are stored and one still waited that long,
+//! because then they arrive faster than they are stored.
+//!
+//! # Closing
+//!
+//! [`NodeStore::close`] goes on for as long as writes reach the disk. When
+//! none did for [`FLUSH_TIMEOUT_ENV`], it gives up and returns how many are
+//! lost. One commit that takes longer than that looks the same as a disk that
+//! hangs, because a commit says nothing until it returns. So the limit must be
+//! longer than the disk's slowest commit. A server logs that at ERROR, and `MykoServer::run` returns the error.
+//! A second signal to a server that closes its store is logged and changes
+//! nothing.
+//!
+//! # Memory
+//!
+//! The node keeps every change it holds in memory, replaced ones included.
+//! So memory grows with the number of writes, and not only of rows: by about
+//! 4.8 KB of resident memory for each rewrite of one field (measured).
+//!
+//! # Numbers
+//!
+//! A finite double is stored as the shortest decimal that names it, and
+//! reads back bit for bit. JSON has no NaN and no infinity, so each is stored
+//! as `null`. A field of type `f64` does not read `null`, so such a row is
+//! one that does not decode at the next start. An `Option<f64>` reads `None`.
+//!
+//! # What is not here yet
+//!
+//! - History, undo and replay read nothing from the journal.
+//! - No saga cursor is kept.
+//! - Nothing is sent to another node, and no grant is written or checked.
+//! - Every row sits under one owner, founded at the first start.
+//! - A write's provenance and transaction have no place in an entry.
+//! - Every type is written to the chain. A type meant to be transient is
+//!   not told apart.
+
+#![forbid(unsafe_code)]
+
+mod folder;
+mod grouped;
+mod levels;
+mod rows;
+mod store;
+
+pub use folder::{DataFolder, StartError};
+pub use grouped::{Grouped, Reopen};
+pub use levels::{Readers, Upgrade};
+pub use store::{
+    CLOSED, FLUSH_TIMEOUT_ENV, MAX_PENDING_ENV, NodeStore, RETRY_DELAY_ENV, STALL_TIMEOUT_ENV,
+    Status, StoreOptions,
+};
+
+/// An empty folder for one test, under `MYKO_NODE_STORE_TEST_DIR` when that
+/// is set and under the system's temporary folder when it is not.
+#[cfg(test)]
+pub(crate) fn test_folder(name: &str) -> Result<std::path::PathBuf, String> {
+    let root = std::env::var_os("MYKO_NODE_STORE_TEST_DIR")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let folder = root.join(format!("myko-node-store-{name}-{}", std::process::id()));
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).map_err(|error| error.to_string())?;
+    }
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    Ok(folder)
+}

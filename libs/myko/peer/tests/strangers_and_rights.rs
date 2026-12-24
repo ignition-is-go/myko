@@ -286,9 +286,7 @@ fn whoever_proved_no_key_is_told_one_thing_whatever_the_cause() -> Outcome {
     hub.local(|node| node.saw([friend.keys.public()]).is_ok())
         .ok();
     let released = hub.release(0);
-    let mut said = told(&released);
-    said.sort_unstable();
-    assert_eq!(said, [Closing::Refused, Closing::Stopped]);
+    assert_eq!(told(&released), [Closing::Refused, Closing::Refused]);
     assert_eq!(closed(&released), [Closing::Stopped, Closing::Stopped]);
     let hub = net.hub(0)?;
     come_from(hub, 2, None);
@@ -503,7 +501,7 @@ fn a_partial_reader_hears_of_what_it_may_read_and_of_nothing_else() -> Outcome {
     net.settle()?;
     let shown = myko_node::Shown::Value(b"more".to_vec());
     assert_eq!(values(&net, 2, project, "a")?, shown);
-    assert_eq!(net.node(2)?.gaps(&project, &Part::Of(one("a"))), []);
+    assert_eq!(net.node(2)?.gaps(&project, &Part::Of(one("a")))?, []);
     // Of a grant to itself, and of what everyone may read.
     net.spy = Some(Vec::new());
     let guest = net.key(2)?;
@@ -552,10 +550,10 @@ fn a_partial_reader_hears_when_its_source_knows_more() -> Outcome {
     net.local(2, |node| node.want(project, [Part::Of(one("a"))]))??;
     net.dial(2, 1)?;
     net.settle()?;
-    assert!(!net.node(2)?.gaps(&project, &Part::Of(one("a"))).is_empty());
+    assert!(!net.node(2)?.gaps(&project, &Part::Of(one("a")))?.is_empty());
     net.dial(1, 0)?;
     net.settle()?;
-    assert_eq!(net.node(2)?.gaps(&project, &Part::Of(one("a"))), []);
+    assert_eq!(net.node(2)?.gaps(&project, &Part::Of(one("a")))?, []);
     assert_eq!(
         values(&net, 2, project, "a")?,
         myko_node::Shown::Value(b"1".to_vec())
@@ -598,7 +596,7 @@ fn assert_shut_out(net: &mut Net, project: Root, guest: &PublicKey) -> Outcome {
             net.kill(0)?;
             net.start(0)?;
         }
-        assert!(net.hub(0)?.is_withdrawn(guest));
+        assert!(net.hub(0)?.is_withdrawn(guest)?);
         for (from, to) in [(0, 2), (2, 0)] {
             net.spy = Some(Vec::new());
             net.dial(from, to)?;
@@ -610,7 +608,7 @@ fn assert_shut_out(net: &mut Net, project: Root, guest: &PublicKey) -> Outcome {
     }
     // A new grant lets it in again.
     state(net, 0, project, grant(guest, one("a"), None))?;
-    assert!(!net.hub(0)?.is_withdrawn(guest));
+    assert!(!net.hub(0)?.is_withdrawn(guest)?);
     net.dial(2, 0)?;
     net.settle()?;
     assert_eq!(net.wires.len(), 1);
@@ -648,7 +646,7 @@ fn a_right_that_the_clock_ends_shuts_out_as_a_removal_does() -> Outcome {
         }
         let end = end.ok_or("it stays")?;
         assert!((5001..5500).contains(&end), "{end}");
-        assert!(net.hub(0)?.is_withdrawn(&guest));
+        assert!(net.hub(0)?.is_withdrawn(&guest)?);
     }
     Ok(())
 }
@@ -665,9 +663,7 @@ fn all_of(net: &Net, at: usize) -> Outcome<Given> {
         .collect();
     let reply = Reply::Entries {
         entries,
-        whole: Vec::new(),
-        upto: Vec::new(),
-        moved: Vec::new(),
+        walked: Vec::new(),
         heads: Vec::new(),
         more: true,
     };
@@ -715,9 +711,9 @@ fn a_peer_is_named_for_a_root_whose_owner_is_not_known_yet() -> Outcome {
     let statement = removal(given)?;
     state(&mut net, 2, own, statement)?;
     net.name(2, 0, About::Everything)?;
-    assert!(net.hub(2)?.is_withdrawn(&server));
+    assert!(net.hub(2)?.is_withdrawn(&server)?);
     net.local(2, |node| node.want(project, [Part::All]))??;
-    assert!(!net.hub(2)?.is_withdrawn(&server));
+    assert!(!net.hub(2)?.is_withdrawn(&server)?);
     net.spy = Some(Vec::new());
     net.dial(2, 0)?;
     net.settle()?;
@@ -971,5 +967,48 @@ fn two_nodes_on_one_endpoint_do_not_shut_out_each_other() -> Outcome {
     hub.release(0);
     hub.attach(LinkId(3), BINDING, shared, None, 0);
     assert_eq!(closed(&hub.release(0)), []);
+    Ok(())
+}
+
+#[test]
+fn a_node_whose_journal_failed_does_not_look_like_one_that_has_nothing() -> Outcome {
+    // An ask of a root that it holds, news and a new connection, each in the
+    // round in which the journal fails and after it.
+    for case in 0..3 {
+        let (mut net, project) = pair()?;
+        let source = net.key(0)?;
+        let body = walk_of(&net, 1, project, source)?;
+        let link = *net.wires.keys().next().ok_or("no connection")?;
+        let ask = |kind: &str, body| Frame::Ask {
+            id: 900,
+            kind: kind.into(),
+            body,
+        };
+        let news = News {
+            root: project,
+            front: None,
+        };
+        net.seat(0)?.disk.0.borrow_mut().left = Some(0);
+        let hub = net.hub(0)?;
+        let draft = myko_proof_slice::relaxed("a", "title", b"lost")?;
+        if case > 0 {
+            assert!(hub.local(|node| node.write_seen(project, draft)).is_err());
+        } else {
+            hub.tick(1_000_000);
+        }
+        hub.received(link, &ask(kind::WALK, body).encode(), 1_000_000);
+        hub.received(
+            link,
+            &ask(kind::NEWS, News::encode_all(&[news])).encode(),
+            1_000_000,
+        );
+        let released = hub.release(1_000_000);
+        assert_eq!(released.out, [Out::Close(link, Closing::Refused)], "{case}");
+        assert!(matches!(released.events.last(), Some(Event::Stopped(_))));
+        // Nobody is asked, let in or judged by what is held no more.
+        assert!(hub.is_withdrawn(&source).is_err());
+        let released = Hand::new("server 1").enter(hub);
+        assert_eq!(released.out, [Out::Close(LINK, Closing::Refused)]);
+    }
     Ok(())
 }

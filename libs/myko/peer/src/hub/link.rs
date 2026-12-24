@@ -72,10 +72,6 @@ pub(super) struct Running {
     pub wants: u64,
     /// Whether it brought anything.
     pub got: bool,
-    /// Whether the last reply did not.
-    pub idle: bool,
-    /// [`super::Hub::changes`] of the root when it last asked.
-    pub asked: u64,
 }
 
 pub(super) struct Open {

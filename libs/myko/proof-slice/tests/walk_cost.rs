@@ -7,10 +7,9 @@
 use std::{cell::Cell, rc::Rc};
 
 use myko_entry::{
-    Ask, ChainId, Delivery, EntityRef, EntryId, Keypair, Part, Sequence, Starts, Subject, WallTime,
-    Wanted,
+    Ask, ChainId, EntityRef, EntryId, Keypair, Part, Sequence, Starts, Subject, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
 use myko_node::{Clock, Draft, Entropy, Env, Identity, Node};
 use myko_proof_slice::{Outcome, Who, World, note, relaxed};
 
@@ -25,8 +24,6 @@ struct Count {
     reads: Rc<Cell<usize>>,
     written: Rc<Cell<usize>>,
     noted: Rc<Cell<usize>>,
-    /// Whether dropping content fails, as when the machine stops before it.
-    stops: Rc<Cell<bool>>,
 }
 
 fn add(cell: &Cell<usize>, more: usize) {
@@ -69,14 +66,6 @@ impl Journal for Counting {
 
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         self.inner.forks()
-    }
-
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        if self.count.stops.get() {
-            return Err(JournalError("the machine stopped".to_owned()));
-        }
-        add(&self.count.written, batch.len());
-        self.inner.shed(batch)
     }
 
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
@@ -145,7 +134,6 @@ struct Cost {
 
 struct Two {
     w: World,
-    who: Who,
     source: (CountingNode, Count),
     asker: (CountingNode, Count),
 }
@@ -166,17 +154,18 @@ impl Two {
         let mut two = Self {
             source: open(&w, source, w.mesh.snapshot(source)?)?,
             asker: open(&w, asker, w.mesh.snapshot(asker)?)?,
-            who: asker,
             w,
         };
         two.asker.0.want(two.w.project, parts.to_vec())?;
         two.walk()?;
-        assert!(parts.iter().all(|part| two.gaps(part) == 0));
+        for part in parts {
+            assert_eq!(two.gaps(part)?, 0);
+        }
         Ok(two)
     }
 
-    fn gaps(&self, part: &Part) -> usize {
-        self.asker.0.gaps(&self.w.project, part).len()
+    fn gaps(&self, part: &Part) -> Outcome<usize> {
+        Ok(self.asker.0.gaps(&self.w.project, part)?.len())
     }
 
     fn write(&mut self, draft: Draft) -> Outcome {
@@ -192,9 +181,9 @@ impl Two {
             count.written.set(0);
             count.noted.set(0);
         }
-        let mut walk = asker.walk(self.w.project, source.key());
+        let mut walk = asker.walk(self.w.project, source.key())?;
         let (mut asks, mut asked_bytes, mut given) = (0_usize, 0_usize, 0_usize);
-        while let Some(ask) = asker.ask(&mut walk, ROOM) {
+        while let Some(ask) = asker.ask(&mut walk, ROOM)? {
             asks = asks.saturating_add(1);
             asked_bytes = asked_bytes.saturating_add(ask.len());
             let reply = source.serve(&asker.key(), &ask, ROOM)?;
@@ -256,7 +245,7 @@ fn a_walk_costs_what_is_missing_whatever_is_held() -> Outcome {
                     two.write(relaxed("one", "title", &[number])?)?;
                 }
                 let cost = two.walk()?;
-                assert_eq!(two.gaps(&part), 0);
+                assert_eq!(two.gaps(&part)?, 0);
                 assert_eq!(cost.given, usize::from(missing));
                 Ok(cost)
             })?);
@@ -279,7 +268,7 @@ fn a_wider_scope_costs_what_it_adds() -> Outcome {
             .0
             .want(two.w.project, [one("one"), one("other")])?;
         let cost = two.walk()?;
-        assert_eq!(two.gaps(&one("other")), 0);
+        assert_eq!(two.gaps(&one("other"))?, 0);
         Ok(cost)
     })?;
     assert_eq!(cost.given, 1);
@@ -305,31 +294,37 @@ fn an_entity_that_moves_costs_its_own_history() -> Outcome {
     Ok(())
 }
 
-/// An asker that says it has nothing, or that names a number no chain has,
-/// is given one reply of the room there is. It costs the source a read for
-/// each entry of it.
+/// An asker that says it has nothing, or that asks about every number there
+/// can be, is given one reply of the room there is. It costs the source a
+/// read for each entry of it.
 #[test]
 fn an_ask_costs_a_source_one_reply_whatever_it_claims() -> Outcome {
-    for claimed in [None, Some(Sequence::LAST)] {
+    let parts = [Part::All, Part::Evidence, under("rest"), one("one")];
+    for by_name in [false, true] {
         let mut reads = Vec::new();
         for held in HELD {
             let mut two = Two::with(held, &[Part::All])?;
             let (source, count) = &mut two.source;
             let chain = ChainId::of(&source.key(), &two.w.project);
-            let ask = Ask::Entries {
-                root: two.w.project,
-                bare: false,
-                tips: Vec::new(),
-                parts: [Part::All, Part::Evidence, under("rest"), one("one")]
-                    .into_iter()
-                    .map(|part| Wanted {
-                        part,
-                        members: None,
-                        joining: false,
-                        rest: claimed.is_some(),
-                        upto: vec![(chain, claimed)],
-                    })
-                    .collect(),
+            let every = (Sequence::FIRST, Sequence::LAST);
+            let ask = if by_name {
+                Ask::Named {
+                    root: two.w.project,
+                    parts: parts.to_vec(),
+                    places: true,
+                    runs: vec![(chain, vec![every; 3]); 3],
+                    lacks: Vec::new(),
+                    rests: Vec::new(),
+                }
+            } else {
+                Ask::Entries {
+                    root: two.w.project,
+                    bare: false,
+                    after: None,
+                    until: None,
+                    tips: Vec::new(),
+                    parts: parts.to_vec(),
+                }
             };
             count.reads.set(0);
             source.serve(&two.asker.0.key(), &ask.encode(), ROOM)?;
@@ -341,31 +336,5 @@ fn an_ask_costs_a_source_one_reply_whatever_it_claims() -> Outcome {
         assert_eq!(small, large);
         assert!(*small < 40, "{small} reads for one ask");
     }
-    Ok(())
-}
-
-/// A machine stops after it noted that a part is no longer wanted and before
-/// the content was dropped. It finishes when it starts again.
-#[test]
-fn a_narrowing_that_a_stop_cut_short_is_finished_at_the_next_start() -> Outcome {
-    let [held, _] = HELD;
-    let Two { w, who, asker, .. } = Two::with(held, &[Part::All])?;
-    let (mut node, count) = asker;
-    let whole = |node: &CountingNode| {
-        node.journal()
-            .inner
-            .records()
-            .filter(|record| record.shelf == Shelf::Accepted)
-            .filter(|record| matches!(record.delivery(), Delivery::Full(_)))
-            .count()
-    };
-    assert!(whole(&node) > held);
-    count.stops.set(true);
-    assert!(node.want(w.project, [one("one")]).is_err());
-    let disk = node.close().inner;
-    let (node, _) = open(&w, who, disk)?;
-    assert!(whole(&node) < 10, "{} entries are whole", whole(&node));
-    assert_eq!(node.gaps(&w.project, &one("one")), []);
-    assert_ne!(node.gaps(&w.project, &one("other")), []);
     Ok(())
 }

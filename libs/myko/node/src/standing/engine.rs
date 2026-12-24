@@ -35,8 +35,8 @@ use myko_entry::{
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Refusal, Standing,
-    Verdict, View, admit, answer, borrowed, judge, judge_force, link, owner, under,
+    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Refusal, Standing, Verdict,
+    View, admit, answer, borrowed, judge, judge_force, link, owner, under,
 };
 
 use crate::verdict::Lapse;
@@ -86,9 +86,9 @@ struct Facts {
     tops: BTreeMap<ChainId, ChainHead>,
     /// The chains under each root whose key is named there.
     named_chains: BTreeMap<Root, BTreeSet<ChainId>>,
-    /// How many entries in the chain of a key under a root this node cannot
+    /// The entries in the chain of a key under a root that this node cannot
     /// read.
-    hidden: BTreeMap<(Root, PublicKey), usize>,
+    hidden: BTreeMap<(Root, PublicKey), BTreeSet<(Sequence, EntryId)>>,
     permitted: BTreeSet<EntryId>,
     /// The founding of each root.
     roots: BTreeMap<Root, EntryId>,
@@ -192,8 +192,10 @@ impl Facts {
                 .insert(kept.chain);
         }
         if kept.is_hidden() {
-            let hidden = self.hidden.entry((kept.root, kept.key)).or_default();
-            *hidden = hidden.saturating_add(1);
+            self.hidden
+                .entry((kept.root, kept.key))
+                .or_default()
+                .insert((kept.number, id));
         }
     }
 
@@ -202,11 +204,8 @@ impl Facts {
         let Some(kept) = self.kept.get(id) else {
             return;
         };
-        if self.in_chain.contains(id)
-            && kept.is_hidden()
-            && let Some(hidden) = self.hidden.get_mut(&(kept.root, kept.key))
-        {
-            *hidden = hidden.saturating_sub(1);
+        if let Some(hidden) = self.hidden.get_mut(&(kept.root, kept.key)) {
+            hidden.remove(&(kept.number, *id));
         }
     }
 
@@ -444,10 +443,20 @@ impl View for Facts {
             .collect()
     }
 
-    fn hides(&self, root: &Root, key: &PublicKey) -> bool {
-        self.hidden
-            .get(&(*root, *key))
-            .is_some_and(|hidden| *hidden > 0)
+    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+        self.signed
+            .get(&(*signer, *chain))
+            .into_iter()
+            // The latest first, since it is the likeliest to have seen more.
+            .flat_map(|receipts| receipts.range(..=number).rev())
+            .flat_map(|(_, ids)| ids)
+            .copied()
+            .collect()
+    }
+
+    fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
+        let hidden = self.hidden.get(&(*root, *key))?;
+        hidden.first().map(|(_, id)| *id)
     }
 }
 
@@ -462,6 +471,9 @@ struct Dependents {
     dated: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// Those of them that one more receipt can change.
     undecided: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// The entries whose judgment asked what a signer had seen of a chain,
+    /// by the signer's chain and that one, with the number it asked up to.
+    seen: BTreeMap<(ChainId, ChainId), BTreeSet<(Sequence, EntryId)>>,
     /// The entries whose judgment read the clock, by the moment at which
     /// their answer can change.
     wakes: BTreeMap<u64, BTreeSet<EntryId>>,
@@ -619,7 +631,7 @@ impl Engine {
                         body: Body::Withheld,
                     };
                     let force = under(&self.facts, &next, id, self.now, &mut Reads::default());
-                    let allows = !matches!(force, Force::Lapsed(_));
+                    let allows = force.lapse.is_none();
                     let end = grant.not_after.map_or(u64::MAX, |end| end.0);
                     Some((allows, end, Reverse(*id)))
                 }
@@ -632,6 +644,12 @@ impl Engine {
     /// How `kept` would stand if it arrived now. Nothing changes.
     pub(crate) fn would(&self, kept: &Kept) -> Standing {
         answer(&self.facts, kept, &judge(&self.facts, kept, self.now))
+    }
+
+    /// The lowest number of `chain` at which an entry is linked and held as a
+    /// header alone.
+    pub(crate) fn first_withheld(&self, chain: &ChainId) -> Option<Sequence> {
+        self.withheld(chain, None).next().map(|(number, _)| number)
     }
 
     /// Takes one entry into the kept set, or its content when the node held
@@ -856,6 +874,8 @@ impl Engine {
     /// Marks what may change when an entry counts for the first time, or
     /// reaches further than it did. A receipt then only adds to what receipts
     /// say of an entry's time, so an entry whose time is settled stays out.
+    /// It takes something back only when it shows that its signer had seen a
+    /// removal before a receipt that is held already.
     fn mark_reached(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
         let Some(receipt) = self.facts.kept.get(id).and_then(Kept::receipt) else {
             for dependent in self.resting_on(id) {
@@ -863,7 +883,23 @@ impl Engine {
             }
             return;
         };
+        let signed = self
+            .facts
+            .kept
+            .get(id)
+            .map(|kept| (kept.chain, kept.number));
         for head in receipt.heads() {
+            if let Some((signer, number)) = signed
+                && let Some(asked) = self.dependents.seen.get(&(signer, head.chain))
+            {
+                dirty.extend(
+                    asked
+                        .iter()
+                        .rev()
+                        .take_while(|(up_to, _)| *up_to >= number)
+                        .map(|(_, id)| *id),
+                );
+            }
             for past in self.past_fork(&head.chain) {
                 self.mark(past, dirty);
             }
@@ -1001,6 +1037,13 @@ impl Engine {
                 .or_default()
                 .insert(place);
         }
+        for (signer, of, number) in &judged.reads.seen {
+            self.dependents
+                .seen
+                .entry((*signer, *of))
+                .or_default()
+                .insert((*number, id));
+        }
         if matches!(judged.reads.dating, Dating::Open | Dating::Late(_)) {
             self.dependents
                 .undecided
@@ -1022,28 +1065,6 @@ impl Engine {
             }
         }
         self.judged.insert(id, judged);
-    }
-
-    /// Drops the content of a change and keeps its header. No other entry is
-    /// judged by what a change says, so nothing that was permitted for its
-    /// sake stays behind.
-    pub(crate) fn shed(&mut self, id: &EntryId) -> Moves {
-        let Some(kept) = self.facts.kept.get(id) else {
-            return Vec::new();
-        };
-        let header = Kept {
-            body: Body::Withheld,
-            ..kept.clone()
-        };
-        self.facts.permitted.remove(id);
-        if self.facts.linked.contains(id) {
-            self.facts
-                .withheld
-                .entry(header.chain)
-                .or_default()
-                .insert((header.number, *id));
-        }
-        self.arrive(header)
     }
 
     /// The root's permitted founding, and the founding of its owner.
@@ -1100,11 +1121,11 @@ impl Engine {
     }
 
     /// The entries held as headers alone in `chain` past `after`, by number.
-    pub(crate) fn withheld(
-        &self,
+    pub(crate) fn withheld<'a>(
+        &'a self,
         chain: &ChainId,
         after: Option<Sequence>,
-    ) -> impl Iterator<Item = (Sequence, EntryId)> + '_ {
+    ) -> impl Iterator<Item = (Sequence, EntryId)> + use<'a> {
         // NOTE(ts): every id with the number after the last one comes after
         // this, since no id is less than the least.
         let from = after.map_or(Some(Sequence::FIRST), Sequence::next);
@@ -1174,7 +1195,7 @@ impl Engine {
     /// clock and by the removals it holds.
     fn speaks_now(&self, id: &EntryId) -> bool {
         self.force_now(id)
-            .is_some_and(|force| !matches!(force, Force::Lapsed(_)))
+            .is_some_and(|force| force.lapse.is_none())
     }
 
     /// Whether a statement under `root` that was for a node with `key` was
@@ -1187,12 +1208,8 @@ impl Engine {
         Facts::listed(self.facts.speaking.get(&(*root, node)))
             .into_iter()
             .chain(through)
-            .any(|id| {
-                matches!(
-                    self.force_now(&id),
-                    Some(Force::Lapsed(Lapse::Removed { .. } | Lapse::Expired { .. }))
-                )
-            })
+            .filter_map(|id| self.force_now(&id)?.lapse)
+            .any(|lapse| matches!(lapse, Lapse::Removed { .. } | Lapse::Expired { .. }))
     }
 
     fn force_now(&self, id: &EntryId) -> Option<Force> {

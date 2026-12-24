@@ -432,8 +432,8 @@ impl History {
     /// of it.
     fn check_claims(&self, at: usize) -> Outcome {
         let node = self.net.node(at)?;
-        for part in node.wants(&self.project) {
-            if matches!(part, Part::Under(_)) || !node.gaps(&self.project, part).is_empty() {
+        for part in node.wants(&self.project)? {
+            if matches!(part, Part::Under(_)) || !node.gaps(&self.project, part)?.is_empty() {
                 continue;
             }
             for (id, is_whole) in self.net.stored(at)? {
@@ -540,7 +540,7 @@ impl History {
 
     fn is_shut_out(&mut self, at: usize, peer: usize) -> Outcome<bool> {
         let key = self.net.key(peer)?;
-        Ok(self.net.hub(at)?.is_withdrawn(&key))
+        Ok(self.net.hub(at)?.is_withdrawn(&key)?)
     }
 
     fn finish(&mut self, tally: &mut Tally) -> Outcome {
@@ -574,7 +574,7 @@ impl History {
                 return Err(format!("server {at} holds something else than server 0").into());
             }
             for root in [self.project, self.owner] {
-                let gaps = self.net.node(at)?.gaps(&root, &Part::All);
+                let gaps = self.net.node(at)?.gaps(&root, &Part::All)?;
                 if !gaps.is_empty() {
                     return Err(format!("server {at} is not sure of {root}: {gaps:?}").into());
                 }
@@ -589,7 +589,7 @@ impl History {
             for at in PARTIAL {
                 let key = self.net.key(at)?;
                 is_cut_off |= chain == Some(ChainId::of(&key, &self.project))
-                    && self.net.node(0)?.readable(&self.project, &key).is_empty();
+                    && self.net.node(0)?.readable(&self.project, &key)?.is_empty();
             }
             if !whole.contains(&(id, true)) && is_cut_off {
                 tally.add("writes that a removal cut off", 1);
@@ -618,7 +618,7 @@ impl History {
             let holds = self.net.stored(at)?.contains(&(id, true));
             let standing = self.net.node(at)?.standing_of(&id);
             let ours = self.net.key(0)?;
-            let reads = self.net.node(at)?.readable(&self.project, &ours);
+            let reads = self.net.node(at)?.readable(&self.project, &ours)?;
             self.trace.push(format!(
                 "{at} holds {id}: {holds}, {standing:?}, lets server 0 read {reads:?}"
             ));
@@ -626,9 +626,9 @@ impl History {
                 continue;
             }
             let (project, key) = (self.project, self.net.key(at)?);
-            let mut walk = self.net.node(0)?.walk(project, key);
+            let mut walk = self.net.node(0)?.walk(project, key)?;
             for _ in 0..200 {
-                let Some(ask) = self.net.node(0)?.ask(&mut walk, 4096) else {
+                let Some(ask) = self.net.node(0)?.ask(&mut walk, 4096)? else {
                     break;
                 };
                 let reply = self
@@ -653,8 +653,8 @@ impl History {
         let project = self.project;
         let server = self.net.node(0)?;
         let node = self.net.node(at)?;
-        let rights = server.readable(&project, &self.net.key(at)?);
-        for part in node.wants(&project) {
+        let rights = server.readable(&project, &self.net.key(at)?)?;
+        for part in node.wants(&project)? {
             let is_let = match part {
                 Part::Under(_) => {
                     rights.contains(&Part::All) || rights.contains(&Part::Of(Scope::Root))
@@ -665,12 +665,12 @@ impl History {
                 tally.add("parts that may not be read", 1);
                 continue;
             }
-            let gaps = node.gaps(&project, part);
+            let gaps = node.gaps(&project, part)?;
             if !gaps.is_empty() {
                 return Err(format!("{at} is not sure of {part:?}: {gaps:?}").into());
             }
-            let mut mine = node.list(project, part).value;
-            let mut theirs = server.list(project, part).value;
+            let mut mine = node.list(project, part)?.value;
+            let mut theirs = server.list(project, part)?.value;
             mine.sort();
             theirs.sort();
             if mine != theirs {
@@ -810,18 +810,7 @@ fn hubs_agree_whatever_happens_between_them() -> Outcome {
 /// out that few others need.
 #[test]
 fn histories_that_found_faults() -> Outcome {
-    for number in [2102, 7309, 8195, 23090] {
-        run(number, &mut Tally::default())?;
-    }
-    Ok(())
-}
-
-/// A node that copies parts claims to be sure of an answer that it lacks.
-/// More walks with no hub between do not mend the second.
-#[test]
-#[ignore = "fails until walks take a source that is behind for what it is"]
-fn histories_that_find_faults_in_walks() -> Outcome {
-    for number in [431_687, 446_431] {
+    for number in [2102, 7309, 8195, 23090, 431_687, 446_431] {
         run(number, &mut Tally::default())?;
     }
     Ok(())

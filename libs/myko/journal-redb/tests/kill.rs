@@ -4,7 +4,8 @@
 //! batch may show in any index. A second test kills a child while it makes a
 //! new journal, and every file left at the journal's path must open. A third
 //! starts two processes that open one new journal at once, kills them at
-//! random moments, and requires that the file left behind opens.
+//! random moments, and requires that the file left behind opens. A fourth
+//! needs no process: it opens what is left after every single write.
 //!
 //! A child tells the parent where it is with marked lines. The parent finds
 //! the mark anywhere in a line, because the test harness may print its own
@@ -21,6 +22,7 @@
     clippy::panic,
     clippy::panic_in_result_fn,
     clippy::arithmetic_side_effects,
+    clippy::exit,
     clippy::indexing_slicing
 )]
 
@@ -32,14 +34,14 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
 use myko_entry::{Entry, Sequence};
 use myko_journal::{Journal, Record, Shelf};
-use myko_journal_redb::{OpenError, Options, RedbJournal};
+use myko_journal_redb::{OpenError, Options, RedbJournal, StorageBackend};
 
 const CHILD: &str = "MYKO_JOURNAL_KILL_CHILD";
 const KILLS: &str = "MYKO_JOURNAL_KILLS";
@@ -52,6 +54,13 @@ const MARK: &str = "\u{1e}journal-kill-child:";
 
 /// How long the parent waits for one mark, and a child for its parent.
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// How long a committing child may live, whatever its parent does. The parent
+/// kills it far sooner.
+const LIFE: Duration = Duration::from_secs(120);
+
+/// How many bytes one committing child may add to the journal.
+const GROWTH: u64 = 256 << 20;
 
 /// Prints one marked line to the parent.
 fn tell(what: &str) {
@@ -153,6 +162,12 @@ fn child_commits_until_killed() {
     let Some(path) = std::env::var_os(CHILD) else {
         return;
     };
+    std::thread::spawn(|| {
+        std::thread::sleep(LIFE);
+        std::process::exit(3);
+    });
+    let size = || std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    let most = size() + GROWTH;
     let mut expected = Expected::new();
     let mut journal = RedbJournal::open(&path, Options::default())
         .unwrap_or_else(|error| panic!("child open: {error}"));
@@ -173,16 +188,17 @@ fn child_commits_until_killed() {
     );
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ u64::from(starts.0));
     loop {
-        let size = rng.below(MOST) + 1;
-        let batch: Vec<Record> = (top + 1..=top + size)
+        assert!(size() < most, "the parent left this child writing");
+        let count = rng.below(MOST) + 1;
+        let batch: Vec<Record> = (top + 1..=top + count)
             .flat_map(|at| expected.records(at))
             .collect();
-        tell(&format!("BEGIN {} {}", top + 1, top + size));
+        tell(&format!("BEGIN {} {}", top + 1, top + count));
         journal
             .commit(batch)
             .unwrap_or_else(|error| panic!("{error}"));
-        tell(&format!("DONE {} {}", top + 1, top + size));
-        top += size;
+        tell(&format!("DONE {} {}", top + 1, top + count));
+        top += count;
     }
 }
 
@@ -538,6 +554,140 @@ fn kill_at_random_moments() {
          {rolled_back}, killed after a commit and before its report {whole_unreported}, killed \
          between commits {between}"
     );
+}
+
+/// The byte and the bit of a redb 4.6.0 header that pick the commit to open.
+const PRIMARY: (usize, u8) = (9, 1);
+
+/// Storage that keeps a copy of itself after every change.
+#[derive(Debug, Clone)]
+struct Filmed {
+    now: common::Memory,
+    frames: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl Filmed {
+    fn frame(&self) {
+        let now = self.now.bytes().clone();
+        self.frames().push(now);
+    }
+
+    fn frames(&self) -> MutexGuard<'_, Vec<Vec<u8>>> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl StorageBackend for Filmed {
+    fn len(&self) -> Result<u64, std::io::Error> {
+        self.now.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+        self.now.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+        self.now.set_len(len)?;
+        self.frame();
+        Ok(())
+    }
+
+    fn sync_data(&self) -> Result<(), std::io::Error> {
+        self.now.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        self.now.write(offset, data)?;
+        self.frame();
+        Ok(())
+    }
+}
+
+/// Stops a journal after every single write it makes, through commits and a
+/// close, and opens what is left. None is taken for damage, no reported entry
+/// is lost, and no part of an unreported batch shows.
+///
+/// The last stop before redb switches to a commit has all of the commit, so
+/// `open` must find it there. That fails if `open` stops looking, or if a new
+/// redb moves the header fields it looks at.
+#[test]
+fn a_stop_after_any_write_opens() {
+    let film = Filmed {
+        now: common::Memory::of(Vec::new()),
+        frames: Arc::default(),
+    };
+    let mut expected = Expected::new();
+    let chain = expected.chain.founding.header().chain();
+    let sizes = [1, 1, 40, 1, 3];
+    let places: Vec<Vec<Record>> = (1..=sizes.iter().sum())
+        .map(|at| expected.records(at))
+        .collect();
+    let mut journal = RedbJournal::open_backend(film.clone(), Options::default())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut frames = 0_u32;
+    let mut newer = 0;
+    let mut check = |before: u64, after: u64| {
+        let stops = std::mem::take(&mut *film.frames());
+        let bits: Vec<u8> = stops
+            .iter()
+            .map(|bytes| bytes[PRIMARY.0] & PRIMARY.1)
+            .collect();
+        let mut tops = Vec::new();
+        for bytes in stops {
+            let journal = RedbJournal::open_backend(common::Memory::of(bytes), Options::default())
+                .unwrap_or_else(|error| panic!("write {frames}, {before} to {after}: {error}"));
+            let top = journal
+                .top(&chain)
+                .unwrap_or_else(|error| panic!("{error}"))
+                .map_or(0, Sequence::get);
+            assert!(
+                top == before || top == after,
+                "write {frames}: top {top}, neither {before} nor {after}"
+            );
+            newer += u32::from(before != after && top == after);
+            for (at, want) in (1_u64..).zip(&places) {
+                let found = journal
+                    .at(&chain, number(at))
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let want = if at <= top { want.as_slice() } else { &[] };
+                assert!(found == want, "write {frames}: number {at} is not right");
+            }
+            tops.push(top);
+            frames += 1;
+        }
+        if before != after {
+            let switches: Vec<usize> = (1..bits.len())
+                .filter(|&at| bits[at] != bits[at - 1])
+                .collect();
+            let [switch] = switches[..] else {
+                panic!("{before} to {after}: redb switched commits at writes {switches:?}");
+            };
+            assert_eq!(
+                tops[switch - 1],
+                after,
+                "the whole commit in the spare slot was not opened"
+            );
+        }
+    };
+    film.frames().clear();
+    let mut top = 0;
+    for size in sizes {
+        let batch = places
+            .iter()
+            .flatten()
+            .filter(|record| (top + 1..=top + size).contains(&record.number().get()))
+            .cloned()
+            .collect();
+        journal
+            .commit(batch)
+            .unwrap_or_else(|error| panic!("{error}"));
+        check(top, top + size);
+        top += size;
+    }
+    drop(journal);
+    check(top, top);
+    println!("stops {frames}, opened on the unreported commit {newer}");
+    assert!(newer > 0, "no stop fell after a whole commit");
 }
 
 #[test]

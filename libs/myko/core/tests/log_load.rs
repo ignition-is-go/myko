@@ -13,8 +13,8 @@ pub use myko::*;
 use myko::{
     prelude::Eventable,
     server::{
-        HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
-        PersistError, RelationshipManager,
+        HandlerRegistry, MykoServerContext, MykoServerRuntime, NotLoaded, PartitionKey,
+        PartitionSchema, PersistError, RelationshipManager,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -368,8 +368,14 @@ fn a_row_that_does_not_parse_is_counted_once_and_left_out() {
         if let Some(fields) = stale.item.as_object_mut() {
             fields.remove("space");
         }
-        load.push(&stale);
-        load.push(&event(&note(1)));
+        let NotLoaded::Undecodable(reason) = load.try_push(&stale).expect_err("a stale row") else {
+            panic!("the type is registered");
+        };
+        assert!(reason.contains("space"), "{reason}");
+        let mut unknown = event(&note(2));
+        unknown.item_type = "NoSuchType".into();
+        assert_eq!(load.try_push(&unknown), Err(NotLoaded::Unregistered));
+        assert_eq!(load.try_push(&event(&note(1))), Ok(()));
         let summary = load.finish().expect("load");
         assert_eq!(
             summary.unreadable.get(LlRow::ENTITY_NAME_STATIC).copied(),

@@ -77,10 +77,6 @@ impl Journal for Counting {
         self.inner.forks()
     }
 
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.inner.shed(batch)
-    }
-
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
         self.inner.note(notes)
     }

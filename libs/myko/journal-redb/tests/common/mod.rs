@@ -2,15 +2,19 @@
 
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use myko_entry::{
-    ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FoundPrincipal, Group, Keypair,
-    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, Placed, PrincipalId,
-    PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject,
-    TypeName, Unsigned, Unverified, WallTime,
+    ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FieldEdit, FieldEdits,
+    FoundPrincipal, Group, Keypair, Link, ListVersion, Member, Millis, NodeId, NodeList, Opens,
+    Payload, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen,
+    Signer as _, Signs, Starts, Subject, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Record, Shelf};
+use myko_journal_redb::StorageBackend;
 
 /// A folder for test journals. `MYKO_JOURNAL_SCRATCH` moves it off the
 /// target folder, for a run that must keep its data on another disk.
@@ -85,6 +89,21 @@ impl Chain {
 
     /// The entry after `previous`, told apart from its siblings by `salt`.
     pub fn after(&self, previous: &Entry, salt: u64) -> Entry {
+        self.edit_after(previous, salt, Edit::Remove(Seen::default()))
+    }
+
+    /// As [`Self::after`], with a field of `size` bytes.
+    pub fn sized_after(&self, previous: &Entry, salt: u64, size: usize) -> Entry {
+        let edits = FieldEdits::new(vec![FieldEdit {
+            field: "text".into(),
+            value: Some(Payload::new(vec![0x5a; size])),
+            seen: Seen::default(),
+        }])
+        .unwrap_or_else(|| panic!("one field is not named twice"));
+        self.edit_after(previous, salt, Edit::Fields(edits))
+    }
+
+    fn edit_after(&self, previous: &Entry, salt: u64, edit: Edit) -> Entry {
         let head = previous
             .header()
             .head()
@@ -103,7 +122,7 @@ impl Chain {
                 group: Group([0; 16]),
                 ty: TypeName::new("journal-redb-test", "Note", 1),
                 subject: Subject::Entity("note".into()),
-                edit: Edit::Remove(Seen::default()),
+                edit,
                 authority: Authority::Relaxed,
                 fresh_proof: None,
                 time: WallTime(0),
@@ -122,5 +141,66 @@ pub fn keyed(delivery: Delivery, key: &PublicKey, shelf: Shelf) -> Record {
     {
         Placed::Durable(durable) => Record::new(durable, shelf),
         Placed::Transient(_) => panic!("a chained entry was placed as transient"),
+    }
+}
+
+/// Every place `needle` sits in `haystack`.
+pub fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+    haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Storage in memory that a test can look at after the journal is gone.
+#[derive(Debug, Clone)]
+pub struct Memory(Arc<Mutex<Vec<u8>>>);
+
+impl Memory {
+    pub fn of(bytes: Vec<u8>) -> Self {
+        Self(Arc::new(Mutex::new(bytes)))
+    }
+
+    pub fn bytes(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn index(value: u64) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+impl StorageBackend for Memory {
+    fn len(&self) -> Result<u64, std::io::Error> {
+        Ok(u64::try_from(self.bytes().len()).unwrap_or(u64::MAX))
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+        let bytes = self.bytes();
+        let from = bytes
+            .get(index(offset)..index(offset).saturating_add(out.len()))
+            .ok_or_else(|| std::io::Error::other("read past the end"))?;
+        out.copy_from_slice(from);
+        drop(bytes);
+        Ok(())
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+        self.bytes().resize(index(len), 0);
+        Ok(())
+    }
+
+    fn sync_data(&self) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+        self.bytes()
+            .get_mut(index(offset)..index(offset).saturating_add(data.len()))
+            .ok_or_else(|| std::io::Error::other("write past the end"))?
+            .copy_from_slice(data);
+        Ok(())
     }
 }

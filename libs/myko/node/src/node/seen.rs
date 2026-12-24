@@ -52,17 +52,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 (key, Some(at.0.to_be_bytes().to_vec()))
             })
             .collect();
-        self.journal.note(notes)?;
-        self.seen.extend(peers);
-        Ok(())
+        self.note(notes, |node| node.seen.extend(peers))
     }
 
     /// Whether the node with `key` may read nothing under `root` any more: a
     /// statement that let it was removed or is past its end, and no other
     /// does. One that nothing ever named was not withdrawn.
-    #[must_use]
-    pub fn is_withdrawn(&self, root: &Root, key: &PublicKey) -> bool {
-        self.engine.lapsed_for(root, key) && self.readable(root, key).is_empty()
+    ///
+    /// # Errors
+    ///
+    /// Returns the journal's error once it has failed.
+    pub fn is_withdrawn(&self, root: &Root, key: &PublicKey) -> Result<bool, JournalError> {
+        Ok(self.readable(root, key)?.is_empty() && self.engine.lapsed_for(root, key))
     }
 
     /// When each peer was last connected, by this node's clock. What a peer

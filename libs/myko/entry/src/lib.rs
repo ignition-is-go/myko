@@ -49,4 +49,7 @@ pub use strict::{
     MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Signs, Vote, is_majority,
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};
-pub use walk::{Ask, Extent, Part, Reply, Wanted, decode_refs, encode_refs, members_digest};
+pub use walk::{
+    Ask, Counts, Extent, Part, Placing, Reply, Spots, decode_labels, encode_labels, newest_digest,
+    note_name,
+};

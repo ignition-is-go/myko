@@ -1,4 +1,5 @@
-//! What is contained in what, as this node's state shows it.
+//! What is contained in what, as this node's state shows it, and what any
+//! entry it knows of ever placed in what.
 //!
 //! The build says what an entity is contained in, from the entity's own id
 //! and fields. This keeps the answer the other way round, so a node finds
@@ -10,21 +11,23 @@ use std::{
     sync::Arc,
 };
 
-use myko_entry::{Digest, EntityRef, Root, members_digest};
+use myko_entry::{EntityRef, Root};
 
-/// What is contained in one entity, itself included.
-#[derive(Debug)]
-pub struct Members {
-    pub these: BTreeSet<EntityRef>,
-    pub digest: Digest,
-}
+type Contents = BTreeMap<(Root, EntityRef), BTreeSet<EntityRef>>;
+/// What was found in an entity, itself included.
+type Found = RefCell<BTreeMap<(Root, EntityRef), Arc<BTreeSet<EntityRef>>>>;
 
 #[derive(Debug, Default)]
 pub struct Tree {
     container: BTreeMap<(Root, EntityRef), EntityRef>,
-    contents: BTreeMap<(Root, EntityRef), BTreeSet<EntityRef>>,
+    contents: Contents,
+    /// What was placed in each entity by any entry, whether or not it stands.
+    /// Nothing is taken out of it.
+    ever: Contents,
     /// What [`Tree::under`] answered since anything last moved.
-    found: RefCell<BTreeMap<(Root, EntityRef), Arc<Members>>>,
+    found: Found,
+    /// What [`Tree::followed`] answered since anything new was placed.
+    all_found: Found,
 }
 
 impl Tree {
@@ -73,27 +76,51 @@ impl Tree {
 
     /// `start` and everything contained in it, at any depth. Entities that
     /// contain each other are each listed once.
-    pub fn under(&self, root: Root, start: &EntityRef) -> Arc<Members> {
-        let key = (root, start.clone());
-        if let Some(found) = self.found.borrow().get(&key) {
-            return Arc::clone(found);
-        }
-        let mut these = BTreeSet::new();
-        let mut left = vec![start.clone()];
-        while let Some(entity) = left.pop() {
-            if these.insert(entity.clone()) {
-                left.extend(self.contents(root, &entity).cloned());
-            }
-        }
-        let found = Arc::new(Members {
-            digest: members_digest(&these),
-            these,
-        });
-        // NOTE(ts): an entity with nothing in it costs nothing to look up, and
-        // an asker may name any number of those.
-        if found.these.len() > 1 {
-            self.found.borrow_mut().insert(key, Arc::clone(&found));
-        }
-        found
+    pub fn under(&self, root: Root, start: &EntityRef) -> Arc<BTreeSet<EntityRef>> {
+        closure(&self.contents, &self.found, root, start)
     }
+
+    /// Notes that an entry placed `entity` in `into`.
+    pub fn place(&mut self, root: Root, entity: EntityRef, into: EntityRef) {
+        if self.ever.entry((root, into)).or_default().insert(entity) {
+            self.all_found.get_mut().clear();
+        }
+    }
+
+    /// What any entry ever placed in `of` itself.
+    pub fn ever_in(&self, root: Root, of: &EntityRef) -> impl Iterator<Item = &EntityRef> {
+        self.ever.get(&(root, of.clone())).into_iter().flatten()
+    }
+
+    /// `start` and everything that any entry ever placed in it, at any depth.
+    /// What [`Tree::under`] finds is always among it.
+    pub fn followed(&self, root: Root, start: &EntityRef) -> Arc<BTreeSet<EntityRef>> {
+        closure(&self.ever, &self.all_found, root, start)
+    }
+}
+
+fn closure(
+    contents: &Contents,
+    found: &Found,
+    root: Root,
+    start: &EntityRef,
+) -> Arc<BTreeSet<EntityRef>> {
+    let key = (root, start.clone());
+    if let Some(found) = found.borrow().get(&key) {
+        return Arc::clone(found);
+    }
+    let mut these = BTreeSet::new();
+    let mut left = vec![start.clone()];
+    while let Some(entity) = left.pop() {
+        if these.insert(entity.clone()) {
+            left.extend(contents.get(&(root, entity)).into_iter().flatten().cloned());
+        }
+    }
+    let these = Arc::new(these);
+    // NOTE(ts): an entity with nothing in it costs nothing to look up, and an
+    // asker may name any number of those.
+    if these.len() > 1 {
+        found.borrow_mut().insert(key, Arc::clone(&these));
+    }
+    these
 }

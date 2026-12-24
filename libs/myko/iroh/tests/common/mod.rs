@@ -199,7 +199,7 @@ impl Station {
     /// How many entities the node lists, how many gaps it knows of, and a
     /// hash of everything it shows.
     pub async fn answers(&self, root: Root) -> Outcome<(usize, usize, String)> {
-        Ok(self.handle.with(move |node| answers(node, root)).await?)
+        Ok(self.handle.with(move |node| answers(node, root)).await??)
     }
 
     pub async fn stop(self) -> Outcome {
@@ -208,22 +208,23 @@ impl Station {
     }
 }
 
-pub fn answers(node: &TestNode, root: Root) -> (usize, usize, String) {
+pub fn answers(
+    node: &TestNode,
+    root: Root,
+) -> Result<(usize, usize, String), myko_journal::JournalError> {
     let mut hasher = blake3::Hasher::new();
-    let mut listed = node.list(root, &Part::All).value;
+    let mut listed = node.list(root, &Part::All)?.value;
     listed.sort();
     for (ty, subject) in &listed {
         let shown = node.shown(root, ty, subject, "title").value;
         hasher.update(format!("{subject:?} {shown:?}\n").as_bytes());
     }
-    for (chain, tips) in node.newest(&root) {
-        hasher.update(format!("{chain} {tips:?}\n").as_bytes());
-    }
-    (
+    hasher.update(&node.newest(&root)?);
+    Ok((
         listed.len(),
-        node.gaps(&root, &Part::All).len(),
+        node.gaps(&root, &Part::All)?.len(),
         hasher.finalize().to_string(),
-    )
+    ))
 }
 
 /// Asks again and again until `check` holds. Fails after `most`.

@@ -150,6 +150,6 @@ pub fn alone(options: Options) -> Outcome<(Net, Root)> {
 
 pub fn walk_of(net: &Net, by: usize, root: Root, from: PublicKey) -> Outcome<Vec<u8>> {
     let node = net.node(by)?;
-    let mut walk = node.walk(root, from);
-    Ok(node.ask(&mut walk, 4096).ok_or("nothing to ask")?)
+    let mut walk = node.walk(root, from)?;
+    Ok(node.ask(&mut walk, 4096)?.ok_or("nothing to ask")?)
 }

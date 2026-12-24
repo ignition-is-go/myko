@@ -87,9 +87,6 @@ impl Journal for Disk {
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
         self.0.borrow_mut().write(|journal| journal.commit(batch))
     }
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.borrow_mut().write(|journal| journal.shed(batch))
-    }
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
         self.0.borrow_mut().write(|journal| journal.note(notes))
     }
@@ -181,8 +178,8 @@ pub fn seed(name: &str) -> [u8; 32] {
     seed
 }
 
-fn above(id: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<EntityRef> {
-    let named = read("in").and_then(|named| String::from_utf8(named).ok());
+fn above(id: &str, named: Option<&[u8]>) -> Option<EntityRef> {
+    let named = named.and_then(|named| String::from_utf8(named.to_vec()).ok());
     let above = match &named {
         Some(named) => named,
         None => id.rsplit_once('/')?.0,
@@ -257,9 +254,11 @@ impl Net {
         random.fill(&mut run);
         let clock = Rc::clone(&self.clock);
         let seat = self.seat(at)?;
-        let build = Build::opaque()
-            .reading("proof-slice-notes", 9)
-            .contained(&note(), Arc::new(above));
+        let build = Build::opaque().reading("proof-slice-notes", 9).contained(
+            &note(),
+            Some("in"),
+            Arc::new(above),
+        );
         let mut hub = Hub::open(
             Identity::first(Keypair::from_seed(&seat.seed)),
             seat.disk.clone(),

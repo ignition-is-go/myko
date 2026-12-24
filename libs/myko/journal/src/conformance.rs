@@ -211,20 +211,12 @@ pub fn conformance<J: Journal>(
         aside == both,
         "the entries off the accepted shelf are not listed, ordered by id",
     )?;
-    sheds_and_notes(journal, reopen, &second, &branch)
+    notes(journal, reopen)
 }
 
-/// A shed entry is a header from then on, and notes are kept by key.
-fn sheds_and_notes<J: Journal>(
-    mut journal: J,
-    reopen: impl Fn(J) -> J,
-    second: &Entry,
-    branch: &Entry,
-) -> Result<(), String> {
+/// Notes are kept by key.
+fn notes<J: Journal>(mut journal: J, reopen: impl Fn(J) -> J) -> Result<(), String> {
     let fail = |error: crate::JournalError| error.to_string();
-    journal
-        .shed(vec![stored(second, Shelf::Accepted)?])
-        .map_err(fail)?;
     let (first_key, second_key) = (b"one".to_vec(), b"two".to_vec());
     journal
         .note(vec![
@@ -233,18 +225,6 @@ fn sheds_and_notes<J: Journal>(
         ])
         .map_err(fail)?;
     let mut journal = reopen(journal);
-    expect(
-        journal.entry(&second.header().id()).map_err(fail)?
-            == Some(record(
-                Delivery::Withheld(second.header().clone()),
-                Shelf::Accepted,
-            )?),
-        "shedding an entry did not leave its header alone on the shelf given",
-    )?;
-    expect(
-        journal.entry(&branch.header().id()).map_err(fail)? == Some(stored(branch, Shelf::Held)?),
-        "shedding one entry changed another",
-    )?;
     expect(
         journal.notes().map_err(fail)?
             == [

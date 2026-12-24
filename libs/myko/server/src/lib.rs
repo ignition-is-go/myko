@@ -123,6 +123,7 @@ pub struct MykoServerBuilder {
     history_replay: Option<Arc<dyn myko::server::HistoryReplayProvider>>,
     partitions: Option<myko::server::PartitionSchema>,
     saga_cursor: Option<String>,
+    store: Option<Arc<dyn DurableStore>>,
 }
 
 type AfterInitCallback =
@@ -251,6 +252,32 @@ impl MykoServerBuilder {
         self
     }
 
+    /// Start from `store`, with no Postgres. Every durable write leaves
+    /// through the store's persister, the server takes the store's host id,
+    /// and the rows the store holds are loaded before the server reports
+    /// ready: by [`MykoServer::run`], or by [`MykoServer::load_store`] for a
+    /// caller that uses the server before it runs.
+    ///
+    /// It replaces [`with_postgres`](Self::with_postgres),
+    /// [`with_default_persister`](Self::with_default_persister) and
+    /// [`with_host_id`](Self::with_host_id). A server given any of them as
+    /// well refuses to load. Per-type persister overrides still apply.
+    ///
+    /// The server closes the store when it stops serving; see
+    /// [`MykoServer::run`]. The builder's caller has nothing to do for it but
+    /// let `run` end, or drop it, before the process exits.
+    ///
+    /// Not on a store yet, each refused or absent by name: the saga cursor
+    /// ([`with_saga_cursor`](Self::with_saga_cursor) is refused at startup),
+    /// and history, undo and replay, which answer that no provider is
+    /// configured unless [`with_history_replay`](Self::with_history_replay)
+    /// supplies one.
+    #[must_use]
+    pub fn with_store(mut self, store: Arc<dyn DurableStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     /// Configure peer registry for federation.
     #[must_use]
     pub fn with_peer_registry(mut self, config: peer_registry::PeerRegistryConfig) -> Self {
@@ -354,16 +381,45 @@ impl MykoServerBuilder {
 
         let server_info = Arc::new(self.server_info.unwrap_or_default());
 
+        let store_refusal = self.store.as_ref().and_then(|_| {
+            let also: Vec<&str> = [
+                (self.postgres.is_some(), "with_postgres"),
+                (self.default_persister.is_some(), "with_default_persister"),
+                (self.host_id.is_some(), "with_host_id"),
+            ]
+            .into_iter()
+            .filter_map(|(set, name)| set.then_some(name))
+            .collect();
+            (!also.is_empty()).then(|| {
+                format!(
+                    "with_store replaces {}: the store is the server's only log, default \
+                     persister and source of its host id. Remove the other call.",
+                    also.join(" and ")
+                )
+            })
+        });
         let mut server = MykoServer::assemble(MykoServerConfig {
             bind_addr,
             tcp_nodelay: self.tcp_nodelay.unwrap_or(true),
             postgres: self.postgres,
-            host_id: self.host_id,
+            host_id: self
+                .host_id
+                .or_else(|| self.store.as_ref().map(|store| store.host_id())),
             peer_registry: self.peer_registry,
-            default_persister: self.default_persister,
+            default_persister: self
+                .default_persister
+                .or_else(|| self.store.as_ref().map(|store| store.persister())),
             persister_overrides: self.persister_overrides,
             peer_clients: self.peer_clients,
         });
+        if let Some(store) = self.store {
+            server.ready.store(false, Ordering::SeqCst);
+            server.store = Some(StoreStart {
+                store,
+                refusal: store_refusal,
+                loaded: std::sync::Mutex::new(false),
+            });
+        }
         server.after_init = std::sync::Mutex::new(self.after_init);
         server.auth_start = std::sync::Mutex::new(self.auth_start);
         server.server_info = server_info;
@@ -457,6 +513,83 @@ pub struct MykoServer {
     saga_cursor: Option<String>,
     /// How far the sagas have got, for the saga cursor.
     saga_progress: Arc<saga_progress::SagaProgress>,
+    /// The store the server starts from, when it has one.
+    store: Option<StoreStart>,
+}
+
+/// Closes the server's store once the server stops serving, however it stops:
+/// a stop signal, an error, or a caller that drops the serving future.
+struct StoreStop(Option<Arc<dyn DurableStore>>);
+
+impl StoreStop {
+    fn close(&mut self) -> Result<(), String> {
+        let Some(store) = self.0.take() else {
+            return Ok(());
+        };
+        let closed = store.close();
+        match &closed {
+            Ok(()) => tracing::info!("the store is closed and holds every accepted write"),
+            Err(error) => {
+                tracing::error!(%error, "the server stopped, and its store did not close cleanly");
+            }
+        }
+        closed
+    }
+}
+
+impl Drop for StoreStop {
+    fn drop(&mut self) {
+        // Logged where it failed. There is nobody to return it to.
+        drop(self.close());
+    }
+}
+
+/// The signals that ask the process to stop.
+struct StopSignal {
+    #[cfg(unix)]
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl StopSignal {
+    /// Takes the signals over. The process no longer ends by itself on one.
+    #[cfg(unix)]
+    fn take() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        Ok(Self {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn take() -> std::io::Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(unix)]
+    async fn asked(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn asked(&mut self) {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct StoreStart {
+    store: Arc<dyn DurableStore>,
+    /// Why this server cannot start on its store, found when it was built.
+    refusal: Option<String>,
+    loaded: std::sync::Mutex<bool>,
 }
 
 impl MykoServer {
@@ -609,6 +742,7 @@ impl MykoServer {
             partitioned: false,
             saga_cursor: None,
             saga_progress: Arc::new(saga_progress::SagaProgress::new()),
+            store: None,
         }
     }
 
@@ -888,6 +1022,39 @@ impl MykoServer {
         Ok(())
     }
 
+    /// Load the rows the server's store holds, as [`run`](Self::run) does
+    /// before it serves. It loads once: a second call, and a server with no
+    /// store, do nothing. Relations and the search index are left to `run`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server was also given what the store
+    /// replaces, when the store cannot be read, or when a row is refused
+    /// where it lands. The server stays not ready.
+    pub fn load_store(&self) -> Result<(), String> {
+        let Some(start) = &self.store else {
+            return Ok(());
+        };
+        if let Some(refusal) = &start.refusal {
+            return Err(refusal.clone());
+        }
+        let mut loaded = start
+            .loaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *loaded {
+            return Ok(());
+        }
+        let mut loading = self.ctx().load_log();
+        start.store.load(&mut loading)?;
+        let summary = loading.finish().map_err(|error| error.to_string())?;
+        tracing::info!("loaded from the store: {summary}");
+        *loaded = true;
+        drop(loaded);
+        self.ready.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Load a snapshot the way startup loads one from Postgres.
     ///
     /// Each SET event's item goes straight into its store. The mutation
@@ -938,7 +1105,30 @@ impl MykoServer {
             }
             return false;
         }
-        true
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    /// Deletes the clients the store still holds from this host's last run,
+    /// and every row that belongs to them, as their disconnect would have.
+    ///
+    /// Their connections ended with that process. A store's host id outlives
+    /// the process, so where a peer registry keeps the host's own `Server`
+    /// row, such a client still has its parent and is no orphan.
+    fn end_stored_connections(&self) -> Result<(), myko::server::PersistError> {
+        if self.store.is_none() {
+            return Ok(());
+        }
+        let ctx = self.ctx();
+        let host = ctx.host_id.to_string();
+        for client in ctx.query_snapshot(
+            myko::entities::client::GetAllClients {},
+            ctx.new_server_transaction(),
+        ) {
+            if *client.server_id.0 == *host {
+                ctx.del(client.as_ref())?;
+            }
+        }
+        Ok(())
     }
 
     fn validate_saga_cursor(&self) -> Result<(), String> {
@@ -954,6 +1144,13 @@ impl MykoServer {
                  hand events to sagas"
             ));
         }
+        if self.store.is_some() {
+            return Err(format!(
+                "Saga cursor `{service}` needs the Postgres log, and this server starts from a \
+                 store. A store keeps no saga cursor yet: remove with_saga_cursor, and sagas \
+                 react only to writes made while the server runs."
+            ));
+        }
         if self.config.postgres.is_none() {
             tracing::warn!(%service, "The saga cursor needs Postgres; without it sagas start from nothing");
         }
@@ -961,9 +1158,25 @@ impl MykoServer {
     }
 
     /// Run the server with full initialization.
+    ///
+    /// Without a store this returns only on an error. A server built with
+    /// [`with_store`](MykoServerBuilder::with_store) also stops on SIGTERM or
+    /// SIGINT (Ctrl-C elsewhere than on Unix): it closes the store, so every
+    /// write a client was answered Ok for is durable, and returns. The caller
+    /// then lets the process end. A second signal changes nothing: it is
+    /// logged, and the close goes on until all is stored or the store gives
+    /// up. The store is closed as well when serving
+    /// ends on an error or the caller drops this future. Commands that arrive
+    /// after the close began are answered with an error. Events a client sent
+    /// into a buffered type's ingest window are never answered, and those
+    /// still in the window are not stored.
+    ///
     /// # Errors
     ///
-    /// Returns an error when the server cannot initialize or accept connections.
+    /// Returns an error when the server cannot initialize or accept
+    /// connections, or when its store did not close cleanly. A caller that
+    /// returns it from `main` makes the process exit non-zero, so whoever
+    /// runs it learns that writes were lost.
     pub async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use tokio::net::TcpListener;
 
@@ -1006,6 +1219,9 @@ impl MykoServer {
             tracing::info!("Postgres caught up, ready to accept connections");
         }
 
+        self.load_store()
+            .map_err(|reason| format!("Loading from the store failed: {reason}"))?;
+
         // Build search index from store data (after catch-up)
         tracing::info!("Building search index...");
         self.search_index.build_from_registry(&self.registry);
@@ -1013,6 +1229,9 @@ impl MykoServer {
         // Establish relations (cleanup orphans, ensure required entities)
         tracing::info!("Establishing relations...");
         self.establish_relations();
+        if let Err(error) = self.end_stored_connections() {
+            tracing::error!("Failed to clear the clients of the last run: {error}");
+        }
 
         // Claim orphaned server-owned items and start death watch
         tracing::info!("Checking server-owned item ownership...");
@@ -1190,12 +1409,50 @@ impl MykoServer {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let ready = self.ready.clone();
         let sweep_ctx = self.ctx();
+        // A server with no store leaves the signals as they are: the process
+        // ends on one at once.
+        let mut store = StoreStop(self.store.as_ref().map(|start| start.store.clone()));
+        let mut signal = self
+            .store
+            .as_ref()
+            .map(|_| StopSignal::take())
+            .transpose()?;
         // Bound tombstone retention even while the listener is otherwise idle.
         let mut cache_sweep = tokio::time::interval(CACHE_SWEEP_INTERVAL);
         cache_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             let accepted = tokio::select! {
+                () = async {
+                    match &mut signal {
+                        Some(signal) => signal.asked().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    tracing::info!("asked to stop; closing the store");
+                    // Off this thread, so connections still get their answers.
+                    let mut closing = tokio::task::spawn_blocking(move || store.close());
+                    loop {
+                        tokio::select! {
+                            closed = &mut closing => {
+                                closed??;
+                                return Ok(());
+                            }
+                            // NOTE(ts): a supervisor and a terminal can each
+                            // send one, so a second signal must not drop
+                            // writes that a working disk is taking in.
+                            () = async {
+                                match &mut signal {
+                                    Some(signal) => signal.asked().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => tracing::warn!(
+                                "asked again to stop; the store is still closing and goes on. \
+                                 Kill the process to end it now and lose what is not stored"
+                            ),
+                        }
+                    }
+                }
                 accepted = listener.accept() => Some(accepted),
                 _ = cache_sweep.tick() => {
                     sweep_ctx.sweep_dead_cache_entries();

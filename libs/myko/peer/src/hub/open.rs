@@ -78,8 +78,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         let (end, origin) = (link.end, link.origin);
-        if self.is_withdrawn(&hello.key) {
-            return self.close(id, Closing::Withdrawn);
+        match self.or_stop(self.is_shut_out(&hello.key)) {
+            Some(false) => {}
+            Some(true) => return self.close(id, Closing::Withdrawn),
+            None => return,
         }
         if let Some(other) = self.open.get(&hello.key).copied() {
             if self.stays(other, id, hello) {
@@ -89,7 +91,9 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let mut open = Open::new(hello.key, hello.run);
         for root in self.node.roots() {
-            let reads = self.reads(&root, &hello.key);
+            let Some(reads) = self.or_stop(self.reads(&root, &hello.key)) else {
+                return;
+            };
             if !reads.is_empty() {
                 open.reads.insert(root, reads);
             }

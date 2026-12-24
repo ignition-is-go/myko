@@ -68,7 +68,7 @@ A node that copies all of a root and lacks nothing says so with a hash. News tha
 
 ## Stored first
 
-The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush fails, every frame that waited is dropped, every connection is closed, those of peers that proved their key with `this node stopped because its journal failed`, and every later call is refused until the node is opened again. The program's own writes go to the journal at once and are not held back.
+The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush fails, every frame that waited is dropped, every connection is closed without the cause, and every later call is refused until the node is opened again. The program's own writes go to the journal at once and are not held back.
 
 ## Room for other messages
 

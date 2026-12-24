@@ -2,19 +2,21 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     error::Error,
+    ops::Deref,
     rc::Rc,
     sync::Arc,
 };
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Ask, Authority, CONTROL, ChainHead, ChainId, Change, Content,
-    Decision, Delivery, Edit, EntityRef, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
-    Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, Member,
-    Millis, NodeList, Opened, Opens, Part, Payload, Place, PrincipalId, RecordVersion, Removal,
-    Removed, Roles, Root, RootKind, RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs,
-    Statement, Subject, ThingId, TypeName, Unsigned, WallTime, is_majority,
+    Decision, Delivery, Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal,
+    FoundThing, Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link,
+    ListVersion, Member, Millis, NodeList, Opened, Opens, Part, Payload, Place, PrincipalId,
+    RecordVersion, Removal, Removed, Reply, Roles, Root, RootKind, RuleSet, Salt, Scope, Seen,
+    Sequence, Signer as _, Signs, Starts, Statement, Subject, ThingId, TypeName, Unsigned,
+    WallTime, is_majority,
 };
-use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
     Migration, Node, Refusal, Shown, Standing, Taken, Verdict, Walk, WriteError, standing,
@@ -24,7 +26,87 @@ use myko_node::{
 /// does not have fails with the `Missing` unit as its error.
 pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
-pub type TestNode = Node<MemoryJournal, Keypair>;
+pub type TestNode = Node<Disk, Keypair>;
+
+/// A node's journal, which a case can have fail.
+pub struct Disk {
+    inner: MemoryJournal,
+    /// How many more commits work before one fails, and whether that one is
+    /// stored all the same.
+    fails: Rc<Cell<Option<(u32, bool)>>>,
+}
+
+impl Deref for Disk {
+    type Target = MemoryJournal;
+
+    fn deref(&self) -> &MemoryJournal {
+        &self.inner
+    }
+}
+
+impl Disk {
+    fn write(
+        &mut self,
+        write: impl FnOnce(&mut MemoryJournal) -> Result<(), JournalError>,
+    ) -> Result<(), JournalError> {
+        match self.fails.get() {
+            None => write(&mut self.inner),
+            Some((0, stored)) => {
+                self.fails.set(None);
+                if stored {
+                    write(&mut self.inner)?;
+                }
+                Err(JournalError("the disk failed".to_owned()))
+            }
+            Some((left, stored)) => {
+                self.fails.set(Some((left.saturating_sub(1), stored)));
+                write(&mut self.inner)
+            }
+        }
+    }
+}
+
+impl Journal for Disk {
+    fn start(&mut self) -> Result<Starts, JournalError> {
+        self.inner.start()
+    }
+
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.write(|inner| inner.commit(batch))
+    }
+
+    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
+        self.write(|inner| inner.note(notes))
+    }
+
+    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+        self.inner.notes()
+    }
+
+    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
+        self.inner.entry(id)
+    }
+
+    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
+        self.inner.at(chain, number)
+    }
+
+    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
+        self.inner.top(chain)
+    }
+
+    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
+        self.inner.chains()
+    }
+
+    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
+        self.inner.forks()
+    }
+
+    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
+        self.inner.set_aside()
+    }
+}
 
 /// One node of a mesh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +192,10 @@ impl Mesh {
         entropy.fill(&mut reseed);
         Ok(Node::open(
             Identity::first(Keypair::from_seed(&seed)),
-            journal,
+            Disk {
+                inner: journal,
+                fails: Rc::default(),
+            },
             build,
             Env {
                 clock: Box::new(ManualClock(Rc::clone(&self.clock))),
@@ -145,7 +230,7 @@ impl Mesh {
             Build::opaque().controlled_by(LATER_CONTROL),
             |build, (package, newest)| build.reading(package, newest),
         );
-        let build = build.contained(&note(), Arc::new(note_above));
+        let build = build.contained(&note(), Some("in"), Arc::new(note_above));
         self.start_built(name, build)
     }
 
@@ -236,7 +321,16 @@ impl Mesh {
 
     /// A copy of a node's disk as it is now.
     pub fn snapshot(&self, who: Who) -> Outcome<MemoryJournal> {
-        Ok(self.node(who)?.journal().clone())
+        Ok(self.node(who)?.journal().inner.clone())
+    }
+
+    /// Has the journal of `who` fail once, after so many commits that work.
+    /// `stored` says whether the failed one is on the disk all the same. No
+    /// number takes the failure back.
+    pub fn fail_after(&self, who: Who, works: Option<u32>, stored: bool) -> Outcome {
+        let fails = &self.node(who)?.journal().fails;
+        fails.set(works.map(|works| (works, stored)));
+        Ok(())
     }
 
     /// Stops a node and starts it on `disk`, as a restore from a backup does.
@@ -627,14 +721,16 @@ impl Mesh {
     }
 
     /// The shelf `at` keeps `entry` on. `None` when it does not hold it, or
-    /// refuses it and holds its place in its chain alone.
+    /// refuses it and holds its place in its chain alone. A refused entry
+    /// that lies on the accepted shelf is a fault, and is answered as it is.
     pub fn shelf(&self, at: Who, entry: &Entry) -> Outcome<Option<Shelf>> {
         let (node, id) = (self.node(at)?, entry.header().id());
         let refused = |standing: Standing| matches!(&standing.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance);
-        if node.standing_of(&id).is_some_and(refused) {
+        let lies_on = node.journal().entry(&id)?.map(|record| record.shelf);
+        if lies_on != Some(Shelf::Accepted) && node.standing_of(&id).is_some_and(refused) {
             return Ok(None);
         }
-        Ok(node.journal().entry(&id)?.map(|record| record.shelf))
+        Ok(lies_on)
     }
 
     /// What `at` shows for one field of a note.
@@ -811,7 +907,7 @@ impl Mesh {
         let node = self.node_mut(to)?;
         loop {
             match node.receive(bytes)? {
-                Verdict::NotCopied(root) if !node.copies(&root) => node.want(root, [])?,
+                Verdict::NotCopied(root) if !node.copies(&root)? => node.want(root, [])?,
                 verdict => return Ok(verdict),
             }
         }
@@ -1076,14 +1172,30 @@ impl Mesh {
         room: usize,
         edit: impl FnOnce(&mut Ask),
     ) -> Outcome<Option<Vec<Taken>>> {
+        self.step_changed(walk, from, to, room, edit, |_, _| ())
+    }
+
+    /// As `step`, with a source that does not answer as a node does. `lie`
+    /// changes the reply on its way, and is shown the ask.
+    pub fn step_changed(
+        &mut self,
+        walk: &mut Walk,
+        from: Who,
+        to: Who,
+        room: usize,
+        edit: impl FnOnce(&mut Ask),
+        lie: impl FnOnce(&Ask, &mut Reply),
+    ) -> Outcome<Option<Vec<Taken>>> {
         let asker = self.node(to)?.key();
-        let Some(bytes) = self.node(to)?.ask(walk, room) else {
+        let Some(bytes) = self.node(to)?.ask(walk, room)? else {
             return Ok(None);
         };
         let mut ask = Ask::decode(&bytes)?;
         edit(&mut ask);
         let reply = self.node_mut(from)?.serve(&asker, &ask.encode(), room)?;
-        let taken = self.node_mut(to)?.take_reply(walk, &reply)?;
+        let mut reply = Reply::decode(&reply)?;
+        lie(&ask, &mut reply);
+        let taken = self.node_mut(to)?.take_reply(walk, &reply.encode())?;
         self.audited(to)?;
         Ok(Some(taken))
     }
@@ -1092,7 +1204,7 @@ impl Mesh {
     /// `space` bytes.
     pub fn walk_in(&mut self, from: Who, to: Who, root: Root, space: usize) -> Outcome<Vec<Taken>> {
         let source = self.node(from)?.key();
-        let mut walk = self.node(to)?.walk(root, source);
+        let mut walk = self.node(to)?.walk(root, source)?;
         let mut all = Vec::new();
         while let Some(taken) = self.step(&mut walk, from, to, space, |_| ())? {
             all.extend(taken);
@@ -1129,23 +1241,33 @@ impl Mesh {
                 .collect(),
         };
         let source = self.node(from)?.key();
-        let mut walk = self.node(to)?.walk(root, source);
+        let mut walk = self.node(to)?.walk(root, source)?;
         let mut verdicts = Vec::new();
         let mut from_start = Some(known);
         // NOTE(ts): one entry for each reply, so the walk can be cut after any.
         let space = if through.is_some() { 1 } else { ROOM };
+        // The changed ask gets this node an entry that it did not say it
+        // lacks, and it passes the chain over for that. The next walk is not
+        // changed.
+        let mut is_again = through.is_some();
         loop {
-            let cut = from_start.take();
             let taken = self.step(&mut walk, from, to, space, |ask| {
-                if let (Some(known), Ask::Entries { tips, parts, .. }) = (cut, ask) {
+                if let Ask::Entries {
+                    after, until, tips, ..
+                } = ask
+                    && Some(*chain) > *after
+                    && until.is_none_or(|until| *chain <= until)
+                    && let Some(known) = from_start.take()
+                {
                     tips.retain(|(of, _)| of != chain);
                     tips.extend(known);
-                    for wanted in parts {
-                        wanted.upto.retain(|(of, _)| of != chain);
-                    }
                 }
             })?;
             let Some(taken) = taken else {
+                if std::mem::take(&mut is_again) {
+                    walk = self.node(to)?.walk(root, source)?;
+                    continue;
+                }
                 return Ok(verdicts);
             };
             for one in taken.into_iter().filter(|one| one.chain == *chain) {
@@ -1153,9 +1275,6 @@ impl Mesh {
                 if through.is_some() && one.number == through {
                     return Ok(verdicts);
                 }
-            }
-            if walk.is_done() && through.is_some() {
-                walk = self.node(to)?.walk(root, source);
             }
         }
     }
@@ -1209,9 +1328,9 @@ impl Mesh {
 
 /// The note that contains a note: the one its field `in` names, or else the
 /// one whose id is the path above its own.
-fn note_above(id: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<EntityRef> {
-    let named = read("in").and_then(|named| String::from_utf8(named).ok());
-    let above = match &named {
+fn note_above(id: &str, named: Option<&[u8]>) -> Option<EntityRef> {
+    let named = named.and_then(|named| std::str::from_utf8(named).ok());
+    let above = match named {
         Some(named) => named,
         None => id.rsplit_once('/')?.0,
     };

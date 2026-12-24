@@ -20,7 +20,7 @@ fn a_write_on_one_node_shows_on_every_other() -> Outcome {
     assert!(all.len() >= 7);
     for at in 0..5 {
         assert_eq!(net.stored(at)?, all, "node {at}");
-        assert_eq!(net.node(at)?.gaps(&project, &Part::All), []);
+        assert_eq!(net.node(at)?.gaps(&project, &Part::All)?, []);
         let shown = net.node(at)?.shown(
             project,
             &note(),

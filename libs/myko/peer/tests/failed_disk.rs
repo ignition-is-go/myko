@@ -257,8 +257,8 @@ fn what_was_told_is_in_the_file_after_any_failure() -> Outcome {
         two.local(|node| node.write_seen(root, draft))??;
         assert!(talk(&mut one, &mut two, &mut told), "step {step}");
         assert_eq!(
-            one.node().newest(&root).collect::<Vec<_>>(),
-            two.node().newest(&root).collect::<Vec<_>>(),
+            one.node().newest(&root)?,
+            two.node().newest(&root)?,
             "step {step}"
         );
         assert_eq!(two.node().journal().forks()?, Vec::new(), "step {step}");

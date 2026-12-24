@@ -114,10 +114,10 @@ async fn crowd(count: u8, center: u16, roots: [Root; 2]) -> Outcome {
         nodes.push(light(number, center, roots).await?);
     }
     for node in &nodes {
-        while node
-            .with(move |node| node.gaps(&project, &Part::All).len())
-            .await?
-            > 0
+        while !node
+            .with(move |node| node.gaps(&project, &Part::All))
+            .await??
+            .is_empty()
         {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -264,10 +264,11 @@ async fn catch_up(folder: &Path, count: u32) -> Outcome {
         let (listed, gaps) = two
             .handle
             .with(move |node| {
-                let gaps = node.gaps(&project, &Part::All).len();
-                (node.list(project, &Part::All).value.len(), gaps)
+                let gaps = node.gaps(&project, &Part::All)?.len();
+                let listed = node.list(project, &Part::All)?.value.len();
+                Ok::<_, myko_journal::JournalError>((listed, gaps))
             })
-            .await?;
+            .await??;
         if listed == whole && gaps == 0 {
             break;
         }

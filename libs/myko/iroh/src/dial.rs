@@ -51,7 +51,7 @@ pub async fn keep<J: Journal, S: Signer>(
             if gone.is_err() {
                 return;
             }
-        } else if !is_withdrawn {
+        } else if is_withdrawn == Ok(false) {
             let address = to.borrow_and_update().clone();
             let connect = shared.endpoint.connect(address, ALPN);
             if let Some(Ok(connection)) = within(shared.options.dial_ms, connect).await {

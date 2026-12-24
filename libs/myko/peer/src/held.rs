@@ -8,7 +8,6 @@ use myko_journal::{Journal, JournalError, Note, Noted, Record};
 
 enum Write {
     Commit(Vec<Record>),
-    Shed(Vec<Record>),
     Note(Vec<Note>),
 }
 
@@ -53,7 +52,7 @@ impl<J: Journal> Core<J> {
     fn write(&mut self, write: Write) -> Result<(), JournalError> {
         self.running()?;
         match &write {
-            Write::Commit(batch) | Write::Shed(batch) => {
+            Write::Commit(batch) => {
                 self.stored.records.extend(batch.iter().cloned());
             }
             Write::Note(_) => self.stored.notes = true,
@@ -76,10 +75,6 @@ impl<J: Journal> Core<J> {
                 } else {
                     self.waiting.push(Write::Commit(batch));
                 }
-            }
-            Write::Shed(batch) => {
-                self.cover(&batch);
-                self.waiting.push(Write::Shed(batch));
             }
             Write::Note(notes) => {
                 if let Some(Write::Note(last)) = self.waiting.last_mut() {
@@ -104,7 +99,6 @@ impl<J: Journal> Core<J> {
         self.guard(|journal| match write {
             // NOTE(ts): one record for an entry in one commit, the newest.
             Write::Commit(batch) => journal.commit(newest(batch)),
-            Write::Shed(batch) => journal.shed(batch),
             Write::Note(notes) => {
                 let notes: BTreeMap<_, _> = notes.into_iter().collect();
                 journal.note(notes.into_iter().collect())
@@ -207,10 +201,6 @@ impl<J: Journal> Journal for Held<J> {
 
     fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
         self.0.borrow_mut().write(Write::Commit(batch))
-    }
-
-    fn shed(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.borrow_mut().write(Write::Shed(batch))
     }
 
     fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {

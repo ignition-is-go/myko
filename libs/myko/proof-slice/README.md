@@ -139,16 +139,22 @@ How an entry stands is a function of three things: the entries the node holds, t
 
 **A refused entry keeps its place.** It is held, it shows nothing, and it is evidence of nothing. The chain goes on past it, and a second entry with its number still makes a fork, as it does for a node that holds the header. `Node::held` lists the held entries of a root with the reason for each.
 
-**A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Whatever rests on a statement is provisional there while the node holds a header from a voter that could have withdrawn the statement. Such a node may show a write that a full holder has cut, but it never calls that write final.
+**A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Where the content it lacks could change an answer, `Standing::lacks` names one entry whose content is missing.
+
+- **Whatever rests on a statement is provisional** while the node holds a header from a voter that could have withdrawn the statement. A receipt of a voter that covers the entry ends that. `lacks` still names the header, because it may be a removal, and a removal cuts for a full holder whatever a receipt says.
+- **A missing acceptance is not a refusal.** A lent write waits with `Awaiting::Content` while a header from a voter of the borrower may be the acceptance.
+- **A missing receipt is named too.** A write that is held as expired or as forked names a header from a receipt signer that may be the receipt it needs.
+
+So `provisional` says whether to wait for more, and `Standing::is_settled` says whether the answer is a full holder's answer. An answer that lacks nothing is always a full holder's answer (measured over random histories). One that is covered and still lacks an entry can turn out withdrawn.
 
 **Step three, force.** Each permitted entry is judged by reading the permitted set.
 
 - **A fork.** An entry below the fork of its chain is judged as if there were no fork, whenever its grant arrives. An entry at or past it stands only when receipts from a majority of the owner's voters cover it. Otherwise it is held. Key replacement (unit 4) decides the branches.
 - **Evidence past a fork.** A statement, a removal or a receipt at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain covers nothing and dates nothing.
 - **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. A chain the removal does not name keeps nothing written under the removed statement, except as the next rule says. Every removal of a statement cuts, so two removals leave what both leave.
-- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal, which shows because the receipt names no head that reaches it. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
+- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal. A signer has seen what its own chain holds up to that receipt, and what any receipt in its chain up to that one names or reaches. So a signer that named a removal once has seen it in every later receipt. A receipt that names a head this node cannot link counts as having seen the removal until the head arrives. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
 - **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read.
-- **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. The removal of any acceptance cuts, so a second acceptance brings nothing back.
+- **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. One acceptance in force is enough, so the removal of a duplicate ends nothing while another stands. An acceptance whose signer had already seen the removal of another is cut by that removal too, so accepting again brings nothing back.
 - **A grant to a principal** lets that principal's designated nodes write. Each write names one grant, and only that grant is asked. A renewal is a new grant, and it brings back nothing written under the old one. A writer that holds several names the one in force that ends last.
 
 The roadmap lists `not-before` in the statement format and says nothing of how to judge it (read from the roadmap). The rule above is this unit's proposal. It treats the start as the end is treated, and it keeps the roadmap's bound for a lying receipt signer: one can let a write in, and none can keep one out. A receipt dated before the start is ignored for that reason. If it held the write, one signer could keep any write out.
@@ -161,9 +167,11 @@ An entry whose signer nothing names is tried once as it arrives and is in no rec
 
 A node opens by making the answer again from its journal and correcting any shelf that differs, so a node that stopped at any point opens as if it had never stopped.
 
+**A node whose journal failed is stopped.** A commit that returns an error may still be stored, and nobody can say which until the journal is read again. So the node forgets what it holds and answers nothing more, though the journal may work again at the next call. Every call that can fail returns the journal's error, `shown` and `level` answer `Stopped`, and `Node::failure` gives the reason. `Node::close` hands the journal back, and `Node::open` starts from what it stored. The node could not do less. If it went on from the state before the commit, it would sign a second entry for a number that is stored.
+
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
-The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node.
+The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node. `tests/lendings.rs` does the same for lendings alone, with duplicate acceptances, receipts that forget, forks and headers.
 
 A later kind of removal, such as one that retires a key after a fork, is a new tag in `Removed` with its own fields after the tag. The bytes of tag 1 do not change, and a node that does not know the new tag refuses to read it as tag 1 (measured, `an_unknown_tag_in_a_statement_is_refused`). What such a removal must carry is for unit 4 to settle.
 
@@ -205,7 +213,6 @@ top(chain)           the highest number stored
 chains()
 forks()              every place that holds more than one entry
 set_aside()          every record that is not on the accepted shelf
-shed(batch)          drop the content of these entries, and keep their headers
 note(notes)          keep, replace or remove small values by key, all or none
 notes()              every note, ordered by key
 ```
@@ -220,7 +227,7 @@ A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined a
 | --- | --- | --- |
 | `Accepted` | Every check passed. | accepted |
 | `Withheld` | The header continues its chain and its signer is named. The node does not hold the content. | accepted |
-| `Pending(Awaiting)` | Its evidence has not arrived, or nothing permitted names its signer. It is never displayed. | quarantined |
+| `Pending(Awaiting)` | Its evidence has not arrived, the content of its evidence is not held, or nothing permitted names its signer. It is never displayed. | quarantined |
 | `Unjudged(Missing)` | This build cannot judge it. | quarantined |
 | `Unjudged(Missing::Transient)` | A transient entry. It is held in memory for its lifetime by unit 7, which is not built. | not kept, never journaled |
 | `Held` | It sits past the fork of its chain and receipts do not cover it. | held |
@@ -237,7 +244,7 @@ A node's own write passes the same checks as a received entry. Nothing is writte
 
 A writer is a designated node of the root's owner on the list the founding names, or a node that a statement lets act, or a designated node of a principal that holds a grant. Everything wider answers with the `Missing` unit it waits for.
 
-`Node::standing_of(entry)` gives the verdict of an entry the node holds, and whether it is provisional. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
+`Node::standing_of(entry)` gives the verdict of an entry the node holds, whether it is provisional, and an entry whose content it lacks for a full answer. `Node::held(root)` gives the same for each held entry of a root, and lists nothing that waits in quarantine. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
 
 ### State by field
 
@@ -352,7 +359,10 @@ walk(root, source)         start a walk from the node with that key
 ask(walk, space)           the next ask, or nothing when the walk is done
 serve(asker, ask, space)   the source's reply, of about that many bytes
 take_reply(walk, reply)    take what it brought
-gaps(root, part)           what this node knows it lacks
+gaps(root, part)           what this node knows it lacks of one part
+missing(root)              the same for each part that it wants
+newest(root)               one hash of its newest entries and of what it wants
+stop_copying(root)         take nothing more, and keep what is held
 ```
 
 A part is everything, the open evidence, a scope as a grant has it, or an entity with all it contains. A server, a phone and a browser differ in their parts and in nothing else.
@@ -363,15 +373,42 @@ Taking up an invitation is a call to `want` with the root that the invitation na
 
 The founding of a principal comes in without a call to `want` in three cases: a founding that is kept names it as the owner, a permitted grant names it, or an offer that was taken names it as the lender. That is one entry for each. How a node hears of a new root of its own owner is not built.
 
-**What a source gives.** A source judges each ask by the statements that stand at it then. It gives content only where the asker asked for it and may read it, and where the source itself may read it or wrote it. Every other entry of a chain it tells of goes as a header. Open evidence goes to every reader. It is the foundings, receipts, removals, acceptances and level decisions. A grant goes whole to its holder, and to a node that holds a write under it and cannot judge the write.
+**What a source gives.** A source judges each ask by the statements that stand at it then. It gives content only where the asker asked for it and may read it, and where the source itself may read it or wrote it. Every other entry of a chain it tells of goes as a header. Open evidence goes to every reader. It is the foundings, receipts, removals, acceptances and level decisions. A grant goes whole to its holder, and to a node that holds a write under it and cannot judge the write. `Part::Mine` is what a source must give for being about the asker. Each ask names it. A source that does not know whose node the holder of a grant is leaves that part open and no other. So each later walk asks again, and the holder gets its grant once the source knows. The gaps of `Part::Mine` say so, and `Node::missing` leaves them out, since they change no answer.
 
 **What an outsider learns.** One reply, `Nothing`, answers for a root that does not exist, that the source does not hold or may not serve, that the asker may not read, and for an ask that is malformed. A reader of a part learns from headers how many entries each chain has and when a key started again. It learns no subject, type or reader. A part it was not granted is left out of the reply in the same way as one that does not exist.
 
-**How a node knows that its copy is complete.** For each part and each chain it keeps the number up to which a source gave everything of the part, and the ids past that number that a source said are outside. A header that neither explains may hide a change, and is a gap. So is an entry that a receipt names and the node lacks, one it cannot judge, and an entity that moved in and whose history is still to come. No number explains an entry past a fork, so the node names such an entry to the source and is told whether it is outside. An answer with no gap is complete as of the last source walked. Only a node on the owner's list is believed about what a header hides. Entries from anyone carry their own proof.
+**How a node knows that its copy is complete.** Each answer is as of the entries the node holds. A header that it holds without its content may hide a change. So the node keeps two facts of each such header: that it is outside a part, or which entity it changes and where it places it. Both are about one signed entry and stay true whatever happens later. A header that neither explains is a gap. So is an entry that a receipt names and the node lacks, and one it cannot judge. No number explains an entry past a fork, so there each fact names the entry by its id. Only a node on the owner's list is believed about what a header hides. Entries from anyone carry their own proof. An answer with no gap holds all that comes before any entry the node knows of. What no source it walked had seen, it cannot name.
+
+**No source is taken to be current.** An earlier version of Walks took a node of the owner to have seen everything. A review showed two faults of that. A source that lacked one entry gave nothing of a part, and a source that was behind had an asker drop what was newer. The premise stood in eight places, and each is gone:
+
+- A source gave an entity's members only when its own copy was whole.
+- A source said up to which number it had given a part whole.
+- A source said that its members were different, and the asker took its list.
+- The asker noted such a number, and a list of members with a version that only went forward.
+- The asker noted as outside what the source did not name.
+- The asker dropped what had moved out by the source's list.
+- A narrowing dropped content because the source was known to have had it.
+- An asker's own newer move was a gap until a source agreed with it.
+
+Now a source answers from the entries it holds, entry by entry. It does not say how far it is, and the asker does not need to know. For each chain that a statement by number is about, the source names its own entry at the last number, at about 200 bytes. The asker takes the statement only up to an entry that both hold, or that a receipt names. Below a fork a chain is one line, so both then speak of the same entries.
+
+The same premise let a reply speak for more than it was asked. Two walks can run at once. A reply could be on its way for a set of members while the other walk made that set larger, and it was then noted for the larger one. A fact about one entry says the same whenever it arrives.
+
+**An entity that moves.** Five rules hold in whatever order the moves are seen.
+
+1. A node that wants what an entity contains follows every entity that any entry it knows of ever placed in it, at any depth.
+2. It fetches the whole history of each and goes on fetching after it moved out.
+3. It decides what is contained now from its own entries, and takes no source's opinion.
+4. A source says of each other entry which entity it changes and where it places it, and that stays true whatever the source has not seen.
+5. The answer is complete when every header is explained and every followed entity's history is held.
+
+What moved out goes on costing its changes. A build that does not know what places an entity in another cannot answer what one contains, and always has a gap there.
+
+**How a walk ends.** From a source that holds something the asker lacks and may read, each walk brings it, however small the room. A reply holds at least one entry, or says something of at least one header. `Walk::end` says why a walk is over. `Through` is that the source was asked for all that is lacking, and `Node::missing` names what it did not give. `Refused` is that the source answers nothing of the root. `BrokenOff` is that it brought too little for what it was asked, or gave entries the node does not take. A walk goes over each header once, and over the headers again only when a new receipt or signer came to light. A page that says there is more and brings nothing of a chain that counts uses up a credit. There are as many credits as chains and one more, and each page that brings such an entry gives one back. So a source that lies cannot keep a walk running with what anyone can sign. It cannot make an answer complete either, since only a node of the owner is believed.
 
 **A walk that stops.** A source keeps nothing about an asker. An asker works out each ask from what it holds. So a walk cut anywhere goes on in a new one and is given nothing twice.
 
-**A part that changes.** A wider part fetches the content of headers the node has already. A narrower one first notes what it does, then drops content and keeps every header. A stop in between is finished at the next start. A node keeps the content of an entry that no node of the owner is known to have. Containment is read from the state. When an entity moves, the source says that the members differ, the asker lists them again, fetches the history of what moved in and drops what moved out.
+**A part that changes.** A wider part fetches the content of headers the node has already. A narrower one asks for less from then on and drops nothing, since no node can tell yet how many others keep a copy. `Node::stop_copying` ends the copying of a root, forgets what was noted of it and keeps every entry. To drop content needs a role that says who keeps it, and unit 8, Trimming, brings that.
 
 **A sweep** removes what a removed entity contained, at any depth. It runs only on a node of the owner, and only where the node has no gap for the container and for the entity in it.
 
@@ -379,7 +416,7 @@ The founding of a principal comes in without a call to `want` in three cases: a 
 
 A quarantine limit goes with one rule. An entry that a walk brings from a node on the owner's list needs no room. Such a source gives only chains that something named there, and the asker may not be shown what names them. Without the rule a node with a narrow part refuses the headers of such a chain, cannot check what follows them, and is never complete. In a scratch copy that kept nothing of a signer that nothing names, 8,000 histories passed with the rule. With a note of each refused entry in its place, 17 of 4,000 failed (measured). An entry refused outside a walk leaves no trace, and the next walk brings it from the first of its chain on, since an ask lists what the node holds.
 
-A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `myko-peer` does this for any connection, and `myko-iroh` runs it over iroh.
+A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `Node::newest` is what two nodes compare to learn whether a new walk can bring newer entries. The first ask of a walk does not serve for that, since it is of as many chains as fit in the room. `myko-peer` does this for any connection, and `myko-iroh` runs it over iroh.
 
 #### What a walk costs
 
@@ -390,9 +427,19 @@ Counted at 100 and at 1,000 entries held besides, with the same counts at both (
 | Nothing missing | 1 | 0 | 0 | 0 |
 | 5 entries missing | 1 | 5 | 5 | 0 |
 | 10 entries missing | 1 | 10 | 10 | 0 |
-| One subject more in the parts | 1 | 1 | 1 | 0 |
-| An entity with two entries moves in | 3 | 3 | 3 | 0 |
-| It moves out | 3 | 1 | 1 | 2 |
+| One subject more in the parts | 2 | 1 | 1 | 0 |
+| An entity with two entries moves in | 2 | 2 | 2 | 0 |
+| It moves out again, from a copy that saw it in | 3 | 2 | 2 | 0 |
+
+One asker that lacked 1,000,000 entries of one chain, over 1,000 notes, in replies of 1 MiB (measured twice with the same replies and bytes, and with the shorter times shown, since other work slowed the second run, both nodes in one process on journals in memory, `MYKO_BEHIND=1000000` with `tests/walk_behind.rs`). The source took 5.1 GiB to hold them.
+
+| What it wants | Replies | Bytes asked | Bytes given | Time | Of that at the source | Memory of the asker at the end |
+| --- | --- | --- | --- | --- | --- | --- |
+| Everything | 821 | 252 kB | 868 MB | 72 s | 3.8 s | 5.1 GiB |
+| One note | 446 | 176 kB | 474 MB | 73 s | 8.4 s | 2.9 GiB |
+| What one note contains, 101 notes | 656 | 4.5 MB | 538 MB | 82 s | 7.8 s | 3.2 GiB |
+
+Both sides grow in line with the entries from 30,000 on (measured at 30,000, 100,000 and 1,000,000). An asker of one note holds a header of every entry in the chain, and those are most of its memory.
 
 An ask that claims to have nothing, or a number no chain has, costs the source one reply of the space given. Finding what to give also takes steps in memory. They are bounded by what the asker may read and asks for again.
 
@@ -452,8 +499,13 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A node key statement is accepted only from the key it states.** A later key for the same node id answers `Unjudged(Missing::KeyReplacement)`, and so does the removal of a node key.
 - **A grant has no role as holder.** The roadmap's Grant row says "This principal may read or write this thing and what it contains". The scope of one subject comes from the case bodies, not from that row.
 - **A grant covers one subject and not what it contains.** The roadmap says "Access follows edges" and that a grant on a project covers what the project contains. The scopes built here are a root, a type and a subject. A walk of what an entity contains needs the right to every entity of the root. A scope that follows containment has to say who may move something into it.
-- **Two nodes that each vouch for the other can both let go.** A node drops content once a node of the owner is known to have had it. Two partial copies can each learn that from the other and both narrow, and then nobody holds it. A rule for how many copies stay is not built. One entry written on one of two nodes, copied by the other, was held whole by neither after both narrowed (measured).
-- **A walk lists the newest entry of every chain.** An ask grows with the number of chains under the root, and with the members a batch names. It does not grow with entries.
+- **Nothing drops content.** A node that narrows or stops copying keeps all it held. Dropping comes with roles that say who keeps a copy.
+- **A walk lists the newest entry of every chain that counts.** That is about 170 bytes a chain. An ask is of as many chains as fit in the room and the next one goes on after them. It does not grow with entries. A chain whose signer nothing names is not listed.
+- **A walk that is always cut before its last window never reaches the later chains.** A transport that gives each walk fewer replies than there are windows has to know that.
+- **A node of the owner is trusted about two things.** They are what a header hides, and which chains count. One that gives the header of a stranger's entry leaves a gap that no honest source explains.
+- **An authorized writer can keep a walk running.** It can sign new valid entries as fast as it is asked, and each is one that the asker wants.
+- **An offer that nobody took up stays with the node that heard it.** No walk tells another node of the borrower about the lender's chain before the offer is accepted, save when a node of the owner gives it.
+- **Builds that disagree on what places an entity give different answers.** A label is taken from a build that knows the type, and nothing compares the two readings.
 - **A copy of a part serves no guest whose grant it was not shown.** Grants are given to their holder and to who copies everything. Any other node holds them as headers, so it answers that guest with nothing.
 - **A write that names a grant the node does not hold waits in quarantine.** It is never shown. A write for a principal that names no grant is refused.
 
@@ -749,7 +801,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 260 | myko-node | Past the entry a removal names nothing stands | `late_write` (`tests/cases`) | yes |
 | 261 | myko-node | At the named number only the named entry stands | `receipts_for_both_branches_let_neither_stand` (`tests/mechanics.rs`) | yes |
 | 262 | myko-node | A head on one branch of a fork reaches nothing on the other | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
-| 263 | myko-node | The removal of any acceptance cuts, whatever is accepted later | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
+| 263 | myko-node | The removal of an acceptance cuts for every acceptance whose signer had seen it | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
 | 264 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
 | 265 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
 | 266 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
@@ -840,87 +892,113 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 351 | myko-node | An accepted lending names the lender's voters and no other member | `an_accepted_lending_names_no_member_without_a_vote` (`tests/standing.rs`) | yes |
 | 352 | myko-node | A header from a voter of the lender keeps what rests on the lending provisional | `a_lenders_header_keeps_what_rests_on_the_lending_provisional` (`tests/standing.rs`) | yes |
 | 353 | myko-node | A refused change is no source that was set aside | `a_migrated_value_of_a_refused_change_is_left_alone` (`tests/standing_levels.rs`) | yes |
-| 354 | myko-node | A source answers nothing to a node that may read nothing of the root | `a_grant_that_ended_ends_what_a_source_gives` (`tests/walks.rs`) | yes |
-| 355 | myko-node | A source that cannot read a rule of the root answers nothing | `a_node_that_cannot_read_a_rule_of_the_root_answers_nothing` (`tests/walks.rs`) | yes |
-| 356 | myko-node | A part the asker may not read is left out of the entries it is given | `a_source_gives_headers_of_what_the_asker_may_not_read_or_did_not_ask` (`tests/walks.rs`) | yes |
-| 357 | myko-node | A part the asker may not read is left out when it names entries | `a_source_gives_headers_of_what_the_asker_may_not_read_or_did_not_ask` (`tests/walks.rs`) | yes |
-| 358 | myko-node | What an entity contains is told only to who may read every entity | `a_start_that_was_not_granted_looks_like_one_that_is_not_there` (`tests/walks.rs`) | yes |
-| 359 | myko-node | A source tells what an entity contains only while it may read that itself | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
-| 360 | myko-node | A grant that ended gives no right to read | `a_grant_that_ended_ends_what_a_source_gives` (`tests/walks.rs`) | yes |
-| 361 | myko-node | A source passes on content only while it may read it itself | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
-| 362 | myko-node | A source whose right ended still gives what it wrote | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
-| 363 | myko-node | A node is given each statement that names it, whatever it asks for | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
-| 364 | myko-node | A source says that it holds a part whole only when it has no gap in it | `a_partial_source_does_not_vouch_for_more_than_it_holds` (`tests/walks.rs`) | yes |
-| 365 | myko-node | A source whose right ended does not say that it holds a part whole | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
-| 366 | myko-node | A part whose members are still on their way does not count as had | `a_walk_that_stops_while_entities_move_in_is_not_complete` (`tests/walks.rs`) | yes |
-| 367 | myko-node | A source says when it finds other members in an entity | `an_entity_that_moves_costs_its_own_history` (`tests/walk_cost.rs`) | yes |
-| 368 | myko-node | An asker without the foundings is given both in one reply | `a_change_that_waits_is_given_what_it_rests_on` (`tests/walks.rs`) | yes |
-| 369 | myko-node | A source says how far a part goes up to the entry before the one it had no room for | `a_walk_that_stops_while_entities_move_in_is_not_complete` (`tests/walks.rs`) | yes |
-| 370 | myko-node | A source says that a chain a receipt names holds nothing for the asker | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 371 | myko-node | A forked chain that a receipt names is given as headers | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 372 | myko-node | The content of a header the asker has is given when a part grows | `a_wider_scope_costs_what_it_adds` (`tests/walk_cost.rs`) | yes |
-| 373 | myko-node | What the asker has of one part is not given again for another | `a_wider_part_fetches_what_is_missing_and_no_more` (`tests/walks.rs`) | yes |
-| 374 | myko-node | Past a fork, an entry the asker has is not given again | `a_fork_inside_a_fork_is_copied_in_the_smallest_replies` (`tests/walks.rs`) | yes |
-| 375 | myko-node | Of a chain the asker lists no known entry of, a source gives its newest heads first | `two_nodes_whose_newest_entries_differ_find_where_they_part` (`tests/walks.rs`) | yes |
-| 376 | myko-node | A reply holds entries up to the room given, and one more at most | `an_ask_costs_a_source_one_reply_whatever_it_claims` (`tests/walk_cost.rs`) | yes |
-| 377 | myko-node | What a waiting change rests on is given all or not at all | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 378 | myko-node | A source says that an entry is outside only when it knows what it is of | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 379 | myko-node | Naming an entry gives no content the asker may not read | `a_source_gives_headers_of_what_the_asker_may_not_read_or_did_not_ask` (`tests/walks.rs`) | yes |
-| 380 | myko-node | A change that waits for a statement is given that statement | `a_change_that_waits_is_given_what_it_rests_on` (`tests/walks.rs`) | yes |
-| 381 | myko-node | Only a node of the owner is believed about how far a part goes | `only_a_node_of_the_owner_is_believed` (`tests/walks.rs`) | yes |
-| 382 | myko-node | Only a node of the owner is believed about what is outside | `only_a_node_of_the_owner_is_believed` (`tests/walks.rs`) | yes |
-| 383 | myko-node | Only an entry the asker named is noted as outside | `an_entry_that_was_not_named_is_not_noted_as_outside` (`tests/walks.rs`) | yes |
-| 384 | myko-node | An entry of another root is not taken from a walk | `a_source_can_make_a_node_store_only_what_it_asked_for` (`tests/walks.rs`) | yes |
-| 385 | myko-node | A walk ends when a source says there is more and gives nothing new | `a_walk_from_a_source_that_repeats_itself_ends` (`tests/walks.rs`) | yes |
-| 386 | myko-node | A list of members only goes forward | `a_walk_from_a_source_that_repeats_itself_ends` (`tests/walks.rs`) | yes |
-| 387 | myko-node | How far a part goes is noted only up to an entry the node holds | `a_number_is_noted_only_with_the_entry_it_names` (`tests/walks.rs`) | yes |
-| 388 | myko-node | A part is noted as walked when a source that holds it whole was walked to its end | `a_wider_scope_costs_what_it_adds` (`tests/walk_cost.rs`) | yes |
-| 389 | myko-node | A source that does not hold a part whole settles nothing | `a_part_is_complete_only_with_the_evidence` (`tests/walks.rs`) | yes |
-| 390 | myko-node | What is known of a part with new members is what is known of all of them | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 391 | myko-node | A narrower part drops content | `a_narrowing_that_a_stop_cut_short_is_finished_at_the_next_start` (`tests/walk_cost.rs`) | yes |
-| 392 | myko-node | A narrower part keeps content that no node of the owner is known to have | `a_narrower_part_drops_content_and_keeps_every_chain` (`tests/walks.rs`) | yes |
-| 393 | myko-node | A narrower part keeps what another part covers | `a_narrower_part_drops_content_and_keeps_every_chain` (`tests/walks.rs`) | yes |
-| 394 | myko-node | A narrower part keeps the open evidence | `a_narrowing_keeps_every_statement` (`tests/walks.rs`) | yes |
-| 395 | myko-node | An entry whose content was dropped is noted as outside of the parts that stay | `what_a_narrowing_drops_leaves_no_gap_in_what_stays` (`tests/walks.rs`) | yes |
-| 396 | myko-node | A narrowing that a stop cut short is finished at the next start | `a_narrowing_that_a_stop_cut_short_is_finished_at_the_next_start` (`tests/walk_cost.rs`) | yes |
-| 397 | myko-node | The content of an entity that moved out is dropped | `an_entity_that_moves_in_brings_its_history_and_one_that_moves_out_takes_it` (`tests/walks.rs`) | yes |
-| 398 | myko-node | A piece of a part is known as far as the part | `a_narrowing_that_a_stop_cut_short_is_finished_at_the_next_start` (`tests/walk_cost.rs`) | yes |
-| 399 | myko-node | When the source knows none of the newest entries, older ones are listed | `two_nodes_whose_newest_entries_differ_find_where_they_part` (`tests/walks.rs`) | yes |
-| 400 | myko-node | Only a node of the owner sweeps | `a_partial_copy_that_sees_a_parent_removed_sweeps_nothing` (`tests/walks.rs`) | yes |
-| 401 | myko-node | A sweep removes an entity only when the node has no gap for it | `a_sweep_needs_both_the_container_and_the_child_whole` (`tests/walks.rs`) | yes |
-| 402 | myko-node | A sweep acts only under a container the node has no gap for | `a_sweep_needs_both_the_container_and_the_child_whole` (`tests/walks.rs`) | yes |
-| 403 | myko-node | A sweep goes on into what a swept entity contained | `a_sweep_reaches_every_depth_at_once` (`tests/walks.rs`) | yes |
-| 404 | myko-node | A part that no source was walked for has a gap | `a_part_is_complete_only_with_the_evidence` (`tests/walks.rs`) | yes |
-| 405 | myko-node | A header that nothing explains is a gap | `a_number_is_noted_only_with_the_entry_it_names` (`tests/walks.rs`) | yes |
-| 406 | myko-node | A header in a chain that a node of the owner gave is a gap though nothing names the chain | `a_chain_given_by_the_owner_counts_though_its_signer_is_not_named` (`tests/walks.rs`) | yes |
-| 407 | myko-node | An entry that a receipt names and the node lacks is a gap | `a_copy_is_exact_or_says_what_it_lacks` (`tests/walks.rs`) | yes |
-| 408 | myko-node | An entry the node cannot judge is a gap | `an_entry_that_is_not_judged_leaves_its_subject_unsure` (`tests/walks.rs`) | yes |
-| 409 | myko-node | Members whose history is on its way are a gap | `a_walk_that_stops_while_entities_move_in_is_not_complete` (`tests/walks.rs`) | yes |
-| 410 | myko-node | An entity that this node sees move in is a gap until a source agrees | `an_entity_moved_here_is_shown_as_not_yet_complete` (`tests/walks.rs`) | yes |
-| 411 | myko-node | A gap in the open evidence is a gap in every part | `a_part_is_complete_only_with_the_evidence` (`tests/walks.rs`) | yes |
-| 412 | myko-node | Past a fork a number explains no header | `a_header_on_another_branch_is_not_explained_by_its_number` (`tests/walks.rs`) | yes |
-| 413 | myko-node | A removal that waits for a statement this node was not shown is no gap | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 414 | myko-node | A list of what an entity contains has what this node saw move in | `an_entity_moved_here_is_shown_as_not_yet_complete` (`tests/walks.rs`) | yes |
-| 415 | myko-node | A level waits for every holder, not only the owner's nodes | `a_level_waits_for_every_holder_and_not_only_the_owners_nodes` (`tests/walks.rs`) | yes |
-| 416 | myko-node | Whether a level is ready is unsure on a partial copy | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
-| 417 | myko-node | The chains a node of the owner gave are known after a restart | `a_chain_given_by_the_owner_counts_though_its_signer_is_not_named` (`tests/walks.rs`) | yes |
-| 418 | myko-node | How far a part goes is known after a restart | `a_walk_that_was_cut_goes_on_and_gives_nothing_twice` (`tests/walks.rs`) | yes |
-| 419 | myko-node | What a source gave of a forked chain is listed in the next ask | `a_fork_inside_a_fork_is_copied_in_the_smallest_replies` (`tests/walks.rs`) | yes |
-| 420 | myko-node | Nothing is kept of a root the node was not told to copy | `a_root_that_nobody_asked_for_costs_a_node_nothing` (`tests/walks.rs`) | yes |
-| 421 | myko-node | The founding of a principal that something kept names is taken | `a_level_waits_for_every_holder_and_not_only_the_owners_nodes` (`tests/walks.rs`) | yes |
-| 422 | myko-node | A grant that stands lets the founding of its principal in | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
-| 423 | myko-node | A holder that cannot be named is a gap in the holders and in a level | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
-| 424 | myko-node | A grant whose nodes cannot be named is named to the source | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
-| 425 | myko-node | A source gives the founding of the principal a grant is for | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
-| 426 | myko-node | An offer is kept only when this node copies the lender's root or a node of the owner gave it | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
-| 427 | myko-node | The owner's other nodes take an offer from the one that took it | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
-| 428 | myko-node | An entry that waits brings a principal's founding in only when it is a founding or an offer that was taken | `a_change_that_waits_brings_no_founding_in` (`tests/walks.rs`) | yes |
-| 429 | myko-node | A lender gives its own offer before anything names it | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
-| 430 | myko-node | An offer goes whole to every node of the borrower | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
-| 431 | myko-node | An offer that waits is named to the source | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
-| 432 | myko-node | A source gives the lender's founding with an offer | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
-| 433 | myko-node | A source gives a statement before the founding of whom it names | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
-| 434 | myko-node | An entry that shows an entity in a start is named to a source when no number explains it | `an_entity_shown_by_an_entry_past_a_fork_is_settled_by_a_walk` (`tests/walks.rs`) | yes |
+| 354 | myko-node | A signer that named a removal has seen it in every later receipt | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) | yes |
+| 355 | myko-node | A receipt that names a head not held counts as having seen the removal | `a_receipt_that_names_a_head_not_held_may_have_seen_the_removal` (`tests/seen.rs`) | yes |
+| 356 | myko-node | What a signer saw on another branch of its chain says nothing of this one | `what_a_signer_saw_on_another_branch_says_nothing_of_this_one` (`tests/seen.rs`) | yes |
+| 357 | myko-node | The removal of a duplicate acceptance ends nothing | `the_removal_of_a_duplicate_acceptance_ends_no_lending` (`tests/seen.rs`) | yes |
+| 358 | myko-node | An acceptance by a voter that saw the removal brings nothing back | `an_acceptance_by_a_voter_that_saw_the_removal_brings_back_nothing` (`tests/seen.rs`) | yes |
+| 359 | myko-node | A receipt of a voter, and of no other signer, ends the wait beside a header, and the header is still named | `a_voters_receipt_ends_the_wait_beside_a_header` (`tests/seen.rs`) | yes |
+| 360 | myko-node | A lent write waits while a header may be its acceptance | `a_write_waits_for_an_acceptance_held_as_a_header` (`tests/seen.rs`) | yes |
+| 361 | myko-node | A write held as expired or forked names the header that may be its receipt. Half the voters cover no fork | `a_write_names_the_receipt_it_may_need` (`tests/seen.rs`) | yes |
+| 362 | myko-node | A write cut past a covered fork names the receipt that may undo it | `a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it` (`tests/seen.rs`) | yes |
+| 363 | myko-node | A write under a grant that names a later list is not judged | `a_write_under_a_grant_names_a_list_this_build_judges` (`tests/seen.rs`) | yes |
+| 364 | myko-node | An entry with a broken link is not kept, and one that waited for the entry it names is judged when that arrives | `an_entry_with_a_broken_link_is_not_kept` (`tests/seen.rs`) | yes |
+| 365 | myko-node | The list of held entries leaves quarantine out | `the_held_list_leaves_quarantine_out` (`tests/seen.rs`) | yes |
+| 366 | myko-node | Content of a kind the build does not read is content the node lacks | `content_of_an_unknown_kind_is_content_the_node_lacks` (`tests/rules.rs`) | yes |
+| 367 | myko-node | A node whose journal failed forgets what it holds, answers nothing and asks the journal nothing more | `a_received_entry_that_is_not_stored_is_not_answered_for` (`tests/journal_failure.rs`) | yes |
+| 368 | myko-node | That holds for a statement that moves a write | `a_statement_that_is_not_stored_lets_nothing_in` (`tests/journal_failure.rs`) | yes |
+| 369 | myko-node | That holds for a receipt | `a_receipt_that_is_not_stored_settles_nothing` (`tests/journal_failure.rs`) | yes |
+| 370 | myko-node | That holds for a removal | `a_removal_that_is_not_stored_cuts_nothing` (`tests/journal_failure.rs`) | yes |
+| 371 | myko-node | That holds for a level decision | `a_level_decision_that_is_not_stored_raises_nothing` (`tests/journal_failure.rs`) | yes |
+| 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
+| 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
+| 374 | myko-node | A source answers nothing to a node that may read nothing of the root | `a_grant_that_ended_ends_what_a_source_gives` (`tests/walks.rs`) | yes |
+| 375 | myko-node | A source that cannot read a rule of the root answers nothing | `a_node_that_cannot_read_a_rule_of_the_root_answers_nothing` (`tests/walks.rs`) | yes |
+| 376 | myko-node | A part the asker may not read is left out of the entries it is given | `a_source_gives_headers_of_what_the_asker_may_not_read_or_did_not_ask` (`tests/walks.rs`) | yes |
+| 377 | myko-node | A part the asker may not read is left out when it names entries | `a_source_gives_headers_of_what_the_asker_may_not_read_or_did_not_ask` (`tests/walks.rs`) | yes |
+| 378 | myko-node | What an entity contains is told only to who may read every entity | `a_start_that_was_not_granted_looks_like_one_that_is_not_there` (`tests/walks.rs`) | yes |
+| 379 | myko-node | A source tells what an entity contains only while it may read that itself | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
+| 380 | myko-node | A grant that ended gives no right to read | `a_grant_that_ended_ends_what_a_source_gives` (`tests/walks.rs`) | yes |
+| 381 | myko-node | A source passes on content only while it may read it itself | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
+| 382 | myko-node | A source whose right ended still gives what it wrote | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
+| 383 | myko-node | A node is given each statement that names it, whatever it asks for | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
+| 384 | myko-node | A part counts as walked only by the word of a node of the owner | `only_a_node_of_the_owner_is_believed` (`tests/walks.rs`) | yes |
+| 385 | myko-node | A source whose right to a part ended does not say that it knows the part from the founding on | `a_node_whose_right_ended_passes_on_only_what_it_wrote` (`tests/walks.rs`) | yes |
+| 386 | myko-node | A header of an entity that is followed is a gap until its content is held | `a_walk_that_stops_while_entities_move_in_is_not_complete` (`tests/walks.rs`) | yes |
+| 387 | myko-node | Every entity that an entry ever placed in what is wanted is followed | `an_entity_moved_here_is_shown_as_not_yet_complete` (`tests/walks.rs`) | yes |
+| 388 | myko-node | An asker without the foundings is given both in one reply | `a_change_that_waits_is_given_what_it_rests_on` (`tests/walks.rs`) | yes |
+| 389 | myko-node | The headers of a followed entity are asked for themselves | `an_entity_that_moves_in_brings_its_history_and_is_followed_out` (`tests/walks.rs`) | yes |
+| 390 | myko-node | What a receipt names and the node lacks is asked about | `a_receipt_that_comes_for_a_header_is_followed_up` (`tests/walks.rs`) | yes |
+| 391 | myko-node | The headers are gone over again when a reply names a new receipt or signer | `a_receipt_that_comes_for_a_header_is_followed_up` (`tests/walks.rs`) | yes |
+| 392 | myko-node | The content of a header the asker has is given when a part grows | `a_wider_scope_costs_what_it_adds` (`tests/walk_cost.rs`) | yes |
+| 393 | myko-node | What the asker has of one part is not given again for another | `a_wider_part_fetches_what_is_missing_and_no_more` (`tests/walks.rs`) | yes |
+| 394 | myko-node | Past a fork, an entry the asker has is not given again | `a_fork_inside_a_fork_is_copied_in_the_smallest_replies` (`tests/walks.rs`) | yes |
+| 395 | myko-node | Of a chain the asker lists no known entry of, a source gives its newest heads first | `two_nodes_whose_newest_entries_differ_find_where_they_part` (`tests/walks.rs`) | yes |
+| 396 | myko-node | A reply holds entries up to the room given, and one more at most | `an_ask_costs_a_source_one_reply_whatever_it_claims` (`tests/walk_cost.rs`) | yes |
+| 397 | myko-node | What a waiting change rests on is given whole or in the next reply | `a_source_does_no_more_for_an_ask_than_the_room_is_worth` (`tests/walks.rs`) | yes |
+| 398 | myko-node | A source says of a header only what it was told of it | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
+| 399 | myko-node | Naming an entry gives no content the asker may not read | `a_source_gives_headers_of_what_the_asker_may_not_read_or_did_not_ask` (`tests/walks.rs`) | yes |
+| 400 | myko-node | A change that waits for a statement is given that statement | `a_change_that_waits_is_given_what_it_rests_on` (`tests/walks.rs`) | yes |
+| 401 | myko-node | The runs of numbers in an ask are counted before its ids | `what_a_reply_says_is_taken_for_the_entry_it_is_of` (`tests/walks.rs`) | yes |
+| 402 | myko-node | Only a node of the owner is believed about what is outside | `only_a_node_of_the_owner_is_believed` (`tests/walks.rs`) | yes |
+| 403 | myko-node | Only an entry the asker named is noted as outside | `an_entry_that_was_not_named_is_not_noted_as_outside` (`tests/walks.rs`) | yes |
+| 404 | myko-node | An entry of another root is not taken from a walk | `a_source_can_make_a_node_store_only_what_it_asked_for` (`tests/walks.rs`) | yes |
+| 405 | myko-node | A walk ends when a source says there is more and gives nothing new | `a_walk_from_a_source_that_repeats_itself_ends` (`tests/walks.rs`) | yes |
+| 406 | myko-node | A reply that says nothing of what it was asked ends the walk | `a_walk_from_a_source_that_repeats_itself_ends` (`tests/walks.rs`) | yes |
+| 407 | myko-node | What is said by number is taken only with an entry that both hold or that a receipt names | `a_number_is_noted_only_with_the_entry_it_names` (`tests/walks.rs`) | yes |
+| 408 | myko-node | What is said by number is taken up to that entry and no further | `what_a_source_says_past_the_entry_it_names_is_not_taken` (`tests/walks.rs`) | yes |
+| 409 | myko-node | A source speaks by number only before a fork | `a_source_speaks_by_number_only_before_a_fork` (`tests/walks.rs`) | yes |
+| 410 | myko-node | No entry is outside of what an entity contains, whoever says so | `no_entry_is_outside_of_what_an_entity_contains` (`tests/walks.rs`) | yes |
+| 411 | myko-node | A part is walked only when the source says so in every window | `a_part_is_walked_only_when_every_window_says_so` (`tests/walks.rs`) | yes |
+| 412 | myko-node | A chain that was passed over leaves every part unsure | `a_walk_that_passed_over_a_chain_makes_no_part_sure` (`tests/walks.rs`) | yes |
+| 413 | myko-node | What a source placed in an entity is followed in the same walk, though the source is not believed | `what_moved_through_is_fetched_from_a_source_that_is_not_believed` (`tests/walks.rs`) | yes |
+| 414 | myko-node | A change that the source cannot place is fetched | `a_change_that_the_source_cannot_place_is_fetched` (`tests/walks.rs`) | yes |
+| 415 | myko-node | A source tells of a chain that holds a header it cannot explain | `a_partial_source_passes_on_its_doubt_and_what_it_was_told` (`tests/walks.rs`) | yes |
+| 416 | myko-node | A source passes on what it was told of a header | `a_partial_source_passes_on_its_doubt_and_what_it_was_told` (`tests/walks.rs`) | yes |
+| 417 | myko-node | Each entry that is named takes room in the reply, also one the source lacks | `a_source_does_no_more_for_an_ask_than_the_room_is_worth` (`tests/walks.rs`) | yes |
+| 418 | myko-node | A part inside what an entity contains is known when all it is about is followed | `what_an_entity_contains_makes_sure_only_what_is_followed` (`tests/walks.rs`) | yes |
+| 419 | myko-node | When the source knows none of the newest entries, older ones are listed | `two_nodes_whose_newest_entries_differ_find_where_they_part` (`tests/walks.rs`) | yes |
+| 420 | myko-node | Only a node of the owner sweeps | `a_partial_copy_that_sees_a_parent_removed_sweeps_nothing` (`tests/walks.rs`) | yes |
+| 421 | myko-node | A sweep removes an entity only when the node has no gap for it | `a_sweep_needs_both_the_container_and_the_child_whole` (`tests/walks.rs`) | yes |
+| 422 | myko-node | A sweep acts only under a container the node has no gap for | `a_sweep_needs_both_the_container_and_the_child_whole` (`tests/walks.rs`) | yes |
+| 423 | myko-node | A sweep goes on into what a swept entity contained | `a_sweep_reaches_every_depth_at_once` (`tests/walks.rs`) | yes |
+| 424 | myko-node | A part that no source was walked for has a gap | `a_part_is_complete_only_with_the_evidence` (`tests/walks.rs`) | yes |
+| 425 | myko-node | A header that nothing explains is a gap | `a_copy_is_exact_or_says_what_it_lacks` (`tests/walks.rs`) | yes |
+| 426 | myko-node | A header in a chain that a node of the owner gave is a gap though nothing names the chain | `a_chain_given_by_the_owner_counts_though_its_signer_is_not_named` (`tests/walks.rs`) | yes |
+| 427 | myko-node | An entry that a receipt names and the node lacks is a gap | `a_copy_is_exact_or_says_what_it_lacks` (`tests/walks.rs`) | yes |
+| 428 | myko-node | An entry the node cannot judge is a gap | `an_entry_that_is_not_judged_leaves_its_subject_unsure` (`tests/walks.rs`) | yes |
+| 429 | myko-node | Members whose history is on its way are a gap | `a_walk_that_stops_while_entities_move_in_is_not_complete` (`tests/walks.rs`) | yes |
+| 430 | myko-node | An entity that this node sees move in is a gap until its history is held | `an_entity_moved_here_is_shown_as_not_yet_complete` (`tests/walks.rs`) | yes |
+| 431 | myko-node | A gap in the open evidence is a gap in every part | `a_part_is_complete_only_with_the_evidence` (`tests/walks.rs`) | yes |
+| 432 | myko-node | Past a fork a number explains no header | `a_header_on_another_branch_is_not_explained_by_its_number` (`tests/walks.rs`) | yes |
+| 433 | myko-node | A removal that waits for a statement this node was not shown is no gap | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
+| 434 | myko-node | A reply made before a move was known makes nothing sure of what moved in | `a_reply_made_before_a_move_was_known_makes_nothing_sure` (`tests/walks.rs`) | yes |
+| 435 | myko-node | A level waits for every holder, not only the owner's nodes | `a_level_waits_for_every_holder_and_not_only_the_owners_nodes` (`tests/walks.rs`) | yes |
+| 436 | myko-node | Whether a level is ready is unsure on a partial copy | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
+| 437 | myko-node | The chains a node of the owner gave are known after a restart | `a_chain_given_by_the_owner_counts_though_its_signer_is_not_named` (`tests/walks.rs`) | yes |
+| 438 | myko-node | What was said of headers is known after a restart | `each_commit_of_a_walk_can_fail_and_the_next_walk_ends_the_same` (`tests/walk_failures.rs`) | yes |
+| 439 | myko-node | What a source gave of a forked chain is listed in the next ask | `a_fork_inside_a_fork_is_copied_in_the_smallest_replies` (`tests/walks.rs`) | yes |
+| 440 | myko-node | Nothing is kept of a root the node was not told to copy | `a_root_that_nobody_asked_for_costs_a_node_nothing` (`tests/walks.rs`) | yes |
+| 441 | myko-node | The founding of a principal that something kept names is taken | `a_level_waits_for_every_holder_and_not_only_the_owners_nodes` (`tests/walks.rs`) | yes |
+| 442 | myko-node | A grant that stands lets the founding of its principal in | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
+| 443 | myko-node | A holder that cannot be named is a gap in the holders and in a level | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
+| 444 | myko-node | A grant whose nodes cannot be named is named to the source | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
+| 445 | myko-node | A source gives the founding of the principal a grant is for | `a_holder_that_a_node_cannot_name_leaves_a_level_unsure` (`tests/walks.rs`) | yes |
+| 446 | myko-node | An offer is kept only when this node copies the lender's root or a node of the owner gave it | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
+| 447 | myko-node | The owner's other nodes take an offer from the one that took it | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
+| 448 | myko-node | An entry that waits brings a principal's founding in only when it is a founding or an offer that was taken | `a_change_that_waits_brings_no_founding_in` (`tests/walks.rs`) | yes |
+| 449 | myko-node | A lender gives its own offer before anything names it | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
+| 450 | myko-node | An offer goes whole to every node of the borrower | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
+| 451 | myko-node | An offer that waits is named to the source | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
+| 452 | myko-node | A source gives the lender's founding with an offer | `an_offer_is_taken_only_from_a_lender_that_was_asked_for` (`tests/walks.rs`) | yes |
+| 453 | myko-node | A source gives a statement before the founding of whom it names | `every_node_holds_and_answers_what_its_scope_covers` (`tests/walk_histories.rs`) | yes |
+| 454 | myko-node | An entry that shows an entity in a start is named to a source when no number explains it | `an_entity_shown_by_an_entry_past_a_fork_is_settled_by_a_walk` (`tests/walks.rs`) | yes |
+| 455 | myko-node | A note is stored before the node acts on it | `each_commit_of_a_walk_can_fail_and_the_next_walk_ends_the_same` (`tests/walk_failures.rs`) | yes |
+| 456 | myko-node | A walk goes on when another source brought its page first | `a_walk_goes_on_when_another_source_brought_its_page_first` (`tests/walks.rs`) | yes |
+| 457 | myko-node | A source that hands on strangers' chains without end is left | `a_source_that_hands_on_strangers_without_end_is_left` (`tests/walks.rs`) | yes |
+| 458 | myko-node | A grant to a principal the source does not know leaves no part unsure | `a_grant_to_a_principal_nobody_knows_yet_leaves_no_part_unsure` (`tests/walks.rs`) | yes |
+| 459 | myko-node | A source does not say that such a grant is not the asker's | `a_source_leaves_open_what_it_cannot_say` (`tests/walks.rs`) | yes |
+| 460 | myko-node | A build that reads no container is never sure of what one contains | `a_build_that_reads_no_container_is_never_sure_of_what_one_contains` (`tests/walks.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
@@ -953,13 +1031,15 @@ Rows 331 to 335 came when Statements and Levels were joined. Six breaks were mad
 
 Rows 336 to 353, and the reworded rows among 61 to 330, came when structure and permission were separated. 71 rules were then broken alone against that code, with the random histories switched off. 70 made a rule test fail (measured). The one left is the check that a node writes nothing more in its own forked chain. It is a second guard, since the entry would be held and a node keeps no own write that is held (measured, no test and none of 400 histories tells them apart).
 
+Rows 354 to 373 came from a second review, from the lead's answer to it and from a journal that failed. 38 breaks were made one at a time, and each made its named test fail (measured). `tests/journal_failure.rs` fails each step in three ways: the commit is lost, the commit is stored and still returns an error, or the read of a record to move fails.
+
 After that change histories 0 to 119,999 ended with no disagreement (measured). 82,337 held a fork, and they made 20,670,144 deliveries, 827,315 restarts and 551,139 restarts on a stale disk. A fourth node is never given the content of some entries, and a fifth joins last and is given each entry once. No answer of the fourth contradicted a full holder.
 
 `tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
-Rows 354 to 434 came with Walks. 83 rules were broken alone in a scratch copy, and 81 made a test fail (measured). 74 failed the fixed test their row names. Seven failed only the random histories of `tests/walk_histories.rs`, in 1 to 262 of 2,000. The two left are not rows. One floors the number a source gives at a fork, and the asker floors it again (inferred, no test and none of 2,000 histories tells them apart). The other takes more steps in memory for the same reply.
+Rows 374 to 460 came with Walks, and were written again when it stopped taking any source to be current. 71 rules were broken alone in a scratch copy, and 70 made a test fail (measured). 66 failed a fixed test. Four failed only the random histories of `tests/walk_histories.rs`, in 19 of 2,000 or in 1, 36 and 73 of 600. The one left replaces what is known of a header by the same fact again, which changes nothing (inferred, no test and none of 600 histories tells them apart). `tests/walk_failures.rs` fails each commit of a walk, of a change of parts and of an end of copying, both when the commit is lost and when it is stored and still returns an error.
 
-`tests/walk_histories.rs` compares a node with a plain statement of what its parts should hold and answer. Its histories hold grants, moves, removals, forks, levels, parts that change, partial sources, cut walks and restarts. Histories 800,000 to 899,999 ended with no failure in 5,805,194 walks (measured). 219,327 walks were cut, 106,353 restarts and 133,161 changes of parts were made, and 30,122 forks. 494,108 answers were complete and 871,950 said what they lacked. History 819,939 had failed before, and row 434 holds what it showed.
+`tests/walk_histories.rs` compares a node with a plain statement of what its parts should hold and answer. Its histories hold grants, also to principals that no source knows, removals, lendings, level decisions, moves, forks, parts that change, ends of copying and restarts. The sources are partial, behind, or handed what they hold without ever walking, and some lie. Replies have room for one entry or for thousands. Several walks run at once, and their replies cross. Commits fail. Histories 100,000 to 179,999 ended with no failure in 5,146,271 walks (measured). 155,484 walks were cut, 254,104 replies crossed others, 56,231 walks were from a liar and 58,728 commits failed. 616,076 answers were complete and 765,898 said what they lacked. An earlier generator had each reply arrive before the next ask of any walk, so it missed the fault that row 434 holds.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 

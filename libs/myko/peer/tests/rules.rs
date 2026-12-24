@@ -144,6 +144,8 @@ fn a_peer_with_no_right_learns_of_no_root() -> Outcome {
     let nowhere = Ask::Entries {
         root: Root::parse(&name)?,
         bare: true,
+        after: None,
+        until: None,
         tips: Vec::new(),
         parts: Vec::new(),
     };
@@ -210,7 +212,7 @@ fn nothing_leaves_when_the_flush_failed() -> Outcome {
                     released
                         .out
                         .iter()
-                        .all(|out| matches!(out, Out::Close(_, Closing::Stopped)))
+                        .all(|out| matches!(out, Out::Close(_, Closing::Refused)))
                 );
                 assert_eq!(released.out.len(), 2);
                 assert!(matches!(released.events.last(), Some(Event::Stopped(_))));
@@ -231,7 +233,7 @@ fn nothing_leaves_when_the_flush_failed() -> Outcome {
         assert_eq!(released.out, [Out::Close(LINK, Closing::Refused)]);
         assert_eq!(closed(&released), [Closing::Stopped]);
         net.start(0)?;
-        assert_eq!(net.node(0)?.gaps(&project, &Part::All), []);
+        assert_eq!(net.node(0)?.gaps(&project, &Part::All)?, []);
     }
     Ok(())
 }
@@ -455,7 +457,7 @@ fn what_a_handler_writes_is_stored_and_told() -> Outcome {
     net.release(0)?;
     net.settle()?;
     assert_eq!(net.stored(0)?, net.stored(1)?);
-    let shown = net.node(0)?.list(project, &Part::All).value;
+    let shown = net.node(0)?.list(project, &Part::All)?.value;
     assert!(
         shown
             .iter()
@@ -714,7 +716,7 @@ fn a_node_that_is_given_a_grant_later_is_told_then() -> Outcome {
     net.settle()?;
     assert_eq!(
         net.node(guest)?
-            .list(project, &Part::Of(myko_entry::Scope::Root))
+            .list(project, &Part::Of(myko_entry::Scope::Root))?
             .value,
         []
     );
@@ -734,7 +736,7 @@ fn a_node_that_is_given_a_grant_later_is_told_then() -> Outcome {
     net.settle()?;
     assert_eq!(
         net.node(guest)?
-            .list(project, &Part::Of(myko_entry::Scope::Root))
+            .list(project, &Part::Of(myko_entry::Scope::Root))?
             .value
             .len(),
         1

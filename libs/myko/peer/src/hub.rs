@@ -236,8 +236,6 @@ pub struct Hub<J: Journal, S: Signer> {
     fronts: BTreeMap<Root, Front>,
     /// Whether this node lacks nothing of a part. Made again likewise.
     sures: BTreeMap<Root, BTreeMap<Part, bool>>,
-    /// Counts the times each root got an entry.
-    changes: BTreeMap<Root, u64>,
     /// Counts the times what this node wants may have changed.
     wants: u64,
     /// The last pair of which the rights were looked up at a tick.
@@ -294,7 +292,6 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             noted: BTreeSet::new(),
             fronts: BTreeMap::new(),
             sures: BTreeMap::new(),
-            changes: BTreeMap::new(),
             wants: 0,
             looked: None,
             saw: BTreeSet::new(),
@@ -354,12 +351,28 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// It is not withdrawn while it is named for a root that this node is
     /// still to learn the owner of. No statement of that root can speak for
     /// it before then.
-    #[must_use]
-    pub fn is_withdrawn(&self, peer: &PublicKey) -> bool {
-        self.is_out(peer)
-            && !self.node.roots().iter().any(|root| {
-                self.is_named_for(root, peer) && self.is_wanted(root) && !self.is_owner_known(root)
-            })
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node stopped. It knows of nobody then.
+    pub fn is_withdrawn(&self, peer: &PublicKey) -> Result<bool, Stopped> {
+        self.running()?;
+        self.is_shut_out(peer).map_err(Stopped)
+    }
+
+    fn is_shut_out(&self, peer: &PublicKey) -> Result<bool, JournalError> {
+        if !self.is_out(peer)? {
+            return Ok(false);
+        }
+        for root in self.node.roots() {
+            if self.is_named_for(&root, peer)
+                && self.is_wanted(&root)?
+                && !self.is_owner_known(&root)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Takes the name back and closes the connection.
@@ -394,10 +407,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.running()?;
         self.store()?;
         let given = self.work(work);
-        if let Some(error) = self.journal.failed() {
-            self.stop(error.clone());
-            return Err(Stopped(error));
-        }
+        self.look_for_failure();
+        self.running()?;
         Ok(given)
     }
 
@@ -519,6 +530,22 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.stopped = Some(error);
     }
 
+    /// Stops when the journal failed. The node holds nothing then, and must
+    /// not look to a peer like one that has nothing for it.
+    fn look_for_failure(&mut self) {
+        let failed = self.journal.failed();
+        if let Some(error) = failed.or_else(|| self.node.failure().cloned()) {
+            self.stop(error);
+        }
+    }
+
+    /// What the node answered, or `None` after stopping everything.
+    fn or_stop<T>(&mut self, answer: Result<T, JournalError>) -> Option<T> {
+        answer
+            .map_err(|error| self.stop(self.journal.failed().unwrap_or(error)))
+            .ok()
+    }
+
     /// Closes every connection, for a program that is about to end.
     pub fn leave(&mut self) {
         let links: Vec<_> = self.links.keys().copied().collect();
@@ -549,11 +576,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
         }
         // NOTE(ts): asking reads the node and may read the journal.
-        if self.stopped.is_none()
-            && let Some(error) = self.journal.failed()
-        {
-            self.stop(error);
-        }
+        self.look_for_failure();
         Released {
             out: std::mem::take(&mut self.out),
             events: std::mem::take(&mut self.events),
@@ -606,7 +629,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
         }
         self.journal.hold();
-        self.node.expire().ok();
+        let expired = self.node.expire();
+        self.or_stop(expired);
         self.look_again();
         self.meters.tidy(now);
         if self.options.refresh_ms > 0 {
@@ -744,13 +768,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     }
 
     /// Ends a connection from this side. Whoever proved no key is told no
-    /// cause, and neither is a peer that is not to be sent anything.
+    /// cause, and neither is a peer that is not to be sent anything. That the
+    /// journal failed is told to nobody.
     fn close(&mut self, id: LinkId, why: Closing) {
         let is_open = matches!(
             self.links.get(&id).map(|link| &link.stage),
             Some(Stage::Open(_))
         );
-        let told = if is_open && why != Closing::Withdrawn {
+        let told = if is_open && !matches!(why, Closing::Withdrawn | Closing::Stopped) {
             why
         } else {
             Closing::Refused
@@ -908,9 +933,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let given = match kind {
             kind::WALK => {
-                let given = self.node.serve(peer, body, space).map(Some);
+                let served = self.node.serve(peer, body, space);
+                let Some(given) = self.or_stop(served) else {
+                    return;
+                };
                 self.answered_walk(id, body);
-                given
+                Ok(Some(given))
             }
             kind::NEWS => {
                 self.hear(id, body);
@@ -975,10 +1003,10 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if self.stopped.is_some() {
             self.close(id, Closing::Stopped);
         } else if let Some(peer) = dialed {
-            if self.is_withdrawn(&peer) {
-                self.close(id, Closing::Withdrawn);
-            } else {
-                self.greet(id, end, Some(&peer));
+            match self.or_stop(self.is_shut_out(&peer)) {
+                Some(true) => self.close(id, Closing::Withdrawn),
+                Some(false) => self.greet(id, end, Some(&peer)),
+                None => {}
             }
         } else {
             self.seat(id, origin);

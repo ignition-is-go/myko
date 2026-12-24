@@ -13,8 +13,8 @@ use myko::{
     entities::server::{Server, ServerId},
     item::AnyItem,
     server::{
-        HandlerRegistry, MykoServerContext, MykoServerRuntime, PartitionKey, PartitionSchema,
-        RelationshipManager, persister::PersisterRouter,
+        HandlerRegistry, MykoServerContext, MykoServerRuntime, NotLoaded, PartitionKey,
+        PartitionSchema, RelationshipManager, persister::PersisterRouter,
     },
     store::StoreRegistry,
 };
@@ -64,6 +64,48 @@ fn root_context(host: Uuid) -> MykoServerContext {
         },
     )
     .with_partitions(PartitionSchema::new().lifecycle::<SoSession>())
+}
+
+/// A server's row can be there and not be loaded. Its rows are not claimed.
+#[test]
+fn a_row_of_an_owner_that_was_not_loaded_is_not_claimed() {
+    let host = Uuid::new_v4();
+    let root = root_context(host);
+    let mut load = root.load_log();
+    load.leave("Server", "held", &NotLoaded::Held);
+    load.finish().expect("load");
+    root.set(&Server {
+        id: ServerId::from(Arc::<str>::from(host.to_string())),
+        version: "1".into(),
+        address: "127.0.0.1".into(),
+        port: 0,
+        started_at: "2026-11-25T00:00:00Z".into(),
+    })
+    .expect("live server");
+    root.set(&SoSession {
+        id: "s1".into(),
+        label: "s1".into(),
+    })
+    .expect("session");
+    let s1 = root
+        .partition(&PartitionKey::new("s1"))
+        .expect("partition s1");
+    s1.set(&SoActive {
+        id: "row".into(),
+        session: "s1".into(),
+        server_id: "held".into(),
+    })
+    .expect("row");
+    root.settle();
+    ServerOwnershipManager::claim_orphaned(&root).expect("claim");
+    root.settle();
+    let rows = root.partitioned_snapshot("SoActive");
+    let owners: Vec<_> = rows
+        .iter()
+        .flat_map(|(_, items)| items.iter())
+        .map(|item| AnyItem::server_owner(item.as_ref()).map(str::to_owned))
+        .collect();
+    assert_eq!(owners, vec![Some("held".to_owned())]);
 }
 
 #[test]
