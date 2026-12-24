@@ -85,7 +85,7 @@ class Rounds:
         # Nodes that sit on exactly the same lists are interchangeable. A safety run sorts them.
         sig = {}
         for i in range(self.N):
-            if i != self.bad and not (m == "forgot-vote" and i == 0):
+            if i != self.bad and not (m in ("forgot-vote", "forgot-promise") and i == 0):
                 sig.setdefault((i in self.base,) + tuple(i in c for L in sorted(self.cands) for c in self.cands[L]),
                                []).append(i)
         self.classes = [g for g in sig.values() if len(g) > 1] if sym else []
@@ -144,12 +144,15 @@ class Rounds:
         if not ws:
             return None
         if self.m == "adopt-lowest":
-            return min(ws, key=self.key)
-        return max(ws, key=self.key)
+            return min(ws, key=lambda w: (self.key(w), w[3]))
+        return max(ws, key=lambda w: (self.key(w), w[3]))
 
     def top(self, ws):
+        """The highest vote. Two values in one round only exist when a rule is broken or a voter is
+        dishonest. The tie is then settled by the value's name, so that the result does not depend on
+        which node is listed first."""
         ws = [w for w in ws if w is not None]
-        return max(ws, key=self.key) if ws else None
+        return max(ws, key=lambda w: (self.key(w), w[3])) if ws else None
 
     def latest(self, vs):
         """A voter's latest vote on R: its own signed votes and the votes it took over."""
@@ -285,7 +288,9 @@ class Rounds:
             bit = 1 << i
             mine = self.content(path, L)
             frozen = any(w[0] == L for w in lvotes)
-            # A node learns a finished change of the list and takes over the carried votes.
+            # A node learns a finished change of the list. If it votes on the new list it takes over the
+            # carried votes. A node that does not vote there keeps none, so a voter that joins later depends
+            # on the newest change alone.
             if L + 1 in self.cands and i in self.later[L]:
                 tally = {}
                 for q in mine:
@@ -296,16 +301,20 @@ class Rounds:
                     groups = ([frozenset((q,)) for q in snaps] if m == "act-on-minority-change"
                               else [Q for Q in self.quorums(mine) if Q <= snaps.keys()])
                     for Q in groups:
-                        cm = None if m == "no-carry" else self.best(snaps[q] for q in Q)
+                        cm = self.best(snaps[q] for q in Q)
+                        if m == "no-carry" or i not in self.cands[L + 1][c]:
+                            cm = None
                         out.append((f"{nm[i]} holds the change to list {L + 1} = {self.name(self.cands[L + 1][c])} "
                                     f"signed {self.name(Q)} in round {n}, takes over {cm}", bit | self.mask(Q),
                                     put(i, (path + (c,), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes, fin))))
                 for j in range(N):
                     pj = voters[j][PATH]
-                    if j != i and len(pj) >= L and pj[:L - 1] == path:
+                    if j != i and len(pj) >= L and pj[:L - 1] == path and (
+                            i not in self.cands[L + 1][pj[L - 1]] or j in self.cands[L + 1][pj[L - 1]]):
                         out.append((f"{nm[i]} gets the change to list {L + 1} from {nm[j]}", bit | 1 << j,
                                     put(i, (path + (pj[L - 1],), max(mb, (L + 1, 0)), votes,
-                                            cms + (voters[j][CMS][L - 1],), 0, lvotes, fin))))
+                                            cms + (voters[j][CMS][L - 1] if i in self.cands[L + 1][pj[L - 1]]
+                                                   else None,), 0, lvotes, fin))))
             # A node learns a finished version of R.
             for v in range(fin + 1, V + 1 if self.fin else 0):
                 needs = set()
@@ -318,6 +327,9 @@ class Rounds:
                     out.extend((f"{nm[i]} holds finished version {v}", need, t) for need in needs)
             if i not in mine:
                 continue
+            if m == "forgot-promise" and i == 0 and not frozen and mb > (L, 0):
+                out.append((f"{nm[i]} restarts and has lost its promise", bit,
+                            put(i, (path, (L, 0), votes, cms, lmb, lvotes, fin))))
             if i == self.bad:
                 # It signs in any round of any list it is on, whatever it promised or signed before.
                 virgin = not pr and not any(vs[VOTES] for vs in voters)
@@ -461,7 +473,12 @@ class Rounds:
                             if have and m != "round-two-values" and not (owned and "double" in self.bad_can):
                                 continue
                             at = [r for r in reps if r[0] == vq]
-                            choices = (self.top(at)[3],) if at and m != "round-free" else free
+                            if at and m != "round-free":
+                                # Two votes in one round with two values: the proposer may take either.
+                                high = max(self.key(r) for r in at)
+                                choices = sorted({r[3] for r in at if self.key(r) == high})
+                            else:
+                                choices = free
                             for x in choices:
                                 if x not in have:
                                     note = (L, n, lie) if self.bad in Q and self.signed_promises else None
@@ -927,7 +944,7 @@ def main():
 # ---- scenarios -----------------------------------------------------------------------------------
 # K is the number of rounds of R under each list, KL the number of rounds of each change of the list.
 # In a live run the highest of each is the reserved round.
-ROUND_MUT = ("vote-below-promise", "round-free", "round-two-values", "forgot-vote")
+ROUND_MUT = ("vote-below-promise", "round-free", "round-two-values", "forgot-vote", "forgot-promise")
 ABCD = dict(nodes="ABCD", base="ABC", cands={2: ("BCD",)})
 RIVAL = dict(nodes="ABCD", base="ABC", cands={2: ("BCD", "ABD")})
 
@@ -961,6 +978,9 @@ scenario("ABC to BCD to E", "chain", ("carry-own-only", "no-carry", "no-freeze")
          nodes="ABCDE", base="ABC", cands={2: ("BCD",), 3: ("E",)}, V=1, K=1, KL=1)
 scenario("ABC to BCD to CDE", "chain", (), nodes="ABCDE", base="ABC", cands={2: ("BCD",), 3: ("CDE",)},
          V=1, K=1, KL=1)
+
+scenario("ABC to BC to BCD, one voter at a time", "chain", ("no-carry",), nodes="ABCD", base="ABC",
+         cands={2: ("BC",), 3: ("BCD",)}, V=1, K=1, KL=1)
 
 scenario("live: 3 voters, 1 version", "live", ("one-vote-per-version",),
          kind="live", nodes="ABC", base="ABC", V=1, K=3, fin=True)
