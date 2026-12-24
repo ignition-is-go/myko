@@ -431,7 +431,7 @@ Counted at 100 and at 1,000 entries held besides, with the same counts at both (
 | An entity with two entries moves in | 2 | 2 | 2 | 0 |
 | It moves out again, from a copy that saw it in | 3 | 2 | 2 | 0 |
 
-One asker that lacked 1,000,000 entries of one chain, over 1,000 notes, in replies of 1 MiB (measured once, both nodes in one process on journals in memory, `MYKO_BEHIND=1000000` with `tests/walk_behind.rs`). The source took 5.1 GiB to hold them.
+One asker that lacked 1,000,000 entries of one chain, over 1,000 notes, in replies of 1 MiB (measured twice with the same replies and bytes, and with the shorter times shown, since other work slowed the second run, both nodes in one process on journals in memory, `MYKO_BEHIND=1000000` with `tests/walk_behind.rs`). The source took 5.1 GiB to hold them.
 
 | What it wants | Replies | Bytes asked | Bytes given | Time | Of that at the source | Memory of the asker at the end |
 | --- | --- | --- | --- | --- | --- | --- |
