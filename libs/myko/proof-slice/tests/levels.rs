@@ -1312,9 +1312,9 @@ fn a_node_that_said_two_things_reads_the_least() -> Outcome {
 }
 
 /// A build that hands out bytes says nothing of what its caller reads until
-/// it states it. It drafts and signs no level above that.
+/// it states it. A node asks for no level above what its build reads.
 #[test]
-fn a_voter_signs_only_a_level_its_build_reads() -> Outcome {
+fn a_node_asks_only_for_a_level_its_build_reads() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let project = w.project;
     let to_two = raises(&[(&notes(), 2)]);
@@ -1349,7 +1349,7 @@ fn a_voter_signs_only_a_level_its_build_reads() -> Outcome {
             node.willing(&project, &(&draft).into()).err(),
             Some(refused)
         );
-        // It still votes on what is not a level.
+        // It still asks for what is not a level.
         let other = set(&note(), &entity("n"), "title", Some(b"x"), &[])?;
         assert!(node.willing(&project, &(&other).into()).is_ok());
     }
@@ -1368,7 +1368,7 @@ fn a_voter_signs_only_a_level_its_build_reads() -> Outcome {
             assert!(w.mesh.node(b)?.willing(&project, &(&draft).into()).is_ok());
         }
     }
-    // With two of three refusing, nothing is decided, and the reason is told.
+    // Two of three do not read it, so nothing is decided and the reason is told.
     for who in [b, c] {
         w.mesh.install(who, Build::storing().reading(&notes(), 1))?;
     }

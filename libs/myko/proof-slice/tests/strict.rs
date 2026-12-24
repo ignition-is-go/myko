@@ -12,8 +12,8 @@ use std::{cell::Cell, collections::VecDeque, rc::Rc};
 use myko_entry::{
     ChainId, Content, Decision, Declined, Delivery, Entry, EntryId, Finished, FoundPrincipal,
     Keypair, Link, ListVersion, Member, Message, Millis, Motion, NodeId, NodeList, Place,
-    PublicKey, Receipt, RecordId, RecordVersion, Root, Round, Sequence, Signature, Signer, Starts,
-    Term, WallTime,
+    PublicKey, Receipt, RecordId, RecordVersion, Roles, Root, Round, Sequence, Signature, Signer,
+    Signs, Starts, Term, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record};
 use myko_node::{
@@ -289,6 +289,120 @@ fn a_decision_outlives_the_chain_that_carries_it() -> Outcome {
     for who in [a, c] {
         w.mesh.deliver(who, &two)?;
         assert_eq!(shown(&w, who)?, value("a again"));
+    }
+    Ok(())
+}
+
+/// A vote comes to its proposer after others finished that version and the
+/// one after it. The version is decided, and there is nothing to write.
+#[test]
+fn a_vote_that_comes_too_late_is_no_error() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (project, job) = (w.project, record(w.project)?);
+    let (a_id, b_id) = (w.mesh.node(a)?.id(), w.mesh.node(b)?.id());
+    let to_b = |step: Step| {
+        let mut sent = step.send.into_iter().filter(|(to, _)| *to == b_id);
+        sent.next().map(|(_, message)| message).ok_or("nothing")
+    };
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, Motion::from(&holds("a")?), RecordVersion(1))?;
+    let promise = w.mesh.node_mut(b)?.answer(a_id, to_b(step)?)?;
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .answer(b_id, promise.send[0].1.clone())?;
+    let late = w.mesh.node_mut(b)?.answer(a_id, to_b(step)?)?;
+
+    let step = w.mesh.node_mut(c)?.finish(job)?;
+    let Some(Learned::Decided {
+        finished: first,
+        entry: Some(one),
+    }) = carried(&mut w, c, &[b, c], step)?
+    else {
+        return Err("c finishes version 1".into());
+    };
+    let two = decided(&mut w, c, &[b, c], "c", 2)?;
+    // One more copy would be higher in its chain than the first, so that no
+    // node would take it.
+    for _ in 0..4 {
+        w.mesh.write(a, project, "other", "title", b"own")?;
+    }
+    for entry in [&one, &two] {
+        assert_eq!(w.mesh.deliver(a, entry)?, Verdict::Accepted);
+    }
+    let step = w.mesh.node_mut(a)?.answer(b_id, late.send[0].1.clone())?;
+    let Some(Learned::Decided {
+        finished,
+        entry: None,
+    }) = step.outcome
+    else {
+        return Err(format!("it is decided and carried: {:?}", step.outcome).into());
+    };
+    assert_eq!(finished.motion, first.motion);
+    assert_eq!(finished.version(), RecordVersion(1));
+    assert!(step.send.is_empty());
+    // It goes on from version 2.
+    assert_eq!(shown(&w, a)?, value("c"));
+    // Its round is below theirs, so the first try only brings it up.
+    let mut last = Err("not tried".into());
+    for _ in 0..3 {
+        last = decided(&mut w, a, &[a, b, c], "a again", 3);
+        if last.is_ok() {
+            break;
+        }
+    }
+    last?;
+    assert_eq!(shown(&w, a)?, value("a again"));
+    Ok(())
+}
+
+/// The only voter's own chain is forked, so it cannot write. It decides all
+/// the same, keeps the finished version on disk, and another node carries it.
+#[test]
+fn a_sole_voter_whose_chain_is_forked_decides() -> Outcome {
+    let helper = Roles {
+        signs: Signs::Receipts,
+        hosts_proof_page: false,
+    };
+    let (mut w, [a, b]) = World::with([("a", EVERY_ROLE), ("b", helper)])?;
+    let project = w.project;
+    let first = w.mesh.write(a, project, "other", "title", b"1")?;
+    w.mesh.write(a, project, "other", "title", b"2")?;
+    let change = w
+        .mesh
+        .change(a, w.owner, relaxed("other", "title", b"3")?)?;
+    let twin = w.mesh.forge_at(
+        a,
+        Place::Next(Link::after(&head_of(&first)?).ok_or("the chain is full")?),
+        &Content::Change(Box::new(change)),
+    )?;
+    w.mesh.deliver(a, &twin)?;
+    w.mesh.deliver(b, &first)?;
+    for (version, who) in [(1, "one"), (2, "two")] {
+        let step = w.mesh.node_mut(a)?.decide(
+            project,
+            Motion::from(&holds(who)?),
+            RecordVersion(version),
+        )?;
+        let Some(Learned::Decided {
+            finished,
+            entry: None,
+        }) = step.outcome
+        else {
+            return Err(format!("it is decided: {:?}", step.outcome).into());
+        };
+        assert!(step.send.is_empty());
+        w.mesh.restart(a)?;
+        assert_eq!(
+            w.mesh.node(a)?.newest(&record(project)?).as_ref(),
+            Some(&*finished)
+        );
+        let entry = w.mesh.node_mut(b)?.carry(project, &finished)?;
+        assert_eq!(shown(&w, b)?, value(who));
+        w.mesh.deliver(a, &entry)?;
+        assert_eq!(shown(&w, a)?, value(who));
     }
     Ok(())
 }

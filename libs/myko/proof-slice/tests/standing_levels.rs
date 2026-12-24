@@ -191,9 +191,11 @@ fn decision(
         .iter()
         .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
         .collect::<Outcome<Vec<_>>>()?;
-    let Authority::Level { ready, .. } = w.mesh.decide(owner, root, &draft, record, signers)?
-    else {
-        return Err("a level says who reads it".into());
+    let ready = if signers.is_empty() {
+        Vec::new()
+    } else {
+        let whole = w.mesh.decide(owner, root, &draft, record, signers)?;
+        whole.ready().to_vec()
     };
     draft.authority = Authority::Level {
         decision: Decision::new(record, list, round, votes),
