@@ -17,6 +17,7 @@ use crate::{
     id::{NodeId, PrincipalId, Root},
     key::{Signature, Signer},
     level::Majors,
+    mark::Mark,
     strict::{MajorityRefused, NodeList, RecordVersion},
 };
 
@@ -52,6 +53,7 @@ impl Following {
 pub struct SignedReads {
     pub voter: NodeId,
     pub reads: Majors,
+    pub mark: Mark,
     pub signature: Signature,
 }
 
@@ -90,7 +92,7 @@ impl Majors {
 
 impl SignedReads {
     fn text(following: &Following) -> Writer {
-        let mut writer = Writer::new("myko/signed-reads/2");
+        let mut writer = Writer::new("myko/signed-reads/3");
         writer
             .text(&following.owner.to_string())
             .text(&following.root.to_string())
@@ -98,21 +100,29 @@ impl SignedReads {
         writer
     }
 
-    fn write_signed(writer: &mut Writer, voter: NodeId, reads: &Majors) {
+    fn write_signed(writer: &mut Writer, voter: NodeId, reads: &Majors, mark: &Mark) {
         writer.text(&voter.to_string());
         reads.write(writer);
+        mark.write(writer);
     }
 
     /// States for the change `following` names that the build of `voter`
     /// reads these.
     #[must_use]
-    pub fn sign(following: &Following, voter: NodeId, reads: Majors, signer: &impl Signer) -> Self {
+    pub fn sign(
+        following: &Following,
+        voter: NodeId,
+        reads: Majors,
+        mark: Mark,
+        signer: &impl Signer,
+    ) -> Self {
         let mut text = Self::text(following);
-        Self::write_signed(&mut text, voter, &reads);
+        Self::write_signed(&mut text, voter, &reads, &mark);
         let signature = signer.sign(text.written());
         Self {
             voter,
             reads,
+            mark,
             signature,
         }
     }
@@ -123,13 +133,13 @@ impl SignedReads {
     pub fn is_signed(&self, following: &Following, nodes: &NodeList) -> bool {
         nodes.voter(&self.voter).is_some_and(|member| {
             let mut text = Self::text(following);
-            Self::write_signed(&mut text, self.voter, &self.reads);
+            Self::write_signed(&mut text, self.voter, &self.reads, &self.mark);
             member.key.verify(text.written(), &self.signature).is_ok()
         })
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
-        Self::write_signed(writer, self.voter, &self.reads);
+        Self::write_signed(writer, self.voter, &self.reads, &self.mark);
         writer.text(&self.signature.to_string());
     }
 
@@ -137,6 +147,7 @@ impl SignedReads {
         Ok(Self {
             voter: NodeId::parse(reader.text("a voter")?)?,
             reads: Majors::read_list(reader)?,
+            mark: Mark::read(reader)?,
             signature: Signature::parse(reader.text("what a voter reads")?)?,
         })
     }
@@ -183,7 +194,7 @@ pub fn verify_ready(
         |stated| stated.voter,
         |stated, key| {
             text.truncate(start);
-            SignedReads::write_signed(&mut text, stated.voter, &stated.reads);
+            SignedReads::write_signed(&mut text, stated.voter, &stated.reads, &stated.mark);
             key.verify(text.written(), &stated.signature).is_ok()
         },
     )

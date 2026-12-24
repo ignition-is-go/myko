@@ -48,7 +48,7 @@ mod redb_disk;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use myko_entry::{Content, Control};
+use myko_entry::{Content, Control, Mark, Signature};
 use myko_entry::{
     Decision, Declined, Delivery, Entry, Finished, Following, LatestVote, ListVersion, Majors,
     Message, Motion, NodeId, PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion,
@@ -57,7 +57,7 @@ use myko_entry::{
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
 use myko_proof_slice::{
-    Disk, EVERY_ROLE, Mesh, Outcome, Who, note,
+    Disk, EVERY_ROLE, Mesh, Outcome, UNSEEN, Who, note,
     plain_rounds::{self as paper, Cast, Proposed, Says, Voter, choice},
     relaxed,
 };
@@ -238,6 +238,8 @@ struct History<J> {
     disks_fail: bool,
     /// The major each voter's build reads.
     reads: Vec<u32>,
+    /// What each honest voter signed with each of its marks.
+    marks: BTreeMap<(usize, Mark), Signature>,
     /// What each honest voter said it reads, for each version of the level.
     stated: BTreeMap<(usize, u64), BTreeSet<u32>>,
     /// The liar's promises: the record, the round, and the vote it showed.
@@ -298,6 +300,7 @@ impl<J: Disk> History<J> {
         let mut history = Self {
             reads: vec![0; size],
             stated: BTreeMap::new(),
+            marks: BTreeMap::new(),
             hidden: Vec::new(),
             dice,
             mesh,
@@ -564,7 +567,13 @@ impl<J: Disk> History<J> {
             let who = self.place(&stated.voter)?;
             let key = self.mesh.key(self.voters[who])?;
             let following = self.following(version);
-            let again = SignedReads::sign(&following, stated.voter, stated.reads.clone(), &key);
+            let again = SignedReads::sign(
+                &following,
+                stated.voter,
+                stated.reads.clone(),
+                stated.mark,
+                &key,
+            );
             let reads = stated.reads.get();
             let is_signed = again == *stated;
             let covers = reads.len() == 1 && reads.get(LAMPS).is_some_and(|to| *to >= level);
@@ -580,7 +589,7 @@ impl<J: Disk> History<J> {
         Ok(!is_sound || !self.is_majority(readers.len()))
     }
 
-    fn following(&self, version: u64) -> Following {
+    const fn following(&self, version: u64) -> Following {
         Following::below(self.owner, self.root, RecordVersion(version))
     }
 
@@ -599,6 +608,7 @@ impl<J: Disk> History<J> {
             == ballot.vote(
                 &proposal.term.round,
                 self.ids[proposer],
+                proposal.vote.mark,
                 &self.mesh.key(self.voters[proposer])?,
             );
         let mut shown = Vec::new();
@@ -608,6 +618,7 @@ impl<J: Disk> History<J> {
             let good = proposal.term.promise(
                 promise.voter,
                 promise.latest,
+                promise.mark,
                 &self.mesh.key(self.voters[who])?,
             );
             if good.signature != promise.signature || shown.iter().any(|(one, _)| *one == who) {
@@ -807,6 +818,9 @@ impl<J: Disk> History<J> {
     /// `proposes` is the record it acts on as a proposer.
     fn took(&mut self, at: usize, step: Step, proposes: Option<usize>) -> Outcome<Option<Learned>> {
         let Step { send, outcome } = step;
+        if matches!(outcome, Some(Learned::Forgotten(_))) {
+            return Err(format!("it was never put back, and hears {outcome:?}").into());
+        }
         if let (Some(record), Some(Learned::NotNext(_) | Learned::Refused(_))) =
             (proposes, &outcome)
         {
@@ -847,6 +861,7 @@ impl<J: Disk> History<J> {
             _ => {}
         }
         for (to, message) in send {
+            self.marks_hold(at, &message)?;
             if let Message::Propose(proposal) = &message {
                 self.proposed(at, proposal)?;
             }
@@ -875,6 +890,44 @@ impl<J: Disk> History<J> {
             self.wire.push((at, to, message));
         }
         Ok(outcome)
+    }
+
+    /// Every signature of its own that leaves a voter has a mark that no
+    /// other one has, and that the voter's disk counts already.
+    fn marks_hold(&mut self, at: usize, message: &Message) -> Outcome {
+        let own = self.ids[at];
+        let mut signed = Vec::new();
+        match message {
+            Message::Promised { promised, .. } => {
+                signed.push((promised.promise.mark, promised.promise.signature));
+            }
+            Message::Voted { vote, .. } => signed.push((vote.mark, vote.signature)),
+            Message::Reads { stated, .. } => {
+                signed.extend(stated.iter().map(|one| (one.mark, one.signature)));
+            }
+            Message::Propose(proposal) => {
+                signed.push((proposal.vote.mark, proposal.vote.signature));
+                let promises = proposal.promises.iter().filter(|one| one.voter == own);
+                signed.extend(promises.map(|one| (one.mark, one.signature)));
+                let ready = proposal.motion.ready.iter().filter(|one| one.voter == own);
+                signed.extend(ready.map(|one| (one.mark, one.signature)));
+            }
+            _ => {}
+        }
+        let notes = self.disk(at)?.notes()?;
+        for (mark, signature) in signed {
+            let kept = notes
+                .iter()
+                .find(|note| note.name == mark.name())
+                .ok_or("its disk does not know the start")?;
+            if Mark::decode(&kept.value)?.count < mark.count {
+                return Err(format!("voter {at} sent {mark:?} before it was counted").into());
+            }
+            if *self.marks.entry((at, mark)).or_insert(signature) != signature {
+                return Err(format!("voter {at} signed two things as {mark:?}").into());
+            }
+        }
+        Ok(())
     }
 
     /// A try that is over leaves its round to the node as its own.
@@ -979,7 +1032,8 @@ impl<J: Disk> History<J> {
                         ListVersion::FIRST,
                     );
                     let key = self.mesh.key(self.voters[from])?;
-                    if *vote == ballot.vote(&message.term().round, self.ids[from], &key) {
+                    if *vote == ballot.vote(&message.term().round, self.ids[from], vote.mark, &key)
+                    {
                         open.votes.insert(from);
                     }
                 }
@@ -1017,30 +1071,7 @@ impl<J: Disk> History<J> {
             self.signed(to, record, version, round, &change)?;
         }
         if let Some(below) = asks_what_it_reads {
-            match step.send.as_slice() {
-                [(_, Message::Reads { stated, .. })] if before.newest <= below => {
-                    self.states(to, below + 1);
-                    let reads = level(self.reads[to])?.levels().ok_or("a level")?;
-                    let key = self.mesh.key(self.voters[to])?;
-                    let following = self.following(below + 1);
-                    let own = SignedReads::sign(&following, self.ids[to], reads, &key);
-                    if *stated != Some(own) {
-                        return Err(format!("voter {to} says it reads {stated:?}").into());
-                    }
-                }
-                [
-                    (
-                        _,
-                        Message::Declined {
-                            why: Declined::Finished(newest),
-                            ..
-                        },
-                    ),
-                ] if newest.version().0 == before.newest && before.newest > below => {
-                    self.tally.passed += 1;
-                }
-                _ => return Err(format!("it does not say what it reads: {step:?}").into()),
-            }
+            self.says_what_it_reads(to, below, before.newest, &step)?;
         }
         self.tally.not_ready += u64::from(matches!(step.outcome, Some(Learned::NotReady { .. })));
         if let Some(expected) = expected {
@@ -1050,6 +1081,44 @@ impl<J: Disk> History<J> {
             }
         }
         self.took(to, step, is_for_a_proposer.then_some(record))
+    }
+
+    /// Checks what a voter answers when it is asked what it reads for the
+    /// change after version `below`. It knows `newest_known` to be finished.
+    fn says_what_it_reads(
+        &mut self,
+        to: usize,
+        below: u64,
+        newest_known: u64,
+        step: &Step,
+    ) -> Outcome {
+        match step.send.as_slice() {
+            [(_, Message::Reads { stated, .. })] if newest_known <= below => {
+                self.states(to, below + 1);
+                let reads = level(self.reads[to])?.levels().ok_or("a level")?;
+                let key = self.mesh.key(self.voters[to])?;
+                let following = self.following(below + 1);
+                let own = stated.as_ref().map(|stated| {
+                    SignedReads::sign(&following, self.ids[to], reads, stated.mark, &key)
+                });
+                if own.is_none() || *stated != own {
+                    return Err(format!("voter {to} says it reads {stated:?}").into());
+                }
+            }
+            [
+                (
+                    _,
+                    Message::Declined {
+                        why: Declined::Finished(newest),
+                        ..
+                    },
+                ),
+            ] if newest.version().0 == newest_known && newest_known > below => {
+                self.tally.passed += 1;
+            }
+            _ => return Err(format!("it does not say what it reads: {step:?}").into()),
+        }
+        Ok(())
     }
 
     /// A voter's answer in the page's words.
@@ -1122,7 +1191,13 @@ impl<J: Disk> History<J> {
                 let following = self.following(below + 1);
                 Message::Reads {
                     term,
-                    stated: Some(SignedReads::sign(&following, self.ids[liar], reads, &key)),
+                    stated: Some(SignedReads::sign(
+                        &following,
+                        self.ids[liar],
+                        reads,
+                        UNSEEN,
+                        &key,
+                    )),
                 }
             }
             Message::Prepare { .. } if lies == Lies::InSignatures => {
@@ -1135,7 +1210,7 @@ impl<J: Disk> History<J> {
                 self.hidden.push((record, round, self.cast(latest)?));
                 Message::Promised {
                     promised: Box::new(Promised {
-                        promise: term.promise(self.ids[liar], latest, &key),
+                        promise: term.promise(self.ids[liar], latest, UNSEEN, &key),
                         motion: shown.map(|(_, motion)| motion),
                         finished: None,
                     }),
@@ -1147,7 +1222,7 @@ impl<J: Disk> History<J> {
                     record: at, motion, ..
                 } = &**proposal;
                 let ballot = motion.ballot(self.owner, self.root, *at, term.list);
-                let vote = ballot.vote(&term.round, self.ids[liar], &key);
+                let vote = ballot.vote(&term.round, self.ids[liar], UNSEEN, &key);
                 let (round, change) = (self.round(&term.round)?, self.label(motion));
                 self.signed(liar, record, at.0, round, &change)?;
                 Message::Voted { term, vote }
@@ -1166,7 +1241,7 @@ impl<J: Disk> History<J> {
         };
         let key = self.mesh.key(self.voters[liar])?;
         let following = self.following(version);
-        let sign = |voter, reads| SignedReads::sign(&following, voter, reads, &key);
+        let sign = |voter, reads| SignedReads::sign(&following, voter, reads, UNSEEN, &key);
         let mut ready = self.lies[LEVELS].reads.clone();
         match self.dice.below(10) {
             0 => ready.clear(),
@@ -1243,6 +1318,7 @@ impl<J: Disk> History<J> {
         let own = term.promise(
             self.ids[liar],
             open.latest.as_ref().map(|(latest, _)| *latest),
+            UNSEEN,
             &key,
         );
         let shown = own.latest;
@@ -1308,7 +1384,7 @@ impl<J: Disk> History<J> {
                 motion: motion.clone(),
                 below: below.clone(),
                 promises: promises.clone(),
-                vote: ballot.vote(&term.round, self.ids[liar], &key),
+                vote: ballot.vote(&term.round, self.ids[liar], UNSEEN, &key),
             };
             let asked = self.on_paper(&proposal)?;
             self.signed(liar, record, version, asked.round, &asked.change)?;
@@ -1738,13 +1814,17 @@ impl<J: Disk> History<J> {
                 return Ok(());
             };
             let proposer = live[self.dice.below(live.len())];
+            let newest = self.paper[proposer][LEVELS].newest;
             let learned = self.ask(proposer, LEVELS, None)?;
             let learned = self.settle(live, proposer, learned)?;
             if self.is_split {
                 return Ok(());
             }
-            if matches!(learned, Some(Learned::NotNext(None))) {
-                return if self.decided(LEVELS, 1).is_empty() {
+            // It learned of no newer version, so a majority showed no vote.
+            if let Some(Learned::NotNext(known)) = &learned
+                && known.as_ref().map_or(0, |known| known.version().0) == newest
+            {
+                return if self.decided(LEVELS, newest + 1).is_empty() {
                     Ok(())
                 } else {
                     Err("a decided level is taken for an open version".into())
@@ -1805,6 +1885,9 @@ impl<J: Disk> History<J> {
         let mut everyone: Vec<Who> = live.iter().map(|at| self.voters[*at]).collect();
         everyone.push(joiner);
         for who in everyone {
+            if let Some(mark) = self.mesh.node(who)?.forgotten() {
+                return Err(format!("it was never put back, and was shown {mark:?}").into());
+            }
             for record in 0..RECORDS {
                 let version = self.highest_decided(record);
                 let finished = self

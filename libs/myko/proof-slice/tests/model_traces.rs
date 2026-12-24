@@ -350,7 +350,14 @@ impl Run {
             RecordVersion(*version),
             ListVersion::FIRST,
         );
-        if vote != ballot.vote(&round, self.ids[by], &self.mesh.key(self.voters[by])?) {
+        if vote
+            != ballot.vote(
+                &round,
+                self.ids[by],
+                vote.mark,
+                &self.mesh.key(self.voters[by])?,
+            )
+        {
             return Err("a vote for something else".into());
         }
         let key = (*version, *number, value.clone());

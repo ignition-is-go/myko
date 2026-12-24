@@ -8,15 +8,16 @@ use std::{
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
-    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
-    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
+    ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed,
+    PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence,
+    Signer, StartId, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
     env::Env,
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
+    marks::Marks,
     standing::{
         Kept, Standing,
         engine::{Engine, Moves},
@@ -120,6 +121,10 @@ pub struct Node<J, S> {
     /// What this node promised and voted, and the versions it tries to
     /// decide.
     deciding: deciding::Deciding,
+    /// Which signatures toward decisions it made.
+    marks: Marks,
+    /// One that it was shown and did not know.
+    forgotten: Option<Mark>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
 }
@@ -187,10 +192,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
         identity: Identity<S>,
         mut journal: J,
         build: Build,
-        env: Env,
+        mut env: Env,
     ) -> Result<Self, JournalError> {
         let starts = journal.start()?;
-        let deciding = deciding::Deciding::load(journal.notes()?)?;
+        let mut start = [0; 16];
+        env.entropy.fill(&mut start);
+        let mut notes = journal.notes()?;
+        let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
+        let deciding = deciding::Deciding::load(notes)?;
         let records = load(&journal)?;
         let mut engine = Engine::new(env.clock.now());
         let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
@@ -234,6 +243,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             levels,
             refused: BTreeSet::new(),
             deciding,
+            marks,
+            forgotten: None,
             failure: None,
         })
     }
@@ -1139,6 +1150,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Verdict::Refused(Refusal::BrokenLink));
         }
         self.take(durable, kept)?;
+        self.look_for_forgotten(&opening.1, &id);
         let verdict = self
             .standing_of(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
@@ -1387,7 +1399,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if batch.is_empty() {
             return Ok(());
         }
-        self.journal.commit(batch.clone())?;
+        // A sole voter signs its decision and writes it in one commit.
+        match self.marks.unstored() {
+            Some(note) => self.journal.commit_noted(batch.clone(), vec![note])?,
+            None => self.journal.commit(batch.clone())?,
+        }
+        self.marks.are_stored();
         for record in &batch {
             if let Some((_, root)) = self.engine.opening(&record.header().chain())
                 && let Some(standing) = self.engine.standing(&record.header().id())

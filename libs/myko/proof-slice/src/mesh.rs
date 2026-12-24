@@ -10,10 +10,10 @@ use myko_entry::{
     Access, ActsBy, ActsFor, Authority, Ballot, CONTROL, ChainHead, ChainId, Change, Content,
     Decision, Declined, Delivery, Edit, Entry, FieldEdit, FieldEdits, Following, FoundPrincipal,
     FoundThing, Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link,
-    ListVersion, MajorityRefused, Member, Message, Millis, Motion, NodeList, Opens, Payload, Place,
-    PrincipalId, RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet,
-    Salt, Scope, Seen, Sequence, SignedReads, Signer as _, Signs, Statement, Subject, Term,
-    ThingId, TypeName, Unsigned, Vote, WallTime,
+    ListVersion, MajorityRefused, Mark, Member, Message, Millis, Motion, NodeList, Opens, Payload,
+    Place, PrincipalId, RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round,
+    RuleSet, Salt, Scope, Seen, Sequence, SignedReads, Signer as _, Signs, StartId, Statement,
+    Subject, Term, ThingId, TypeName, Unsigned, Vote, WallTime,
 };
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
@@ -71,6 +71,13 @@ pub struct Who(usize);
 pub const EVERY_ROLE: Roles = Roles {
     signs: Signs::Votes,
     hosts_proof_page: true,
+};
+
+/// The mark of what a case signs with a node's key and without the node. Its
+/// journal does not count it.
+pub const UNSEEN: Mark = Mark {
+    start: StartId([0; 16]),
+    count: std::num::NonZeroU64::MIN,
 };
 
 struct ManualClock(Rc<Cell<u64>>);
@@ -487,7 +494,7 @@ impl<J: Disk> Mesh<J> {
         };
         let cast = voters
             .iter()
-            .map(|who| Ok(ballot.vote(&round, self.node(*who)?.id(), &self.key(*who)?)))
+            .map(|who| Ok(ballot.vote(&round, self.node(*who)?.id(), UNSEEN, &self.key(*who)?)))
             .collect::<Outcome<Vec<_>>>()?;
         let decision = Decision::new(record, ListVersion::FIRST, round, cast);
         let Some(levels) = Motion::from(draft).levels() else {
@@ -498,7 +505,13 @@ impl<J: Disk> Mesh<J> {
             .iter()
             .map(|who| {
                 let (voter, key) = (self.node(*who)?.id(), self.key(*who)?);
-                Ok(SignedReads::sign(&following, voter, levels.clone(), &key))
+                Ok(SignedReads::sign(
+                    &following,
+                    voter,
+                    levels.clone(),
+                    UNSEEN,
+                    &key,
+                ))
             })
             .collect::<Outcome<Vec<_>>>()?;
         ready.sort_by_key(|stated| stated.voter);
@@ -848,8 +861,10 @@ impl<J: Disk> Mesh<J> {
                 latest.record < ballot.record
                     || latest.record == ballot.record && latest.change == ballot.change
             });
+        // Its journal counts the promise, so it knows this mark again.
+        let mark = promised.promise.mark;
         let (id, key) = (self.node(voter)?.id(), self.key(voter)?);
-        Ok(is_free.then(|| ballot.vote(&round, id, &key)))
+        Ok(is_free.then(|| ballot.vote(&round, id, mark, &key)))
     }
 
     /// `draft` decided as `record`, or as the next version that is free, by

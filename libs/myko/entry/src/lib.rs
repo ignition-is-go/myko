@@ -15,6 +15,7 @@ mod header;
 mod id;
 mod key;
 mod level;
+mod mark;
 mod reads;
 mod rounds;
 #[cfg(test)]
@@ -41,6 +42,7 @@ pub use header::{
 pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
+pub use mark::{Mark, StartId};
 pub use reads::{Following, SignedReads};
 pub use rounds::{
     Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised, Proposal,
@@ -51,8 +53,8 @@ pub use statement::{
     Span, Statement,
 };
 pub use strict::{
-    Ballot, Cast, Decision, InvalidList, ListChange, ListChangeRefused, ListProposal, ListVersion,
-    MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Round, Signs, Vote,
-    is_majority,
+    Ballot, Cast, Decision, Incoming, InvalidList, ListChange, ListChangeRefused, ListProposal,
+    ListVersion, MajorityRefused, Member, NodeList, Outgoing, RecordVersion, Roles, Round, Signs,
+    Vote, is_majority,
 };
 pub use subject::{EntityRef, Payload, Subject, TypeName};

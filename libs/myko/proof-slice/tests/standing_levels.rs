@@ -12,7 +12,7 @@ use myko_entry::{
 };
 use myko_journal::{MemoryJournal, Shelf};
 use myko_node::{Build, Draft, LevelReading, LevelRefused, Missing, Refusal, Verdict, WriteError};
-use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, Who, World, head_of, note, reference};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Shown, UNSEEN, Who, World, head_of, note, reference};
 
 fn at(major: u32) -> TypeName {
     TypeName { major, ..note() }
@@ -189,7 +189,7 @@ fn decision(
     };
     let votes = signers
         .iter()
-        .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
+        .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), UNSEEN, &w.mesh.key(*who)?)))
         .collect::<Outcome<Vec<_>>>()?;
     let ready = if signers.is_empty() {
         Vec::new()

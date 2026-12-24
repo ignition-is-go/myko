@@ -16,7 +16,7 @@ use myko_entry::{
 use myko_node::{
     Build, LevelReading, LevelRefused, Outcome as Learned, Refusal, Step, Verdict, WriteError,
 };
-use myko_proof_slice::{Outcome, Who, World, note, relaxed};
+use myko_proof_slice::{Outcome, UNSEEN, Who, World, note, relaxed};
 
 const LAMPS: &str = "proof-slice-lamps";
 
@@ -428,7 +428,13 @@ fn a_caller_may_bring_the_statements() -> Outcome {
         let reads = majors(&[(LAMPS, to)])?;
         let id = w.mesh.node(who)?.id();
         let first = Following::below(w.owner, project, RecordVersion(1));
-        Ok(SignedReads::sign(&first, id, reads, &w.mesh.key(who)?))
+        Ok(SignedReads::sign(
+            &first,
+            id,
+            reads,
+            UNSEEN,
+            &w.mesh.key(who)?,
+        ))
     };
     for (short, asks) in [(1, Some(&2)), (2, None)] {
         let mut wish = level(2)?;
@@ -566,7 +572,13 @@ fn a_level_without_its_statements_is_refused_by_everybody() -> Outcome {
         let reads = majors(&[(LAMPS, to)])?;
         let id = w.mesh.node(name)?.id();
         let following = Following::below(owner, project, record);
-        Ok(SignedReads::sign(&following, id, reads, &w.mesh.key(key)?))
+        Ok(SignedReads::sign(
+            &following,
+            id,
+            reads,
+            UNSEEN,
+            &w.mesh.key(key)?,
+        ))
     };
     let id = |who| w.mesh.node(who).map(myko_node::Node::id);
     let minority = |signed| MajorityRefused::Minority { signed, voters: 3 };

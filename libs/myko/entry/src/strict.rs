@@ -13,6 +13,7 @@ use crate::{
     hash::Digest,
     id::{NodeId, PrincipalId, Root},
     key::{PublicKey, Signature, Signer},
+    mark::Mark,
     subject::{Subject, TypeName},
 };
 
@@ -238,11 +239,16 @@ impl NodeList {
         round: &Round,
         votes: &[Vote],
     ) -> Result<(), MajorityRefused> {
-        let message = ballot.signing_bytes(round);
+        let mut text = ballot.text(round);
+        let start = text.len();
         self.tally(
             votes,
             |vote| vote.voter,
-            |vote, key| key.verify(&message, &vote.signature).is_ok(),
+            |vote, key| {
+                text.truncate(start);
+                vote.mark.write(&mut text);
+                key.verify(text.written(), &vote.signature).is_ok()
+            },
         )
     }
 
@@ -349,9 +355,9 @@ pub struct Ballot {
 }
 
 impl Ballot {
-    #[must_use]
-    pub fn signing_bytes(&self, round: &Round) -> Vec<u8> {
-        let mut writer = Writer::new("myko/vote/2");
+    /// What every vote for this ballot in `round` starts with.
+    fn text(&self, round: &Round) -> Writer {
+        let mut writer = Writer::new("myko/vote/3");
         writer
             .text(&self.owner.to_string())
             .text(&self.root.to_string());
@@ -360,34 +366,52 @@ impl Ballot {
         writer.u64(self.record.0).u64(self.list.get());
         round.write(&mut writer);
         writer.text(&self.change.to_string());
+        writer
+    }
+
+    /// The text of the vote that has this mark.
+    #[must_use]
+    pub fn signing_bytes(&self, round: &Round, mark: &Mark) -> Vec<u8> {
+        let mut writer = self.text(round);
+        mark.write(&mut writer);
         writer.finish()
     }
 
     #[must_use]
-    pub fn vote(&self, round: &Round, voter: NodeId, signer: &impl Signer) -> Vote {
+    pub fn vote(&self, round: &Round, voter: NodeId, mark: Mark, signer: &impl Signer) -> Vote {
         Vote {
             voter,
-            signature: signer.sign(&self.signing_bytes(round)),
+            mark,
+            signature: signer.sign(&self.signing_bytes(round, &mark)),
         }
+    }
+
+    /// Whether `vote` was signed with `key` for this ballot in `round`.
+    #[must_use]
+    pub fn is_voted(&self, round: &Round, vote: &Vote, key: &PublicKey) -> bool {
+        key.verify(&self.signing_bytes(round, &vote.mark), &vote.signature)
+            .is_ok()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vote {
     pub voter: NodeId,
+    pub mark: Mark,
     pub signature: Signature,
 }
 
 impl Vote {
     pub(crate) fn write(&self, writer: &mut Writer) {
-        writer
-            .text(&self.voter.to_string())
-            .text(&self.signature.to_string());
+        writer.text(&self.voter.to_string());
+        self.mark.write(writer);
+        writer.text(&self.signature.to_string());
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
         Ok(Self {
             voter: NodeId::parse(reader.text("a voter")?)?,
+            mark: Mark::read(reader)?,
             signature: Signature::parse(reader.text("a vote")?)?,
         })
     }
@@ -496,6 +520,16 @@ impl Outgoing {
     }
 }
 
+/// A voter of the new list agreeing to a change of the list.
+///
+/// Neither this nor [`Outgoing`] has a [`Mark`]. No node signs them yet.
+/// Unit 6 replaces both, and what it puts in their place has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Incoming {
+    pub voter: NodeId,
+    pub signature: Signature,
+}
+
 const OUTGOING: &str = "myko/list-change/old/1";
 
 /// A change of an owner's node list, before anyone has signed it.
@@ -547,17 +581,17 @@ impl ListProposal {
     /// A new voter's signature. It covers what every old signer carried, so a
     /// new voter cannot sign before it holds that.
     #[must_use]
-    pub fn incoming(&self, voter: NodeId, outgoing: &[Outgoing], signer: &impl Signer) -> Vote {
+    pub fn incoming(&self, voter: NodeId, outgoing: &[Outgoing], signer: &impl Signer) -> Incoming {
         let mut outgoing = outgoing.to_vec();
         outgoing.sort_by_key(|old| old.voter);
-        Vote {
+        Incoming {
             voter,
             signature: signer.sign(&self.incoming_bytes(&outgoing)),
         }
     }
 
     #[must_use]
-    pub fn signed(self, mut outgoing: Vec<Outgoing>, mut incoming: Vec<Vote>) -> ListChange {
+    pub fn signed(self, mut outgoing: Vec<Outgoing>, mut incoming: Vec<Incoming>) -> ListChange {
         outgoing.sort_by_key(|old| old.voter);
         incoming.sort_by_key(|vote| vote.voter);
         ListChange {
@@ -582,7 +616,7 @@ pub enum ListChangeRefused {
 pub struct ListChange {
     proposal: ListProposal,
     outgoing: Vec<Outgoing>,
-    incoming: Vec<Vote>,
+    incoming: Vec<Incoming>,
 }
 
 impl ListChange {
@@ -633,7 +667,11 @@ impl ListChange {
             .u64(self.proposal.from.get());
         self.proposal.nodes.write(writer);
         writer.list(&self.outgoing, |writer, old| old.write(writer));
-        write_votes(writer, &self.incoming);
+        writer.list(&self.incoming, |writer, new| {
+            writer
+                .text(&new.voter.to_string())
+                .text(&new.signature.to_string());
+        });
     }
 
     pub(crate) fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -660,10 +698,17 @@ impl ListChange {
             })
         })?;
         strictly_ascending(&outgoing, |old| old.voter, "old signers are ordered")?;
+        let incoming = reader.list("the new signers", |reader| {
+            Ok(Incoming {
+                voter: NodeId::parse(reader.text("a new signer")?)?,
+                signature: Signature::parse(reader.text("a new signer's signature")?)?,
+            })
+        })?;
+        strictly_ascending(&incoming, |new| new.voter, "new signers are ordered")?;
         Ok(Self {
             proposal,
             outgoing,
-            incoming: read_votes(reader)?,
+            incoming,
         })
     }
 }

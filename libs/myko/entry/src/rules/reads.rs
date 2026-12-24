@@ -25,6 +25,7 @@ fn signed(seed: u8, reads: &[(&str, u32)]) -> Result<SignedReads, Box<dyn Error>
         &first(),
         node(seed),
         majors(reads)?,
+        MARK,
         &key(seed),
     ))
 }
@@ -82,6 +83,13 @@ fn a_statement_of_what_a_voter_reads_covers_every_field() -> Outcome {
             ..stated.clone()
         };
         assert!(!altered.is_signed(&first(), &nodes), "{reads:?}");
+    }
+    for mark in other_marks() {
+        let altered = SignedReads {
+            mark,
+            ..stated.clone()
+        };
+        assert!(!altered.is_signed(&first(), &nodes), "{mark:?}");
     }
     let lent = SignedReads {
         voter: node(2),
@@ -233,7 +241,7 @@ fn what_the_voters_read_is_named_once_in_order() -> Outcome {
         Message::Promised {
             term: term.clone(),
             promised: Box::new(Promised {
-                promise: term.promise(node(1), Some(latest), &key(1)),
+                promise: term.promise(node(1), Some(latest), MARK, &key(1)),
                 motion: Some(Motion {
                     ready,
                     ..ascending.clone()
@@ -284,7 +292,7 @@ fn a_statement_of_what_a_voter_reads_reproduces_its_vector() -> Outcome {
     let stated = signed(1, &[("package-one", 2), ("package-two", 0x0102_0304)])?;
     assert_eq!(
         stated.signature.to_string(),
-        "ed25519:d59a87c47311791b763e239048e5a14866f02da0dfd857d13ece4f302238954cc5b6408ce24ec9e84c31903f4d17cef7557ba4b99e7f93f603fd427a19cc6701"
+        "ed25519:e20a52d3902c6f6fb07eac9c767e16549f395c6efbb77c48c186dac9693b6f933555ff6e11752bfb910d9fb4eeb4b3190b97b935a3954f38b6b918026b69ef06"
     );
     Ok(())
 }

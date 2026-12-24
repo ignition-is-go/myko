@@ -12,6 +12,7 @@ use crate::{
     hash::Digest,
     id::{NodeId, PrincipalId, Root},
     key::{PublicKey, Signature, Signer},
+    mark::Mark,
     reads::{Following, SignedReads, read_ready, write_ready},
     strict::{
         Ballot, Decision, ListVersion, MajorityRefused, NodeList, RecordVersion, Round, Vote,
@@ -241,7 +242,7 @@ pub struct Term {
 impl Term {
     /// What every promise for this term starts with.
     fn promise_text(&self) -> Writer {
-        let mut writer = Writer::new("myko/promise/1");
+        let mut writer = Writer::new("myko/promise/2");
         self.write(&mut writer);
         writer
     }
@@ -253,13 +254,15 @@ impl Term {
         &self,
         voter: NodeId,
         latest: Option<LatestVote>,
+        mark: Mark,
         signer: &impl Signer,
     ) -> Promise {
         let mut text = self.promise_text();
-        Promise::write_signed(&mut text, voter, latest.as_ref());
+        Promise::write_signed(&mut text, voter, latest.as_ref(), &mark);
         Promise {
             voter,
             latest,
+            mark,
             signature: signer.sign(text.written()),
         }
     }
@@ -268,7 +271,12 @@ impl Term {
     #[must_use]
     pub fn is_promised(&self, promise: &Promise, key: &PublicKey) -> bool {
         let mut text = self.promise_text();
-        Promise::write_signed(&mut text, promise.voter, promise.latest.as_ref());
+        Promise::write_signed(
+            &mut text,
+            promise.voter,
+            promise.latest.as_ref(),
+            &promise.mark,
+        );
         key.verify(text.written(), &promise.signature).is_ok()
     }
 
@@ -291,7 +299,12 @@ impl Term {
             |promise| promise.voter,
             |promise, key| {
                 text.truncate(term);
-                Promise::write_signed(&mut text, promise.voter, promise.latest.as_ref());
+                Promise::write_signed(
+                    &mut text,
+                    promise.voter,
+                    promise.latest.as_ref(),
+                    &promise.mark,
+                );
                 key.verify(text.written(), &promise.signature).is_ok()
             },
         )
@@ -346,19 +359,22 @@ impl LatestVote {
 pub struct Promise {
     pub voter: NodeId,
     pub latest: Option<LatestVote>,
+    pub mark: Mark,
     pub signature: Signature,
 }
 
 impl Promise {
     /// What a promise signs after its term.
-    fn write_signed(text: &mut Writer, voter: NodeId, latest: Option<&LatestVote>) {
+    fn write_signed(text: &mut Writer, voter: NodeId, latest: Option<&LatestVote>, mark: &Mark) {
         write_option(text, latest, LatestVote::write);
         text.text(&voter.to_string());
+        mark.write(text);
     }
 
     fn write(&self, writer: &mut Writer) {
         writer.text(&self.voter.to_string());
         write_option(writer, self.latest.as_ref(), LatestVote::write);
+        self.mark.write(writer);
         writer.text(&self.signature.to_string());
     }
 
@@ -366,6 +382,7 @@ impl Promise {
         Ok(Self {
             voter: NodeId::parse(reader.text("a voter")?)?,
             latest: read_option(reader, "a latest vote", LatestVote::read)?,
+            mark: Mark::read(reader)?,
             signature: Signature::parse(reader.text("a promise")?)?,
         })
     }
@@ -459,7 +476,7 @@ impl Message {
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-message/3");
+        let mut writer = Writer::new("myko/strict-message/4");
         match self {
             Self::Prepare { term } => term.write(writer.tag(1)),
             Self::Promised { term, promised } => {
@@ -512,7 +529,7 @@ impl Message {
     ///
     /// Refuses bytes that are not in the one form of a message.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(bytes, "myko/strict-message/3")?;
+        let mut reader = Reader::new(bytes, "myko/strict-message/4")?;
         let tag = reader.tag("the message")?;
         let term = Term::read(&mut reader)?;
         let message = match tag {
@@ -599,7 +616,7 @@ impl Memory {
     /// damaged round would let a voter contradict itself.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-memory/2");
+        let mut writer = Writer::new("myko/strict-memory/3");
         write_option(&mut writer, self.promised.as_ref(), |own, writer| {
             writer.u64(own.list.get());
             own.round.write(writer);
@@ -621,7 +638,7 @@ impl Memory {
     ///
     /// Refuses bytes that do not match their hash.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(unseal(bytes)?, "myko/strict-memory/2")?;
+        let mut reader = Reader::new(unseal(bytes)?, "myko/strict-memory/3")?;
         let memory = Self {
             promised: read_option(&mut reader, "a promised round", |reader| {
                 Ok(OwnRound {
@@ -643,9 +660,11 @@ impl Memory {
     }
 }
 
-/// A voter's own round of one record, kept apart from its [`Memory`]. A voter
-/// is asked for a promise far more often than for a vote, and a promise moves
-/// nothing else. So it writes these few bytes, and not the change it holds.
+/// A voter's own round of one record, kept apart from its [`Memory`].
+///
+/// A voter is asked for a promise far more often than for a vote, and a
+/// promise moves nothing else. So it writes these few bytes, and not the
+/// change it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OwnRound {
     pub list: ListVersion,
@@ -677,13 +696,13 @@ impl OwnRound {
 }
 
 /// `kept` with its own hash behind it.
-fn seal(kept: &[u8]) -> Vec<u8> {
+pub fn seal(kept: &[u8]) -> Vec<u8> {
     let mut sealed = Writer::new("myko/strict-memory-sealed/1");
     sealed.bytes(kept).text(&memory_hash(kept).to_string());
     sealed.finish()
 }
 
-fn unseal(bytes: &[u8]) -> Result<&[u8], Malformed> {
+pub fn unseal(bytes: &[u8]) -> Result<&[u8], Malformed> {
     let mut sealed = Reader::new(bytes, "myko/strict-memory-sealed/1")?;
     let kept = sealed.bytes("what a voter kept")?;
     if Digest::parse(sealed.text("its hash")?)? != memory_hash(kept) {

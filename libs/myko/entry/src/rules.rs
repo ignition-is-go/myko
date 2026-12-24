@@ -20,6 +20,7 @@ use crate::{
     id::{ChainId, EntryId, MigrationId, NodeId, PrincipalId, Root, ThingId},
     key::{Keypair, PublicKey, Signature, Signer as _},
     level::{CONTROL, Control, Majors},
+    mark::{Mark, StartId},
     rounds::{
         Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised,
         Proposal, RecordId, Term,
@@ -41,6 +42,26 @@ const VOTER: Roles = Roles {
 const RECEIPTS_ONLY: Roles = Roles {
     signs: Signs::Receipts,
     hosts_proof_page: false,
+};
+
+/// Marks of another start, and of another count.
+fn other_marks() -> [Mark; 2] {
+    [
+        Mark {
+            start: StartId([8; 16]),
+            ..MARK
+        },
+        Mark {
+            count: MARK.count.saturating_add(1),
+            ..MARK
+        },
+    ]
+}
+
+/// A signature whose voter nobody asks what it signed.
+const MARK: Mark = Mark {
+    start: StartId([7; 16]),
+    count: std::num::NonZeroU64::MIN,
 };
 
 fn key(seed: u8) -> Keypair {
@@ -388,8 +409,8 @@ fn votes_are_named_once_in_voter_order() -> Outcome {
         change: digest("change"),
     };
     let votes = vec![
-        ballot.vote(&round(), node(1), &key(1)),
-        ballot.vote(&round(), node(2), &key(2)),
+        ballot.vote(&round(), node(1), MARK, &key(1)),
+        ballot.vote(&round(), node(2), MARK, &key(2)),
     ];
     let strict = change(
         fields(vec![field("field-one", Seen::default())])?,
@@ -895,8 +916,8 @@ fn a_ballot_covers_every_field() -> Outcome {
     ];
     for (field, ballot) in &changed {
         assert_ne!(
-            ballot.signing_bytes(&round()),
-            base.signing_bytes(&round()),
+            ballot.signing_bytes(&round(), &MARK),
+            base.signing_bytes(&round(), &MARK),
             "the ballot does not cover its {field}"
         );
     }
@@ -918,13 +939,21 @@ fn a_ballot_covers_every_field() -> Outcome {
     );
 
     let list = voters(&[1])?;
-    let vote = base.vote(&round(), node(1), &key(1));
+    let vote = base.vote(&round(), node(1), MARK, &key(1));
     assert_eq!(list.verify_majority(&base, &round(), &[vote]), Ok(()));
     for (field, ballot) in &changed {
         assert_eq!(
             list.verify_majority(ballot, &round(), &[vote]),
             Err(MajorityRefused::BadSignature(node(1))),
             "a vote held for a ballot with another {field}"
+        );
+    }
+    for mark in other_marks() {
+        let altered = Vote { mark, ..vote };
+        assert!(!base.is_voted(&round(), &altered, &key(1).public()));
+        assert_eq!(
+            list.verify_majority(&base, &round(), &[altered]),
+            Err(MajorityRefused::BadSignature(node(1)))
         );
     }
     Ok(())
@@ -944,9 +973,9 @@ fn a_majority_votes_in_one_round() -> Outcome {
         proposer: node(2),
         ..round()
     };
-    let one = ballot.vote(&round(), node(1), &key(1));
+    let one = ballot.vote(&round(), node(1), MARK, &key(1));
     for other in [two, other_proposer] {
-        let votes = [one, ballot.vote(&other, node(2), &key(2))];
+        let votes = [one, ballot.vote(&other, node(2), MARK, &key(2))];
         assert_eq!(
             list.verify_majority(&ballot, &round(), &votes),
             Err(MajorityRefused::BadSignature(node(2)))
@@ -986,7 +1015,7 @@ fn finished(motion: &Motion, version: u64, signers: &[u8]) -> Finished {
     let ballot = motion.ballot(term.owner, term.record.root(), version, term.list);
     let votes = signers
         .iter()
-        .map(|seed| ballot.vote(&term.round, node(*seed), &key(*seed)))
+        .map(|seed| ballot.vote(&term.round, node(*seed), MARK, &key(*seed)))
         .collect();
     Finished {
         motion: motion.clone(),
@@ -1032,7 +1061,7 @@ fn a_promise_covers_every_field() -> Outcome {
         round: base.round,
         change: digest("change"),
     };
-    let promise = base.promise(node(1), Some(vote), &key(1));
+    let promise = base.promise(node(1), Some(vote), MARK, &key(1));
     assert!(base.is_promised(&promise, &key(1).public()));
     let second = base.list.next().ok_or("a second list")?;
     let raised = Round {
@@ -1083,6 +1112,10 @@ fn a_promise_covers_every_field() -> Outcome {
         let altered = Promise { latest, ..promise };
         assert!(!base.is_promised(&altered, &key(1).public()), "{altered:?}");
     }
+    for mark in other_marks() {
+        let altered = Promise { mark, ..promise };
+        assert!(!base.is_promised(&altered, &key(1).public()), "{altered:?}");
+    }
     let lent = Promise {
         voter: node(2),
         ..promise
@@ -1090,7 +1123,7 @@ fn a_promise_covers_every_field() -> Outcome {
     assert!(!base.is_promised(&lent, &key(1).public()));
 
     let nodes = voters(&[1, 2, 3])?;
-    let two = base.promise(node(2), None, &key(2));
+    let two = base.promise(node(2), None, MARK, &key(2));
     assert_eq!(base.verify_promises(&nodes, &[promise, two]), Ok(()));
     assert_eq!(
         base.verify_promises(&nodes, &[promise, promise]),
@@ -1159,10 +1192,10 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         change: x.hash(),
     };
     let below = finished(&y, 1, &[1, 2]);
-    let promise = term.promise(node(2), Some(latest), &key(2));
+    let promise = term.promise(node(2), Some(latest), MARK, &key(2));
     let vote = x
         .ballot(term.owner, term.record.root(), RecordVersion(2), term.list)
-        .vote(&term.round, node(1), &key(1));
+        .vote(&term.round, node(1), MARK, &key(1));
     let declined = [
         Declined::At(Some(term.round)),
         Declined::At(None),
@@ -1184,7 +1217,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
             record: RecordVersion(2),
             motion: x,
             below: Some(below),
-            promises: vec![promise, term.promise(node(1), None, &key(1))],
+            promises: vec![promise, term.promise(node(1), None, MARK, &key(1))],
             vote,
         })),
         Message::Voted {
@@ -1204,7 +1237,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         Message::Promised {
             term: term.clone(),
             promised: Box::new(Promised {
-                promise: term.promise(node(2), Some(vote), &key(2)),
+                promise: term.promise(node(2), Some(vote), MARK, &key(2)),
                 motion: Some(level.clone()),
                 finished: None,
             }),
@@ -1250,7 +1283,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:e32665d48d94091fad4eae27dab43b7c2b13f48aaff5d61ebd6fc3f349eba7b6"
+        "blake3:37dc3d4bccf8b9af9bfec2985d5fbeeb382889058a7574a7fbb9251d992ad622"
     );
     Ok(())
 }
@@ -1289,8 +1322,23 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &bytes).to_string(),
-        "blake3:ee4b7c05e08798f5c4c957edb881d8cd0664c5aab891229812862a0f362f5526"
+        "blake3:5ad8cfb84f5c1a3aa37e6e4543c58f08b76d9aaf8a58388b67a747ca6e5dd816"
     );
+    // So does the count of what it signed.
+    let bytes = MARK.encode();
+    assert_eq!(Mark::decode(&bytes)?, MARK);
+    for at in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        *damaged.get_mut(at).ok_or("a byte")? ^= 1;
+        assert!(Mark::decode(&damaged).is_err(), "byte {at}");
+    }
+    assert!(Mark::is_name(&MARK.name()));
+    assert!(
+        !Mark::is_name(&term.record.to_bytes()) && !Mark::is_name(&term.record.round_to_bytes())
+    );
+    let [other_start, later] = other_marks();
+    assert_ne!(MARK.name(), other_start.name());
+    assert_eq!(MARK.name(), later.name());
     // Its own round stands apart, under a name of its own.
     let bytes = own.encode();
     assert_eq!(OwnRound::decode(&bytes)?, own);
@@ -1314,15 +1362,15 @@ fn a_vote_and_a_promise_reproduce_their_vectors() -> Outcome {
     let term = term(&x);
     let vote = x
         .ballot(term.owner, term.record.root(), RecordVersion(1), term.list)
-        .vote(&term.round, node(1), &key(1));
+        .vote(&term.round, node(1), MARK, &key(1));
     assert_eq!(
         vote.signature.to_string(),
-        "ed25519:a09a9e04104a6f5774f8f3dcc7447afe86265672734f44b676a35da91956a9706ac5190d9305d7ab9c67a3a80b11b05cc59509dd09026af0a9c80c02849a8b02"
+        "ed25519:1a18dccb9e4e539feb08190b9f219f77e358c96745ec8a56ff533b72117c4322774e27509098635f86258756f3f76e7de96357884d8549269c7d3e6ff901a50e"
     );
-    let promise = term.promise(node(1), None, &key(1));
+    let promise = term.promise(node(1), None, MARK, &key(1));
     assert_eq!(
         promise.signature.to_string(),
-        "ed25519:4e26ee7ff8f2faaa6738ed67687f7392acd5e75d988bb25f8954b0e6373b0adf955c190eb82a9eb208d2a9f442f21418cbdb750a6421e1430127f8b9f3fb4d04"
+        "ed25519:f2f048812d37895fbaba844ca62187baf323c44442685045d7cfaf87de26704f560347212b2811f8278d416cc662f2e10551eded65c0b8dc5355f0581fd58e01"
     );
     Ok(())
 }
@@ -1332,16 +1380,16 @@ fn only_a_voter_on_the_list_votes() -> Outcome {
     let list = NodeList::new(vec![member(1, VOTER), member(2, RECEIPTS_ONLY)])?;
     let ballot = ballot();
     let votes = [
-        ballot.vote(&round(), node(1), &key(1)),
-        ballot.vote(&round(), node(2), &key(2)),
+        ballot.vote(&round(), node(1), MARK, &key(1)),
+        ballot.vote(&round(), node(2), MARK, &key(2)),
     ];
     assert_eq!(
         list.verify_majority(&ballot, &round(), &votes),
         Err(MajorityRefused::NotAVoter(node(2)))
     );
     let outsider = [
-        ballot.vote(&round(), node(1), &key(1)),
-        ballot.vote(&round(), node(3), &key(3)),
+        ballot.vote(&round(), node(1), MARK, &key(1)),
+        ballot.vote(&round(), node(3), MARK, &key(3)),
     ];
     assert_eq!(
         list.verify_majority(&ballot, &round(), &outsider),
@@ -1354,14 +1402,14 @@ fn only_a_voter_on_the_list_votes() -> Outcome {
 fn a_voter_votes_once_and_with_its_own_key() -> Outcome {
     let list = voters(&[1, 2, 3])?;
     let ballot = ballot();
-    let once = ballot.vote(&round(), node(1), &key(1));
+    let once = ballot.vote(&round(), node(1), MARK, &key(1));
     assert_eq!(
         list.verify_majority(&ballot, &round(), &[once, once]),
         Err(MajorityRefused::VotedTwice(node(1)))
     );
     let borrowed = Vote {
         voter: node(2),
-        signature: once.signature,
+        ..once
     };
     assert_eq!(
         list.verify_majority(&ballot, &round(), &[once, borrowed]),
@@ -1375,7 +1423,7 @@ fn a_voter_votes_once_and_with_its_own_key() -> Outcome {
 #[test]
 fn a_majority_is_more_than_half_of_the_voters() -> Outcome {
     let ballot = ballot();
-    let vote = |seed: u8| ballot.vote(&round(), node(seed), &key(seed));
+    let vote = |seed: u8| ballot.vote(&round(), node(seed), MARK, &key(seed));
 
     let few_voters = NodeList::new(vec![
         member(1, VOTER),

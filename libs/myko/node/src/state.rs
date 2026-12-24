@@ -272,7 +272,9 @@ impl SubjectState {
                 }
             };
             if left {
-                writes.iter().for_each(|(id, write)| add(id, write));
+                for (id, write) in writes {
+                    add(id, write);
+                }
             } else {
                 standing
                     .iter()

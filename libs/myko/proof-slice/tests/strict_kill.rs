@@ -424,7 +424,8 @@ impl Said {
                         proposal.record,
                         term.list,
                     );
-                    proposal.term == *term && ballot.vote(&round, id(by), &key(by)) == *vote
+                    proposal.term == *term
+                        && ballot.vote(&round, id(by), vote.mark, &key(by)) == *vote
                 });
                 let voted = voted.unwrap_or_else(|| panic!("a vote for nothing proposed"));
                 self.votes.entry(by).or_default().insert(cast(voted));

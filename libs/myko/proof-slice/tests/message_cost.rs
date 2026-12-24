@@ -23,14 +23,14 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, Cast, ChainHead, ChainId, Change, Content, Control, Decision, Declined,
-    Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finished, Following, FoundPrincipal, Keypair,
-    LatestVote, ListProposal, ListVersion, Majors, Member, Message, Millis, Motion, NodeId,
-    NodeList, Payload, Promise, Promised, Proposal, Receipt, RecordId, RecordVersion, Removal,
-    Removed, Root, Round, Seen, Sequence, SignedReads, Signer as _, Statement, Subject, Term, Vote,
-    WallTime,
+    Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finished, Following, FoundPrincipal, Incoming,
+    Keypair, LatestVote, ListProposal, ListVersion, Majors, Member, Message, Millis, Motion,
+    NodeId, NodeList, Payload, Promise, Promised, Proposal, Receipt, RecordId, RecordVersion,
+    Removal, Removed, Root, Round, Seen, Sequence, SignedReads, Signer as _, Statement, Subject,
+    Term, Vote, WallTime,
 };
 use myko_journal::Journal as _;
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
+use myko_proof_slice::{EVERY_ROLE, Outcome, UNSEEN, Who, World, note};
 
 /// The most bytes that a thread may hold for a byte it was sent.
 const HELD: usize = 24;
@@ -216,7 +216,7 @@ impl Asked<'_> {
             ListVersion::FIRST,
         );
         let id = self.w.mesh.node(by)?.id();
-        Ok(ballot.vote(&self.term.round, id, &self.w.mesh.key(by)?))
+        Ok(ballot.vote(&self.term.round, id, UNSEEN, &self.w.mesh.key(by)?))
     }
 
     fn proposal(&self, motion: Motion, promises: Vec<Promise>) -> Outcome<Message> {
@@ -233,7 +233,7 @@ impl Asked<'_> {
 
     fn promise(&self, by: Who) -> Outcome<Promise> {
         let id = self.w.mesh.node(by)?.id();
-        Ok(self.term.promise(id, None, &self.w.mesh.key(by)?))
+        Ok(self.term.promise(id, None, UNSEEN, &self.w.mesh.key(by)?))
     }
 }
 
@@ -266,7 +266,7 @@ fn hand(w: &mut World, from: Who, to: Who, what: &str, message: &Message) -> Out
 
 /// `size` is about how long each message is.
 fn every_message(size: usize) -> Outcome {
-    let (mut w, [a, b, _]) = World::trio()?;
+    let (mut w, [a, b, c]) = World::trio()?;
     let half = size / 2;
     let name = "n".repeat(half);
     // A signature in a list takes about 230 bytes, and an empty promise 240.
@@ -288,6 +288,7 @@ fn every_message(size: usize) -> Outcome {
             .iter()
             .map(|promise| Vote {
                 voter: promise.voter,
+                mark: promise.mark,
                 signature: promise.signature,
             })
             .collect();
@@ -315,6 +316,7 @@ fn every_message(size: usize) -> Outcome {
                         Ok(SignedReads {
                             voter: stranger_id(number),
                             reads,
+                            mark: UNSEEN,
                             signature: own.signature,
                         })
                     })
@@ -345,7 +347,7 @@ fn every_message(size: usize) -> Outcome {
             Message::Promised {
                 term: term.clone(),
                 promised: Box::new(Promised {
-                    promise: term.promise(own.voter, Some(latest), &w.mesh.key(a)?),
+                    promise: term.promise(own.voter, Some(latest), UNSEEN, &w.mesh.key(a)?),
                     motion: Some(long.clone()),
                     finished: None,
                 }),
@@ -361,10 +363,10 @@ fn every_message(size: usize) -> Outcome {
         // Valid, and decided on.
         sent.push((
             "a proposal that is signed",
-            asked.proposal(plain, vec![own, asked.promise(b)?])?,
+            asked.proposal(plain, vec![own, asked.promise(c)?])?,
         ));
         let long_asked = Asked::new(&w, a, long.record(w.project))?;
-        let promises = vec![long_asked.promise(a)?, long_asked.promise(b)?];
+        let promises = vec![long_asked.promise(a)?, long_asked.promise(c)?];
         sent.push((
             "a long proposal that is signed",
             long_asked.proposal(long, promises)?,
@@ -380,17 +382,18 @@ fn every_message(size: usize) -> Outcome {
                 &Following::below(w.owner, w.project, RecordVersion(1)),
                 id,
                 majors.clone(),
+                UNSEEN,
                 &w.mesh.key(who)?,
             ))
         };
-        let ready = sorted(vec![sign(a)?, sign(b)?]);
-        let promises = vec![asked.promise(a)?, asked.promise(b)?];
+        let ready = sorted(vec![sign(a)?, sign(c)?]);
+        let promises = vec![asked.promise(a)?, asked.promise(c)?];
         let stated = ready.first().cloned();
         let whole = Motion {
             ready: ready.clone(),
             ..motion.clone()
         };
-        let votes = vec![asked.vote(&whole, a)?, asked.vote(&whole, b)?];
+        let votes = vec![asked.vote(&whole, a)?, asked.vote(&whole, c)?];
         let below = finished(&whole, votes, term.round);
         sent.push((
             "a level with its statements",
@@ -435,11 +438,11 @@ fn a_message_costs_a_small_multiple_of_its_bytes() -> Outcome {
 #[test]
 fn a_small_question_costs_what_its_answer_carries() -> Outcome {
     for (value, seen) in [(1 << 21, 0), (1, (1 << 21) / 90)] {
-        let (mut w, [a, b, _]) = World::trio()?;
+        let (mut w, [a, b, c]) = World::trio()?;
         let long = motion("note", fields(vec![field("f".into(), value, seen)])?);
         let asked = Asked::new(&w, a, long.record(w.project))?;
         let mut term = asked.term.clone();
-        let promises = vec![asked.promise(a)?, asked.promise(b)?];
+        let promises = vec![asked.promise(a)?, asked.promise(c)?];
         let proposal = asked.proposal(long, promises)?;
         let a_id = w.mesh.node(a)?.id();
         let voted = w.mesh.node_mut(b)?.answer(a_id, proposal)?;
@@ -570,6 +573,7 @@ fn every_entry(size: usize) -> Outcome {
         (0..count)
             .map(|number| Vote {
                 voter: stranger_id(number),
+                mark: UNSEEN,
                 signature,
             })
             .collect()
@@ -602,6 +606,7 @@ fn every_entry(size: usize) -> Outcome {
             .map(|number| SignedReads {
                 voter: stranger_id(number),
                 reads: majors.clone(),
+                mark: UNSEEN,
                 signature,
             })
             .collect(),
@@ -627,7 +632,17 @@ fn every_entry(size: usize) -> Outcome {
             proposal.outgoing(stranger_id(number), casts, &stranger(number))
         })
         .collect();
-    let list_change = proposal.signed(outgoing, votes(many));
+    let list_change = proposal.signed(
+        outgoing,
+        votes(many)
+            .into_iter()
+            .map(
+                |Vote {
+                     voter, signature, ..
+                 }| Incoming { voter, signature },
+            )
+            .collect(),
+    );
     let relaxed = |motion| change(&w, a, motion, Authority::Relaxed);
     let contents = [
         (

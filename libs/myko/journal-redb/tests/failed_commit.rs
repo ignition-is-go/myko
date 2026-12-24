@@ -472,6 +472,8 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
             let again = voter
                 .answer(proposer_id, asked)
                 .unwrap_or_else(|error| panic!("{error}"));
+            // What it signed and never sent is no sign that it was put back.
+            assert_eq!(voter.forgotten(), None, "step {step}");
             match only(again) {
                 Some(Message::Voted { .. }) => assert!(is_vote),
                 Some(Message::Promised { .. }) => assert!(!is_vote && !is_stored),

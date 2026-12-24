@@ -20,7 +20,7 @@ use myko_node::{
     Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome as Learned, Refusal, Shown, Step,
     Verdict, WriteError,
 };
-use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, named, note, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, UNSEEN, Who, World, head_of, named, note, relaxed};
 
 const JOB: &str = "job";
 const HOLDER: &str = "holder";
@@ -714,7 +714,14 @@ fn a_finished_record_from_a_voter_is_checked() -> Outcome {
         let ballot = motion.ballot(w.owner, project, RecordVersion(1), ListVersion::FIRST);
         let votes = voters
             .iter()
-            .map(|who| Ok(ballot.vote(&term.round, w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
+            .map(|who| {
+                Ok(ballot.vote(
+                    &term.round,
+                    w.mesh.node(*who)?.id(),
+                    UNSEEN,
+                    &w.mesh.key(*who)?,
+                ))
+            })
             .collect::<Outcome<Vec<_>>>()?;
         Ok(Finished {
             motion: motion.clone(),
@@ -993,16 +1000,17 @@ fn what_a_decision_costs() -> Outcome {
         let mut counted = Counted::new(voters)?;
         assert_eq!(counted.decide(1, numbered(1)?)?, first, "{voters} voters");
         assert_eq!(counted.decide(2, numbered(2)?)?, next, "{voters} voters");
-        // A sole voter keeps nothing but the entry.
+        // A sole voter keeps the count of its signatures beside the entry, and
+        // a proposer of several keeps its round and its vote as well.
         let notes = counted.nodes[0].journal().notes()?;
-        assert_eq!(notes.is_empty(), voters == 1);
+        assert_eq!(notes.len(), if voters == 1 { 1 } else { 2 });
     }
     // Each voter of the majority signs what it reads as well, for each change
     // anew.
     for (voters, first, next) in [
         (1, cost(3, 0, 0, 1), cost(3, 0, 0, 1)),
-        (3, cost(7, 2, 6, 4), cost(5, 2, 4, 3)),
-        (5, cost(10, 2, 12, 6), cost(7, 2, 8, 4)),
+        (3, cost(7, 2, 6, 5), cost(5, 2, 4, 4)),
+        (5, cost(10, 2, 12, 8), cost(7, 2, 8, 6)),
     ] {
         let mut counted = Counted::new(voters)?;
         assert_eq!(counted.decide(1, level(1)?)?, first, "{voters} voters");

@@ -8,8 +8,8 @@
 use std::error::Error;
 
 use myko_entry::{
-    CONTROL, Control, EntityRef, FieldEdit, FieldEdits, Keypair, Majors, Payload, RecordId, Roles,
-    Root, Seen, Signs, Subject, ThingId, TypeName,
+    CONTROL, Control, EntityRef, FieldEdit, FieldEdits, Keypair, Majors, Mark, Payload, RecordId,
+    Roles, Root, Seen, Signs, StartId, Subject, ThingId, TypeName,
 };
 
 use super::*;
@@ -21,6 +21,12 @@ const B: u8 = 2;
 const C: u8 = 3;
 const D: u8 = 4;
 const NOW: WallTime = WallTime(10);
+
+/// A signature whose voter nobody asks what it signed.
+const MARK: Mark = Mark {
+    start: StartId([7; 16]),
+    count: std::num::NonZeroU64::MIN,
+};
 
 fn key(voter: u8) -> Keypair {
     Keypair::from_seed(&[voter; 32])
@@ -65,6 +71,7 @@ fn on<'a>(nodes: &'a NodeList, voter: u8, key: &'a Keypair) -> Seat<'a, Keypair>
         list: ListVersion::FIRST,
         node: id(voter),
         key,
+        marks: Box::leak(Box::new(Marks::new(MARK.start, None))),
     }
 }
 
@@ -105,6 +112,7 @@ fn reads_for(record: u64, voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads
         &Following::below(owner(), root(), RecordVersion(record)),
         id(voter),
         majors(all)?,
+        MARK,
         &key(voter),
     ))
 }
@@ -170,14 +178,14 @@ fn forge(term: &Term, record: u64, motion: &Motion, promises: Vec<Promise>) -> O
         promises,
         vote: motion
             .ballot(term.owner, term.record.root(), record, term.list)
-            .vote(&term.round, id(proposer), &key(proposer)),
+            .vote(&term.round, id(proposer), MARK, &key(proposer)),
     })
 }
 
 fn free(term: &Term, voters: &[u8]) -> Vec<Promise> {
     voters
         .iter()
-        .map(|voter| term.promise(id(*voter), None, &key(*voter)))
+        .map(|voter| term.promise(id(*voter), None, MARK, &key(*voter)))
         .collect()
 }
 
@@ -187,7 +195,7 @@ fn finished(motion: &Motion, version: u64, signers: &[u8]) -> Finished {
     let ballot = motion.ballot(owner(), root(), version, ListVersion::FIRST);
     let votes = signers
         .iter()
-        .map(|voter| ballot.vote(&round, id(*voter), &key(*voter)))
+        .map(|voter| ballot.vote(&round, id(*voter), MARK, &key(*voter)))
         .collect();
     Finished {
         motion: motion.clone(),
@@ -212,11 +220,11 @@ fn refused(why: ProposalRefused) -> Result<Memory, Unsigned> {
     Err(Unsigned::Refused(why))
 }
 
-fn own_round(number: u64, proposer: u8) -> Option<OwnRound> {
-    Some(OwnRound {
+fn own_round(number: u64, proposer: u8) -> OwnRound {
+    OwnRound {
         list: ListVersion::FIRST,
         round: round(number, proposer),
-    })
+    }
 }
 
 /// What `seat` answers to `term`, and what it keeps after.
@@ -236,7 +244,7 @@ fn promises(
 /// What a voter keeps that promised this round and signed nothing.
 fn at(number: u64, proposer: u8) -> Memory {
     Memory {
-        promised: own_round(number, proposer),
+        promised: Some(own_round(number, proposer)),
         ..Memory::default()
     }
 }
@@ -254,30 +262,34 @@ fn a_voter_goes_up_by_one_number_at_most() -> Outcome {
     for number in [0, 2, 3, u64::MAX] {
         assert_eq!(a.take_round(None, round(number, B)), Err(None));
     }
-    assert_eq!(
-        a.take_round(None, round(1, high)),
-        Ok(own_round(1, high).ok_or("a round")?)
-    );
+    assert_eq!(a.take_round(None, round(1, high)), Ok(own_round(1, high)));
     let own = Err(Some(round(4, low)));
     for (number, proposer) in [(6, low), (6, high), (u64::MAX, high), (4, low), (3, high)] {
         assert_eq!(
-            a.take_round(own_round(4, low), round(number, proposer)),
+            a.take_round(Some(own_round(4, low)), round(number, proposer)),
             own
         );
         let term = plain_term(number, proposer)?;
         assert_eq!(
             promises(&a, &at(4, low), &term).err(),
-            Some(own.clone().err().flatten())
+            Some(own.err().flatten())
         );
     }
     for (number, proposer) in [(4, high), (5, low), (5, high)] {
         assert_eq!(
-            a.take_round(own_round(4, low), round(number, proposer)),
-            Ok(own_round(number, proposer).ok_or("a round")?)
+            a.take_round(Some(own_round(4, low)), round(number, proposer)),
+            Ok(own_round(number, proposer))
         );
     }
-    assert_eq!(later.take_round(own_round(4, low), round(2, B)), Err(None));
-    assert!(later.take_round(own_round(4, low), round(1, B)).is_ok());
+    assert_eq!(
+        later.take_round(Some(own_round(4, low)), round(2, B)),
+        Err(None)
+    );
+    assert!(
+        later
+            .take_round(Some(own_round(4, low)), round(1, B))
+            .is_ok()
+    );
     // A vote needs no promise by this voter and is under no such bound.
     let term = plain_term(9, B)?;
     let proposal = forge(&term, 1, &motion("x")?, free(&term, &[B, C]))?;
@@ -306,7 +318,7 @@ fn signing_in_a_round_promises_it() -> Outcome {
         &forge(&two, 1, &z, free(&two, &[A, C]))?,
     )?
     .map_err(|_| "B signs in the higher round")?;
-    assert_eq!(memory.promised, own_round(2, C));
+    assert_eq!(memory.promised, Some(own_round(2, C)));
     let late = forge(&one, 1, &x, free(&one, &[A, B]))?;
     assert_eq!(
         ask(&voters, B, &memory, &late)?,
@@ -519,7 +531,7 @@ fn a_voter_refuses_a_proposal_that_breaks_a_rule() -> Outcome {
     // B signs the same change in A's round.
     let bs_vote = x
         .ballot(owner(), root(), RecordVersion(1), ListVersion::FIRST)
-        .vote(&term.round, id(B), &key(B));
+        .vote(&term.round, id(B), MARK, &key(B));
     let not_the_proposers = [
         Proposal {
             vote: other_vote,
@@ -652,7 +664,7 @@ fn a_proposal_follows_the_highest_vote_shown() -> Outcome {
     let first = ListVersion::FIRST;
     let shown = |votes: [LatestVote; 2]| {
         [(A, votes[0]), (B, votes[1])]
-            .map(|(voter, vote)| term.promise(id(voter), Some(vote), &key(voter)))
+            .map(|(voter, vote)| term.promise(id(voter), Some(vote), MARK, &key(voter)))
             .to_vec()
     };
     // y is always the higher of the two.
@@ -716,14 +728,14 @@ fn a_proposer_checks_what_a_promise_shows() -> Outcome {
         change: motion.hash(),
     };
     let says = |voter: u8, latest, motion: Option<&Motion>, finished| Promised {
-        promise: term.promise(id(voter), latest, &key(voter)),
+        promise: term.promise(id(voter), latest, MARK, &key(voter)),
         motion: motion.cloned(),
         finished,
     };
     let wish = (RecordVersion(1), y.clone());
     let attempt = || Attempt::new(term.clone(), Some(wish.clone()), NOW);
     let stray = Promised {
-        promise: plain_term(4, A)?.promise(id(B), None, &key(B)),
+        promise: plain_term(4, A)?.promise(id(B), None, MARK, &key(B)),
         motion: None,
         finished: None,
     };
@@ -808,7 +820,7 @@ fn a_proposer_counts_votes_for_its_own_proposal() -> Outcome {
     let vote = |motion: &Motion, number, voter: u8| {
         motion
             .ballot(owner(), root(), RecordVersion(1), ListVersion::FIRST)
-            .vote(&round(number, A), id(voter), &key(voter))
+            .vote(&round(number, A), id(voter), MARK, &key(voter))
     };
     assert_eq!(attempt.voted(&a, vote(&x, 1, B)), None);
     for voter in [B, C] {
@@ -816,7 +828,7 @@ fn a_proposer_counts_votes_for_its_own_proposal() -> Outcome {
         attempt.promised(
             &a,
             Promised {
-                promise: term.promise(id(voter), None, &key(voter)),
+                promise: term.promise(id(voter), None, MARK, &key(voter)),
                 motion: None,
                 finished: None,
             },
@@ -1022,7 +1034,7 @@ fn a_proposer_needs_the_statements_of_a_level() -> Outcome {
             change: motion.hash(),
         });
         Promised {
-            promise: term.promise(id(B), latest, &key(B)),
+            promise: term.promise(id(B), latest, MARK, &key(B)),
             motion: motion.cloned(),
             finished: None,
         }

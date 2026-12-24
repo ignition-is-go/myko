@@ -13,10 +13,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     Decision, Declined, Finished, Following, LatestVote, ListVersion, MajorityRefused, Majors,
-    Malformed, Member, Memory, Motion, NodeId, NodeList, OwnRound, PrincipalId, Promise, Promised,
-    Proposal, PublicKey, RecordId, RecordVersion, Round, SignedReads, Signer, Term, Vote, WallTime,
-    is_majority,
+    Malformed, Mark, Member, Memory, Message, Motion, NodeId, NodeList, OwnRound, PrincipalId,
+    Promise, Promised, Proposal, PublicKey, RecordId, RecordVersion, Round, SignedReads, Signer,
+    Term, Vote, WallTime, is_majority,
 };
+
+use crate::marks::Marks;
 
 /// Why a voter does not sign a proposal that an honest proposer never sends.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -110,6 +112,7 @@ pub struct Seat<'a, S> {
     pub list: ListVersion,
     pub node: NodeId,
     pub key: &'a S,
+    pub marks: &'a Marks,
 }
 
 impl<S: Signer> Seat<'_, S> {
@@ -127,6 +130,109 @@ impl<S: Signer> Seat<'_, S> {
         finished.verify(self.owner, term.record.root(), self.nodes, self.list)
     }
 
+    /// A mark that this voter signed `message` with, or a part of it, and
+    /// that its journal does not count. `None` when it forgot nothing that
+    /// the message shows.
+    ///
+    /// Anybody can write a mark, so only one with a signature that holds
+    /// tells anything. None is checked for a mark that the journal counts.
+    pub fn forgotten_in(&self, message: &Message, attempt: Option<&Attempt>) -> Option<Mark> {
+        let term = message.term();
+        let finished = |one: &Finished| self.forgotten_by(term, one);
+        let promised = |promise: &Promise| {
+            self.forgets(promise.voter, promise.mark, |key| {
+                term.is_promised(promise, key)
+            })
+        };
+        let voted = |motion: &Motion, record, vote: &Vote| {
+            self.forgets(vote.voter, vote.mark, |key| {
+                motion
+                    .ballot(self.owner, term.record.root(), record, self.list)
+                    .is_voted(&term.round, vote, key)
+            })
+        };
+        match message {
+            Message::Prepare { .. }
+            | Message::Declined {
+                why: Declined::At(_),
+                ..
+            } => None,
+            Message::Promised { promised: all, .. } => promised(&all.promise)
+                .or_else(|| {
+                    let (latest, motion) = all.promise.latest.zip(all.motion.as_ref())?;
+                    self.forgotten_ready(term, motion, latest.record)
+                })
+                .or_else(|| all.finished.as_ref().and_then(finished)),
+            Message::Propose(all) => voted(&all.motion, all.record, &all.vote)
+                .or_else(|| all.promises.iter().find_map(promised))
+                .or_else(|| self.forgotten_ready(term, &all.motion, all.record))
+                .or_else(|| all.below.as_ref().and_then(finished)),
+            Message::Voted { vote, .. } => {
+                let mine = attempt?.proposal().filter(|mine| mine.term == *term)?;
+                voted(&mine.motion, mine.record, vote)
+            }
+            Message::Declined {
+                why: Declined::Finished(one),
+                ..
+            } => finished(one),
+            Message::AskReads { below, .. } => below.as_deref().and_then(finished),
+            Message::Reads { stated, .. } => {
+                let (version, _) = attempt?.wish.as_ref()?;
+                self.forgotten_reads(term, stated.as_ref()?, *version)
+            }
+        }
+    }
+
+    /// As [`Seat::forgotten_in`], of a finished version of the record of
+    /// `term`.
+    pub fn forgotten_by(&self, term: &Term, finished: &Finished) -> Option<Mark> {
+        let Finished { motion, decision } = finished;
+        decision
+            .votes()
+            .iter()
+            .find_map(|vote| {
+                self.forgets(vote.voter, vote.mark, |key| {
+                    motion
+                        .ballot(
+                            self.owner,
+                            term.record.root(),
+                            decision.record,
+                            decision.list,
+                        )
+                        .is_voted(&decision.round, vote, key)
+                })
+            })
+            .or_else(|| self.forgotten_ready(term, motion, decision.record))
+    }
+
+    fn forgotten_ready(&self, term: &Term, motion: &Motion, record: RecordVersion) -> Option<Mark> {
+        motion
+            .ready
+            .iter()
+            .find_map(|stated| self.forgotten_reads(term, stated, record))
+    }
+
+    fn forgotten_reads(
+        &self,
+        term: &Term,
+        stated: &SignedReads,
+        record: RecordVersion,
+    ) -> Option<Mark> {
+        self.forgets(stated.voter, stated.mark, |_| {
+            stated.is_signed(&self.following(&term.record, record), self.nodes)
+        })
+    }
+
+    fn forgets(
+        &self,
+        signer: NodeId,
+        mark: Mark,
+        is_signed: impl FnOnce(&PublicKey) -> bool,
+    ) -> Option<Mark> {
+        (signer == self.node && !self.marks.counts(&mark) && is_signed(&self.key.public()))
+            .then_some(mark)
+    }
+
     /// This voter's own round, of the one it `promised` last: the highest it
     /// promised or signed in under the list it votes under now.
     pub fn own_round(&self, promised: Option<OwnRound>) -> Option<Round> {
@@ -137,7 +243,7 @@ impl<S: Signer> Seat<'_, S> {
 
     /// The change that a statement of readiness is for, when that change is
     /// version `record` of the level of the root of `of`.
-    fn following(&self, of: &RecordId, record: RecordVersion) -> Following {
+    const fn following(&self, of: &RecordId, record: RecordVersion) -> Following {
         Following::below(self.owner, of.root(), record)
     }
 
@@ -179,7 +285,7 @@ impl<S: Signer> Seat<'_, S> {
             .map(|(vote, motion, _)| (vote, motion))
             .unzip();
         let promised = Promised {
-            promise: term.promise(self.node, latest, self.key),
+            promise: term.promise(self.node, latest, self.marks.next(), self.key),
             motion,
             finished: memory.finished,
         };
@@ -198,7 +304,7 @@ impl<S: Signer> Seat<'_, S> {
         let ballot = proposal
             .motion
             .ballot(self.owner, term.record.root(), *record, self.list);
-        let vote = ballot.vote(&term.round, self.node, self.key);
+        let vote = ballot.vote(&term.round, self.node, self.marks.next(), self.key);
         Ok((self.remember(memory, proposal, now), vote))
     }
 
@@ -211,10 +317,9 @@ impl<S: Signer> Seat<'_, S> {
             .motion
             .ballot(self.owner, root, proposal.record, self.list);
         let is_the_proposers = proposal.vote.voter == term.round.proposer
-            && self.key_of(&proposal.vote.voter).is_some_and(|key| {
-                key.verify(&ballot.signing_bytes(&term.round), &proposal.vote.signature)
-                    .is_ok()
-            });
+            && self
+                .key_of(&proposal.vote.voter)
+                .is_some_and(|key| ballot.is_voted(&term.round, &proposal.vote, &key));
         if !is_the_proposers {
             return Err(ProposalRefused::NotTheProposers.into());
         }
@@ -313,7 +418,7 @@ impl<S: Signer> Seat<'_, S> {
             Choice::Unready(below) => Choice::Unready(below),
             Choice::Propose(version, motion, below) => {
                 let ballot = motion.ballot(self.owner, term.record.root(), version, self.list);
-                let vote = ballot.vote(&term.round, self.node, self.key);
+                let vote = ballot.vote(&term.round, self.node, self.marks.next(), self.key);
                 let decision = Decision::new(version, self.list, term.round, vec![vote]);
                 Choice::Propose(version, Finished { motion, decision }, below)
             }
@@ -614,11 +719,13 @@ impl Attempt {
                 .map_err(|round| Unsigned::Declined(Declined::At(round)))?;
             let latest = memory.latest.as_ref().map(|(vote, ..)| *vote);
             self.promises = self.heard.values().map(|heard| heard.promise).collect();
-            self.promises
-                .push(self.term.promise(seat.node, latest, seat.key));
+            self.promises.push(
+                self.term
+                    .promise(seat.node, latest, seat.marks.next(), seat.key),
+            );
         }
         let ballot = motion.ballot(seat.owner, self.term.record.root(), record, seat.list);
-        let vote = ballot.vote(&self.term.round, seat.node, seat.key);
+        let vote = ballot.vote(&self.term.round, seat.node, seat.marks.next(), seat.key);
         let proposal = Proposal {
             term: self.term.clone(),
             record,
@@ -642,9 +749,10 @@ impl Attempt {
         }
         let round = self.term.round;
         let ballot = motion.ballot(seat.owner, self.term.record.root(), *record, seat.list);
-        seat.key_of(&vote.voter)?
-            .verify(&ballot.signing_bytes(&round), &vote.signature)
-            .ok()?;
+        let key = seat.key_of(&vote.voter)?;
+        if !ballot.is_voted(&round, &vote, &key) {
+            return None;
+        }
         self.votes.insert(vote.voter, vote);
         is_majority(self.votes.len(), seat.nodes.voters()).then(|| Finished {
             motion: motion.clone(),
