@@ -2359,6 +2359,10 @@ impl GraphIndex {
             .get(&entity.entity_type)
             .and_then(|store| store.get_value(&entity.id))
             .is_some()
+            || self
+                .registry
+                .unloaded()
+                .has(&entity.entity_type, &entity.id)
     }
 
     fn pair_key(

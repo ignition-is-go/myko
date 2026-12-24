@@ -20,7 +20,7 @@ use std::{
 // The macros name `crate::` inside myko's own package, tests included.
 pub use myko::*;
 use myko::{
-    prelude::{AnyItem, Eventable},
+    prelude::{AnyItem, Eventable, ToValue as _},
     server::{
         HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
         PartitionKey, PartitionSchema, PersistError, ProposedState, RelationshipManager,
@@ -431,6 +431,40 @@ fn deleting_a_shared_parent_deletes_its_children_in_every_partition_once() {
             "{id}'s delete is logged once: {notes:?}"
         );
     }
+}
+
+/// A note whose room is not open waits outside every partition, and one that does not
+/// decode is not loaded. Both exist.
+#[test]
+fn a_start_keeps_the_child_of_a_parent_no_partition_holds() {
+    let _serial = SERIAL.lock();
+    let log = Log::default();
+    let root = root_logging(&log).with_partitions(schema());
+    let mut load = root.load_log();
+    let logged = |item: &dyn AnyItem| {
+        MEvent::set_from_value(item.entity_type(), item.to_value(), "another-host")
+    };
+    load.push(&logged(&room("a")));
+    load.push(&logged(&folder("f")));
+    load.push(&logged(&note("c", "waits")));
+    load.push(&MEvent::set_from_value(
+        PrlNote::ENTITY_NAME_STATIC,
+        serde_json::json!({ "id": "unreadable", "room": "a", "folderId": 7 }),
+        "another-host",
+    ));
+    load.push(&logged(&line("a", "of-waiting", "waits")));
+    load.push(&logged(&line("a", "of-unreadable", "unreadable")));
+    load.push(&logged(&line("a", "orphan", "none")));
+    let summary = load.finish().expect("load");
+    assert_eq!(summary.held.values().sum::<usize>(), 1, "{summary}");
+    RelationshipManager::new()
+        .establish_relations(&root)
+        .expect("relations");
+    let a = root.partition(&PartitionKey::new("a")).expect("room a");
+    settle(&a);
+    assert!(has(&a, PrlLine::ENTITY_NAME_STATIC, "of-waiting"));
+    assert!(has(&a, PrlLine::ENTITY_NAME_STATIC, "of-unreadable"));
+    assert!(!has(&a, PrlLine::ENTITY_NAME_STATIC, "orphan"));
 }
 
 #[test]

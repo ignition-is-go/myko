@@ -1765,6 +1765,30 @@ impl Partitions {
         held
     }
 
+    /// The rows of `entity_type` held outside every partition.
+    pub(crate) fn held_of(&self, entity_type: &str) -> Vec<Item> {
+        let mut held: Vec<Item> = self
+            .held
+            .lock()
+            .values()
+            .flatten()
+            .filter(|row| row.entity_type() == entity_type)
+            .cloned()
+            .collect();
+        if let Some(placements) = self.placements.get(entity_type) {
+            held.extend(
+                placements
+                    .rows
+                    .iter()
+                    .filter_map(|entry| match entry.value() {
+                        Placement::Held(row) => Some(Arc::clone(row)),
+                        _ => None,
+                    }),
+            );
+        }
+        held
+    }
+
     pub(crate) fn get(&self, key: &PartitionKey) -> Option<Arc<Partition>> {
         self.open.get(key).map(|partition| Arc::clone(&partition))
     }

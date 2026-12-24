@@ -7,7 +7,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 
 use std::{
-    sync::Arc,
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -18,6 +22,102 @@ use myko::{
     store::StoreRegistry,
 };
 use myko_server::{MykoServer, postgres::PostgresConfig};
+
+/// Whether the running build reads the shape the `Kept` rows are written in.
+static READS_THE_SHAPE: AtomicBool = AtomicBool::new(true);
+
+/// Fails as a field does whose type another build changed.
+fn in_shape<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    if READS_THE_SHAPE.load(Ordering::SeqCst) {
+        T::deserialize(deserializer)
+    } else {
+        Err(serde::de::Error::custom("written in another build's shape"))
+    }
+}
+
+pub mod kept_parent {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct KeptParent {
+        #[serde(deserialize_with = "crate::in_shape")]
+        pub label: String,
+    }
+}
+
+pub mod kept_child {
+    use myko::prelude::*;
+
+    use super::kept_parent::{KeptParent, KeptParentId};
+
+    #[myko_item]
+    pub struct KeptChild {
+        #[belongs_to(KeptParent)]
+        pub parent_id: KeptParentId,
+    }
+}
+
+pub mod kept_foreign_child {
+    use myko::prelude::*;
+
+    // No type is registered under this name, as when only another service has it.
+    use super::kept_parent::{KeptParent as UnregisteredParent, KeptParentId};
+
+    #[myko_item]
+    pub struct KeptForeignChild {
+        #[belongs_to(UnregisteredParent)]
+        pub parent_id: KeptParentId,
+    }
+}
+
+pub mod kept_part {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct KeptPart {
+        pub label: String,
+    }
+}
+
+pub mod kept_owner {
+    use myko::prelude::*;
+
+    use super::kept_part::KeptPartId;
+
+    #[myko_item]
+    pub struct KeptOwner {
+        #[serde(deserialize_with = "crate::in_shape")]
+        #[owns_many(KeptPart)]
+        pub parts: Vec<KeptPartId>,
+    }
+}
+
+pub mod kept_topic {
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct KeptTopic {
+        pub label: String,
+    }
+}
+
+pub mod kept_settings {
+    use myko::prelude::*;
+
+    use super::kept_topic::{KeptTopic, KeptTopicId};
+
+    /// Made for each topic, then changed by a user.
+    #[myko_item]
+    pub struct KeptSettings {
+        #[ensure_for(KeptTopic)]
+        pub topic_id: KeptTopicId,
+        #[serde(deserialize_with = "crate::in_shape")]
+        #[default_value("default")]
+        pub label: String,
+    }
+}
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -405,5 +505,119 @@ fn a_host_loads_every_registered_type_and_skips_another_services_types() -> Test
         }
         assert!(held.get(FOREIGN).is_none(), "{store} has a {FOREIGN} store");
     }
+    Ok(())
+}
+
+/// Every `Kept` row the log holds now, by `type id`.
+fn live_rows(
+    client: &mut postgres::Client,
+    table: &str,
+) -> TestResult<BTreeMap<String, serde_json::Value>> {
+    client
+        .query(
+            &format!(
+                "SELECT item_type, item_id, (event->'item')::text FROM \"{table}_latest\" \
+                 WHERE change_type = 'SET' AND item_type LIKE 'Kept%'"
+            ),
+            &[],
+        )?
+        .iter()
+        .map(|row| {
+            let key = format!("{} {}", row.get::<_, &str>(0), row.get::<_, &str>(1));
+            Ok((key, serde_json::from_str(row.get(2))?))
+        })
+        .collect()
+}
+
+/// Starts a server as `run` does, and returns once all that the start wrote is stored.
+fn start_and_store(fx: &Fixture) -> TestResult<Arc<MykoServer>> {
+    let host = fx.host()?;
+    host.establish_relations();
+    let mark = uuid::Uuid::new_v4().to_string();
+    host.ctx().set(&status(&mark, "stored after the start"))?;
+    let mut client = fx.client()?;
+    let stored = format!("SELECT 1 FROM \"{}\" WHERE item_id = $1", fx.config.table);
+    wait_for("the writes of the start", || {
+        client
+            .query_opt(&stored, &[&mark])
+            .is_ok_and(|row| row.is_some())
+    })?;
+    Ok(host)
+}
+
+/// A build that cannot read a parent starts once, then the build that can. No row that
+/// belongs to the parent is lost or changed, and true orphans are still removed.
+#[test]
+#[ignore = "requires an isolated MYKO_PROVENANCE_TEST_POSTGRES database"]
+fn a_start_keeps_what_belongs_to_a_row_it_did_not_load() -> TestResult {
+    let fx = Fixture::new("start_with_unloaded_parents")?;
+    myko_server::postgres::migrate(&fx.config)?;
+    let mut client = fx.client()?;
+    let settings = myko::relationship::ensure_for_id("KeptSettings", &["t".into()]);
+    let rows = [
+        ("KeptParent", "p", serde_json::json!({ "label": "kept" })),
+        ("KeptChild", "c", serde_json::json!({ "parentId": "p" })),
+        (
+            "KeptChild",
+            "orphan",
+            serde_json::json!({ "parentId": "none" }),
+        ),
+        (
+            "UnregisteredParent",
+            "u",
+            serde_json::json!({ "reading": 42 }),
+        ),
+        (
+            "KeptForeignChild",
+            "f",
+            serde_json::json!({ "parentId": "u" }),
+        ),
+        (
+            "KeptForeignChild",
+            "orphan",
+            serde_json::json!({ "parentId": "none" }),
+        ),
+        ("KeptOwner", "o", serde_json::json!({ "parts": ["part"] })),
+        ("KeptPart", "part", serde_json::json!({ "label": "" })),
+        ("KeptPart", "orphan", serde_json::json!({ "label": "" })),
+        ("KeptTopic", "t", serde_json::json!({ "label": "" })),
+        (
+            "KeptSettings",
+            &*settings,
+            serde_json::json!({ "topicId": "t", "label": "changed by a user" }),
+        ),
+    ];
+    let mut before = BTreeMap::new();
+    for (kind, id, mut item) in rows {
+        item.as_object_mut()
+            .ok_or("a row is an object")?
+            .insert("id".into(), id.into());
+        let event = MEvent::set_from_value(kind, item.clone(), &fx.source);
+        insert_event(&mut client, &fx.config.table, &fx.source, id, &event, None)?;
+        if kind.starts_with("Kept") && id != "orphan" {
+            before.insert(format!("{kind} {id}"), item);
+        }
+    }
+
+    READS_THE_SHAPE.store(false, Ordering::SeqCst);
+    let started = start_and_store(&fx);
+    READS_THE_SHAPE.store(true, Ordering::SeqCst);
+    drop(started?);
+    let after_other_build = live_rows(&mut client, &fx.config.table)?;
+
+    let host = start_and_store(&fx)?;
+    assert_eq!(live_rows(&mut client, &fx.config.table)?, before);
+    let ctx = host.ctx();
+    for (kind, id) in before.keys().filter_map(|key| key.split_once(' ')) {
+        assert!(holds(&ctx.registry, kind, id), "{kind} {id} is not loaded");
+    }
+
+    // Which parts an unreadable owner lists is not known, so only that orphan waited.
+    let mut expected = before;
+    expected.insert(
+        "KeptPart orphan".into(),
+        serde_json::json!({ "id": "orphan", "label": "" }),
+    );
+    assert_eq!(after_other_build, expected);
     Ok(())
 }

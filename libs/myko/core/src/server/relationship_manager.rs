@@ -6,6 +6,14 @@
 //! Uses `MykoServerContext` for queries and event publishing, keeping this module
 //! decoupled from direct store and event processor access.
 //!
+//! # Rows that are not loaded
+//!
+//! A row that this server did not load is not absent, and
+//! `StoreRegistry::unloaded` knows it. Its children are no orphans, and an
+//! ensured entity that is not loaded is not made again over it. What an unloaded
+//! owner lists cannot be read, so while there is one, no child of that
+//! `owns_many` relation is taken for an orphan.
+//!
 //! # Relationship Types
 //!
 //! ## `BelongsTo` (Foreign Key)
@@ -84,7 +92,7 @@ use std::{
 
 use dashmap::DashMap;
 use hyphae::{Gettable, Materialize};
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use super::{MykoServerContext, persister::PersistError};
 use crate::{
@@ -1066,6 +1074,11 @@ impl RelationshipManager {
         if !ctx.holds(entity.as_ref()) {
             return Ok(false);
         }
+        // The id follows from the combination, so a SET would replace the row
+        // that was not loaded.
+        if ctx.registry.unloaded().has(lookup.local_type, &entity.id()) {
+            return Ok(false);
+        }
         let reservation = (lookup.local_type, combo.to_vec());
         {
             let mut in_flight = self
@@ -1270,7 +1283,9 @@ impl RelationshipManager {
                 for child in &children {
                     // Use the typed extractor to get the FK value
                     if let Some(fk_value) = (lookup.extract_fk)(child.as_any()) {
-                        if parent_ids.contains(&fk_value) {
+                        if parent_ids.contains(&fk_value)
+                            || ctx.registry.unloaded().has(lookup.foreign_type, &fk_value)
+                        {
                             valid_count = valid_count.saturating_add(1);
                         } else {
                             debug!(
@@ -1322,8 +1337,17 @@ impl RelationshipManager {
                 .iter()
                 .filter(|lookup| ctx.stores_here(lookup.foreign_type))
             {
+                if ctx.registry.unloaded().has_any(parent_type) {
+                    warn!(
+                        "RelationshipManager: {} ->> {}: some {} rows are not loaded, so orphans are left in place",
+                        parent_type, lookup.foreign_type, parent_type
+                    );
+                    continue;
+                }
+
                 // Get all child IDs referenced by parents using typed extractors
-                let parents = Self::get_all_items(ctx, parent_type);
+                let mut parents = Self::get_all_items(ctx, parent_type);
+                parents.extend(Self::held_outside(ctx, parent_type));
                 let mut referenced_ids: HashSet<Arc<str>> = HashSet::new();
 
                 trace!(
@@ -1450,8 +1474,8 @@ impl RelationshipManager {
     // Query helpers (using MykoServerContext)
     // ─────────────────────────────────────────────────────────────────────────────
 
-    /// Every row of a parent type: in every partition for a partitioned
-    /// type, read now.
+    /// Every loaded row of a parent type, read now: for a partitioned type, in
+    /// every partition and outside them.
     fn get_all_parents(ctx: &MykoServerContext, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
         let mut parents = Self::get_all_items(ctx, entity_type);
         if ctx.partition_key().is_some() {
@@ -1461,7 +1485,15 @@ impl RelationshipManager {
                     .flat_map(|(_, rows)| rows),
             );
         }
+        parents.extend(Self::held_outside(ctx, entity_type));
         parents
+    }
+
+    /// The rows of a type that wait outside every partition.
+    fn held_outside(ctx: &MykoServerContext, entity_type: &str) -> Vec<Arc<dyn AnyItem>> {
+        ctx.partitions()
+            .map(|partitions| partitions.held_of(entity_type))
+            .unwrap_or_default()
     }
 
     /// Get an entity by ID

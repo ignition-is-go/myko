@@ -86,6 +86,7 @@ impl LogLoad {
             return;
         }
         let Some(item) = self.ctx.parse_logged(event) else {
+            self.ctx.note_unloaded(event);
             let count = self
                 .summary
                 .unreadable

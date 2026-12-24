@@ -19,6 +19,7 @@ use confique::Config as _;
 use myko::{
     event::{MEvent, MEventType},
     hyphae::{Cell, CellImmutable, CellMutable, Mutable},
+    relationship::Relation,
     server::{
         CheckedPersistError, CommittedHistoryEvent, EventRecord, HandlerRegistry, HistoryEntityKey,
         HistoryEvent, HistoryPage, MykoServerContext, PersistError, PersistHealth, Persister,
@@ -1408,7 +1409,17 @@ fn load_consumer_snapshot(
         let event_json: String = row.get(1);
         match MEvent::from_str_trim(&event_json) {
             Ok(event) => loading.push(&event),
-            Err(error) => error!("Invalid postgres snapshot row id={id}: {error}"),
+            Err(error) => {
+                error!("Invalid postgres snapshot row id={id}: {error}");
+                // The row exists all the same. No type decodes from null, so it is
+                // counted as unreadable and nothing is removed for want of it.
+                let item_type: &str = row.get(2);
+                loading.push(&MEvent::set_from_value(
+                    item_type,
+                    serde_json::Value::Null,
+                    "",
+                ));
+            }
         }
         count = count.saturating_add(1);
     }
@@ -1432,21 +1443,40 @@ fn load_consumer_snapshot(
     Ok((high_water, count, gaps))
 }
 
-/// Types whose events this server can parse; the snapshot only hydrates those.
+/// Types this server does not register and its children name as their parent. It loads
+/// none of their rows, and reads them to tell an orphan from a child of such a row.
+fn unregistered_parent_types(
+    handler_registry: &HandlerRegistry,
+) -> impl Iterator<Item = String> + '_ {
+    myko::relationship::iter_relations().filter_map(|registration| match registration.relation {
+        Relation::BelongsTo { foreign_type, .. }
+            if handler_registry.item_parser(foreign_type).is_none() =>
+        {
+            Some(foreign_type.to_owned())
+        }
+        _ => None,
+    })
+}
+
+/// Types whose rows the snapshot reads: those this server can parse, and the parents it
+/// cannot.
 fn snapshot_item_types(handler_registry: &HandlerRegistry) -> Vec<String> {
     let mut types: Vec<String> = handler_registry
         .entity_types()
         .map(ToString::to_string)
+        .chain(unregistered_parent_types(handler_registry))
         .collect();
     types.sort();
+    types.dedup();
     types
 }
 
-/// Parseable types plus their history storage aliases, which tailing observes for history feeds.
+/// Snapshot types plus their history storage aliases, which tailing observes for history feeds.
 fn tailed_item_types(handler_registry: &HandlerRegistry) -> Vec<String> {
     let mut types: Vec<String> = handler_registry
         .entity_types()
         .flat_map(|kind| myko::server::history_storage_types(kind))
+        .chain(unregistered_parent_types(handler_registry))
         .collect();
     types.sort();
     types.dedup();
@@ -1467,7 +1497,7 @@ fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
     let events = qi(table);
     match source {
         SnapshotSource::LatestTable => format!(
-            "SELECT last_id, event::text FROM {} \
+            "SELECT last_id, event::text, item_type FROM {} \
              WHERE change_type = 'SET' AND item_type = ANY($2) AND last_id <= $1 ORDER BY last_id ASC",
             qi(&format!("{table}_latest"))
         ),
@@ -1494,7 +1524,7 @@ fn snapshot_sql(table: &str, source: SnapshotSource) -> String {
                     LIMIT 1
                 ) next
             )
-            SELECT e.id, e.event::text
+            SELECT e.id, e.event::text, e.item_type
             FROM latest
             JOIN {events} e ON e.id = latest.id
             WHERE e.change_type = 'SET'
