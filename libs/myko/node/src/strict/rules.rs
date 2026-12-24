@@ -913,6 +913,145 @@ fn a_change_is_judged_by_itself_and_the_version_below() -> Outcome {
     Ok(())
 }
 
+/// A level carries what a majority of the voters reads. A voter asks for that
+/// and for nothing about its own build. The version is the same with other
+/// statements, since they stand outside its hash.
+#[test]
+fn a_voter_signs_a_level_that_a_majority_reads() -> Outcome {
+    let voters = [A, B, C];
+    let raises = [("package", 3)];
+    let term = term(bare_level(&raises)?.record(root()), 1, A);
+    let with = |mut ready: Vec<SignedReads>| -> Outcome<Proposal> {
+        ready.sort_by_key(|stated| stated.voter);
+        let level = Motion {
+            ready,
+            ..bare_level(&raises)?
+        };
+        forge(&term, 1, &level, free(&term, &[A, B]))
+    };
+    let of_another = SignedReads {
+        voter: id(B),
+        ..reads(A, &raises)?
+    };
+    let minority = |signed| MajorityRefused::Minority { signed, voters: 3 };
+    for (ready, why) in [
+        (vec![], minority(0)),
+        (vec![reads(A, &raises)?], minority(1)),
+        (
+            vec![reads(A, &raises)?, reads(B, &[("package", 2)])?],
+            MajorityRefused::DoesNotRead(id(B)),
+        ),
+        (
+            vec![reads(A, &raises)?, reads(B, &[("other", 3)])?],
+            MajorityRefused::DoesNotRead(id(B)),
+        ),
+        (
+            vec![reads(A, &raises)?, of_another],
+            MajorityRefused::BadSignature(id(B)),
+        ),
+        (
+            vec![reads(A, &raises)?, reads(5, &raises)?],
+            MajorityRefused::NotAVoter(id(5)),
+        ),
+    ] {
+        assert_eq!(
+            ask(&voters, C, &Memory::default(), &with(ready)?)?,
+            refused(ProposalRefused::NotReady(why))
+        );
+    }
+    let of_a_b = with(vec![reads(A, &raises)?, reads(B, &raises)?])?;
+    let kept = ask(&voters, C, &Memory::default(), &of_a_b)?.map_err(|_| "a majority reads it")?;
+    // The same change with what others read is the same change.
+    let of_b_c = with(vec![reads(B, &[("package", 9)])?, reads(C, &raises)?])?;
+    assert_eq!(of_a_b.motion.hash(), of_b_c.motion.hash());
+    assert!(ask(&voters, C, &kept, &of_b_c)?.is_ok());
+    Ok(())
+}
+
+/// A proposer that is free waits for the statements. One that is obliged to a
+/// level proposes it with those it was shown, and a promise that shows it
+/// without them is no promise.
+#[test]
+fn a_proposer_needs_the_statements_of_a_level() -> Outcome {
+    let nodes = list(&[A, B, C])?;
+    let a_key = key(A);
+    let a = on(&nodes, A, &a_key);
+    let raises = [("package", 3)];
+    let (bare, whole) = (bare_level(&raises)?, levels(&raises)?);
+    let term = term(bare.record(root()), 5, A);
+    let none = Memory::default();
+    let shows = |motion: Option<&Motion>| {
+        let latest = motion.map(|motion| LatestVote {
+            record: RecordVersion(1),
+            list: ListVersion::FIRST,
+            round: round(2, B),
+            change: motion.hash(),
+        });
+        Promised {
+            promise: term.promise(id(B), latest, &key(B)),
+            motion: motion.cloned(),
+            finished: None,
+        }
+    };
+    let wish = Some((RecordVersion(1), bare.clone()));
+    let mut free = Attempt::new(term.clone(), wish.clone(), NOW);
+    assert!(free.promised(&a, shows(None)));
+    assert!(matches!(free.choose(&none)?, Choice::Unready));
+    for (stated, makes_it) in [
+        (reads(A, &raises)?, false),
+        (reads(A, &raises)?, false),
+        (reads(B, &[("package", 2)])?, false),
+        (reads(5, &raises)?, false),
+        (
+            SignedReads {
+                voter: id(C),
+                ..reads(B, &raises)?
+            },
+            false,
+        ),
+        (reads(B, &raises)?, true),
+        (reads(C, &raises)?, false),
+    ] {
+        assert_eq!(free.stated(&a, stated), makes_it);
+    }
+    let Choice::Propose(_, motion, _) = free.choose(&none)? else {
+        return Err("a majority reads it".into());
+    };
+    assert_eq!(motion, whole);
+
+    for stripped in [
+        &bare,
+        &Motion {
+            ready: vec![reads(A, &raises)?],
+            ..bare.clone()
+        },
+    ] {
+        let mut attempt = Attempt::new(term.clone(), wish.clone(), NOW);
+        assert!(!attempt.promised(&a, shows(Some(stripped))));
+        assert!(!attempt.is_ready(&a));
+    }
+    let mut obliged = Attempt::new(term.clone(), None, NOW);
+    assert!(obliged.promised(&a, shows(Some(&whole))));
+    let Choice::Propose(_, motion, _) = obliged.choose(&none)? else {
+        return Err("it is obliged".into());
+    };
+    assert_eq!(motion, whole);
+    assert!(
+        obliged
+            .propose(&a, &none, (RecordVersion(1), motion, None), NOW)
+            .is_ok()
+    );
+    // Alone it is held to the same.
+    let nodes = list(&[A])?;
+    let alone = on(&nodes, A, &a_key);
+    let wish = (RecordVersion(1), bare);
+    assert!(matches!(
+        alone.decide_alone(&none, &term, Some(&wish))?,
+        Choice::Unready
+    ));
+    Ok(())
+}
+
 /// How long a version has been waiting is counted from the first vote for it,
 /// in whatever round.
 #[test]

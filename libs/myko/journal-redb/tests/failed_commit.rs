@@ -21,13 +21,13 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, ChainId, Declined, Delivery, Edit, EntryId, FoundPrincipal, Keypair, Member,
-    Message, Millis, Motion, NodeId, NodeList, RecordVersion, Roles, Root, Round, Seen, Sequence,
-    Signer as _, Signs, Starts, Subject, TypeName, WallTime,
+    Authority, ChainId, Declined, Delivery, Edit, EntryId, FieldEdit, FieldEdits, FoundPrincipal,
+    Keypair, Member, Message, Millis, Motion, NodeId, NodeList, Payload, RecordVersion, Roles,
+    Root, Round, Seen, Sequence, Signer as _, Signs, Starts, Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Note, Record, Shelf};
 use myko_journal_redb::{Options, RedbJournal, StorageBackend};
-use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, WriteError};
+use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Outcome, WriteError};
 
 /// Storage that fails one step, counted from when it is armed, and works
 /// again after it.
@@ -489,4 +489,113 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
             "vote {is_vote}: {back} back, {gone} gone"
         );
     }
+}
+
+/// A sole voter whose chain is forked decides without an entry. When that
+/// commit fails it answers an error, and opened again it holds the whole
+/// finished version or nothing of it. Either way it never signs another
+/// change for a version that it stored.
+#[test]
+fn a_sole_voter_holds_all_or_none_of_a_decision_that_failed() {
+    let ty = TypeName::new("journal-redb-test", "Note", 1);
+    let draft = || Draft {
+        ty: ty.clone(),
+        subject: Subject::Entity("other".into()),
+        edit: Edit::Remove(Seen::default()),
+        authority: Authority::Relaxed,
+    };
+    let motion = |value: &str| {
+        let edit = FieldEdit {
+            field: "holder".into(),
+            value: Some(Payload::new(value.as_bytes().to_vec())),
+            seen: Seen::default(),
+        };
+        Motion {
+            ty: ty.clone(),
+            subject: Subject::Entity("note".into()),
+            edit: FieldEdits::new(vec![edit]).map_or_else(|| panic!("one field"), Edit::Fields),
+            ready: Vec::new(),
+        }
+    };
+    let (mut back, mut gone) = (0, 0);
+    for step in 0.. {
+        let disk = Faulty::new();
+        let count = Rc::new(RefCell::new(0));
+        let mut voter = node_on(7, opened(&disk), &count);
+        let mut twin = node_on(7, MemoryJournal::new(), &count);
+        let key = Keypair::from_seed(&[7; 32]).public();
+        let founding = FoundPrincipal {
+            nodes: NodeList::new(vec![Member {
+                node: NodeId::of_first_key(&key),
+                key,
+                roles: Roles {
+                    signs: Signs::Votes,
+                    hosts_proof_page: false,
+                },
+            }])
+            .unwrap_or_else(|error| panic!("{error}")),
+            recovery: Vec::new(),
+            undo_window: Millis(0),
+        };
+        let (owner, first) = voter
+            .found_principal(founding)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let (thing, second) = voter
+            .found_thing(owner, ty.clone())
+            .unwrap_or_else(|error| panic!("{error}"));
+        for entry in [first, second] {
+            twin.receive(&Delivery::Full(entry).encode())
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        let root = Root::Thing(thing);
+        // Two programs with one key wrote at one number.
+        voter
+            .write(root, draft())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let other = twin
+            .write(root, draft())
+            .unwrap_or_else(|error| panic!("{error}"));
+        voter
+            .receive(&Delivery::Full(other).encode())
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(voter.write(root, draft()).is_err(), "its chain is forked");
+
+        let wish = motion("x");
+        let job = wish.record(root);
+        disk.arm(Some(step));
+        let result = voter.decide(root, wish.clone(), RecordVersion(1));
+        if disk.armed() {
+            let decided = result.unwrap_or_else(|error| panic!("{error}"));
+            assert!(matches!(
+                decided.outcome,
+                Some(Outcome::Decided { entry: None, .. })
+            ));
+            break;
+        }
+        disk.arm(None);
+        assert!(result.is_err(), "step {step} failed and it decided");
+        assert!(voter.decide(root, wish.clone(), RecordVersion(1)).is_err());
+        drop(voter);
+
+        let mut voter = node_on(7, opened(&disk), &count);
+        let kept = voter.newest(&job);
+        // It wants something else now, at the same version.
+        let step = voter
+            .decide(root, motion("y"), RecordVersion(1))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let newest = voter
+            .newest(&job)
+            .unwrap_or_else(|| panic!("a version is finished"));
+        assert_eq!(newest.version(), RecordVersion(1));
+        if let Some(kept) = kept {
+            assert_eq!(kept.motion.hash(), wish.hash());
+            assert_eq!(newest, kept, "it decided one version twice");
+            assert!(!matches!(step.outcome, Some(Outcome::Decided { .. })));
+            back += 1;
+        } else {
+            assert_eq!(newest.motion.hash(), motion("y").hash());
+            gone += 1;
+        }
+    }
+    assert!(back > 0 && gone > 0, "{back} back, {gone} gone");
 }
