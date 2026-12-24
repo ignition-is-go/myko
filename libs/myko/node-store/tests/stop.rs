@@ -62,6 +62,10 @@ const IN_FLIGHT: usize = 200;
 /// milliseconds. With no such file the store runs on the disk as it is.
 const DISK: &str = "disk";
 
+/// The file beside the data folder that makes the child's `main` return, so
+/// that its runtime is dropped with the connections that are open.
+const RETURNS: &str = "returns";
+
 const WRITES_ENV: &str = "MYKO_NODE_STORE_STOP_WRITES";
 /// How many commands are answered before the stop. The server answers many
 /// times faster than the store signs entries, so the close has writes to
@@ -81,6 +85,7 @@ fn child() {
         .with_writer(std::io::stderr)
         .init();
     let address: SocketAddr = std::env::var(ADDRESS_ENV).unwrap().parse().unwrap();
+    let returns = folder.with_extension(RETURNS).exists();
     let disk = folder.with_extension(DISK);
     let store = if disk.exists() {
         let faults = Faults::new(0);
@@ -107,6 +112,9 @@ fn child() {
     let ended = runtime.block_on(server.run());
     if let Err(error) = &ended {
         eprintln!("ENDED {error}");
+    }
+    if returns {
+        drop(runtime);
     }
     // No destructor runs from here on.
     std::process::exit(i32::from(ended.is_err()));
@@ -249,7 +257,7 @@ fn missing(folder: &Path, ok: &BTreeSet<String>) -> BTreeSet<String> {
 
 fn remove(folder: &Path) {
     std::fs::remove_dir_all(folder).unwrap();
-    for beside in [DISK, "log"] {
+    for beside in [DISK, RETURNS, "log"] {
         let _ = std::fs::remove_file(folder.with_extension(beside));
     }
 }
@@ -547,6 +555,7 @@ fn a_server_whose_future_is_dropped_closes_its_store_and_logs_what_is_not_stored
 #[test]
 fn a_stop_with_a_client_connected_logs_no_error() {
     let folder = common::folder("stop-quiet");
+    std::fs::write(folder.with_extension(RETURNS), "").unwrap();
     let address = free_address();
     let mut server = spawn(&folder, address);
     let runtime = tokio::runtime::Runtime::new().unwrap();

@@ -169,6 +169,35 @@ pub mod tag {
     }
 }
 
+pub mod jar {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    #[myko_item]
+    pub struct PrlJar {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+    }
+}
+
+pub mod crate_of_jars {
+    use std::sync::Arc;
+
+    use myko::prelude::*;
+
+    use super::jar::PrlJarId;
+
+    /// Partitioned by its room, and owns jars of it.
+    #[myko_item]
+    pub struct PrlCrate {
+        #[myko_partition_key]
+        pub room: Arc<str>,
+        #[owns_many(PrlJar)]
+        pub jars: Vec<PrlJarId>,
+    }
+}
+
 pub mod memo {
     use std::sync::Arc;
 
@@ -448,8 +477,19 @@ fn a_start_keeps_the_child_of_a_parent_that_waits_for_its_partition() {
     load.push(&logged(&note("c", "n-c")));
     load.push(&logged(&line("a", "l-a", "n-c")));
     load.push(&logged(&line("a", "orphan", "none")));
+    for id in ["listed", "unlisted"] {
+        load.push(&logged(&jar::PrlJar {
+            id: id.into(),
+            room: "a".into(),
+        }));
+    }
+    load.push(&logged(&crate_of_jars::PrlCrate {
+        id: "k".into(),
+        room: "c".into(),
+        jars: vec!["listed".into()],
+    }));
     let summary = load.finish().expect("load");
-    assert_eq!(summary.held.values().sum::<usize>(), 1, "{summary}");
+    assert_eq!(summary.held.values().sum::<usize>(), 2, "{summary}");
     RelationshipManager::new()
         .establish_relations(&root)
         .expect("relations");
@@ -457,6 +497,37 @@ fn a_start_keeps_the_child_of_a_parent_that_waits_for_its_partition() {
     settle(&a);
     assert!(has(&a, PrlLine::ENTITY_NAME_STATIC, "l-a"));
     assert!(!has(&a, PrlLine::ENTITY_NAME_STATIC, "orphan"));
+    assert!(has(&a, "PrlJar", "listed"));
+    assert!(!has(&a, "PrlJar", "unlisted"));
+}
+
+/// A partition asks what root knows of the rows that were not loaded.
+#[test]
+fn a_tail_with_partitions_knows_the_rows_it_could_not_decode() {
+    let _serial = SERIAL.lock();
+    let root = root_logging(&Log::default()).with_partitions(schema());
+    root.set(&room("a")).expect("room");
+    let mut folder = MEvent::set_from_value(
+        PrlFolder::ENTITY_NAME_STATIC,
+        serde_json::json!({ "id": "f", "label": 7 }),
+        "another-host",
+    );
+    root.apply_logged(&folder);
+    root.set(&note("a", "n-a")).expect("note");
+    let a = root.partition(&PartitionKey::new("a")).expect("room a");
+    let establish = || {
+        settle(&a);
+        RelationshipManager::new()
+            .establish_relations(&root)
+            .expect("relations");
+        settle(&a);
+    };
+    establish();
+    assert!(has(&a, PrlNote::ENTITY_NAME_STATIC, "n-a"));
+    folder.change_type = MEventType::DEL;
+    root.apply_logged(&folder);
+    establish();
+    assert!(!has(&a, PrlNote::ENTITY_NAME_STATIC, "n-a"));
 }
 
 #[test]

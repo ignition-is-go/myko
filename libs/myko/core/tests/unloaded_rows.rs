@@ -11,7 +11,7 @@ use std::sync::Arc;
 // The macros name `crate::` inside myko's own package, tests included.
 pub use myko::*;
 use myko::{
-    prelude::Eventable,
+    prelude::{AnyItem, Eventable},
     server::{
         HandlerRegistry, MykoServerContext, MykoServerRuntime, NotLoaded, PersistError,
         RelationshipManager,
@@ -241,20 +241,49 @@ fn a_tail_says_which_rows_exist_and_which_were_removed() {
 
 #[test]
 fn a_write_over_a_row_that_did_not_decode_loads_it() {
-    let (ctx, _) = start(&[undecodable("p"), undecodable("q")]);
+    let (ctx, _) = start(&[
+        undecodable("p"),
+        undecodable("q"),
+        undecodable("r"),
+        undecodable("s"),
+    ]);
     let row = |id: &str| UrParent {
         id: id.into(),
         label: "now a text".into(),
     };
+    let item = |id: &str| -> Arc<dyn AnyItem> { Arc::new(row(id)) };
     ctx.set(&row("p")).expect("set");
     assert!(!ctx.exists_unloaded(PARENT, "p"));
-    ctx.batch_set(&[row("q")]).expect("batch");
-    assert!(!ctx.exists_unloaded(PARENT, "q"));
+    ctx.batch_set(&[row("q"), row("r")]).expect("batch");
+    assert!(!ctx.exists_unloaded(PARENT, "q") && !ctx.exists_unloaded(PARENT, "r"));
+    ctx.replace_batch_any([item("s")], [item("q")])
+        .expect("replace");
+    assert!(!ctx.exists_unloaded(PARENT, "s"));
 
     ctx.del(&row("p")).expect("del");
     ctx.apply_logged(&child("c", "p"));
     establish(&ctx);
     assert!(!has(&ctx, CHILD, "c"), "the parent was removed for good");
+}
+
+/// The type has rows under its name in another package. A write here reaches
+/// none of them.
+#[test]
+fn a_row_of_another_package_outlives_a_write_and_a_delete_here() {
+    let log = Log::default();
+    let ctx = server(&log);
+    let mut load = ctx.load_log();
+    load.leave(PARENT, "p", &NotLoaded::Unregistered);
+    load.finish().expect("load");
+    let row = UrParent {
+        id: "p".into(),
+        label: String::new(),
+    };
+    ctx.set(&row).expect("set");
+    ctx.del(&row).expect("del");
+    ctx.apply_logged(&child("c", "p"));
+    establish(&ctx);
+    assert!(has(&ctx, CHILD, "c"));
 }
 
 #[test]
