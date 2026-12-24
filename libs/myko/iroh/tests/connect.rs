@@ -292,6 +292,24 @@ async fn bad_peers_are_cut_off_and_others_go_on() -> Outcome {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_frame_has_its_own_time_limit() -> Outcome {
+    let folder = scratch()?;
+    let options = Options {
+        frame_ms: 300,
+        peer: myko_peer::Options {
+            hello_ms: 0,
+            ..myko_peer::Options::default()
+        },
+        ..quick()
+    };
+    let one = station(folder.path(), 0, 0, options).await?;
+    let connection = throw(20, &one, &[0, 0, 0, 9, 1]).await?;
+    let error = tokio::time::timeout(MOST, connection.closed()).await?;
+    assert_eq!(reason(&error), "no answer in time");
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_closed_node_says_so_and_frees_its_journal() -> Outcome {
     let folder = scratch()?;
     let one = station(folder.path(), 0, 0, quick()).await?;

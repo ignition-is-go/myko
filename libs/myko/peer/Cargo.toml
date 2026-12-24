@@ -20,6 +20,7 @@ myko-node.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
+myko-journal-redb = { path = "../journal-redb" }
 myko-proof-slice = { path = "../proof-slice" }
 
 [features]

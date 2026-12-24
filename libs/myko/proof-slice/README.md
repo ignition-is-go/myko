@@ -375,11 +375,11 @@ The founding of a principal comes in without a call to `want` in three cases: a 
 
 **A sweep** removes what a removed entity contained, at any depth. It runs only on a node of the owner, and only where the node has no gap for the container and for the entity in it.
 
-`Node::holders` lists every node that may hold something of a root, with the time of the newest change or receipt it wrote. When a grant is for a principal whose founding the node lacks, it cannot name the nodes, and the grant is listed as a gap. A holder that keeps a level from rising and was silent for long shows there. A person decides about it, and removing its grant takes it off the list. That time is when it last wrote. When it was last connected is for the transport to say.
+`Node::holders` lists every node that may hold something of a root, with the time of the newest change or receipt it wrote. When a grant is for a principal whose founding the node lacks, it cannot name the nodes, and the grant is listed as a gap. A holder that keeps a level from rising and was silent for long shows there. A person decides about it, and removing its grant takes it off the list. That time is when it last wrote. When it was last connected is in `Node::last_seen`, which the transport keeps up to date.
 
 A quarantine limit goes with one rule. An entry that a walk brings from a node on the owner's list needs no room. Such a source gives only chains that something named there, and the asker may not be shown what names them. Without the rule a node with a narrow part refuses the headers of such a chain, cannot check what follows them, and is never complete. In a scratch copy that kept nothing of a signer that nothing names, 8,000 histories passed with the rule. With a note of each refused entry in its place, 17 of 4,000 failed (measured). An entry refused outside a walk leaves no trace, and the next walk brings it from the first of its chain on, since an ask lists what the node holds.
 
-A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more.
+A transport proves the key of each end before the first ask, sets the limit of bytes for each reply and for each ask, runs one walk for each root and source, and starts a new one when a connection comes back or a source says it has more. `myko-peer` does this for any connection, and `myko-iroh` runs it over iroh.
 
 #### What a walk costs
 
@@ -412,7 +412,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | A key outside the process | `Signer`, or `signing_bytes` then `signed` | A key store that signs elsewhere or asynchronously. |
 | A second algorithm | `PublicKey`, `Signature` and the hash name in each id | Each is an enum with one variant, and its text names the algorithm. |
 | A durable journal | `Journal` and `conformance` | A journal on disk, or one for a browser. |
-| The transport | `Node::ask`, `Node::serve` and `Node::take_reply` | Nodes exchange bytes. An endpoint proves the key of the other end and carries an ask one way and a reply back. |
+| The transport | `Node::ask`, `Node::serve` and `Node::take_reply` | Nodes exchange bytes. `myko-peer` proves the key of the other end and carries an ask one way and a reply back, and `myko-iroh` gives it connections. |
 | Rule set versions | `RuleSet` | An entry under an unknown rule set is quarantined and says so. |
 | Other content kinds | `Opened::UnknownKind` | Offers and checkpoints are new kinds. The six statement kinds came in this way. |
 | Acting evidence | `ActsBy::Statement` | A grant, an acts-for or a lending is judged. A session statement is a new statement kind. |
@@ -1060,7 +1060,7 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
 | 10. Sessions and keyless clients | Session statements with a list of rights, fresh proofs, and a client with no key. Needs 1. | Hostile edge, Edge session beyond its rights, Keyless client |
 
-Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. A transport carries `Node::ask` to `Node::serve` and the reply to `Node::take_reply`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill the quarantine of a node that copies the root it writes under. A root that the node was not told to copy costs it nothing.
+Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. The transport is built, in `myko-peer` and `myko-iroh`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill the quarantine of a node that copies the root it writes under. A root that the node was not told to copy costs it nothing.
 
 ## Turning a case green
 

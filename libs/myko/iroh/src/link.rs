@@ -157,3 +157,47 @@ async fn broke<J: Journal, S: Signer>(shared: &Shared<J, S>, id: LinkId, why: Cl
     shared.inbox.lane(id, |lane| lane.broke = Some(why));
     std::future::pending::<()>().await;
 }
+
+#[cfg(test)]
+mod tests {
+    use iroh::{
+        Endpoint, EndpointAddr, RelayMode, TransportAddr,
+        endpoint::{PortmapperConfig, presets},
+    };
+
+    use super::binding;
+    use crate::ALPN;
+
+    type Outcome<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+    async fn local() -> Outcome<Endpoint> {
+        Ok(Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")?
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::panic_in_result_fn)]
+    async fn each_connection_has_a_binding_of_its_own() -> Outcome<()> {
+        let (one, two) = (local().await?, local().await?);
+        let socket = *two.bound_sockets().first().ok_or("no socket")?;
+        let address = EndpointAddr::from_parts(two.id(), [TransportAddr::Ip(socket)]);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (dialed, taken) = tokio::join!(one.connect(address.clone(), ALPN), async {
+                Outcome::Ok(two.accept().await.ok_or("closed")?.await?)
+            });
+            let (dialed, taken) = (dialed?, taken?);
+            let mine = binding(&dialed, one.id(), two.id()).ok_or("no secret")?;
+            assert_eq!(Some(mine), binding(&taken, one.id(), two.id()));
+            seen.push(mine);
+        }
+        assert_ne!(seen.first(), seen.last());
+        Ok(())
+    }
+}
