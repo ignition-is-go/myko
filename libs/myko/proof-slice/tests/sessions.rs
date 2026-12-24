@@ -2411,3 +2411,89 @@ fn a_voter_accepts_no_proof_of_an_entry_with_no_place_yet() -> Outcome {
     assert_eq!(desk.verdict(a, &second)?, Verdict::Accepted);
     Ok(())
 }
+
+/// A voter ends the session, and a copy of the voter signs something else in
+/// that place. Any other removal would count for nothing then.
+#[test]
+fn an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let (home, project) = (desk.home(), desk.w.project);
+    let [a, b, c] = desk.voters;
+    let write = desk.write("tab", session, None, "one")?;
+    desk.hear(&write, &[c])?;
+    let twin = desk.w.mesh.clone_machine(b)?;
+    let ended = desk.state_at(b, home, Desk::removal(session, &[])?)?;
+    let other = desk.state_at(twin, home, Desk::removal(desk.keys[1], &[])?)?;
+    for order in [[&ended, &other], [&other, &ended]] {
+        let node = desk.w.mesh.clone_machine(c)?;
+        for entry in order {
+            desk.w.mesh.deliver(node, entry)?;
+        }
+        assert!(desk.w.mesh.node(node)?.session(&session).is_none());
+        assert!(matches!(
+            desk.verdict(node, &write)?,
+            Verdict::NotInForce(Lapse::Removed { .. })
+        ));
+    }
+
+    // The removal of the grant is such another one.
+    let twin = desk.w.mesh.clone_machine(a)?;
+    let withdrawn = desk.state_at(a, project, Desk::removal(desk.grant, &[])?)?;
+    let more = desk.state_at(twin, project, a_grant_for(&desk))?;
+    for entry in [&withdrawn, &more] {
+        desk.w.mesh.deliver(c, entry)?;
+    }
+    assert!(desk.w.mesh.node(c)?.session(&session).is_some());
+    assert_eq!(desk.verdict(c, &write)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// The end names an entry that the node does not hold, above the write.
+#[test]
+fn a_write_below_an_end_not_held_stands_for_now() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = desk.session("tab")?;
+    let [a, b, _] = desk.voters;
+    let one = desk.write("tab", session, None, "one")?;
+    let two = desk.write("tab", session, Some(&one), "two")?;
+    desk.hear(&one, &[a, b])?;
+    // Dated inside the time, so nothing but the end leaves it open.
+    let project = desk.w.project;
+    let receipt = desk.w.mesh.receipt(a, project)?;
+    desk.hear(&receipt, &[b])?;
+    let ended = desk.forged(a, desk.home(), Desk::removal(session, &[&two])?)?;
+    let is_provisional = |desk: &Desk| -> Outcome<bool> {
+        let standing = desk.w.mesh.node(b)?.standing_of(&one.header().id());
+        let standing = standing.ok_or("the write")?;
+        assert_eq!(standing.verdict, Verdict::Accepted);
+        Ok(standing.provisional)
+    };
+    assert!(!is_provisional(&desk)?);
+    desk.hear(&ended, &[b])?;
+    assert!(is_provisional(&desk)?);
+    desk.hear(&two, &[b])?;
+    assert!(!is_provisional(&desk)?);
+    Ok(())
+}
+
+/// A copy of the edge signs something else where the session is stated.
+#[test]
+fn a_session_stated_past_a_fork_holds_nowhere() -> Outcome {
+    let mut desk = Desk::new()?;
+    let (edge, home) = (desk.edge, desk.home());
+    let twin = desk.w.mesh.clone_machine(edge)?;
+    let session = desk.session("tab")?;
+    let other = desk.signed_in(desk.terms("other-tab"))?;
+    let other = desk.state_at(twin, home, Statement::Session(other))?;
+    let write = desk.write("tab", session, None, "one")?;
+    let [a, ..] = desk.voters;
+    desk.hear(&write, &[a])?;
+    desk.w.mesh.deliver(a, &other)?;
+    assert!(desk.w.mesh.node(a)?.session(&session).is_none());
+    assert_eq!(
+        desk.verdict(a, &write)?,
+        Verdict::NotInForce(Lapse::SetAside { statement: session })
+    );
+    Ok(())
+}
