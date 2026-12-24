@@ -42,6 +42,8 @@ import time
 from array import array
 from collections import deque
 
+import removal
+
 VERBOSE = "-v" in sys.argv
 FILTER = next((a[9:] for a in sys.argv if a.startswith("--filter=")), "")
 STATE_CAP = int(next((a[6:] for a in sys.argv if a.startswith("--cap=")), "0"))
@@ -155,9 +157,10 @@ class Rounds:
         return max(ws, key=lambda w: (self.key(w), w[3])) if ws else None
 
     def latest(self, vs):
-        """A voter's latest vote on R: its own signed votes and the votes it took over."""
-        own = () if self.m == "carry-own-only" else vs[CMS]
-        return self.top(list(vs[VOTES]) + list(own))
+        """A voter's latest vote on R. The vote it took over at a change of the list replaces its own older one."""
+        if self.m == "carry-own-only":
+            return self.top(vs[VOTES])
+        return self.top([w for w in vs[VOTES] if w[1] == len(vs[PATH]) + 1] + list(vs[CMS][-1:]))
 
     def snap(self, vs):
         """What a vote for a change of the list carries."""
@@ -168,10 +171,16 @@ class Rounds:
 
     def report(self, vs, L, n):
         """What a promise for round n under list L carries: the latest vote below that round."""
-        ws = [w for w in vs[VOTES] if (w[1], w[2]) < (L, n)]
-        if self.m != "report-own-only":
-            ws += list(vs[CMS][:L - 1])
-        return self.top(ws)
+        if self.m == "report-own-only":
+            return self.top([w for w in vs[VOTES] if (w[1], w[2]) < (L, n)])
+        return self.top([w for w in vs[VOTES] if w[1] == L and w[2] < n] + list(vs[CMS][L - 2:L - 1] if L > 1 else ()))
+
+    def below(self, w, fin):
+        """A vote is always shown together with the finished version below it, so whoever signs or takes over a
+        vote for version v holds the versions under v."""
+        if w is None or not self.fin or self.m == "below-not-carried":
+            return fin
+        return max(fin, w[0] - 1)
 
     def mask(self, group):
         out = 0
@@ -256,12 +265,12 @@ class Rounds:
                 return f"its two votes in round {w[2]} of version {w[0]}"
         for L, n, rep in dprom:
             for w in mine[VOTES]:
-                if (w[1], w[2]) < (L, n) and (rep is None or self.key(w) > self.key(rep)):
+                if w[1] == L and w[2] < n and (rep is None or self.key(w) > self.key(rep)):
                     return (f"its promise for round {n} under list {L} does not show its vote in round {w[2]} "
                             f"under list {w[1]}")
         for L, n, c, snap in mine[LVOTES]:
             for w in mine[VOTES]:
-                if w[1] <= L and (snap is None or self.key(w) > self.key(snap)):
+                if w[1] == L and (snap is None or self.key(w) > self.key(snap)):
                     return f"its vote for the change of list {L} does not carry its vote in round {w[2]}"
         return None
 
@@ -294,9 +303,11 @@ class Rounds:
             if L + 1 in self.cands and i in self.later[L]:
                 tally = {}
                 for q in mine:
-                    for w in voters[q][LVOTES]:
-                        if w[0] == L:
-                            tally.setdefault((w[1], w[2]), {})[q] = w[3]
+                    here = [w for w in voters[q][LVOTES] if w[0] == L]
+                    if phase == "top":         # a voter keeps its latest vote only
+                        here = [w for w in here if w[1] == max(u[1] for u in here)]
+                    for w in here:
+                        tally.setdefault((w[1], w[2]), {})[q] = w[3]
                 for (n, c), snaps in tally.items():
                     groups = ([frozenset((q,)) for q in snaps] if m == "act-on-minority-change"
                               else [Q for Q in self.quorums(mine) if Q <= snaps.keys()])
@@ -306,21 +317,28 @@ class Rounds:
                             cm = None
                         out.append((f"{nm[i]} holds the change to list {L + 1} = {self.name(self.cands[L + 1][c])} "
                                     f"signed {self.name(Q)} in round {n}, takes over {cm}", bit | self.mask(Q),
-                                    put(i, (path + (c,), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes, fin))))
+                                    put(i, (path + (c,), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes,
+                                            self.below(cm, fin)))))
                 for j in range(N):
                     pj = voters[j][PATH]
                     if j != i and len(pj) >= L and pj[:L - 1] == path and (
                             i not in self.cands[L + 1][pj[L - 1]] or j in self.cands[L + 1][pj[L - 1]]):
+                        cm = voters[j][CMS][L - 1] if i in self.cands[L + 1][pj[L - 1]] else None
                         out.append((f"{nm[i]} gets the change to list {L + 1} from {nm[j]}", bit | 1 << j,
-                                    put(i, (path + (pj[L - 1],), max(mb, (L + 1, 0)), votes,
-                                            cms + (voters[j][CMS][L - 1] if i in self.cands[L + 1][pj[L - 1]]
-                                                   else None,), 0, lvotes, fin))))
-            # A node learns a finished version of R.
+                                    put(i, (path + (pj[L - 1],), max(mb, (L + 1, 0)), votes, cms + (cm,), 0, lvotes,
+                                            self.below(cm, fin)))))
+            # A node learns a finished version of R, and every version below it. Live nodes can hand over only
+            # what they still keep: their latest vote and the finished versions they hold.
             for v in range(fin + 1, V + 1 if self.fin else 0):
                 needs = set()
                 for rv, rL, rn, rx, signers, content in records:
                     if rv == v:
-                        needs.update(bit | self.mask(Q) for Q in self.quorums(content) if Q <= signers)
+                        if phase == "top":
+                            signers = {q for q in signers if rL == lv[q] and self.latest(voters[q])[:3] == (rv, rL, rn)}
+                        for Q in self.quorums(content):
+                            if Q <= signers:
+                                needs.update(bit | self.mask(Q) | 1 << k for k in range(N)
+                                             if voters[k][FIN] >= v - 1)
                 if needs:
                     needs.update(bit | 1 << j for j in range(N) if voters[j][FIN] >= v)
                     t = put(i, (path, mb, votes, cms, lmb, lvotes, v))
@@ -361,12 +379,11 @@ class Rounds:
                         continue
                     if any(w[0] == v and w[1] == L and w[2] == n for w in votes):
                         continue
-                    if m == "need-finished-below" and fin < v - 1:
-                        continue
                     if m == "one-vote-per-version" and any(w[0] == v for w in votes):
                         continue
                     out.append((f"{nm[i]} signs v{v}={x} in round {n} under list {L}", bit,
-                                put(i, (path, max(mb, (L, n)), votes | {(v, L, n, x)}, cms, lmb, lvotes, fin))))
+                                put(i, (path, max(mb, (L, n)), votes | {(v, L, n, x)}, cms, lmb, lvotes,
+                                        self.below((v, L, n, x), fin)))))
             if L + 1 not in self.cands:
                 continue
             # Promise a round of the list change, and sign a proposed list.
@@ -400,8 +417,15 @@ class Rounds:
         # rounds, which any voter may do unasked, so a run with separate promises has the same votes.
         fixes = {}
 
-        def fix(t, label, need):
-            fixes.setdefault(t, (label, set()))[1].add(need)
+        def fix(t, label, *need):
+            fixes.setdefault(t, (label, set()))[1].update(need)
+
+        def bodies(Q, v, x, shown):
+            """Who must be alive to propose x. A vote travels with the change it names, so its voters suffice.
+            With votes that carry the hash alone, somebody who signed that change must still be there."""
+            if m != "hash-without-change" or not shown:
+                return [self.mask(Q)]
+            return [self.mask(Q) | 1 << h for h in range(N) if any((w[0], w[3]) == (v, x) for w in voters[h][VOTES])]
 
         def promise(Q, L, n, slot):
             vs2 = list(voters)
@@ -467,8 +491,6 @@ class Rounds:
                             vq = max([1] + [voters[q][FIN] + 1 for q in Q] + [r[0] for r in reps])
                             if vq > V:
                                 continue
-                            if m == "need-finished-below" and vq > 1 and max(voters[q][FIN] for q in Q) < vq - 1:
-                                continue
                             have = prd.get((L, n, vq), ())
                             if have and m != "round-two-values" and not (owned and "double" in self.bad_can):
                                 continue
@@ -492,7 +514,7 @@ class Rounds:
                                         + (f" to {nm[self.bad]} (dishonest)" if owned else "")
                                         + f", which proposes v{vq}={x}"
                                         + (f" ({nm[self.bad]}'s promise carried {lie})" if self.bad in Q else ""),
-                                        self.mask(Q))
+                                        *bodies(Q, vq, x, at))
         if m != "list-no-rounds":
             for L in range(1, max(lv) + 1):
                 if L + 1 not in self.cands:
@@ -837,11 +859,6 @@ def record_check(m):
 # =============================================================================
 # registry
 # =============================================================================
-SAFE_MUT = ("vote-below-promise", "round-free", "round-two-values", "forgot-vote", "mixed-rounds-decide")
-CHANGE_MUT = ("no-freeze", "no-carry", "carry-open-only", "adopt-lowest", "report-own-only", "round-before-list",
-              "act-on-minority-change", "list-round-free", "list-vote-below-promise", "list-two-values")
-CHAIN_MUT = ("carry-own-only",)
-LIVE_MUT = ("list-no-rounds", "no-revote-list", "need-finished-below")
 
 # name -> (group, keyword arguments of Rounds, mutations run on it)
 SCENARIOS = {}
@@ -870,6 +887,10 @@ def runs():
                   lambda thunk=thunk, base_m=base_m: thunk(base_m)))
         for m in muts:
             R.append((group, name, m, "mutation", lambda thunk=thunk, m=m: thunk(m)))
+    for name, (kw, live, muts) in removal.SCENARIOS.items():
+        for m in ("intended",) + muts:
+            R.append(("removal", name, m, "intended" if m == "intended" else "mutation", lambda kw=kw, live=live, m=m:
+                      removal.check(removal.Removal(m=m, **kw), STATE_CAP, Capped, live)))
     R.append(("record", "finished records, every signer subset", "intended", "intended", lambda: record_check("intended")))
     for m in RECORD_MUT:
         R.append(("record", "finished records, every signer subset", m, "mutation", lambda m=m: record_check(m)))
@@ -984,13 +1005,21 @@ scenario("ABC to BC to BCD, one voter at a time", "chain", ("no-carry",), nodes=
 
 scenario("live: 3 voters, 1 version", "live", ("one-vote-per-version",),
          kind="live", nodes="ABC", base="ABC", V=1, K=3, fin=True)
-scenario("live: 3 voters, 2 versions", "live", (), kind="live", nodes="ABC", base="ABC", V=2, K=2)
+scenario("live: 3 voters, 2 versions", "live", ("below-not-carried",), kind="live", nodes="ABC", base="ABC", V=2, K=2)
 scenario("live: 5 voters, 1 version", "live", (), kind="live", nodes="ABCDE", base="ABCDE", V=1, K=2, fin=True)
-scenario("live: ABC to BCD", "live", ("no-revote-list",), kind="live", V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
-scenario("live: ABC to BCD, 2 versions", "live", ("need-finished-below",), kind="live", V=2, K={1: 2, 2: 1}, KL=1,
+scenario("live: ABC to BCD", "live", ("no-revote-list", "hash-without-change"), kind="live", V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
+scenario("live: ABC to BCD, 2 versions", "live", ("below-not-carried",), kind="live", V=2, K={1: 2, 2: 1}, KL=1,
          **ABCD)
 scenario("live: ABC to BCD or ABD", "live", ("list-no-rounds",), kind="live", V=1, K={1: 2, 2: 1}, KL=3, fin=True,
          **RIVAL)
+scenario("live: AB to BC, both lists half decided", "live", ("hash-without-change",), kind="live", nodes="ABC",
+         base="AB", cands={2: ("BC",)}, V=1, K=2, KL=2, fin=True)
+scenario("live: A to ABC, both lists half decided", "live", (), kind="live", nodes="ABC", base="A",
+         cands={2: ("ABC",)}, V=1, K=2, KL=2, fin=True)
+scenario("live: AB to BC, 2 versions", "live", ("below-not-carried",), kind="live", nodes="ABC", base="AB",
+         cands={2: ("BC",)}, V=2, K=2, KL=1)
+scenario("live: AB to BC to C, two changes", "live", (), kind="live", nodes="ABC", base="AB",
+         cands={2: ("BC",), 3: ("C",)}, V=1, K=2, KL=2, fin=True)
 scenario("live: ABC to BCD, premise as first written", "live", (), kind="live", literal=True, want="STUCK",
          V=1, K={1: 2, 2: 1}, KL=2, fin=True, **ABCD)
 
