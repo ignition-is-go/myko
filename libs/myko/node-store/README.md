@@ -25,5 +25,5 @@ needs a `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS` longer than that read, or a close
 gives up on a disk that has come back.
 
 Memory grows with every write, not only with rows. Each rewrite of one field
-of a small row added about 3.8 KB of resident memory (measured over 90,000
+of a small row added about 4.8 KB of resident memory (measured over 90,000
 rewrites).
