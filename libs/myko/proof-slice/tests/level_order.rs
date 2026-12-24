@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use myko_entry::{
-    Authority, Content, Edit, Entry, FieldEdit, FieldEdits, Opens, Payload, Place, Roles, Seen,
-    Signer as _, Subject, TypeName,
+    Authority, Content, Edit, Entry, FieldEdit, FieldEdits, Opens, Payload, Place, Roles, Root,
+    Seen, Signer as _, Signs, Subject, TypeName,
 };
 use myko_journal::{Journal as _, Shelf};
 use myko_node::{Build, Draft, LevelReading, Verdict};
@@ -64,7 +64,10 @@ struct Set {
 /// Three designated nodes of which one votes, so each decision carries one
 /// signature to check.
 fn one_voter() -> Outcome<(World, [Who; 3])> {
-    let writer = Roles::default();
+    let writer = Roles {
+        signs: Signs::Receipts,
+        hosts_proof_page: false,
+    };
     World::with([("a", EVERY_ROLE), ("b", writer), ("c", writer)])
 }
 
@@ -374,16 +377,19 @@ fn agreed(w: &World, who: Who) -> Outcome<Option<u32>> {
 fn a_forked_decision_gives_one_level_in_every_order() -> Outcome {
     let (mut w, [_, carrier, _]) = one_voter()?;
     let root = w.project;
+    let own = Root::Principal(w.owner);
     let disk = w.mesh.snapshot(carrier)?;
     let raised = w.mesh.raise(carrier, root, &[(&note().package, 2)])?;
+    let raised_own = w.mesh.raise(carrier, own, &[(&note().package, 5)])?;
     w.mesh.roll_back(carrier, disk)?;
+    let other_own = w.mesh.receipt(carrier, own)?;
     let other = write(
         &mut w,
         carrier,
         set(typed("Note", 1), "one", b"other branch", &[])?,
     )?;
     let [owner, thing] = w.foundings.clone();
-    let entries = [owner, thing, raised, other];
+    let entries = [owner.clone(), thing, raised, other];
     for order in permutations(&[0, 1, 2, 3]) {
         let who = w.mesh.start("receiver")?;
         for at in &order {
@@ -398,6 +404,20 @@ fn a_forked_decision_gives_one_level_in_every_order() -> Outcome {
             w.mesh.deliver(who, entry)?;
         }
         assert_eq!(agreed(&w, who)?, Some(2), "{order:?}");
+    }
+    // The owner's own root is governed by its own founding.
+    let entries = [owner, raised_own, other_own];
+    for order in permutations(&[0, 1, 2]) {
+        let who = w.mesh.start("receiver")?;
+        for at in order.iter().chain(&order) {
+            w.mesh
+                .deliver(who, entries.get(*at).ok_or("no such entry")?)?;
+        }
+        assert_eq!(
+            w.mesh.node(who)?.level(&own, &note().package),
+            LevelReading::At(5),
+            "{order:?}"
+        );
     }
     Ok(())
 }
