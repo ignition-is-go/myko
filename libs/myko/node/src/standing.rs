@@ -34,9 +34,10 @@ pub mod engine;
 pub mod reference;
 
 use myko_entry::{
-    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, EntryId,
-    FoundPrincipal, Holder, ListVersion, Malformed, NodeId, NodeList, Opened, Place, PrincipalId,
-    PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
+    Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
+    EntryId, FoundPrincipal, Holder, ListVersion, Malformed, NodeId, NodeList, Opened, Place,
+    PrincipalId, PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span, Statement, WallTime,
+    is_majority,
 };
 use myko_journal::Shelf;
 
@@ -281,8 +282,26 @@ pub fn admit<V: View>(view: &V, kept: &Kept) -> Result<(), Verdict> {
     }
 }
 
+/// Whether a change is one a node of any build reads alike: it names each
+/// package at one major, and a control type it knows is in its form.
+fn in_shape(change: &Change) -> Result<(), Malformed> {
+    if !change.is_at_one_level() {
+        return Err(Malformed::Invalid(
+            "a change names each package at one major",
+        ));
+    }
+    Control::of(change).map(|_| ())
+}
+
 fn admit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(), Verdict> {
     let key = &kept.key;
+    // NOTE(ts): asked before anything else is read, so a change out of
+    // shape is refused whatever the node holds.
+    if let Content::Change(change) = content
+        && let Err(malformed) = in_shape(change)
+    {
+        return Err(Verdict::Refused(Refusal::Malformed(malformed)));
+    }
     let found = match content {
         Content::FoundPrincipal(_) => return Ok(()),
         Content::FoundThing(founding) => owner(view, &Root::Principal(founding.owner)),

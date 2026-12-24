@@ -358,6 +358,11 @@ impl Engine {
         self.facts.fork_point(chain)
     }
 
+    /// Whether the founding of `root` is admitted.
+    pub(crate) fn holds_founding(&self, root: &Root) -> bool {
+        self.facts.roots.contains_key(root)
+    }
+
     pub(crate) fn is_frozen(&self, key: &PublicKey) -> bool {
         self.facts.frozen.contains(key)
     }

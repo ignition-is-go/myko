@@ -167,25 +167,85 @@ fn a_collision_puts_the_greatest_height_first_then_the_greater_entry_id() -> Out
     Ok(())
 }
 
-/// W, then X that names W, and Y that names nothing. A node that holds W as a
-/// header alone shows what a full node shows, whichever of X and Y has the
-/// greater id.
+/// W, then X that names W, and Y that names nothing. X is a value or a
+/// removal. A node that holds W as a header alone shows what a full node
+/// shows, whichever of X and Y has the greater id.
 #[test]
 fn a_node_that_lacks_a_named_entry_displays_the_same_value() -> Outcome {
-    for y_is_greater in [true, false] {
+    for (y_is_greater, removes) in [(true, false), (false, false), (true, true), (false, true)] {
         let (mut w, [writer, other, full]) = World::trio()?;
         let partial = w.mesh.start("partial")?;
         w.join(partial)?;
+        let root = w.project;
         let base = write(&mut w, writer, "n", "title", Some(b"w"), &[])?;
-        let x = write(&mut w, writer, "n", "title", Some(b"x"), &[&base])?;
+        let x = if removes {
+            w.mesh
+                .node_mut(writer)?
+                .write(root, removal("n", &[&base]))?
+        } else {
+            write(&mut w, writer, "n", "title", Some(b"x"), &[&base])?
+        };
         let y = title_with_id(&w, other, |id| (id > x.header().id()) == y_is_greater)?;
         deliver_all(&mut w, full, &[&base, &x, &y])?;
         assert_eq!(w.mesh.deliver_header(partial, &base)?, Verdict::Withheld);
         deliver_all(&mut w, partial, &[&x, &y])?;
-        let shown = w.mesh.shown(full, w.project, "n", "title")?;
-        assert_eq!(shown, w.mesh.shown(partial, w.project, "n", "title")?);
-        assert_eq!(members(&shown)?.first(), Some(&Some(b"x".as_slice())));
+        let shown = w.mesh.shown(full, root, "n", "title")?;
+        assert_eq!(shown, w.mesh.shown(partial, root, "n", "title")?);
+        let first = (!removes).then_some(b"x".as_slice());
+        assert_eq!(members(&shown)?.first(), Some(&first));
     }
+    Ok(())
+}
+
+/// Three concurrent writes, two of which agree. The two are one member, in
+/// the place and under the entry of the greater of them.
+#[test]
+fn values_that_agree_take_the_place_of_the_greatest_of_them() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let low = write(&mut w, a, "n", "title", Some(b"same"), &[])?;
+    let base = write(&mut w, b, "n", "title", Some(b"base"), &[])?;
+    let middle = write(&mut w, b, "n", "title", Some(b"other"), &[&base])?;
+    let one = write(&mut w, c, "n", "title", Some(b"1"), &[])?;
+    let two = write(&mut w, c, "n", "title", Some(b"2"), &[&one])?;
+    let high = write(&mut w, c, "n", "title", Some(b"same"), &[&two])?;
+    deliver_all(&mut w, a, &[&base, &middle, &one, &two, &high])?;
+    let Shown::Collision(alternates) = w.mesh.shown(a, w.project, "n", "title")? else {
+        return Err("two values collide".into());
+    };
+    let found: Vec<_> = alternates
+        .iter()
+        .map(|alternate| (alternate.height.get(), alternate.entry))
+        .collect();
+    assert_eq!(
+        found,
+        [(3, high.header().id()), (2, middle.header().id())],
+        "the low one is {}",
+        low.header().id()
+    );
+    Ok(())
+}
+
+/// The title was set again after a removal, so the removal is replaced there
+/// and stands in every other field. The next removal names both.
+#[test]
+fn a_removal_by_what_was_seen_names_a_removal_that_still_stands() -> Outcome {
+    let (mut w, [a]) = World::of(["a"])?;
+    let root = w.project;
+    let first = w.mesh.node_mut(a)?.write(root, removal("n", &[]))?;
+    let again = write(&mut w, a, "n", "title", Some(b"again"), &[&first])?;
+    let second = w.mesh.write_seen(a, root, &removal("n", &[]))?;
+    let Edit::Remove(seen) = change_of(&second)?.edit else {
+        return Err("a removal".into());
+    };
+    let mut both = [first.header().id(), again.header().id()];
+    both.sort();
+    assert_eq!(seen.entries(), both);
+    // What it named is replaced in every field, so the third names it alone.
+    let third = w.mesh.write_seen(a, root, &removal("n", &[]))?;
+    let Edit::Remove(seen) = change_of(&third)?.edit else {
+        return Err("a removal".into());
+    };
+    assert_eq!(seen.entries(), [second.header().id()]);
     Ok(())
 }
 

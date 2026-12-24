@@ -13,6 +13,7 @@ use myko_entry::{
 use myko_journal::MemoryJournal;
 pub use myko_node::Shown;
 use myko_node::{Draft, Fork, Missing, Verdict};
+pub use myko_node::{LevelReading, Migration};
 
 use crate::mesh::{Mesh, Who};
 
@@ -42,28 +43,6 @@ pub enum JobResult {
     /// No claim has run its effect.
     Open,
     Done(Vec<u8>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LevelReading {
-    At(u32),
-    /// The root's level is above what this node reads. The node holds, and
-    /// says so.
-    Held {
-        reads: u32,
-        root: u32,
-    },
-}
-
-/// Migrated values, written and not yet made current. The same migration
-/// resumed after a crash has the same id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Migration {
-    pub id: EntryId,
-    pub ty: TypeName,
-    pub level: u32,
-    /// The entries that carry the migrated values.
-    pub values: Vec<Entry>,
 }
 
 /// A session: a throwaway key, and the statement that lists its rights.
@@ -240,21 +219,6 @@ unbuilt! {
 
     /// The transient status `at` shows for a note. `None` once it lapsed.
     Transient: fn status(at: Who, root: Root, entity: &str) -> Option<Vec<u8>>;
-
-    /// Starts a node built to read `ty` up to level `reads`, knowing only
-    /// the fields in `knows`.
-    Levels: fn start_reading(name: &str, ty: &TypeName, reads: u32, knows: &[&str]) -> Who;
-    /// One upgrade that raises every type in `types` to `level` together.
-    Levels: fn raise_level(by: Who, root: Root, types: &[TypeName], level: u32) -> Entry;
-    Levels: fn level(at: Who, root: Root, ty: &TypeName) -> LevelReading;
-    /// A statement of a kind every node must read to keep serving.
-    Levels: fn require_statement(by: Who, root: Root, kind: &str) -> Entry;
-    Levels: fn serving(at: Who, root: Root) -> bool;
-    /// Writes each value of `ty` as `upgrade` makes it, and stops before the
-    /// level is published.
-    Levels: fn migrate_values(by: Who, root: Root, ty: &TypeName, level: u32, upgrade: fn(&[u8]) -> Vec<u8>) -> Migration;
-    Levels: fn resume_migration(by: Who, root: Root) -> Migration;
-    Levels: fn publish_level(by: Who, migration: &Migration) -> Entry;
 
     /// A session for `person` held by `edge`, whose list of rights covers
     /// these roots and types.

@@ -16,6 +16,7 @@ members = [
   "libs/myko/gpui",
   "libs/myko/entry",
   "libs/myko/journal",
+  "libs/myko/journal-redb",
   "libs/myko/node",
   "libs/myko/proof-slice",
   "libs/autosocket",

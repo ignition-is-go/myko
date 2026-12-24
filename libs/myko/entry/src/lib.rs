@@ -14,6 +14,7 @@ mod hash;
 mod header;
 mod id;
 mod key;
+mod level;
 #[cfg(test)]
 mod rules;
 mod statement;
@@ -35,8 +36,9 @@ pub use header::{
     ChainHead, ContentHash, Header, Lifetime, Link, Opens, Place, RootKind, RuleSet, Sequence,
     SignedHeader, Starts,
 };
-pub use id::{ChainId, EntryId, KeylessId, NodeId, PrincipalId, Root, ThingId};
+pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
+pub use level::{CONTROL, Control, Majors};
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
     Span, Statement,

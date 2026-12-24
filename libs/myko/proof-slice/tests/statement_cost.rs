@@ -17,7 +17,7 @@ use myko_entry::{
     WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
-use myko_node::{Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Verdict};
+use myko_node::{Build, Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Verdict};
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note, relaxed};
 
 /// Far above what any of these nodes reads. A walk that a claimed number
@@ -110,6 +110,7 @@ fn open_counted(w: &World, who: Who, now: u64) -> Outcome<(CountingNode, Rc<Cell
             inner: w.mesh.snapshot(who)?,
             reads: Rc::clone(&reads),
         },
+        Build::opaque(),
         Env {
             clock: Box::new(Still(now)),
             entropy: Box::new(Still(now)),

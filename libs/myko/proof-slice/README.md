@@ -2,7 +2,7 @@
 
 The proof slice is the smallest end-to-end version of the federated model. Its thirty-one failure cases gate the entry format. Nothing else is built on the format until they pass.
 
-This is the first unit of it. It holds the shape of the code and the cases as tests. Nine cases pass. Twenty-two are ignored, and each names the unit of work it waits for.
+This is the first unit of it. It holds the shape of the code and the cases as tests. Twelve cases pass. Nineteen are ignored, and each names the unit of work it waits for.
 
 | Crate | Holds |
 | --- | --- |
@@ -215,6 +215,29 @@ A writer is a designated node of the root's owner on the list the founding names
 
 `Node::standing_of(entry)` gives the verdict of an entry the node holds, and whether it is provisional. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
 
+### State by field
+
+A node keeps the state of every subject it holds accepted changes of, in an index it rebuilds from the journal at open (read from code). A change names, for each field it sets or deletes, the entries its writer had seen there. A removal names entries for the whole subject. The rule:
+
+1. A change that names an entry for a field replaces that entry in that field. A removal that names an entry replaces it in every field.
+2. A name counts only within its root, type and subject.
+3. What no accepted change replaces is current. When all that is current agrees, the field shows that value, or absent. Otherwise it shows a `Collision`. Equal values agree, and so do two absences.
+4. A collision is one ordered list of alternates. An alternate is a value or an absence, with its entry id and its height. An absence is a delete of the field or a removal of the subject.
+5. The list is ordered by height, then by entry id compared as bytes, the greatest pair first. The first member is the one displayed. So a delete at height 3 against a stale value at height 1 displays as absent.
+6. A name of an entry the node does not hold is kept, so the entry is replaced when it arrives. An entry that leaves the accepted shelf leaves the state.
+
+**The writer states the height.** It is one more than the greatest height among the entries the change names for that field, and 1 when it names none. A removal's height is one more than the greatest among all it names. Deletes and removals count. A name of an entry that did not touch the field, or that the writer does not hold in full, adds nothing. Above the maximum of an unsigned 64-bit number the height stays at the maximum. `Node::write` computes the height and replaces any height in its draft. Readers use the stated number and never compute it, so a node that holds a named entry as a header alone displays what a full node displays.
+
+**A wrong height is accepted.** Only some nodes hold the named entries and could check it, so a refusal would make nodes disagree. Height decides only which member of a collision is displayed. It never decides whether a collision exists. The consequence is that a writer can push its own value to the front of a collision by stating a great height. It could already do that with a private line of writes. The other members stay in the list for a person to settle.
+
+**A stated maximum is permanent for that field.** A change above the maximum states the maximum again, so once one writer states it, every later change that names it does too. From then on height no longer separates a new change from a stale one there. A collision between two changes at the maximum is ordered by entry id alone, so a stale write can be displayed above several honest later ones. Both stay in the list. Nothing lowers a height again, and no rule here undoes the push.
+
+So state is a function of the set of accepted entries. `the_same_entries_give_the_same_state_in_every_order` in `tests/merge.rs` delivers one set of eleven entries from three writers to fresh nodes in 200 seeded orders, and five of them in all 120 orders, and every node shows the same (measured). In 100 of the 200 orders the node gets three replaced entries as headers alone, and it shows what a full node shows, heights and order included (measured). A read looks at one field's writes and the subject's removals, never at a chain. The `Journal` trait is unchanged.
+
+`Node::write` names what its draft names. `Node::write_seen` names every entry the node shows as current for each field, so it replaces what its writer saw and settles a collision it saw.
+
+The votes of a strict change cover its edit with the heights. So votes are gathered on the edit as `Node::write` will state it.
+
 #### What Merge does not decide
 
 - **Whether a subject is complete.** A header hides its subject by design. So a node that holds a header alone cannot tell which subject lacks a change, and marks none. State is exact for a subject only when every change to that subject is held in full. A node that lacks one can show a replaced value as current, with no mark. Serving every change of a subject in full is the job of Walks (unit 3).
@@ -222,6 +245,79 @@ A writer is a designated node of the root's owner on the list the founding names
 #### What a claimed number costs
 
 A quarantined entry can claim any number in its chain, and any key can send one. An entry leaves quarantine only after the one before it. So the load at open stops at the first number the journal does not hold, and adds the set-aside list. A head and a signer's latest receipt are read from indexes over the admitted entries, and the journal's top is never read. `tests/cost.rs` counts journal reads and finds the same count for a claimed number of 2^62 as for a small one (measured). Once checkpoints (unit 8) let a chain start later than 1, the rebuild starts at the cut the chain links to.
+
+### Levels
+
+A type's version is the major of the package that defines it. A root has one level for each package, so two types of one package have one level between them (read from code). There is no other place a level is kept, so they cannot come apart. The rule:
+
+1. The level of a package under a root is the greatest major that the root's founding or a level decision names for it. The standing function says which entries count: every one it admits, held or not. An entry in quarantine or without its content says nothing. The founding of a thing names the package of the thing's type. A package that nothing names has no level, and nothing of it is shown or written until a decision names it.
+2. A change says at which major it was written. A change above the level is kept and passed on, shows no value and replaces nothing. It becomes current when the level reaches it, and nothing is written then.
+3. A change below the level still counts. It keeps its own shape, and what the node shows says which shape that is.
+4. A change never replaces one written at a higher major, even when it names it.
+5. What a migration wrote takes part only when its own major is the level, or was named by the founding or by a decision.
+6. A decision that counts is never undone by a lower one.
+
+**The level is a function of the entries held.** `Levels` in `node/src/level.rs` judges nothing. It reads the shelf that the standing function gave each entry. An entry off the quarantined shelf is one that the function admits. `reference::level` in `myko-proof-slice` is the plain form. It applies the standing function to the whole set, reads no shelf, and shares no code with the node's index of levels. The order tests and the random histories compare the two after every delivery and after every restart.
+
+**A level decision is a strict change.** It is one record for each root, of the control type `myko-control/Levels`, with one field for each package. One decision can name several packages, and they rise in one step. It uses the same bytes as every other change, so the signed format is unchanged, and a node of any version can read the decision that leaves it behind. `Control` in `myko-entry` holds the form and a vector.
+
+**The voters decide a level, whoever carries it.** A decision needs the signatures of a majority of the owner's voters over that one edit. A node that acts for the owner may carry it, by its designation or under a statement that covers the control type, and its own signature decides nothing. A grant of an ordinary type covers no control type. Votes on a later node list wait for the unit that changes the list (unit 6). So today no voter can be removed, and a decision that names such a list gives no level.
+
+**A decision outlives what carried it.** The carrier's chain can fork, or the statement it wrote under can end or be removed. The decision is held then and still counts, because the voters made it and their votes are in it. If it did not count, a fork or a removal would take a level down.
+
+**The subject is the same at every level.** State leaves the major out of a subject's name, and out of the names of an edge's two ends. A change that names one package at two majors is refused.
+
+**Equal bytes in two shapes do not agree.** Five can be dollars in one shape and cents in the next. So they are two members of a collision. Two absences agree at any level.
+
+#### What a node writes
+
+`Node::write` takes a change only in the shape of the level. It never changes the major a draft states, since only the caller knows what shape the bytes are in. A strict draft whose level rose while its votes were gathered is voted on again.
+
+**A grant covers a type at every major.** The major that a grant names is kept in its bytes and compared with nothing, so a grant holds on when a level rises. It lifts no level: a build that does not read the level writes nothing, whatever it was granted. Each form of a control type is a type of its own, and a grant of one covers no other.
+
+#### Migration
+
+`Node::migrate` writes each current value of a package as the new major has it, through the readers in the node's `Build`. The new values name the old ones and sit above the level, so nobody sees them until the level is published. That is one decision, so all of them become current at once.
+
+- **It needs the owner's authority over the whole package.** The roadmap has "a node acting for the owner" write the values. In this build that is a designated node. A node with a grant is refused before it writes anything, since a grant can cover some types of a package and not others. Nothing marks a migration's entries as allowed. Each is judged as any change of its signer, so one signed under a grant stands only inside that grant. A node that acts under an acts-for statement cannot run one yet.
+- **There is one migration for each root, package and major.** Its id is a hash of the three. The old major is not in the id. Each value states its own major, and a migration that began at one level can finish at a later one.
+- **Each change of a migration has an id too.** It is a hash of the migration's id and, for each field, its name and every entry the value is made from. So it covers the root, the package, the major it goes to and the source. The change carries the first 16 bytes as its group. A reader works the same hash out from the change alone, and so tells a migrated value from one that a person or a program wrote. The same run twice gives the same ids.
+- **A migration replaces an earlier one that was never published.** Its changes name their source, and what the earlier migration made from that source. A node that never held the earlier values cannot name them. So rule 5 leaves them out for every reader, whoever ran which step and wherever it stopped.
+- **It can stop at any point.** Run again, by the same node or by another that holds what was written, it writes what is left. Two nodes that ran it apart wrote equal values, since a reader is a pure function, and equal values agree.
+- **A collision stays a collision.** Each of its values is migrated by itself. Two values at one height can change places in the order, since the order then falls to the entry id.
+- **A value changed while it ran is migrated again.** The new entry names the migrated value that is out of date, and only a value that carries the migration's group can be out of date.
+- **Once the level is there it lifts what arrives late.** A value in an old shape, in a field that has none in the new one, is migrated when the migration runs again. One that arrives beside a value in the new shape collides with it, and is for a person to settle. That holds for the second of two concurrent late values too, when the run stops between them or the second arrives after it.
+- **A source that is held is out of date.** A removal or a fork can hold the entry a value was made from. Run again before the level is published, the migration takes the value that came back, or takes the migrated one back when none did. Once the level is published, the migrated value stays, since it is the owner's own entry. The value that came back collides with it in its old shape, for a person to settle.
+- **It writes nothing when it cannot finish.** All values are read before the first is written.
+- **A node can hold the decision before the migrated values.** Until they arrive it shows `Shown::Older` for a type whose values it lacks beside new values of another type, each with its shape.
+- **A node that lacks an earlier level decision can show another old value until it catches up.** A migrated value below the level takes part only when a decision the node holds names its major.
+
+`Node::draft_levels` drafts the decision. It refuses while values are left to migrate, when this build does not read the new major or does not state that it does, when the level would not rise, and when it would break what one package needs of another. An owner whose build has no reader can raise a level by hand with no migration. The old values then show as `Shown::Older`.
+
+**A voter signs only a level its own build reads.** `Node::vote` refuses any other with `LevelRefused::NeedsNewer`. A build reads a package as a whole, so this covers every type in it. `Build::opaque` hands out bytes and does not know what its caller reads. So it states the majors with `Build::reading`, and drafts and signs nothing above them. Without a statement the answer is `LevelRefused::Unstated`. A receiver cannot check what another build reads, so it refuses nothing for this.
+
+**`Node::ready` says what is in the way.** Each designated node says which majors it reads, with `Node::state_reads`. For each package `ready` gives the level, the major it can rise to, and each designated node that keeps it from the newest major any of them reads, with what that node last said. One that has said nothing is listed as such. `Mesh::raise_when_ready` migrates and publishes for a test.
+
+#### What a node does that cannot read
+
+- **A type above what it reads.** The node holds that package under that root. It keeps every entry whole and passes it on, answers `LevelReading::Held`, shows `Shown::NeedsNewer` and writes nothing of the package. It serves all the same, other packages included.
+- **A control type it does not read.** Every node must judge by a control type. So a strict change of one that the build does not name stops the node from serving that root. `Node::unread` names it. A relaxed one stops nothing, since one writer could then stop every older node.
+- **A field it does not know.** The node keeps it and passes it on. `Node::unknown_fields` names it.
+
+#### What Levels leaves to others
+
+- **A program states its `Build` when it opens a node.** `Build::storing` reads no package. `Build::opaque` hands bytes to a caller that reads them itself.
+- **A program decides the first level of each package it stores.** A principal's own root gives none, and a thing's founding gives one.
+- **Holders that are not designated do not say what they read.** They need a statement to write under the root. So automatic raising counts designated nodes only for now, until the unit that decides who holds a root (Walks) adds the rest. No product code may drive it before that. With one designated node of five, upgrading that one makes `ready` answer yes, and the raise would hold the other four.
+- **`Node::serves` gates what is sent.** Walks calls it.
+- **A header alone hides a decision.** A node that was refused the content of a level decision does not learn the level, as with any change.
+- **Two majors that declare one shape are not joined.** A node that reads the first is held at the second. The declaration and its fingerprint are not built.
+- **Publishers are not pinned.** The level record names packages and no publisher.
+- **A reader maps one field to itself.** A major that renames, splits or joins fields needs a wider reader.
+- **The rule set version is not in the level record yet.** There is one rule set.
+- **A type that moves to another package is not built.** Its values stay under the package they were written in, and no migration takes them across.
+- **Two level decisions that race are not ordered.** Each can name a major the other's writer did not know of. The level is the greatest, and one node publishing 2 while another that does not know publishes 3 leaves both migrated values in a collision (measured). One line of versions for the record, which Strict commit brings, rules this out (inferred).
+- **A dishonest majority can still name a level that no build reads.** Every node then holds that package under that root for good. No data is lost, since every entry is kept and passed on. The way out is a new root.
 
 ### The test mesh
 
@@ -251,6 +347,8 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 | Key replacement | `Identity` | It holds the node id apart from the key. The handover that a new key's first entry carries has no shape yet. |
 | Checkpoints | `Place` and the fork rule | No place links to a cut yet. A checkpoint is final, so the fork rule must stop at the newest cut. It does not yet. |
 | Clock and random bytes | `Env` | A node reads neither any other way. |
+| What a program reads | `Build` | The newest major of each package, a reader from each major to the next, and the control types it knows. |
+| Later control types | `Control::Other` | A statement that every node must judge by. |
 
 ## What is not settled
 
@@ -420,7 +518,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 106 | myko-node | A quarantined or held entry is not in the state | `an_entry_off_the_accepted_shelf_is_not_in_the_state` (`tests/merge.rs`) | yes |
 | 107 | myko-node | Two concurrent absences agree | `two_concurrent_absences_agree` (`tests/merge.rs`) | yes |
 | 108 | myko-node | An absence takes its place in the order | `an_absence_takes_its_place_in_the_order_like_a_value` (`tests/merge.rs`) | yes |
-| 109 | myko-node | A reader uses the stated height | `a_node_that_lacks_a_named_entry_displays_the_same_value` (`tests/merge.rs`) | yes |
+| 109 | myko-node | A reader uses the stated height, of a value and of a removal | `a_node_that_lacks_a_named_entry_displays_the_same_value` (`tests/merge.rs`) | yes |
 | 110 | myko-node | A wrong height is accepted | `a_wrong_height_is_accepted_and_decides_only_what_is_displayed` (`tests/merge.rs`) | yes |
 | 111 | myko-node | A writer states one more than the greatest height it names in the field, deletes and removals included | `a_writer_states_one_more_than_the_greatest_height_it_names` (`tests/merge.rs`) | yes |
 | 112 | myko-node | A writer above the maximum states the maximum | `a_writer_above_the_greatest_height_there_is_states_it_again` (`tests/merge.rs`) | yes |
@@ -432,186 +530,252 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 118 | myko-node | Open reads what the journal holds, whatever a number claims | `open_reads_what_the_journal_holds_and_not_what_a_number_claims` (`tests/cost.rs`) | yes |
 | 119 | myko-node | A head is read without a walk from a claimed number | `a_head_is_read_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
 | 120 | myko-node | A signer's latest receipt is found without a walk from a claimed number | `a_signers_latest_receipt_is_found_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
+| 121 | myko-node | A number claimed while the node runs bounds no walk: a quarantined entry is not reached, and a fork is judged again only as far as entries are held | `a_number_claimed_since_open_bounds_no_walk` (`tests/cost.rs`) | yes |
+| 122 | myko-node | Values that agree take the place and the entry of the greatest of them | `values_that_agree_take_the_place_of_the_greatest_of_them` (`tests/merge.rs`) | yes |
+| 123 | myko-node | A removal by what was seen names a removal that still stands | `a_removal_by_what_was_seen_names_a_removal_that_still_stands` (`tests/merge.rs`) | yes |
+| 124 | myko-entry | A level is a strict decision of a root's one level record | `a_level_is_a_strict_decision_of_the_one_record` (entry `src/rules.rs`) | yes |
+| 125 | myko-entry | A stated major is four bytes and is never taken back | `a_stated_major_is_four_bytes_and_is_never_taken_back` (entry `src/rules.rs`) | yes |
+| 126 | myko-entry | No level governs the control types | `no_level_governs_the_control_types` (entry `src/rules.rs`) | yes |
+| 127 | myko-entry | A node says what it reads for itself alone | `a_node_says_what_it_reads_for_itself_alone` (entry `src/rules.rs`) | yes |
+| 128 | myko-entry | A change names each package at one major | `an_edge_names_each_package_at_one_major` (entry `src/rules.rs`) | yes |
+| 129 | myko-entry | A level decision and a migration keep their published bytes | `a_level_and_a_migration_reproduce_their_vectors` (entry `src/rules.rs`) | yes |
+| 130 | myko-node | The level is the greatest decided and never goes down | `a_level_is_the_greatest_decided_and_never_goes_down` (`tests/levels.rs`) | yes |
+| 131 | myko-node | A thing's founding gives its package the first level, and a package nothing names has none | `a_founding_gives_its_package_the_first_level_and_no_other_has_one` (`tests/levels.rs`) | yes |
+| 132 | myko-node | A decision counts after its carrier's key forks, and only with a majority | `a_level_stands_when_the_key_that_carried_it_forks` (`tests/levels.rs`) | yes |
+| 133 | myko-node | A decision in quarantine gives no level | `a_decision_in_quarantine_gives_no_level` (`tests/levels.rs`) | yes |
+| 134 | myko-node | A level that no majority decided is refused | `a_level_that_no_majority_decided_is_refused` (`tests/levels.rs`) | yes |
+| 135 | myko-node | One decision raises every package it names | `one_decision_raises_several_packages_at_once` (`tests/levels.rs`) | yes |
+| 136 | myko-node | A level is the same in every order, at every step and after a restart | `every_order_of_a_small_set_gives_one_level_at_every_step` (`tests/level_order.rs`) | yes |
+| 137 | myko-node | A value above the level shows nothing and replaces nothing | `a_value_above_the_level_waits_for_it` (`tests/levels.rs`) | yes |
+| 138 | myko-node | A removal above the level removes nothing | `a_removal_above_the_level_waits_for_it` (`tests/levels.rs`) | yes |
+| 139 | myko-node | An older shape never replaces a newer one | `an_older_shape_never_replaces_a_newer_one` (`tests/levels.rs`) | yes |
+| 140 | myko-node | Equal bytes in two shapes do not agree, and two absences do | `equal_bytes_in_two_shapes_do_not_agree` (`tests/levels.rs`) | yes |
+| 141 | myko-node | One value below the level says its shape | `one_value_below_the_level_says_its_shape` (`tests/levels.rs`) | yes |
+| 142 | myko-node | A subject is the same at every level, an edge's ends included | `a_subject_is_the_same_at_every_level` (`tests/levels.rs`) | yes |
+| 143 | myko-node | A node refuses a change that names one package at two majors | `a_change_names_each_package_at_one_major` (`tests/levels.rs`) | yes |
+| 144 | myko-node | A node that cannot read the level shows and writes nothing of the package, passes it on and serves | `a_node_that_cannot_read_the_level_holds` (`tests/levels.rs`) | yes |
+| 145 | myko-node | A node writes at the level and never relabels a value | `a_node_writes_at_the_level_and_never_relabels_a_value` (`tests/levels.rs`) | yes |
+| 146 | myko-node | A strict control type the build does not read stops serving, and a relaxed one does not | `a_node_that_cannot_read_a_control_type_stops_serving` (`tests/levels.rs`) | yes |
+| 147 | myko-node | A node names the fields it does not know | `a_node_names_the_fields_it_does_not_know` (`tests/levels.rs`) | yes |
+| 148 | myko-node | A raise that does not rise, that this build does not read or that breaks a requirement is not drafted | `a_raise_that_would_hurt_is_not_drafted` (`tests/levels.rs`) | yes |
+| 149 | myko-node | A level is not drafted while values are left to migrate | `a_level_is_not_drafted_before_its_values_are_migrated` (`tests/levels.rs`) | yes |
+| 150 | myko-node | A level rises to the least that every designated node said it reads, and `ready` names each node in the way | `a_level_rises_to_the_least_that_every_designated_node_reads` (`tests/levels.rs`) | yes |
+| 151 | myko-node | A node refuses what another says for it | `a_node_says_only_what_it_reads_itself` (`tests/levels.rs`) | yes |
+| 152 | myko-node | A migration stopped at any point ends the same, by the same node or another | `a_migration_stopped_at_any_point_ends_the_same` (`tests/levels.rs`) | yes |
+| 153 | myko-node | A change made while a migration runs is migrated too, and one beside a value at the level is left | `a_change_made_during_a_migration_is_migrated_too` (`tests/levels.rs`) | yes |
+| 154 | myko-node | A migration replaces only what a migration wrote | `a_migration_replaces_only_what_a_migration_wrote` (`tests/levels.rs`) | yes |
+| 155 | myko-node | A migrated value of an entry not held is left alone | `a_migrated_value_of_an_entry_not_held_is_left_alone` (`tests/levels.rs`) | yes |
+| 156 | myko-node | A migration that cannot finish writes nothing | `a_migration_that_cannot_finish_writes_nothing` (`tests/levels.rs`) | yes |
+| 157 | myko-node | Each value is read from the major it was written at, one reader for each step | `a_migration_reads_each_value_from_the_major_it_was_written_at` (`tests/levels.rs`) | yes |
+| 158 | myko-node | A migrated edge names its ends at the new major | `a_migrated_edge_is_the_same_edge_in_one_shape` (`tests/levels.rs`) | yes |
+| 159 | myko-node | A decision held before the owner's founding counts once the founding comes, its carrier forked or not | `a_forked_decision_gives_one_level_in_every_order` (`tests/level_order.rs`) | yes |
+| 160 | myko-node | A founding that is set aside keeps its levels, before a restart and after | `a_founding_that_is_set_aside_keeps_its_levels` (`tests/level_order.rs`) | yes |
+| 161 | myko-node | The level is the reference function of what is held, in random histories with and without forks | `every_seed_with_forks_gives_the_reference_level`, `every_seed_without_a_fork_gives_the_reference_level` (`tests/level_seeds.rs`) | yes |
+| 162 | myko-node | A migration replaces an earlier one never published, whoever ran which step and wherever it stopped | `a_migration_replaces_an_earlier_one_never_published` (`tests/levels.rs`) | yes |
+| 163 | myko-node | A migration change names its source and what it supersedes of that source, and the same run gives the same ids | `a_migration_change_names_what_it_is_made_from` (`tests/levels.rs`) | yes |
+| 164 | myko-node | Values and names of a migration never published take no part above its major | `a_migration_never_published_takes_no_part_above` (`tests/levels.rs`) | yes |
+| 165 | myko-node | A voter drafts and signs only a level its build reads or states | `a_voter_signs_only_a_level_its_build_reads` (`tests/levels.rs`) | yes |
+| 166 | myko-node | A late edit in the old shape is lifted in a fresh field or subject, and left beside a migrated value | `an_offline_edit_in_the_old_shape_is_lifted` (`tests/levels.rs`) | yes |
+| 167 | myko-node | A node that said two things reads the least of them | `a_node_that_said_two_things_reads_the_least` (`tests/levels.rs`) | yes |
+| 168 | myko-node | A migrated edge names an end of another package at that package's level | `a_migrated_edge_names_the_other_package_at_its_level` (`tests/levels.rs`) | yes |
+| 169 | myko-node | A published migration is not listed as unpublished | `a_published_migration_is_not_listed_as_unpublished` (`tests/levels.rs`) | yes |
+| 170 | myko-node | A migrated value whose source is out of date is written over, though an earlier migrated value it names is not held | `an_earlier_migration_not_held_does_not_keep_an_outdated_value` (`tests/levels.rs`) | yes |
+| 171 | myko-entry | Each statement kind has one byte form | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) | yes |
+| 172 | myko-entry | A byte after a statement's last field is refused | `a_statement_with_bytes_after_its_last_field_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 173 | myko-entry | An unknown tag for an end is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 174 | myko-entry | An unknown tag for an endpoint is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 175 | myko-entry | An unknown tag for a holder is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 176 | myko-entry | An unknown tag for an access is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 177 | myko-entry | An unknown tag for a scope is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 178 | myko-entry | An unknown tag for what a removal removes is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 179 | myko-entry | A removal's last entries are read once, in chain order | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
+| 180 | myko-entry | A removal is built with one last entry for each chain | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
+| 181 | myko-entry | A removal's last entry numbers from 1 | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
+| 182 | myko-entry | A grant on a root covers entities and no edges | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
+| 183 | myko-entry | A grant of a type covers that type at every major, and no other type | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
+| 184 | myko-entry | A grant of one subject covers that subject of that type at every major, and no other | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
+| 185 | myko-entry | Read access does not write | `write_access_reads_and_read_access_does_not_write` (entry `src/statement_rules.rs`) | yes |
+| 186 | myko-entry | A grant allows only its own access | `write_access_reads_and_read_access_does_not_write` (entry `src/statement_rules.rs`) | yes |
+| 187 | myko-entry | A later version of a statement kind is not read as this one | `a_later_version_of_a_statement_kind_is_an_unknown_kind` (entry `src/statement_rules.rs`) | yes |
+| 188 | myko-node | A grant or an acts-for is signed by a voter of the root's owner | `only_a_voter_states_or_removes_for_its_principal` (`tests/standing.rs`) | yes |
+| 189 | myko-node | An acts-for names the owner of the root it sits under | `an_acts_for_statement_names_the_owner_of_the_root_it_sits_under` (`tests/statements.rs`) | yes |
+| 190 | myko-node | A lending sits under its borrower | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
+| 191 | myko-node | A lending is signed by a voter of its lender | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
+| 192 | myko-node | A lending lends a node of its lender | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
+| 193 | myko-node | A lending waits for its lender's founding | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
+| 194 | myko-node | An acceptance is signed by a voter of the borrower | `only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds` (`tests/statements.rs`) | yes |
+| 195 | myko-node | An acceptance names a lending and no other statement | `only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds` (`tests/statements.rs`) | yes |
+| 196 | myko-node | An acceptance waits for its lending | `only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds` (`tests/statements.rs`) | yes |
+| 197 | myko-node | A removal waits for the statement it removes | `a_statement_is_removed_only_by_a_node_of_the_principal_it_speaks_for` (`tests/statements.rs`) | yes |
+| 198 | myko-node | A removal is signed by a voter of the principal the statement speaks for | `a_statement_is_removed_only_by_a_node_of_the_principal_it_speaks_for` (`tests/statements.rs`) | yes |
+| 199 | myko-node | A lending speaks for its lender, so only the lender's voters remove it | `each_half_of_a_lending_is_withdrawn_by_its_own_side` (`tests/statements.rs`) | yes |
+| 200 | myko-node | A lender's removal of its lending ends what the lent node may do | `a_lender_withdraws_its_offer_and_the_node_acts_no_further` (`tests/statements.rs`) | yes |
+| 201 | myko-node | A removal is never removed | `a_removal_is_never_withdrawn_and_a_key_is_not_retired_by_one` (`tests/statements.rs`) | yes |
+| 202 | myko-node | A removal of a node key is not judged | `a_removal_is_never_withdrawn_and_a_key_is_not_retired_by_one` (`tests/statements.rs`) | yes |
+| 203 | myko-node | A first key states its own key and its own node id | `a_first_key_states_its_own_node_id_and_no_other` (`tests/statements.rs`) | yes |
+| 204 | myko-node | A change for a principal that does not own the root needs a grant to that principal | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
+| 205 | myko-node | Its writer is a designated node of that principal | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
+| 206 | myko-node | Only a grant to that principal counts | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
+| 207 | myko-node | That grant covers the write's type and subject, for writing | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
+| 208 | myko-node | One grant in force is enough when another lapsed | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
+| 209 | myko-node | A writer under a statement signs with the key its node id comes from | `a_writer_under_a_statement_signs_with_the_key_its_id_comes_from` (`tests/statements.rs`) | yes |
+| 210 | myko-node | A statement lets only the node it names act | `a_statement_lets_only_the_node_and_the_principal_it_names_act` (`tests/statements.rs`) | yes |
+| 211 | myko-node | A statement lets a node act only for the principal it names | `a_statement_lets_only_the_node_and_the_principal_it_names_act` (`tests/statements.rs`) | yes |
+| 212 | myko-node | A lending lets only the lent node act, and only for the borrower | `only_the_lent_node_acts_under_a_lending_and_only_for_the_borrower` (`tests/statements.rs`) | yes |
+| 213 | myko-node | A write under a grant stays inside the grant | `a_write_under_a_standing_grant_stays_inside_it` (`tests/statements.rs`) | yes |
+| 214 | myko-node | A lent node acts only once the borrower accepted | `unwilling_borrower` (`tests/cases`) | yes |
+| 215 | myko-node | The acceptance is of the lending the write names | `an_acceptance_of_one_lending_does_not_stand_for_another` (`tests/statements.rs`) | yes |
+| 216 | myko-node | Both halves of a lending are in force | `each_half_of_a_lending_is_withdrawn_by_its_own_side` (`tests/statements.rs`) | yes |
+| 217 | myko-node | A node key, an acceptance or a removal lets nobody write | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
+| 218 | myko-node | A grant to a principal is not named by a node | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
+| 219 | myko-node | An entry that is no statement is refused where a statement is named | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
+| 220 | myko-node | A statement sits under the root of the write that names it | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
+| 221 | myko-node | A write waits for the statement it names | `a_write_waits_for_the_statement_it_names` (`tests/statements.rs`) | yes |
+| 222 | myko-node | A statement that is set aside allows nothing | `a_statement_that_is_set_aside_allows_nothing_and_cuts_nothing` (`tests/statements.rs`) | yes |
+| 223 | myko-node | A removal that is held cuts nothing | `a_removal_on_a_branch_that_does_not_stand_cuts_nothing` (`tests/statements.rs`) | yes |
+| 224 | myko-node | A removal cuts only the statement it names | `a_removal_cuts_at_the_entry_it_names_and_at_no_other_statement` (`tests/statements.rs`) | yes |
+| 225 | myko-node | Past the entry a removal names nothing stands | `removal_and_replay_order` (`tests/cases`) | yes |
+| 226 | myko-node | Nothing stands in a chain a removal does not name | `nothing_stands_in_a_chain_a_removal_does_not_name` (`tests/statements.rs`) | yes |
+| 227 | myko-node | An entry on another branch than the named one does not stand | `an_entry_on_another_branch_than_the_named_one_does_not_stand` (`tests/statements.rs`) | yes |
+| 228 | myko-node | A removal that arrives moves the entries on that other branch | `an_entry_on_another_branch_than_the_named_one_does_not_stand` (`tests/statements.rs`) | yes |
+| 229 | myko-node | While the entry a removal names is not held, an entry at or below its number stands for now | `a_removal_that_names_an_entry_not_yet_held_splits_no_nodes` (`tests/standing.rs`) | yes |
+| 230 | myko-node | A removal moves the writes past it in the step that accepts it | `a_removal_cuts_at_the_entry_it_names_and_at_no_other_statement` (`tests/statements.rs`) | yes |
+| 231 | myko-node | A receipt decides nothing past a removal | `a_receipt_does_not_carry_a_write_past_a_removal` (`tests/statements.rs`) | yes |
+| 232 | myko-node | Only a receipt signed by the end of a statement makes an entry final | `late_write` (`tests/cases`) | yes |
+| 233 | myko-node | A receipt signed at the last moment counts | `a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says` (`tests/statements.rs`) | yes |
+| 234 | myko-node | A receipt covers only what its head reaches | `a_receipt_that_does_not_reach_the_entry_does_not_cover_it` (`tests/statements.rs`) | yes |
+| 235 | myko-node | A covering receipt from after the end holds the entry, whatever the clock says | `a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says` (`tests/statements.rs`) | yes |
+| 236 | myko-node | With no covering receipt, an entry is held once the clock passes the end | `a_provisional_entry_is_held_when_its_statement_expires_first` (`tests/statements.rs`) | yes |
+| 237 | myko-node | The last moment of a statement is inside it | `a_provisional_entry_is_held_when_its_statement_expires_first` (`tests/statements.rs`) | yes |
+| 238 | myko-node | An entry with no covering receipt is listed as provisional | `an_entry_is_provisional_until_a_trusted_receipt_covers_it` (`tests/statements.rs`) | yes |
+| 239 | myko-node | A receipt moves the provisional entries in the step that accepts it | `a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says` (`tests/statements.rs`) | yes |
+| 240 | myko-node | A node looks for expired statements at each delivery | `a_provisional_entry_is_held_at_the_next_delivery_after_its_statement_expired` (`tests/statements.rs`) | yes |
+| 241 | myko-node | A node finds its provisional entries again when it opens | `a_provisional_entry_is_found_again_after_a_restart` (`tests/statements.rs`) | yes |
+| 242 | myko-node | A write under a statement costs the same whatever number a quarantined entry claims | `a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number` (`tests/statement_cost.rs`) | yes |
+| 243 | myko-node | A removal costs the same whatever number a quarantined entry claims | `a_removal_moves_the_writes_past_it_without_a_walk_from_a_claimed_number` (`tests/statement_cost.rs`) | yes |
+| 244 | myko-node | Open costs the same whatever number a quarantined entry claims | `open_finds_its_provisional_entries_without_a_walk_from_a_claimed_number` (`tests/statement_cost.rs`) | yes |
+| 245 | myko-node | A quarantined entry's number is never counted as reached | `a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number` (`tests/statement_cost.rs`) | yes |
+| 246 | myko-node | A head is read from the admitted entries, and a stranger's chain has none | `a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number` (`tests/statement_cost.rs`) | yes |
+| 247 | myko-node | A write that needs two things is held when one lapsed, though the other is still open | `an_entry_that_stands_for_now_by_a_removal_is_still_held_when_its_statement_ended` (`tests/standing.rs`) | yes |
+| 248 | myko-node | One grant in force for good makes a write final, though another grant is still open | `a_grant_without_an_end_makes_final_what_another_left_open` (`tests/standing.rs`) | yes |
+| 249 | myko-node | A grant that lapsed hides no grant that still runs | `a_grant_that_was_removed_hides_no_grant_that_still_runs` (`tests/standing.rs`) | yes |
+| 250 | myko-node | Every removal of a statement cuts | `each_removal_of_one_statement_cuts` (`tests/standing.rs`) | yes |
+| 251 | myko-node | A receipt in time decides beside a late one | `an_expiry_is_judged_the_same_in_every_order` (`tests/order.rs`) | yes |
+| 252 | myko-node | A receipt dated before the start decides nothing | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
+| 253 | myko-node | A receipt under another root dates nothing | `a_receipt_under_another_root_decides_no_expiry` (`tests/spans.rs`) | yes |
+| 254 | myko-node | A receipt past the fork of its signer's chain dates nothing | `a_receipt_past_the_fork_of_its_signers_chain_decides_no_expiry` (`tests/standing.rs`) | yes |
+| 255 | myko-node | A receipt dates only what its head reaches | `late_write` (`tests/cases`) | yes |
+| 256 | myko-node | A name whose id belongs to another number or chain covers nothing | `a_name_with_another_number_or_another_chain_covers_nothing` (`tests/standing.rs`) | yes |
+| 257 | myko-node | While a named entry is not held, an entry below its number is not final | `a_restart_keeps_what_a_receipt_has_yet_to_decide` (`tests/standing.rs`) | yes |
+| 258 | myko-node | While a named entry is not held, an entry below its number stands for now | `a_removal_that_names_an_entry_not_yet_held_splits_no_nodes` (`tests/standing.rs`) | yes |
+| 259 | myko-node | Nothing stands in a chain a removal does not name | `a_grant_that_was_removed_hides_no_grant_that_still_runs` (`tests/standing.rs`) | yes |
+| 260 | myko-node | Past the entry a removal names nothing stands | `late_write` (`tests/cases`) | yes |
+| 261 | myko-node | At the named number only the named entry stands | `receipts_for_both_branches_let_neither_stand` (`tests/mechanics.rs`) | yes |
+| 262 | myko-node | A head on one branch of a fork reaches nothing on the other | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
+| 263 | myko-node | Both halves of a lending are in force | `a_second_acceptance_judges_again_what_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
+| 264 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
+| 265 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
+| 266 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
+| 267 | myko-node | A node of a principal that holds a grant writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
+| 268 | myko-node | A listed node writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
+| 269 | myko-node | A listed node does not write under a statement as the node it names | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
+| 270 | myko-node | A statement with an end is judged by time | `late_write` (`tests/cases`) | yes |
+| 271 | myko-node | With no covering receipt, a write is held while the clock is before the start | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
+| 272 | myko-node | With no covering receipt, a write is held once the clock passes the end | `late_write` (`tests/cases`) | yes |
+| 273 | myko-node | A node key statement is signed by the key it states | `a_first_key_states_its_own_node_id_and_no_other` (`tests/statements.rs`) | yes |
+| 274 | myko-node | A node key statement waits until something accepted names its node | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
+| 275 | myko-node | Only a voter states a grant, an acts-for or a removal for its principal | `only_a_voter_states_or_removes_for_its_principal` (`tests/standing.rs`) | yes |
+| 276 | myko-node | Only a designated node founds a thing for its owner | `second_founding` (`tests/cases`) | yes |
+| 277 | myko-node | A receipt is signed by a member with the receipt role | `a_receipt_from_a_member_that_signs_none_is_refused` (`tests/rules.rs`) | yes |
+| 278 | myko-node | A statement past an uncovered fork of its chain allows nothing | `a_fork_of_a_statements_chain_holds_what_rests_on_it_in_any_order` (`tests/standing.rs`) | yes |
+| 279 | myko-node | A removal past an uncovered fork of its chain cuts nothing | `a_removal_on_a_branch_that_does_not_stand_cuts_nothing` (`tests/statements.rs`) | yes |
+| 280 | myko-node | An entry below the fork of its chain is judged as if there were none | `a_rolled_back_node_can_learn_it_is_behind_and_forks_if_it_writes` (`tests/mechanics.rs`) | yes |
+| 281 | myko-node | Only voters' receipts cover a fork | `a_receipt_from_a_signer_with_no_vote_never_counts_toward_a_fork` (`tests/mechanics.rs`) | yes |
+| 282 | myko-node | A removal is never removed | `a_removal_is_never_withdrawn_and_a_key_is_not_retired_by_one` (`tests/statements.rs`) | yes |
+| 283 | myko-node | A removal is signed by a voter of the principal the statement speaks for | `only_a_voter_states_or_removes_for_its_principal` (`tests/standing.rs`) | yes |
+| 284 | myko-node | A lending speaks for its lender, so only the lender's voters remove it | `a_lender_withdraws_its_offer_and_the_node_acts_no_further` (`tests/statements.rs`) | yes |
+| 285 | myko-node | A statement sits under the root of the write that names it | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
+| 286 | myko-node | A write under a grant stays inside the grant | `a_write_under_a_standing_grant_stays_inside_it` (`tests/statements.rs`) | yes |
+| 287 | myko-node | A principal's grant covers the write's type and subject, for writing | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
+| 288 | myko-node | A statement lets only the node and the principal it names act | `a_statement_lets_only_the_node_and_the_principal_it_names_act` (`tests/statements.rs`) | yes |
+| 289 | myko-node | A statement in quarantine allows nothing | `an_entry_off_the_accepted_shelf_is_not_in_the_state` (`tests/merge.rs`) | yes |
+| 290 | myko-node | A link to an entry that is not the one before is refused | `a_link_to_an_entry_that_is_not_the_one_before_is_refused` (`tests/rules.rs`) | yes |
+| 291 | myko-node | An entry after a quarantined one waits for it | `the_same_entries_give_the_same_state_in_every_order` (`tests/merge.rs`) | yes |
+| 292 | myko-node | An acts-for names the owner of the root it sits under | `an_acts_for_statement_names_the_owner_of_the_root_it_sits_under` (`tests/statements.rs`) | yes |
+| 293 | myko-node | A lending sits under its borrower | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
+| 294 | myko-node | A lending lends a node of its lender | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
+| 295 | myko-node | A grant to a principal is not named by a node | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
+| 296 | myko-entry | A removal's name for one chain is not read for another | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
+| 297 | myko-entry | Write access reads | `write_access_reads_and_read_access_does_not_write` (entry `src/statement_rules.rs`) | yes |
+| 298 | myko-entry | The end of a statement is inside it | `a_span_includes_its_start_and_its_end` (entry `src/statement_rules.rs`) | yes |
+| 299 | myko-entry | The start of a statement is inside it | `a_span_includes_its_start_and_its_end` (entry `src/statement_rules.rs`) | yes |
+| 300 | myko-entry | A statement that ends before it starts is refused | `a_statement_that_ends_before_it_starts_is_refused` (entry `src/statement_rules.rs`) | yes |
+| 301 | myko-entry | A lending has a start and an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
+| 302 | myko-entry | An acts-for has a start and an end | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) | yes |
+| 303 | myko-entry | A grant has a start | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
+| 304 | myko-entry | A grant has an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
+| 305 | myko-node | An arrival judges again what rests on it | `late_write` (`tests/cases`) | yes |
+| 306 | myko-node | A fork judges again every entry from the forked number up | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
+| 307 | myko-node | A named entry that arrives judges again what the removal or receipt that names it decides | `removal_and_replay_order` (`tests/cases`) | yes |
+| 308 | myko-node | The clock judges again the entries whose answer changes at a moment it crossed | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
+| 309 | myko-node | A clock that moves back gives back what it took | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
+| 310 | myko-node | An entry that waits is tried again when what it waits for is admitted | `second_founding` (`tests/cases`) | yes |
+| 311 | myko-node | A grant to a principal judges again that principal's writes | `a_grant_without_an_end_makes_final_what_another_left_open` (`tests/standing.rs`) | yes |
+| 312 | myko-node | An acceptance judges again the writes under its lending | `a_second_acceptance_judges_again_what_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
+| 313 | myko-node | A removal judges again the writes under the statement it removes | `removal_and_replay_order` (`tests/cases`) | yes |
+| 314 | myko-node | A receipt judges again the timed entries of the chains it names | `late_write` (`tests/cases`) | yes |
+| 315 | myko-node | A receipt judges again the entries past the fork of the chains it names | `a_forked_entry_stands_only_with_receipts_from_a_majority` (`tests/mechanics.rs`) | yes |
+| 316 | myko-node | A chain forks at the lowest number that holds two entries | `a_second_fork_lower_in_a_chain_holds_the_entries_between` (`tests/standing.rs`) | yes |
+| 317 | myko-node | A receipt past the fork of its signer's chain covers no fork | `a_receipt_past_the_fork_of_its_signers_chain_covers_no_fork` (`tests/standing.rs`) | yes |
+| 318 | myko-node | Refused content takes back the standing of its header | `refused_content_of_a_header_that_nothing_rests_on_is_refused` (`tests/standing.rs`) | yes |
+| 319 | myko-node | A grant to a node names that node for its node key statement | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
+| 320 | myko-node | A founding that lists a node wakes that node's waiting node key statement | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
+| 321 | myko-node | An arrival and what it moves are stored in one commit | `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all` (`tests/standing.rs`) | yes |
+| 322 | myko-node | A node that opens corrects every shelf that differs from the standing function | `a_node_opens_on_stale_shelves_as_if_it_never_stopped` (`tests/standing.rs`) | yes |
+| 323 | myko-node | Content that arrives for a held header is taken even when it is refused | `refused_content_takes_back_what_its_header_stood_for` (`tests/standing.rs`) | yes |
+| 324 | myko-node | An entry refused on arrival is not kept | `minority_strict_write` (`tests/cases`) | yes |
+| 325 | myko-node | A node writes nothing it would not accept | `a_nodes_own_write_that_it_would_not_accept_is_not_kept` (`tests/rules.rs`) | yes |
+| 326 | myko-node | A clock move stores the shelves it changes | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
+| 327 | myko-node | A node reads its clock at each delivery | `late_write` (`tests/cases`) | yes |
+| 328 | myko-node | A node reads its clock at each own write | `a_node_writes_nothing_under_a_statement_that_expired_by_its_clock` (`tests/statements.rs`) | yes |
+| 329 | myko-node | A node writes nothing more in its own chain once it forked | `a_node_whose_own_chain_forked_writes_nothing_more_in_it` (`tests/standing.rs`) | yes |
+| 330 | myko-node | Content is not admitted by what its own header let in | `content_does_not_rest_on_what_its_own_header_let_in` (`tests/standing.rs`) | yes |
+| 331 | myko-node | A type grant given before a level rises holds after it, and a build that does not read the level writes nothing under it | `a_type_grant_holds_on_when_the_level_rises` (`tests/standing_levels.rs`) | yes |
+| 332 | myko-entry | Each form of a control type is a type of its own to a grant | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
+| 333 | myko-node | A level counts whether its entry is accepted or held, and not in quarantine. Only the voters decide it, whoever carries it | `only_the_voters_decide_a_level_whoever_carries_it` (`tests/standing_levels.rs`) | yes |
+| 334 | myko-node | A migrated value whose source is held is out of date | `a_migration_run_again_takes_the_value_that_came_back` (`tests/standing_levels.rs`) | yes |
+| 335 | myko-node | A migrated value whose source is held and that nothing replaces is taken back | `a_migrated_value_goes_when_its_source_is_held` (`tests/standing_levels.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
-| 121 | myko-entry | Each statement kind has one byte form | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) | yes |
-| 122 | myko-entry | A byte after a statement's last field is refused | `a_statement_with_bytes_after_its_last_field_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 123 | myko-entry | An unknown tag for an end is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 124 | myko-entry | An unknown tag for an endpoint is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 125 | myko-entry | An unknown tag for a holder is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 126 | myko-entry | An unknown tag for an access is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 127 | myko-entry | An unknown tag for a scope is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 128 | myko-entry | An unknown tag for what a removal removes is refused | `an_unknown_tag_in_a_statement_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 129 | myko-entry | A removal's last entries are read once, in chain order | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
-| 130 | myko-entry | A removal is built with one last entry for each chain | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
-| 131 | myko-entry | A removal's last entry numbers from 1 | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
-| 132 | myko-entry | A grant on a root covers entities and no edges | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
-| 133 | myko-entry | A grant of a type covers that type only | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
-| 134 | myko-entry | A grant of one subject covers that subject of that type only | `a_grant_covers_what_its_scope_names_and_no_more` (entry `src/statement_rules.rs`) | yes |
-| 135 | myko-entry | Read access does not write | `write_access_reads_and_read_access_does_not_write` (entry `src/statement_rules.rs`) | yes |
-| 136 | myko-entry | A grant allows only its own access | `write_access_reads_and_read_access_does_not_write` (entry `src/statement_rules.rs`) | yes |
-| 137 | myko-entry | A later version of a statement kind is not read as this one | `a_later_version_of_a_statement_kind_is_an_unknown_kind` (entry `src/statement_rules.rs`) | yes |
-| 138 | myko-node | A grant or an acts-for is signed by a voter of the root's owner | `only_a_voter_states_or_removes_for_its_principal` (`tests/standing.rs`) | yes |
-| 139 | myko-node | An acts-for names the owner of the root it sits under | `an_acts_for_statement_names_the_owner_of_the_root_it_sits_under` (`tests/statements.rs`) | yes |
-| 140 | myko-node | A lending sits under its borrower | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
-| 141 | myko-node | A lending is signed by a voter of its lender | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
-| 142 | myko-node | A lending lends a node of its lender | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
-| 143 | myko-node | A lending waits for its lender's founding | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
-| 144 | myko-node | An acceptance is signed by a voter of the borrower | `only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds` (`tests/statements.rs`) | yes |
-| 145 | myko-node | An acceptance names a lending and no other statement | `only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds` (`tests/statements.rs`) | yes |
-| 146 | myko-node | An acceptance waits for its lending | `only_a_node_of_the_borrower_accepts_and_only_a_lending_it_holds` (`tests/statements.rs`) | yes |
-| 147 | myko-node | A removal waits for the statement it removes | `a_statement_is_removed_only_by_a_node_of_the_principal_it_speaks_for` (`tests/statements.rs`) | yes |
-| 148 | myko-node | A removal is signed by a voter of the principal the statement speaks for | `a_statement_is_removed_only_by_a_node_of_the_principal_it_speaks_for` (`tests/statements.rs`) | yes |
-| 149 | myko-node | A lending speaks for its lender, so only the lender's voters remove it | `each_half_of_a_lending_is_withdrawn_by_its_own_side` (`tests/statements.rs`) | yes |
-| 150 | myko-node | A lender's removal of its lending ends what the lent node may do | `a_lender_withdraws_its_offer_and_the_node_acts_no_further` (`tests/statements.rs`) | yes |
-| 151 | myko-node | A removal is never removed | `a_removal_is_never_withdrawn_and_a_key_is_not_retired_by_one` (`tests/statements.rs`) | yes |
-| 152 | myko-node | A removal of a node key is not judged | `a_removal_is_never_withdrawn_and_a_key_is_not_retired_by_one` (`tests/statements.rs`) | yes |
-| 153 | myko-node | A first key states its own key and its own node id | `a_first_key_states_its_own_node_id_and_no_other` (`tests/statements.rs`) | yes |
-| 154 | myko-node | A change for a principal that does not own the root needs a grant to that principal | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
-| 155 | myko-node | Its writer is a designated node of that principal | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
-| 156 | myko-node | Only a grant to that principal counts | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
-| 157 | myko-node | That grant covers the write's type and subject, for writing | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
-| 158 | myko-node | One grant in force is enough when another lapsed | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
-| 159 | myko-node | A writer under a statement signs with the key its node id comes from | `a_writer_under_a_statement_signs_with_the_key_its_id_comes_from` (`tests/statements.rs`) | yes |
-| 160 | myko-node | A statement lets only the node it names act | `a_statement_lets_only_the_node_and_the_principal_it_names_act` (`tests/statements.rs`) | yes |
-| 161 | myko-node | A statement lets a node act only for the principal it names | `a_statement_lets_only_the_node_and_the_principal_it_names_act` (`tests/statements.rs`) | yes |
-| 162 | myko-node | A lending lets only the lent node act, and only for the borrower | `only_the_lent_node_acts_under_a_lending_and_only_for_the_borrower` (`tests/statements.rs`) | yes |
-| 163 | myko-node | A write under a grant stays inside the grant | `a_write_under_a_standing_grant_stays_inside_it` (`tests/statements.rs`) | yes |
-| 164 | myko-node | A lent node acts only once the borrower accepted | `unwilling_borrower` (`tests/cases`) | yes |
-| 165 | myko-node | The acceptance is of the lending the write names | `an_acceptance_of_one_lending_does_not_stand_for_another` (`tests/statements.rs`) | yes |
-| 166 | myko-node | Both halves of a lending are in force | `each_half_of_a_lending_is_withdrawn_by_its_own_side` (`tests/statements.rs`) | yes |
-| 167 | myko-node | A node key, an acceptance or a removal lets nobody write | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
-| 168 | myko-node | A grant to a principal is not named by a node | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
-| 169 | myko-node | An entry that is no statement is refused where a statement is named | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
-| 170 | myko-node | A statement sits under the root of the write that names it | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
-| 171 | myko-node | A write waits for the statement it names | `a_write_waits_for_the_statement_it_names` (`tests/statements.rs`) | yes |
-| 172 | myko-node | A statement that is set aside allows nothing | `a_statement_that_is_set_aside_allows_nothing_and_cuts_nothing` (`tests/statements.rs`) | yes |
-| 173 | myko-node | A removal that is held cuts nothing | `a_removal_on_a_branch_that_does_not_stand_cuts_nothing` (`tests/statements.rs`) | yes |
-| 174 | myko-node | A removal cuts only the statement it names | `a_removal_cuts_at_the_entry_it_names_and_at_no_other_statement` (`tests/statements.rs`) | yes |
-| 175 | myko-node | Past the entry a removal names nothing stands | `removal_and_replay_order` (`tests/cases`) | yes |
-| 176 | myko-node | Nothing stands in a chain a removal does not name | `nothing_stands_in_a_chain_a_removal_does_not_name` (`tests/statements.rs`) | yes |
-| 177 | myko-node | An entry on another branch than the named one does not stand | `an_entry_on_another_branch_than_the_named_one_does_not_stand` (`tests/statements.rs`) | yes |
-| 178 | myko-node | A removal that arrives moves the entries on that other branch | `an_entry_on_another_branch_than_the_named_one_does_not_stand` (`tests/statements.rs`) | yes |
-| 179 | myko-node | While the entry a removal names is not held, an entry at or below its number stands for now | `a_removal_that_names_an_entry_not_yet_held_splits_no_nodes` (`tests/standing.rs`) | yes |
-| 180 | myko-node | A removal moves the writes past it in the step that accepts it | `a_removal_cuts_at_the_entry_it_names_and_at_no_other_statement` (`tests/statements.rs`) | yes |
-| 181 | myko-node | A receipt decides nothing past a removal | `a_receipt_does_not_carry_a_write_past_a_removal` (`tests/statements.rs`) | yes |
-| 182 | myko-node | Only a receipt signed by the end of a statement makes an entry final | `late_write` (`tests/cases`) | yes |
-| 183 | myko-node | A receipt signed at the last moment counts | `a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says` (`tests/statements.rs`) | yes |
-| 184 | myko-node | A receipt covers only what its head reaches | `a_receipt_that_does_not_reach_the_entry_does_not_cover_it` (`tests/statements.rs`) | yes |
-| 185 | myko-node | A covering receipt from after the end holds the entry, whatever the clock says | `a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says` (`tests/statements.rs`) | yes |
-| 186 | myko-node | With no covering receipt, an entry is held once the clock passes the end | `a_provisional_entry_is_held_when_its_statement_expires_first` (`tests/statements.rs`) | yes |
-| 187 | myko-node | The last moment of a statement is inside it | `a_provisional_entry_is_held_when_its_statement_expires_first` (`tests/statements.rs`) | yes |
-| 188 | myko-node | An entry with no covering receipt is listed as provisional | `an_entry_is_provisional_until_a_trusted_receipt_covers_it` (`tests/statements.rs`) | yes |
-| 189 | myko-node | A receipt moves the provisional entries in the step that accepts it | `a_receipt_decides_expiry_by_its_own_time_whatever_the_clock_says` (`tests/statements.rs`) | yes |
-| 190 | myko-node | A node looks for expired statements at each delivery | `a_provisional_entry_is_held_at_the_next_delivery_after_its_statement_expired` (`tests/statements.rs`) | yes |
-| 191 | myko-node | A node finds its provisional entries again when it opens | `a_provisional_entry_is_found_again_after_a_restart` (`tests/statements.rs`) | yes |
-| 192 | myko-node | A write under a statement costs the same whatever number a quarantined entry claims | `a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number` (`tests/statement_cost.rs`) | yes |
-| 193 | myko-node | A removal costs the same whatever number a quarantined entry claims | `a_removal_moves_the_writes_past_it_without_a_walk_from_a_claimed_number` (`tests/statement_cost.rs`) | yes |
-| 194 | myko-node | Open costs the same whatever number a quarantined entry claims | `open_finds_its_provisional_entries_without_a_walk_from_a_claimed_number` (`tests/statement_cost.rs`) | yes |
-| 195 | myko-node | A quarantined entry's number is never counted as reached | `a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number` (`tests/statement_cost.rs`) | yes |
-| 196 | myko-node | A head is read from the admitted entries, and a stranger's chain has none | `a_write_is_judged_by_statements_without_a_walk_to_a_claimed_number` (`tests/statement_cost.rs`) | yes |
-| 197 | myko-node | A write that needs two things is held when one lapsed, though the other is still open | `an_entry_that_stands_for_now_by_a_removal_is_still_held_when_its_statement_ended` (`tests/standing.rs`) | yes |
-| 198 | myko-node | One grant in force for good makes a write final, though another grant is still open | `a_grant_without_an_end_makes_final_what_another_left_open` (`tests/standing.rs`) | yes |
-| 199 | myko-node | A grant that lapsed hides no grant that still runs | `a_grant_that_was_removed_hides_no_grant_that_still_runs` (`tests/standing.rs`) | yes |
-| 200 | myko-node | Every removal of a statement cuts | `each_removal_of_one_statement_cuts` (`tests/standing.rs`) | yes |
-| 201 | myko-node | A receipt in time decides beside a late one | `an_expiry_is_judged_the_same_in_every_order` (`tests/order.rs`) | yes |
-| 202 | myko-node | A receipt dated before the start decides nothing | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
-| 203 | myko-node | A receipt under another root dates nothing | `a_receipt_under_another_root_decides_no_expiry` (`tests/spans.rs`) | yes |
-| 204 | myko-node | A receipt past the fork of its signer's chain dates nothing | `a_receipt_past_the_fork_of_its_signers_chain_decides_no_expiry` (`tests/standing.rs`) | yes |
-| 205 | myko-node | A receipt dates only what its head reaches | `late_write` (`tests/cases`) | yes |
-| 206 | myko-node | A name whose id belongs to another number or chain covers nothing | `a_name_with_another_number_or_another_chain_covers_nothing` (`tests/standing.rs`) | yes |
-| 207 | myko-node | While a named entry is not held, an entry below its number is not final | `a_restart_keeps_what_a_receipt_has_yet_to_decide` (`tests/standing.rs`) | yes |
-| 208 | myko-node | While a named entry is not held, an entry below its number stands for now | `a_removal_that_names_an_entry_not_yet_held_splits_no_nodes` (`tests/standing.rs`) | yes |
-| 209 | myko-node | Nothing stands in a chain a removal does not name | `a_grant_that_was_removed_hides_no_grant_that_still_runs` (`tests/standing.rs`) | yes |
-| 210 | myko-node | Past the entry a removal names nothing stands | `late_write` (`tests/cases`) | yes |
-| 211 | myko-node | At the named number only the named entry stands | `receipts_for_both_branches_let_neither_stand` (`tests/mechanics.rs`) | yes |
-| 212 | myko-node | A head on one branch of a fork reaches nothing on the other | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
-| 213 | myko-node | Both halves of a lending are in force | `a_second_acceptance_judges_again_what_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
-| 214 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
-| 215 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
-| 216 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
-| 217 | myko-node | A node of a principal that holds a grant writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
-| 218 | myko-node | A listed node writes under its own node id | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
-| 219 | myko-node | A listed node does not write under a statement as the node it names | `a_listed_node_writes_under_no_other_nodes_id` (`tests/standing.rs`) | yes |
-| 220 | myko-node | A statement with an end is judged by time | `late_write` (`tests/cases`) | yes |
-| 221 | myko-node | With no covering receipt, a write is held while the clock is before the start | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
-| 222 | myko-node | With no covering receipt, a write is held once the clock passes the end | `late_write` (`tests/cases`) | yes |
-| 223 | myko-node | A node key statement is signed by the key it states | `a_first_key_states_its_own_node_id_and_no_other` (`tests/statements.rs`) | yes |
-| 224 | myko-node | A node key statement waits until something accepted names its node | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
-| 225 | myko-node | Only a voter states a grant, an acts-for or a removal for its principal | `only_a_voter_states_or_removes_for_its_principal` (`tests/standing.rs`) | yes |
-| 226 | myko-node | Only a designated node founds a thing for its owner | `second_founding` (`tests/cases`) | yes |
-| 227 | myko-node | A receipt is signed by a member with the receipt role | `a_receipt_from_a_member_that_signs_none_is_refused` (`tests/rules.rs`) | yes |
-| 228 | myko-node | A statement past an uncovered fork of its chain allows nothing | `a_fork_of_a_statements_chain_holds_what_rests_on_it_in_any_order` (`tests/standing.rs`) | yes |
-| 229 | myko-node | A removal past an uncovered fork of its chain cuts nothing | `a_removal_on_a_branch_that_does_not_stand_cuts_nothing` (`tests/statements.rs`) | yes |
-| 230 | myko-node | An entry below the fork of its chain is judged as if there were none | `a_rolled_back_node_can_learn_it_is_behind_and_forks_if_it_writes` (`tests/mechanics.rs`) | yes |
-| 231 | myko-node | Only voters' receipts cover a fork | `a_receipt_from_a_signer_with_no_vote_never_counts_toward_a_fork` (`tests/mechanics.rs`) | yes |
-| 232 | myko-node | A removal is never removed | `a_removal_is_never_withdrawn_and_a_key_is_not_retired_by_one` (`tests/statements.rs`) | yes |
-| 233 | myko-node | A removal is signed by a voter of the principal the statement speaks for | `only_a_voter_states_or_removes_for_its_principal` (`tests/standing.rs`) | yes |
-| 234 | myko-node | A lending speaks for its lender, so only the lender's voters remove it | `a_lender_withdraws_its_offer_and_the_node_acts_no_further` (`tests/statements.rs`) | yes |
-| 235 | myko-node | A statement sits under the root of the write that names it | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
-| 236 | myko-node | A write under a grant stays inside the grant | `a_write_under_a_standing_grant_stays_inside_it` (`tests/statements.rs`) | yes |
-| 237 | myko-node | A principal's grant covers the write's type and subject, for writing | `a_change_for_a_principal_that_does_not_own_the_root_rests_on_its_grant` (`tests/statements.rs`) | yes |
-| 238 | myko-node | A statement lets only the node and the principal it names act | `a_statement_lets_only_the_node_and_the_principal_it_names_act` (`tests/statements.rs`) | yes |
-| 239 | myko-node | A statement in quarantine allows nothing | `an_entry_off_the_accepted_shelf_is_not_in_the_state` (`tests/merge.rs`) | yes |
-| 240 | myko-node | A link to an entry that is not the one before is refused | `a_link_to_an_entry_that_is_not_the_one_before_is_refused` (`tests/rules.rs`) | yes |
-| 241 | myko-node | An entry after a quarantined one waits for it | `the_same_entries_give_the_same_state_in_every_order` (`tests/merge.rs`) | yes |
-| 242 | myko-node | An acts-for names the owner of the root it sits under | `an_acts_for_statement_names_the_owner_of_the_root_it_sits_under` (`tests/statements.rs`) | yes |
-| 243 | myko-node | A lending sits under its borrower | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
-| 244 | myko-node | A lending lends a node of its lender | `a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower` (`tests/statements.rs`) | yes |
-| 245 | myko-node | A grant to a principal is not named by a node | `a_write_names_a_statement_that_lets_a_node_act_under_its_root` (`tests/statements.rs`) | yes |
-| 246 | myko-entry | A removal's name for one chain is not read for another | `a_removal_names_one_last_entry_for_each_chain_in_chain_order` (entry `src/statement_rules.rs`) | yes |
-| 247 | myko-entry | Write access reads | `write_access_reads_and_read_access_does_not_write` (entry `src/statement_rules.rs`) | yes |
-| 248 | myko-entry | The end of a statement is inside it | `a_span_includes_its_start_and_its_end` (entry `src/statement_rules.rs`) | yes |
-| 249 | myko-entry | The start of a statement is inside it | `a_span_includes_its_start_and_its_end` (entry `src/statement_rules.rs`) | yes |
-| 250 | myko-entry | A statement that ends before it starts is refused | `a_statement_that_ends_before_it_starts_is_refused` (entry `src/statement_rules.rs`) | yes |
-| 251 | myko-entry | A lending has a start and an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
-| 252 | myko-entry | An acts-for has a start and an end | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) | yes |
-| 253 | myko-entry | A grant has a start | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
-| 254 | myko-entry | A grant has an end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) | yes |
-| 255 | myko-node | An arrival judges again what rests on it | `late_write` (`tests/cases`) | yes |
-| 256 | myko-node | A fork judges again every entry from the forked number up | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
-| 257 | myko-node | A named entry that arrives judges again what the removal or receipt that names it decides | `removal_and_replay_order` (`tests/cases`) | yes |
-| 258 | myko-node | The clock judges again the entries whose answer changes at a moment it crossed | `a_receipt_dated_before_the_start_decides_nothing` (`tests/spans.rs`) | yes |
-| 259 | myko-node | A clock that moves back gives back what it took | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
-| 260 | myko-node | An entry that waits is tried again when what it waits for is admitted | `second_founding` (`tests/cases`) | yes |
-| 261 | myko-node | A grant to a principal judges again that principal's writes | `a_grant_without_an_end_makes_final_what_another_left_open` (`tests/standing.rs`) | yes |
-| 262 | myko-node | An acceptance judges again the writes under its lending | `a_second_acceptance_judges_again_what_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
-| 263 | myko-node | A removal judges again the writes under the statement it removes | `removal_and_replay_order` (`tests/cases`) | yes |
-| 264 | myko-node | A receipt judges again the timed entries of the chains it names | `late_write` (`tests/cases`) | yes |
-| 265 | myko-node | A receipt judges again the entries past the fork of the chains it names | `a_forked_entry_stands_only_with_receipts_from_a_majority` (`tests/mechanics.rs`) | yes |
-| 266 | myko-node | A chain forks at the lowest number that holds two entries | `a_second_fork_lower_in_a_chain_holds_the_entries_between` (`tests/standing.rs`) | yes |
-| 267 | myko-node | A receipt past the fork of its signer's chain covers no fork | `a_receipt_past_the_fork_of_its_signers_chain_covers_no_fork` (`tests/standing.rs`) | yes |
-| 268 | myko-node | Refused content takes back the standing of its header | `refused_content_of_a_header_that_nothing_rests_on_is_refused` (`tests/standing.rs`) | yes |
-| 269 | myko-node | A grant to a node names that node for its node key statement | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
-| 270 | myko-node | A founding that lists a node wakes that node's waiting node key statement | `a_node_key_statement_waits_until_something_accepted_names_its_node` (`tests/statements.rs`) | yes |
-| 271 | myko-node | An arrival and what it moves are stored in one commit | `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all` (`tests/standing.rs`) | yes |
-| 272 | myko-node | A node that opens corrects every shelf that differs from the standing function | `a_node_opens_on_stale_shelves_as_if_it_never_stopped` (`tests/standing.rs`) | yes |
-| 273 | myko-node | Content that arrives for a held header is taken even when it is refused | `refused_content_takes_back_what_its_header_stood_for` (`tests/standing.rs`) | yes |
-| 274 | myko-node | An entry refused on arrival is not kept | `minority_strict_write` (`tests/cases`) | yes |
-| 275 | myko-node | A node writes nothing it would not accept | `a_nodes_own_write_that_it_would_not_accept_is_not_kept` (`tests/rules.rs`) | yes |
-| 276 | myko-node | A clock move stores the shelves it changes | `the_clock_holds_a_write_before_the_start_and_after_the_end` (`tests/spans.rs`) | yes |
-| 277 | myko-node | A node reads its clock at each delivery | `late_write` (`tests/cases`) | yes |
-| 278 | myko-node | A node reads its clock at each own write | `a_node_writes_nothing_under_a_statement_that_expired_by_its_clock` (`tests/statements.rs`) | yes |
-| 279 | myko-node | A node writes nothing more in its own chain once it forked | `a_node_whose_own_chain_forked_writes_nothing_more_in_it` (`tests/standing.rs`) | yes |
-| 280 | myko-node | Content is not admitted by what its own header let in | `content_does_not_rest_on_what_its_own_header_let_in` (`tests/standing.rs`) | yes |
+A second review broke five rules that no test held. Rows 121 to 123 hold them, and row 109 now also covers a removal's height. Six breaks were made in a scratch copy, one at a time, and each made its named test fail (measured).
+
+Rows 124 to 158 hold the levels. 71 breaks were made in a scratch copy, one at a time, and each made its named test fail (measured). `tests/level_order.rs` gives five entries in all 120 orders, and 22 entries in 60 seeded orders, to nodes that read up to 1, up to 2, up to 3 and any major. Each node restarts once, and one more joins at the end. The level is checked after every delivery against `reference::level` (measured).
+
+Rows 159 to 170 came from a review. 66 breaks were made in a scratch copy, one at a time, in the levels, the migration, the votes and the ids, and each made at least one test fail (measured).
+
+`tests/level_seeds.rs` makes a random history from each seed. Three nodes write, migrate, raise, sign receipts and, in one of the two tests, go back to an older disk and write another branch. Three receivers take every entry in orders of their own, and one restarts after every delivery. With 1000 seeds without forks and 1000 with, each receiver matched `reference::level` after all 54027 deliveries, and all 6000 pairs of receivers ended with the same shelves, the same levels and the same state (measured). No pair is left out. Before standing was a function of the entries held, 623 pairs differed in which entries stood.
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
 An entry id covers the header bytes only through the signature, which covers them. There is no separate row for that (inferred).
 
-Rows 121 to 196 came with the first build of unit 1, Statements. Each was broken alone in a scratch copy of that build, by 83 changes in all, and all 83 failed the test their row names (measured, against that build). The fix round then wrote the judging of statements again, as the standing function and its engine. Rows 138, 141, 144, 148, 149, 179 and 192 to 196 are worded for the code as it is now. The code behind rows 138 to 196 is new, so their answer is carried by rows 197 to 280 and by the random histories, and not by the earlier run.
+Rows 171 to 246 came with the first build of unit 1, Statements. Each was broken alone in a scratch copy of that build, by 83 changes in all, and all 83 failed the test their row names (measured, against that build). The fix round then wrote the judging of statements again, as the standing function and its engine. Rows 188, 191, 194, 198, 199, 229 and 242 to 246 are worded for the code as it is now. The code behind rows 188 to 246 is new, so their answer is carried by rows 247 to 330 and by the random histories, and not by the earlier run.
 
-Rows 197 to 280 came with the fix round. They are 84 changes to `node/src/standing.rs`, `node/src/standing/engine.rs`, `node/src/node.rs` and the statement format, each made alone in a scratch copy. Some rows repeat a rule of an earlier row, since the code that holds it is new.
+Rows 247 to 330 came with the fix round. They are 84 changes to `node/src/standing.rs`, `node/src/standing/engine.rs`, `node/src/node.rs` and the statement format, each made alone in a scratch copy. Some rows repeat a rule of an earlier row, since the code that holds it is new.
 
-- The first 83 were first run with all four crates' tests and 200 random histories. 74 failed a test and nine passed (measured). The nine are rows 197, 198, 199, 212, 223, 262, 266, 267 and 279. A test was added for each.
-- 13 of the 74 failed only the random histories. Run again with the histories switched off, 11 failed a rule test, and rows 268 and 273 passed (measured). Two tests were added for those.
-- Row 280 is the fault that history 26689 of the random histories found, in a run of 70,000. `content_does_not_rest_on_what_its_own_header_let_in` holds it.
+- The first 83 were first run with all four crates' tests and 200 random histories. 74 failed a test and nine passed (measured). The nine are rows 247, 248, 249, 262, 273, 312, 316, 317 and 329. A test was added for each.
+- 13 of the 74 failed only the random histories. Run again with the histories switched off, 11 failed a rule test, and rows 318 and 323 passed (measured). Two tests were added for those.
+- Row 330 is the fault that history 26689 of the random histories found, in a run of 70,000. `content_does_not_rest_on_what_its_own_header_let_in` holds it.
 - All 84 were then run against the code as it is now, with the random histories switched off. All 84 failed the rule test their row names (measured).
 
 `tests/histories.rs` holds no row of its own. It makes random histories of statements with starts and ends, lendings, acceptances, node keys, removals with right and wrong names, receipts and forks. It hands each history to three nodes in three random orders, with headers before content, restarts, restarts on stale shelves, and a clock that moves both ways. After every delivery the node's incremental answer is compared with the standing function over what the node holds. At the end every node is compared with the standing function over the whole set. `MYKO_HISTORIES` sets how many histories run, 400 by default, and `MYKO_HISTORY_THREADS` how many threads, 2 by default. A history that disagrees is printed with its number, and `MYKO_HISTORY_FROM` set to that number runs it again.
 
-Histories 0 to 279,999 ended with no disagreement, in one run of 70,000 and one of 210,000 (measured). 191,188 of them held a fork. They made 36,325,916 deliveries, 1,447,841 restarts, 963,182 restarts on a stale disk and 2,411,772 clock moves (measured). An earlier run of the first 70,000 had one disagreement, history 26689, which is row 280.
+Histories 0 to 279,999 ended with no disagreement, in one run of 70,000 and one of 210,000 (measured). 191,188 of them held a fork. They made 36,325,916 deliveries, 1,447,841 restarts, 963,182 restarts on a stale disk and 2,411,772 clock moves (measured). An earlier run of the first 70,000 had one disagreement, history 26689, which is row 330.
+
+Rows 331 to 335 came when Statements and Levels were joined. Six breaks were made, one at a time, and each made its named test fail (measured). Three more tests in `tests/standing_levels.rs` hold what follows from rules above: a grant of one type migrates no other, a type grant covers no level decision, and a replaced value comes back at its own height when its replacement is held.
+
+`tests/combined.rs` holds no row. Its random histories hold grants, removals, acts-for statements, writes under them, migrations, raises, receipts, restarts, a moving clock and forks. Three receivers take each in orders of their own, and a fourth joins at the end. The reference is made of the standing function and `reference::level`. Histories 0 to 4,999 gave no mismatch in 492,920 deliveries, and no pair was left out (measured). 1,374 of them held a fork, and 946 of those a raise too. `COMBINED_HISTORIES`, `COMBINED_FROM` and `COMBINED_THREADS` set a run, as for `tests/histories.rs`.
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
@@ -630,14 +794,14 @@ The last column is what each body asserts of its roadmap text.
 | Competing workers | ignored | Work. | In both orders exactly one completion is accepted, the other is refused for a stale record version, and every node shows the winner. |
 | Crash after effect | ignored | Work. | The job reads open before the effect. A retry on another worker either reaches the destination no second time, or the result reads unknown. |
 | Stale completion | ignored | Work, for claim generations and a claim's expiry. | Refused for a stale generation, and again after the stale holder learns of the newer claim and proposes at the next record version. The current claim's result stands. |
-| Mixed versions | ignored | Levels, with a node built for an older level. | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
+| Mixed versions | passing |  | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
 | Keyless client | ignored | Keyless clients. | The client's entry matches the node's own write of the same change in chain and content, and reads the same value. |
 | Partial copy with local children | ignored | Walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
-| Late old-shape write | ignored | Levels. | The migrated and the old-shape values collide on the migrator and on the writer. |
+| Late old-shape write | passing |  | The migrated and the old-shape values collide on the migrator and on the writer. |
 | Hostile edge | ignored | Sessions with fresh proofs. | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
 | Three-voter handover | ignored | Strict commit, then node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
 | Two separate groups | ignored | Strict commit. | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
-| Crash mid-migration | ignored | Levels. | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
+| Crash mid-migration | passing |  | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
 | Header privacy | passing |  | No subject, type, type hash, reader or writer in the header. No guess confirmed with a derived salt. The salt is in no header and differs between two seals. |
 | New holder | ignored | Leases. | Unknown before the last state, then that state. |
 | Forked chain | ignored | Key replacement for the removal. | Both report the fork. After the removal the writer has a new key and its old id, and all three nodes show the same. |
@@ -653,7 +817,7 @@ The last column is what each body asserts of its roadmap text.
 | Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
 | Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
 
-Passing 9, ignored 22, failing 0 (measured). Run with `--ignored`, each of the 22 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+Passing 12, ignored 19, failing 0 (measured). Run with `--ignored`, each of the 19 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
 
 A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
 
@@ -684,7 +848,7 @@ Setups a correct build may not get through (inferred):
 Closed by unit 1, Statements, each by strengthening the body in its own commit:
 
 - Removal and replay order. The second replica now receives the grant, the removal, then the writes in chain order, so a build that applies a removal only to entries it already holds fails. A write before the named one is added, so a build where only the named entry stands fails.
-- Late write. The signer now signs a receipt after the expiry that covers the late entry, and both receivers accept it. A build that takes any covering receipt, ignoring its date, fails (measured, row 183).
+- Late write. The signer now signs a receipt after the expiry that covers the late entry, and both receivers accept it. A build that takes any covering receipt, ignoring its date, fails (measured, row 233).
 - Filtered replay, Widening, Partial copy and Removal and replay order. The Statements unit places a grant and a removal on its signer's chain under the thing, as the bodies assume. No delivery moved.
 
 Untested before and after (inferred):
@@ -706,7 +870,7 @@ Each unit is small and turns a few cases green. A later unit builds on the earli
 | 6. Node list change and recovery | Applying a `ListChange`, walking list versions, recovery keys and the undo window. Needs 5. | Designated-node change, Three-voter handover, Recovery inside the undo window |
 | 7. Leases, work and transient entries | A lease and its generation. A claim and its result as one strict record. Lifetimes. Needs 5. | New holder, Competing workers, Crash after effect, Stale completion, Dead writer |
 | 8. Checkpoints | A cut as a strict record, a link to a cut, trimming, and a fork rule that stops at the newest cut. Needs 2 and 5. | Offline writer across a checkpoint |
-| 9. Levels | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
+| 9. Levels (built) | Type versions for each root, migration, and a node that holds. Needs 2. | Mixed versions, Late old-shape write, Crash mid-migration |
 | 10. Sessions and keyless clients | Session statements with a list of rights, fresh proofs, and a client with no key. Needs 1. | Hostile edge, Edge session beyond its rights, Keyless client |
 
 Three more units turn no case green. A journal on disk goes behind `Journal` and runs `conformance`. A transport calls `Node::receive`. Quarantine limits bound what waits: how many entries and how many bytes one key, and one writer, may leave in a node's quarantine, and for how long. That unit is missing. Until it is built any key can fill a node's quarantine.

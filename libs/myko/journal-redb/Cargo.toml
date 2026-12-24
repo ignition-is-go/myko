@@ -1,0 +1,26 @@
+[package]
+name = "myko-journal-redb"
+version = "8.1.0"
+edition = "2024"
+description = "A Myko journal on disk, kept in redb"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[package.metadata.flux]
+tasks = ["check", "build", "test", "lint", "check-wasm"]
+
+[lints]
+workspace = true
+
+[dependencies]
+myko-entry.workspace = true
+myko-journal.workspace = true
+redb = "4.6"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[features]
+# flux runs every crate's tests with `--features ci`.
+ci = []

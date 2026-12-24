@@ -537,6 +537,7 @@ fn an_arrival_and_what_it_moves_are_stored_together_or_not_at_all() -> Outcome {
                 inner: waiting.clone(),
                 commits_left: Rc::clone(&commits_left),
             },
+            w.mesh.build(one)?,
             Env {
                 clock: Box::new(Still(0)),
                 entropy: Box::new(Still(0)),

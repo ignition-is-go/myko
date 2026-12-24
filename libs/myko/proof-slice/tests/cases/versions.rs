@@ -11,7 +11,6 @@ use crate::every_order;
 /// any node, at any point in replay. It stops serving on a required statement
 /// it cannot read
 #[test]
-#[ignore = "needs levels: type versions per root, and held nodes"]
 fn mixed_versions() -> Outcome {
     let (mut w, [newer, reader]) = World::pair()?;
     let task = TypeName::new(&note().package, "Task", 1);
@@ -156,7 +155,6 @@ fn shout(value: &[u8]) -> Vec<u8> {
 /// rises, then the write arrives. It shows as a collision, and neither side
 /// is lost
 #[test]
-#[ignore = "needs levels: migration"]
 fn late_old_shape_write() -> Outcome {
     let (mut w, [migrator, offline]) = World::pair()?;
     let base = w
@@ -204,7 +202,6 @@ fn late_old_shape_write() -> Outcome {
 /// published. On restart the same migration resumes, and no reader saw a
 /// mixed state
 #[test]
-#[ignore = "needs levels: a migration that resumes"]
 fn crash_mid_migration() -> Outcome {
     let (mut w, [migrator, reader]) = World::pair()?;
     let written = w.mesh.write(migrator, w.project, "note", "title", b"old")?;

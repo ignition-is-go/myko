@@ -189,6 +189,16 @@ fn loan() -> Outcome<Loan> {
     })
 }
 
+/// A principal's own root names no level, so its owner decides one before
+/// anybody writes a note there.
+fn notes_at_1(w: &mut World, by: Who, root: Root, holders: &[Who]) -> Outcome {
+    let decided = w.mesh.raise(by, root, &[(&note().package, 1)])?;
+    for node in holders {
+        assert_eq!(w.mesh.deliver(*node, &decided)?, Verdict::Accepted);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_lending_is_its_lenders_statement_about_its_own_node_and_sits_under_the_borrower() -> Outcome {
     let Loan {
@@ -325,6 +335,7 @@ fn an_acceptance_of_one_lending_does_not_stand_for_another() -> Outcome {
         ..
     } = loan()?;
     let under_borrower = Root::Principal(borrower);
+    notes_at_1(&mut w, borrower_node, under_borrower, &[lent, other])?;
     let accepted = w.mesh.lend(lent, borrower)?;
     let open = w.mesh.lend(lent, borrower)?;
     for offer in [&accepted, &open] {
@@ -677,6 +688,7 @@ fn each_half_of_a_lending_is_withdrawn_by_its_own_side() -> Outcome {
         ..
     } = loan()?;
     let under_borrower = Root::Principal(borrower);
+    notes_at_1(&mut w, borrower_node, under_borrower, &[lent, other])?;
     let offer = w.mesh.lend(lent, borrower)?;
     assert_eq!(w.mesh.deliver(borrower_node, &offer)?, Verdict::Accepted);
     assert_eq!(w.mesh.deliver(other, &offer)?, Verdict::Accepted);

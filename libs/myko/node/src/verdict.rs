@@ -29,8 +29,6 @@ pub enum Missing {
     Leases,
     #[error("transient entries: lifetimes, time remaining, and the newest by start count")]
     Transient,
-    #[error("levels: type versions per root, migration, and held nodes")]
-    Levels,
     #[error("sessions: session statements, their list of rights, and fresh proofs")]
     Sessions,
     #[error("keyless clients: a client with no key behind a node that signs for it")]
