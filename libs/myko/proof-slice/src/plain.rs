@@ -567,7 +567,7 @@ impl Set {
         if !self.counts(one) {
             return down(voters_hide);
         }
-        let mut unread = forked && voters_hide;
+        let mut unread = forked && (voters_hide || self.a_header_waits(one.root, owner));
         let mut for_now = false;
         if let Content::Change(change) = says
             && let ActsBy::Statement(under) | ActsBy::Grant { grant: under, .. } = change.by
@@ -683,6 +683,19 @@ impl Set {
                         && matches!(&earlier.says, Some(Content::Receipt(receipt))
                             if receipt.removals().contains(&removal.id))
                 })
+        })
+    }
+
+    /// Whether an entry of a voter that the node cannot read waits for one that
+    /// it does not hold.
+    fn a_header_waits(&self, root: Root, owner: PrincipalId) -> bool {
+        self.all.values().any(|other| {
+            other.says.is_none()
+                && !other.malformed
+                && other.root == root
+                && self.votes(owner, other.key)
+                && !self.linked.contains(&other.id)
+                && self.may_yet_link(other)
         })
     }
 

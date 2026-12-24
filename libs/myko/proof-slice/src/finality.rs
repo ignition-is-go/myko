@@ -244,7 +244,9 @@ pub fn grow(arrivals: &[Durable], now: WallTime) -> Grown {
                 Verdict::NotInForce(Lapse::Removed { removal, .. }) => {
                     cut.insert(entry, *removal);
                 }
-                Verdict::Accepted => {
+                // Of two lapses the removal is the one that is given. So one
+                // that is given another says that no removal cuts it now.
+                Verdict::Accepted | Verdict::NotInForce(_) => {
                     if let Some(removal) = cut.remove(&entry)
                         && (!may_be_finished(&set, &removal, &entry)
                             || forks && !says_receipt && !a_receipt_waited_for(&set, &id))

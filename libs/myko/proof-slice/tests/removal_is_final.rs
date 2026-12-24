@@ -297,6 +297,42 @@ fn receipts_on_either_branch_bring_back_nothing() -> Outcome {
     Ok(())
 }
 
+/// An entry past a fork stands by the word of the voters, though it rests on
+/// no statement. A voter's entry that the node cannot read leaves it
+/// unsettled, from its arrival on and not only once it is linked.
+#[test]
+fn a_header_that_waits_leaves_an_entry_past_a_fork_unsettled() -> Outcome {
+    let mut s = Withdrawn::new()?;
+    let twin = s.twin(2)?;
+    let [one, _, other] = s.voters;
+    let [.., last] = s.line.clone();
+    let mut all = s.line.to_vec();
+    all.push(twin);
+    for by in [one, other] {
+        let receipt = receipt_of(&s.w, by, s.w.owner, &[&last])?;
+        all.push(s.w.mesh.forge_content(by, s.w.project, &receipt)?);
+    }
+    let nothing = receipt_of(&s.w, one, s.w.owner, &[])?;
+    let missing = s.w.mesh.forge_content(one, s.w.project, &nothing)?;
+    let unread = s.w.mesh.forge_content(one, s.w.project, &nothing)?;
+    let reader = s.reader()?;
+    s.hand(reader, &all)?;
+    let settled = stands(&s.w, reader, &last)?;
+    assert!(settled.is_settled(), "{settled:?}");
+
+    s.w.mesh.deliver_header(reader, &unread)?;
+    let beside = stands(&s.w, reader, &last)?;
+    assert_eq!(beside.verdict, Verdict::Accepted);
+    assert_eq!(beside.lacks, Some(missing.header().id()));
+    s.hand(reader, &[missing])?;
+    let linked = stands(&s.w, reader, &last)?;
+    assert_eq!(linked.verdict, Verdict::Accepted);
+    assert_eq!(linked.lacks, Some(unread.header().id()));
+    s.hand(reader, &[unread])?;
+    assert_eq!(stands(&s.w, reader, &last)?, settled);
+    Ok(())
+}
+
 /// A voter that lost its last entries goes on without knowing that it
 /// removed the grant.
 #[test]

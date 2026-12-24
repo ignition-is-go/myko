@@ -832,7 +832,13 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     }
     .or_else(|| hidden(&principal(view, &rests.lender?)?.nodes, Roles::votes))
     .or_else(|| match standing.verdict {
-        Verdict::Accepted => awaited(view, kept, owner),
+        // NOTE(ts): past a fork an entry stands by the word of the voters,
+        // also when it rests on no statement.
+        Verdict::Accepted => awaited(view, kept, owner).or_else(|| {
+            waiting(view, &kept.root, owner.nodes)
+                .filter(|header| rests.voters && header.is_hidden())
+                .find_map(|header| before_it_links(view, header))
+        }),
         _ => None,
     });
     let Some(lacked) = standing.lacks else {
@@ -866,29 +872,34 @@ fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> 
         Some(lending) => &principal(view, &lending.lender)?.nodes,
         None => owner.nodes,
     };
-    let waiting = |nodes: &NodeList| {
-        nodes
-            .members()
-            .iter()
-            .filter(|member| member.roles.votes())
-            .flat_map(|member| view.waiting(&kept.root, &member.key))
-            .filter_map(|id| view.kept(&id))
-            .collect::<Vec<&Kept>>()
-    };
-    let of_the_statement = waiting(speakers)
-        .into_iter()
+    let of_the_statement = waiting(view, &kept.root, speakers)
         .filter(|removal| removal.is_hidden() || removal.removes().as_ref() == Some(under))
         .find_map(|removal| before_it_links(view, removal));
     if of_the_statement.is_some() || lending.is_none() {
         return of_the_statement;
     }
-    waiting(owner.nodes).into_iter().find_map(|removal| {
+    waiting(view, &kept.root, owner.nodes).find_map(|removal| {
         if removal.is_hidden() {
             before_it_links(view, removal)
         } else {
             before_it_ends(view, removal, under, owner)
         }
     })
+}
+
+/// The removals of the voters among `nodes` that wait for an entry, and the
+/// headers that do.
+fn waiting<'a, V: View>(
+    view: &'a V,
+    root: &'a Root,
+    nodes: &'a NodeList,
+) -> impl Iterator<Item = &'a Kept> {
+    nodes
+        .members()
+        .iter()
+        .filter(|member| member.roles.votes())
+        .flat_map(|member| view.waiting(root, &member.key))
+        .filter_map(|id| view.kept(&id))
 }
 
 /// The entry that `removal`, signed by a voter of the borrower, waits for,

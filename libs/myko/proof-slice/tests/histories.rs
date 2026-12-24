@@ -1366,6 +1366,9 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
         println!("  {ending}: {seen}");
     }
     println!("settled answers that changed: {:?}", tally.changed);
+    for failure in &failures {
+        println!("{}", failure.lines().next().unwrap_or_default());
+    }
     if let Some(first) = failures.iter().min_by_key(|failure| failure.len()) {
         println!("{first}");
         return Err(format!("{} histories disagree", failures.len()).into());
