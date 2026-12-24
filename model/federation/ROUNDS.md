@@ -1,7 +1,7 @@
 # Strict commit by numbered rounds, with changes of the node list
 
 This file states one protocol for strict records and the model runs that back it. The checkers are
-[rounds.py](rounds.py) and [removal.py](removal.py). Run both with
+[rounds.py](rounds.py), [removal.py](removal.py) and [level.py](level.py). Run all three with
 `python3 model/federation/rounds.py [-v] [--filter=TEXT] [group ...]`.
 
 The core is Paxos for each version of each record. The node list is changed by a decision of the old list that carries
@@ -17,12 +17,14 @@ text splits a version in 8 steps in this model (group `literal`).
 1. **Vote.** A vote is a voter's signature over the text `myko/vote/2`, the owner, the record (root, type, subject),
    the record version, the list version, the round, the hash of the change and, for a change of the list, what sentence
    10 makes it carry. The hash leaves the acceptances of sentence 9 out.
-2. **Round.** A round is a number and the node id of the one proposer that may use it, ordered by number and then id.
-   Numbers start again at 1 under each list version, and a voter refuses to promise a number more than one above the
+2. **Round.** A round belongs to one list version. It is a number and the node id of the one proposer that may use it,
+   ordered by number and then id. Numbers start again at 1 under each list version, and a voter refuses to promise a number more than one above the
    number of its own round for that record.
-3. **Disk.** For each record a voter keeps on disk its own round, which is the highest it promised or signed in under
-   the current list, its newest finished version, and its kept vote, which is the last vote it signed or took over,
-   with the whole change that vote names and the finished version below it.
+3. **Disk.** For each record a voter keeps on disk its own round, its newest finished version and its kept vote. Its own
+   round is the highest it promised or signed in under the current list. Its kept vote is the last vote it signed or
+   took over. Votes and finished versions are always kept, shown and carried whole. Whole means with the change, and
+   with the acceptances (9) or the statements of readiness (16) that the change needs. A whole vote also comes with the
+   finished version below it.
 4. **One step at a time.** A voter reads, checks and writes each promise, vote, receipt and move to a new list in one
    transaction for the whole owner, and sends only what is already on disk.
 5. **Promise.** A promise is a voter's signed answer, for one record, one list version and one round above its own, that
@@ -30,24 +32,26 @@ text splits a version in 8 steps in this model (group `literal`).
    version and its kept vote, both whole.
 6. **Proposal.** With promises for its round from a majority of the current list's voters, itself included, a voter may
    propose the version after the newest finished one that it holds or was shown. The change must be the one named by the
-   highest vote shown for that version, by list version and then round, and is free only when no vote for it is shown.
+   highest vote (11) shown for that version, and is free only when no vote for that version is shown.
    The same promises serve for later versions in that round. A sole voter is no exception.
-7. **Signing.** A voter signs a proposal when the promises that travel with it bear out sentence 6, the round is not
-   below its own, it has signed no other change for that version in that round, it does not hold that version finished,
-   and the change is valid judged only by itself and the finished version below, never by something that one voter knows
-   and another may not. The proposer is bound by all of this and signs first.
+7. **Signing.** A proposal travels with its promises and the finished version below it. A voter signs it when the
+   promises bear out sentence 6, the round is not below its own, it has signed no other change for that version in that
+   round, it does not hold that version finished, and the change is valid judged only by itself and the finished version
+   below, never by something that one voter knows and another may not. A voter that signs also keeps that finished
+   version. The proposer is bound by all of this and signs first.
 8. **Decision.** A version is decided when a majority of one list's voters signed the same version, list version, round
    and hash, and the finished version carries those votes.
 9. **Change of the list.** The node list is a strict record whose version is the list version, so the current list's
-   voters decide its change under these same sentences. They sign it only when it carries acceptances signed by a
-   majority of the new list's voters.
+   voters decide its change under these same sentences. They sign it only when it carries an acceptance signed by every
+   voter that it adds, and acceptances signed by a majority of the new list's voters.
 10. **What that vote carries.** A vote for a change of the list carries, for the owner's other records, each kept vote
     whole, own or taken over, whose version the voter does not hold finished, the hash of a table that names the newest
     finished version of every record it holds, and the receipts that bind it. From then on the voter signs nothing
-    under the old list but the change of the list in higher rounds.
-11. **Move.** A node acts only under the newest list it holds. A voter of the next list moves to it once, when it holds
-    the finished change and every finished version that its tables name, or a later one, and for each record it then
-    takes over the highest vote carried if that is higher than its own.
+    under the old list but promises and votes for the change of the list.
+11. **Move.** Votes of a record are ordered by version, then list version, then round. A node acts only under the newest
+    list it holds, and may pass over a list. A voter of a newer list moves to it once, when it holds the finished change
+    and every finished version that its tables name, or a later one. For each record it then takes over the highest vote
+    carried if that is higher than its own. The tables are kept until every voter of the new list has moved.
 12. **Receipts.** A voter signs receipts for one branch of a fork only, and carried receipts bind it like its own. A
     branch stands when a majority of one list's voters signed receipts for it under that list version. Receipts under
     two list versions are never added together.
@@ -59,6 +63,11 @@ text splits a version in 8 steps in this model (group `literal`).
     shown.
 15. **Old votes.** A vote for a removal does not count in sentence 6 when a receipt shown was signed under a list
     version newer than that vote's.
+16. **Change of a level.** A change that raises a package to a new major is valid only with statements of readiness
+    signed by a majority of the voters of the list that the vote names. A statement names the voter, the package, the
+    newest major that its build reads, and the finished version that the change follows. It counts for that change only.
+    When a change was carried to a new list and lacks statements there, voters of the new list whose builds read that
+    major add theirs.
 
 What follows from them:
 
@@ -69,8 +78,11 @@ What follows from them:
   decided is carried whole or named in a table. The new list finishes a carried one with the same change. A new voter
   that holds the named ones never votes on them again. What is neither carried nor named was not decided.
 - **Two changes in a row.** A voter moves only when it holds everything named, so its own table names it again. A vote
-  it took over is its kept vote, so it carries that on. The newest change alone is enough for a voter that was on none
-  of the lists between.
+  it took over is its kept vote, so it carries that on. The newest change alone is enough for every voter, also for one
+  that was on a list between and passed over it.
+- **A voter that comes back after a year.** Its old promises and votes name an older list version, so they count for
+  nothing that is still open, and no voter that moved signs for a proposal made with them (5, 11). It moves with the
+  newest change like any other voter (group `return`).
 - **Two rival changes** are two values for one version of the list. A voter that signed one may sign the other in a
   higher round.
 - **Competing proposers** can delay each other without end. The runs show that a decision stays possible, not that
@@ -110,6 +122,26 @@ The literal model shows five more:
 keeps the higher of the two, both pass (`replace-own` is the first). The text now has the second, which never drops a
 vote.
 
+The final review of 88f741e8 showed that this model still kept rules which no sentence stated. These were found:
+
+| what the model did, and no sentence said | now | the run without it |
+| --- | --- | --- |
+| 15. Votes were ordered by version before list version and round | Stated (11) | `version-first`, SPLIT 12 (ABC to C) and SPLIT_BCD (ABC to BCD) |
+| 16. A proposal brought the finished version below it, and the voter kept that | Stated (3, 7) | `below-missing`, SPLIT 11 |
+| 17. A proposer that was shown a vote for a version above the next one waited | Dropped. With 16 no such vote is shown | It hid that `below-missing` splits. It was reported as STUCK |
+| 18. A frozen voter promised rounds of the change of the list. Sentence 10 forbade it | Stated (10) | `frozen-no-promise`, STUCK 3 |
+| 19. Old messages were kept forever, and with them the tables | Stated (11) | `tables-dropped`, STUCK 3 |
+| 20. A voter moved through every list in order | Dropped. A voter may pass over a list (11) | passes (groups `chain` and `return`) |
+| 21. A vote for a change named no finished version for a record with an open vote | Dropped. The table names every record (10) | passes |
+| 22. A round of an older list with the same number was another round | Stated (2) | not a rule that can split. Without it a voter only refuses more (inferred) |
+
+Two rules of the text were not strong enough or were never dropped alone:
+
+| rule | now | the run without it |
+| --- | --- | --- |
+| 23. A and B alone met sentence 9 for A, B, D, so a mistyped D passed | Every added voter accepts (9) | `added-by-majority`, STUCK 3 |
+| 24. "A node acts only under the newest list it holds" | Unchanged (11) | `serves-old-list`, SPLIT 12 |
+
 ## A round number that nobody can pass
 
 | way | what is wrong with it |
@@ -128,8 +160,9 @@ promise by that voter and lifts it to the round at once. A hostile node pays as 
 
 A vote for a change carries whole only the versions that are open, which are few. The finished ones are named in a
 table of 40 bytes each, a hash of the record and a version. The signature covers the hash of the table, and the table
-travels beside the change. It is needed until a majority of the new list has moved, and no later reader of the change
-needs it. Leaving the names out splits (`no-names`, SPLIT 13 with one change, 19 with two), and so does moving without
+travels beside the change. Every node that has it keeps it until every voter of the new list has moved or a newer change
+is finished, because a voter that comes late may find only one mover alive (`tables-dropped`). No later reader of the
+change needs it. Leaving the names out splits (`no-names`, SPLIT 13 with one change, 19 with two), and so does moving without
 holding what they name (`names-not-held`, SPLIT 13).
 
 For an owner with 100,000 strict records that replaces one of three voters:
@@ -138,7 +171,7 @@ For an owner with 100,000 strict records that replaces one of three voters:
 | --- | --- | --- |
 | Before the change, while the old list works: the new machine copies the records like any replica | about 200 MB at 2 KB each (inferred) | 200,000 signatures at 8,600 a second on one core, 23 s (rate measured on a busy machine, sum inferred), plus the transfer |
 | The change, kept in history | two votes, their open versions, two hashes of 32 bytes, the acceptances: a few KB (inferred). Before, about 200 MB for each signer | none |
-| The tables, dropped after the change | 4 MB for each old signer, 8 MB in all (measured size of 100,000 rows). Tables with the same hash are sent once | 0.6 s at 100 Mbit/s (inferred), 0.08 s to sort and hash and 0.07 s to compare (measured) |
+| The tables, dropped when every new voter moved | 4 MB for each old signer, 8 MB in all (measured size of 100,000 rows). Tables with the same hash are sent once | 0.6 s at 100 Mbit/s (inferred), 0.08 s to sort and hash and 0.07 s to compare (measured) |
 | What was finished since the copy | 2 KB for each such record (inferred) | none to speak of |
 
 So the new voter can vote about a second after the change is finished if it was a caught-up replica, and after about
@@ -150,11 +183,17 @@ of the old list signed the change until a majority of the new list has moved. Or
 **Replace one machine at a time.**
 
 1. Add the new machine as a plain replica. Wait until it reports that it has caught up.
-2. Start the change. Leave every machine on, the one you retire too.
+2. Start the change. The new machine must accept it first, so a mistyped machine stops here and nothing has changed.
+   Leave every machine on, the one you retire too.
 3. Wait until a majority of the new list reports the new list version. Until then any one of the machines may fail and
    the change still finishes (measured for three voters, A, B, C to A, B, D. Any three of the four hold both
    majorities).
-4. Now turn the old machine off.
+4. Now turn the old machine off. From here on any one machine of the new list may fail (measured for A, B, D, also when
+   the third voter has not moved yet).
+
+**If the new machine is lost after it accepted**, the change still finishes with A and B, and the project works (measured).
+A, B, D then has no machine to spare. Keep A and B on and replace D with a second change. If A or B is lost too, nothing
+is decided until one of the lost machines is back (measured, stuck after 3 steps).
 
 If you replace more than one machine in one change, a majority of the old machines and a majority of the new ones must
 both stay on from step 2 until step 3 is reached. If an old machine leaves early, the change can hang. The shortest
@@ -169,7 +208,11 @@ case is one step (measured).
   back, the change goes on where it was.
 - Replacing one machine at a time avoids this. A and B are a majority of A, B, D without D.
 
-Sentence 9 keeps a list with machines that never existed from being signed (`no-acceptance`, STUCK 2).
+Sentence 9 keeps a list with a machine that never existed from being signed (`no-acceptance` and `added-by-majority`).
+
+**If a level was half raised when the list changed**, the raise waits for a majority of the new list that reads the new
+major. Upgrade the build on those machines. A machine that reads it states so, and the raise finishes (measured). Until
+then the levels stay as they are, and other records and changes of the list go on (inferred).
 
 ## Removals
 
@@ -197,6 +240,32 @@ gone, so it cannot carry their votes. A version those voters finished, and that 
 again with another change (inferred). The change should carry the votes of every old voter that can still be reached,
 each as in sentence 10 (inferred).
 
+## A voter restored from a backup
+
+This is not part of the sentences. They assume that a disk never goes back. A voter whose disk was put back to an older
+backup has forgotten promises and votes that others hold, and a version splits in 8 steps (`restore-unnoticed`).
+
+1. Every signature of a voter names a start id and a count. The start id is new each time the journal is opened and is
+   written to the journal first. The count goes up by one for each signature.
+2. Peers show a voter the newest signature of its own that they hold. A voter that is shown one that its journal lacks
+   signs nothing more.
+3. It returns only as an added voter (9), by a change of the list that is decided without its vote. Its acceptance names
+   its new start id.
+4. The tool that restores a backup marks the journal. A voter with a marked journal signs nothing from the start.
+
+| run | result |
+| --- | --- |
+| No rule | SPLIT 8 (`restore-unnoticed`) |
+| Every peer shows what it holds before the voter signs | pass |
+| Only the peer that it answers shows what it holds | SPLIT 8 (`restore-noticed-late`) |
+| It votes for the change by which it returns | SPLIT 16 (`restore-own-vote`) |
+| The tool marked the journal | pass |
+
+**What is left.** Rule 2 alone does not close it. B and C decided x. B is restored without the tool, C is off, and A holds
+none of the lost signatures. B then decides another value with A before anybody notices. So the mark of rule 4 is the
+protection, and rule 2 finds a disk that was put back by other means, if a peer that knows better is reached in time. A
+list of one or two voters cannot decide a change without the restored one, so it needs recovery keys (inferred).
+
 ## What a normal decision costs
 
 A round trip is one message to the voters and their answers. The counts are the fewest that decide.
@@ -211,7 +280,15 @@ A change of the list adds one round trip and a majority of the new list's signat
 
 ## Changes to the signed format
 
-Against 92c80b90:
+Against 88f741e8:
+
+| item | change |
+| --- | --- |
+| Every signature of a voter | Names a start id and a count (see "A voter restored from a backup") |
+| Statement of readiness | Voter, owner, package, newest major, and the finished version that the change follows. Outside the hash of the change, as acceptances are |
+| Vote, promise, table, receipt | None |
+
+88f741e8 against 92c80b90:
 
 | item | change since 92c80b90 |
 | --- | --- |
@@ -368,6 +445,12 @@ does not exist. No honest voter moves with such a change, and the other two sign
 - The table hash, the size figures and the way out before a majority signed.
 - Three or more rounds together with two versions and two changes were not run. More rounds repeat the same step (the usual
   induction over rounds, inferred).
+- `level.py` leaves the rounds out, and takes a raise that one voter signed as bound. Two versions of the levels are
+  raised or lowered three times, with one change of the list.
+- `restore` has three voters, one version, rounds 1 and 2 under list 1, one backup, one restore and one change of the
+  list, which is the return. A restore after an earlier change was not run. The start id makes the older change no way
+  back (inferred).
+- `removal.py` moves a voter through the lists in order.
 - Records share only the list, so one record stands for all (inferred). Sentence 4 says "for the whole owner" because
   the vote for a change reads all of them.
 - Recovery keys, two removals of one key, a removed key that belongs to a voter, checkpoints, and time.
