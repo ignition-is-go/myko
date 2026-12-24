@@ -2,13 +2,13 @@
 
 One key forked after e1 into a2, a3 on one branch and b2 on the other. The removal is a strict record with one
 version. Its value is the cut, the last accepted entry of each branch: (a, b) with a in 0, 2, 3 and b in 0, 2.
-Voters sign receipts for the key's entries until they promise a round of its removal. The property that rounds.py
+Voters sign receipts for the key's entries until they first promise a round of its removal. The property that rounds.py
 does not have is about those receipts, so this model keeps them and leaves out everything the runs there cover:
 finished versions, versions above 1, and rounds of the list change (it has one round and one candidate list).
 
 Voter state: the list it holds, the highest round it promised, its votes, its receipts under each list version,
-the vote and the receipts it took over at the change, and its vote for the change, which carries its latest vote
-and its receipts.
+the vote and the receipts it took over at the change, its vote for the change, which carries its latest vote
+and its receipts, and whether it stopped signing receipts for the key.
 """
 import itertools
 from array import array
@@ -17,7 +17,7 @@ from collections import deque
 CUTS = tuple((a, b) for a in (0, 2, 3) for b in (0, 2))
 RECEIPTS = ((2, 0), (3, 0), (0, 2))
 NONE = (0, 0)
-LV, MB, VOTES, RCPT, TOOK, TRC, CHG = range(7)
+LV, MB, VOTES, RCPT, TOOK, TRC, CHG, STOP = range(8)
 
 
 def join(xs):
@@ -41,7 +41,7 @@ class Removal:
         for i in range(self.N):
             sig.setdefault(tuple(i in c for c in self.lists), []).append(i)
         self.classes = [g for g in sig.values() if len(g) > 1]
-        self.init = (tuple((1, (1, 0), frozenset(), (NONE, NONE), None, NONE, None) for _ in nodes), frozenset())
+        self.init = (tuple((1, (1, 0), frozenset(), (NONE, NONE), None, NONE, None, False) for _ in nodes), frozenset())
 
     def canon(self, s):
         """Sort nodes that sit on the same lists. Every check counts signers and never names one."""
@@ -107,7 +107,7 @@ class Removal:
             return voters[:i] + (tuple(v),) + voters[i + 1:]
 
         for i, v in enumerate(voters):
-            L, mb, votes, rcpt, took, trc, chg = v
+            L, mb, votes, rcpt, took, trc, chg, stop = v
             bit = 1 << i
             if L == 1 and top > 1 and i in self.lists[1]:
                 for Q in self.quorums(1):
@@ -123,9 +123,11 @@ class Removal:
                                     (put(i, LV=2, MB=max(mb, (2, 0)), TOOK=u[TOOK], TRC=u[TRC]), props)))
             if i not in self.lists[L - 1] or chg and L == 1:
                 continue
-            # Receipts. They stop with the first promise for the removal under this list, or with a vote.
-            stopped = mb > (L, 0) if m not in ("receipt-after-promise", "refuse-at-vote") else False
-            if m != "receipt-after-vote" and self.latest(v):
+            # Receipts. They stop for good with the first promise for the removal, or with a vote.
+            stopped = stop and m not in ("receipt-after-promise", "refuse-at-vote")
+            if m == "receipt-after-take-over":
+                stopped = mb > (L, 0)
+            elif self.latest(v):
                 stopped = True
             if phase != "top" and not stopped:
                 bound = self.held(v) if m != "ignore-taken-receipts" else rcpt[L - 1]
@@ -142,7 +144,7 @@ class Removal:
                 if m == "refuse-at-vote" and not covers(c, self.held(v)):
                     continue
                 out.append((f"{self.nodes[i]} signs the cut at {show(c)} in round {n} under list {L}", bit,
-                            (put(i, MB=(L, n), VOTES=votes | {w}), props)))
+                            (put(i, MB=(L, n), VOTES=votes | {w}, STOP=True), props)))
             if L == 1 and top > 1 and phase != "top":
                 out.append((f"{self.nodes[i]} signs the change of the list", bit,
                             (put(i, CHG=(self.latest(v), self.held(v)), MB=max(mb, (2, 0))), props)))
@@ -167,7 +169,7 @@ class Removal:
                         cuts = [c for c in CUTS if covers(c, need)]
                     vs = list(voters)
                     for q in Q:
-                        vs[q] = vs[q][:MB] + (max(vs[q][MB], (L, n)),) + vs[q][MB + 1:]
+                        vs[q] = vs[q][:MB] + (max(vs[q][MB], (L, n)),) + vs[q][MB + 1:STOP] + (True,)
                     for c in cuts:
                         if (L, n, c) not in props:
                             out.append((f"{self.name(Q)} promise round {n} under list {L} and show receipts up to "
@@ -277,5 +279,5 @@ SCENARIOS = {
     "removal: AB to BC, rounds 1-2": (dict(K=2, **SMALL), True, (
         "receipts-not-carried", "ignore-taken-receipts")),
     "removal: ABC to BCD, round 1": (dict(K=1, **TWO), False, ("receipts-not-carried", "ignore-taken-receipts",
-                                                              "receipt-after-vote", "old-vote-over-receipt")),
+                                                              "receipt-after-take-over", "old-vote-over-receipt")),
 }

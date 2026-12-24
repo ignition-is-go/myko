@@ -709,66 +709,6 @@ def trace_of(parent, k):
     return out[::-1]
 
 
-def old_rounds_stuck():
-    """The rounds rule adopted before this work (check.py, rounds_model): round 1 is free for every voter.
-    The same liveness property: with one voter of three down, can the other two always finish?"""
-    from check import rounds_model, bfs_stuck, RD_V
-    worst = (None, None, None)
-    total = 0
-    for dead in RD_V:
-        init, succ, inv, decided = rounds_model("intended", stuck=True)
-
-        def live_succ(s, dead=dead):
-            return [(lab, t) for lab, t in succ(s) if not lab.startswith(dead)]
-
-        # Reachable states come from all three voters. The continuation uses the two live ones only.
-        seen = {init}
-        q = deque([init])
-        states = [init]
-        par = {init: None}
-        while q:
-            s = q.popleft()
-            for lab, t in succ(s):
-                if t not in seen:
-                    seen.add(t)
-                    par[t] = (s, lab)
-                    q.append(t)
-                    states.append(t)
-        total = max(total, len(states))
-        memo = {}
-
-        def can(s):
-            if s in memo:
-                return memo[s]
-            sub = {s}
-            dq = deque([s])
-            ok = False
-            while dq and not ok:
-                u = dq.popleft()
-                if decided(u):
-                    ok = True
-                    break
-                for _, t in live_succ(u):
-                    if t not in sub:
-                        sub.add(t)
-                        dq.append(t)
-            memo[s] = ok
-            return ok
-        for s in states:          # BFS order: the first failure has the shortest trace
-            if not can(s):
-                out = []
-                u = s
-                while par[u] is not None:
-                    u, lab = par[u]
-                    out.append(lab)
-                if worst[0] is None or len(out) < len(worst[2]):
-                    worst = (s, dead, out[::-1])
-                break
-    if worst[0] is not None:
-        return total, f"STUCK: with {worst[1]} down, no continuation of the other two decides", worst[2]
-    return total, None, None
-
-
 # =============================================================================
 # record: what a finished record must carry (a receiver that was not there)
 # =============================================================================
@@ -892,7 +832,6 @@ def runs():
     R.append(("record", "finished records, every signer subset", "intended", "intended", lambda: record_check("intended")))
     for m in RECORD_MUT:
         R.append(("record", "finished records, every signer subset", m, "mutation", lambda m=m: record_check(m)))
-    R.append(("old", "check.py rounds, one voter down", "first-round-free", "expect:STUCK", old_rounds_stuck))
     return R
 
 
