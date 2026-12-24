@@ -1,7 +1,7 @@
 //! The one thread that owns the node and its journal.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9,15 +9,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iroh::endpoint::{Connection, VarInt};
+use iroh::{
+    EndpointId,
+    endpoint::{Connection, VarInt},
+};
 use myko_entry::Signer;
 use myko_journal::{Journal, JournalError};
-use myko_peer::{Closing, Event, Hub, LinkId, Origin, Out};
+use myko_peer::{Class, Closing, Event, Hub, LinkId, Origin, Out, Turns};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     Error, Load, Shared,
-    inbox::{Arrived, Lane, Read, Waiting},
+    inbox::{Arrived, Lane, Read, Waiting, Work},
+    link::refuse,
 };
 
 /// A connection as this thread holds it.
@@ -33,15 +37,56 @@ type Taken = Vec<(LinkId, oneshot::Sender<()>)>;
 struct Owner<J: Journal, S: Signer> {
     shared: Arc<Shared<J, S>>,
     hub: Hub<J, S>,
-    started: Instant,
+    clock: Clock,
     ticked: Instant,
+    works: VecDeque<Work<J, S>>,
+    /// What waits of each connection. One that is in here waits for its turn.
     lanes: BTreeMap<LinkId, Lane>,
+    turns: Turns,
+    comers: Comers,
     lines: BTreeMap<LinkId, Line>,
     waiting: Waiting,
-    /// Whose frame was taken last, so that each connection gets its turn.
-    last: Option<LinkId>,
+    /// The connections of guests, as they were when they opened.
+    guests: BTreeSet<LinkId>,
     /// How many strangers were turned away since the last tick, and why.
     turned_away: BTreeMap<Option<Closing>, u64>,
+}
+
+/// The time by which peers are judged. While this thread is kept by one thing
+/// for long it hears nobody, so of such a time only a little counts.
+struct Clock {
+    now: Duration,
+    looked: Instant,
+    most: Duration,
+}
+
+impl Clock {
+    fn now(&mut self) -> u64 {
+        let passed = self.looked.elapsed();
+        self.looked = Instant::now();
+        self.now = self.now.saturating_add(passed.min(self.most));
+        u64::try_from(self.now.as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+/// The connections that others opened and whose first turn did not come yet.
+/// They have the same places as those that proved no key, so a crowd takes no
+/// more memory by being quicker than this thread.
+#[derive(Default)]
+struct Comers {
+    /// One of each endpoint.
+    from: BTreeMap<EndpointId, LinkId>,
+    /// Those from endpoints that are not known, the oldest first.
+    strangers: BTreeSet<LinkId>,
+}
+
+impl Comers {
+    fn leave(&mut self, id: LinkId, from: EndpointId) {
+        self.strangers.remove(&id);
+        if self.from.get(&from) == Some(&id) {
+            self.from.remove(&from);
+        }
+    }
 }
 
 /// Says that the thread is done, however it ends.
@@ -50,6 +95,7 @@ struct End<J: Journal, S: Signer>(Arc<Shared<J, S>>);
 impl<J: Journal, S: Signer> Drop for End<J, S> {
     fn drop(&mut self) {
         self.0.inbox.end();
+        self.0.readers.close();
     }
 }
 
@@ -69,15 +115,25 @@ pub async fn start<J: Journal + 'static, S: Signer + 'static>(
             Ok(hub) => {
                 sender.send(Ok(())).ok();
                 let now = Instant::now();
+                let tick = Duration::from_millis(shared.options.tick_ms.max(1));
                 Owner {
                     shared,
+                    turns: Turns::new(&hub.options().shares),
                     hub,
-                    started: now,
+                    clock: Clock {
+                        now: Duration::ZERO,
+                        looked: now,
+                        // Two ticks, so that a thread that is only a little
+                        // late loses nothing.
+                        most: tick.saturating_mul(2),
+                    },
                     ticked: now,
+                    works: VecDeque::new(),
                     lanes: BTreeMap::new(),
+                    comers: Comers::default(),
                     lines: BTreeMap::new(),
                     waiting: Waiting::new(),
-                    last: None,
+                    guests: BTreeSet::new(),
                     turned_away: BTreeMap::new(),
                 }
                 .run();
@@ -92,10 +148,15 @@ pub async fn start<J: Journal + 'static, S: Signer + 'static>(
 }
 
 impl<J: Journal, S: Signer> Owner<J, S> {
+    /// Runs the node in rounds. In each the program's own work goes first and
+    /// for a time only, then the connections take turns for a time, then all
+    /// that was written is stored at once, and then it is sent what rests on
+    /// it. So whoever waits for a turn waits for no more than the rest of one
+    /// round and for its share of the next ones.
     fn run(mut self) {
         let every = Duration::from_millis(self.shared.options.tick_ms.max(1));
         loop {
-            let rest = if self.lanes.is_empty() {
+            let rest = if self.turns.is_empty() && self.works.is_empty() {
                 every.saturating_sub(self.ticked.elapsed())
             } else {
                 Duration::ZERO
@@ -104,26 +165,32 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             let started = Instant::now();
             let mut load = Load::default();
             let mut read = Taken::new();
-            for work in batch.works {
-                let started = Instant::now();
-                work(&mut self.hub, &mut self.waiting);
-                load.work = load.work.max(started.elapsed());
-            }
-            let arrived = Instant::now();
             for (id, new) in batch.lanes {
-                self.merge(id, new, &mut read);
+                self.merge(id, new);
             }
-            load.arrivals = arrived.elapsed();
-            self.take_frames(&mut read, &mut load);
-            self.take_ends();
+            load.arrivals = started.elapsed();
+            self.works.extend(batch.works);
+            self.do_works(batch.stopping, &mut load);
+            let writers = self.take_turns(&mut read, &mut load);
             if batch.stopping {
                 self.hub.leave();
             }
             if self.ticked.elapsed() >= every {
                 self.ticked = Instant::now();
-                self.hub.tick(self.now());
+                let now = self.clock.now();
+                self.hub.tick(now);
                 self.say_turned_away();
                 load.tick = self.ticked.elapsed();
+            }
+            let flushed = Instant::now();
+            self.hub.flush();
+            load.flush = flushed.elapsed();
+            // NOTE(ts): everybody waits for the disk, so those who had it
+            // write pay for that with their next turns.
+            for class in &writers {
+                let part = u128::try_from(writers.len()).unwrap_or(1);
+                let cost = load.flush.as_nanos().checked_div(part).unwrap_or(0);
+                self.turns.took(*class, u64::try_from(cost).unwrap_or(u64::MAX));
             }
             let released = Instant::now();
             self.release();
@@ -141,13 +208,116 @@ impl<J: Journal, S: Signer> Owner<J, S> {
         }
     }
 
-    fn now(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+    /// Does the program's own work for as long as the options say, and all of
+    /// it when the node is about to stop.
+    fn do_works(&mut self, all: bool, load: &mut Load) {
+        let most = Duration::from_millis(self.shared.options.work_ms);
+        let began = Instant::now();
+        while let Some(work) = self.works.pop_front() {
+            let started = Instant::now();
+            work(&mut self.hub, &mut self.waiting);
+            load.work = load.work.max(started.elapsed());
+            if !all && began.elapsed() >= most {
+                break;
+            }
+        }
     }
 
-    fn merge(&mut self, id: LinkId, mut new: Lane, read: &mut Taken) {
-        if let Some(fresh) = new.fresh {
-            let origin = Origin(*fresh.connection.remote_id().as_bytes());
+    /// Takes in what arrived of a connection. It costs little, whatever it
+    /// is. All else waits for its turn.
+    fn merge(&mut self, id: LinkId, mut new: Lane) {
+        let mut class = self.hub.class(id);
+        if let Some(fresh) = &new.fresh {
+            let from = fresh.connection.remote_id();
+            if fresh.dialed.is_some() {
+                class = Class::Named;
+            } else {
+                class = self.hub.class_of(Some(Origin(*from.as_bytes())));
+                self.make_room(id, from, class);
+            }
+        } else if !self.lines.contains_key(&id) && !self.lanes.contains_key(&id) {
+            // It was closed here, and its task did not know yet.
+            return;
+        }
+        for _ in 0..std::mem::take(&mut new.taken) {
+            self.hub.sent(id);
+        }
+        if new.fresh.is_none() && new.frame.is_none() && new.broke.is_none() && !new.closed {
+            return;
+        }
+        let lane = self.lanes.entry(id).or_default();
+        lane.fresh = new.fresh.or_else(|| lane.fresh.take());
+        lane.frame = new.frame.or_else(|| lane.frame.take());
+        lane.broke = new.broke.or(lane.broke);
+        lane.closed |= new.closed;
+        self.turns.wait(class, id);
+    }
+
+    /// Makes room for a connection that did not have its first turn, by the
+    /// rules that the hub has for the same after it.
+    fn make_room(&mut self, id: LinkId, from: EndpointId, class: Class) {
+        if let Some(older) = self.comers.from.insert(from, id) {
+            self.comers.strangers.remove(&older);
+            self.turn_away(older, Closing::Again);
+        }
+        if class == Class::Proving {
+            self.comers.strangers.insert(id);
+        }
+        while self.comers.strangers.len() > self.shared.options.peer.strangers
+            && let Some(oldest) = self.comers.strangers.pop_first()
+        {
+            self.turn_away(oldest, Closing::Busy);
+        }
+    }
+
+    /// Closes a connection that the hub never heard of.
+    fn turn_away(&mut self, id: LinkId, why: Closing) {
+        if let Some(fresh) = self.lanes.remove(&id).and_then(|lane| lane.fresh) {
+            self.comers.leave(id, fresh.connection.remote_id());
+            refuse(&fresh.connection);
+            let count = self.turned_away.entry(Some(why)).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+
+    /// Gives the connections their turns, for as long as a round lasts.
+    /// Answers the classes that had something written.
+    fn take_turns(&mut self, read: &mut Taken, load: &mut Load) -> BTreeSet<Class> {
+        let most = Duration::from_millis(self.shared.options.round_ms);
+        let began = Instant::now();
+        let mut writers = BTreeSet::new();
+        while let Some((class, id)) = self.turns.take_turn() {
+            let started = Instant::now();
+            let before = self.hub.writes();
+            if let Some(lane) = self.lanes.remove(&id) {
+                self.serve(id, lane, read);
+            }
+            if self.hub.writes() != before {
+                writers.insert(class);
+            }
+            let took = started.elapsed();
+            let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            self.turns.took(class, nanos);
+            load.turn = load.turn.max(took);
+            if began.elapsed() >= most {
+                break;
+            }
+        }
+        writers
+    }
+
+    /// One turn of a connection: it is let in, one frame of it is heard, and
+    /// it is let go when it is gone.
+    fn serve(&mut self, id: LinkId, lane: Lane, read: &mut Taken) {
+        let now = self.clock.now();
+        if let Some(fresh) = lane.fresh {
+            let from = fresh.connection.remote_id();
+            self.comers.leave(id, from);
+            if lane.closed && fresh.dialed.is_none() {
+                let count = self.turned_away.entry(None).or_default();
+                *count = count.saturating_add(1);
+                return;
+            }
             self.lines.insert(
                 id,
                 Line {
@@ -156,52 +326,24 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                     longest: fresh.longest,
                 },
             );
-            let now = self.now();
+            let origin = Origin(*from.as_bytes());
             self.hub
                 .attach(id, fresh.binding, Some(origin), fresh.dialed, now);
-            // NOTE(ts): a proof that is here already counts before the next
-            // connection asks for a place.
-            if let Some(arrived) = new.frame.take() {
-                self.hear(id, arrived, read);
-            }
         }
-        for _ in 0..new.taken {
-            self.hub.sent(id);
+        if let Some(arrived) = lane.frame {
+            self.hear(id, arrived, read);
         }
-        if new.frame.is_none() && new.broke.is_none() && !new.closed {
-            return;
+        if let Some(why) = lane.broke {
+            self.hub.broke(id, why, now);
         }
-        let lane = self.lanes.entry(id).or_default();
-        lane.frame = new.frame.or_else(|| lane.frame.take());
-        lane.broke = new.broke.or(lane.broke);
-        lane.closed |= new.closed;
-    }
-
-    /// Takes one frame of each connection that has one, for as long as a
-    /// round lasts, those of strangers last.
-    fn take_frames(&mut self, read: &mut Taken, load: &mut Load) {
-        let most = Duration::from_millis(self.shared.options.round_ms);
-        let started = Instant::now();
-        let ready = |(id, lane): (&LinkId, &Lane)| lane.frame.is_some().then_some(*id);
-        let last = self.last;
-        let mut order: Vec<_> = self.lanes.iter().filter_map(ready).collect();
-        order.sort_by_cached_key(|id| (!self.hub.is_familiar(*id), Some(*id) <= last, *id));
-        for id in order {
-            let frame = self.lanes.get_mut(&id).and_then(|lane| lane.frame.take());
-            if let Some(arrived) = frame {
-                let started = Instant::now();
-                self.hear(id, arrived, read);
-                self.last = Some(id);
-                load.frame = load.frame.max(started.elapsed());
-            }
-            if started.elapsed() >= most {
-                break;
-            }
+        if lane.closed {
+            self.hub.closed(id, now);
+            self.lines.remove(&id);
         }
     }
 
     fn hear(&mut self, id: LinkId, arrived: Arrived, read: &mut Taken) {
-        let now = self.now();
+        let now = self.clock.now();
         match arrived.read {
             Read::Proof(proof) => self.hub.proved(id, proof, now),
             Read::Frame(bytes) => self.hub.received(id, &bytes, now),
@@ -216,32 +358,13 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             let cause = why.map_or_else(|| "they left".to_owned(), |why| why.to_string());
             tracing::info!(count, cause, "connections that proved no key are closed");
             let event = Event::TurnedAway { why, count };
-            self.shared.events.send(event).ok();
+            self.shared.readers.send(&event, false);
         }
     }
 
-    /// Ends the connections that broke or are gone and whose last frame was
-    /// taken.
-    fn take_ends(&mut self) {
-        let now = self.now();
-        let (hub, lines) = (&mut self.hub, &mut self.lines);
-        self.lanes.retain(|id, lane| {
-            if lane.frame.is_some() {
-                return true;
-            }
-            if let Some(why) = lane.broke.take() {
-                hub.broke(*id, why, now);
-            }
-            if lane.closed {
-                hub.closed(*id, now);
-                lines.remove(id);
-            }
-            false
-        });
-    }
-
     fn release(&mut self) {
-        let released = self.hub.release(self.now());
+        let now = self.clock.now();
+        let released = self.hub.release(now);
         for out in released.out {
             match out {
                 Out::Send(id, bytes) => {
@@ -262,14 +385,7 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                 }
             }
         }
-        let is_other = released
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::Opened { .. } | Event::Closed { .. }));
-        if is_other {
-            let open = self.hub.connected().collect();
-            self.shared.inbox.open.send_replace(open);
-        }
+        let mut is_other = false;
         for event in released.events {
             match event {
                 Event::Answered { peer, ask, outcome } => {
@@ -287,9 +403,32 @@ impl<J: Journal, S: Signer> Owner<J, S> {
                     *count = count.saturating_add(1);
                 }
                 event => {
-                    self.shared.events.send(event).ok();
+                    let is_of_guest = self.is_of_guest(&event);
+                    is_other |= !is_of_guest
+                        && matches!(event, Event::Opened { .. } | Event::Closed { .. });
+                    self.shared.readers.send(&event, is_of_guest);
                 }
             }
+        }
+        // NOTE(ts): every task that dials hears of this, so guests that come
+        // and go do not show in it.
+        if is_other {
+            let named = self.hub.connected().filter(|peer| self.hub.is_named(peer));
+            self.shared.inbox.open.send_replace(named.collect());
+        }
+    }
+
+    fn is_of_guest(&mut self, event: &Event) -> bool {
+        match event {
+            Event::Opened { link, .. } if self.hub.class(*link) == Class::Guest => {
+                self.guests.insert(*link)
+            }
+            Event::Closed {
+                link,
+                peer: Some(peer),
+                ..
+            } => self.guests.remove(link) && !self.hub.is_named(peer),
+            _ => false,
         }
     }
 }

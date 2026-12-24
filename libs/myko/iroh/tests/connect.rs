@@ -107,7 +107,7 @@ async fn nodes_that_dial_each_other_keep_one_connection() -> Outcome {
         .await?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
-        events.try_recv().is_err(),
+        events.try_recv().is_none(),
         "it dialed a peer that is connected"
     );
     // Both lose it and dial at once, again and again.
@@ -287,7 +287,7 @@ async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
 
 /// Waits until the program is told that a stranger was turned away for `cause`.
 async fn turned_away(
-    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    events: &mut myko_iroh::Events,
     cause: Closing,
 ) -> Outcome {
     loop {

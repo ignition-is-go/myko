@@ -6,14 +6,14 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 use iroh::{
     EndpointId,
-    endpoint::{Connection, RecvStream, SendStream, VarInt},
+    endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt},
 };
 use myko_entry::{PublicKey, Signer};
 use myko_journal::Journal;
@@ -26,11 +26,16 @@ use tokio::{
 use crate::{
     Shared,
     inbox::{Arrived, Fresh, Read},
+    options::window,
 };
+
+/// How much room is made for a frame at once. What a peer only says that it
+/// will send takes no memory.
+const STEP: usize = 64 * 1024;
 
 /// Closes a connection whose other end proved no key. It is told the same
 /// whatever the cause.
-fn refuse(connection: &Connection) {
+pub fn refuse(connection: &Connection) {
     let why = Closing::Refused.to_string();
     connection.close(VarInt::from_u32(1), why.as_bytes());
 }
@@ -62,12 +67,13 @@ fn binding(connection: &Connection, from: EndpointId, to: EndpointId) -> Option<
     Some(*hasher.finalize().as_bytes())
 }
 
-/// Speaks the protocol on a connection until it is gone.
+/// Speaks the protocol on a connection until it is gone. Answers whether the
+/// two nodes let each other in.
 pub async fn run<J: Journal, S: Signer>(
     shared: &Shared<J, S>,
     connection: Connection,
     dialed: Option<PublicKey>,
-) {
+) -> bool {
     let (mine, theirs) = (shared.endpoint.id(), connection.remote_id());
     let is_dialer = dialed.is_some();
     let (from, to) = if is_dialer {
@@ -78,7 +84,8 @@ pub async fn run<J: Journal, S: Signer>(
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
     connection.set_max_concurrent_bi_streams(VarInt::from_u32(u32::from(!is_dialer)));
     let Some(binding) = binding(&connection, from, to) else {
-        return refuse(&connection);
+        refuse(&connection);
+        return false;
     };
     let longest = Arc::new(AtomicUsize::new(shared.options.peer.hello_bytes));
     let (frames, waiting) = mpsc::unbounded_channel();
@@ -90,13 +97,15 @@ pub async fn run<J: Journal, S: Signer>(
         longest: Arc::clone(&longest),
     };
     let Some(id) = shared.inbox.attach(fresh) else {
-        return refuse(&connection);
+        refuse(&connection);
+        return false;
     };
     let theirs = if is_dialer {
         End::Listener
     } else {
         End::Dialer
     };
+    let is_in = AtomicBool::new(false);
     let speak = async {
         let streams = if is_dialer {
             connection.open_bi().await
@@ -109,7 +118,7 @@ pub async fn run<J: Journal, S: Signer>(
         if let Ok((send, receive)) = streams {
             tokio::select! {
                 () = write(shared, id, send, waiting) => {}
-                () = read(shared, id, (&connection, receive), &longest, (theirs, binding)) => {}
+                () = read(shared, id, (&connection, receive), (&longest, &is_in), (theirs, binding)) => {}
                 // NOTE(ts): what arrives on a stream that nobody reads is
                 // kept, up to a window for each. The endpoint's settings
                 // allow many streams before this node has a say.
@@ -125,6 +134,21 @@ pub async fn run<J: Journal, S: Signer>(
     }
     shared.inbox.lane(id, |lane| lane.closed = true);
     connection.close(VarInt::from_u32(0), b"");
+    is_in.into_inner()
+}
+
+/// Reads `length` bytes, and makes room for them as they come.
+async fn read_bytes(receive: &mut RecvStream, length: usize) -> Result<Vec<u8>, ReadExactError> {
+    let mut bytes = Vec::new();
+    while bytes.len() < length {
+        let from = bytes.len();
+        // Twice as much each time, so that a long frame is not moved often.
+        let more = from.max(STEP).min(length.saturating_sub(from));
+        bytes.resize(from.saturating_add(more), 0);
+        let room = bytes.get_mut(from..).unwrap_or_default();
+        receive.read_exact(room).await?;
+    }
+    Ok(bytes)
 }
 
 async fn write<J: Journal, S: Signer>(
@@ -152,7 +176,7 @@ async fn read<J: Journal, S: Signer>(
     shared: &Shared<J, S>,
     id: LinkId,
     (connection, mut receive): (&Connection, RecvStream),
-    longest: &AtomicUsize,
+    (longest, is_in): (&AtomicUsize, &AtomicBool),
     (from, binding): (End, Binding),
 ) {
     let mut is_proof = true;
@@ -167,12 +191,12 @@ async fn read<J: Journal, S: Signer>(
         if length > longest.load(Ordering::Acquire) {
             return broke(shared, id, Closing::TooLong).await;
         }
-        let mut bytes = vec![0; length];
-        match within(shared.options.frame_ms, receive.read_exact(&mut bytes)).await {
-            Some(Ok(())) => {}
+        let frame = read_bytes(&mut receive, length);
+        let bytes = match within(shared.options.frame_ms, frame).await {
+            Some(Ok(bytes)) => bytes,
             Some(Err(_)) => return,
             None => return broke(shared, id, Closing::Silent).await,
-        }
+        };
         let read = if is_proof {
             match Proved::read(&bytes, from, &binding) {
                 Some(proof) => Read::Proof(proof),
@@ -190,7 +214,8 @@ async fn read<J: Journal, S: Signer>(
             return std::future::pending().await;
         }
         if is_proof {
-            connection.set_receive_window(VarInt::from_u32(shared.options.window_bytes));
+            is_in.store(true, Ordering::Relaxed);
+            connection.set_receive_window(window(shared.options.window_bytes));
             is_proof = false;
         }
     }

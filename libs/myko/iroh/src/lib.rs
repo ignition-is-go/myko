@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod dial;
+mod events;
 mod inbox;
 mod link;
 mod options;
@@ -22,12 +23,14 @@ use iroh::{
 use myko_entry::{PublicKey, Signer};
 use myko_journal::{Journal, JournalError};
 use myko_node::Node;
-use myko_peer::{About, Event, Held, Hub, Origin, Outcome, Peer};
+use myko_peer::{About, Held, Hub, Origin, Outcome, Peer};
 use tokio::{
-    sync::{broadcast, oneshot, watch},
+    sync::{oneshot, watch},
     task::JoinHandle,
 };
 
+use events::Readers;
+pub use events::{Events, Lost};
 use inbox::Inbox;
 pub use options::Options;
 
@@ -51,13 +54,16 @@ pub enum Error {
 pub struct Load {
     /// One piece of the program's own work.
     pub work: Duration,
-    /// One frame of a peer.
-    pub frame: Duration,
-    /// All connections that came or went in one round.
+    /// One turn of a connection: what it takes to let it in, to hear one
+    /// frame of it or to let it go.
+    pub turn: Duration,
+    /// Sorting what arrived since the last round, from all connections.
     pub arrivals: Duration,
     /// What is done at each tick.
     pub tick: Duration,
-    /// Storing what was written and making what is sent then.
+    /// Storing what was written.
+    pub flush: Duration,
+    /// Making what is sent then.
     pub release: Duration,
     /// All of it.
     pub round: Duration,
@@ -72,7 +78,7 @@ struct Shared<J: Journal, S: Signer> {
     endpoint: Endpoint,
     options: Options,
     inbox: Inbox<J, S>,
-    events: broadcast::Sender<Event>,
+    readers: Readers,
     dialers: Mutex<BTreeMap<PublicKey, Dialer>>,
     /// Counts the times that every wait before a dial was ended.
     nudges: watch::Sender<u64>,
@@ -90,9 +96,10 @@ impl<J: Journal, S: Signer> Shared<J, S> {
         let mut load = self.load.lock().unwrap_or_else(PoisonError::into_inner);
         *load = Load {
             work: load.work.max(new.work),
-            frame: load.frame.max(new.frame),
+            turn: load.turn.max(new.turn),
             arrivals: load.arrivals.max(new.arrivals),
             tick: load.tick.max(new.tick),
+            flush: load.flush.max(new.flush),
             release: load.release.max(new.release),
             round: load.round.max(new.round),
         };
@@ -182,9 +189,10 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
         let mut run = [0; 16];
         getrandom::fill(&mut run)
             .map_err(|error| Error::Stopped(JournalError(format!("no random bytes: {error}"))))?;
+        let options = options.without_zeros();
         let shared = Arc::new(Shared {
             inbox: Inbox::new(),
-            events: broadcast::Sender::new(options.events.max(1)),
+            readers: Readers::new(options.events),
             dialers: Mutex::new(BTreeMap::new()),
             nudges: watch::Sender::new(0),
             watcher: Mutex::new(None),
@@ -388,8 +396,8 @@ impl<J: Journal + 'static, S: Signer + 'static> Peering<J, S> {
     /// What happens from now on. A reader that falls behind by more than
     /// [`Options::events`] is told how many it missed.
     #[must_use]
-    pub fn events(&self) -> broadcast::Receiver<Event> {
-        self.shared.events.subscribe()
+    pub fn events(&self) -> Events {
+        self.shared.readers.add(self.shared.inbox.is_over())
     }
 
     /// Closes the connections and the node. Its journal is closed when this

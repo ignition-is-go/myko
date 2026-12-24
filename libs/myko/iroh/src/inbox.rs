@@ -1,7 +1,7 @@
 //! What waits for the thread that owns the node.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::AtomicUsize},
     time::Duration,
 };
@@ -70,8 +70,8 @@ pub struct Inbox<J: Journal, S: Signer> {
     state: Mutex<State<J, S>>,
     bell: Condvar,
     over: watch::Sender<bool>,
-    /// The peers that are connected.
-    pub open: watch::Sender<Vec<PublicKey>>,
+    /// The peers that are named and connected.
+    pub open: watch::Sender<BTreeSet<PublicKey>>,
 }
 
 impl<J: Journal, S: Signer> Inbox<J, S> {
@@ -85,7 +85,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
             }),
             bell: Condvar::new(),
             over: watch::Sender::new(false),
-            open: watch::Sender::new(Vec::new()),
+            open: watch::Sender::new(BTreeSet::new()),
         }
     }
 
@@ -132,6 +132,11 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
         self.bell.notify_one();
     }
 
+    /// Whether the node's thread is done.
+    pub fn is_over(&self) -> bool {
+        *self.over.borrow()
+    }
+
     pub fn stop(&self) {
         self.state().stopping = true;
         self.bell.notify_one();
@@ -150,7 +155,7 @@ impl<J: Journal, S: Signer> Inbox<J, S> {
         state.works.clear();
         state.lanes.clear();
         drop(state);
-        self.open.send_replace(Vec::new());
+        self.open.send_replace(BTreeSet::new());
     }
 
     /// Waits until there is something, or for `most`, and takes all of it.

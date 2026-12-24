@@ -3,17 +3,23 @@
 use iroh::endpoint::{QuicTransportConfig, QuicTransportConfigBuilder, VarInt};
 
 /// Limits and times, besides those of [`myko_peer::Options`]. A time is in
-/// milliseconds. A limit in time is off at 0.
+/// milliseconds. 0 is no limit in every one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub peer: myko_peer::Options,
-    /// The first wait after a connection was lost or a dial failed. It
-    /// doubles each time, and each wait is a random part shorter, up to a
-    /// half.
+    /// The wait before a peer whose connection was lost is dialed again. It
+    /// doubles each time that a dial fails, and each wait is a random part
+    /// shorter, up to a half. It is as at first once a dial got through or
+    /// the peer called.
     pub dial_first_ms: u64,
     /// The longest such wait.
     pub dial_most_ms: u64,
-    /// How long one dial may take. The endpoint has a limit of its own.
+    /// How long the first dial may take. It doubles in the same way. A dial
+    /// into a line that is cut sends less and less often, so a new one gets
+    /// through sooner when the line is back.
+    pub dial_try_ms: u64,
+    /// How long one dial may take at the most. The endpoint has a limit of
+    /// its own.
     pub dial_ms: u64,
     /// How long the rest of a frame may take after its first bytes.
     pub frame_ms: u64,
@@ -24,13 +30,18 @@ pub struct Options {
     /// peer in the handshake and cannot take it back, so it holds only for an
     /// endpoint that is made with [`Options::transport`].
     pub stranger_window_bytes: u32,
-    /// How often the hub looks at the clock.
+    /// How often the hub looks at the clock. This is no limit, and 0 is as
+    /// often as there is a millisecond.
     pub tick_ms: u64,
-    /// For how long messages of peers are taken in before they are stored
-    /// together. Local work goes first in each round, so this is about what
-    /// it waits.
+    /// For how long the program's own work goes first in a round. What is
+    /// left then waits until peers were heard.
+    pub work_ms: u64,
+    /// For how long peers are heard in a round before what they brought is
+    /// stored together. Without a limit it is all that had arrived when the
+    /// round began.
     pub round_ms: u64,
-    /// How many events are kept for a slow reader.
+    /// How many events are kept for a slow reader. As many are kept besides
+    /// of those that tell of guests.
     pub events: usize,
 }
 
@@ -40,11 +51,13 @@ impl Default for Options {
             peer: myko_peer::Options::default(),
             dial_first_ms: 200,
             dial_most_ms: 30_000,
+            dial_try_ms: 1000,
             dial_ms: 10_000,
             frame_ms: 30_000,
             window_bytes: 1024 * 1024,
             stranger_window_bytes: 16 * 1024,
             tick_ms: 250,
+            work_ms: 20,
             round_ms: 5,
             events: 1024,
         }
@@ -52,6 +65,21 @@ impl Default for Options {
 }
 
 impl Options {
+    /// As [`myko_peer::Options::without_zeros`]. The windows keep theirs, and
+    /// so do the times that tokio waits.
+    pub(crate) fn without_zeros(mut self) -> Self {
+        self.peer = self.peer.without_zeros();
+        for time in [&mut self.dial_most_ms, &mut self.work_ms, &mut self.round_ms] {
+            if *time == 0 {
+                *time = u64::MAX;
+            }
+        }
+        if self.events == 0 {
+            self.events = usize::MAX;
+        }
+        self
+    }
+
     /// To be built by the program, which can set more. The endpoint's own
     /// defaults, with `stranger_window_bytes` for what a
     /// connection may send at first. An endpoint without this keeps up to
