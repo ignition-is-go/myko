@@ -6,7 +6,6 @@ use myko_entry::{
     Ask, Content, Delivery, Holder, NodeId, Opened, Part, PublicKey, Root, Signer, Statement,
 };
 use myko_journal::{Journal, JournalError, Record};
-use myko_node::End;
 
 use super::{
     Closing, Event, Hub, LinkId, kind,
@@ -518,7 +517,6 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if self.or_stop(self.may_ask(&root, peer)) != Some(true) {
             return;
         }
-        let (now, after, most) = (self.now, self.options.lull_after, self.options.lull_ms);
         let space = self.options.reply_bytes;
         let Some(asked) = self.or_stop(self.node.ask(&mut running.walk, space)) else {
             return;
@@ -530,10 +528,6 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     course.stuck = None;
                 } else {
                     course.empty = course.empty.saturating_add(1);
-                }
-                // NOTE(ts): the peer has more, and gave too little of it.
-                if running.walk.end() == Some(End::BrokenOff) {
-                    course.look(now, after, most);
                 }
             }
             return;

@@ -46,7 +46,7 @@ What someone with many keys and addresses can still do:
 | `dial_ms` | 10 s | One dial. 0 leaves it to the endpoint |
 | `frame_ms` | 30 s | The rest of a frame after its length. 0 is no limit |
 | `window_bytes` | 1 MiB | Bytes on their way from one peer |
-| `stranger_window_bytes` | 16 KiB | The same before its proof |
+| `stranger_window_bytes` | 16 KiB | The same before its proof, with `transport()` |
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
 | `round_ms` | 5 ms | How long peers are heard before a flush |
 | `events` | 1024 | Events kept for a slow reader |

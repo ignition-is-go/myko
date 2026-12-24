@@ -20,8 +20,9 @@ pub struct Options {
     /// How many bytes a peer may have on their way that this node has not
     /// read.
     pub window_bytes: u32,
-    /// The same before the peer proved its key. It holds from the first byte
-    /// on only for an endpoint that is made with [`Options::transport`].
+    /// The same before the peer proved its key. The endpoint says it to the
+    /// peer in the handshake and cannot take it back, so it holds only for an
+    /// endpoint that is made with [`Options::transport`].
     pub stranger_window_bytes: u32,
     /// How often the hub looks at the clock.
     pub tick_ms: u64,

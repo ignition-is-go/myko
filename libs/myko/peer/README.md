@@ -62,7 +62,7 @@ Each side walks every root it wants from each peer it may ask, one walk at a tim
 
 News says where to look and is believed in nothing else. It is an ask with an empty answer, so a lost one shows as a missing answer and the connection is closed. There is one at a time for each connection, and roots that change meanwhile are gathered for the next. A doubled or late one costs a walk that brings nothing. No peer is taken to be current. Each is asked for what it has.
 
-The hub does not look inside the messages of a walk. It knows only whether a reply changed something here.
+The hub leaves the messages of a walk to the node. It reads the root of an ask, to judge whether the peer may still hear of it, and otherwise knows only whether a reply changed something here.
 
 A node that copies all of a root and lacks nothing says so with a hash. News that would tell it what it has is left out. So nodes with nothing new say nothing.
 

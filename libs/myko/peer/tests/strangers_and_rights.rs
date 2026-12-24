@@ -191,10 +191,14 @@ fn a_named_peer_has_a_place_that_no_stranger_takes() -> Outcome {
     hub.forget(&peer);
     assert!(!enters(hub, 9000, Some(origin(7))));
     // A stranger that proves its key has none.
-    let stranger = Hand::new("stranger");
-    hub.attach(LINK, BINDING, Some(origin(30)), None, 0);
+    let stranger = Hand {
+        link: LinkId(9500),
+        ..Hand::new("stranger")
+    };
+    come_from(hub, 9500, Some(origin(30)));
     stranger.give(hub, &Frame::Hello(stranger.proof(End::Dialer)));
-    hub.closed(LINK, 0);
+    assert_eq!(hub.connected().count(), 1);
+    hub.closed(stranger.link, 0);
     come_from(hub, 10_000, Some(origin(30)));
     crowd(hub, 10_001);
     assert!(!hub.is_familiar(LinkId(10_000)));
@@ -538,12 +542,20 @@ fn a_partial_reader_hears_when_its_source_knows_more() -> Outcome {
     // Node 1 is behind node 0, and the guest asks only node 1.
     let mut net = Net::default();
     for name in ["server 0", "server 1", "guest"] {
-        net.add(name, options())?;
+        let small = Options {
+            reply_bytes: 700,
+            ..options()
+        };
+        net.add(name, small)?;
     }
     let (_, project) = net.found(&[0, 1])?;
     let guest = net.key(2)?;
     state(&mut net, 0, project, grant(&guest, one("a"), None))?;
     net.write(0, project, "a", b"1")?;
+    // What makes node 1 sure in the end is nothing that the guest may read.
+    for number in 0..20_u8 {
+        net.write(0, project, "b", &[number; 90])?;
+    }
     for (at, peer) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
         net.name(at, peer, About::Everything)?;
     }
@@ -551,8 +563,20 @@ fn a_partial_reader_hears_when_its_source_knows_more() -> Outcome {
     net.dial(2, 1)?;
     net.settle()?;
     assert!(!net.node(2)?.gaps(&project, &Part::Of(one("a")))?.is_empty());
-    net.dial(1, 0)?;
-    net.settle()?;
+    // The guest is done with all that it heard of before the next frame
+    // reaches node 1. So only a notice can bring it back.
+    let source = net.dial(1, 0)?;
+    loop {
+        let ready = net.ready();
+        let next = ready
+            .iter()
+            .find(|(link, _)| *link != source)
+            .or_else(|| ready.first());
+        let Some((link, end)) = next.copied() else {
+            break;
+        };
+        net.step(link, end)?;
+    }
     assert_eq!(net.node(2)?.gaps(&project, &Part::Of(one("a")))?, []);
     assert_eq!(
         values(&net, 2, project, "a")?,
@@ -609,6 +633,7 @@ fn assert_shut_out(net: &mut Net, project: Root, guest: &PublicKey) -> Outcome {
     // A new grant lets it in again.
     state(net, 0, project, grant(guest, one("a"), None))?;
     assert!(!net.hub(0)?.is_withdrawn(guest)?);
+    assert!(!net.node(0)?.is_withdrawn(&project, guest)?);
     net.dial(2, 0)?;
     net.settle()?;
     assert_eq!(net.wires.len(), 1);
@@ -1064,5 +1089,71 @@ fn a_walk_that_another_one_overtook_still_brings_the_rest() -> Outcome {
         }
     }
     assert!(finished, "it was still copying");
+    Ok(())
+}
+
+#[test]
+fn a_named_peer_is_no_stranger_from_its_first_byte_on() -> Outcome {
+    let (mut net, _) = alone(Options {
+        strangers: 1,
+        ..options()
+    })?;
+    let hub = net.hub(0)?;
+    let peer = Hand::new("server 1").keys.public();
+    hub.name(peer, About::Everything);
+    hub.expect(peer, origin(7));
+    come_from(hub, 1, Some(origin(50)));
+    come_from(hub, 2, Some(origin(7)));
+    // It is read before strangers, and takes the place of none.
+    assert!(hub.is_familiar(LinkId(2)));
+    assert!(!hub.is_familiar(LinkId(1)));
+    assert_eq!(told(&hub.release(0)), []);
+    Ok(())
+}
+
+#[test]
+fn a_peer_that_is_named_while_it_connects_keeps_its_connection() -> Outcome {
+    let (mut net, _) = alone(Options {
+        strangers: 1,
+        ..options()
+    })?;
+    let hub = net.hub(0)?;
+    let peer = Hand::new("server 1").keys.public();
+    come_from(hub, 1, Some(origin(7)));
+    hub.name(peer, About::Everything);
+    hub.expect(peer, origin(7));
+    come_from(hub, 2, Some(origin(50)));
+    come_from(hub, 3, Some(origin(51)));
+    // Only the older one of the two strangers went.
+    let released = hub.release(0);
+    assert_eq!(released.out, [Out::Close(LinkId(2), Closing::Refused)]);
+    Ok(())
+}
+
+#[test]
+fn news_waits_as_long_as_the_peer_says_and_is_told_again() -> Outcome {
+    let (mut net, project) = alone(options())?;
+    let hub = net.hub(0)?;
+    let hand = Hand::new("server 1");
+    hub.name(hand.keys.public(), About::Everything);
+    let first = asks(&hand.come(hub));
+    answer_all(hub, &hand, first, 1, &Given::Body(Reply::Nothing.encode()));
+    let draft = myko_proof_slice::relaxed("b", "title", b"1")?;
+    hub.local(|node| node.write_seen(project, draft))??;
+    let news = |asked: Vec<(u64, String, Vec<u8>)>| {
+        let news = asked.into_iter().filter(|(_, kind, _)| kind == kind::NEWS);
+        news.map(|(id, _, _)| id).collect::<Vec<_>>()
+    };
+    let told = news(asks(&hub.release(1)));
+    let [id] = told.as_slice() else {
+        return Err(format!("news told {} times", told.len()).into());
+    };
+    let outcome = Given::Later(500);
+    hub.received(LINK, &Frame::Answer { id: *id, outcome }.encode(), 1);
+    assert_eq!(news(asks(&hub.release(1))), [0_u64; 0]);
+    hub.tick(500);
+    assert_eq!(news(asks(&hub.release(500))), [0_u64; 0]);
+    hub.tick(501);
+    assert_eq!(news(asks(&hub.release(501))).len(), 1);
     Ok(())
 }

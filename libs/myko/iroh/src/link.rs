@@ -77,7 +77,6 @@ pub async fn run<J: Journal, S: Signer>(
     };
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
     connection.set_max_concurrent_bi_streams(VarInt::from_u32(u32::from(!is_dialer)));
-    connection.set_receive_window(VarInt::from_u32(shared.options.stranger_window_bytes));
     let Some(binding) = binding(&connection, from, to) else {
         return refuse(&connection);
     };

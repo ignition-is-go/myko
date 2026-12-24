@@ -16,6 +16,7 @@ use common::{
     Outcome, Stranger, Way, endpoint_key, endpoint_of, same, scratch, start, station, until,
 };
 use iroh::protocol::Router;
+use myko_entry::{Access, Grant, Holder, NodeId, Removal, Removed, Scope, Signer as _, Statement};
 use myko_iroh::{ALPN, Options};
 use myko_peer::{About, Outcome as Given};
 
@@ -227,5 +228,86 @@ async fn two_nodes_on_one_endpoint_key_both_stay() -> Outcome {
     for other in others {
         other.stop().await?;
     }
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_is_dialed_has_a_place_when_it_comes_itself() -> Outcome {
+    let folder = scratch()?;
+    let one = station(folder.path(), 0, 0, few(1)).await?;
+    // Nobody answers there, so that this node learns its endpoint from the
+    // address alone.
+    let nobody = common::at(1, 9);
+    one.handle
+        .dial(common::keys(1).public(), nobody, About::Everything)
+        .await?;
+    let to = one.address()?;
+    let known = Stranger::with_key(1, endpoint_key(1)).await?;
+    let place = known.open(&to).await?;
+    let mut others = Vec::new();
+    for number in 2..5 {
+        let stranger = Stranger::new(number).await?;
+        let mut opened = stranger.open(&to).await?;
+        // The first bytes show the stream, and the frame is never whole.
+        opened.send.write_all(&[0, 0, 0, 9]).await?;
+        others.push((stranger, opened));
+    }
+    until("the older strangers made room", MOST, || async {
+        let gone = |opened: &common::Opened| opened.connection.close_reason().is_some();
+        Ok(others.iter().filter(|(_, opened)| gone(opened)).count() == 2)
+    })
+    .await?;
+    assert_eq!(place.connection.close_reason(), None);
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_was_shut_out_is_dialed_no_more() -> Outcome {
+    let folder = scratch()?;
+    let one = station(folder.path(), 0, 0, quick()).await?;
+    let (_, project) = one.found(1).await?;
+    let guest = common::keys(1).public();
+    let grant = Statement::Grant(Grant {
+        holder: Holder::Node(NodeId::of_first_key(&guest)),
+        access: Access::Read,
+        scope: Scope::Root,
+        not_before: None,
+        not_after: None,
+    });
+    let given = one
+        .handle
+        .with(move |node| node.state(project, grant))
+        .await??
+        .header()
+        .id();
+    // An endpoint that counts who comes and takes nobody.
+    let endpoint = common::endpoint(1, 0).await?;
+    endpoint.set_alpns(vec![ALPN.to_vec()]);
+    let port = endpoint.bound_sockets().first().ok_or("no socket")?.port();
+    let came = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&came);
+    let accepts = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            counter.fetch_add(1, Ordering::Relaxed);
+            incoming.refuse();
+        }
+    });
+    one.handle
+        .dial(guest, common::at(1, port), About::Everything)
+        .await?;
+    until("it is dialed", MOST, || async {
+        Ok(came.load(Ordering::Relaxed) > 2)
+    })
+    .await?;
+    let removal = Removal::new(Removed::Statement(given), Vec::new()).ok_or("no removal")?;
+    one.handle
+        .with(move |node| node.state(project, Statement::Removal(removal)))
+        .await??;
+    // One dial may be under way. The longest wait between two is 200 ms.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = came.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(came.load(Ordering::Relaxed), before);
+    accepts.abort();
     one.stop().await
 }
