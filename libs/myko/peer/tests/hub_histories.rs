@@ -790,3 +790,14 @@ fn histories_that_found_faults() -> Outcome {
     }
     Ok(())
 }
+
+/// A node that copies parts claims to be sure of an answer that it lacks.
+/// More walks with no hub between do not mend the second.
+#[test]
+#[ignore = "fails until walks take a source that is behind for what it is"]
+fn histories_that_find_faults_in_walks() -> Outcome {
+    for number in [431_687, 446_431] {
+        run(number, &mut Tally::default())?;
+    }
+    Ok(())
+}
