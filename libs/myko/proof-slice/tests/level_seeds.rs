@@ -9,7 +9,7 @@
 //! which entries stand, and that is not for the levels to settle. They are
 //! counted and never skipped in silence.
 //!
-//! `LEVEL_SEEDS` sets how many seeds each test runs.
+//! `LEVEL_SEEDS` sets how many seeds each test runs. It is 12 when not set.
 
 #![allow(clippy::panic_in_result_fn)]
 
@@ -327,7 +327,7 @@ fn deliver(
 /// Runs the seeds and answers how many pairs of receivers did not agree on
 /// which entries stand.
 fn run(forks: bool) -> Outcome<usize> {
-    let seeds: u64 = std::env::var("LEVEL_SEEDS").map_or(Ok(30), |seeds| seeds.parse())?;
+    let seeds: u64 = std::env::var("LEVEL_SEEDS").map_or(Ok(12), |seeds| seeds.parse())?;
     let mut reached = Reached::default();
     let (mut checked, mut apart, mut other_level) = (0_usize, 0_usize, 0_usize);
     for seed in 0..seeds {

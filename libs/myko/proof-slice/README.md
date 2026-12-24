@@ -192,11 +192,14 @@ A quarantined entry can claim any number in its chain, and any key can send one.
 
 A type's version is the major of the package that defines it. A root has one level for each package, so two types of one package have one level between them (read from code). There is no other place a level is kept, so they cannot come apart. The rule:
 
-1. The level of a package under a root is the greatest major that the root's founding or an accepted level decision names for it. The founding of a thing names the package of the thing's type. A package that nothing names has no level, and nothing of it is shown or written until a decision names it.
+1. The level of a package under a root is the greatest major that the root's founding or a level decision names for it. An entry in quarantine or without its content says nothing. The others count when the founding of the root's owner allows them. The founding of a thing names the package of the thing's type. A package that nothing names has no level, and nothing of it is shown or written until a decision names it.
 2. A change says at which major it was written. A change above the level is kept and passed on, shows no value and replaces nothing. It becomes current when the level reaches it, and nothing is written then.
 3. A change below the level still counts. It keeps its own shape, and what the node shows says which shape that is.
 4. A change never replaces one written at a higher major, even when it names it.
-5. A level never goes down.
+5. What a migration wrote takes part only when its own major is the level, or was named by the founding or by a decision.
+6. A decision that counts is never undone by a lower one.
+
+**The level is a function of the entries held and the shelf each is on.** `reference::level` in `myko-proof-slice` is that function, written plainly over a journal. It shares no code with the node's index. The order tests and the seeded tests compare the two after every delivery and after every restart. Which shelf an entry is on is the matter of the checks and not of the levels. The node keeps each founding and each strict control change it holds, and judges it again when the owner's founding arrives.
 
 **A level decision is a strict change.** It is one record for each root, of the control type `myko-control/Levels`, with one field for each package. One decision can name several packages, and they rise in one step. It uses the same bytes as every other change, so the signed format is unchanged, and a node of any version can read the decision that leaves it behind. `Control` in `myko-entry` holds the form and a vector.
 
@@ -214,16 +217,21 @@ A type's version is the major of the package that defines it. A root has one lev
 
 `Node::migrate` writes each current value of a package as the new major has it, through the readers in the node's `Build`. The new values name the old ones and sit above the level, so nobody sees them until the level is published. That is one decision, so all of them become current at once.
 
-- **There is one migration for each root, package and major.** Its id is a hash of the three. Its entries carry the first 16 bytes of that id as their group. The old major is not in the id. Each value states its own major, and a migration that began at one level can finish at a later one.
+- **There is one migration for each root, package and major.** Its id is a hash of the three. The old major is not in the id. Each value states its own major, and a migration that began at one level can finish at a later one.
+- **Each change of a migration has an id too.** It is a hash of the migration's id and, for each field, its name and every entry the value is made from. So it covers the root, the package, the major it goes to and the source. The change carries the first 16 bytes as its group. A reader works the same hash out from the change alone, and so tells a migrated value from one that a person or a program wrote. The same run twice gives the same ids.
+- **A migration replaces an earlier one that was never published.** Its changes name their source, and what the earlier migration made from that source. A node that never held the earlier values cannot name them. So rule 5 leaves them out for every reader, whoever ran which step and wherever it stopped.
 - **It can stop at any point.** Run again, by the same node or by another that holds what was written, it writes what is left. Two nodes that ran it apart wrote equal values, since a reader is a pure function, and equal values agree.
 - **A collision stays a collision.** Each of its values is migrated by itself. Two values at one height can change places in the order, since the order then falls to the entry id.
 - **A value changed while it ran is migrated again.** The new entry names the migrated value that is out of date, and only a value that carries the migration's group can be out of date.
-- **It writes nothing once the level is there.** A change that arrives later in an old shape is for a person to settle.
+- **Once the level is there it lifts what arrives late.** A value in an old shape, in a field that has none in the new one, is migrated when the migration runs again. One that arrives beside a value in the new shape collides with it, and is for a person to settle. That holds for the second of two concurrent late values too, when the run stops between them or the second arrives after it.
 - **It writes nothing when it cannot finish.** All values are read before the first is written.
+- **A node can hold the decision before the migrated values.** Until they arrive it shows `Shown::Older` for a type whose values it lacks beside new values of another type, each with its shape.
 
-`Node::draft_levels` drafts the decision. It refuses while values are left to migrate, when this build does not read the new major, when the level would not rise, and when it would break what one package needs of another. An owner whose build has no reader can raise a level by hand with no migration. The old values then show as `Shown::Older`.
+`Node::draft_levels` drafts the decision. It refuses while values are left to migrate, when this build does not read the new major or does not state that it does, when the level would not rise, and when it would break what one package needs of another. An owner whose build has no reader can raise a level by hand with no migration. The old values then show as `Shown::Older`.
 
-**A level can rise by itself.** Each designated node says which majors it reads, with `Node::state_reads`. `Node::ready` gives the least major that all of them read, for each package where that is above the level. `Mesh::raise_when_ready` migrates and publishes then. A designated node that has said nothing is not ready.
+**A voter signs only a level its own build reads.** `Node::vote` refuses any other with `LevelRefused::NeedsNewer`. A build reads a package as a whole, so this covers every type in it. `Build::opaque` hands out bytes and does not know what its caller reads. So it states the majors with `Build::reading`, and drafts and signs nothing above them. Without a statement the answer is `LevelRefused::Unstated`. A receiver cannot check what another build reads, so it refuses nothing for this.
+
+**`Node::ready` says what is in the way.** Each designated node says which majors it reads, with `Node::state_reads`. For each package `ready` gives the level, the major it can rise to, and each designated node that keeps it from the newest major any of them reads, with what that node last said. One that has said nothing is listed as such. `Mesh::raise_when_ready` migrates and publishes for a test.
 
 #### What a node does that cannot read
 
@@ -235,7 +243,7 @@ A type's version is the major of the package that defines it. A root has one lev
 
 - **A program states its `Build` when it opens a node.** `Build::storing` reads no package. `Build::opaque` hands bytes to a caller that reads them itself.
 - **A program decides the first level of each package it stores.** A principal's own root gives none, and a thing's founding gives one.
-- **Holders that are not designated do not say what they read.** They need a statement to write under the root. So `ready` counts designated nodes only until the unit that decides who holds a root (Walks) adds the rest.
+- **Holders that are not designated do not say what they read.** They need a statement to write under the root. So automatic raising counts designated nodes only for now, until the unit that decides who holds a root (Walks) adds the rest. No product code may drive it before that. With one designated node of five, upgrading that one makes `ready` answer yes, and the raise would hold the other four.
 - **A type in a grant is compared without its major.** Otherwise a grant ends when a level rises. The unit that lands second makes that so.
 - **`Node::serves` gates what is sent.** Walks calls it.
 - **A header alone hides a decision.** A node that was refused the content of a level decision does not learn the level, as with any change.
@@ -243,7 +251,9 @@ A type's version is the major of the package that defines it. A root has one lev
 - **Publishers are not pinned.** The level record names packages and no publisher.
 - **A reader maps one field to itself.** A major that renames, splits or joins fields needs a wider reader.
 - **The rule set version is not in the level record yet.** There is one rule set.
-- **A majority can decide a level that no build reads.** Every node then holds that package, and nothing takes it back. `draft_levels` refuses to draft it.
+- **A type that moves to another package is not built.** Its values stay under the package they were written in, and no migration takes them across.
+- **Two level decisions that race are not ordered.** Each can name a major the other's writer did not know of. The level is the greatest, and one node publishing 2 while another that does not know publishes 3 leaves both migrated values in a collision (measured). One line of versions for the record, which Strict commit brings, rules this out (inferred).
+- **A dishonest majority can still name a level that no build reads.** Every node then holds that package under that root for good. No data is lost, since every entry is kept and passed on. The way out is a new root.
 
 ### The test mesh
 
@@ -470,21 +480,37 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 147 | myko-node | A node names the fields it does not know | `a_node_names_the_fields_it_does_not_know` (`tests/levels.rs`) | yes |
 | 148 | myko-node | A raise that does not rise, that this build does not read or that breaks a requirement is not drafted | `a_raise_that_would_hurt_is_not_drafted` (`tests/levels.rs`) | yes |
 | 149 | myko-node | A level is not drafted while values are left to migrate | `a_level_is_not_drafted_before_its_values_are_migrated` (`tests/levels.rs`) | yes |
-| 150 | myko-node | A level rises to the least that every designated node said it reads | `a_level_rises_to_the_least_that_every_designated_node_reads` (`tests/levels.rs`) | yes |
+| 150 | myko-node | A level rises to the least that every designated node said it reads, and `ready` names each node in the way | `a_level_rises_to_the_least_that_every_designated_node_reads` (`tests/levels.rs`) | yes |
 | 151 | myko-node | A node refuses what another says for it | `a_node_says_only_what_it_reads_itself` (`tests/levels.rs`) | yes |
 | 152 | myko-node | A migration stopped at any point ends the same, by the same node or another | `a_migration_stopped_at_any_point_ends_the_same` (`tests/levels.rs`) | yes |
-| 153 | myko-node | A change made while a migration runs is migrated too, and nothing is migrated after the level | `a_change_made_during_a_migration_is_migrated_too` (`tests/levels.rs`) | yes |
+| 153 | myko-node | A change made while a migration runs is migrated too, and one beside a value at the level is left | `a_change_made_during_a_migration_is_migrated_too` (`tests/levels.rs`) | yes |
 | 154 | myko-node | A migration replaces only what a migration wrote | `a_migration_replaces_only_what_a_migration_wrote` (`tests/levels.rs`) | yes |
 | 155 | myko-node | A migrated value of an entry not held is left alone | `a_migrated_value_of_an_entry_not_held_is_left_alone` (`tests/levels.rs`) | yes |
 | 156 | myko-node | A migration that cannot finish writes nothing | `a_migration_that_cannot_finish_writes_nothing` (`tests/levels.rs`) | yes |
 | 157 | myko-node | Each value is read from the major it was written at, one reader for each step | `a_migration_reads_each_value_from_the_major_it_was_written_at` (`tests/levels.rs`) | yes |
 | 158 | myko-node | A migrated edge names its ends at the new major | `a_migrated_edge_is_the_same_edge_in_one_shape` (`tests/levels.rs`) | yes |
+| 159 | myko-node | A decision held before the owner's founding counts once the founding comes, its carrier forked or not | `a_forked_decision_gives_one_level_in_every_order` (`tests/level_order.rs`) | yes |
+| 160 | myko-node | A founding that is set aside keeps its levels, before a restart and after | `a_founding_that_is_set_aside_keeps_its_levels` (`tests/level_order.rs`) | yes |
+| 161 | myko-node | The level is the reference function of what is held, in random histories with and without forks | `every_seed_with_forks_gives_the_reference_level`, `every_seed_without_a_fork_gives_the_reference_level` (`tests/level_seeds.rs`) | yes |
+| 162 | myko-node | A migration replaces an earlier one never published, whoever ran which step and wherever it stopped | `a_migration_replaces_an_earlier_one_never_published` (`tests/levels.rs`) | yes |
+| 163 | myko-node | A migration change names its source and what it supersedes of that source, and the same run gives the same ids | `a_migration_change_names_what_it_is_made_from` (`tests/levels.rs`) | yes |
+| 164 | myko-node | Values and names of a migration never published take no part above its major | `a_migration_never_published_takes_no_part_above` (`tests/levels.rs`) | yes |
+| 165 | myko-node | A voter drafts and signs only a level its build reads or states | `a_voter_signs_only_a_level_its_build_reads` (`tests/levels.rs`) | yes |
+| 166 | myko-node | A late edit in the old shape is lifted in a fresh field or subject, and left beside a migrated value | `an_offline_edit_in_the_old_shape_is_lifted` (`tests/levels.rs`) | yes |
+| 167 | myko-node | A node that said two things reads the least of them | `a_node_that_said_two_things_reads_the_least` (`tests/levels.rs`) | yes |
+| 168 | myko-node | A migrated edge names an end of another package at that package's level | `a_migrated_edge_names_the_other_package_at_its_level` (`tests/levels.rs`) | yes |
+| 169 | myko-node | A published migration is not listed as unpublished | `a_published_migration_is_not_listed_as_unpublished` (`tests/levels.rs`) | yes |
+| 170 | myko-node | A migrated value whose source is out of date is written over, though an earlier migrated value it names is not held | `an_earlier_migration_not_held_does_not_keep_an_outdated_value` (`tests/levels.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
 A second review broke five rules that no test held. Rows 121 to 123 hold them, and row 109 now also covers a removal's height. Six breaks were made in a scratch copy, one at a time, and each made its named test fail (measured).
 
-Rows 124 to 158 hold the levels. 71 breaks were made in a scratch copy, one at a time, and each made its named test fail (measured). `tests/level_order.rs` gives five entries in all 120 orders, and 22 entries in 60 seeded orders, to nodes that read up to 1, up to 2, up to 3 and any major. Each node restarts once, and one more joins at the end. The level is checked after every delivery against the accepted decisions in the node's journal (measured).
+Rows 124 to 158 hold the levels. 71 breaks were made in a scratch copy, one at a time, and each made its named test fail (measured). `tests/level_order.rs` gives five entries in all 120 orders, and 22 entries in 60 seeded orders, to nodes that read up to 1, up to 2, up to 3 and any major. Each node restarts once, and one more joins at the end. The level is checked after every delivery against `reference::level` (measured).
+
+Rows 159 to 170 came from a review. 66 breaks were made in a scratch copy, one at a time, in the levels, the migration, the votes and the ids, and each made at least one test fail (measured).
+
+`tests/level_seeds.rs` makes a random history from each seed. Three nodes write, migrate, raise, sign receipts and, in one of the two tests, go back to an older disk and write another branch. Three receivers take every entry in orders of their own, and one restarts after every delivery. With 1000 seeds without forks and 1000 with, each receiver matched `reference::level` after all 54027 deliveries (measured). Without forks no two receivers differed. With forks, 623 of the 3000 pairs of receivers held an entry on different shelves in the end, and 28 of those were at different levels (measured). Each of the two still matched the reference for its own shelves, so the difference comes from which entries stand and not from the levels. The Statements unit settles which entries stand.
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
