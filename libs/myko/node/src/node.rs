@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use myko_entry::{
     ActsBy, Authority, ChainHead, ChainId, Change, Content, Delivery, Durable, Edit, Entry,
     EntryId, FoundPrincipal, FoundThing, Group, Link, ListVersion, NodeId, NodeList, Opens, Place,
-    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Sequence, Signer,
+    Placed, PrincipalId, PublicKey, Receipt, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
     Starts, Subject, ThingId, TypeName, Unsigned, Unverified,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
@@ -11,6 +11,7 @@ use myko_journal::{Journal, JournalError, Record, Shelf};
 use crate::{
     checks::Owner,
     env::Env,
+    state::{Shown, State},
     verdict::{Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
@@ -54,6 +55,10 @@ pub enum WriteError {
     ChainFull,
     #[error("the node built an entry it cannot use: {0}")]
     Unbuildable(&'static str),
+    /// The node found at start that it was rolled back. It writes nothing
+    /// under the old key. A guard on the writer, never a receiver's verdict.
+    #[error("the node was rolled back and writes nothing under this key")]
+    RolledBack,
 }
 
 enum Target {
@@ -69,6 +74,12 @@ pub struct Node<J, S> {
     /// The founding entry of every root this node has accepted.
     pub(crate) roots: BTreeMap<Root, EntryId>,
     pub(crate) frozen: BTreeSet<PublicKey>,
+    /// The highest number of each chain that was ever off the quarantined
+    /// shelf since open. A backward walk starts here and not at the
+    /// journal's top, which any key can push to any number.
+    pub(crate) reached: BTreeMap<ChainId, Sequence>,
+    /// State by field, rebuilt from the journal at open.
+    state: State,
 }
 
 impl<J: Journal, S: Signer> Node<J, S> {
@@ -94,7 +105,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
             starts,
             roots,
             frozen: BTreeSet::new(),
+            reached: BTreeMap::new(),
+            state: State::default(),
         };
+        for chain in node.journal.chains()? {
+            // NOTE(ts): an entry leaves quarantine only after the one before
+            // it, so nothing past the first empty number is in the state.
+            // The journal's top is no bound: a quarantined entry can claim
+            // any number. Checkpoints (unit 8) let a chain start later than
+            // 1, and then this walk starts at the cut the chain links to.
+            let mut at = Some(Sequence::FIRST);
+            while let Some(number) = at {
+                let records = node.journal.at(&chain, number)?;
+                if records.is_empty() {
+                    break;
+                }
+                for record in records {
+                    node.reindex(&record)?;
+                }
+                at = number.next();
+            }
+        }
         for (chain, _) in node.journal.forks()? {
             if let Some((key, _)) = node.opening(&chain)? {
                 node.frozen.insert(key);
@@ -188,12 +219,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes one change under `root`, acting for the root's owner as one of
     /// its designated nodes. The entry is durable before this returns.
     ///
+    /// The node states the height of each field, or of the removal, from the
+    /// entries the draft names there. A height in the draft is replaced. The
+    /// votes of a strict draft cover the edit with its heights.
+    ///
     /// # Errors
     ///
     /// Returns an error if this node would not accept the entry from another,
     /// or could not make it durable. Nothing is written then.
     pub fn write(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
         let owner = self.owner_or_refuse(&root)?;
+        let edit = draft.edit.map_seen(|field, seen| {
+            let height = self
+                .state
+                .height_above(root, &draft.ty, &draft.subject, field, seen);
+            seen.clone().at(height)
+        });
         let content = Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for: owner.id,
@@ -201,12 +242,43 @@ impl<J: Journal, S: Signer> Node<J, S> {
             group: self.group(),
             ty: draft.ty,
             subject: draft.subject,
-            edit: draft.edit,
+            edit,
             authority: draft.authority,
             fresh_proof: None,
             time: self.env.clock.now(),
         }));
         self.append(&Target::Under(root), &content)
+    }
+
+    /// As [`Node::write`], with each field, or the removal, naming every
+    /// entry this node shows as current for it. So the change replaces what
+    /// its writer saw, and settles a collision it saw.
+    ///
+    /// # Errors
+    ///
+    /// As [`Node::write`].
+    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+        let Draft {
+            ty, subject, edit, ..
+        } = &draft;
+        draft.edit = edit.clone().map_seen(|field, _| match field {
+            Some(field) => Seen::new(
+                self.state
+                    .current(root, ty, subject, field)
+                    .into_iter()
+                    .flatten()
+                    .map(|alternate| alternate.entry)
+                    .collect(),
+            ),
+            None => self.state.seen_by_removal(root, ty, subject),
+        });
+        self.write(root, draft)
+    }
+
+    /// What this node shows for one field of one subject under `root`.
+    #[must_use]
+    pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
+        self.state.shown(root, ty, subject, field)
     }
 
     /// Signs a receipt for every chain head this node holds under `root`.
@@ -414,7 +486,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let header = durable.header().clone();
         let number = durable.number();
         let record = Record::new(durable, onto);
-        self.journal.commit(vec![record])?;
+        self.journal.commit(vec![record.clone()])?;
+        self.reindex(&record)?;
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }
@@ -453,6 +526,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
+    /// Brings the indexes in memory in line with what `record` now is.
+    fn reindex(&mut self, record: &Record) -> Result<(), JournalError> {
+        if record.shelf != Shelf::Quarantined {
+            let number = record.number();
+            self.reached
+                .entry(record.header().chain())
+                .and_modify(|reached| *reached = number.max(*reached))
+                .or_insert(number);
+        }
+        if let Some((_, root)) = self.opening(&record.header().chain())? {
+            self.state.index(root, record);
+        }
+        Ok(())
+    }
+
     fn rejudge(&mut self, record: &Record) -> Result<bool, JournalError> {
         // NOTE(ts): an entry that was kept is never dropped by a later
         // judgment. It stays where it was for the owner to see.
@@ -465,7 +553,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut moved = record.clone();
         moved.shelf = onto;
         let header = moved.header().clone();
-        self.journal.commit(vec![moved])?;
+        self.journal.commit(vec![moved.clone()])?;
+        self.reindex(&moved)?;
         if let (Shelf::Accepted, Some(root)) = (onto, header.founds()) {
             self.roots.insert(root, header.id());
         }

@@ -13,7 +13,7 @@ use crate::{
     bytes::{Malformed, Writer},
     content::{
         ActsBy, Authority, Change, Content, Edit, FieldEdit, FieldEdits, FoundPrincipal, Group,
-        Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
+        Height, Millis, Opened, Receipt, Salt, Sealed, Seen, WallTime,
     },
     hash::Digest,
     header::{ChainHead, Link, Opens, Place, RootKind, RuleSet, Sequence, SignedHeader, Starts},
@@ -533,7 +533,8 @@ fn an_edit_names_at_least_one_field() -> Outcome {
             .text("field-one")
             .tag(1)
             .bytes(b"value")
-            .u64(0);
+            .u64(0)
+            .u64(1);
     });
     let opened = open_edited(&content, |bytes| {
         replace(
@@ -547,6 +548,121 @@ fn an_edit_names_at_least_one_field() -> Outcome {
     assert_eq!(
         opened,
         Err(Malformed::Invalid("an edit names at least one field"))
+    );
+    Ok(())
+}
+
+fn height(height: u64) -> Result<Height, Box<dyn Error>> {
+    Ok(Height::new(height).ok_or("heights start at 1")?)
+}
+
+/// The bytes of names and the height stated beside them.
+fn names_then_height(writer: &mut Writer, named: &[EntryId], height: u64) {
+    writer
+        .list(named, |writer, entry| {
+            writer.text(&entry.to_string());
+        })
+        .u64(height);
+}
+
+/// The layout of the two forms of an edit, with the height as a big-endian
+/// 64-bit number after the names.
+#[test]
+fn a_change_and_a_removal_state_a_height_beside_the_names() -> Outcome {
+    let named = [EntryId(digest("one")), EntryId(digest("two"))];
+    let seen = |at| -> Result<Seen, Box<dyn Error>> { Ok(Seen::new(named.into()).at(height(at)?)) };
+    let mut ordered = named;
+    ordered.sort();
+    for stated in [1, 0x0102_0304_0506_0708, u64::MAX] {
+        let set = change(
+            fields(vec![field("field-one", seen(stated)?)])?,
+            Authority::Relaxed,
+        );
+        let set_bytes = raw(|writer| {
+            writer
+                .tag(1)
+                .u64(1)
+                .text("field-one")
+                .tag(1)
+                .bytes(b"value");
+            names_then_height(writer, &ordered, stated);
+        });
+        let removal = change(Edit::Remove(seen(stated)?), Authority::Relaxed);
+        let removal_bytes = raw(|writer| {
+            writer.tag(2);
+            names_then_height(writer, &ordered, stated);
+        });
+        for (content, layout) in [(set, set_bytes), (removal, removal_bytes)] {
+            let sealed = Sealed::seal(&content, Salt([0; 32]));
+            assert_eq!(sealed.open()?, Opened::Content(content));
+            assert!(
+                sealed
+                    .bytes
+                    .windows(layout.len())
+                    .any(|window| window == layout)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Vectors: the content hash of one change and of one removal, each under a
+/// salt of zeros, stating height 7 above one named entry.
+#[test]
+fn a_change_and_a_removal_reproduce_their_vectors() -> Outcome {
+    let seen = Seen::new(vec![EntryId(digest("one"))]).at(height(7)?);
+    for (edit, vector) in [
+        (
+            fields(vec![field("field-one", seen.clone())])?,
+            "blake3:bea067683d9fab15d4253ed719160d7ab309479c1d2e127046fa94a87a6ac3af",
+        ),
+        (
+            Edit::Remove(seen),
+            "blake3:db280171bc2bc5a20238683c9b43bafc373d8ce9b5e9b35df0f97d6ce828c5d1",
+        ),
+    ] {
+        let content = change(edit, Authority::Relaxed);
+        assert_eq!(
+            Sealed::seal(&content, Salt([0; 32])).hash().0.to_string(),
+            vector
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_height_of_0_or_a_missing_height_is_refused() -> Outcome {
+    let seen = Seen::new(vec![EntryId(digest("one"))]).at(height(7)?);
+    let named = [EntryId(digest("one"))];
+    let stated = raw(|writer| names_then_height(writer, &named, 7));
+    let zero = raw(|writer| names_then_height(writer, &named, 0));
+    let missing = stated
+        .get(..stated.len().saturating_sub(8))
+        .ok_or("a height is 8 bytes")?;
+    for edit in [
+        fields(vec![field("field-one", seen.clone())])?,
+        Edit::Remove(seen),
+    ] {
+        let content = change(edit, Authority::Relaxed);
+        assert_eq!(
+            open_edited(&content, |bytes| replace(bytes, &stated, &zero))?,
+            Err(Malformed::Invalid("heights start at 1"))
+        );
+        assert!(open_edited(&content, |bytes| replace(bytes, &stated, missing))?.is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_height_is_one_more_than_the_greatest_below_it_and_never_overflows() -> Outcome {
+    assert_eq!(Height::above([]), Height::FIRST);
+    assert_eq!(
+        Height::above([height(3)?, height(7)?, height(2)?]),
+        height(8)?
+    );
+    assert_eq!(
+        Height::above([height(u64::MAX)?, height(1)?]),
+        height(u64::MAX)?
     );
     Ok(())
 }
@@ -709,6 +825,18 @@ fn a_ballot_covers_every_field() -> Outcome {
     let one = edit("field-one")?.ballot(owner, root, &ty, &subject, base.record, base.list);
     let two = edit("field-two")?.ballot(owner, root, &ty, &subject, base.record, base.list);
     assert_ne!(one.change, two.change, "the ballot does not cover the edit");
+    let higher = fields(vec![field("field-one", Seen::default().at(height(2)?))])?.ballot(
+        owner,
+        root,
+        &ty,
+        &subject,
+        base.record,
+        base.list,
+    );
+    assert_ne!(
+        one.change, higher.change,
+        "the ballot does not cover the height"
+    );
 
     let list = voters(&[1])?;
     let vote = base.vote(node(1), &key(1));

@@ -211,7 +211,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The newest entry this node may show of a chain with no fork.
     pub(crate) fn copy_head(&self, chain: &ChainId) -> Result<Option<ChainHead>, JournalError> {
-        let mut at = self.journal.top(chain)?;
+        let mut at = self.reached.get(chain).copied();
         while let Some(number) = at {
             let shown = self
                 .journal
@@ -232,7 +232,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         signer_chain: &ChainId,
         chain: &ChainId,
     ) -> Result<Option<ChainHead>, JournalError> {
-        let mut at = self.journal.top(signer_chain)?;
+        let mut at = self.reached.get(signer_chain).copied();
         while let Some(number) = at {
             for record in self.journal.at(signer_chain, number)? {
                 let (Shelf::Accepted, Delivery::Full(entry)) = (record.shelf, record.delivery())

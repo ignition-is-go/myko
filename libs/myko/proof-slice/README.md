@@ -2,7 +2,7 @@
 
 The proof slice is the smallest end-to-end version of the federated model. Its thirty-one failure cases gate the entry format. Nothing else is built on the format until they pass.
 
-This is the first unit of it. It holds the shape of the code and the cases as tests. Four cases pass. Twenty-seven are ignored, and each names the unit of work it waits for.
+This is the first unit of it. It holds the shape of the code and the cases as tests. Six cases pass. Twenty-five are ignored, and each names the unit of work it waits for.
 
 | Crate | Holds |
 | --- | --- |
@@ -78,7 +78,18 @@ A `Delivery` is `Full(Entry)` or `Withheld(SignedHeader)`. A holder that is refu
 
 A node stores and passes on content of a kind it does not read.
 
-An edit is a set of fields or a removal. Each field names the entries its writer had seen for it. Fields are named, so a node that does not know a field keeps it.
+An edit is a set of fields or a removal. Each field names the entries its writer had seen for it, and states a height. A removal names entries once and states one height. Fields are named, so a node that does not know a field keeps it.
+
+The bytes of an edit, inside the content of a change. Every number is big-endian, every length and count is 64 bits wide, and a tag is one byte.
+
+| Form | Bytes, in order |
+| --- | --- |
+| A set of fields | tag 1, the count of fields, then each field in name order |
+| One field | name (length and text), tag 1 and the value (length and bytes) or tag 0 for a delete, then what was seen |
+| A removal | tag 2, then what was seen |
+| What was seen | the count of names, each entry id (length and text) in id order, then the height as an unsigned 64-bit number |
+
+A reader refuses a height of 0, since heights start at 1. It refuses names or fields that are out of order or named twice. `entry/src/rules.rs` holds a vector for each form, which this crate computed and no other implementation has reproduced yet.
 
 ### Chain link, head and receipt
 
@@ -146,6 +157,35 @@ A node's own write passes the same checks as a received entry. Nothing is writte
 
 This build judges a narrow world. A writer is a designated node of the root's owner, on the list the founding names, and acts for that owner. Everything wider answers with the `Missing` unit it waits for.
 
+### State by field
+
+A node keeps the state of every subject it holds accepted changes of, in an index it rebuilds from the journal at open (read from code). A change names, for each field it sets or deletes, the entries its writer had seen there. A removal names entries for the whole subject. The rule:
+
+1. A change that names an entry for a field replaces that entry in that field. A removal that names an entry replaces it in every field.
+2. A name counts only within its root, type and subject.
+3. What no accepted change replaces is current. When all that is current agrees, the field shows that value, or absent. Otherwise it shows a `Collision`. Equal values agree, and so do two absences.
+4. A collision is one ordered list of alternates. An alternate is a value or an absence, with its entry id and its height. An absence is a delete of the field or a removal of the subject.
+5. The list is ordered by height, then by entry id compared as bytes, the greatest pair first. The first member is the one displayed. So a delete at height 3 against a stale value at height 1 displays as absent.
+6. A name of an entry the node does not hold is kept, so the entry is replaced when it arrives. An entry that leaves the accepted shelf leaves the state.
+
+**The writer states the height.** It is one more than the greatest height among the entries the change names for that field, and 1 when it names none. A removal's height is one more than the greatest among all it names. Deletes and removals count. A name of an entry that did not touch the field, or that the writer does not hold in full, adds nothing. Above the maximum of an unsigned 64-bit number the height stays at the maximum. `Node::write` computes the height and replaces any height in its draft. Readers use the stated number and never compute it, so a node that holds a named entry as a header alone displays what a full node displays.
+
+**A wrong height is accepted.** Only some nodes hold the named entries and could check it, so a refusal would make nodes disagree. Height decides only which member of a collision is displayed. It never decides whether a collision exists. The consequence is that a writer can push its own value to the front of a collision by stating a great height. It could already do that with a private line of writes. The other members stay in the list for a person to settle.
+
+So state is a function of the set of accepted entries. `the_same_entries_give_the_same_state_in_every_order` in `tests/merge.rs` delivers one set of eleven entries from three writers to fresh nodes in 200 seeded orders, and five of them in all 120 orders, and every node shows the same (measured). In 100 of the 200 orders the node gets three replaced entries as headers alone, and it shows what a full node shows, heights and order included (measured). A read looks at one field's writes and the subject's removals, never at a chain. The `Journal` trait is unchanged.
+
+`Node::write` names what its draft names. `Node::write_seen` names every entry the node shows as current for each field, so it replaces what its writer saw and settles a collision it saw.
+
+The votes of a strict change cover its edit with the heights. So votes are gathered on the edit as `Node::write` will state it.
+
+#### What Merge does not decide
+
+- **Whether a subject is complete.** A header hides its subject by design. So a node that holds a header alone cannot tell which subject lacks a change, and marks none. State is exact for a subject only when every change to that subject is held in full. A node that lacks one can show a replaced value as current, with no mark. Serving every change of a subject in full is the job of Walks (unit 3).
+
+#### What a claimed number costs
+
+A quarantined entry can claim any number in its chain, and any key can send one. An entry leaves quarantine only after the one before it. So the rebuild at open stops at the first number the journal does not hold. The backward walks of `copy_head` and `last_named` start at the highest number that left quarantine, and not at the journal's top. `tests/cost.rs` counts journal reads and finds the same count for a claimed number of 2^62 as for a small one (measured). Once checkpoints (unit 8) let a chain start later than 1, the rebuild starts at the cut the chain links to.
+
 ### The test mesh
 
 `Mesh` holds nodes in one process. Each has its own `MemoryJournal`. Nothing moves between nodes unless a case delivers it, so a case decides what each node sees and in what order. The clock is moved by the case. Random bytes repeat on every run.
@@ -185,6 +225,9 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **Reading a head scans the signers' chains backward** for their latest receipt. A journal index replaces the scan later.
 - **`last_named`, `copy_head` and `reaches` walk a chain one step at a time.** The unit that touches each replaces the walk.
 - **The node list comes only from the founding entry.** Node list change (unit 6) adds later versions.
+- **A relaxed change that names a strict entry replaces it in what is shown.** Strict commit (unit 5) settles that.
+- **Whether an entry forked at an earlier number stands can depend on arrival order** until receipts cover a branch. Key replacement (unit 4) settles that.
+- **A read of a field scans every write the field ever had.** A later performance unit bounds it.
 - **`chains`, `forks` and `set_aside` return whole lists with no limit.** The unit that needs paging adds it.
 
 ## Carried from the prior art, and left
@@ -199,6 +242,7 @@ Read from the code of `archive/federation-prior-art`.
 | A journal whose append is durable before it returns | `Journal::commit`. |
 | A group on each entry, and whom an entry was made for | `Change::group` and `Change::made_for`. |
 | Tests where each node has its own store | `Mesh`. |
+| A stored height | `Seen::height`, stated for each field and not for the whole row. |
 
 | Left | Why |
 | --- | --- |
@@ -207,7 +251,6 @@ Read from the code of `archive/federation-prior-art`.
 | An entry with no signature and no link | The envelope is new. The prior entry could not show a fork. |
 | `replay()` of the whole log | A node never loads its whole history. |
 | Whole-row ranking by height and id | State is by field, from the entries each change had seen. |
-| The stored height | It follows from what a change had seen. |
 | The ballot and promise code of the control quorum | Only its verification rule is carried. Voting between nodes is a later unit. |
 | Tests on real sockets with a polling helper | A case must choose each delivery and its order. |
 
@@ -307,6 +350,38 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 88 | myko-entry | Stored bytes read back only under their entry id | `stored_bytes_are_read_back_only_as_the_entry_with_their_id` (entry `tests/format.rs`) | yes |
 | 89 | myko-entry | Stored content matches the header hash | `stored_bytes_are_read_back_only_as_the_entry_with_their_id` (entry `tests/format.rs`) | yes |
 | 90 | myko-entry | Stored bytes round trip, full and withheld | `a_journal_reads_back_what_it_stored` (entry `tests/format.rs`) | no, a round trip |
+| 91 | myko-node | A change that names an entry for a field replaces it there | `a_change_that_names_an_entry_replaces_it` (`tests/merge.rs`) | yes |
+| 92 | myko-node | Changes that do not name each other collide | `changes_that_do_not_name_each_other_collide` (`tests/merge.rs`) | yes |
+| 93 | myko-node | Equal concurrent values show as one value | `equal_concurrent_values_show_as_one_value` (`tests/merge.rs`) | yes |
+| 94 | myko-node | A name replaces only in its own field | `a_name_replaces_only_in_its_own_field` (`tests/merge.rs`) | yes |
+| 95 | myko-node | A name replaces only within its subject | `a_name_replaces_only_within_its_subject` (`tests/merge.rs`) | yes |
+| 96 | myko-node | A removal replaces what it names in every field | `a_removal_replaces_what_it_names_in_every_field` (`tests/merge.rs`) | yes |
+| 97 | myko-node | A delete or removal concurrent with a value shows both | `a_delete_racing_a_value_shows_both` (`tests/merge.rs`) | yes |
+| 98 | myko-node | A name of an entry not yet held replaces it when it arrives | `a_name_of_an_entry_not_yet_held_replaces_it_when_it_arrives` (`tests/merge.rs`) | yes |
+| 99 | myko-node | A write that names what it saw names every current entry | `a_write_that_names_what_it_saw_settles_a_collision` (`tests/merge.rs`) | yes |
+| 100 | myko-node | State is rebuilt from the journal at open | `state_is_rebuilt_from_the_journal_at_open` (`tests/merge.rs`) | yes |
+| 101 | myko-node | An entry that leaves the accepted shelf leaves the state | `an_entry_that_leaves_the_accepted_shelf_leaves_the_state` (`tests/merge.rs`) | yes |
+| 102 | myko-node | A collision is ordered by height, then by entry id, the greatest first | `a_collision_puts_the_greatest_height_first_then_the_greater_entry_id` (`tests/merge.rs`) | yes |
+| 103 | myko-node | A name replaces only within its type | `a_name_replaces_only_within_its_type` (`tests/merge.rs`) | yes |
+| 104 | myko-node | A name replaces only within its root | `a_name_replaces_only_within_its_root` (`tests/merge.rs`) | yes |
+| 105 | myko-node | A field's name of a removal replaces it in that field only | `a_fields_name_of_a_removal_replaces_it_in_that_field_only` (`tests/merge.rs`) | yes |
+| 106 | myko-node | A quarantined or held entry is not in the state | `an_entry_off_the_accepted_shelf_is_not_in_the_state` (`tests/merge.rs`) | yes |
+| 107 | myko-node | Two concurrent absences agree | `two_concurrent_absences_agree` (`tests/merge.rs`) | yes |
+| 108 | myko-node | An absence takes its place in the order | `an_absence_takes_its_place_in_the_order_like_a_value` (`tests/merge.rs`) | yes |
+| 109 | myko-node | A reader uses the stated height | `a_node_that_lacks_a_named_entry_displays_the_same_value` (`tests/merge.rs`) | yes |
+| 110 | myko-node | A wrong height is accepted | `a_wrong_height_is_accepted_and_decides_only_what_is_displayed` (`tests/merge.rs`) | yes |
+| 111 | myko-node | A writer states one more than the greatest height it names in the field, deletes and removals included | `a_writer_states_one_more_than_the_greatest_height_it_names` (`tests/merge.rs`) | yes |
+| 112 | myko-node | A writer above the maximum states the maximum | `a_writer_above_the_greatest_height_there_is_states_it_again` (`tests/merge.rs`) | yes |
+| 113 | myko-entry | A height is 64 bits beside the names | `a_change_and_a_removal_state_a_height_beside_the_names` (entry `src/rules.rs`) | yes |
+| 114 | myko-entry | A change and a removal keep their published bytes | `a_change_and_a_removal_reproduce_their_vectors` (entry `src/rules.rs`) | yes |
+| 115 | myko-entry | Heights start at 1 | `a_height_of_0_or_a_missing_height_is_refused` (entry `src/rules.rs`) | yes |
+| 116 | myko-entry | A height is one more than the greatest below it | `a_height_is_one_more_than_the_greatest_below_it_and_never_overflows` (entry `src/rules.rs`) | yes |
+| 117 | myko-entry | A ballot covers the height | `a_ballot_covers_every_field` (entry `src/rules.rs`) | yes |
+| 118 | myko-node | Open reads what the journal holds, whatever a number claims | `open_reads_what_the_journal_holds_and_not_what_a_number_claims` (`tests/cost.rs`) | yes |
+| 119 | myko-node | A head is read without a walk from a claimed number | `a_head_is_read_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
+| 120 | myko-node | A signer's latest receipt is found without a walk from a claimed number | `a_signers_latest_receipt_is_found_without_a_walk_from_a_claimed_number` (`tests/cost.rs`) | yes |
+
+Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
 Row 28 does not fail alone (measured). `verify_strict` also refuses a key of small order, so the weak-key check is a second guard. Row 29 removes both, and the test fails (measured).
 
@@ -314,41 +389,77 @@ An entry id covers the header bytes only through the signature, which covers the
 
 ## The cases
 
-| Case | Status | Needs next |
-| --- | --- | --- |
-| Filtered replay | ignored | Statements for the grant, then walks for the serving gate. Telling withheld from lost already passes in `tests/mechanics.rs`. |
-| Widening | ignored | Statements, then walks. |
-| Removal and replay order | ignored | Statements for a grant and its removal. |
-| Reverse replay | ignored | Merge. |
-| Concurrent offline edits | ignored | Merge. Writes must name what they had seen. |
-| Unwilling borrower | ignored | Statements for the two halves of lending. |
-| Competing workers | ignored | Work. |
-| Crash after effect | ignored | Work. |
-| Stale completion | ignored | Work, then leases for expiry. |
-| Mixed versions | ignored | Levels. Passing on an unknown field already passes inside the case. |
-| Keyless client | ignored | Keyless clients. `KeylessId` exists. |
-| Partial copy with local children | ignored | Statements, walks, then merge. |
-| Late old-shape write | ignored | Levels, then merge. |
-| Hostile edge | ignored | Sessions, then statements for the standing grant. |
-| Three-voter handover | ignored | Strict commit, then node list change. |
-| Two separate groups | ignored | Strict commit. The receiver's majority check already passes in Minority strict write. |
-| Crash mid-migration | ignored | Levels. |
-| Header privacy | passing | |
-| New holder | ignored | Leases. |
-| Forked chain | ignored | Key replacement for the removal, then merge. Reporting the fork, freezing the key and keeping both branches already pass inside the case. |
-| Restore then write | ignored | Key replacement. Learning that a peer is ahead already passes inside the case. |
-| Cloned machine | ignored | Key replacement. Freezing the key and keeping both copies' work already pass inside the case. |
-| Second founding | passing | |
-| Recovery inside the undo window | ignored | Recovery. |
-| Designated-node change | ignored | Node list change. Refusing a change that one list alone signed already passes inside the case. |
-| Relay hiding newest entries | passing | |
-| Edge session beyond its rights | ignored | Sessions. |
-| Late write | ignored | Statements, with expiry judged by receipts. |
-| Minority strict write | passing | |
-| Dead writer | ignored | Transient entries, then work. |
-| Offline writer across a checkpoint | ignored | Merge, then checkpoints. |
+The last column is what each body asserts of its roadmap text.
 
-Passing 4, ignored 27, failing 0 (measured). Run with `--ignored`, each of the 27 fails with the `Missing` unit its reason names first (measured).
+| Case | Status | Needs next | Asserts |
+| --- | --- | --- | --- |
+| Filtered replay | ignored | Statements for the grant, then walks with a cursor. | Validates and resumes after an interruption from a cursor without B's content. Tells withheld from lost. |
+| Widening | ignored | Statements, then walks. | After the narrow walk B2 is a header and the head is A3. After widening B2 arrives in full. |
+| Removal and replay order | ignored | Statements for a grant and its removal. | Both replicas show the write made under the grant and hide the write after the removal, in either order. |
+| Reverse replay | passing |  | The exact reverse order gives the same state. The body is its value and the titles collide. |
+| Concurrent offline edits | passing |  | A collision of the two latest values, the same on both nodes. |
+| Unwilling borrower | ignored | Statements for the two halves of lending. | Refused for no acceptance. The same entry stands once the borrower accepts. |
+| Competing workers | ignored | Work. | In both orders exactly one completion is accepted, the other is refused for a stale record version, and every node shows the winner. |
+| Crash after effect | ignored | Work. | The job reads open before the effect. A retry on another worker either reaches the destination no second time, or the result reads unknown. |
+| Stale completion | ignored | Work, for claim generations and a claim's expiry. | Refused for a stale generation, and again after the stale holder learns of the newer claim and proposes at the next record version. The current claim's result stands. |
+| Mixed versions | ignored | Levels, with a node built for an older level. | A node that lacks the field passes it on. It holds at a higher level. Both types share one level after every delivery in all 24 orders. Only the node that cannot read a required statement stops serving. |
+| Keyless client | ignored | Keyless clients. | The client's entry matches the node's own write of the same change in chain and content, and reads the same value. |
+| Partial copy with local children | ignored | Statements, then walks. | The copy never holds the child's content. Its edit stands, the child is intact, and it swept nothing. |
+| Late old-shape write | ignored | Levels. | The migrated and the old-shape values collide on the migrator and on the writer. |
+| Hostile edge | ignored | Sessions with fresh proofs, then statements for the standing grant. | The five changes without a proof are refused for no fresh proof, and so is a grant change that carries a silent sign-in's proof or a proof from the edge's own page. Each of the five is accepted with a proof made on a designated node's page for that change. A proof for a grant does not carry to an owner change. A strict role write under a standing grant stands inside the grant and is refused beyond it. |
+| Three-voter handover | ignored | Strict commit, then node list change. | A's action at the version it committed is refused as stale and accepted by a node that holds neither version. A shows the new term after healing. After the replacement A votes under the new list and not the old. |
+| Two separate groups | ignored | Strict commit. | In both orders one of two racing groups wins, the shared voter declines the second, and every node shows the winner. |
+| Crash mid-migration | ignored | Levels. | The resumed migration has the same id. The reader shows the old value at level 1 and the migrated value at level 2. |
+| Header privacy | passing |  | No subject, type, type hash, reader or writer in the header. No guess confirmed with a derived salt. The salt is in no header and differs between two seals. |
+| New holder | ignored | Leases. | Unknown before the last state, then that state. |
+| Forked chain | ignored | Key replacement for the removal. | Both report the fork. After the removal the writer has a new key and its old id, and all three nodes show the same. |
+| Restore then write | ignored | Key replacement: the start check, the second record of chain heads and the handover. | The peer is ahead and the old key is refused. The new key's first entry carries the handover. The second record catches a journal restore. Alone, the node forks and both branches are held. A crash causes no fork. |
+| Cloned machine | ignored | Key replacement. | The key is frozen and both copies held. The handover does not rebind it until the owner's removal. Two handovers from one key freeze it. |
+| Second founding | passing |  | Distinct ids, and the original list stands on a receiver in all 720 orders. |
+| Recovery inside the undo window | ignored | Recovery. | A void inside the window restores the list and holds what relied on the theft. A void after a receipt from the earlier list's signer plus the window is refused. A receipt from the new list starts no window. A second run with the old voter gone. |
+| Designated-node change | ignored | Node list change. | Old-only and new-only entries are refused with their reason. A new voter refuses to sign when old signers leave out their votes. The list version rises, a missed version is walked, the old strict entry verifies, and a signer votes nothing under the old list. |
+| Relay hiding newest entries | passing |  | Behind, not current, once the receipt arrives. |
+| Edge session beyond its rights | ignored | Sessions, then statements for the person's grants. | Another project and another type are refused as outside the session's rights, though the person holds grants for both. The edge's own key is refused as not the session key. Inside the list is accepted. |
+| Late write | ignored | Statements, with expiry judged by receipts. | The early entry stands and the late one is held, on a receiver and a new holder long afterward. |
+| Minority strict write | passing |  | Refused for a minority, and accepted with a majority. |
+| Dead writer | ignored | Transient entries, then work. | The status lapses at its deadline on every reader, a relayed copy included. After restarts the generation is known, the next claim is one higher, and the dead holder is refused for a stale generation. |
+| Offline writer across a checkpoint | ignored | Checkpoints. | Replaced and collided fields as the rule says, and a stray fork refused as before the checkpoint and kept as evidence. |
+
+Passing 6, ignored 25, failing 0 (measured). Run with `--ignored`, each of the 25 fails with the `Missing` unit its reason names first, and at no assertion before it (measured).
+
+A refusal in a case names its reason, never any refusal. Where an actor could be refused for something else, the case shows the same attempt accepted with its one fault put right.
+
+## Known weaknesses of the case bodies, to settle when each unit is built
+
+The bodies were written before the rules they test, so a review can name wrong builds that still pass and setups a correct build may not get through. Each is listed below with the unit that owns it. The rule for unit owners is this.
+
+1. A unit is done when its cases pass unmodified.
+2. A body may be changed only where the roadmap row or a rule requires it, in its own commit that quotes the row.
+3. Each entry below that belongs to the unit is closed by the unit, by strengthening the body, before its cases are counted.
+
+Wrong builds that would still pass (inferred):
+
+- Removal and replay order (Statements). A build that applies a removal only to entries held when it arrives passes, because at `tests/cases/replay.rs:136` the replica receives `late` before `write`, the first entry of the guest's chain, and drops it as an unknown chain. Deliver in the order grant, removal, write, late. A build where only the named entry stands also passes; add an entry before `write` (`replay.rs:110`).
+- Recovery inside the undo window, both runs (Node list change and recovery). A build that starts the window from the signer's latest covering receipt passes, since `last_named` in `node/src/checks.rs:230` returns the latest. Add a second kept receipt after the window closes (`voting.rs:370` and `voting.rs:470`). A build that judges a void by the receiver's clock on arrival also passes; add a node that receives everything long afterward.
+- Designated-node change (Node list change). A `sign_incoming` that only checks the casts are present passes, because no voter that lacks the entries is asked (`src/unbuilt.rs:239`, `voting.rs:536`). Ask `absent` and expect `None`.
+- Restore then write (Key replacement). A build where the guard lifts once the node caught up passes. Add a `try_write` after `chain.rs:305` and expect `RolledBack`.
+- Hostile edge (Sessions). A build with no freshness check passes, because the silent proof names no change, so the check at `authority.rs:123` is the same as the one at `authority.rs:133`. Use a silent proof that names the change. A page on the list without the proof page role also passes, since all three deciders hold every role; give one decider no proof page role and make the proof there.
+- Partial copy with local children (Walks). A build with no partial rule that sweeps wherever a removal arrives passes, because the partial copy never receives a removal, so `replay.rs:390` is vacuous. Grant it `other` and deliver `removed` (`replay.rs:370`).
+- Forked chain and cloned machine (Key replacement). A build that accepts exactly the entries at the forked number passes, since both removals name those (`chain.rs:231`, `chain.rs:436`). Name `past_left` in one case.
+- Late write (Statements). A build that takes any trusted receipt that covers the entry, ignoring its date, passes. Add the signer's receipt after the expiry that covers `late` (`authority.rs:286`).
+- Header privacy (passing, owned by the unit that gives a write its group from the command). The check is in its interim form: two rewrites from one restored disk share rules, start count and place, and their salts must differ. A salt made from the content alone still passes (measured), because the two contents differ by their random group. Once a case can fix the group, compare the two content hashes instead (`chain.rs:128` to `chain.rs:166`).
+
+Setups a correct build may not get through (inferred):
+
+- Filtered replay, Widening, Partial copy and Removal and replay order (Statements). Their grants and removals stand on a statement placed on its signer's chain under the thing (`README.md` above, roadmap lines 435 and 451). Whether the Statements unit places them there is not determined. If it does not, move the delivery of each statement to match, in the commit the rule above asks for.
+- Recovery inside the undo window (Node list change and recovery). `kept` never received `void` before `later_theft` (`voting.rs:469`), and `replaced` signs a receipt after accepting its own replacement (`voting.rs:451`). Deliver `void` to `kept` first, and sign the replaced receipt before the replacement is accepted.
+- Cloned machine (Key replacement). The pair has two voters, the removal needs both, and one is frozen (roadmap line 941). Use three voters (`chain.rs:436`).
+- Three-voter handover (Strict commit). `c` is never handed `term`, and the comment at `voting.rs:108` says the fresh node holds neither version while it holds version 1 (`voting.rs:102` to `voting.rs:112`). Hand `term` to `c` and correct the comment.
+
+Untested before and after (inferred):
+
+- Competing workers, Stale completion and Dead writer (Work). A voter that accepted a result promises no later generation (roadmap line 641). No case asserts it. Add a claim at a later generation after a result stands and expect it refused.
+- New holder (Leases). A lease carries a generation (roadmap lines 855 and 864), and the case asserts none. Assert the successor's generation is one above the dying holder's.
 
 ## The work that remains
 

@@ -1,7 +1,8 @@
 //! What a node answers when it is handed an entry.
 
 use myko_entry::{
-    ChainHead, ChainId, MajorityRefused, Malformed, PublicKey, Root, RuleSet, Sequence, Unsound,
+    ChainHead, ChainId, ListChangeRefused, MajorityRefused, Malformed, PublicKey, Root, RuleSet,
+    Sequence, Unsound,
 };
 use myko_journal::Shelf;
 
@@ -15,8 +16,6 @@ pub enum Missing {
     Statements,
     #[error("walks: the serving gate, replication by walk, and widening")]
     Walks,
-    #[error("merge: state by field from the entries each change had seen, and collisions")]
-    Merge,
     #[error("strict commit: gathering votes between nodes, and one line of versions per record")]
     StrictCommit,
     #[error("node list change: applying a change, and walking through list versions")]
@@ -83,6 +82,42 @@ pub enum Refusal {
     NotAReceiptSigner,
     #[error("the strict entry does not prove a majority: {0}")]
     NoMajority(MajorityRefused),
+    #[error("the change of the node list was not agreed: {0}")]
+    ListChange(ListChangeRefused),
+    /// A later version of the record has committed, so a change decided at
+    /// this one acts on a view that is gone.
+    #[error("a later version of the record has committed")]
+    StaleRecordVersion,
+    /// A claim or lease with a higher generation has committed.
+    #[error("a claim with a higher generation has committed")]
+    StaleGeneration,
+    #[error("the writer acts beyond the grant it names")]
+    OutsideGrant,
+    /// The change needs a fresh proof made on a designated node's page, bound
+    /// to this change, and carries none that is.
+    #[error("no fresh proof made on a designated node's page names the change")]
+    NoFreshProof,
+    #[error("the session's list of rights does not cover the entry")]
+    OutsideSessionRights,
+    #[error("the entry claims a session it was not signed by")]
+    NotTheSessionKey,
+    /// The node named to act for a principal has not accepted.
+    #[error("the borrower has not accepted the lending")]
+    NoAcceptance,
+    /// A void signed after the undo window closed, as a receipt signer on the
+    /// earlier list judged it.
+    #[error("the undo window closed before the void was signed")]
+    WindowClosed,
+    /// A void signed by a recovery key ranked at or below the key that
+    /// signed the recovery it voids.
+    #[error("the void is not signed by a higher recovery key")]
+    NotOutranked,
+    /// The key handed over to a new key and writes nothing more.
+    #[error("the key was handed over to a new key")]
+    KeyHandedOver,
+    /// A second entry at a number that a checkpoint already holds.
+    #[error("the entry forks a chain before a checkpoint")]
+    BeforeCheckpoint,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
