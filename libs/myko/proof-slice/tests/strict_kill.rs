@@ -171,8 +171,11 @@ impl Voters {
         let commits = Rc::new(Cell::new(None));
         let nodes = (0..count)
             .map(|voter| {
-                let inner =
-                    RedbJournal::open(folder.join(format!("{voter}.redb")), Options::default())?;
+                let file = folder.join(format!("{voter}.redb"));
+                // A start draws other bytes than the one before it, as from
+                // the operating system. Else it would take that one's name.
+                let start = if file.exists() { 1_000 } else { 77 };
+                let inner = RedbJournal::open(file, Options::default())?;
                 Ok(Node::open(
                     Identity::first(key(voter)),
                     Stopping {
@@ -183,7 +186,7 @@ impl Voters {
                     Build::opaque().reading(&note().package, 1),
                     Env {
                         clock: Box::new(Fixed(1)),
-                        entropy: Box::new(Fixed(77 + u64::try_from(voter)?)),
+                        entropy: Box::new(Fixed(start + u64::try_from(voter)?)),
                     },
                 )?)
             })
