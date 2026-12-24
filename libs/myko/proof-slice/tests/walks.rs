@@ -1027,6 +1027,51 @@ fn a_partial_copy_that_sees_a_parent_removed_sweeps_nothing() -> Outcome {
     Ok(())
 }
 
+/// A copy that is whole on one side only removes nothing, whichever side it
+/// is. What it lacks of the child may have moved it, and what it lacks of the
+/// container may have brought it back.
+#[test]
+fn a_sweep_needs_both_the_container_and_the_child_whole() -> Outcome {
+    for held in ["p", "c"] {
+        let (mut w, [a, b]) = World::pair()?;
+        let parent = w.mesh.write(a, w.project, "p", "title", b"one")?;
+        let inside = w.mesh.node_mut(a)?.write(w.project, put("c", "p")?)?;
+        let gone = w
+            .mesh
+            .node_mut(a)?
+            .write(w.project, removal("p", &[&parent]))?;
+        want(&mut w, b, &[one(held)])?;
+        walk(&mut w, a, b)?;
+        for entry in [&parent, &inside, &gone] {
+            w.mesh.deliver(b, entry)?;
+            assert_eq!(whole(&w, b, entry)?, Some(true));
+        }
+        assert_eq!(gaps(&w, b, &one(held))?, []);
+        assert_eq!(w.mesh.sweeps(b)?, 0, "only {held} is whole");
+        want(&mut w, b, &[one("p"), one("c")])?;
+        walk(&mut w, a, b)?;
+        assert_eq!(w.mesh.sweeps(b)?, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_sweep_reaches_every_depth_at_once() -> Outcome {
+    let (mut w, [a, _]) = World::pair()?;
+    let parent = w.mesh.write(a, w.project, "p", "title", b"one")?;
+    for (child, container) in [("c", "p"), ("g", "c")] {
+        w.mesh
+            .node_mut(a)?
+            .write(w.project, put(child, container)?)?;
+    }
+    w.mesh
+        .node_mut(a)?
+        .write(w.project, removal("p", &[&parent]))?;
+    assert_eq!(w.mesh.sweeps(a)?, 2);
+    assert_eq!(w.mesh.sweeps(a)?, 0);
+    Ok(())
+}
+
 /// A node of the owner that holds a removed parent and only some changes of
 /// its child leaves the child alone: a change it lacks may have moved it.
 #[test]
