@@ -596,6 +596,70 @@ fn an_index_of_another_journal_is_made_again() {
     }
 }
 
+/// The journal was put back to an earlier copy and went on from there. The
+/// index is of the same chain and no longer than it, and still not of it.
+#[test]
+fn an_index_of_a_journal_that_was_put_back_is_made_again() {
+    let folder = common::folder("undo-put-back");
+    let (journal, index) = (folder.join("journal.redb"), folder.join("history.redb"));
+    let write = |txs: &[&str]| {
+        let (store, server) = serve(NodeStore::open(&folder).unwrap());
+        for tx in txs {
+            let context = command(&server, "ann", tx);
+            context.emit_set(&note("a", tx, 1)).unwrap();
+        }
+        drop(server);
+        store.close().unwrap();
+    };
+    write(&["both"]);
+    let (early, later) = (folder.join("early"), folder.join("later"));
+    std::fs::copy(&journal, &early).unwrap();
+    write(&["lost"]);
+    std::fs::rename(&index, &later).unwrap();
+    std::fs::rename(&early, &journal).unwrap();
+    write(&["kept", "last"]);
+    std::fs::rename(&later, &index).unwrap();
+    let store = NodeStore::open(&folder).unwrap();
+    let history = store.history().unwrap();
+    assert_eq!(pages(&*history, "ann"), ["last", "kept", "both"]);
+    assert!(!history.transaction_exists("lost").unwrap());
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The time an event carries is a time at which it had happened.
+#[test]
+fn a_replay_up_to_the_time_of_a_change_has_the_change() {
+    let folder = common::folder("undo-replay");
+    let (store, server) = serve(NodeStore::open(&folder).unwrap());
+    let history = store.history().unwrap();
+    let mut times = Vec::new();
+    for (tx, rank) in [("one", 1), ("two", 2)] {
+        let context = command(&server, "ann", tx);
+        context.emit_set(&note("a", "t", rank)).unwrap();
+        drop(context);
+        store.flush().unwrap();
+        let found = history.transaction_history(tx).unwrap();
+        times.push(found.records.first().unwrap().event.created_at.clone());
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    for (time, rank) in times.iter().zip([1, 2]) {
+        let rows = history
+            .replay_to_store(time, &server.ctx().handler_registry)
+            .unwrap();
+        let row = rows
+            .get_or_create("UndoNote")
+            .get_value(&"a".into())
+            .unwrap();
+        let row = row.as_any().downcast_ref::<UndoNote>().unwrap();
+        assert_eq!(row.rank, rank);
+    }
+    drop(history);
+    drop(server);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Two changes that do not name each other collide. The history shows the one
 /// that the server shows.
 #[test]
@@ -633,20 +697,112 @@ fn the_history_of_a_row_that_collides_is_what_the_node_shows() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+fn provenance(tx: &str, user: &str, command: &str) -> OperationProvenance {
+    OperationProvenance {
+        request_tx: tx.into(),
+        actor_user_id: Some(user.into()),
+        undo_of_tx: None,
+        unverified_client_id: None,
+        command_id: command.into(),
+        lineage: Vec::new(),
+    }
+}
+
+/// Only the server itself draws the line that undo does not cross. A command
+/// of a user cannot, whatever it calls itself.
+#[test]
+fn a_user_draws_no_undo_boundary() {
+    let folder = common::folder("undo-line");
+    let store = NodeStore::open(&folder).unwrap();
+    let persister = store.persister();
+    let mut row = held::note("line");
+    row.item_type = "UndoHistoryBoundary".into();
+    row.item = serde_json::json!({ "id": "line" });
+    for (tx, event) in [("made", held::note("a")), ("drawn", row)] {
+        let mut event = event;
+        event.tx = tx.into();
+        let provenance = Some(provenance(tx, "ann", "myko:undo-history-boundary"));
+        persister
+            .persist_record(EventRecord { event, provenance })
+            .unwrap();
+        persister.complete_transaction(tx, &"ann".into()).unwrap();
+    }
+    store.flush().unwrap();
+    let history = store.history().unwrap();
+    assert!(!history.undo_boundary_exists("line").unwrap());
+    assert_eq!(pages(&*history, "ann"), ["drawn", "made"]);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The last statement counts, and nobody else is offered the transaction.
+#[test]
+fn a_transaction_is_offered_to_the_user_it_was_last_finished_for() {
+    let folder = common::folder("undo-two-users");
+    let store = NodeStore::open(&folder).unwrap();
+    let persister = store.persister();
+    let mut event = held::note("a");
+    event.tx = "made".into();
+    let provenance = Some(provenance("made", "ann", "Edit"));
+    persister
+        .persist_record(EventRecord { event, provenance })
+        .unwrap();
+    for (user, offered) in [("ann", ["ann", "ben"]), ("ben", ["ben", "ann"])] {
+        persister
+            .complete_transaction("made", &user.into())
+            .unwrap();
+        store.flush().unwrap();
+        let history = store.history().unwrap();
+        let [has, lacks] = offered;
+        assert_eq!(pages(&*history, has), ["made"]);
+        assert_eq!(pages(&*history, lacks), Vec::<String>::new());
+    }
+    store.close().unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A disk that fails is not an empty one. What was stored is still told, and
+/// an undo is refused rather than told that there is nothing.
+#[test]
+fn a_failed_commit_is_never_read_as_no_history() {
+    let options = StoreOptions {
+        flush_limit: Some(Duration::from_millis(200)),
+        ..StoreOptions::default()
+    };
+    let (store, control, folder) = held::open("undo-failed", options);
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    let history = store.history().unwrap();
+    let edit = |tx: &str, rank| {
+        let context = command(&server, "ann", tx);
+        context.emit_set(&note("a", "one", rank)).unwrap();
+    };
+    edit("stored", 1);
+    store.flush().unwrap();
+    control.set(|disk| disk.fail = true);
+    edit("waiting", 2);
+    assert!(store.flush().is_err());
+    let listed = history.user_transaction_page(&UserId::from("ann"), None, 10);
+    assert!(listed.is_err() || listed.is_ok_and(|page| page.len() == 1));
+    assert_ne!(history.transaction_exists("stored"), Ok(false));
+    assert!(undo(&server, "ann", "stored", "u1").is_err());
+    let last = UndoLastTransaction {}.execute(command(&server, "ann", "u2"));
+    assert!(last.is_err(), "an undo said that there is nothing");
+    control.set(|disk| disk.fail = false);
+    while store.flush().is_err() {}
+    assert_eq!(pages(&*history, "ann"), ["waiting", "stored"]);
+    drop(history);
+    drop(server);
+    held::close(store, &folder);
+}
+
 #[test]
 fn a_record_that_names_two_transactions_is_refused() {
     let folder = common::folder("undo-two-names");
     let store = NodeStore::open(&folder).unwrap();
     let mut event = held::note("a");
     event.tx = "one".into();
-    let provenance = OperationProvenance {
-        request_tx: "two".into(),
-        actor_user_id: Some("ann".into()),
-        undo_of_tx: None,
-        unverified_client_id: None,
-        command_id: "Edit".into(),
-        lineage: Vec::new(),
-    };
+    let provenance = provenance("two", "ann", "Edit");
     let refused = store
         .persister()
         .persist_record(EventRecord {

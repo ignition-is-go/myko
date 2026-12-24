@@ -299,6 +299,23 @@ const fn options() -> StoreOptions {
     }
 }
 
+/// Puts the arrays in `value` in one order. The list gives the rows of a
+/// transaction in no order of its own.
+fn sort(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            items.iter_mut().for_each(sort);
+            items.sort_by_cached_key(Value::to_string);
+        }
+        Value::Object(fields) => {
+            // Any few of the rows, and not the same few each time.
+            fields.remove("affectedEntities");
+            fields.iter_mut().for_each(|(_, field)| sort(field));
+        }
+        _ => {}
+    }
+}
+
 impl Life {
     fn new(seed: u64) -> Self {
         let mut life = Self {
@@ -588,19 +605,31 @@ impl Life {
             self.end(0);
         }
         self.check();
-        let before = self.shown_lists();
+        let before = self.settled_lists();
         self.let_go(true);
         self.stored = self.diary.log.len();
         self.open();
-        assert_eq!(self.shown_lists(), before, "the lists after a restart");
+        let after = self.settled_lists();
+        for ((user, before), after) in USERS.iter().zip(before).zip(after) {
+            assert_eq!(after, before, "the list of {user} after a restart");
+        }
     }
 
     /// The live list of each user, whole: also who is in the way of what.
-    fn shown_lists(&self) -> Vec<Value> {
+    /// Somebody has to watch a list, or it is dropped and read again.
+    fn settled_lists(&self) -> Vec<Value> {
         let history = self.history();
         let list = |user: &&str| {
             let cell = history.undo_list_source(&UserId::from(*user)).unwrap();
-            value(&cell.get().page)
+            let deadline = Instant::now() + LIMIT;
+            while cell.get().page.is_none() {
+                assert!(Instant::now() < deadline, "no list for {user} came");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let mut page = value(&cell.get().page);
+            let entries = page.get_mut("entries").and_then(Value::as_array_mut);
+            entries.into_iter().flatten().for_each(sort);
+            page
         };
         USERS.iter().map(list).collect()
     }

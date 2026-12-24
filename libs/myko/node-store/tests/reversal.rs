@@ -27,7 +27,7 @@ use myko_entry::{
     FoundPrincipal, Keypair, ListVersion, Member, Millis, NodeList, Opened, Operation, Origin,
     Payload, Roles, Root, Seen, Sequence, Signer as _, Signs, Subject, TypeName, WallTime,
 };
-use myko_journal::{Journal as _, MemoryJournal, Record};
+use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{Build, Clock, Draft, Entropy, Env, Identity, Node, Shown, Verdict};
 use myko_node_store::reversal::{Histories, Refusal, RowPlan};
 
@@ -462,6 +462,37 @@ fn a_transaction_of_two_nodes_ends_when_both_say_so() {
     for at in 0..2 {
         assert_eq!(mesh.shown(at, "r"), row(&[("a", "1"), ("b", "1")]));
         assert!(mesh.histories(at).is_undone("both"));
+    }
+}
+
+#[test]
+fn a_change_after_the_end_of_its_transaction_opens_it_again() {
+    let mut mesh = Mesh::new(1);
+    let ann = by("made", "ann");
+    mesh.edit(0, &ann, "a", &[("title", "one")]);
+    mesh.set(0, &ann, "a", &[("title", "two")]);
+    let histories = mesh.histories(0);
+    assert_eq!(histories.finished_for("made"), None);
+    assert_eq!(histories.check("made"), Err(Refusal::Unfinished));
+    mesh.finish(0, &ann);
+    assert_eq!(mesh.histories(0).check("made"), Ok(()));
+}
+
+/// An entry that the node does not accept makes no history.
+#[test]
+fn what_a_node_does_not_accept_is_not_there() {
+    let mut mesh = Mesh::new(1);
+    mesh.edit(0, &by("made", "ann"), "a", &[("title", "one")]);
+    let of = |shelf: Option<Shelf>| {
+        let records = mesh.records(0).into_iter().map(|mut record| {
+            record.shelf = shelf.unwrap_or(record.shelf);
+            record
+        });
+        Histories::of(mesh.root, records).check("made")
+    };
+    assert_eq!(of(None), Ok(()));
+    for shelf in [Shelf::Quarantined, Shelf::Held] {
+        assert_eq!(of(Some(shelf)), Err(Refusal::Unknown));
     }
 }
 
