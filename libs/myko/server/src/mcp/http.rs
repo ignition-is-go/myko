@@ -21,7 +21,7 @@ use super::{
     },
     types::{LEGACY_PROTOCOL_VERSION, McpError, McpRequest, McpResponse, PROTOCOL_VERSION},
 };
-use crate::router::{HttpRequestHead, shutdown_cleanly, write_full, write_status};
+use crate::router::{AdmittedRequest, HttpRequestHead, shutdown_cleanly, write_full, write_status};
 
 /// Cap on incoming MCP JSON-RPC body size.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -37,7 +37,7 @@ pub async fn handle_post(
     stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     handle_post_with_auth(stream, ctx, server_info, head, None).await
 }
@@ -49,7 +49,7 @@ pub async fn handle_post_with_auth(
     stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::select! {
@@ -65,7 +65,7 @@ pub async fn handle_post_with_provider(
     stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     provider: Arc<MykoAuthProvider>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     run_post(stream, ctx, server_info, head, None, Some(provider)).await
@@ -73,7 +73,7 @@ pub async fn handle_post_with_provider(
 
 async fn authenticate_post(
     provider: &MykoAuthProvider,
-    head: &HttpRequestHead,
+    head: &AdmittedRequest,
     public: bool,
 ) -> Result<Option<AuthSession>, AuthError> {
     let credentials = crate::router::credentials_from_head(head)?;
@@ -162,16 +162,37 @@ async fn write_auth_error(
     Ok(())
 }
 
+/// Whether the body is declared as JSON. A page cannot declare that for
+/// another origin's server without asking it first, and this one never agrees.
+fn is_json(head: &AdmittedRequest) -> bool {
+    head.header("Content-Type").is_some_and(|value| {
+        let media = value.split(';').next().unwrap_or_default().trim();
+        media.eq_ignore_ascii_case("application/json")
+    })
+}
+
 async fn run_post(
     mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     mut auth: Option<AuthSession>,
     provider: Option<Arc<MykoAuthProvider>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(session) = &auth {
         session.check()?;
+    }
+    if !is_json(&head) {
+        write_full(
+            &mut stream,
+            415,
+            "Unsupported Media Type",
+            &[("Content-Type", "text/plain; charset=utf-8")],
+            b"Send Content-Type: application/json.\n",
+        )
+        .await?;
+        shutdown_cleanly(stream).await;
+        return Ok(());
     }
     let content_length: usize = head
         .header("Content-Length")
@@ -391,7 +412,7 @@ fn validate_post_protocol(head: &HttpRequestHead, request: &McpRequest) -> Resul
 pub async fn handle_sse(
     stream: TcpStream,
     ctx: Arc<MykoServerContext>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     handle_sse_with_auth(stream, ctx, head, None).await
 }
@@ -402,7 +423,7 @@ pub async fn handle_sse(
 pub async fn handle_sse_with_auth(
     stream: TcpStream,
     _ctx: Arc<MykoServerContext>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     auth: Option<AuthSession>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if head.header("MCP-Protocol-Version") == Some(PROTOCOL_VERSION) {
@@ -469,7 +490,7 @@ pub fn filter_from_head(head: &HttpRequestHead) -> ClientFilters {
 
 async fn read_body(
     stream: &mut TcpStream,
-    head: &HttpRequestHead,
+    head: &AdmittedRequest,
     content_length: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut body = head.leftover_body.clone();

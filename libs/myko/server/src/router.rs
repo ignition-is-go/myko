@@ -9,6 +9,8 @@
 //! - `POST /myko/mcp` → MCP HTTP JSON-RPC.
 //! - Anything else → `404 Not Found`.
 //!
+//! Every request passes [`admit`] first, whatever its path.
+//!
 //! Header parsing is bounded (8 KB) and lower-cased for lookup.
 
 use base64::Engine as _;
@@ -72,6 +74,56 @@ impl HttpRequestHead {
             })
         })
     }
+}
+
+/// A request that [`admit`] let in.
+///
+/// Every function that serves a request takes one, so a service that reads
+/// requests from a listener of its own cannot serve one unchecked.
+#[derive(Debug)]
+pub struct AdmittedRequest(HttpRequestHead);
+
+impl std::ops::Deref for AdmittedRequest {
+    type Target = HttpRequestHead;
+
+    fn deref(&self) -> &HttpRequestHead {
+        &self.0
+    }
+}
+
+/// Let a request in when `ctx`'s server answers the page it comes from; see
+/// [`AllowedOrigins::check`](myko::server::AllowedOrigins::check).
+///
+/// Otherwise answers 403, logs why and what an operator can set, and returns
+/// `None`. The caller drops the stream then.
+///
+/// # Errors
+/// Returns an error when the socket fails.
+pub async fn admit(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    ctx: &MykoServerContext,
+    head: HttpRequestHead,
+) -> std::io::Result<Option<AdmittedRequest>> {
+    let headers = head
+        .headers
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()));
+    let local = stream.local_addr()?.ip();
+    let Err(refusal) = ctx.allowed_origins().check(headers, local) else {
+        return Ok(Some(AdmittedRequest(head)));
+    };
+    tracing::warn!("Refused a request from {peer}: {refusal}");
+    write_full(
+        stream,
+        403,
+        "Forbidden",
+        &[("Content-Type", "text/plain; charset=utf-8")],
+        b"This server does not answer this page. Its log names the setting.\n",
+    )
+    .await?;
+    finish(stream).await;
+    Ok(None)
 }
 
 /// Read and parse one HTTP request head from the socket.
@@ -283,6 +335,9 @@ pub(crate) async fn route_connection_with_paths_and_auth(
         },
         Err(_) => return Ok(()),
     };
+    let Some(head) = admit(&mut stream, addr, &ctx, head).await? else {
+        return Ok(());
+    };
 
     tracing::trace!("router accept from {}", addr);
 
@@ -293,20 +348,7 @@ pub(crate) async fn route_connection_with_paths_and_auth(
             .and_then(|provider| provider.oauth_metadata_at(path))
     {
         let body = serde_json::to_vec(&resource.metadata())?;
-        write_full(
-            &mut stream,
-            200,
-            "OK",
-            &[
-                ("Content-Type", "application/json"),
-                ("Cache-Control", "no-store"),
-                ("Access-Control-Allow-Origin", "*"),
-            ],
-            &body,
-        )
-        .await?;
-        shutdown_cleanly(stream).await;
-        return Ok(());
+        return write_public_document(stream, &head, &body).await;
     }
 
     if head.method == "GET"
@@ -317,20 +359,7 @@ pub(crate) async fn route_connection_with_paths_and_auth(
             .and_then(|name| provider.as_ref()?.public_document(name))
     {
         let body = serde_json::to_vec(document)?;
-        write_full(
-            &mut stream,
-            200,
-            "OK",
-            &[
-                ("Content-Type", "application/json"),
-                ("Cache-Control", "no-store"),
-                ("Access-Control-Allow-Origin", "*"),
-            ],
-            &body,
-        )
-        .await?;
-        shutdown_cleanly(stream).await;
-        return Ok(());
+        return write_public_document(stream, &head, &body).await;
     }
 
     if head.method == "POST"
@@ -499,6 +528,26 @@ pub(crate) async fn route_connection_with_paths_and_auth(
     }
 }
 
+/// Answer with a document anyone may read. A page on another origin reads it
+/// too, once [`admit`] let that origin in.
+async fn write_public_document(
+    mut stream: TcpStream,
+    head: &AdmittedRequest,
+    body: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut headers = vec![
+        ("Content-Type", "application/json"),
+        ("Cache-Control", "no-store"),
+        ("Vary", "Origin"),
+    ];
+    if let Some(origin) = head.header("Origin") {
+        headers.push(("Access-Control-Allow-Origin", origin));
+    }
+    write_full(&mut stream, 200, "OK", &headers, body).await?;
+    shutdown_cleanly(stream).await;
+    Ok(())
+}
+
 enum WsTarget {
     Myko,
     Mcp,
@@ -510,7 +559,7 @@ async fn handle_ws_upgrade(
     addr: SocketAddr,
     ctx: Arc<MykoServerContext>,
     server_info: Arc<ServerInfo>,
-    head: HttpRequestHead,
+    head: AdmittedRequest,
     target: WsTarget,
     access: GatewayAccess,
     auth: Option<AuthSession>,
@@ -596,6 +645,10 @@ pub async fn write_full(
 /// 2. Drains the read half until EOF or a short timeout, so the kernel can
 ///    close cleanly without RST.
 pub async fn shutdown_cleanly(mut stream: TcpStream) {
+    finish(&mut stream).await;
+}
+
+async fn finish(stream: &mut TcpStream) {
     use tokio::io::AsyncReadExt;
 
     let _ = stream.shutdown().await;
