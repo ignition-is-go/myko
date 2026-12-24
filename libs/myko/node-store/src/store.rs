@@ -34,6 +34,7 @@ use crate::{
     folder::{Born, DataFolder, StartError},
     grouped::{Grouped, Reopen, Shared},
     levels::{self, Readers},
+    moves,
     rows::{Collided, Row},
 };
 
@@ -262,6 +263,8 @@ pub struct NodeStore {
 struct Held {
     ty: TypeName,
     id: Arc<str>,
+    /// The name of its type now, for a row under an earlier one.
+    now: Option<&'static str>,
     /// `None` when no field shows a value.
     row: Option<Result<MEvent, NotLoaded>>,
     /// Each field that collides, as the log names it.
@@ -487,6 +490,7 @@ struct Report {
 struct Found {
     ty: TypeName,
     id: Arc<str>,
+    now: Option<&'static str>,
     row: Option<Result<Value, NotLoaded>>,
     collided: Vec<String>,
 }
@@ -649,13 +653,7 @@ impl NodeStore {
 
         // In the health for as long as the store is open: the log line of a
         // start scrolls away, and the rows stay out of sight.
-        health.set_limited((!report.held.is_empty()).then(|| {
-            let why: Vec<_> = report.held.values().map(String::as_str).collect();
-            format!(
-                "the store holds rows back and refuses writes of their types: {}",
-                why.join("; ")
-            )
-        }));
+        health.set_limited(held_back(&report));
 
         let node = report.node;
         let host_id = host_id_of(&node);
@@ -669,6 +667,7 @@ impl NodeStore {
                     .map(|row| row.map(|row| MEvent::set_from_value(&found.ty.name, row, &source))),
                 ty: found.ty,
                 id: found.id,
+                now: found.now,
                 collided: found.collided,
             })
             .collect();
@@ -873,6 +872,7 @@ impl DurableStore for NodeStore {
             let Held {
                 ty,
                 id,
+                now,
                 row,
                 collided,
             } = held;
@@ -892,6 +892,10 @@ impl DurableStore for NodeStore {
             };
             if let Err(why) = &outcome {
                 load.leave(&ty.name, id, why);
+                if let Some(now) = now {
+                    // Rows name their parent by its type's name now.
+                    load.leave(now, id, why);
+                }
             }
             match outcome {
                 Ok(()) => {}
@@ -1835,6 +1839,7 @@ fn rows<J: Journal>(
             rows.push(Found {
                 ty: plain.clone(),
                 id: Arc::clone(id),
+                now: None,
                 row: Some(Err(NotLoaded::Unregistered)),
                 collided: Vec::new(),
             });
@@ -1842,8 +1847,11 @@ fn rows<J: Journal>(
         };
         let shown = Row::of(node.fields(root, &ty, subject)?, ty.major);
         let is_here = item_origin(&ty.name).is_some_and(|here| here.package == &*ty.package);
+        let now = moves::now(&ty.package, &ty.name);
+        let is_held = held.contains_key(&*ty.package)
+            || now.is_some_and(|(package, _)| held.contains_key(package));
         let row = shown.value().map(|row| {
-            if held.contains_key(&*ty.package) {
+            if is_held {
                 Err(NotLoaded::Held)
             } else if is_here {
                 row.map_err(NotLoaded::Undecodable)
@@ -1860,9 +1868,55 @@ fn rows<J: Journal>(
                 .collect(),
             ty,
             id: Arc::clone(id),
+            now: now.map(|(_, name)| name),
         });
     }
     Ok(rows)
+}
+
+/// Logs each package this store holds and each crate that states no stored
+/// types, and returns what the health report says for as long as the store is
+/// open.
+fn held_back(report: &Report) -> Option<String> {
+    for package in myko::stored::without_file() {
+        tracing::warn!(
+            package,
+            "the package defines stored types and has no stored-types.txt, so a build of its next \
+             major cannot read these rows; see `myko::stored`"
+        );
+    }
+    if report.held.is_empty() {
+        return None;
+    }
+    let mut rows: BTreeMap<String, u64> = BTreeMap::new();
+    for found in &report.rows {
+        if matches!(found.row, Some(Err(NotLoaded::Held))) {
+            let count = rows.entry(found.ty.to_string()).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|(ty, count)| format!("{count} of {ty}"))
+        .collect();
+    let rows = if rows.is_empty() {
+        "none".to_owned()
+    } else {
+        rows.join(", ")
+    };
+    for why in report.held.values() {
+        tracing::error!(
+            %why,
+            "holding a package: its rows stay in the journal, the server does not get them, and \
+             writes of its types are refused"
+        );
+    }
+    tracing::error!(%rows, "rows held back");
+    let why: Vec<_> = report.held.values().map(String::as_str).collect();
+    Some(format!(
+        "the store holds rows back and refuses writes of their types: {}. Rows held: {rows}",
+        why.join("; ")
+    ))
 }
 
 /// A collision as the log names it: the field, and the entry and the writer

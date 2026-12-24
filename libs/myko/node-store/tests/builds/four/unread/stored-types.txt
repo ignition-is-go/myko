@@ -1,0 +1,16 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 2
+opened on 1.0.0
+
+at 2
+stored Loose
+  id: string
+  size: string
+
+at 1
+stored Loose
+  id: string
+  size: i64

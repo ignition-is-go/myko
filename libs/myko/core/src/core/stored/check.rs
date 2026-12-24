@@ -375,18 +375,23 @@ pub fn problems() -> Vec<String> {
                 .map(move |why| format!("{package}: {why}"))
         })
         .collect();
-    let without: BTreeSet<&str> = inventory::iter::<StoredItem>
-        .into_iter()
-        .map(|item| item.package)
-        .filter(|package| !linked.contains_key(package))
-        .collect();
-    wrong.extend(without.into_iter().map(|package| {
+    wrong.extend(without_file().into_iter().map(|package| {
         format!(
             "{package}: it defines stored types and has no stored-types.txt, so its next major \
              release hides every row of this one"
         )
     }));
     wrong
+}
+
+/// Each linked crate that defines stored types and has no file of them.
+#[must_use]
+pub fn without_file() -> BTreeSet<&'static str> {
+    inventory::iter::<StoredItem>
+        .into_iter()
+        .map(|item| item.package)
+        .filter(|package| !linked().contains_key(package))
+        .collect()
 }
 
 #[cfg(test)]

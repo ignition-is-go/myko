@@ -1,0 +1,80 @@
+//! `Ranked` holds types of its own, `Dropped` is gone, `Draft` is `Page`, and
+//! another crate has `Tag`.
+
+use myko::{myko_subtype, prelude::*, stored::as_is};
+use serde_json::{Value, json};
+
+myko::stored_types!(gone("Dropped"), gone("Tag"));
+
+/// Another name in the program, and the same on the wire.
+#[myko_subtype]
+pub struct Position {
+    pub y: Option<i64>,
+    pub x: i64,
+}
+
+pub mod plain {
+    use super::*;
+
+    #[myko_item]
+    pub struct Plain {
+        pub title: String,
+        pub place: Position,
+    }
+}
+
+#[myko_subtype]
+pub enum Unit {
+    Steps,
+    Other(String),
+}
+
+#[myko_subtype]
+pub struct Rank {
+    pub value: i64,
+    pub unit: Unit,
+}
+
+pub mod ranked {
+    use super::*;
+
+    #[myko_item(reads(1 = rank_as_text, 2 = rank_with_unit))]
+    pub struct Ranked {
+        pub rank: Rank,
+    }
+}
+
+fn rank_as_text(field: &str, value: Value) -> Option<Value> {
+    match field {
+        "rank" => Some(value.as_i64()?.to_string().into()),
+        _ => Some(value),
+    }
+}
+
+fn rank_with_unit(field: &str, value: Value) -> Option<Value> {
+    match field {
+        "rank" => {
+            let rank: i64 = value.as_str()?.parse().ok()?;
+            Some(json!({ "value": rank, "unit": "Steps" }))
+        }
+        _ => Some(value),
+    }
+}
+
+pub mod page {
+    use super::*;
+
+    #[myko_item(was("Draft"), reads(1 = as_is, 2 = pinned_or_not))]
+    pub struct Page {
+        pub body: String,
+        #[serde(default)]
+        pub pinned: bool,
+    }
+}
+
+fn pinned_or_not(field: &str, value: Value) -> Option<Value> {
+    match field {
+        "pinned" => Some(value.as_bool().unwrap_or_default().into()),
+        _ => Some(value),
+    }
+}

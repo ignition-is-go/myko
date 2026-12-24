@@ -44,8 +44,8 @@ mod kinds;
 mod lineage;
 mod shape;
 
-pub use check::{check_crate, problems};
-pub use lineage::{Linked, Source, linked};
+pub use check::{check_crate, problems, without_file};
+pub use lineage::{Linked, Source, Unread, linked};
 use serde_json::Value;
 pub use shape::{Body, Probe, Probed, Shapes, Stored};
 

@@ -844,6 +844,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
         })
     }
 
+    /// How many changes [`Node::migrate`] has left to write. It writes none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that a migration would refuse with.
+    pub fn left_to_migrate(&self, root: Root, package: &str, to: u32) -> Result<usize, WriteError> {
+        self.running()?;
+        let package: Arc<str> = package.into();
+        let at = self.readable_level(&root, &package)?;
+        self.can_read(&package, to)?;
+        if to < at.level {
+            return Ok(0);
+        }
+        Ok(self.rewrites(root, &package, at, to)?.len())
+    }
+
     /// The changes a migration has left to write, each with its id. One change
     /// holds one value for each field of a subject. A field with several
     /// concurrent values takes several.
@@ -863,7 +879,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 let value = rewrite
                     .value
                     .map(|value| self.build.upgrade(&rewrite.ty, &rewrite.field, &value, to))
-                    .transpose()?;
+                    .transpose()?
+                    .flatten();
                 let edit = FieldEdit {
                     field: (*rewrite.field).into(),
                     value: value.map(Payload::new),

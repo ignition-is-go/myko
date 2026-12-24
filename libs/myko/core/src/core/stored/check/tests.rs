@@ -273,13 +273,17 @@ fn rows_go_through_the_reader_of_each_change() -> Checked {
     file = written(&newest, &file)?;
     assert_eq!(newest.problems(&file), Vec::<String>::new());
     let linked = Linked::new(file, &newest, Vec::new());
-    let read = |major, field: &str| linked.read("Note", major, field, b"3");
-    assert_eq!(read(0, "rank"), Some(b"3".to_vec()), "a development build");
-    assert_eq!(read(1, "rank"), Some(b"3".to_vec()));
-    assert_eq!(read(2, "rank"), Some(b"3".to_vec()));
-    assert_eq!(read(3, "rank"), Some(b"6".to_vec()));
-    assert!(linked.takes_away("Note", 4, "rank"));
-    assert!(!linked.takes_away("Note", 3, "rank"));
-    assert!(!linked.takes_away("Note", 4, "id"));
+    let read = |major, field: &str| {
+        let value = linked.read("Note", major, field, b"3")?;
+        Ok(value.map(|value| String::from_utf8_lossy(&value).into_owned()))
+    };
+    let same = || Ok::<_, Unread>(Some("3".to_owned()));
+    assert_eq!(read(0, "rank"), same(), "a development build");
+    assert_eq!(read(2, "rank"), same(), "nothing changed at 3");
+    assert_eq!(read(3, "rank"), Ok(Some("6".to_owned())));
+    assert_eq!(read(4, "rank"), Ok(None), "the field is gone");
+    assert_eq!(read(4, "id"), same());
+    assert_eq!(linked.read("Note", 3, "rank", b"\"x\""), Err(Unread));
+    assert_eq!(linked.older(), 0..5);
     Ok(())
 }

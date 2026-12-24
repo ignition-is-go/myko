@@ -128,6 +128,18 @@ pub struct Source {
     was: Option<&'static Was>,
 }
 
+impl Source {
+    /// The other crate that defined the type.
+    #[must_use]
+    pub fn moved_from(&self) -> Option<&'static str> {
+        Some(self.was?.moved.as_ref()?.package)
+    }
+}
+
+/// Nothing reads a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unread;
+
 /// What this program knows of the stored types of one crate it links.
 pub struct Linked {
     major: Option<u32>,
@@ -189,13 +201,13 @@ impl Linked {
     /// # Errors
     ///
     /// Returns an error when nothing says how the step is read.
-    fn step(&self, name: &str, major: u32) -> Result<Option<(Reads, Recorded<'_>)>, ()> {
-        let first = self.file.first().ok_or(())?;
+    fn step(&self, name: &str, major: u32) -> Result<Option<(Reads, Recorded<'_>)>, Unread> {
+        let first = self.file.first().ok_or(Unread)?;
         if major < first {
             return if major == 0 && self.file.takes_zero {
                 Ok(None)
             } else {
-                Err(())
+                Err(Unread)
             };
         }
         let history = self.file.history(name);
@@ -205,35 +217,53 @@ impl Linked {
         else {
             return Ok(None);
         };
-        let after = history.get(at).ok_or(())?;
-        let before = at.checked_sub(1).and_then(|at| history.get(at)).ok_or(())?;
+        let after = history.get(at).ok_or(Unread)?;
+        let before = at
+            .checked_sub(1)
+            .and_then(|at| history.get(at))
+            .ok_or(Unread)?;
         if before.shape().is_same_as(&after.shape()) {
             return Ok(None);
         }
         Ok(Some((self.reader(name, before.major)?, *after)))
     }
 
-    fn reader(&self, name: &str, from: u32) -> Result<Reads, ()> {
+    fn reader(&self, name: &str, from: u32) -> Result<Reads, Unread> {
         self.readers
             .get(name)
             .and_then(|reads| reads.iter().find(|one| one.from == from))
             .copied()
-            .ok_or(())
+            .ok_or(Unread)
     }
 
-    /// Whether the major after `major` has no such field of `name`.
+    /// Every major below the current one that rows can be read from.
     #[must_use]
-    pub fn takes_away(&self, name: &str, major: u32, field: &str) -> bool {
-        matches!(self.step(name, major), Ok(Some((_, after))) if lacks(&after, field))
+    pub fn older(&self) -> std::ops::Range<u32> {
+        let first = if self.file.takes_zero {
+            Some(0)
+        } else {
+            self.file.first()
+        };
+        first.unwrap_or_default()..self.major.unwrap_or_default()
     }
 
     /// The value of one field of a row of `name`, as the major after `major`
-    /// has it. `None` when nothing reads it.
-    #[must_use]
-    pub fn read(&self, name: &str, major: u32, field: &str, value: &[u8]) -> Option<Vec<u8>> {
-        match self.step(name, major).ok()? {
-            None => Some(value.to_vec()),
-            Some((reads, _)) => apply(reads, field, value),
+    /// has it. `None` when that one has no such field.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when nothing reads it.
+    pub fn read(
+        &self,
+        name: &str,
+        major: u32,
+        field: &str,
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>, Unread> {
+        match self.step(name, major)? {
+            None => Ok(Some(value.to_vec())),
+            Some((_, after)) if lacks(&after, field) => Ok(None),
+            Some((reads, _)) => apply(reads, field, value).map(Some).ok_or(Unread),
         }
     }
 
@@ -336,7 +366,7 @@ impl Linked {
             }
             let reads = self
                 .reader(name, before.major)
-                .map_err(|()| unread(before.major))?;
+                .map_err(|Unread| unread(before.major))?;
             value = apply(reads, field, &value).ok_or_else(|| unread(before.major))?;
         }
         Ok(Some(value))

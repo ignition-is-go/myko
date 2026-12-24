@@ -1,0 +1,27 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 1
+
+at 1
+stored Draft
+  body: string
+  id: string
+stored Dropped
+  id: string
+  text: string
+stored Plain
+  id: string
+  place: @Place
+  title: string
+stored Ranked
+  id: string
+  note: string
+  rank: i64
+stored Tag
+  id: string
+  label: string
+type Place
+  x: i64
+  y: i64?

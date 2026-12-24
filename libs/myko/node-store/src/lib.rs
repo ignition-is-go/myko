@@ -121,6 +121,7 @@
 mod folder;
 mod grouped;
 mod levels;
+mod moves;
 mod rows;
 mod store;
 

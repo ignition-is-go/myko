@@ -27,6 +27,13 @@ use crate::standing::Standing;
 /// It must be pure. Two nodes that migrate one value then write one value.
 pub type Upgrade = Arc<dyn Fn(&TypeName, &str, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
 
+/// As [`Upgrade`], and says when the next major has no such field. The
+/// migration then takes the value away.
+///
+/// It returns why a value is not read.
+pub type Lift =
+    Arc<dyn Fn(&TypeName, &str, &[u8]) -> Result<Option<Vec<u8>>, LevelRefused> + Send + Sync>;
+
 /// A type by its package and its name, whatever its major.
 type TypeKey = (Arc<str>, Arc<str>);
 
@@ -38,7 +45,7 @@ pub struct Build {
     packages: BTreeMap<Arc<str>, u32>,
     /// Whether every value is handed out as bytes, whatever its major.
     opaque: bool,
-    upgrades: BTreeMap<(Arc<str>, u32), Upgrade>,
+    upgrades: BTreeMap<(Arc<str>, u32), Lift>,
     /// The fields each type has in this build, by package and name.
     fields: BTreeMap<TypeKey, BTreeSet<Arc<str>>>,
     controls: BTreeSet<Arc<str>>,
@@ -97,8 +104,25 @@ impl Build {
     /// This build with the function that takes a value of `package` from
     /// `major` to the one after it.
     #[must_use]
-    pub fn upgrading(mut self, package: &str, major: u32, upgrade: Upgrade) -> Self {
-        self.upgrades.insert((package.into(), major), upgrade);
+    pub fn upgrading(self, package: &str, major: u32, upgrade: Upgrade) -> Self {
+        self.lifting(
+            package,
+            major,
+            Arc::new(move |ty, field, value| {
+                upgrade(ty, field, value)
+                    .map(Some)
+                    .ok_or_else(|| LevelRefused::Unreadable {
+                        ty: ty.clone(),
+                        field: field.to_owned(),
+                    })
+            }),
+        )
+    }
+
+    /// As [`Build::upgrading`], with a function that can take a field away.
+    #[must_use]
+    pub fn lifting(mut self, package: &str, major: u32, lift: Lift) -> Self {
+        self.upgrades.insert((package.into(), major), lift);
         self
     }
 
@@ -166,35 +190,36 @@ impl Build {
         self.upgrades.contains_key(&(package.into(), major))
     }
 
-    /// `value`, written at `ty`'s major, as `to` has it.
+    /// `value`, written at `ty`'s major, as `to` has it. `None` when a major
+    /// on the way has no such field.
     ///
     /// # Errors
     ///
     /// Returns an error when a major on the way has no reader here, or a
     /// reader does not take the value.
-    pub fn upgrade(
+    pub(crate) fn upgrade(
         &self,
         ty: &TypeName,
         field: &str,
         value: &[u8],
         to: u32,
-    ) -> Result<Vec<u8>, LevelRefused> {
+    ) -> Result<Option<Vec<u8>>, LevelRefused> {
         let mut at = ty.clone();
         let mut value = value.to_vec();
         // NOTE(ts): each step takes a reader this build links, so a major
         // that an entry claims bounds nothing.
         while at.major < to {
-            let upgrade = self
+            let lift = self
                 .upgrades
                 .get(&(Arc::clone(&at.package), at.major))
                 .ok_or_else(|| LevelRefused::NoReader(at.clone()))?;
-            value = upgrade(&at, field, &value).ok_or_else(|| LevelRefused::Unreadable {
-                ty: at.clone(),
-                field: field.to_owned(),
-            })?;
+            let Some(lifted) = lift(&at, field, &value)? else {
+                return Ok(None);
+            };
+            value = lifted;
             at.major = at.major.saturating_add(1);
         }
-        Ok(value)
+        Ok(Some(value))
     }
 
     pub(crate) fn fields_of(&self, ty: &TypeName) -> Option<&BTreeSet<Arc<str>>> {

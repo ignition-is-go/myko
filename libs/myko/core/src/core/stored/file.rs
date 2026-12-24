@@ -265,6 +265,9 @@ impl File {
                 file.major()
             ));
         }
+        if file.takes_zero && file.first() != Some(1) {
+            return Err("stored-types.txt says 0 is the first major, and that is not 1".to_owned());
+        }
         Ok(file)
     }
 }
