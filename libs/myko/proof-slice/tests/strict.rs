@@ -431,6 +431,91 @@ fn only_voters_take_part() -> Outcome {
     Ok(())
 }
 
+/// A voter that promised a higher round says which. The next try is above it
+/// at once.
+#[test]
+fn a_proposer_that_was_outranked_asks_above_what_it_heard() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (project, version) = (w.project, RecordVersion(1));
+    let motion = Motion::from(&holds("a")?);
+    let [first, second, third] = [a, b, c].map(|who| w.mesh.node(who).map(myko_node::Node::id));
+    let (first, second, third) = (first?, second?, third?);
+    let asks = |step: &myko_node::Step, to| {
+        let sent = step.send.iter().find(|(asked, _)| *asked == to);
+        sent.map(|(_, message)| message.clone())
+            .ok_or("it asks nobody")
+    };
+    // The third voter asks three times, and only the second hears it.
+    for _ in 0..3 {
+        let node = w.mesh.node_mut(c)?;
+        let ask = asks(&node.decide(project, motion.clone(), version)?, second)?;
+        let _ = w.mesh.node_mut(b)?.answer(third, ask)?;
+    }
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, motion.clone(), version)?;
+    let declined = w.mesh.node_mut(b)?.answer(first, asks(&step, second)?)?;
+    let heard = asks(&declined, first)?;
+    let step = w.mesh.node_mut(a)?.answer(second, heard)?;
+    let Some(myko_node::Outcome::Outranked(round)) = step.outcome else {
+        return Err(format!("not outranked: {step:?}").into());
+    };
+    let again = w.mesh.node_mut(a)?.decide(project, motion, version)?;
+    assert!(asks(&again, second)?.term().round > round);
+    Ok(())
+}
+
+/// A caller that names the version after a half-decided one gets both. Its
+/// node finishes the first and proposes the second in the round it holds.
+#[test]
+fn a_proposer_finishes_a_version_and_goes_on_to_its_own() -> Outcome {
+    let (mut w, [a, b, _]) = World::trio()?;
+    let project = w.project;
+    let (first, second) = (w.mesh.node(a)?.id(), w.mesh.node(b)?.id());
+    let to_second = |step: myko_node::Step| {
+        let mut sent = step.send.into_iter().filter(|(to, _)| *to == second);
+        sent.next()
+            .map(|(_, message)| message)
+            .ok_or("it sends nothing")
+    };
+    let turn = |w: &mut World, message| -> Outcome<myko_node::Step> {
+        let answer = w.mesh.node_mut(b)?.answer(first, message)?;
+        let (_, answer) = answer.send.into_iter().next().ok_or("no answer")?;
+        Ok(w.mesh.node_mut(a)?.answer(second, answer)?)
+    };
+    // The second voter votes for version 1, and its vote is lost.
+    let theirs = Motion::from(&holds("a")?);
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, theirs.clone(), RecordVersion(1))?;
+    let proposal = to_second(turn(&mut w, to_second(step)?)?)?;
+    let _ = w.mesh.node_mut(b)?.answer(first, proposal)?;
+    w.mesh.restart(a)?;
+
+    let own = Motion::from(&holds("b")?);
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, own.clone(), RecordVersion(2))?;
+    let proposal = to_second(turn(&mut w, to_second(step)?)?)?;
+    let step = turn(&mut w, proposal)?;
+    assert_eq!(outcome_of(&step), Some((RecordVersion(1), &theirs)));
+    let step = turn(&mut w, to_second(step)?)?;
+    assert_eq!(outcome_of(&step), Some((RecordVersion(2), &own)));
+    Ok(())
+}
+
+fn outcome_of(step: &myko_node::Step) -> Option<(RecordVersion, &Motion)> {
+    match step.outcome.as_ref()? {
+        myko_node::Outcome::Decided { finished, .. } => {
+            Some((finished.version(), &finished.motion))
+        }
+        _ => None,
+    }
+}
+
 /// A voter that declines says which version is finished. The proposer takes it
 /// only with its proof, and only for the record it asked about.
 #[test]
