@@ -358,6 +358,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(self.engine.owner(root).ok().map(|owner| owner.id))
     }
 
+    /// The newest entries this node has of each chain under `root`, one for
+    /// each branch, in one order on every node.
+    pub fn newest(&self, root: &Root) -> impl Iterator<Item = (ChainId, Vec<EntryId>)> {
+        self.engine.rooted(root).map(|chain| {
+            let mut tips = self.engine.tips(chain);
+            tips.sort_unstable();
+            (*chain, tips)
+        })
+    }
+
     /// The nodes this node takes as designated for `owner`.
     ///
     /// # Errors

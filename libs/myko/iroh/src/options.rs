@@ -1,0 +1,45 @@
+//! What an operator can set about the connections themselves.
+
+/// Limits and times, besides those of [`myko_peer::Options`]. A time is in
+/// milliseconds. A limit in time is off at 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub peer: myko_peer::Options,
+    /// The first wait after a connection was lost or a dial failed. It
+    /// doubles each time, and each wait is a random part shorter, up to a
+    /// half.
+    pub dial_first_ms: u64,
+    /// The longest such wait.
+    pub dial_most_ms: u64,
+    /// How long one dial may take. The endpoint has a limit of its own.
+    pub dial_ms: u64,
+    /// How long the rest of a frame may take after its first bytes.
+    pub frame_ms: u64,
+    /// How many bytes a peer may have on their way that this node has not
+    /// read.
+    pub window_bytes: u32,
+    /// How often the hub looks at the clock.
+    pub tick_ms: u64,
+    /// For how long messages of peers are taken in before they are stored
+    /// together. Local work goes first in each round, so this is about what
+    /// it waits.
+    pub round_ms: u64,
+    /// How many events are kept for a slow reader.
+    pub events: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            peer: myko_peer::Options::default(),
+            dial_first_ms: 200,
+            dial_most_ms: 30_000,
+            dial_ms: 10_000,
+            frame_ms: 30_000,
+            window_bytes: 1024 * 1024,
+            tick_ms: 250,
+            round_ms: 5,
+            events: 1024,
+        }
+    }
+}

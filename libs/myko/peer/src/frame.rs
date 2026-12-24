@@ -248,7 +248,7 @@ pub struct News {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Front {
     pub hash: [u8; 32],
-    /// Whether the node knows of nothing that it lacks.
+    /// Whether the node copies all of the root and knows of nothing it lacks.
     pub whole: bool,
 }
 

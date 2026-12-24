@@ -192,9 +192,10 @@ pub struct Hub<J: Journal, S: Signer> {
     handlers: BTreeMap<String, Handler<J, S>>,
     /// Roots of which something was stored without an entry.
     noted: BTreeSet<Root>,
-    /// How far this node is with a root, as it tells a node of the owner,
-    /// and any other. Made again when the root changes.
-    fronts: BTreeMap<(Root, bool), Option<Front>>,
+    /// How far this node is with a root. Made again when the root changes.
+    fronts: BTreeMap<Root, Front>,
+    /// Counts the times each root got an entry.
+    changes: BTreeMap<Root, u64>,
     /// Counts the times what this node wants may have changed.
     wants: u64,
     saw: BTreeSet<PublicKey>,
@@ -246,6 +247,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             handlers: BTreeMap::new(),
             noted: BTreeSet::new(),
             fronts: BTreeMap::new(),
+            changes: BTreeMap::new(),
             wants: 0,
             saw: BTreeSet::new(),
             seen_at: 0,
@@ -342,6 +344,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let given = self.work(|node| handler(node, peer, body));
         self.handlers.insert(kind.to_owned(), handler);
         Some(given)
+    }
+
+    /// The peers with an open connection.
+    pub fn connected(&self) -> impl Iterator<Item = PublicKey> {
+        self.open.keys().copied()
     }
 
     /// Every peer that is named, connected or was seen.

@@ -19,6 +19,9 @@ myko-journal.workspace = true
 myko-node.workspace = true
 thiserror = "2"
 
+[dev-dependencies]
+myko-proof-slice = { path = "../proof-slice" }
+
 [features]
 # flux runs every crate's tests with `--features ci`.
 ci = []

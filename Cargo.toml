@@ -19,6 +19,7 @@ members = [
   "libs/myko/journal-redb",
   "libs/myko/node",
   "libs/myko/proof-slice",
+  "libs/myko/iroh",
   "libs/myko/peer",
 
   "libs/autosocket",

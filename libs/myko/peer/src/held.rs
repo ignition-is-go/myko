@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use myko_entry::{ChainId, EntryId, Sequence, Starts};
+use myko_entry::{ChainId, Delivery, EntryId, Sequence, Starts};
 use myko_journal::{Journal, JournalError, Note, Noted, Record};
 
 enum Write {
@@ -68,6 +68,13 @@ impl<J: Journal> Core<J> {
         }
         match write {
             Write::Commit(batch) => {
+                let batch: Vec<_> = batch
+                    .into_iter()
+                    .map(|record| match self.over.get(&record.header().id()) {
+                        Some(older) => after(older, record),
+                        None => record,
+                    })
+                    .collect();
                 self.cover(&batch);
                 if let Some(Write::Commit(last)) = self.waiting.last_mut() {
                     last.extend(batch);
@@ -121,13 +128,25 @@ impl<J: Journal> Core<J> {
     }
 }
 
+/// `record` in place of `older`. As in every journal, a header alone never
+/// replaces the whole entry.
+fn after(older: &Record, record: Record) -> Record {
+    if matches!(older.delivery(), Delivery::Full(_))
+        && matches!(record.delivery(), Delivery::Withheld(_))
+    {
+        Record::new(older.durable().clone(), record.shelf)
+    } else {
+        record
+    }
+}
+
 fn newest(batch: Vec<Record>) -> Vec<Record> {
     let mut places: BTreeMap<EntryId, usize> = BTreeMap::new();
     let mut kept: Vec<Record> = Vec::new();
     for record in batch {
         let id = record.header().id();
         if let Some(older) = places.get(&id).and_then(|place| kept.get_mut(*place)) {
-            *older = record;
+            *older = after(older, record);
         } else {
             places.insert(id, kept.len());
             kept.push(record);

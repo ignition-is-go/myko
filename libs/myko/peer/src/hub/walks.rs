@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use myko_entry::{Part, PublicKey, Root, Signer};
+use myko_entry::{Part, PublicKey, Root, Signer, Writer};
 use myko_journal::Journal;
 
 use super::{
@@ -77,8 +77,11 @@ impl<J: Journal, S: Signer> Hub<J, S> {
 
     /// Notes that a root changed here, and works out again who may read it.
     pub(super) fn changed(&mut self, root: Root, by_entry: bool) {
-        self.fronts.remove(&(root, true));
-        self.fronts.remove(&(root, false));
+        if by_entry {
+            let count = self.changes.entry(root).or_default();
+            *count = count.wrapping_add(1);
+        }
+        self.fronts.remove(&root);
         if by_entry && !self.events.contains(&Event::Changed(root)) {
             self.events.push(Event::Changed(root));
         }
@@ -109,31 +112,26 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
     }
 
-    /// How far this node is with a root, in the words of its next ask. Two
-    /// nodes that would ask the same hold the same newest entries.
-    fn front(&mut self, root: Root, peer: &PublicKey) -> Option<Front> {
-        let owner = self.node.owner_of(&root).ok().flatten();
-        let nodes = owner.and_then(|owner| self.node.designated(&owner).ok().flatten());
-        let is_owners = nodes.is_some_and(|nodes| {
-            let mut members = nodes.members().iter();
-            members.any(|member| member.key == *peer)
-        });
-        if let Some(front) = self.fronts.get(&(root, is_owners)) {
+    /// How far this node is with a root. A node that copies all of it and
+    /// lacks nothing has nothing to ask one with the same newest entries.
+    fn front(&mut self, root: Root) -> Front {
+        if let Some(front) = self.fronts.get(&root) {
             return *front;
         }
-        let mut walk = self.node.walk(root, *peer);
-        let front = self
-            .node
-            .ask(&mut walk, self.options.reply_bytes)
-            .map(|ask| {
-                let hash = *blake3::hash(&ask).as_bytes();
-                let whole = self
-                    .node
-                    .wants(&root)
-                    .all(|part| self.node.gaps(&root, part).is_empty());
-                Front { hash, whole }
+        let mut writer = Writer::new("myko/front/1");
+        for (chain, tips) in self.node.newest(&root) {
+            writer.text(&chain.to_string()).list(&tips, |writer, tip| {
+                writer.text(&tip.to_string());
             });
-        self.fronts.insert((root, is_owners), front);
+        }
+        let front = Front {
+            hash: *blake3::hash(&writer.finish()).as_bytes(),
+            // NOTE(ts): a node that wants a part may hold every newest entry
+            // and still not know what is in the part.
+            whole: self.node.wants(&root).all(|part| *part == Part::All)
+                && self.node.gaps(&root, &Part::All).is_empty(),
+        };
+        self.fronts.insert(root, front);
         front
     }
 
@@ -144,12 +142,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         }
         let open: Vec<_> = self.open.iter().map(|(key, link)| (*key, *link)).collect();
         for (peer, link) in open {
-            self.tell_news(link, &peer);
+            self.tell_news(link);
             self.start_walks(link, &peer);
         }
     }
 
-    fn tell_news(&mut self, id: LinkId, peer: &PublicKey) {
+    fn tell_news(&mut self, id: LinkId) {
         let most = self.options.asks;
         let Some(link) = self.links.get(&id) else {
             return;
@@ -173,7 +171,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             .collect();
         let mut news = Vec::new();
         for (root, by_entry, reads) in roots {
-            let front = self.front(root, peer);
+            let front = self.front(root);
             let Some(open) = self.opened(id) else {
                 return;
             };
@@ -182,19 +180,14 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             // entries has nothing to ask. One that was told the same before
             // has not either, unless an entry it holds as a header came in
             // whole here.
-            let has_it = front.is_some_and(|front| {
-                let heard = open.heard.get(&root);
-                heard.is_some_and(|heard| heard.whole && heard.hash == front.hash)
-                    || !by_entry && open.told.get(&root) == Some(&front)
-            });
-            match front {
-                Some(front) => open.told.insert(root, front),
-                None => open.told.remove(&root),
-            };
+            let heard = open.heard.get(&root);
+            let has_it = heard.is_some_and(|heard| heard.whole && heard.hash == front.hash)
+                || !by_entry && open.told.get(&root) == Some(&front);
+            open.told.insert(root, front);
             if !has_it {
                 news.push(News {
                     root,
-                    front: front.filter(|_| reads == Some(Reads::All)),
+                    front: (reads == Some(Reads::All)).then_some(front),
                 });
             }
         }
@@ -209,9 +202,6 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Ok(news) = News::decode_all(body) else {
             return self.close(id, Closing::Garbage);
         };
-        let Some(peer) = self.opened(id).map(|open| open.key) else {
-            return;
-        };
         let now = self.now;
         for News { root, front } in news {
             // NOTE(ts): only of roots this node copies, so what a peer says
@@ -219,7 +209,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             if !self.is_wanted(&root) {
                 continue;
             }
-            let mine = self.front(root, &peer);
+            let mine = self.front(root);
             let (after, most) = (self.options.lull_after, self.options.lull_ms);
             let Some(open) = self.opened(id) else {
                 return;
@@ -228,7 +218,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 Some(front) => open.heard.insert(root, front),
                 None => open.heard.remove(&root),
             };
-            if let (Some(mine), Some(front)) = (mine, front)
+            if let Some(front) = front
                 && mine.whole
                 && mine.hash == front.hash
             {
@@ -284,6 +274,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 walk: self.node.walk(root, *peer),
                 wants: self.wants,
                 got: false,
+                idle: false,
+                asked: 0,
             };
             let now = self.now;
             if let Some(open) = self.opened(id) {
@@ -310,8 +302,13 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         let space = self.options.reply_bytes;
+        let changes = self.changes.get(&root).copied().unwrap_or(0);
         let Some(ask) = self.node.ask(&mut running.walk, space) else {
             if let Some(course) = self.course(id, &root) {
+                // NOTE(ts): a walk ends when a reply brings nothing. This one
+                // may have, but for another peer that brought the same while
+                // it was on its way, and there may be more behind it.
+                course.due |= running.idle && running.asked != changes;
                 course.empty = if running.got {
                     0
                 } else {
@@ -320,6 +317,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             }
             return;
         };
+        running.asked = changes;
         let theirs = self.links.get(&id).map_or(0, Link::frame_bytes);
         if !super::link::fits(ask.len(), theirs) {
             return self.stuck(peer, root, ask.len(), theirs);
@@ -373,7 +371,8 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return;
         };
         let brought = self.journal.take_stored();
-        running.got |= brought.notes || !brought.chains.is_empty();
+        running.idle = !brought.notes && brought.chains.is_empty();
+        running.got |= !running.idle;
         if brought.notes {
             self.noted.insert(root);
         }
