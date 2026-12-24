@@ -811,15 +811,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .map(|node| (node, None))
             .collect();
         for chain in self.engine.chains_under(root) {
-            let line: Vec<_> = self.engine.line(&chain, None).collect();
-            let newest = line
-                .iter()
-                .rev()
-                .find_map(|(_, id)| match &self.engine.kept(id)?.body {
+            // NOTE(ts): back from the newest, so a long chain costs no more.
+            let mut at = self.engine.last(&chain).map(|head| head.entry);
+            let mut newest = None;
+            while let Some(kept) = at.and_then(|id| self.engine.kept(&id)) {
+                newest = match &kept.body {
                     Body::Read(Content::Change(change)) => Some((change.writer, change.time)),
                     Body::Read(Content::Receipt(receipt)) => Some((receipt.signer, receipt.time)),
                     _ => None,
-                });
+                };
+                if newest.is_some() {
+                    break;
+                }
+                at = kept.before;
+            }
             if let Some((node, time)) = newest
                 && let Some(heard) = value.get_mut(&node)
             {

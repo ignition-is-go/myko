@@ -28,7 +28,7 @@ use myko_journal::{Journal, JournalError, Note, Noted};
 
 use super::Node;
 use crate::{
-    standing::{Body, Kept},
+    standing::{Body, Kept, engine::Engine},
     verdict::{Awaiting, Verdict},
 };
 
@@ -270,10 +270,10 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
     Ok(())
 }
 
-fn notes_of(root: &Root, part: &Part, held: &Held) -> Vec<Note> {
+/// What to note of how far a part is known.
+fn extents_of(root: &Root, part: &Part, held: &Held) -> Vec<Note> {
     let batch = held.batch.as_ref();
-    let none = BTreeSet::new();
-    let mut notes = vec![
+    vec![
         (
             note_key(root, EXTENT, Some(part)),
             Some(held.extent.encode()),
@@ -282,7 +282,14 @@ fn notes_of(root: &Root, part: &Part, held: &Held) -> Vec<Note> {
             note_key(root, BATCH, Some(part)),
             batch.map(|(_, extent)| extent.encode()),
         ),
-    ];
+    ]
+}
+
+/// All there is to note of a part.
+fn notes_of(root: &Root, part: &Part, held: &Held) -> Vec<Note> {
+    let batch = held.batch.as_ref();
+    let none = BTreeSet::new();
+    let mut notes = extents_of(root, part, held);
     if matches!(part, Part::Under(_)) {
         notes.push((
             note_key(root, MEMBERS, Some(part)),
@@ -377,13 +384,13 @@ impl Walks {
     }
 
     /// The entries of `part` in `chain` past `after`, by number.
-    fn line(
-        &self,
+    fn line<'a>(
+        &'a self,
         root: &Root,
         part: &Part,
         chain: ChainId,
         after: Option<Sequence>,
-    ) -> impl Iterator<Item = (Sequence, EntryId)> + '_ {
+    ) -> impl Iterator<Item = (Sequence, EntryId)> + use<'a> {
         let from = after.map_or(Some(Sequence::FIRST), Sequence::next);
         self.places(root, part)
             .into_iter()
@@ -393,6 +400,45 @@ impl Walks {
             .flatten()
             .take_while(move |(of, _, _)| *of == chain)
             .map(|(_, number, id)| (*number, *id))
+    }
+
+    /// As [`Walks::line`] for any part, where `members` is what is contained
+    /// in the start of a [`Part::Under`]. It takes steps for the members and
+    /// for the entries it gives, and none for the others of the chain.
+    fn line_of<'a>(
+        &'a self,
+        engine: &'a Engine,
+        root: &Root,
+        part: &Part,
+        members: &BTreeSet<EntityRef>,
+        chain: ChainId,
+        after: Option<Sequence>,
+    ) -> Box<dyn Iterator<Item = (Sequence, EntryId)> + 'a> {
+        let these = match part {
+            Part::All => return Box::new(engine.line(&chain, after)),
+            Part::Under(_) => members,
+            Part::These(these) => these,
+            part => return Box::new(self.line(root, part, chain, after)),
+        };
+        let mut lines: Vec<_> = these
+            .iter()
+            .map(|entity| {
+                let one = Part::subject(&entity.ty, &Subject::Entity(entity.id.clone()));
+                self.line(root, &one, chain, after)
+            })
+            .collect();
+        let mut next: BTreeSet<_> = lines
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(line, entries)| Some((entries.next()?, line)))
+            .collect();
+        Box::new(std::iter::from_fn(move || {
+            let (entry, line) = next.pop_first()?;
+            if let Some(after) = lines.get_mut(line).and_then(Iterator::next) {
+                next.insert((after, line));
+            }
+            Some(entry)
+        }))
     }
 
     /// The chains with an entry of `part`.

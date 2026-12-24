@@ -6,7 +6,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    iter::Peekable,
     sync::Arc,
 };
 
@@ -44,12 +43,15 @@ struct Served {
 
 impl Served {
     fn has(&self, kept: &Kept) -> bool {
+        is_of(kept, &self.part, self.these())
+    }
+
+    /// What is contained in the start of a [`Part::Under`].
+    fn these(&self) -> &BTreeSet<EntityRef> {
         static NONE: BTreeSet<EntityRef> = BTreeSet::new();
-        let members = self
-            .members
+        self.members
             .as_ref()
-            .map_or(&NONE, |members| &members.these);
-        is_of(kept, &self.part, members)
+            .map_or(&NONE, |members| &members.these)
     }
 
     /// The number up to which the asker has the part in `chain`, when its
@@ -126,8 +128,6 @@ impl Page {
         self.entries.is_empty() || self.space > 0
     }
 }
-
-type Line<'a> = Peekable<Box<dyn Iterator<Item = (Sequence, EntryId)> + 'a>>;
 
 impl<J: Journal, S: Signer> Node<J, S> {
     /// What the node with `key` may read under `root`, by the statements that
@@ -382,38 +382,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         chains.intersection(&named).copied().collect()
     }
 
-    /// The entries of a part in `chain` past `after`, by number.
-    fn part_line<'a>(
-        &'a self,
-        root: &Root,
-        served: &'a Served,
-        chain: ChainId,
-        after: Option<Sequence>,
-    ) -> Line<'a> {
-        let line: Box<dyn Iterator<Item = (Sequence, EntryId)>> = match &served.part {
-            Part::All => Box::new(self.engine.line(&chain, after)),
-            Part::Under(_) => Box::new(
-                self.engine
-                    .line(&chain, after)
-                    .filter(|(_, id)| self.engine.kept(id).is_some_and(|kept| served.has(kept))),
-            ),
-            Part::These(these) => {
-                let all: BTreeSet<_> = these
-                    .iter()
-                    .flat_map(|entity| {
-                        let one = Part::subject(&entity.ty, &Subject::Entity(entity.id.clone()));
-                        self.walks
-                            .line(root, &one, chain, after)
-                            .collect::<Vec<_>>()
-                    })
-                    .collect();
-                Box::new(all.into_iter())
-            }
-            part => Box::new(self.walks.line(root, part, chain, after)),
-        };
-        line.peekable()
-    }
-
     fn give(
         &self,
         root: &Root,
@@ -560,7 +528,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .iter()
             .zip(&fronts)
             .filter(|(_, front)| **front < known.upto)
-            .map(|(part, front)| self.part_line(root, part, chain, *front))
+            .map(|(part, front)| {
+                self.walks
+                    .line_of(&self.engine, root, &part.part, part.these(), chain, *front)
+                    .peekable()
+            })
             .collect();
         loop {
             let next = lines

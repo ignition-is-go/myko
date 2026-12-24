@@ -13,7 +13,7 @@ use myko_journal::{Journal, JournalError, Note, Record};
 
 use super::{
     BATCH, EXTENT, GIVEN, Held, ID_BYTES, MEMBERS, Name, Stage, Taken, WANTS, Walk, at_major,
-    change_of, is_of, note_key, notes_of,
+    change_of, extents_of, is_of, note_key, notes_of,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -131,13 +131,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     continue;
                 };
                 gone.extend(
-                    self.engine
-                        .line(chain, None)
+                    self.walks
+                        .line_of(&self.engine, &root, &going, &held.members, *chain, None)
                         .take_while(|(number, _)| *number <= floor)
                         .filter_map(|(_, id)| self.engine.kept(&id))
                         .filter(|kept| {
-                            is_of(kept, &going, &held.members)
-                                && !is_kept(kept)
+                            !is_kept(kept)
                                 && change_of(kept).is_some_and(|change| {
                                     !Content::Change(Box::new(change.clone())).is_open_evidence()
                                 })
@@ -203,15 +202,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 changed.insert(part);
             }
         }
-        self.save(root, &changed)
+        self.save(root, &changed, extents_of)
     }
 
-    fn save(&mut self, root: &Root, parts: &BTreeSet<Part>) -> Result<(), JournalError> {
+    fn save(
+        &mut self,
+        root: &Root,
+        parts: &BTreeSet<Part>,
+        notes: fn(&Root, &Part, &Held) -> Vec<Note>,
+    ) -> Result<(), JournalError> {
         let notes: Vec<_> = self
             .walks
             .parts(root)
             .filter(|(part, _)| parts.contains(*part))
-            .flat_map(|(part, held)| notes_of(root, part, held))
+            .flat_map(|(part, held)| notes(root, part, held))
             .collect();
         if notes.is_empty() {
             return Ok(());
@@ -694,7 +698,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
             }
         }
-        self.save(root, &changed)?;
+        self.save(root, &changed, extents_of)?;
         Ok(!changed.is_empty())
     }
 
@@ -723,7 +727,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(());
         }
         self.tidy(root, &changed);
-        self.save(root, &changed)
+        self.save(root, &changed, extents_of)
     }
 
     /// Forgets the ids outside a part that its numbers explain as well.
@@ -803,7 +807,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.journal.note(gone)?;
         }
         self.tidy(root, &changed);
-        self.save(root, &changed)?;
+        self.save(root, &changed, notes_of)?;
         Ok(again)
     }
 
@@ -850,7 +854,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             held.leaving.retain(|one| !found.contains(one));
             held.next_batch(space);
         }
-        self.save(root, &BTreeSet::from([part]))?;
+        self.save(root, &BTreeSet::from([part]), notes_of)?;
         self.narrow(*root)
     }
 
