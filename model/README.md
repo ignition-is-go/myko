@@ -7,7 +7,7 @@ deduplicates states. Both run on one thread.
 | --- | --- | --- |
 | `entity_edge/check.py` | `python3 model/entity_edge/check.py [-v]` | 29 to 43 s |
 | `federation/check.py` | `python3 model/federation/check.py [-v] [model ...]` | see the table below |
-| `federation/rounds.py` | `python3 model/federation/rounds.py [-v] [group ...]` | about 65 min, peak 8.4 GB. See [ROUNDS.md](federation/ROUNDS.md), the protocol for strict records |
+| `federation/rounds.py` | `python3 model/federation/rounds.py [-v] [group ...]` | about 50 min, peak 8.4 GB when the groups run one by one. See [ROUNDS.md](federation/ROUNDS.md), the protocol for strict records |
 
 ## entity_edge (carried)
 
