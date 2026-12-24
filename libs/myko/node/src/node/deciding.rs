@@ -373,9 +373,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 (version > finished).then_some((version, motion, attempt.term.round, attempt.since))
             });
         let (version, motion, round, since) = voted.or(asked)?;
-        let answered = attempt
+        let mut answered = attempt
             .filter(|attempt| attempt.term.round == round)
-            .map_or_else(|| vec![seat.node], Attempt::answered);
+            .map(Attempt::answered)
+            .unwrap_or_default();
+        if !answered.contains(&seat.node) {
+            answered.push(seat.node);
+        }
         let missing = seat
             .nodes
             .members()

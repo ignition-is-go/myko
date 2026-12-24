@@ -1,0 +1,1259 @@
+//! Random histories of strict records, between real voters on real nodes.
+//!
+//! One, three or five voters decide versions of three records: two notes, and
+//! the levels of a package. Rival proposers ask at any time. A message is
+//! lost, repeated, or arrives after many later ones. A node stops and starts
+//! again between any two steps, with its open tries gone. A node with a grant
+//! writes relaxed changes to the same fields, and one voter's chain may fork.
+//! In some histories one voter lies.
+//!
+//! Every answer of every voter, and every proposal, is compared with
+//! [`plain_rounds`], which shares no code with the node. Every vote that was
+//! signed is written down, and from those alone the test counts what is
+//! decided. No version may be decided two ways.
+//!
+//! From wherever a history ends, a majority that is up decides one more
+//! version of each record. Every node, and one that was not there, then holds
+//! the same versions and shows the same values.
+//!
+//! A liar signs for one voter and sends proposals that follow no rule. While
+//! it signs one change in a round, no version is decided two ways. Once it
+//! signs two, a version can be: every majority assumes honest voters. The
+//! test then requires that the liar's two signatures are there to be found,
+//! and that no honest voter signed two.
+//!
+//! `MYKO_ROUNDS` sets how many histories run, `MYKO_ROUNDS_THREADS` on how
+//! many threads, and `MYKO_ROUNDS_FROM` the number of the first.
+
+#![allow(
+    clippy::panic_in_result_fn,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use myko_entry::{Content, Control};
+use myko_entry::{
+    Decision, Declined, Entry, Finished, LatestVote, ListVersion, Majors, Message, Motion, NodeId,
+    PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion, Root, Round, Subject, Term,
+};
+use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
+use myko_proof_slice::{
+    EVERY_ROLE, Mesh, Outcome, Who, note,
+    plain_rounds::{self as paper, Cast, Proposed, Says, Voter, choice},
+    relaxed,
+};
+
+/// Histories in an ordinary test run. The evidence run sets many more.
+const DEFAULT_HISTORIES: u64 = 300;
+const LAMPS: &str = "proof-slice-lamps";
+const RECORDS: usize = 3;
+const LEVELS: usize = 2;
+const FIELD: &str = "holder";
+/// Above every level a history asks for before its end.
+const LAST_LEVEL: u32 = 5;
+
+/// Random numbers that repeat for a seed.
+struct Dice(u64);
+
+impl Dice {
+    const fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        let bound = u64::try_from(bound).unwrap_or(u64::MAX).max(1);
+        usize::try_from(self.roll() % bound).unwrap_or(0)
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lies {
+    /// It sends proposals that no rule allows, and signs one change in a
+    /// round.
+    InProposals,
+    /// As above, and it sends different changes to different voters in one
+    /// round.
+    InSignatures,
+}
+
+/// A proposer's try, as the test follows it from the messages alone.
+#[derive(Clone)]
+struct Try {
+    round: paper::Round,
+    wish: Option<(u64, String)>,
+    shown: BTreeMap<usize, (Option<Cast>, u64)>,
+    proposed: Option<(u64, String)>,
+    votes: BTreeSet<usize>,
+}
+
+/// What the lying voter keeps of one record.
+#[derive(Default)]
+struct Liar {
+    term: Option<Term>,
+    heard: BTreeMap<usize, Promised>,
+    /// Its latest vote that some voter could follow. It shows this one.
+    latest: Option<(LatestVote, Motion)>,
+    newest: Option<Finished>,
+    /// What it proposed in its round, while it signs one change in each.
+    said: Option<(u64, Motion)>,
+}
+
+#[derive(Default, Clone, Debug)]
+struct Tally {
+    histories: u64,
+    delivered: u64,
+    lost: u64,
+    repeated: u64,
+    restarts: u64,
+    decided: u64,
+    votes: u64,
+    half_decided_at_the_end: u64,
+    finished_for_another: u64,
+    forked: u64,
+    lying: u64,
+    refused_lies: u64,
+    split_by_two_signatures: u64,
+    most_tries: u64,
+}
+
+impl Tally {
+    fn add(&mut self, other: &Self) {
+        self.histories += other.histories;
+        self.delivered += other.delivered;
+        self.lost += other.lost;
+        self.repeated += other.repeated;
+        self.restarts += other.restarts;
+        self.decided += other.decided;
+        self.votes += other.votes;
+        self.half_decided_at_the_end += other.half_decided_at_the_end;
+        self.finished_for_another += other.finished_for_another;
+        self.forked += other.forked;
+        self.lying += other.lying;
+        self.refused_lies += other.refused_lies;
+        self.split_by_two_signatures += other.split_by_two_signatures;
+        self.most_tries = self.most_tries.max(other.most_tries);
+    }
+}
+
+/// Who signed which change of one version, in which round.
+type Votes = BTreeMap<(paper::Round, String), BTreeSet<usize>>;
+
+struct History {
+    dice: Dice,
+    mesh: Mesh,
+    owner: PrincipalId,
+    root: Root,
+    /// The voters, by place.
+    voters: Vec<Who>,
+    ids: Vec<NodeId>,
+    /// Each voter's place in the order of node ids.
+    rank: Vec<usize>,
+    holder: Who,
+    grant: Entry,
+    liar: Option<(usize, Lies)>,
+    lies: Vec<Liar>,
+    wire: Vec<(usize, usize, Message)>,
+    entries: Vec<Entry>,
+    paper: Vec<[Voter; RECORDS]>,
+    tries: BTreeMap<(usize, usize), Try>,
+    votes: BTreeMap<(usize, u64), Votes>,
+    motions: BTreeMap<String, Motion>,
+    records: Vec<RecordId>,
+    values: u64,
+    tally: Tally,
+    is_split: bool,
+}
+
+fn level_of(motion: &Motion) -> Option<u32> {
+    motion.levels()?.get().get(LAMPS).copied()
+}
+
+impl History {
+    fn new(number: u64) -> Outcome<Self> {
+        let mut dice = Dice(number.wrapping_mul(0x5851_f42d_4c95_7f2d));
+        let size = [1, 3, 3, 3, 5, 5][dice.below(6)];
+        let mut mesh = Mesh::new();
+        mesh.unaudited = true;
+        let voters = (0..size)
+            .map(|at| mesh.start(&format!("voter {at}")))
+            .collect::<Outcome<Vec<_>>>()?;
+        let holder = mesh.start("holder")?;
+        let members: Vec<_> = voters.iter().map(|who| (*who, EVERY_ROLE)).collect();
+        let (owner, first) = mesh.found_principal(voters[0], &members)?;
+        let (thing, second) = mesh.found_thing(voters[0], owner, &note())?;
+        let root = Root::Thing(thing);
+        let grant = mesh.grant(voters[0], root, holder, "note 0")?;
+        for who in voters.iter().skip(1).chain([&holder]) {
+            for entry in [&first, &second, &grant] {
+                mesh.deliver(*who, entry)?;
+            }
+        }
+        let ids = voters
+            .iter()
+            .map(|who| Ok(mesh.node(*who)?.id()))
+            .collect::<Outcome<Vec<_>>>()?;
+        let rank = ids
+            .iter()
+            .map(|id| ids.iter().filter(|other| *other < id).count())
+            .collect();
+        let (levels, one) = Control::levels();
+        let records = vec![
+            RecordId::new(root, &note(), &Subject::Entity("note 0".into())),
+            RecordId::new(root, &note(), &Subject::Entity("note 1".into())),
+            RecordId::new(root, &levels, &one),
+        ];
+        let liar = (size > 1 && dice.chance(40)).then(|| {
+            let lies = if dice.chance(70) {
+                Lies::InProposals
+            } else {
+                Lies::InSignatures
+            };
+            (dice.below(size), lies)
+        });
+        let tally = Tally {
+            histories: 1,
+            lying: u64::from(liar.is_some()),
+            ..Tally::default()
+        };
+        Ok(Self {
+            dice,
+            mesh,
+            owner,
+            root,
+            ids,
+            rank,
+            holder,
+            liar,
+            lies: (0..RECORDS).map(|_| Liar::default()).collect(),
+            wire: Vec::new(),
+            entries: vec![first, second, grant.clone()],
+            grant,
+            paper: vec![<[Voter; RECORDS]>::default(); size],
+            tries: BTreeMap::new(),
+            votes: BTreeMap::new(),
+            motions: BTreeMap::new(),
+            records,
+            values: 0,
+            tally,
+            is_split: false,
+            voters,
+        })
+    }
+
+    fn place(&self, id: &NodeId) -> Outcome<usize> {
+        Ok(self
+            .ids
+            .iter()
+            .position(|one| one == id)
+            .ok_or("a stranger")?)
+    }
+
+    fn record(&self, id: &RecordId) -> Outcome<usize> {
+        Ok(self
+            .records
+            .iter()
+            .position(|one| one == id)
+            .ok_or("no such record")?)
+    }
+
+    fn round(&self, round: &Round) -> Outcome<paper::Round> {
+        Ok((round.number, self.rank[self.place(&round.proposer)?]))
+    }
+
+    fn is_liar(&self, at: usize) -> bool {
+        self.liar.is_some_and(|(liar, _)| liar == at)
+    }
+
+    fn honest(&self) -> Vec<usize> {
+        (0..self.voters.len())
+            .filter(|at| !self.is_liar(*at))
+            .collect()
+    }
+
+    const fn is_majority(&self, count: usize) -> bool {
+        count * 2 > self.voters.len()
+    }
+
+    fn label(&mut self, motion: &Motion) -> String {
+        let label = motion.hash().to_string();
+        self.motions
+            .entry(label.clone())
+            .or_insert_with(|| motion.clone());
+        label
+    }
+
+    fn cast(&self, latest: Option<LatestVote>) -> Outcome<Option<Cast>> {
+        latest
+            .map(|latest| {
+                Ok(Cast {
+                    version: latest.record.0,
+                    round: self.round(&latest.round)?,
+                    change: latest.change.to_string(),
+                })
+            })
+            .transpose()
+    }
+
+    /// A change that nobody asked for yet, or one of the levels.
+    fn wish(&mut self, record: usize) -> Outcome<Motion> {
+        if record == LEVELS {
+            let major = u32::try_from(self.dice.below(4) + 1)?;
+            return level(major);
+        }
+        self.values += 1;
+        let value = format!("value {}", self.values);
+        Ok(Motion::from(&relaxed(
+            &format!("note {record}"),
+            FIELD,
+            value.as_bytes(),
+        )?))
+    }
+
+    /// The labels that a majority signed in one round of this version.
+    fn decided(&self, record: usize, version: u64) -> BTreeSet<String> {
+        self.votes
+            .get(&(record, version))
+            .into_iter()
+            .flatten()
+            .filter(|(_, signers)| self.is_majority(signers.len()))
+            .map(|((_, change), _)| change.clone())
+            .collect()
+    }
+
+    fn highest_decided(&self, record: usize) -> u64 {
+        self.votes
+            .keys()
+            .filter(|(of, version)| *of == record && !self.decided(record, *version).is_empty())
+            .map(|(_, version)| *version)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Writes down a vote that was signed, and counts.
+    fn signed(
+        &mut self,
+        by: usize,
+        record: usize,
+        version: u64,
+        round: paper::Round,
+        change: &str,
+    ) -> Outcome {
+        let votes = self.votes.entry((record, version)).or_default();
+        votes
+            .entry((round, change.to_owned()))
+            .or_default()
+            .insert(by);
+        self.tally.votes += 1;
+        let signed = votes
+            .iter()
+            .filter(|((of, _), signers)| *of == round && signers.contains(&by))
+            .count();
+        if signed > 1 && !matches!(self.liar, Some((liar, Lies::InSignatures)) if liar == by) {
+            return Err(format!("voter {by} signed two changes in round {round:?}").into());
+        }
+        if self.decided(record, version).len() > 1 {
+            // A split shows two signatures of one voter in one round.
+            let evidence = self.votes.get(&(record, version)).is_some_and(|votes| {
+                votes.iter().any(|((round, change), signers)| {
+                    votes.iter().any(|((other, another), others)| {
+                        round == other
+                            && change != another
+                            && signers.iter().any(|one| {
+                                others.contains(one)
+                                    && matches!(self.liar, Some((liar, Lies::InSignatures)) if liar == *one)
+                            })
+                    })
+                })
+            });
+            if !evidence {
+                return Err(
+                    format!("version {version} of record {record} is decided two ways").into(),
+                );
+            }
+            self.is_split = true;
+        }
+        Ok(())
+    }
+
+    /// A finished record that any node hands out was decided by the votes
+    /// that were signed.
+    fn is_true(&mut self, record: usize, finished: &Finished) -> Outcome<(u64, String)> {
+        let (version, change) = (finished.version().0, self.label(&finished.motion));
+        if !self.decided(record, version).contains(&change) {
+            return Err(format!("version {version} of record {record} was never decided").into());
+        }
+        finished.verify(
+            self.owner,
+            self.root,
+            &self
+                .mesh
+                .node(self.voters[0])?
+                .designated(&self.owner)?
+                .ok_or("the owner")?,
+            ListVersion::FIRST,
+        )?;
+        Ok((version, change))
+    }
+
+    /// What a proposal asks, with its signatures checked against what was
+    /// signed.
+    fn on_paper(&mut self, proposal: &Proposal) -> Outcome<Proposed> {
+        let record = self.record(&proposal.term.record)?;
+        let round = self.round(&proposal.term.round)?;
+        let change = self.label(&proposal.motion);
+        let ballot =
+            proposal
+                .motion
+                .ballot(self.owner, self.root, proposal.record, ListVersion::FIRST);
+        let proposer = self.place(&proposal.term.round.proposer)?;
+        let is_signed = proposal.vote
+            == ballot.vote(
+                &proposal.term.round,
+                self.ids[proposer],
+                &self.mesh.key(self.voters[proposer])?,
+            );
+        let mut shown = Vec::new();
+        let mut has_a_bad_promise = false;
+        for promise in &proposal.promises {
+            let who = self.place(&promise.voter)?;
+            let good = proposal.term.promise(
+                promise.voter,
+                promise.latest,
+                &self.mesh.key(self.voters[who])?,
+            );
+            if good.signature != promise.signature || shown.iter().any(|(one, _)| *one == who) {
+                has_a_bad_promise = true;
+            }
+            shown.push((who, self.cast(promise.latest)?));
+        }
+        let (mut below, mut below_is_proven) = (0, false);
+        if let Some(finished) = &proposal.below {
+            below = finished.version().0;
+            below_is_proven = self.is_true(record, finished).is_ok();
+        }
+        let before = proposal
+            .below
+            .as_ref()
+            .and_then(|below| level_of(&below.motion));
+        Ok(Proposed {
+            round,
+            version: proposal.record.0,
+            change,
+            is_signed,
+            below: (below, below_is_proven),
+            shown,
+            has_a_bad_promise,
+            goes_back: level_of(&proposal.motion) < before,
+        })
+    }
+
+    fn is_willing(&self, at: usize, motion: Option<&Motion>) -> Outcome<bool> {
+        let Some(wanted) = motion.and_then(level_of) else {
+            return Ok(true);
+        };
+        let (ty, _) = Control::levels();
+        let lamps = myko_entry::TypeName::new(LAMPS, "Lamp", 1);
+        debug_assert_ne!(ty, lamps);
+        Ok(match self.mesh.level(self.voters[at], self.root, &lamps)? {
+            LevelReading::At(level) => wanted >= level,
+            _ => true,
+        })
+    }
+
+    /// Asks a voter to have a version decided, or to finish one.
+    fn ask(
+        &mut self,
+        at: usize,
+        record: usize,
+        wish: Option<&(u64, Motion)>,
+    ) -> Outcome<Option<Learned>> {
+        let known = self.paper[at][record].clone();
+        let label = wish.map(|(version, motion)| (*version, self.label(motion)));
+        let is_willing = self.is_willing(at, wish.map(|(_, motion)| motion))?;
+        let node = self.mesh.node_mut(self.voters[at])?;
+        let answered = match wish {
+            Some((version, motion)) => {
+                node.decide(self.root, motion.clone(), RecordVersion(*version))
+            }
+            None => node.finish(self.records[record].clone()),
+        };
+        let step = match answered {
+            Err(WriteError::Level(_)) if !is_willing => return Ok(None),
+            Err(WriteError::Proposal(_)) if self.voters.len() == 1 && record == LEVELS => {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        if !is_willing {
+            return Err("it asks for what it would not vote for".into());
+        }
+        if self.voters.len() == 1 {
+            return self.alone(record, label.as_ref(), &known, step);
+        }
+        if let Some((_, _, Message::Prepare { term, .. })) =
+            step.send.first().map(|(to, message)| (at, to, message))
+        {
+            let round = self.round(&term.round)?;
+            if round <= known.promised {
+                return Err(format!("round {round:?} is not above {known:?}").into());
+            }
+            self.tries.insert(
+                (at, record),
+                Try {
+                    round,
+                    wish: label,
+                    shown: BTreeMap::new(),
+                    proposed: None,
+                    votes: BTreeSet::new(),
+                },
+            );
+        } else if let Some(open) = self.tries.get_mut(&(at, record))
+            && label
+                .as_ref()
+                .is_none_or(|(version, _)| *version > known.newest)
+        {
+            // It goes on in the round it holds.
+            let done = open
+                .proposed
+                .as_ref()
+                .is_some_and(|(version, _)| *version <= known.newest);
+            if !done || open.round != known.promised || record == LEVELS {
+                return Err("it reuses a round it does not hold".into());
+            }
+            open.wish = label;
+        }
+        self.took(at, step)
+    }
+
+    /// A sole voter decides at once, and sends nothing.
+    fn alone(
+        &mut self,
+        record: usize,
+        wish: Option<&(u64, String)>,
+        known: &Voter,
+        step: Step,
+    ) -> Outcome<Option<Learned>> {
+        let expected = choice(&[(None, known.newest)], wish);
+        let Step { send, outcome } = step;
+        if !send.is_empty() {
+            return Err("a sole voter sent something".into());
+        }
+        match (&outcome, expected) {
+            (
+                Some(Learned::Decided {
+                    finished,
+                    entry: Some(entry),
+                }),
+                Some((version, change)),
+            ) => {
+                let decision: &Decision = &finished.decision;
+                let round = self.round(&decision.round)?;
+                self.signed(0, record, version, round, &change)?;
+                if self.is_true(record, finished)? != (version, change) {
+                    return Err("a sole voter decided another change".into());
+                }
+                self.paper[0][record].newest = version;
+                self.entries.push((**entry).clone());
+                self.tally.decided += 1;
+            }
+            (Some(Learned::NotNext(_)), None) => {}
+            (got, expected) => return Err(format!("{got:?}, not {expected:?}").into()),
+        }
+        Ok(outcome)
+    }
+
+    /// Checks what a voter sent and learned, and puts it on the wire.
+    fn took(&mut self, at: usize, step: Step) -> Outcome<Option<Learned>> {
+        let Step { send, outcome } = step;
+        match &outcome {
+            Some(Learned::Decided { finished, entry }) => {
+                let record = self.record(&finished.motion.record(self.root))?;
+                let (version, change) = self.is_true(record, finished)?;
+                let open = self.tries.get(&(at, record)).ok_or("no try is open")?;
+                if open.proposed != Some((version, change.clone()))
+                    || !self.is_majority(open.votes.len())
+                {
+                    return Err("it decided what it did not propose".into());
+                }
+                if open
+                    .wish
+                    .as_ref()
+                    .is_some_and(|(_, wanted)| *wanted != change)
+                {
+                    self.tally.finished_for_another += 1;
+                }
+                let page = &mut self.paper[at][record];
+                page.newest = page.newest.max(version);
+                self.tally.decided += 1;
+                self.entries.extend(entry.as_deref().cloned());
+            }
+            Some(Learned::NotNext(Some(finished))) => {
+                let record = self.record(&finished.motion.record(self.root))?;
+                let (version, _) = self.is_true(record, finished)?;
+                let page = &mut self.paper[at][record];
+                if version < page.newest {
+                    return Err("it learned of an older version than it knew".into());
+                }
+                page.newest = version;
+            }
+            _ => {}
+        }
+        for (to, message) in send {
+            if let Message::Propose(proposal) = &message {
+                self.proposed(at, proposal)?;
+            }
+            let to = self.place(&to)?;
+            let message = Message::decode(&message.encode())?;
+            self.wire.push((at, to, message));
+        }
+        Ok(outcome)
+    }
+
+    /// Checks a proposal of an honest node against the page. The same one
+    /// goes to every other voter.
+    fn proposed(&mut self, at: usize, proposal: &Proposal) -> Outcome {
+        let record = self.record(&proposal.term.record)?;
+        let asked = self.on_paper(proposal)?;
+        let open = self.tries.get(&(at, record)).ok_or("no try is open")?;
+        let made = (asked.version, asked.change.clone());
+        if open.proposed.as_ref() == Some(&made) {
+            return Ok(());
+        }
+        let page = &self.paper[at][record];
+        let shown: Vec<_> = open
+            .shown
+            .values()
+            .cloned()
+            .chain([(page.cast.clone(), page.newest)])
+            .collect();
+        let expected = choice(&shown, open.wish.as_ref());
+        if open.round != asked.round || expected.as_ref() != Some(&made) {
+            return Err(format!("proposed {asked:?}, not {expected:?}").into());
+        }
+        let voters = self.voters.len();
+        let says = self.paper[at][record].asked_to_vote(&asked, voters);
+        if says != Says::Votes {
+            return Err(format!("proposed what it may not sign: {says:?}, {asked:?}").into());
+        }
+        let open = self.tries.get_mut(&(at, record)).ok_or("no try is open")?;
+        open.proposed = Some(made);
+        open.votes = BTreeSet::from([at]);
+        self.signed(at, record, asked.version, asked.round, &asked.change)
+    }
+
+    /// Hands a voter one message, and compares its answer with the page's.
+    fn deliver(&mut self, from: usize, to: usize, message: Message) -> Outcome<Option<Learned>> {
+        self.tally.delivered += 1;
+        if self.is_liar(to) {
+            self.liar_hears(from, message)?;
+            return Ok(None);
+        }
+        let record = self.record(&message.term().record)?;
+        let round = self.round(&message.term().round)?;
+        let expected = match &message {
+            Message::Prepare { motion, .. } => {
+                let is_willing = self.is_willing(to, motion.as_ref())?;
+                Some(self.paper[to][record].asked_to_promise(round, is_willing))
+            }
+            Message::Propose(proposal) => {
+                let asked = self.on_paper(proposal)?;
+                let voters = self.voters.len();
+                let says = self.paper[to][record].asked_to_vote(&asked, voters);
+                if says == Says::Votes {
+                    self.signed(to, record, asked.version, round, &asked.change)?;
+                }
+                if says == Says::No {
+                    if !self.is_liar(from) {
+                        return Err("an honest proposal is refused".into());
+                    }
+                    self.tally.refused_lies += 1;
+                }
+                Some(says)
+            }
+            Message::Promised { promised, .. } => {
+                let shown = (
+                    self.cast(promised.promise.latest)?,
+                    promised.finished.as_ref().map_or(0, |one| one.version().0),
+                );
+                if let Some(open) = self.tries.get_mut(&(to, record))
+                    && open.round == round
+                    && open.proposed.is_none()
+                {
+                    open.shown.entry(from).or_insert(shown);
+                }
+                None
+            }
+            Message::Voted { vote, .. } => {
+                // It counts only for the change the proposer has open.
+                if let Some(open) = self.tries.get_mut(&(to, record))
+                    && open.round == round
+                    && let Some((version, change)) = &open.proposed
+                    && let Some(motion) = self.motions.get(change)
+                {
+                    let ballot = motion.ballot(
+                        self.owner,
+                        self.root,
+                        RecordVersion(*version),
+                        ListVersion::FIRST,
+                    );
+                    let key = self.mesh.key(self.voters[from])?;
+                    if *vote == ballot.vote(&message.term().round, self.ids[from], &key) {
+                        open.votes.insert(from);
+                    }
+                }
+                None
+            }
+            Message::Declined { .. } => None,
+        };
+        let sender = self.ids[from];
+        let step = self
+            .mesh
+            .node_mut(self.voters[to])?
+            .answer(sender, message)?;
+        if let Some(expected) = expected {
+            let said = self.said(from, &step)?;
+            if said != expected {
+                return Err(format!("voter {to} says {said:?}, not {expected:?}").into());
+            }
+        }
+        self.took(to, step)
+    }
+
+    /// A voter's answer in the page's words.
+    fn said(&self, to: usize, step: &Step) -> Outcome<Says> {
+        if matches!(step.outcome, Some(Learned::Refused(_))) && step.send.is_empty() {
+            return Ok(Says::No);
+        }
+        let [(receiver, message)] = step.send.as_slice() else {
+            return Err(format!("not one answer: {step:?}").into());
+        };
+        if self.place(receiver)? != to {
+            return Err("it answers somebody else".into());
+        }
+        Ok(match message {
+            Message::Promised { promised, .. } => Says::Promises(
+                self.cast(promised.promise.latest)?,
+                promised.finished.as_ref().map_or(0, |one| one.version().0),
+            ),
+            Message::Voted { .. } => Says::Votes,
+            Message::Declined { why, .. } => match why {
+                Declined::Promised(round) => Says::Higher(self.round(round)?),
+                Declined::Finished(finished) => Says::Newest(finished.version().0),
+                Declined::Unwilling => Says::Unwilling,
+            },
+            _ => return Err("a voter asked instead of answering".into()),
+        })
+    }
+
+    fn liar_hears(&mut self, from: usize, message: Message) -> Outcome {
+        let record = self.record(&message.term().record)?;
+        let lies = &mut self.lies[record];
+        if let Message::Promised { term, promised } = message
+            && lies.term.as_ref() == Some(&term)
+        {
+            if let Some(finished) = &promised.finished
+                && lies
+                    .newest
+                    .as_ref()
+                    .is_none_or(|known| known.version() < finished.version())
+            {
+                lies.newest = Some(finished.clone());
+            }
+            lies.heard.insert(from, *promised);
+        }
+        Ok(())
+    }
+
+    fn lie_in_a_new_round(&mut self, liar: usize, record: usize) {
+        let highest = self
+            .honest()
+            .iter()
+            .map(|at| self.paper[*at][record].promised.0)
+            .chain(self.lies[record].term.iter().map(|term| term.round.number))
+            .max()
+            .unwrap_or(0);
+        let term = Term {
+            owner: self.owner,
+            record: self.records[record].clone(),
+            list: ListVersion::FIRST,
+            round: Round {
+                number: highest + 1,
+                proposer: self.ids[liar],
+            },
+        };
+        for to in self.honest() {
+            let prepare = Message::Prepare {
+                term: term.clone(),
+                motion: None,
+            };
+            self.wire.push((liar, to, prepare));
+        }
+        let open = &mut self.lies[record];
+        open.term = Some(term);
+        open.heard.clear();
+        open.said = None;
+    }
+
+    /// The liar asks for a round, or proposes something in the one it has.
+    fn lie(&mut self, liar: usize, lies: Lies, record: usize) -> Outcome {
+        let others = self.honest();
+        let key = self.mesh.key(self.voters[liar])?;
+        if self.lies[record].term.is_none() || self.dice.chance(25) {
+            self.lie_in_a_new_round(liar, record);
+            return Ok(());
+        }
+        let open = &self.lies[record];
+        let term = open.term.clone().ok_or("no round")?;
+        let own = term.promise(
+            self.ids[liar],
+            open.latest.as_ref().map(|(latest, _)| *latest),
+            &key,
+        );
+        let mut promises: Vec<Promise> = open.heard.values().map(|heard| heard.promise).collect();
+        promises.push(own);
+        let obliged = open
+            .heard
+            .values()
+            .filter_map(|heard| heard.promise.latest.zip(heard.motion.clone()))
+            .chain(open.latest.clone())
+            .max_by_key(|(latest, _)| *latest)
+            .map(|(_, motion)| motion);
+        let newest = open.newest.clone();
+        let mut below = newest.clone();
+        let mut version = newest.map_or(0, |finished| finished.version().0) + 1;
+        if self.dice.chance(10) {
+            version += 1;
+        }
+        if self.dice.chance(10) {
+            below = None;
+        }
+        if self.dice.chance(15) {
+            promises.remove(self.dice.below(promises.len()));
+        }
+        if self.dice.chance(10) {
+            promises.push(own);
+        }
+        for to in others {
+            if self.dice.chance(25) {
+                continue;
+            }
+            let open = &self.lies[record];
+            let motion = match (&open.said, lies) {
+                (Some((said, motion)), Lies::InProposals) if *said == version => motion.clone(),
+                // It signed for another version in this round. That is
+                // allowed, and a fresh change is what it signs here.
+                _ => match &obliged {
+                    Some(motion) if self.dice.chance(60) => motion.clone(),
+                    _ => self.wish(record)?,
+                },
+            };
+            if lies == Lies::InProposals {
+                if self.lies[record]
+                    .said
+                    .as_ref()
+                    .is_some_and(|(said, _)| *said != version)
+                {
+                    return Ok(());
+                }
+                self.lies[record].said = Some((version, motion.clone()));
+            }
+            let ballot = motion.ballot(self.owner, self.root, RecordVersion(version), term.list);
+            let proposal = Proposal {
+                term: term.clone(),
+                record: RecordVersion(version),
+                motion: motion.clone(),
+                below: below.clone(),
+                promises: promises.clone(),
+                vote: ballot.vote(&term.round, self.ids[liar], &key),
+            };
+            let asked = self.on_paper(&proposal)?;
+            self.signed(liar, record, version, asked.round, &asked.change)?;
+            // Nobody signs after it what a voter with an empty page refuses.
+            let voters = self.voters.len();
+            if Voter::default().asked_to_vote(&asked, voters) == Says::Votes {
+                let vote = LatestVote {
+                    record: RecordVersion(version),
+                    list: term.list,
+                    round: term.round,
+                    change: motion.hash(),
+                };
+                let open = &mut self.lies[record];
+                if open
+                    .latest
+                    .as_ref()
+                    .is_none_or(|(latest, _)| *latest < vote)
+                {
+                    open.latest = Some((vote, motion));
+                }
+            }
+            self.wire
+                .push((liar, to, Message::Propose(Box::new(proposal))));
+        }
+        Ok(())
+    }
+
+    /// Hands a node an entry, and notes what it knows to be finished after.
+    fn hand(&mut self, to: usize, entry: &Entry) -> Outcome {
+        self.mesh.deliver(self.voters[to], entry)?;
+        for record in 0..RECORDS {
+            let Some(finished) = self.newest(self.voters[to], record)? else {
+                continue;
+            };
+            let (version, _) = self.is_true(record, &finished)?;
+            let page = &mut self.paper[to][record];
+            if version < page.newest {
+                return Err("a node forgot a finished version".into());
+            }
+            page.newest = version;
+        }
+        Ok(())
+    }
+
+    fn newest(&self, at: Who, record: usize) -> Outcome<Option<Finished>> {
+        Ok(self.mesh.node(at)?.newest(&self.records[record]))
+    }
+
+    fn restart(&mut self, at: usize) -> Outcome {
+        self.mesh.restart(self.voters[at])?;
+        self.tries.retain(|(of, _), _| *of != at);
+        self.tally.restarts += 1;
+        self.waits_as_the_page_says(at)
+    }
+
+    /// What an operator reads names each version this node voted for that it
+    /// does not know to be finished.
+    fn waits_as_the_page_says(&self, at: usize) -> Outcome {
+        let waiting = self.mesh.node(self.voters[at])?.waiting();
+        for record in 0..RECORDS {
+            let page = &self.paper[at][record];
+            let shown = waiting
+                .iter()
+                .find(|one| one.record == self.records[record]);
+            match page.cast.as_ref().filter(|cast| cast.version > page.newest) {
+                Some(cast) => {
+                    let shown = shown.ok_or("a version that waits is not shown")?;
+                    let everyone = shown.answered.len() + shown.missing.len();
+                    if shown.version.0 != cast.version
+                        || self.round(&shown.round)? != cast.round
+                        || shown
+                            .motion
+                            .as_ref()
+                            .map(|motion| motion.hash().to_string())
+                            != Some(cast.change.clone())
+                        || everyone != self.voters.len()
+                    {
+                        return Err(format!("{shown:?} is shown, not {cast:?}").into());
+                    }
+                }
+                None => {
+                    if shown.is_some() && !self.tries.contains_key(&(at, record)) {
+                        return Err("a version that is finished waits".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn act(&mut self) -> Outcome {
+        let honest = self.honest();
+        let at = honest[self.dice.below(honest.len())];
+        let record = self.dice.below(RECORDS);
+        match self.dice.below(100) {
+            0..12 => {
+                let mut version = self.paper[at][record].newest + 1;
+                if self.dice.chance(10) {
+                    version = version + u64::try_from(self.dice.below(3))? - 1;
+                }
+                let motion = self.wish(record)?;
+                self.ask(at, record, Some(&(version, motion)))?;
+            }
+            12..15 => {
+                self.ask(at, record, None)?;
+            }
+            15..20 => self.restart(at)?,
+            20..26 if !self.entries.is_empty() => {
+                let entry = self.entries[self.dice.below(self.entries.len())].clone();
+                self.hand(at, &entry)?;
+            }
+            26..28 => {
+                let draft = relaxed("note 0", FIELD, b"relaxed")?;
+                let entry = self
+                    .mesh
+                    .write_under(self.holder, &self.grant, self.root, &draft)?;
+                self.entries.push(entry);
+            }
+            28..29 if self.voters.len() > 1 && self.tally.forked == 0 => {
+                // One more entry with this voter's key, which it does not
+                // hold. Its own next one takes the same number.
+                let draft = relaxed("note 1", FIELD, b"from a copy")?;
+                let change = self.mesh.change(self.voters[at], self.owner, draft)?;
+                let entry = self.mesh.forge_content(
+                    self.voters[at],
+                    self.root,
+                    &Content::Change(Box::new(change)),
+                )?;
+                self.entries.push(entry);
+                self.tally.forked = 1;
+            }
+            29..36 => {
+                if let Some((liar, lies)) = self.liar {
+                    self.lie(liar, lies, record)?;
+                }
+            }
+            _ if !self.wire.is_empty() => {
+                // Late in the wire is more likely, so that a try gets on.
+                let length = self.wire.len();
+                let next = if self.dice.chance(60) {
+                    length - 1 - self.dice.below(length.min(4))
+                } else {
+                    self.dice.below(length)
+                };
+                if self.dice.chance(12) {
+                    self.wire.swap_remove(next);
+                    self.tally.lost += 1;
+                    return Ok(());
+                }
+                let (from, to, message) = if self.dice.chance(12) {
+                    self.tally.repeated += 1;
+                    self.wire[next].clone()
+                } else {
+                    self.wire.swap_remove(next)
+                };
+                self.deliver(from, to, message)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Every message among `live` arrives, in any order. Answers what
+    /// `proposer` learned last that is news of `record`.
+    fn settle(
+        &mut self,
+        live: &[usize],
+        proposer: usize,
+        mut learned: Option<Learned>,
+    ) -> Outcome<Option<Learned>> {
+        while !self.wire.is_empty() {
+            let next = self.dice.below(self.wire.len());
+            let (from, to, message) = self.wire.swap_remove(next);
+            if live.contains(&to) && live.contains(&from) {
+                let news = self.deliver(from, to, message)?;
+                if to == proposer && news.is_some() {
+                    learned = news;
+                }
+            }
+        }
+        Ok(learned)
+    }
+
+    /// From here on some majority is up and tells the truth. One of them asks
+    /// for one more version of each record until it is decided.
+    fn finish(&mut self) -> Outcome {
+        self.wire.clear();
+        let mut live = self.honest();
+        while live.len() > self.voters.len() / 2 + 1 && self.dice.chance(50) {
+            live.remove(self.dice.below(live.len()));
+        }
+        for at in live.clone() {
+            if self.dice.chance(30) {
+                self.restart(at)?;
+            }
+        }
+        for record in 0..RECORDS {
+            let half_decided = live.iter().any(|at| {
+                let page = &self.paper[*at][record];
+                page.cast
+                    .as_ref()
+                    .is_some_and(|cast| cast.version > page.newest)
+            });
+            self.tally.half_decided_at_the_end += u64::from(half_decided);
+            let wish = if record == LEVELS {
+                level(LAST_LEVEL)?
+            } else {
+                self.wish(record)?
+            };
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                if tries > 12 {
+                    return Err(format!("record {record} is stuck: {:?}", self.paper).into());
+                }
+                let proposer = live[self.dice.below(live.len())];
+                let version = self.paper[proposer][record].newest + 1;
+                let learned = self.ask(proposer, record, Some(&(version, wish.clone())))?;
+                let learned = self.settle(&live, proposer, learned)?;
+                if self.is_split {
+                    return Ok(());
+                }
+                if let Some(Learned::Decided { finished, entry }) = learned
+                    && finished.motion == wish
+                {
+                    if entry.is_none() {
+                        self.carry(&live, &finished)?;
+                    }
+                    break;
+                }
+            }
+            self.tally.most_tries = self.tally.most_tries.max(tries);
+        }
+        self.agree(&live)
+    }
+
+    /// A finished record whose proposer cannot write is carried by another.
+    fn carry(&mut self, live: &[usize], finished: &Finished) -> Outcome {
+        for at in live {
+            match self
+                .mesh
+                .node_mut(self.voters[*at])?
+                .carry(self.root, finished)
+            {
+                Ok(entry) => {
+                    self.entries.push(entry);
+                    return Ok(());
+                }
+                Err(WriteError::NotAccepted(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err("nobody could carry it".into())
+    }
+
+    /// Every node that holds every entry holds the versions that were
+    /// decided, and shows them. So does one that was not there.
+    fn agree(&mut self, live: &[usize]) -> Outcome {
+        let joiner = self.mesh.start("joiner")?;
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
+        // A node takes nothing under a root whose founding it does not hold.
+        for last in (3..order.len()).rev() {
+            order.swap(last, self.dice.below(last - 1) + 2);
+        }
+        // The second time is for an entry of a chain whose first one came
+        // after it. A node refuses such an entry and is offered it again.
+        for next in order.repeat(2) {
+            let entry = self.entries[next].clone();
+            self.mesh.deliver(joiner, &entry)?;
+            for at in live {
+                self.hand(*at, &entry)?;
+            }
+        }
+        let mut everyone: Vec<Who> = live.iter().map(|at| self.voters[*at]).collect();
+        everyone.push(joiner);
+        for who in everyone {
+            for record in 0..RECORDS {
+                let version = self.highest_decided(record);
+                let finished = self
+                    .newest(who, record)?
+                    .ok_or("a node does not know what is decided")?;
+                if self.is_true(record, &finished)?.0 != version {
+                    return Err(format!("{:?} is not version {version}", finished.version()).into());
+                }
+                if record == LEVELS {
+                    let lamps = myko_entry::TypeName::new(LAMPS, "Lamp", 1);
+                    let level = self.mesh.level(who, self.root, &lamps)?;
+                    if level != LevelReading::At(LAST_LEVEL) {
+                        return Err(format!("the level is {level:?}").into());
+                    }
+                    continue;
+                }
+                let shown = self
+                    .mesh
+                    .shown(who, self.root, &format!("note {record}"), FIELD)?;
+                if shown != Shown::Value(value_of(&finished.motion)?) {
+                    return Err(format!("{shown:?} is shown, not {:?}", finished.motion).into());
+                }
+            }
+            let disagreements = self.mesh.audit(who)?;
+            if !disagreements.is_empty() {
+                return Err(format!("{disagreements:#?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    fn run(mut self) -> Outcome<Tally> {
+        for _ in 0..self.dice.below(150) + 10 {
+            self.act()?;
+            if self.is_split {
+                break;
+            }
+        }
+        if !self.is_split {
+            self.finish()?;
+        }
+        self.tally.split_by_two_signatures = u64::from(self.is_split);
+        Ok(self.tally)
+    }
+}
+
+fn level(major: u32) -> Outcome<Motion> {
+    let (ty, subject) = Control::levels();
+    Ok(Motion {
+        ty,
+        subject,
+        edit: Majors::new([(LAMPS.into(), major)].into())
+            .and_then(|majors| majors.edit())
+            .ok_or("a level")?,
+    })
+}
+
+fn value_of(motion: &Motion) -> Outcome<Vec<u8>> {
+    let myko_entry::Edit::Fields(edits) = &motion.edit else {
+        return Err("a note is set field by field".into());
+    };
+    let value = edits.edits().first().and_then(|edit| edit.value.as_ref());
+    Ok(value.ok_or("a value")?.as_bytes().to_vec())
+}
+
+fn setting(name: &str, otherwise: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(otherwise)
+}
+
+#[test]
+fn no_version_is_decided_two_ways_and_every_one_can_be_decided() -> Outcome {
+    let histories = setting("MYKO_ROUNDS", DEFAULT_HISTORIES);
+    let threads = setting("MYKO_ROUNDS_THREADS", 2).max(1);
+    let first = setting("MYKO_ROUNDS_FROM", 0);
+    let workers: Vec<_> = (0..threads)
+        .map(|thread| {
+            std::thread::spawn(move || {
+                let mut tally = Tally::default();
+                let mut failed = Vec::new();
+                for number in (first..first + histories).filter(|one| one % threads == thread) {
+                    match History::new(number).and_then(History::run) {
+                        Ok(counted) => tally.add(&counted),
+                        Err(error) => failed.push(format!("history {number}: {error}")),
+                    }
+                }
+                (tally, failed)
+            })
+        })
+        .collect();
+    let mut tally = Tally::default();
+    let mut failures = Vec::new();
+    for worker in workers {
+        let (counted, failed) = worker.join().map_err(|_| "a worker stopped")?;
+        tally.add(&counted);
+        failures.extend(failed);
+    }
+    println!("{tally:?}, mismatches {}", failures.len());
+    assert_eq!(
+        failures.iter().take(5).collect::<Vec<_>>(),
+        Vec::<&String>::new()
+    );
+    Ok(())
+}

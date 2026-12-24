@@ -11,6 +11,7 @@
 
 mod mesh;
 pub mod plain;
+pub mod plain_rounds;
 pub mod reference;
 mod unbuilt;
 
