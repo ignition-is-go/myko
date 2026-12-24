@@ -2,18 +2,23 @@
 //! it judges by statements. An entry whose predecessor is missing is kept in
 //! quarantine under whatever number it states, so no walk may be bounded by
 //! one. The cost is counted in journal reads, never in time.
+//!
+//! A node answers from indexes it keeps in memory, so the second count here
+//! is of judgments: how many entries an arrival made the node try or judge
+//! again.
 
 #![allow(clippy::panic_in_result_fn)]
 
 use std::{cell::Cell, rc::Rc};
 
 use myko_entry::{
-    ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Link, Place, Sequence,
-    Signer as _, Starts, WallTime,
+    Access, ActsBy, ChainHead, ChainId, Content, Delivery, Entry, EntryId, Grant, Holder, Keypair,
+    Link, NodeId, Place, Removal, Removed, Scope, Sequence, Signer as _, Starts, Statement,
+    WallTime,
 };
 use myko_journal::{Journal, JournalError, MemoryJournal, Record, Shelf};
 use myko_node::{Clock, Entropy, Env, HeadReading, Identity, Lapse, Node, Verdict};
-use myko_proof_slice::{Outcome, Who, World, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note, relaxed};
 
 /// Far above what any of these nodes reads. A walk that a claimed number
 /// bounds fails here and does not hang the test.
@@ -93,7 +98,7 @@ impl Entropy for Still {
     }
 }
 
-type CountingNode = Node<Counting, myko_entry::Keypair>;
+type CountingNode = Node<Counting, Keypair>;
 
 /// Opens a node on a copy of `who`'s disk at the moment `now`, with the
 /// reads it took to open.
@@ -268,5 +273,143 @@ fn a_removal_moves_the_writes_past_it_without_a_walk_from_a_claimed_number() -> 
         );
     }
     assert_eq!(counts.first(), counts.last());
+    Ok(())
+}
+
+/// The journal reads and the judgments one accepted arrival costs `node`.
+fn cost_of(node: &mut CountingNode, reads: &Rc<Cell<u64>>, entry: &Entry) -> Outcome<(u64, u64)> {
+    reads.set(0);
+    let before = node.judgments();
+    assert_eq!(hand(node, entry)?, Verdict::Accepted);
+    Ok((reads.get(), node.judgments().saturating_sub(before)))
+}
+
+/// How the grants a node holds are spread when a principal's write arrives.
+#[derive(Debug, Clone, Copy)]
+enum Spread {
+    /// Every grant is to the principal that writes.
+    AllToTheWriter,
+    /// One grant is to the writer. The rest are to nodes nobody runs.
+    ToOtherHolders,
+    /// Every grant is to the writer, and all but the last are removed.
+    AllButOneRemoved,
+}
+
+#[test]
+fn a_principals_write_costs_the_same_under_ten_grants_and_under_a_thousand() -> Outcome {
+    for spread in [
+        Spread::AllToTheWriter,
+        Spread::ToOtherHolders,
+        Spread::AllButOneRemoved,
+    ] {
+        let mut costs = Vec::new();
+        for grants in [10_u64, 1_000] {
+            let (mut w, [granter, node]) = World::pair()?;
+            // NOTE(ts): the audit makes the whole answer again after each
+            // delivery, which a thousand grants make slow. The node's own
+            // answer is what is counted here.
+            w.mesh.unaudited = true;
+            let person_node = w.mesh.start("person")?;
+            w.join(person_node)?;
+            let (person, founding) = w
+                .mesh
+                .found_principal(person_node, &[(person_node, EVERY_ROLE)])?;
+            w.mesh.deliver(node, &founding)?;
+            for number in 0..grants {
+                let other = matches!(spread, Spread::ToOtherHolders) && number > 0;
+                let holder = if other {
+                    let key = Keypair::from_seed(blake3::hash(&number.to_be_bytes()).as_bytes());
+                    Holder::Node(NodeId::of_first_key(&key.public()))
+                } else {
+                    Holder::Principal(person)
+                };
+                let grant = w.mesh.node_mut(granter)?.state(
+                    w.project,
+                    Statement::Grant(Grant {
+                        holder,
+                        access: Access::Write,
+                        scope: Scope::Type(note()),
+                        not_before: None,
+                        not_after: None,
+                    }),
+                )?;
+                assert_eq!(w.mesh.deliver(node, &grant)?, Verdict::Accepted);
+                let last = number.saturating_add(1) == grants;
+                if matches!(spread, Spread::AllButOneRemoved) && !last {
+                    let removal = Removal::new(Removed::Statement(grant.header().id()), Vec::new())
+                        .ok_or("a removal")?;
+                    let removal = w
+                        .mesh
+                        .node_mut(granter)?
+                        .state(w.project, Statement::Removal(removal))?;
+                    assert_eq!(w.mesh.deliver(node, &removal)?, Verdict::Accepted);
+                }
+            }
+            let change = w
+                .mesh
+                .change(person_node, person, relaxed("note", "t", b"x")?)?;
+            let write =
+                w.mesh
+                    .forge_content(person_node, w.project, &Content::Change(Box::new(change)))?;
+            let (mut opened, reads) = open_counted(&w, node, 0)?;
+            costs.push(cost_of(&mut opened, &reads, &write)?);
+        }
+        println!("{spread:?}: (journal reads, judgments) at 10 grants and at 1,000: {costs:?}");
+        assert_eq!(costs.first(), costs.last(), "{spread:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_owners_write_costs_the_same_whoever_waits_in_quarantine() -> Outcome {
+    let mut costs = Vec::new();
+    for strangers in [0_u64, 100] {
+        let (mut w, [writer, node]) = World::pair()?;
+        w.mesh.unaudited = true;
+        for number in 0..400_u64 {
+            let write = w
+                .mesh
+                .write(writer, w.project, "n", "t", &number.to_be_bytes())?;
+            assert_eq!(w.mesh.deliver(node, &write)?, Verdict::Accepted);
+        }
+        // Each stranger founds its own principal and writes for it under
+        // the owner's project, where it holds no grant. The first of them
+        // writes as many entries again in one chain.
+        for number in 0..strangers {
+            let stranger = w.mesh.start(&format!("stranger-{number}"))?;
+            let (theirs, founding) = w
+                .mesh
+                .found_principal(stranger, &[(stranger, EVERY_ROLE)])?;
+            assert_eq!(w.mesh.deliver(node, &founding)?, Verdict::Accepted);
+            let mut before: Option<Entry> = None;
+            for value in 0..if number == 0 { strangers } else { 1 } {
+                let change =
+                    w.mesh
+                        .change(stranger, theirs, relaxed("n", "t", &value.to_be_bytes())?)?;
+                let place = match &before {
+                    None => Place::First {
+                        key: w.mesh.key(stranger)?.public(),
+                        opens: myko_entry::Opens::Under(w.project),
+                    },
+                    Some(before) => {
+                        Place::Next(Link::after(&myko_proof_slice::head_of(before)?).ok_or("full")?)
+                    }
+                };
+                let entry = w
+                    .mesh
+                    .forge_at(stranger, place, &Content::Change(Box::new(change)))?;
+                assert!(matches!(w.mesh.deliver(node, &entry)?, Verdict::Pending(_)));
+                before = Some(entry);
+            }
+        }
+        let last = w.mesh.write(writer, w.project, "n", "t", b"last")?;
+        let (mut opened, reads) = open_counted(&w, node, 0)?;
+        costs.push(cost_of(&mut opened, &reads, &last)?);
+    }
+    println!(
+        "one owner write after 400: (journal reads, judgments) with no stranger and with 100: \
+         {costs:?}"
+    );
+    assert_eq!(costs.first(), costs.last());
     Ok(())
 }

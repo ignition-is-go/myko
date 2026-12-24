@@ -153,6 +153,22 @@ impl Mesh {
         self.clock.set(self.clock.get().saturating_add(millis));
     }
 
+    /// Sets every node's clock, forward or back.
+    pub fn set_now(&self, millis: u64) {
+        self.clock.set(millis);
+    }
+
+    /// What every node's clock reads.
+    pub fn now(&self) -> WallTime {
+        WallTime(self.clock.get())
+    }
+
+    /// Has `who` read its clock and judge again what the clock decides.
+    pub fn expire(&mut self, who: Who) -> Outcome {
+        self.node_mut(who)?.expire()?;
+        self.audited(who)
+    }
+
     /// Stops a node and starts it again on the same journal.
     pub fn restart(&mut self, who: Who) -> Outcome {
         let journal = self.snapshot(who)?;

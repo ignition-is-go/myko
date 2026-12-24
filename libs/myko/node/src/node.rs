@@ -542,8 +542,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Placed::Transient(_) => return Ok(Verdict::Unjudged(Missing::Transient)),
         };
         let id = durable.header().id();
-        if let Some(held) = self.engine.kept(&id)
-            && (held.is_full() || matches!(durable.delivery(), Delivery::Withheld(_)))
+        let held = self.engine.kept(&id).map(Kept::is_full);
+        if held == Some(true)
+            || (held.is_some() && matches!(durable.delivery(), Delivery::Withheld(_)))
         {
             return Ok(Verdict::Duplicate);
         }
@@ -551,9 +552,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): an entry that is refused on arrival is not kept. A kept
         // entry that is refused later stays, in quarantine, where it is
         // evidence of nothing. So a node that kept it and a node that
-        // refused it show the same.
+        // refused it show the same. The content of a header the node holds
+        // is always taken. A header alone stands, and refused content must
+        // take that back.
         let would = self.engine.would(&kept);
-        if matches!(would.verdict, Verdict::Refused(_)) {
+        if matches!(would.verdict, Verdict::Refused(_)) && held.is_none() {
             return Ok(would.verdict);
         }
         self.take(durable, kept)?;
