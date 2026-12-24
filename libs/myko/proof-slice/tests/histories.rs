@@ -689,6 +689,10 @@ struct Tally {
     /// Entries for now beside a missing content, and final for a full
     /// holder.
     less_sure_beside_headers: u64,
+    /// Entries that a voter's receipt covers beside a missing content, by
+    /// whether a full holder shows them.
+    covered_and_shown: u64,
+    covered_and_withdrawn: u64,
     /// How the entries stood at the end, by the name of the answer.
     endings: BTreeMap<&'static str, u64>,
 }
@@ -715,6 +719,12 @@ impl Tally {
         self.less_sure_beside_headers = self
             .less_sure_beside_headers
             .saturating_add(other.less_sure_beside_headers);
+        self.covered_and_shown = self
+            .covered_and_shown
+            .saturating_add(other.covered_and_shown);
+        self.covered_and_withdrawn = self
+            .covered_and_withdrawn
+            .saturating_add(other.covered_and_withdrawn);
         for (ending, seen) in &other.endings {
             let total = self.endings.entry(ending).or_default();
             *total = total.saturating_add(*seen);
@@ -925,18 +935,29 @@ fn contradictions(
             continue;
         };
         let shown = more.verdict == Verdict::Accepted;
-        let is_final = less.verdict == Verdict::Accepted && !less.provisional;
+        let is_final = less.is_settled();
+        let judged = |standing: &Standing| {
+            matches!(
+                Plain::of(standing),
+                Plain::Held | Plain::ForNow | Plain::Final
+            )
+        };
         let agrees =
             // A place in a chain is never taken back.
             (!less.in_chain || more.in_chain)
             // What is final stays shown.
             && (!is_final || shown)
+            // It says which entry it lacks wherever that could matter.
+            && (less.lacks.is_some()
+                || headers.contains(&id)
+                || !judged(less)
+                || Plain::of(less) == Plain::of(more))
             // What is refused for good is refused.
-            && (!matches!(&less.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance)
-                || less.verdict == more.verdict)
+            && (!matches!(&less.verdict, Verdict::Refused(_)) || less.verdict == more.verdict)
             // Changes say nothing of other entries.
             && (!only_changes
                 || headers.contains(&id)
+                || less.lacks.is_some()
                 || less.verdict == more.verdict
                     && less.in_chain == more.in_chain
                     && (less.provisional || !more.provisional));
@@ -947,6 +968,13 @@ fn contradictions(
             tally.final_beside_headers = tally.final_beside_headers.saturating_add(1);
         } else if less.provisional && shown && !more.provisional {
             tally.less_sure_beside_headers = tally.less_sure_beside_headers.saturating_add(1);
+        } else if Plain::of(less) == Plain::Covered {
+            let counted = if shown {
+                &mut tally.covered_and_shown
+            } else {
+                &mut tally.covered_and_withdrawn
+            };
+            *counted = counted.saturating_add(1);
         }
         // Forks are read from headers.
         let chain = made.entry.header().chain();
@@ -1188,7 +1216,8 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
     println!(
         "histories {}, with a fork {}, deliveries {}, restarts {}, restarts on a stale disk {}, \
          clock moves {}, disagreements {}\nbeside headers: changes alone withheld in {}, final {}, \
-         for now where a full holder is sure {}",
+         for now where a full holder is sure {}, covered and naming what it lacks {}, of which \
+         withdrawn for a full holder {}",
         tally.histories,
         tally.forked_histories,
         tally.deliveries,
@@ -1198,7 +1227,11 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
         failures.len(),
         tally.only_changes_withheld,
         tally.final_beside_headers,
-        tally.less_sure_beside_headers
+        tally.less_sure_beside_headers,
+        tally
+            .covered_and_shown
+            .saturating_add(tally.covered_and_withdrawn),
+        tally.covered_and_withdrawn
     );
     for (ending, seen) in &tally.endings {
         println!("  {ending}: {seen}");

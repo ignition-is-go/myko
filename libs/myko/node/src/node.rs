@@ -253,8 +253,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// Whether this node accepts `entry` for now: by its own clock alone,
     /// or while it does not hold an entry that could take it back: the one a
-    /// removal names, or one a voter wrote that is held as a header alone.
-    /// Such an entry is shown as not yet final.
+    /// removal names, or one held as a header alone while no receipt of a
+    /// voter covers `entry`. Such an entry is shown as not yet final.
+    ///
+    /// An entry that is not provisional can still name in
+    /// [`Standing::lacks`] what could show that it was withdrawn.
+    /// [`Standing::is_settled`] asks for neither.
     #[must_use]
     pub fn is_provisional(&self, entry: &EntryId) -> bool {
         self.engine
@@ -1073,12 +1077,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The entries under `root` that this node keeps for the owner and does
     /// not show, each with the reason: those past a fork, those that the
-    /// statement they name did not allow, and those that are refused.
+    /// statement they name did not allow, and those that are refused. One
+    /// that names an entry in [`Standing::lacks`] may stand once this node
+    /// holds that entry whole.
     ///
     /// # Errors
     ///
     /// Returns an error if the journal cannot be read.
-    pub fn held(&self, root: &Root) -> Result<Vec<(EntryId, Verdict)>, JournalError> {
+    pub fn held(&self, root: &Root) -> Result<Vec<(EntryId, Standing)>, JournalError> {
         Ok(self
             .journal
             .set_aside()?
@@ -1092,7 +1098,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
             .filter_map(|record| {
                 let id = record.header().id();
-                Some((id, self.engine.standing(&id)?.verdict))
+                Some((id, self.engine.standing(&id)?))
             })
             .collect())
     }

@@ -139,16 +139,22 @@ How an entry stands is a function of three things: the entries the node holds, t
 
 **A refused entry keeps its place.** It is held, it shows nothing, and it is evidence of nothing. The chain goes on past it, and a second entry with its number still makes a fork, as it does for a node that holds the header. `Node::held` lists the held entries of a root with the reason for each.
 
-**A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Whatever rests on a statement is provisional there while the node holds a header from a voter that could have withdrawn the statement. Such a node may show a write that a full holder has cut, but it never calls that write final.
+**A holder of a header knows less and never says otherwise.** It answers `Withheld` for that entry. Where the content it lacks could change an answer, `Standing::lacks` names one entry whose content is missing.
+
+- **Whatever rests on a statement is provisional** while the node holds a header from a voter that could have withdrawn the statement. A receipt of a voter that covers the entry ends that. `lacks` still names the header, because it may be a removal, and a removal cuts for a full holder whatever a receipt says.
+- **A missing acceptance is not a refusal.** A lent write waits with `Awaiting::Content` while a header from a voter of the borrower may be the acceptance.
+- **A missing receipt is named too.** A write that is held as expired or as forked names a header from a receipt signer that may be the receipt it needs.
+
+So `provisional` says whether to wait for more, and `Standing::is_settled` says whether the answer is a full holder's answer. An answer that lacks nothing is always a full holder's answer (measured over random histories). One that is covered and still lacks an entry can turn out withdrawn.
 
 **Step three, force.** Each permitted entry is judged by reading the permitted set.
 
 - **A fork.** An entry below the fork of its chain is judged as if there were no fork, whenever its grant arrives. An entry at or past it stands only when receipts from a majority of the owner's voters cover it. Otherwise it is held. Key replacement (unit 4) decides the branches.
 - **Evidence past a fork.** A statement, a removal or a receipt at or past an uncovered fork of its own chain is in force for nothing. A write under such a statement is held with `Lapse::SetAside`. A receipt past the fork of its signer's chain covers nothing and dates nothing.
 - **A removal names an entry by id.** For each chain a removal names, the entries that stand are the named entry and those it links back to. While the node does not hold the named entry, entries at or below its number stand for now, and the answer is provisional. When the named entry arrives, its branch decides. A name whose id belongs to another number or another chain covers nothing in that chain. A chain the removal does not name keeps nothing written under the removed statement, except as the next rule says. Every removal of a statement cuts, so two removals leave what both leave.
-- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal, which shows because the receipt names no head that reaches it. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
+- **A lender's removal that names no last entry leaves finished work.** Finished means that a receipt of the borrower covers the write, and that the signer of the receipt had not seen the removal. A signer has seen what its own chain holds up to that receipt, and what any receipt in its chain up to that one names or reaches. So a signer that named a removal once has seen it in every later receipt. A receipt that names a head this node cannot link counts as having seen the removal until the head arrives. No clock is read. A removal that names an entry decides by that entry alone, for a lender too.
 - **A start and an end.** A write under a statement with a start or an end stands for good when a receipt in force covers it and is dated from the start through the end. The receipt is from a receipt signer of the root's owner, under the same root. Failing that, the write is held as expired when such a receipt is dated after the end. Failing both, the node's clock answers: held before the start, held after the end, accepted for now between them. A receipt dated before the start decides nothing. The writer's own date is never read.
-- **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. The removal of any acceptance cuts, so a second acceptance brings nothing back.
+- **A lending** needs both halves in force: the lender's statement and one acceptance by the borrower. A lent write that arrives before the acceptance waits for it, so one delivery of each entry ends the same in every order. One acceptance in force is enough, so the removal of a duplicate ends nothing while another stands. An acceptance whose signer had already seen the removal of another is cut by that removal too, so accepting again brings nothing back.
 - **A grant to a principal** lets that principal's designated nodes write. Each write names one grant, and only that grant is asked. A renewal is a new grant, and it brings back nothing written under the old one. A writer that holds several names the one in force that ends last.
 
 The roadmap lists `not-before` in the statement format and says nothing of how to judge it (read from the roadmap). The rule above is this unit's proposal. It treats the start as the end is treated, and it keeps the roadmap's bound for a lying receipt signer: one can let a write in, and none can keep one out. A receipt dated before the start is ignored for that reason. If it held the write, one signer could keep any write out.
@@ -163,7 +169,7 @@ A node opens by making the answer again from its journal and correcting any shel
 
 An arrival and every entry it moves to another shelf are stored in one journal commit (measured, `an_arrival_and_what_it_moves_are_stored_together_or_not_at_all`).
 
-The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node.
+The test harness compares the two after every delivery, every restart and every clock move. `Mesh::audit` reads a node's disk whole, applies the standing function, and fails the test when the node's answer or a stored shelf differs. `tests/histories.rs` adds random histories, and at the end compares each node with the function applied to the whole set of entries, and the function with `src/plain.rs`, a second form of the rules that shares no code with the node. `tests/lendings.rs` does the same for lendings alone, with duplicate acceptances, receipts that forget, forks and headers.
 
 A later kind of removal, such as one that retires a key after a fork, is a new tag in `Removed` with its own fields after the tag. The bytes of tag 1 do not change, and a node that does not know the new tag refuses to read it as tag 1 (measured, `an_unknown_tag_in_a_statement_is_refused`). What such a removal must carry is for unit 4 to settle.
 
@@ -217,7 +223,7 @@ A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined a
 | --- | --- | --- |
 | `Accepted` | Every check passed. | accepted |
 | `Withheld` | The header continues its chain and its signer is named. The node does not hold the content. | accepted |
-| `Pending(Awaiting)` | Its evidence has not arrived, or nothing permitted names its signer. It is never displayed. | quarantined |
+| `Pending(Awaiting)` | Its evidence has not arrived, the content of its evidence is not held, or nothing permitted names its signer. It is never displayed. | quarantined |
 | `Unjudged(Missing)` | This build cannot judge it. | quarantined |
 | `Unjudged(Missing::Transient)` | A transient entry. It is held in memory for its lifetime by unit 7, which is not built. | not kept, never journaled |
 | `Held` | It sits past the fork of its chain and receipts do not cover it. | held |
@@ -234,7 +240,7 @@ A node's own write passes the same checks as a received entry. Nothing is writte
 
 A writer is a designated node of the root's owner on the list the founding names, or a node that a statement lets act, or a designated node of a principal that holds a grant. Everything wider answers with the `Missing` unit it waits for.
 
-`Node::standing_of(entry)` gives the verdict of an entry the node holds, and whether it is provisional. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
+`Node::standing_of(entry)` gives the verdict of an entry the node holds, whether it is provisional, and an entry whose content it lacks for a full answer. `Node::held(root)` gives the same for each held entry of a root, and lists nothing that waits in quarantine. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
 
 ### State by field
 
@@ -690,7 +696,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 260 | myko-node | Past the entry a removal names nothing stands | `late_write` (`tests/cases`) | yes |
 | 261 | myko-node | At the named number only the named entry stands | `receipts_for_both_branches_let_neither_stand` (`tests/mechanics.rs`) | yes |
 | 262 | myko-node | A head on one branch of a fork reaches nothing on the other | `a_head_on_one_branch_reaches_nothing_on_the_other` (`tests/standing.rs`) | yes |
-| 263 | myko-node | The removal of any acceptance cuts, whatever is accepted later | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
+| 263 | myko-node | The removal of an acceptance cuts for every acceptance whose signer had seen it | `a_second_acceptance_brings_back_nothing_the_removal_of_the_first_cut` (`tests/standing.rs`) | yes |
 | 264 | myko-node | A lent node acts only after the borrower accepts | `unwilling_borrower` (`tests/cases`) | yes |
 | 265 | myko-node | A write under a statement still carries its strict proof | `a_write_under_a_statement_still_carries_its_strict_proof` (`tests/standing.rs`) | yes |
 | 266 | myko-node | A designation under a later list version is not judged | `a_designation_under_a_later_list_version_is_not_judged` (`tests/rules.rs`) | yes |
@@ -781,6 +787,19 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 351 | myko-node | An accepted lending names the lender's voters and no other member | `an_accepted_lending_names_no_member_without_a_vote` (`tests/standing.rs`) | yes |
 | 352 | myko-node | A header from a voter of the lender keeps what rests on the lending provisional | `a_lenders_header_keeps_what_rests_on_the_lending_provisional` (`tests/standing.rs`) | yes |
 | 353 | myko-node | A refused change is no source that was set aside | `a_migrated_value_of_a_refused_change_is_left_alone` (`tests/standing_levels.rs`) | yes |
+| 354 | myko-node | A signer that named a removal has seen it in every later receipt | `a_signer_that_named_a_removal_has_seen_it_in_every_later_receipt` (`tests/seen.rs`) | yes |
+| 355 | myko-node | A receipt that names a head not held counts as having seen the removal | `a_receipt_that_names_a_head_not_held_may_have_seen_the_removal` (`tests/seen.rs`) | yes |
+| 356 | myko-node | What a signer saw on another branch of its chain says nothing of this one | `what_a_signer_saw_on_another_branch_says_nothing_of_this_one` (`tests/seen.rs`) | yes |
+| 357 | myko-node | The removal of a duplicate acceptance ends nothing | `the_removal_of_a_duplicate_acceptance_ends_no_lending` (`tests/seen.rs`) | yes |
+| 358 | myko-node | An acceptance by a voter that saw the removal brings nothing back | `an_acceptance_by_a_voter_that_saw_the_removal_brings_back_nothing` (`tests/seen.rs`) | yes |
+| 359 | myko-node | A receipt of a voter, and of no other signer, ends the wait beside a header, and the header is still named | `a_voters_receipt_ends_the_wait_beside_a_header` (`tests/seen.rs`) | yes |
+| 360 | myko-node | A lent write waits while a header may be its acceptance | `a_write_waits_for_an_acceptance_held_as_a_header` (`tests/seen.rs`) | yes |
+| 361 | myko-node | A write held as expired or forked names the header that may be its receipt. Half the voters cover no fork | `a_write_names_the_receipt_it_may_need` (`tests/seen.rs`) | yes |
+| 362 | myko-node | A write cut past a covered fork names the receipt that may undo it | `a_write_cut_past_a_covered_fork_names_the_receipt_that_may_undo_it` (`tests/seen.rs`) | yes |
+| 363 | myko-node | A write under a grant that names a later list is not judged | `a_write_under_a_grant_names_a_list_this_build_judges` (`tests/seen.rs`) | yes |
+| 364 | myko-node | An entry with a broken link is not kept, and one that waited for the entry it names is judged when that arrives | `an_entry_with_a_broken_link_is_not_kept` (`tests/seen.rs`) | yes |
+| 365 | myko-node | The list of held entries leaves quarantine out | `the_held_list_leaves_quarantine_out` (`tests/seen.rs`) | yes |
+| 366 | myko-node | Content of a kind the build does not read is content the node lacks | `content_of_an_unknown_kind_is_content_the_node_lacks` (`tests/rules.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

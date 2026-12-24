@@ -245,12 +245,23 @@ impl View for Set {
             .collect()
     }
 
-    fn hides(&self, root: &Root, key: &PublicKey) -> bool {
-        self.kept.values().any(|kept| {
-            kept.root == *root
-                && kept.key == *key
-                && kept.is_hidden()
-                && self.in_chain.contains(&kept.id)
-        })
+    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+        self.permitted()
+            .filter(|kept| kept.chain == *signer && kept.number <= number)
+            .filter(|kept| {
+                kept.receipt()
+                    .is_some_and(|receipt| receipt.heads().iter().any(|head| head.chain == *chain))
+            })
+            .map(|kept| kept.id)
+            .collect()
+    }
+
+    fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
+        self.kept
+            .values()
+            .filter(|kept| kept.root == *root && kept.key == *key && kept.is_hidden())
+            .filter(|kept| self.in_chain.contains(&kept.id))
+            .min_by_key(|kept| (kept.number, kept.id))
+            .map(|kept| kept.id)
     }
 }

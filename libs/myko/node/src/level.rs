@@ -576,6 +576,7 @@ mod tests {
                 in_chain: true,
                 verdict: verdict.clone(),
                 provisional: false,
+                lacks: None,
             };
             let record = Record::new(second.clone(), standing.shelf());
             levels.index(thing, &record, &standing);
