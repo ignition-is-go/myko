@@ -12,6 +12,7 @@ use crate::{
     header::{ChainHead, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId},
     key::PublicKey,
+    level::CONTROL,
     statement::{
         Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,
         Span, Statement,
@@ -578,7 +579,11 @@ fn a_grant_covers_what_its_scope_names_and_no_more() {
     assert!(of_type.covers(&note(), &entity));
     assert!(of_type.covers(&note(), &edge));
     assert!(!of_type.covers(&task, &entity));
-    assert!(!of_type.covers(&newer, &entity));
+    assert!(of_type.covers(&newer, &entity));
+    // Each form of a control type is a type of its own.
+    let control = Scope::Type(TypeName::new(CONTROL, "Reads", 1));
+    assert!(control.covers(&TypeName::new(CONTROL, "Reads", 1), &entity));
+    assert!(!control.covers(&TypeName::new(CONTROL, "Reads", 2), &entity));
 
     let one = Scope::Subject {
         ty: note(),
@@ -593,6 +598,17 @@ fn a_grant_covers_what_its_scope_names_and_no_more() {
         subject: edge.clone(),
     };
     assert!(one_edge.covers(&note(), &edge));
+    let end = |id: &str, ty: &TypeName| EntityRef {
+        ty: ty.clone(),
+        id: id.into(),
+    };
+    let edge_at = |ty: &TypeName, to: &str| Subject::Edge {
+        from: end("note-1", ty),
+        to: end(to, ty),
+    };
+    assert!(one_edge.covers(&newer, &edge_at(&newer, "note-2")));
+    assert!(!one_edge.covers(&newer, &edge_at(&newer, "note-3")));
+    assert!(!one_edge.covers(&note(), &edge_at(&task, "note-2")));
     assert!(!one_edge.covers(&note(), &entity));
 }
 

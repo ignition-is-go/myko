@@ -113,15 +113,18 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// Whether this covers a change of `ty` and `subject`. The major each
+    /// type is named at plays no part, so a grant holds on when a level
+    /// rises.
     #[must_use]
     pub fn covers(&self, ty: &TypeName, subject: &Subject) -> bool {
         match self {
             Self::Root => matches!(subject, Subject::Entity(_)),
-            Self::Type(covered) => covered == ty,
+            Self::Type(covered) => covered.is_same_type(ty),
             Self::Subject {
                 ty: covered,
                 subject: one,
-            } => covered == ty && one == subject,
+            } => covered.is_same_type(ty) && one.is_same_subject(subject),
         }
     }
 }
