@@ -466,6 +466,11 @@ fn an_edge_begins_no_session_that_the_person_did_not_sign_in_for() -> Outcome {
         };
         assert_eq!(verdict, not_signed_in(expected));
     }
+    // A login at the other provider, where the account has the same name.
+    let elsewhere = SessionTerms::new((page.0, desk.login[1]), key, rights.clone(), end);
+    let elsewhere = desk.signed_in(elsewhere)?;
+    let verdict = desk.judged(edge, elsewhere)?;
+    assert_eq!(verdict, not_signed_in(BadToken::Account));
     // Another node than the page's, even a voter.
     let [_, voter, _] = desk.voters;
     assert_eq!(desk.judged(voter, good.clone())?, REFUSED_STATEMENT);
@@ -2326,5 +2331,83 @@ fn a_session_is_used_by_its_own_key_alone() -> Outcome {
         desk.w.mesh.deliver(a, &write)?,
         Verdict::Refused(Refusal::NotTheSessionKey)
     );
+    Ok(())
+}
+
+/// The one node of an owner serves sessions, takes proofs and votes.
+#[test]
+fn a_sole_node_accepts_the_proofs_made_on_its_own_page() -> Outcome {
+    let (mut w, [sole]) = World::with([("sole", EVERY_ROLE)])?;
+    let reader = w.mesh.start("reader")?;
+    w.join(reader)?;
+    let session = w.mesh.session(sole, w.owner, &[(w.project, note())])?;
+    w.mesh.deliver(reader, &session.statement)?;
+    let attempt = myko_proof_slice::EdgeAttempt::ChangeGrant;
+    let proof = w.mesh.fresh_proof(sole, &session, attempt)?;
+    let entry = w.mesh.edge_attempt(&session, attempt, Some(&proof))?;
+    assert_eq!(w.mesh.deliver(sole, &entry)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(reader, &entry)?, Verdict::Accepted);
+    Ok(())
+}
+
+/// A copy of a voter signed something else in the place of the page.
+#[test]
+fn a_voter_accepts_no_proof_on_a_page_that_is_set_aside() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let [a, b, c] = desk.voters;
+    let (home, twin) = (desk.home(), desk.w.mesh.clone_machine(b)?);
+    let page = Statement::SignInPage(SignInPage {
+        node: desk.w.mesh.node(a)?.id(),
+        issuer: desk.issuer(0)?,
+        client: "proofs".into(),
+        signs_in_for: SignsInFor::Proofs {
+            within: Millis(WITHIN),
+        },
+    });
+    let page = desk.state_at(b, home, page)?;
+    let other = desk.state_at(twin, home, Desk::removal(desk.keys[1], &[])?)?;
+    desk.proofs[0] = page.header().id();
+    let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
+    for heard in [&page, &other] {
+        desk.w.mesh.deliver(c, heard)?;
+    }
+    let statement = page.header().id();
+    assert_eq!(
+        desk.unaccepted(c, &entry)?,
+        Refusal::SignInWithdrawn { statement }
+    );
+    Ok(())
+}
+
+/// The entry before it did not arrive, so it may not have its place.
+#[test]
+fn a_voter_accepts_no_proof_of_an_entry_with_no_place_yet() -> Outcome {
+    let mut desk = Desk::new()?;
+    let session = owners_session(&mut desk, "tab")?;
+    let project = desk.w.project;
+    let first = proven_grant(&mut desk, ("tab", session), |_| {})?;
+    let grant = a_grant_for(&desk);
+    let second = desk.through(
+        ("tab", session),
+        (project, Some(&first)),
+        grant,
+        |_, said| said.subject = "the owner".into(),
+    )?;
+    let [a, ..] = desk.voters;
+    desk.w.mesh.deliver(a, &second)?;
+    let early = desk.w.mesh.node_mut(a)?.accept_proof(&second.header().id());
+    assert!(
+        matches!(
+            early,
+            Err(WriteError::NotAccepted(Verdict::Pending(
+                Awaiting::Predecessor { .. }
+            )))
+        ),
+        "{early:?}"
+    );
+    desk.accept(a, &first)?;
+    desk.accept(a, &second)?;
+    assert_eq!(desk.verdict(a, &second)?, Verdict::Accepted);
     Ok(())
 }
