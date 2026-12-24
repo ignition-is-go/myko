@@ -9,12 +9,12 @@
 //! A voter's functions answer with what it must keep. The caller stores that
 //! before the answer leaves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Decision, Declined, Finished, LatestVote, ListVersion, MajorityRefused, Malformed, Member,
-    Memory, Motion, NodeId, NodeList, PrincipalId, Promise, Promised, Proposal, PublicKey,
-    RecordVersion, Round, Signer, Term, Vote, WallTime, is_majority,
+    Decision, Declined, Finished, LatestVote, ListVersion, MajorityRefused, Majors, Malformed,
+    Member, Memory, Motion, NodeId, NodeList, PrincipalId, Promise, Promised, Proposal, PublicKey,
+    RecordVersion, Round, SignedReads, Signer, Term, Vote, WallTime, is_majority,
 };
 
 /// Why a voter does not sign a proposal that an honest proposer never sends.
@@ -38,6 +38,8 @@ pub enum ProposalRefused {
     SecondInRound,
     #[error("the change lowers a level that the version below decided")]
     LowersALevel,
+    #[error("no majority said that it reads the level: {0}")]
+    NotReady(MajorityRefused),
 }
 
 /// Why a voter signed nothing.
@@ -111,9 +113,7 @@ pub struct Seat<'a, S> {
 
 impl<S: Signer> Seat<'_, S> {
     pub fn voter(&self, node: &NodeId) -> Option<&Member> {
-        self.nodes
-            .member(node)
-            .filter(|member| member.roles.votes())
+        self.nodes.voter(node)
     }
 
     fn key_of(&self, node: &NodeId) -> Option<PublicKey> {
@@ -246,6 +246,13 @@ impl<S: Signer> Seat<'_, S> {
             return Err(ProposalRefused::SecondInRound.into());
         }
         may_follow(&proposal.motion, below)?;
+        // NOTE(ts): it is not asked what this voter's own build reads. A
+        // promise may oblige it to a level it cannot read, and a refusal then
+        // could leave the version half decided for good.
+        proposal
+            .motion
+            .verify_ready(self.owner, self.nodes)
+            .map_err(ProposalRefused::NotReady)?;
         Ok(())
     }
 
@@ -285,6 +292,7 @@ impl<S: Signer> Seat<'_, S> {
     ) -> Result<Choice<Finished>, ProposalRefused> {
         Ok(match choose([Shown::of(memory)], wish)? {
             Choice::Nothing(newest) => Choice::Nothing(newest),
+            Choice::Unready => Choice::Unready,
             Choice::Propose(version, motion, below) => {
                 let ballot = motion.ballot(self.owner, term.record.root(), version, self.list);
                 let vote = ballot.vote(&term.round, self.node, self.key);
@@ -352,7 +360,11 @@ fn choose<'p>(
     match wish {
         Some((wanted, motion)) if *wanted == version => {
             may_follow(motion, newest)?;
-            Ok(Choice::Propose(version, motion.clone(), below))
+            if lacks_ready(motion) {
+                Ok(Choice::Unready)
+            } else {
+                Ok(Choice::Propose(version, motion.clone(), below))
+            }
         }
         _ => Ok(Choice::Nothing(below)),
     }
@@ -365,6 +377,14 @@ pub enum Choice<M = Motion> {
     /// Nothing is half decided, and it wants nothing at the next version. The
     /// newest finished version is this one.
     Nothing(Option<Finished>),
+    /// It is free to propose its wish, which is a level, and no majority said
+    /// yet that it reads it.
+    Unready,
+}
+
+/// Whether `motion` is a level without what the voters read.
+fn lacks_ready(motion: &Motion) -> bool {
+    motion.ready.is_empty() && motion.levels().is_some()
 }
 
 /// One proposer's try to decide a version. It lives in memory: a proposer
@@ -377,6 +397,10 @@ pub struct Attempt {
     promises: Vec<Promise>,
     proposal: Option<Proposal>,
     votes: BTreeMap<NodeId, Vote>,
+    /// Who said that it reads the level its wish sets.
+    ready: BTreeMap<NodeId, SignedReads>,
+    /// Whether it asked the voters what they read.
+    pub asked: bool,
 }
 
 impl Attempt {
@@ -389,7 +413,79 @@ impl Attempt {
             promises: Vec::new(),
             proposal: None,
             votes: BTreeMap::new(),
+            ready: BTreeMap::new(),
+            asked: false,
         }
+    }
+
+    /// Wishes for something else, with what the voters said they read for the
+    /// wish before. A statement holds for any level that it covers.
+    pub fn wish_for<S: Signer>(
+        &mut self,
+        seat: &Seat<'_, S>,
+        wish: Option<(RecordVersion, Motion)>,
+        said: impl IntoIterator<Item = SignedReads>,
+    ) {
+        self.wish = wish;
+        self.asked = false;
+        self.ready.clear();
+        // A caller may hand in a level that carries its statements already.
+        if let Some((_, motion)) = &mut self.wish
+            && motion.verify_ready(seat.owner, seat.nodes).is_err()
+        {
+            motion.ready.clear();
+        }
+        for stated in said {
+            self.stated(seat, stated);
+        }
+    }
+
+    /// What the voters said they read, for the next try.
+    pub fn take_ready(&mut self) -> Vec<SignedReads> {
+        std::mem::take(&mut self.ready).into_values().collect()
+    }
+
+    /// The level it still needs a majority's statements for.
+    pub fn unready(&self) -> Option<Majors> {
+        self.wish
+            .as_ref()
+            .filter(|(_, motion)| motion.ready.is_empty())
+            .and_then(|(_, motion)| motion.levels())
+    }
+
+    /// Takes what a voter says it reads. Answers whether this statement makes
+    /// the majority, which happens once for a wish.
+    pub fn stated<S: Signer>(&mut self, seat: &Seat<'_, S>, stated: SignedReads) -> bool {
+        let Some(levels) = self.unready() else {
+            return false;
+        };
+        if !stated.reads.cover(&levels) || !stated.is_signed(seat.owner, seat.nodes) {
+            return false;
+        }
+        self.ready.insert(stated.voter, stated);
+        if !is_majority(self.ready.len(), seat.nodes.voters()) {
+            return false;
+        }
+        if let Some((_, motion)) = &mut self.wish {
+            motion.ready = self.ready.values().cloned().collect();
+        }
+        true
+    }
+
+    /// The voters that gave all it asked for, while it cannot propose its
+    /// wish yet.
+    pub fn gathered(&self) -> Vec<NodeId> {
+        let needs_ready = self.unready().is_some();
+        let needs_promises = self.proposal.is_none();
+        self.heard
+            .keys()
+            .chain(self.ready.keys())
+            .filter(|voter| !needs_ready || self.ready.contains_key(voter))
+            .filter(|voter| !needs_promises || self.heard.contains_key(voter))
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     pub const fn proposal(&self) -> Option<&Proposal> {
@@ -401,22 +497,19 @@ impl Attempt {
         self.proposal.is_none() && !self.heard.contains_key(voter)
     }
 
-    /// The voters that answered the last thing it asked.
-    pub fn answered(&self) -> Vec<NodeId> {
-        if self.proposal.is_some() {
-            self.votes.keys().copied().collect()
-        } else {
-            self.heard.keys().copied().collect()
-        }
+    /// The voters that voted for its proposal.
+    pub fn voted_for(&self) -> Vec<NodeId> {
+        self.votes.keys().copied().collect()
     }
 
     /// Takes a promise. Refuses one that is not signed for this term, or that
     /// shows what does not hold together.
     pub fn promised<S: Signer>(&mut self, seat: &Seat<'_, S>, promised: Promised) -> bool {
         let Promise { voter, latest, .. } = &promised.promise;
-        let is_signed = seat
-            .key_of(voter)
-            .is_some_and(|key| self.term.is_promised(&promised.promise, &key));
+        let is_signed = || {
+            seat.key_of(voter)
+                .is_some_and(|key| self.term.is_promised(&promised.promise, &key))
+        };
         let root = self.term.record.root();
         let shows_its_vote = match (latest, &promised.motion) {
             (None, None) => true,
@@ -428,11 +521,22 @@ impl Attempt {
             }
             _ => false,
         };
-        let shows_a_finished = promised.finished.as_ref().is_none_or(|finished| {
-            finished.motion.record(root) == self.term.record
-                && seat.verify(&self.term, finished).is_ok()
-        });
-        let holds = is_signed && shows_its_vote && shows_a_finished;
+        // NOTE(ts): a promise is signed over the hash of the motion, which
+        // leaves out what the voters read. One shown without it could not be
+        // proposed again.
+        let shows_who_reads = || {
+            promised
+                .motion
+                .as_ref()
+                .is_none_or(|motion| motion.verify_ready(seat.owner, seat.nodes).is_ok())
+        };
+        let shows_a_finished = || {
+            promised.finished.as_ref().is_none_or(|finished| {
+                finished.motion.record(root) == self.term.record
+                    && seat.verify(&self.term, finished).is_ok()
+            })
+        };
+        let holds = shows_its_vote && is_signed() && shows_who_reads() && shows_a_finished();
         if holds && self.proposal.is_none() {
             self.heard.insert(*voter, promised);
         }

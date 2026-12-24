@@ -581,7 +581,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     fn content(&self, root: Root, acting: Acting, draft: Draft, group: Group) -> Content {
         let edit = match draft.authority {
             // The votes cover the edit with its heights.
-            Authority::Strict(_) => draft.edit,
+            Authority::Strict(_) | Authority::Level { .. } => draft.edit,
             Authority::Relaxed => draft.edit.map_seen(|field, seen| {
                 let height = self
                     .state

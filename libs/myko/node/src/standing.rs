@@ -307,15 +307,23 @@ pub fn owner<'a, V: View>(view: &'a V, root: &Root) -> Result<Owner<'a>, Awaitin
 fn agreed(change: &Change, owner: Owner<'_>, root: &Root) -> Result<(), Verdict> {
     match &change.authority {
         Authority::Relaxed => Ok(()),
-        Authority::Strict(decision) if decision.list != ListVersion::FIRST => {
+        Authority::Strict(decision) | Authority::Level { decision, .. }
+            if decision.list != ListVersion::FIRST =>
+        {
             Err(Verdict::Unjudged(Missing::ListChange))
         }
-        Authority::Strict(decision) => {
+        Authority::Strict(decision) | Authority::Level { decision, .. } => {
             let ballot = change.ballot(owner.id, *root, decision.record, decision.list);
             owner
                 .nodes
                 .verify_majority(&ballot, &decision.round, decision.votes())
-                .map_err(|refused| Verdict::Refused(Refusal::NoMajority(refused)))
+                .map_err(Refusal::NoMajority)
+                .and_then(|()| {
+                    change
+                        .verify_ready(owner.id, owner.nodes)
+                        .map_err(Refusal::NotReady)
+                })
+                .map_err(Verdict::Refused)
         }
     }
 }
@@ -917,7 +925,7 @@ fn is_outdated_copy<V: View>(view: &V, kept: &Kept) -> bool {
     let Body::Read(Content::Change(change)) = &kept.body else {
         return false;
     };
-    let Authority::Strict(Decision { record, .. }) = &change.authority else {
+    let Some(Decision { record, .. }) = change.authority.decision() else {
         return false;
     };
     let id = RecordId::new(kept.root, &change.ty, &change.subject);

@@ -35,7 +35,6 @@ pub enum Says {
     At(Round),
     /// This version is finished already.
     Newest(u64),
-    Unwilling,
     /// It promises, and shows its last vote and the newest finished version.
     Promises(Option<Cast>, u64),
     Votes,
@@ -61,13 +60,12 @@ pub struct Proposed {
     pub has_a_bad_promise: bool,
     /// The change takes back what the version below decided.
     pub goes_back: bool,
+    /// It is a level, and no majority signed that it reads it.
+    pub is_unread: bool,
 }
 
 impl Voter {
-    pub fn asked_to_promise(&mut self, round: Round, is_willing: bool) -> Says {
-        if !is_willing {
-            return Says::Unwilling;
-        }
+    pub fn asked_to_promise(&mut self, round: Round) -> Says {
         // It goes up, and by one number at most.
         let is_next = round.0 == self.promised.0 && round.1 > self.promised.1
             || round.0 == self.promised.0.saturating_add(1);
@@ -109,7 +107,8 @@ impl Voter {
                 && cast.round == asked.round
                 && cast.change != asked.change
         });
-        if !has_a_majority || !is_free_or_obliged || signed_another || asked.goes_back {
+        let is_against_a_rule = !is_free_or_obliged || signed_another;
+        if !has_a_majority || is_against_a_rule || asked.goes_back || asked.is_unread {
             return Says::No;
         }
         self.promised = asked.round;

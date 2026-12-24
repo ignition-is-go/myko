@@ -416,13 +416,14 @@ fn only_voters_take_part() -> Outcome {
     let term = ask.term().clone();
     let mut own = term.clone();
     own.round.proposer = stranger;
-    let prepare = Message::Prepare {
-        term: own,
-        motion: None,
+    let above = Round {
+        number: own.round.number + 1,
+        ..own.round
     };
+    let prepare = Message::Prepare { term: own };
     let declined = Message::Declined {
         term,
-        why: Declined::Unwilling,
+        why: Declined::At(Some(above)),
     };
     for (to, message) in [(b, prepare), (a, declined)] {
         let answer = w.mesh.node_mut(to)?.answer(stranger, message)?;
@@ -868,7 +869,7 @@ fn a_voter_far_behind_is_brought_up_and_the_two_decide() -> Outcome {
                         proposer: third,
                     },
                 };
-                let prepare = Message::Prepare { term, motion: None };
+                let prepare = Message::Prepare { term };
                 let answer = counted.nodes[at].answer(third, prepare)?;
                 assert!(matches!(answer.send[0].1, Message::Promised { .. }));
             }
@@ -958,7 +959,7 @@ fn a_lying_proposer_pays_a_request_for_each_number() -> Outcome {
                 proposer: liar,
             },
         };
-        let answer = counted.nodes[0].answer(liar, Message::Prepare { term, motion: None })?;
+        let answer = counted.nodes[0].answer(liar, Message::Prepare { term })?;
         Ok(matches!(answer.send[0].1, Message::Promised { .. }))
     };
     let (signed, commits) = (counted.signed.get(), counted.commits.get());

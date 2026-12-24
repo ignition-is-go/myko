@@ -43,11 +43,12 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 use myko_entry::{
-    Authority, ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, RecordVersion,
-    Root, Seen, Sequence, Subject, TypeName,
+    ChainId, Content, Delivery, Edit, EntityRef, EntryId, Height, Opened, RecordVersion, Root,
+    Seen, Sequence, Subject, TypeName,
 };
 use myko_journal::{Record, Shelf};
 
@@ -113,7 +114,9 @@ impl PartialEq<Vec<u8>> for Alternate {
 /// Where a name replaces the entry it names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
-    Field(Box<str>),
+    // NOTE(ts): shared, since one change may name many entries in a field
+    // whose name is long.
+    Field(Arc<str>),
     Subject,
 }
 
@@ -170,7 +173,7 @@ type Naming = (Scope, EntryId, u32, bool);
 
 #[derive(Debug, Default, Clone)]
 struct SubjectState {
-    fields: BTreeMap<Box<str>, BTreeMap<EntryId, Write>>,
+    fields: BTreeMap<Arc<str>, BTreeMap<EntryId, Write>>,
     removals: BTreeMap<EntryId, Write>,
     named: BTreeMap<EntryId, BTreeSet<Naming>>,
 }
@@ -253,7 +256,7 @@ impl SubjectState {
 #[derive(Debug, Clone)]
 struct Contribution {
     key: SubjectKey,
-    fields: Vec<Box<str>>,
+    fields: Vec<Arc<str>>,
     removal: bool,
     names: Vec<(EntryId, Scope)>,
     major: u32,
@@ -300,10 +303,7 @@ impl State {
             return;
         };
         let major = change.ty.major;
-        let decided = match &change.authority {
-            Authority::Strict(decision) => Some(decision.record),
-            Authority::Relaxed => None,
-        };
+        let decided = change.authority.decision().map(|decision| decision.record);
         // NOTE(ts): the voters made a decision, whatever became of the chain
         // or the statement of the node that carries it.
         if decided.is_none() && standing.shelf() == Shelf::Held {
@@ -335,8 +335,8 @@ impl State {
         match &change.edit {
             Edit::Fields(edits) => {
                 for edit in edits.edits() {
-                    let field: Box<str> = (*edit.field).into();
-                    state.fields.entry(field.clone()).or_default().insert(
+                    let field = Arc::clone(&edit.field);
+                    state.fields.entry(Arc::clone(&field)).or_default().insert(
                         id,
                         Write {
                             value: edit.value.as_ref().map(|value| value.as_bytes().to_vec()),
@@ -346,7 +346,7 @@ impl State {
                             decided,
                         },
                     );
-                    name(&edit.seen, Scope::Field(field.clone()), state);
+                    name(&edit.seen, Scope::Field(Arc::clone(&field)), state);
                     contribution.fields.push(field);
                 }
             }

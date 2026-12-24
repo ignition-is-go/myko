@@ -12,8 +12,8 @@ use myko_entry::{
     Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion,
     MajorityRefused, Member, Message, Millis, Motion, NodeList, Opens, Payload, Place, PrincipalId,
     RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet, Salt, Scope,
-    Seen, Sequence, Signer as _, Signs, Statement, Subject, Term, ThingId, TypeName, Unsigned,
-    Vote, WallTime,
+    Seen, Sequence, SignedReads, Signer as _, Signs, Statement, Subject, Term, ThingId, TypeName,
+    Unsigned, Vote, WallTime,
 };
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
@@ -489,12 +489,19 @@ impl<J: Disk> Mesh<J> {
             .iter()
             .map(|who| Ok(ballot.vote(&round, self.node(*who)?.id(), &self.key(*who)?)))
             .collect::<Outcome<Vec<_>>>()?;
-        Ok(Authority::Strict(Decision::new(
-            record,
-            ListVersion::FIRST,
-            round,
-            cast,
-        )))
+        let decision = Decision::new(record, ListVersion::FIRST, round, cast);
+        let Some(levels) = Motion::from(draft).levels() else {
+            return Ok(Authority::Strict(decision));
+        };
+        let mut ready = voters
+            .iter()
+            .map(|who| {
+                let (voter, key) = (self.node(*who)?.id(), self.key(*who)?);
+                Ok(SignedReads::sign(owner, voter, levels.clone(), &key))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        ready.sort_by_key(|stated| stated.voter);
+        Ok(Authority::Level { decision, ready })
     }
 
     /// A change signed with `by`'s key that did not pass `by`'s own checks,
@@ -766,7 +773,7 @@ impl<J: Disk> Mesh<J> {
         if let Some(Learned::Decided { finished, entry }) =
             self.exchange(proposer, root, draft, record, reachable)?
             && finished.version() == record
-            && finished.motion == Motion::from(draft)
+            && finished.motion.hash() == Motion::from(draft).hash()
         {
             let entry = entry.map(|entry| *entry);
             for voter in reachable.iter().filter(|voter| **voter != proposer) {
@@ -817,7 +824,7 @@ impl<J: Disk> Mesh<J> {
             };
             let step = self
                 .node_mut(voter)?
-                .answer(asks, Message::Prepare { term, motion: None })?;
+                .answer(asks, Message::Prepare { term })?;
             match step.send.into_iter().next() {
                 Some((_, Message::Promised { promised, .. })) => break promised,
                 Some((
@@ -884,7 +891,7 @@ impl<J: Disk> Mesh<J> {
                 Some(Learned::Decided {
                     finished,
                     entry: Some(entry),
-                }) if finished.motion == motion => {
+                }) if finished.motion.hash() == motion.hash() => {
                     return if proposer == by {
                         Ok(*entry)
                     } else {

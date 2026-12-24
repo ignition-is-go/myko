@@ -12,6 +12,7 @@ use crate::{
     header::{ChainHead, ContentHash, Sequence},
     id::{ChainId, EntryId, NodeId, PrincipalId, Root},
     key::PublicKey,
+    reads::{SignedReads, read_ready, write_ready},
     statement::Statement,
     strict::{Ballot, Decision, ListChange, ListVersion, NodeList, RecordVersion},
     subject::{Payload, Subject, TypeName},
@@ -456,6 +457,32 @@ impl Edit {
 pub enum Authority {
     Relaxed,
     Strict(Decision),
+    /// A decision of a root's level, with what the voters said they read. The
+    /// votes cover the change and not the statements, which prove themselves.
+    Level {
+        decision: Decision,
+        ready: Vec<SignedReads>,
+    },
+}
+
+impl Authority {
+    /// What the voters decided. `None` for a relaxed change.
+    #[must_use]
+    pub const fn decision(&self) -> Option<&Decision> {
+        match self {
+            Self::Relaxed => None,
+            Self::Strict(decision) | Self::Level { decision, .. } => Some(decision),
+        }
+    }
+
+    /// What the voters said they read.
+    #[must_use]
+    pub fn ready(&self) -> &[SignedReads] {
+        match self {
+            Self::Relaxed | Self::Strict(_) => &[],
+            Self::Level { ready, .. } => ready,
+        }
+    }
 }
 
 /// A person's proof, made for one change, as the provider issued it.
@@ -518,6 +545,11 @@ impl Change {
                 writer.tag(1);
                 decision.write(writer);
             }
+            Authority::Level { decision, ready } => {
+                writer.tag(2);
+                decision.write(writer);
+                write_ready(writer, ready);
+            }
         }
         match &self.fresh_proof {
             Some(proof) => writer.tag(1).bytes(&proof.0),
@@ -555,6 +587,10 @@ impl Change {
             authority: match reader.tag("the authority")? {
                 0 => Authority::Relaxed,
                 1 => Authority::Strict(Decision::read(reader)?),
+                2 => Authority::Level {
+                    decision: Decision::read(reader)?,
+                    ready: read_ready(reader)?,
+                },
                 tag => {
                     return Err(Malformed::UnknownTag {
                         what: "authority",

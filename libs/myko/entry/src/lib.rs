@@ -15,6 +15,7 @@ mod header;
 mod id;
 mod key;
 mod level;
+mod reads;
 mod rounds;
 #[cfg(test)]
 mod rules;
@@ -40,6 +41,7 @@ pub use header::{
 pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
+pub use reads::SignedReads;
 pub use rounds::{
     Declined, Finished, LatestVote, Memory, Message, Motion, Promise, Promised, Proposal, RecordId,
     Term,

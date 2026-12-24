@@ -215,13 +215,13 @@ fn a_level_is_the_greatest_decided_and_never_goes_down() -> Outcome {
     }
     // A decision above the last takes the next version of the record.
     let four = w.mesh.raise(late, project, &[(&notes(), 4)])?;
-    let Authority::Strict(decision) = change_of(&four)?.authority else {
+    let Authority::Level { decision, .. } = change_of(&four)?.authority else {
         return Err("a level is strict".into());
     };
     assert_eq!(decision.record, RecordVersion(3));
     for (major, record) in [(5, 4), (6, 5), (7, 6), (8, 7)] {
         let raised = w.mesh.raise(late, project, &[(&notes(), major)])?;
-        let Authority::Strict(decision) = change_of(&raised)?.authority else {
+        let Authority::Level { decision, .. } = change_of(&raised)?.authority else {
             return Err("a level is strict".into());
         };
         assert_eq!(decision.record, RecordVersion(record));

@@ -197,7 +197,7 @@ impl Run {
                 proposer: self.ids[by],
             },
         };
-        let step = self.answer(by, voter, &Message::Prepare { term, motion: None })?;
+        let step = self.answer(by, voter, &Message::Prepare { term })?;
         match step.send.into_iter().next() {
             Some((_, promised @ Message::Promised { .. })) => Ok(Ok(promised)),
             Some((
@@ -374,7 +374,6 @@ impl Run {
                     format!("its own round is {}", own.map_or(0, |own| own.number))
                 }
                 Declined::Finished(finished) => format!("holds {}", finished.version().0),
-                Declined::Unwilling => "is unwilling".to_owned(),
             })),
             _ => Ok(Some(format!("{:?}", step.outcome))),
         }

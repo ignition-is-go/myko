@@ -429,7 +429,10 @@ impl Said {
                 let voted = voted.unwrap_or_else(|| panic!("a vote for nothing proposed"));
                 self.votes.entry(by).or_default().insert(cast(voted));
             }
-            Message::Prepare { .. } | Message::Declined { .. } => {}
+            Message::Prepare { .. }
+            | Message::Declined { .. }
+            | Message::AskReads { .. }
+            | Message::Reads { .. } => {}
         }
     }
 }
@@ -458,10 +461,7 @@ fn hold_to_it(folder: &Path, count: usize, said: &Said) -> Outcome {
                 },
             };
             let mut ask = |number| -> Outcome<Message> {
-                let prepare = Message::Prepare {
-                    term: term(number),
-                    motion: None,
-                };
+                let prepare = Message::Prepare { term: term(number) };
                 let step = node.answer(from, prepare)?;
                 let (_, message) = step.send.into_iter().next().ok_or("no answer")?;
                 Ok(message)

@@ -113,6 +113,8 @@ pub enum Refusal {
     NotAReceiptSigner,
     #[error("the strict entry does not prove a majority: {0}")]
     NoMajority(MajorityRefused),
+    #[error("the level does not carry a majority that says it reads it: {0}")]
+    NotReady(MajorityRefused),
     #[error("the change of the node list was not agreed: {0}")]
     ListChange(ListChangeRefused),
     /// A later version of the record has committed, and another entry

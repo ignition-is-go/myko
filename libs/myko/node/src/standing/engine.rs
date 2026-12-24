@@ -29,9 +29,9 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, Authority, ChainHead, ChainId, Content, EntryId, Finished, FoundPrincipal,
-    Grant, Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root,
-    Sequence, Statement, Subject, TypeName, WallTime,
+    Access, ActsBy, ChainHead, ChainId, Content, EntryId, Finished, FoundPrincipal, Grant, Holder,
+    NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence, Statement,
+    Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
@@ -274,7 +274,7 @@ impl Facts {
                 self.permit_statement(id, root, &statement, &mut changed);
             }
             Content::Change(change) => {
-                if let Authority::Strict(decision) = &change.authority {
+                if let Some(decision) = change.authority.decision() {
                     self.decided
                         .entry(RecordId::new(root, &change.ty, &change.subject))
                         .or_default()
@@ -864,7 +864,7 @@ impl Engine {
         let Body::Read(Content::Change(change)) = &kept.body else {
             return;
         };
-        let Authority::Strict(decision) = &change.authority else {
+        let Some(decision) = change.authority.decision() else {
             return;
         };
         let record = RecordId::new(kept.root, &change.ty, &change.subject);

@@ -15,8 +15,10 @@ use crate::{
     bytes::{Malformed, Writer},
     content::{Authority, Change, Edit, FieldEdit, FieldEdits, Group, Seen},
     hash::Digest,
-    id::{MigrationId, NodeId, Root},
+    id::{MigrationId, NodeId, PrincipalId, Root},
+    reads::verify_ready,
     rounds::Motion,
+    strict::{MajorityRefused, NodeList},
     subject::{Payload, Subject, TypeName},
 };
 
@@ -121,9 +123,16 @@ impl Control {
     /// # Errors
     ///
     /// Refuses a known control type that is not in its form: a level that is
-    /// not a strict decision or not of the one record, and a statement of
-    /// what another node reads.
+    /// not a decision with what the voters read or not of the one record, and
+    /// a statement of what another node reads. Refuses any other change that
+    /// says what the voters read.
     pub fn of(change: &Change) -> Result<Option<Self>, Malformed> {
+        let is_level = matches!(change.authority, Authority::Level { .. });
+        if is_level && change.ty != Self::levels().0 {
+            return Err(Malformed::Invalid(
+                "only a level carries what the voters read",
+            ));
+        }
         if &*change.ty.package != CONTROL {
             return Ok(None);
         }
@@ -133,8 +142,10 @@ impl Control {
             if change.subject != record {
                 return Err(Malformed::Invalid("a root has one level record"));
             }
-            if change.authority == Authority::Relaxed {
-                return Err(Malformed::Invalid("a level is a strict decision"));
+            if !is_level {
+                return Err(Malformed::Invalid(
+                    "a level is a decision with what the voters read",
+                ));
             }
             return Majors::read(&change.edit).map(|majors| Some(Self::Levels(majors)));
         }
@@ -190,16 +201,50 @@ impl Motion {
         Ok(())
     }
 
+    /// Checks what a change of a level needs beside its votes: a majority of
+    /// the voters of `nodes`, the list of `owner`, said that they read it.
+    /// Any other change needs nothing, and carries nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`NodeList::verify_majority`], and refuses a statement that does
+    /// not cover what the change names.
+    pub fn verify_ready(
+        &self,
+        owner: PrincipalId,
+        nodes: &NodeList,
+    ) -> Result<(), MajorityRefused> {
+        verify_ready(self.levels().as_ref(), &self.ready, owner, nodes)
+    }
+
     /// The majors this motion decides, when it is one of the level record.
     #[must_use]
     pub fn levels(&self) -> Option<Majors> {
-        (self.ty == Control::levels().0)
-            .then(|| Majors::read(&self.edit).ok())
-            .flatten()
+        levels(&self.ty, &self.edit)
     }
 }
 
+fn levels(ty: &TypeName, edit: &Edit) -> Option<Majors> {
+    (*ty == Control::levels().0)
+        .then(|| Majors::read(edit).ok())
+        .flatten()
+}
+
 impl Change {
+    /// As [`Motion::verify_ready`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Motion::verify_ready`].
+    pub fn verify_ready(
+        &self,
+        owner: PrincipalId,
+        nodes: &NodeList,
+    ) -> Result<(), MajorityRefused> {
+        let levels = levels(&self.ty, &self.edit);
+        verify_ready(levels.as_ref(), self.authority.ready(), owner, nodes)
+    }
+
     /// Whether every type this change names is in one shape for each package.
     /// An edge names its own type and the types of its two ends.
     #[must_use]

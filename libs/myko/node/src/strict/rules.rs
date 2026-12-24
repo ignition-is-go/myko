@@ -79,6 +79,7 @@ fn motion_of(subject: &str, value: &str) -> Outcome<Motion> {
         ty: TypeName::new("strict-rules", "Note", 1),
         subject: Subject::Entity(subject.into()),
         edit: myko_entry::Edit::Fields(edits),
+        ready: Vec::new(),
     })
 }
 
@@ -86,18 +87,41 @@ fn motion(value: &str) -> Outcome<Motion> {
     motion_of("resource", value)
 }
 
-fn levels(raises: &[(&str, u32)]) -> Outcome<Motion> {
-    let (ty, subject) = Control::levels();
-    let majors = raises
+fn majors(all: &[(&str, u32)]) -> Outcome<Majors> {
+    let majors = all
         .iter()
         .map(|(package, major)| ((*package).into(), *major))
         .collect();
+    Ok(Majors::new(majors).ok_or("a package")?)
+}
+
+fn reads(voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads> {
+    Ok(SignedReads::sign(
+        owner(),
+        id(voter),
+        majors(all)?,
+        &key(voter),
+    ))
+}
+
+/// A level that nobody said it reads.
+fn bare_level(raises: &[(&str, u32)]) -> Outcome<Motion> {
+    let (ty, subject) = Control::levels();
     Ok(Motion {
         ty,
         subject,
-        edit: Majors::new(majors)
-            .and_then(|majors| majors.edit())
-            .ok_or("a package")?,
+        edit: majors(raises)?.edit().ok_or("a package")?,
+        ready: Vec::new(),
+    })
+}
+
+/// A level that A and B said they read.
+fn levels(raises: &[(&str, u32)]) -> Outcome<Motion> {
+    let mut ready = vec![reads(A, raises)?, reads(B, raises)?];
+    ready.sort_by_key(|stated| stated.voter);
+    Ok(Motion {
+        ready,
+        ..bare_level(raises)?
     })
 }
 
@@ -713,7 +737,7 @@ fn a_proposer_checks_what_a_promise_shows() -> Outcome {
     let chosen = |attempt: &Attempt, memory: &Memory| -> Outcome<_> {
         Ok(match attempt.choose(memory)? {
             Choice::Propose(version, motion, _) => Some((version.0, motion)),
-            Choice::Nothing(_) => None,
+            Choice::Nothing(_) | Choice::Unready => None,
         })
     };
     let none = Memory::default();
@@ -830,6 +854,11 @@ fn a_change_is_judged_by_itself_and_the_version_below() -> Outcome {
     // A sole voter asks nobody, so it is held to the same before it signs.
     let nodes = list(&[A])?;
     let a_key = key(A);
+    let only_a = |motion: &Motion| Motion {
+        ready: Vec::new(),
+        ..motion.clone()
+    };
+    let (up, down) = (only_a(&up), only_a(&down));
     let knows = Memory {
         finished: Some(finished(&up, 1, &[A])),
         ..Memory::default()

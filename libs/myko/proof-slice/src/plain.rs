@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Access, ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery,
-    Durable, EntityRef, EntryId, FoundPrincipal, Holder, ListVersion, Member, NodeId, Opened,
+    Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
+    EntityRef, EntryId, FoundPrincipal, Holder, ListVersion, Member, NodeId, NodeList, Opened,
     Place, PrincipalId, PublicKey, Receipt, Removal, Removed, Root, RuleSet, Statement, Subject,
     TypeName, WallTime,
 };
@@ -424,9 +424,9 @@ impl Set {
     /// Whether a strict change carries the votes of a majority of the
     /// owner's voters.
     fn is_decided(&self, one: &One, change: &Change, owner: PrincipalId) -> bool {
-        match &change.authority {
-            Authority::Relaxed => true,
-            Authority::Strict(decision) => {
+        match change.authority.decision() {
+            None => true,
+            Some(decision) => {
                 let ballot = change.ballot(owner, one.root, decision.record, decision.list);
                 decision.list == ListVersion::FIRST
                     && self.principal(owner).is_some_and(|founding| {
@@ -434,6 +434,7 @@ impl Set {
                             .nodes
                             .verify_majority(&ballot, &decision.round, decision.votes())
                             .is_ok()
+                            && says_who_reads(change, owner, &founding.nodes)
                     })
             }
         }
@@ -445,15 +446,15 @@ impl Set {
         let Content::Change(change) = says else {
             return false;
         };
-        let Authority::Strict(decision) = &change.authority else {
+        let Some(decision) = change.authority.decision() else {
             return false;
         };
         let others: Vec<_> = self
             .said()
             .filter(|(other, _)| other.root == one.root)
             .filter_map(|(other, content)| match content {
-                Content::Change(other_change) => match &other_change.authority {
-                    Authority::Strict(decision) if same_record(change, other_change) => {
+                Content::Change(other_change) => match other_change.authority.decision() {
+                    Some(decision) if same_record(change, other_change) => {
                         Some((other, other_change, decision.record))
                     }
                     _ => None,
@@ -795,4 +796,25 @@ fn same_record(one: &Change, other: &Change) -> bool {
             }
             _ => false,
         }
+}
+
+/// Whether more than half of the voters signed that they read what a change
+/// of the level names. Any other change needs none.
+fn says_who_reads(change: &Change, owner: PrincipalId, nodes: &NodeList) -> bool {
+    let Ok(Some(Control::Levels(levels))) = Control::of(change) else {
+        return change.authority.ready().is_empty();
+    };
+    let mut readers = BTreeSet::new();
+    for stated in change.authority.ready() {
+        let names: Vec<_> = stated.reads.get().keys().collect();
+        let reads_all = names == levels.get().keys().collect::<Vec<_>>()
+            && levels
+                .get()
+                .iter()
+                .all(|(package, level)| stated.reads.get()[package] >= *level);
+        if !reads_all || !stated.is_signed(owner, nodes) || !readers.insert(stated.voter) {
+            return false;
+        }
+    }
+    readers.len() * 2 > nodes.voters()
 }

@@ -410,6 +410,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
         ty: TypeName::new("journal-redb-test", "Note", 1),
         subject: Subject::Entity("note".into()),
         edit: Edit::Remove(Seen::default()),
+        ready: Vec::new(),
     };
     for is_vote in [false, true] {
         let (mut back, mut gone) = (0, 0);
@@ -452,7 +453,7 @@ fn a_voter_holds_all_or_none_of_a_promise_or_vote_that_failed() {
                 ..round
             };
             let own = voter
-                .answer(proposer_id, Message::Prepare { term, motion: None })
+                .answer(proposer_id, Message::Prepare { term })
                 .unwrap_or_else(|error| panic!("{error}"));
             let Some(Message::Declined {
                 why: Declined::At(own),

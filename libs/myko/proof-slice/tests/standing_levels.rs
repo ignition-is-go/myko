@@ -191,7 +191,14 @@ fn decision(
         .iter()
         .map(|who| Ok(ballot.vote(&round, w.mesh.node(*who)?.id(), &w.mesh.key(*who)?)))
         .collect::<Outcome<Vec<_>>>()?;
-    draft.authority = Authority::Strict(Decision::new(record, list, round, votes));
+    let Authority::Level { ready, .. } = w.mesh.decide(owner, root, &draft, record, signers)?
+    else {
+        return Err("a level says who reads it".into());
+    };
+    draft.authority = Authority::Level {
+        decision: Decision::new(record, list, round, votes),
+        ready,
+    };
     let mut change = w.mesh.change(by, owner, draft)?;
     change.by = ActsBy::Statement(id(statement));
     w.mesh

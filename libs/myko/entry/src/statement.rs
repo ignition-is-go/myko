@@ -183,7 +183,9 @@ impl Removal {
     /// The last entry still accepted in `chain`. `None` when no entry is.
     #[must_use]
     pub fn last_in(&self, chain: &ChainId) -> Option<&ChainHead> {
-        self.last.iter().find(|head| head.chain == *chain)
+        // NOTE(ts): in order of chain, by `Removal::new` and its reader.
+        let at = self.last.binary_search_by_key(chain, |head| head.chain);
+        at.ok().and_then(|at| self.last.get(at))
     }
 }
 

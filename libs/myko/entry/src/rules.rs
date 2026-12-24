@@ -967,6 +967,7 @@ fn motion(subject: &str, value: &str) -> Result<Motion, Box<dyn Error>> {
             value: Some(Payload::new(value.as_bytes().to_vec())),
             ..field("field-one", Seen::default())
         }])?,
+        ready: Vec::new(),
     })
 }
 
@@ -1166,17 +1167,10 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         Declined::At(Some(term.round)),
         Declined::At(None),
         Declined::Finished(Box::new(below.clone())),
-        Declined::Unwilling,
     ];
+    let level = reads::level(&[("package-one", 2), ("package-two", 3)], &[1, 2])?;
     let mut all = vec![
-        Message::Prepare {
-            term: term.clone(),
-            motion: Some(x.clone()),
-        },
-        Message::Prepare {
-            term: term.clone(),
-            motion: None,
-        },
+        Message::Prepare { term: term.clone() },
         Message::Promised {
             term: term.clone(),
             promised: Box::new(Promised {
@@ -1202,6 +1196,29 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         term: term.clone(),
         why,
     }));
+    let vote = LatestVote {
+        change: level.hash(),
+        ..latest
+    };
+    all.extend([
+        Message::Promised {
+            term: term.clone(),
+            promised: Box::new(Promised {
+                promise: term.promise(node(2), Some(vote), &key(2)),
+                motion: Some(level.clone()),
+                finished: None,
+            }),
+        },
+        Message::AskReads {
+            term: term.clone(),
+            packages: vec!["package-one".into(), "package-two".into()],
+        },
+        Message::Reads {
+            term: term.clone(),
+            stated: level.ready.first().cloned(),
+        },
+        Message::Reads { term, stated: None },
+    ]);
     Ok(all)
 }
 
@@ -1227,7 +1244,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:1949a8e4d4052beff26c1048b7bdc64d7e4f22bff310a8856a8691a6b3a57f00"
+        "blake3:2b37771a02313d3e24262c5becc94affb11b47a4bd387d8cb6c85c443b07dccb"
     );
     Ok(())
 }
@@ -1262,7 +1279,7 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &bytes).to_string(),
-        "blake3:1de08fc9039c73f6eab7db0fe765857aefd76d75c27456d0f495c79fd9fd0e80"
+        "blake3:ee4b7c05e08798f5c4c957edb881d8cd0664c5aab891229812862a0f362f5526"
     );
     Ok(())
 }
@@ -1408,13 +1425,15 @@ fn every_voter_signs_receipts() {
     assert!(!RECEIPTS_ONLY.votes());
 }
 
-fn strict() -> Authority {
-    Authority::Strict(Decision::new(
-        RecordVersion(1),
-        ListVersion::FIRST,
-        round(),
-        Vec::new(),
-    ))
+fn no_votes() -> Decision {
+    Decision::new(RecordVersion(1), ListVersion::FIRST, round(), Vec::new())
+}
+
+fn a_level() -> Authority {
+    Authority::Level {
+        decision: no_votes(),
+        ready: Vec::new(),
+    }
 }
 
 /// A change of a control type by `node(1)`.
@@ -1449,7 +1468,7 @@ fn stating(all: &[(&str, u32)]) -> Result<Edit, Box<dyn Error>> {
 fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
     let edit = stating(&[("rules-test", 2)])?;
     assert_eq!(
-        Control::of(&control(Control::levels(), edit.clone(), strict()))?,
+        Control::of(&control(Control::levels(), edit.clone(), a_level()))?,
         Some(Control::Levels(majors(&[("rules-test", 2)])?))
     );
     assert_eq!(
@@ -1458,14 +1477,16 @@ fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
             edit.clone(),
             Authority::Relaxed
         )),
-        Err(Malformed::Invalid("a level is a strict decision"))
+        Err(Malformed::Invalid(
+            "a level is a decision with what the voters read"
+        ))
     );
     let (ty, _) = Control::levels();
     assert_eq!(
         Control::of(&control(
             (ty, Subject::Entity("other".into())),
             edit,
-            strict()
+            a_level()
         )),
         Err(Malformed::Invalid("a root has one level record"))
     );
@@ -1474,7 +1495,7 @@ fn a_level_is_a_strict_decision_of_the_one_record() -> Outcome {
 
 #[test]
 fn a_stated_major_is_four_bytes_and_is_never_taken_back() -> Outcome {
-    let of = |edit| Control::of(&control(Control::levels(), edit, strict()));
+    let of = |edit| Control::of(&control(Control::levels(), edit, a_level()));
     for value in [None, Some(&b"\0\0\x02"[..]), Some(b"\0\0\0\0\x02")] {
         let edit = fields(vec![FieldEdit {
             field: "rules-test".into(),
@@ -1502,7 +1523,7 @@ fn no_level_governs_the_control_types() -> Outcome {
         seen: Seen::default(),
     }])?;
     assert_eq!(
-        Control::of(&control(Control::levels(), edit, strict())),
+        Control::of(&control(Control::levels(), edit, a_level())),
         Err(Malformed::Invalid("no level governs the control types"))
     );
     Ok(())
@@ -1562,14 +1583,14 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
     let level = control(
         Control::levels(),
         stating(&[("package-one", 2), ("package-two", 0x0102_0304)])?,
-        strict(),
+        a_level(),
     );
     assert_eq!(
         Sealed::seal(&Content::Change(Box::new(level)), Salt([0; 32]))
             .hash()
             .0
             .to_string(),
-        "blake3:ad397aba29bf4d614f4f3ff25a46502b96211c46b6a824510604336f8f720e41"
+        "blake3:384610b4e004393509072beb7b623b854687b5e34505ca5b0da04a0fd6b23fea"
     );
     let root = Root::Thing(ThingId(digest("thing")));
     let id = MigrationId::of(&root, "package-one", 2);
@@ -1610,3 +1631,5 @@ fn a_level_and_a_migration_reproduce_their_vectors() -> Outcome {
     }
     Ok(())
 }
+
+mod reads;

@@ -209,7 +209,15 @@ impl NodeList {
 
     #[must_use]
     pub fn member(&self, node: &NodeId) -> Option<&Member> {
-        self.0.iter().find(|member| member.node == *node)
+        // NOTE(ts): in order of node, by `NodeList::new`.
+        let at = self.0.binary_search_by_key(node, |member| member.node);
+        at.ok().and_then(|at| self.0.get(at))
+    }
+
+    /// The member, when it is a voter.
+    #[must_use]
+    pub fn voter(&self, node: &NodeId) -> Option<&Member> {
+        self.member(node).filter(|member| member.roles.votes())
     }
 
     #[must_use]
@@ -232,39 +240,51 @@ impl NodeList {
     ) -> Result<(), MajorityRefused> {
         let message = ballot.signing_bytes(round);
         self.tally(
-            votes
-                .iter()
-                .map(|vote| (vote.voter, message.as_slice(), vote.signature)),
+            votes,
+            |vote| vote.voter,
+            |vote, key| key.verify(&message, &vote.signature).is_ok(),
         )
     }
 
-    pub(crate) fn tally<'m>(
+    /// Checks that a majority of the voters is among those who signed, and
+    /// that each signature holds.
+    ///
+    /// Everything that needs no signature is checked before the first one. A
+    /// list that is longer than the voters names one twice or names somebody
+    /// else, so no more of it is looked at than there are voters.
+    pub(crate) fn tally<T>(
         &self,
-        votes: impl IntoIterator<Item = (NodeId, &'m [u8], Signature)>,
+        signed: &[T],
+        voter: impl Fn(&T) -> NodeId,
+        mut is_signed: impl FnMut(&T, &PublicKey) -> bool,
     ) -> Result<(), MajorityRefused> {
-        let mut signed = BTreeSet::new();
-        for (voter, message, signature) in votes {
-            let member = self
-                .member(&voter)
-                .filter(|member| member.roles.votes())
-                .ok_or(MajorityRefused::NotAVoter(voter))?;
-            if !signed.insert(voter) {
+        let mut seen = BTreeSet::new();
+        for one in signed {
+            let voter = voter(one);
+            if self.voter(&voter).is_none() {
+                return Err(MajorityRefused::NotAVoter(voter));
+            }
+            if !seen.insert(voter) {
                 return Err(MajorityRefused::VotedTwice(voter));
             }
-            member
-                .key
-                .verify(message, &signature)
-                .map_err(|_| MajorityRefused::BadSignature(voter))?;
         }
-        let eligible = self.voters();
-        if is_majority(signed.len(), eligible) {
-            Ok(())
-        } else {
-            Err(MajorityRefused::Minority {
-                signed: signed.len(),
-                voters: eligible,
-            })
+        let voters = self.voters();
+        if !is_majority(seen.len(), voters) {
+            return Err(MajorityRefused::Minority {
+                signed: seen.len(),
+                voters,
+            });
         }
+        for one in signed {
+            let voter = voter(one);
+            if !self
+                .voter(&voter)
+                .is_some_and(|member| is_signed(one, &member.key))
+            {
+                return Err(MajorityRefused::BadSignature(voter));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn write(&self, writer: &mut Writer) {
@@ -309,6 +329,8 @@ pub enum MajorityRefused {
     BadSignature(NodeId),
     #[error("{signed} of {voters} voters signed, which is not a majority")]
     Minority { signed: usize, voters: usize },
+    #[error("{0} does not say that it reads what the change names")]
+    DoesNotRead(NodeId),
     #[error("the votes were cast under another version of the node list")]
     OtherList(ListVersion),
 }
@@ -474,6 +496,8 @@ impl Outgoing {
     }
 }
 
+const OUTGOING: &str = "myko/list-change/old/1";
+
 /// A change of an owner's node list, before anyone has signed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListProposal {
@@ -493,11 +517,9 @@ impl ListProposal {
         writer
     }
 
-    fn outgoing_bytes(&self, voter: NodeId, casts: &[Cast]) -> Vec<u8> {
-        let mut writer = self.start("myko/list-change/old/1");
+    fn write_outgoing(writer: &mut Writer, voter: NodeId, casts: &[Cast]) {
         writer.text(&voter.to_string());
-        write_casts(&mut writer, casts);
-        writer.finish()
+        write_casts(writer, casts);
     }
 
     fn incoming_bytes(&self, outgoing: &[Outgoing]) -> Vec<u8> {
@@ -512,7 +534,9 @@ impl ListProposal {
     pub fn outgoing(&self, voter: NodeId, mut casts: Vec<Cast>, signer: &impl Signer) -> Outgoing {
         casts.sort();
         casts.dedup();
-        let signature = signer.sign(&self.outgoing_bytes(voter, &casts));
+        let mut writer = self.start(OUTGOING);
+        Self::write_outgoing(&mut writer, voter, &casts);
+        let signature = signer.sign(writer.written());
         Outgoing {
             voter,
             casts,
@@ -580,25 +604,25 @@ impl ListChange {
     ///
     /// Refuses a change that either list did not agree to.
     pub fn verify(&self, old: &NodeList) -> Result<(), ListChangeRefused> {
-        let messages: Vec<_> = self
-            .outgoing
-            .iter()
-            .map(|signed| self.proposal.outgoing_bytes(signed.voter, &signed.casts))
-            .collect();
+        let mut writer = self.proposal.start(OUTGOING);
+        let start = writer.len();
         old.tally(
-            self.outgoing
-                .iter()
-                .zip(&messages)
-                .map(|(signed, message)| (signed.voter, message.as_slice(), signed.signature)),
+            &self.outgoing,
+            |signed| signed.voter,
+            |signed, key| {
+                writer.truncate(start);
+                ListProposal::write_outgoing(&mut writer, signed.voter, &signed.casts);
+                key.verify(writer.written(), &signed.signature).is_ok()
+            },
         )
         .map_err(ListChangeRefused::Old)?;
         let message = self.proposal.incoming_bytes(&self.outgoing);
         self.proposal
             .nodes
             .tally(
-                self.incoming
-                    .iter()
-                    .map(|vote| (vote.voter, message.as_slice(), vote.signature)),
+                &self.incoming,
+                |vote| vote.voter,
+                |vote, key| key.verify(&message, &vote.signature).is_ok(),
             )
             .map_err(ListChangeRefused::New)
     }

@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Authority, ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList,
-    PublicKey, RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
+    ChainHead, ChainId, Content, Durable, EntryId, Grant, Holder, NodeId, NodeList, PublicKey,
+    RecordId, RecordVersion, Root, Sequence, Statement, WallTime,
 };
 
 use super::{Admission, Kept, Standing, View, admit, answer, judge, link, principal};
@@ -125,9 +125,7 @@ impl Set {
             let super::Body::Read(Content::Change(change)) = &kept.body else {
                 return None;
             };
-            let Authority::Strict(decision) = &change.authority else {
-                return None;
-            };
+            let decision = change.authority.decision()?;
             (RecordId::new(kept.root, &change.ty, &change.subject) == *record)
                 .then_some((kept.id, decision.record))
         })

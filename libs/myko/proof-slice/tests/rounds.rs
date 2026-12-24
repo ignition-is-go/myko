@@ -18,10 +18,17 @@
 //! version of each record. Every node, and one that was not there, then holds
 //! the same versions and shows the same values.
 //!
-//! A liar signs for one voter and sends proposals that follow no rule. While
+//! The voters run builds that differ. Each reads the package up to its own
+//! major, and is upgraded and rolled back. A proposer of a level gathers what
+//! they read, and no voter signs a level without a majority's statements. A
+//! voter also signs one that its own build does not read.
+//!
+//! A liar signs for one voter and sends proposals that follow no rule. It
+//! says that it reads anything, drops statements, and makes some up. While
 //! it signs one change in a round, no version is decided two ways. Once it
-//! signs two, a version can be: every majority assumes honest voters. The
-//! test then requires that the liar's two signatures are there to be found,
+//! signs two, or promises a round and hides a vote, a version can be: every
+//! majority assumes honest voters. The test then requires that two
+//! signatures of the liar that contradict each other are there to be found,
 //! and that no honest voter signed two.
 //!
 //! One history of ten runs on redb. A node that stops there finds what was
@@ -45,7 +52,7 @@ use myko_entry::{Content, Control};
 use myko_entry::{
     Decision, Declined, Delivery, Entry, Finished, LatestVote, ListVersion, Majors, Message,
     Motion, NodeId, PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion, Root, Round,
-    Subject, Term,
+    SignedReads, Subject, Term,
 };
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
@@ -93,7 +100,8 @@ enum Lies {
     /// round.
     InProposals,
     /// As above, and it sends different changes to different voters in one
-    /// round.
+    /// round. It also signs whatever is proposed, and promises any round
+    /// without a word of its votes.
     InSignatures,
 }
 
@@ -117,6 +125,8 @@ struct Liar {
     newest: Option<Finished>,
     /// What it proposed in its round, while it signs one change in each.
     said: Option<(u64, Motion)>,
+    /// What others said they read.
+    reads: Vec<SignedReads>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -140,6 +150,22 @@ struct Tally {
     on_redb: u64,
     /// Requests to a voter that was behind the round asked for.
     lifts: u64,
+    /// New builds, upgrades and those put back.
+    installs: [u64; 2],
+    /// Levels decided.
+    levels: u64,
+    /// Votes for a level that the voter's own build does not read.
+    unread_votes: u64,
+    /// Proposals of a level without the statements it needs.
+    unread_lies: u64,
+    /// Voters that said they do not read the level asked for.
+    not_ready: u64,
+    /// Levels that stopped half decided, finished by a node that does not
+    /// read them.
+    finished_unread: u64,
+    /// Splits where the liar signed two changes in one round, and splits
+    /// where it hid a vote from a promise.
+    splits: [u64; 2],
 }
 
 impl Tally {
@@ -164,6 +190,17 @@ impl Tally {
         self.widest_gap = self.widest_gap.max(other.widest_gap);
         self.lifts += other.lifts;
         self.on_redb += other.on_redb;
+        for (sum, more) in self.installs.iter_mut().zip(other.installs) {
+            *sum += more;
+        }
+        self.levels += other.levels;
+        self.unread_votes += other.unread_votes;
+        self.unread_lies += other.unread_lies;
+        self.not_ready += other.not_ready;
+        self.finished_unread += other.finished_unread;
+        for (sum, more) in self.splits.iter_mut().zip(other.splits) {
+            *sum += more;
+        }
     }
 }
 
@@ -196,6 +233,11 @@ struct History<J> {
     is_split: bool,
     /// Disks fail while this holds.
     disks_fail: bool,
+    /// The major each voter's build reads, and every one it ever did.
+    reads: Vec<u32>,
+    ever_read: Vec<BTreeSet<u32>>,
+    /// The liar's promises: the record, the round, and the vote it showed.
+    hidden: Vec<(usize, paper::Round, Option<Cast>)>,
 }
 
 fn level_of(motion: &Motion) -> Option<u32> {
@@ -249,7 +291,10 @@ impl<J: Disk> History<J> {
             lying: u64::from(liar.is_some()),
             ..Tally::default()
         };
-        Ok(Self {
+        let mut history = Self {
+            reads: vec![0; size],
+            ever_read: vec![BTreeSet::new(); size],
+            hidden: Vec::new(),
             dice,
             mesh,
             owner,
@@ -272,7 +317,29 @@ impl<J: Disk> History<J> {
             is_split: false,
             disks_fail: true,
             voters,
-        })
+        };
+        for at in 0..size {
+            let reads = history.any_major()?;
+            history.runs(at, reads)?;
+        }
+        Ok(history)
+    }
+
+    /// A major that a build reads, from none to one above every wish.
+    fn any_major(&mut self) -> Outcome<u32> {
+        Ok(u32::try_from(self.dice.below(7))?.min(LAST_LEVEL))
+    }
+
+    /// Stops a voter, and starts it as a build that reads the package up to
+    /// this major.
+    fn runs(&mut self, at: usize, reads: u32) -> Outcome {
+        let who = self.voters[at];
+        let build = self.mesh.build(who)?.reading(LAMPS, reads);
+        self.mesh.install(who, build)?;
+        self.tries.retain(|(of, _), _| *of != at);
+        self.reads[at] = reads;
+        self.ever_read[at].insert(reads);
+        Ok(())
     }
 
     fn place(&self, id: &NodeId) -> Outcome<usize> {
@@ -383,6 +450,16 @@ impl<J: Disk> History<J> {
             .iter()
             .filter(|((of, _), signers)| *of == round && signers.contains(&by))
             .count();
+        if record == LEVELS
+            && !self.is_liar(by)
+            && self
+                .motions
+                .get(change)
+                .and_then(level_of)
+                .is_some_and(|to| to > self.reads[by])
+        {
+            self.tally.unread_votes += 1;
+        }
         if signed > 1 && !matches!(self.liar, Some((liar, Lies::InSignatures)) if liar == by) {
             return Err(format!("voter {by} signed two changes in round {round:?}").into());
         }
@@ -400,7 +477,26 @@ impl<J: Disk> History<J> {
                     })
                 })
             });
-            if !evidence {
+            // Or it promised a round and showed less than it had signed below
+            // it, and a majority was told that nothing binds it.
+            let hides = self.hidden.iter().any(|(of, promised, shown)| {
+                *of == record
+                    && self.votes.iter().any(|((of, version), votes)| {
+                        *of == record
+                            && votes.iter().any(|((round, change), signers)| {
+                                let cast = Cast {
+                                    version: *version,
+                                    round: *round,
+                                    change: change.clone(),
+                                };
+                                self.liar.is_some_and(|(liar, _)| signers.contains(&liar))
+                                    && round < promised
+                                    && Some(&cast) > shown.as_ref()
+                            })
+                    })
+            });
+            self.tally.splits[usize::from(!evidence)] += 1;
+            if !evidence && !hides {
                 return Err(
                     format!("version {version} of record {record} is decided two ways").into(),
                 );
@@ -427,7 +523,35 @@ impl<J: Disk> History<J> {
                 .ok_or("the owner")?,
             ListVersion::FIRST,
         )?;
+        if self.is_unread(&finished.motion)? {
+            return Err("a level is finished and no majority reads it".into());
+        }
         Ok((version, change))
+    }
+
+    /// Whether a level lacks a majority that says it reads it, checked against
+    /// each voter's key. Anything else needs no such word, and may carry
+    /// none. An honest voter said only what a build of its own did read.
+    fn is_unread(&self, motion: &Motion) -> Outcome<bool> {
+        let Some(level) = level_of(motion) else {
+            return Ok(!motion.ready.is_empty());
+        };
+        let mut readers = BTreeSet::new();
+        let mut is_sound = true;
+        for stated in &motion.ready {
+            let who = self.place(&stated.voter)?;
+            let key = self.mesh.key(self.voters[who])?;
+            let again = SignedReads::sign(self.owner, stated.voter, stated.reads.clone(), &key);
+            let reads = stated.reads.get();
+            let is_signed = again == *stated;
+            let covers = reads.len() == 1 && reads.get(LAMPS).is_some_and(|to| *to >= level);
+            is_sound &= is_signed && covers && readers.insert(who);
+            let is_honest = reads.values().all(|to| self.ever_read[who].contains(to));
+            if is_signed && !self.is_liar(who) && !is_honest {
+                return Err("an honest voter said it reads what it never did".into());
+            }
+        }
+        Ok(!is_sound || !self.is_majority(readers.len()))
     }
 
     /// What a proposal asks, with its signatures checked against what was
@@ -479,9 +603,11 @@ impl<J: Disk> History<J> {
             shown,
             has_a_bad_promise,
             goes_back: level_of(&proposal.motion) < before,
+            is_unread: self.is_unread(&proposal.motion)?,
         })
     }
 
+    /// Whether a node would ask for this itself.
     fn is_willing(&self, at: usize, motion: Option<&Motion>) -> Outcome<bool> {
         let Some(wanted) = motion.and_then(level_of) else {
             return Ok(true);
@@ -490,8 +616,8 @@ impl<J: Disk> History<J> {
         let lamps = myko_entry::TypeName::new(LAMPS, "Lamp", 1);
         debug_assert_ne!(ty, lamps);
         Ok(match self.mesh.level(self.voters[at], self.root, &lamps)? {
-            LevelReading::At(level) => wanted >= level,
-            _ => true,
+            LevelReading::At(level) => wanted >= level && wanted <= self.reads[at],
+            _ => wanted <= self.reads[at],
         })
     }
 
@@ -586,7 +712,7 @@ impl<J: Disk> History<J> {
                 .proposed
                 .as_ref()
                 .is_some_and(|(version, _)| *version <= known.newest);
-            if !done || open.round != known.promised || record == LEVELS {
+            if !done || open.round != known.promised {
                 return Err("it reuses a round it does not hold".into());
             }
             open.wish = label;
@@ -664,6 +790,7 @@ impl<J: Disk> History<J> {
                 let page = &mut self.paper[at][record];
                 page.newest = page.newest.max(version);
                 self.tally.decided += 1;
+                self.tally.levels += u64::from(record == LEVELS);
                 self.entries.extend(entry.as_deref().cloned());
             }
             Some(Learned::NotNext(Some(finished))) => {
@@ -749,14 +876,12 @@ impl<J: Disk> History<J> {
         let before = self.paper[to][record].clone();
         let mut vote = None;
         let expected = match &message {
-            Message::Prepare { motion, .. } => {
-                let is_willing = self.is_willing(to, motion.as_ref())?;
-                Some(self.paper[to][record].asked_to_promise(round, is_willing))
-            }
+            Message::Prepare { .. } => Some(self.paper[to][record].asked_to_promise(round)),
             Message::Propose(proposal) => {
                 let asked = self.on_paper(proposal)?;
                 let voters = self.voters.len();
                 let says = self.paper[to][record].asked_to_vote(&asked, voters);
+                let asked_is_unread = asked.is_unread;
                 if says == Says::Votes {
                     vote = Some((asked.version, asked.change));
                 }
@@ -765,6 +890,7 @@ impl<J: Disk> History<J> {
                         return Err("an honest proposal is refused".into());
                     }
                     self.tally.refused_lies += 1;
+                    self.tally.unread_lies += u64::from(asked_is_unread);
                 }
                 Some(says)
             }
@@ -801,15 +927,20 @@ impl<J: Disk> History<J> {
                 }
                 None
             }
-            Message::Declined { .. } => None,
+            Message::Declined { .. } | Message::AskReads { .. } | Message::Reads { .. } => None,
         };
-        let (sender, is_a_promise) = (self.ids[from], matches!(message, Message::Promised { .. }));
-        let is_for_a_proposer = !matches!(message, Message::Prepare { .. } | Message::Propose(_));
+        let asks_what_it_reads = matches!(message, Message::AskReads { .. });
+        let sender = self.ids[from];
+        let may_propose = matches!(message, Message::Promised { .. } | Message::Reads { .. });
+        let is_for_a_proposer = !matches!(
+            message,
+            Message::Prepare { .. } | Message::Propose(_) | Message::AskReads { .. }
+        );
         let failure = self.set_to_fail(to)?;
         let answered = self.mesh.node_mut(self.voters[to])?.answer(sender, message);
         if let (Err(WriteError::Journal(_)), true) = (&answered, failure.is_some()) {
             let open = self.tries.get(&(to, record)).cloned();
-            let proposes = open.filter(|_| is_a_promise);
+            let proposes = open.filter(|_| may_propose);
             if is_for_a_proposer {
                 self.leaves(to, record);
             }
@@ -821,6 +952,16 @@ impl<J: Disk> History<J> {
         if let Some((version, change)) = vote {
             self.signed(to, record, version, round, &change)?;
         }
+        if asks_what_it_reads {
+            let [(_, Message::Reads { stated, .. })] = step.send.as_slice() else {
+                return Err(format!("it does not say what it reads: {step:?}").into());
+            };
+            let expected = level(self.reads[to])?;
+            if stated.as_ref().map(|stated| stated.reads.clone()) != expected.levels() {
+                return Err(format!("voter {to} says it reads {stated:?}").into());
+            }
+        }
+        self.tally.not_ready += u64::from(matches!(step.outcome, Some(Learned::NotReady { .. })));
         if let Some(expected) = expected {
             let said = self.said(from, &step)?;
             if said != expected {
@@ -851,7 +992,6 @@ impl<J: Disk> History<J> {
                 Declined::At(None) => Says::At(paper::Round::default()),
                 Declined::At(Some(own)) => Says::At(self.round(own)?),
                 Declined::Finished(finished) => Says::Newest(finished.version().0),
-                Declined::Unwilling => Says::Unwilling,
             },
             _ => return Err("a voter asked instead of answering".into()),
         })
@@ -859,7 +999,16 @@ impl<J: Disk> History<J> {
 
     fn liar_hears(&mut self, from: usize, message: Message) -> Outcome {
         let record = self.record(&message.term().record)?;
+        self.liar_answers(from, record, &message)?;
         let lies = &mut self.lies[record];
+        if let Message::Reads {
+            stated: Some(stated),
+            ..
+        } = &message
+        {
+            lies.reads.retain(|known| known.voter != stated.voter);
+            lies.reads.push(stated.clone());
+        }
         if let Message::Promised { term, promised } = message
             && lies.term.as_ref() == Some(&term)
         {
@@ -874,6 +1023,81 @@ impl<J: Disk> History<J> {
             lies.heard.insert(from, *promised);
         }
         Ok(())
+    }
+
+    /// What a liar tells a proposer. It says it reads whatever it likes. One
+    /// that signs twice promises any round and hides its votes, and votes for
+    /// all it is shown.
+    fn liar_answers(&mut self, from: usize, record: usize, message: &Message) -> Outcome {
+        let Some((liar, lies)) = self.liar else {
+            return Ok(());
+        };
+        let key = self.mesh.key(self.voters[liar])?;
+        let term = message.term().clone();
+        let answer = match message {
+            Message::AskReads { .. } if self.dice.chance(80) => {
+                let reads = level(self.any_major()?)?.levels().ok_or("a level")?;
+                Message::Reads {
+                    term,
+                    stated: Some(SignedReads::sign(self.owner, self.ids[liar], reads, &key)),
+                }
+            }
+            Message::Prepare { .. } if lies == Lies::InSignatures => {
+                let round = self.round(&term.round)?;
+                let shown = self.lies[record]
+                    .latest
+                    .clone()
+                    .filter(|(vote, _)| vote.round < term.round && self.dice.chance(30));
+                let latest = shown.as_ref().map(|(vote, _)| *vote);
+                self.hidden.push((record, round, self.cast(latest)?));
+                Message::Promised {
+                    promised: Box::new(Promised {
+                        promise: term.promise(self.ids[liar], latest, &key),
+                        motion: shown.map(|(_, motion)| motion),
+                        finished: None,
+                    }),
+                    term,
+                }
+            }
+            Message::Propose(proposal) if lies == Lies::InSignatures => {
+                let Proposal {
+                    record: at, motion, ..
+                } = &**proposal;
+                let ballot = motion.ballot(self.owner, self.root, *at, term.list);
+                let vote = ballot.vote(&term.round, self.ids[liar], &key);
+                let (round, change) = (self.round(&term.round)?, self.label(motion));
+                self.signed(liar, record, at.0, round, &change)?;
+                Message::Voted { term, vote }
+            }
+            _ => return Ok(()),
+        };
+        self.wire.push((liar, from, answer));
+        Ok(())
+    }
+
+    /// The motion with what a liar says that the voters read: what they said,
+    /// or less, or what it made up.
+    fn with_readers(&mut self, liar: usize, motion: Motion) -> Outcome<Motion> {
+        let Some(levels) = motion.levels() else {
+            return Ok(motion);
+        };
+        let key = self.mesh.key(self.voters[liar])?;
+        let sign = |voter, reads| SignedReads::sign(self.owner, voter, reads, &key);
+        let mut ready = self.lies[LEVELS].reads.clone();
+        match self.dice.below(10) {
+            0 => ready.clear(),
+            1 => {
+                let other = self.honest()[0];
+                ready.retain(|stated| stated.voter != self.ids[other]);
+                ready.push(sign(self.ids[other], levels.clone()));
+            }
+            2 => {}
+            3 => ready.extend(ready.first().cloned()),
+            _ => ready.retain(|stated| stated.reads.cover(&levels)),
+        }
+        ready.push(sign(self.ids[liar], levels));
+        ready.sort_by_key(|stated| stated.voter);
+        Ok(Motion { ready, ..motion })
     }
 
     fn lie_in_a_new_round(&mut self, liar: usize, record: usize) {
@@ -904,8 +1128,15 @@ impl<J: Disk> History<J> {
             for number in numbers {
                 let mut term = term.clone();
                 term.round.number = number;
-                let prepare = Message::Prepare { term, motion: None };
+                let prepare = Message::Prepare { term };
                 self.wire.push((liar, to, prepare));
+            }
+            if record == LEVELS {
+                let ask = Message::AskReads {
+                    term: term.clone(),
+                    packages: vec![LAMPS.into()],
+                };
+                self.wire.push((liar, to, ask));
             }
         }
         let open = &mut self.lies[record];
@@ -977,6 +1208,7 @@ impl<J: Disk> History<J> {
                 }
                 self.lies[record].said = Some((version, motion.clone()));
             }
+            let motion = self.with_readers(liar, motion)?;
             let ballot = motion.ballot(self.owner, self.root, RecordVersion(version), term.list);
             let proposal = Proposal {
                 term: term.clone(),
@@ -1165,7 +1397,6 @@ impl<J: Disk> History<J> {
                     proposer: from,
                 },
             },
-            motion: None,
         };
         let version = RecordVersion(self.paper[at][record].newest + 1);
         let root = self.root;
@@ -1245,7 +1476,13 @@ impl<J: Disk> History<J> {
             12..15 => {
                 self.ask(at, record, None)?;
             }
-            15..20 => self.restart(at)?,
+            15..18 => self.restart(at)?,
+            18..20 => {
+                let reads = self.any_major()?;
+                self.tally.installs[usize::from(reads < self.reads[at])] += 1;
+                self.runs(at, reads)?;
+                self.waits_as_the_page_says(at)?;
+            }
             20..26 if !self.entries.is_empty() => {
                 let entry = self.entries[self.dice.below(self.entries.len())].clone();
                 self.hand(at, &entry)?;
@@ -1345,6 +1582,15 @@ impl<J: Disk> History<J> {
             });
             self.tally.half_decided_at_the_end += u64::from(half_decided);
             let wish = if record == LEVELS {
+                self.finish_a_level(&live)?;
+                if self.is_split {
+                    return Ok(());
+                }
+                // A level is decided once a majority reads it, so an operator
+                // upgrades them.
+                for at in &live {
+                    self.runs(*at, LAST_LEVEL)?;
+                }
                 level(LAST_LEVEL)?
             } else {
                 self.wish(record)?
@@ -1367,7 +1613,7 @@ impl<J: Disk> History<J> {
                     return Ok(());
                 }
                 if let Some(Learned::Decided { finished, entry }) = learned
-                    && finished.motion == wish
+                    && finished.motion.hash() == wish.hash()
                 {
                     if entry.is_none() {
                         self.carry(&live, &finished)?;
@@ -1378,6 +1624,45 @@ impl<J: Disk> History<J> {
             self.tally.most_tries = self.tally.most_tries.max(tries);
         }
         self.agree(&live)
+    }
+
+    /// A level that is half decided is finished by nodes that need not read
+    /// it. Now and then none of them reads anything.
+    fn finish_a_level(&mut self, live: &[usize]) -> Outcome {
+        if self.dice.chance(50) {
+            for at in live {
+                self.runs(*at, 0)?;
+            }
+        }
+        for _ in 0..200 {
+            let waits = |at: &&usize| {
+                let page = &self.paper[**at][LEVELS];
+                page.cast
+                    .as_ref()
+                    .is_some_and(|cast| cast.version > page.newest)
+            };
+            let Some(at) = live.iter().find(waits).copied() else {
+                return Ok(());
+            };
+            let proposer = live[self.dice.below(live.len())];
+            let learned = self.ask(proposer, LEVELS, None)?;
+            let learned = self.settle(live, proposer, learned)?;
+            if self.is_split {
+                return Ok(());
+            }
+            if let Some(Learned::Decided { finished, entry }) = learned {
+                let is_unread = level_of(&finished.motion) > Some(self.reads[proposer]);
+                self.tally.finished_unread += u64::from(is_unread);
+                if entry.is_none() {
+                    self.carry(live, &finished)?;
+                }
+            }
+            // One that did not take part learns of it from the entry.
+            for entry in self.entries.clone() {
+                self.hand(at, &entry)?;
+            }
+        }
+        Err("a level stays half decided".into())
     }
 
     /// A finished record whose proposer cannot write is carried by another.
@@ -1474,6 +1759,7 @@ fn level(major: u32) -> Outcome<Motion> {
         edit: Majors::new([(LAMPS.into(), major)].into())
             .and_then(|majors| majors.edit())
             .ok_or("a level")?,
+        ready: Vec::new(),
     })
 }
 

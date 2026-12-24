@@ -4,12 +4,15 @@
 //! These are the byte forms and the checks a form carries in itself. Which
 //! message a voter answers, and how, is decided in `myko-node`.
 
+use std::sync::Arc;
+
 use crate::{
-    bytes::{Malformed, Reader, Writer},
+    bytes::{Malformed, Reader, Writer, strictly_ascending},
     content::{Change, Edit, WallTime},
     hash::Digest,
     id::{NodeId, PrincipalId, Root},
     key::{PublicKey, Signature, Signer},
+    reads::{SignedReads, read_ready, write_ready},
     strict::{
         Ballot, Decision, ListVersion, MajorityRefused, NodeList, RecordVersion, Round, Vote,
     },
@@ -96,6 +99,10 @@ pub struct Motion {
     pub ty: TypeName,
     pub subject: Subject,
     pub edit: Edit,
+    /// For a change of a level, what a majority of the voters said they read,
+    /// by voter. Empty for any other. The hash leaves it out, as it does the
+    /// votes.
+    pub ready: Vec<SignedReads>,
 }
 
 impl Motion {
@@ -105,6 +112,7 @@ impl Motion {
             ty: change.ty.clone(),
             subject: change.subject.clone(),
             edit: change.edit.clone(),
+            ready: change.authority.ready().to_vec(),
         }
     }
 
@@ -135,6 +143,7 @@ impl Motion {
         self.ty.write(writer);
         self.subject.write(writer);
         self.edit.write(writer);
+        write_ready(writer, &self.ready);
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -142,6 +151,7 @@ impl Motion {
             ty: TypeName::read(reader)?,
             subject: Subject::read(reader)?,
             edit: Edit::read(reader)?,
+            ready: read_ready(reader)?,
         })
     }
 }
@@ -164,7 +174,7 @@ impl Finished {
     ///
     /// Refuses votes cast under another list than `list`, whose voters are
     /// `nodes`, and votes that are not a majority of them for this motion in
-    /// this one round.
+    /// this one round. Refuses a level that a majority did not say it reads.
     pub fn verify(
         &self,
         owner: PrincipalId,
@@ -177,7 +187,8 @@ impl Finished {
             return Err(MajorityRefused::OtherList(self.decision.list));
         }
         let ballot = self.motion.ballot(owner, root, *record, list);
-        nodes.verify_majority(&ballot, round, self.decision.votes())
+        nodes.verify_majority(&ballot, round, self.decision.votes())?;
+        self.motion.verify_ready(owner, nodes)
     }
 
     fn write(&self, writer: &mut Writer) {
@@ -203,12 +214,11 @@ pub struct Term {
 }
 
 impl Term {
-    fn promise_bytes(&self, voter: NodeId, latest: Option<&LatestVote>) -> Vec<u8> {
+    /// What every promise for this term starts with.
+    fn promise_text(&self) -> Writer {
         let mut writer = Writer::new("myko/promise/1");
         self.write(&mut writer);
-        write_option(&mut writer, latest, LatestVote::write);
-        writer.text(&voter.to_string());
-        writer.finish()
+        writer
     }
 
     /// The promise of `voter` to sign nothing for this record in a lower
@@ -220,21 +230,21 @@ impl Term {
         latest: Option<LatestVote>,
         signer: &impl Signer,
     ) -> Promise {
+        let mut text = self.promise_text();
+        Promise::write_signed(&mut text, voter, latest.as_ref());
         Promise {
             voter,
             latest,
-            signature: signer.sign(&self.promise_bytes(voter, latest.as_ref())),
+            signature: signer.sign(text.written()),
         }
     }
 
     /// Whether `promise` was signed with `key` for this term.
     #[must_use]
     pub fn is_promised(&self, promise: &Promise, key: &PublicKey) -> bool {
-        key.verify(
-            &self.promise_bytes(promise.voter, promise.latest.as_ref()),
-            &promise.signature,
-        )
-        .is_ok()
+        let mut text = self.promise_text();
+        Promise::write_signed(&mut text, promise.voter, promise.latest.as_ref());
+        key.verify(text.written(), &promise.signature).is_ok()
     }
 
     /// Checks that a majority of the voters of `nodes` promised this term.
@@ -247,15 +257,18 @@ impl Term {
         nodes: &NodeList,
         promises: &[Promise],
     ) -> Result<(), MajorityRefused> {
-        let messages: Vec<_> = promises
-            .iter()
-            .map(|promise| self.promise_bytes(promise.voter, promise.latest.as_ref()))
-            .collect();
+        // NOTE(ts): the text holds the record's name, which may be as long as
+        // the message. It is written once, and not for each promise.
+        let mut text = self.promise_text();
+        let term = text.len();
         nodes.tally(
-            promises
-                .iter()
-                .zip(&messages)
-                .map(|(promise, message)| (promise.voter, message.as_slice(), promise.signature)),
+            promises,
+            |promise| promise.voter,
+            |promise, key| {
+                text.truncate(term);
+                Promise::write_signed(&mut text, promise.voter, promise.latest.as_ref());
+                key.verify(text.written(), &promise.signature).is_ok()
+            },
         )
     }
 
@@ -312,6 +325,12 @@ pub struct Promise {
 }
 
 impl Promise {
+    /// What a promise signs after its term.
+    fn write_signed(text: &mut Writer, voter: NodeId, latest: Option<&LatestVote>) {
+        write_option(text, latest, LatestVote::write);
+        text.text(&voter.to_string());
+    }
+
     fn write(&self, writer: &mut Writer) {
         writer.text(&self.voter.to_string());
         write_option(writer, self.latest.as_ref(), LatestVote::write);
@@ -360,18 +379,13 @@ pub enum Declined {
     At(Option<Round>),
     /// The version asked about is finished. This is the newest one.
     Finished(Box<Finished>),
-    /// It would not have this motion decided. It says so only before it
-    /// promises, and never of a vote that a promise obliges it to.
-    Unwilling,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
-    /// Asks for a promise. The motion is what the proposer wants to propose
-    /// when it is free to choose.
+    /// Asks for a promise.
     Prepare {
         term: Term,
-        motion: Option<Motion>,
     },
     Promised {
         term: Term,
@@ -386,28 +400,39 @@ pub enum Message {
         term: Term,
         why: Declined,
     },
+    /// Asks which major of these packages the voter's build reads. The
+    /// proposer wants to change their level.
+    AskReads {
+        term: Term,
+        packages: Vec<Arc<str>>,
+    },
+    /// What the voter's build reads of the packages asked about, but for
+    /// those it does not know. `None` when it knows none.
+    Reads {
+        term: Term,
+        stated: Option<SignedReads>,
+    },
 }
 
 impl Message {
     #[must_use]
     pub const fn term(&self) -> &Term {
         match self {
-            Self::Prepare { term, .. }
+            Self::Prepare { term }
             | Self::Promised { term, .. }
             | Self::Voted { term, .. }
-            | Self::Declined { term, .. } => term,
+            | Self::Declined { term, .. }
+            | Self::AskReads { term, .. }
+            | Self::Reads { term, .. } => term,
             Self::Propose(proposal) => &proposal.term,
         }
     }
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-message/1");
+        let mut writer = Writer::new("myko/strict-message/2");
         match self {
-            Self::Prepare { term, motion } => {
-                term.write(writer.tag(1));
-                write_option(&mut writer, motion.as_ref(), Motion::write);
-            }
+            Self::Prepare { term } => term.write(writer.tag(1)),
             Self::Promised { term, promised } => {
                 term.write(writer.tag(2));
                 promised.promise.write(&mut writer);
@@ -433,10 +458,17 @@ impl Message {
                         write_option(writer.tag(1), round.as_ref(), Round::write);
                     }
                     Declined::Finished(finished) => finished.write(writer.tag(2)),
-                    Declined::Unwilling => {
-                        writer.tag(3);
-                    }
                 }
+            }
+            Self::AskReads { term, packages } => {
+                term.write(writer.tag(6));
+                writer.list(packages, |writer, package| {
+                    writer.text(package);
+                });
+            }
+            Self::Reads { term, stated } => {
+                term.write(writer.tag(7));
+                write_option(&mut writer, stated.as_ref(), SignedReads::write);
             }
         }
         writer.finish()
@@ -446,14 +478,11 @@ impl Message {
     ///
     /// Refuses bytes that are not in the one form of a message.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(bytes, "myko/strict-message/1")?;
+        let mut reader = Reader::new(bytes, "myko/strict-message/2")?;
         let tag = reader.tag("the message")?;
         let term = Term::read(&mut reader)?;
         let message = match tag {
-            1 => Self::Prepare {
-                term,
-                motion: read_option(&mut reader, "a motion", Motion::read)?,
-            },
+            1 => Self::Prepare { term },
             2 => Self::Promised {
                 term,
                 promised: Box::new(Promised {
@@ -479,7 +508,6 @@ impl Message {
                 why: match reader.tag("why it was declined")? {
                     1 => Declined::At(read_option(&mut reader, "its own round", Round::read)?),
                     2 => Declined::Finished(Box::new(Finished::read(&mut reader)?)),
-                    3 => Declined::Unwilling,
                     tag => {
                         return Err(Malformed::UnknownTag {
                             what: "reason",
@@ -487,6 +515,17 @@ impl Message {
                         });
                     }
                 },
+            },
+            6 => {
+                let packages = reader.list("the packages", |reader| {
+                    Ok(Arc::from(reader.text("a package")?))
+                })?;
+                strictly_ascending(&packages, Arc::clone, "packages are ordered")?;
+                Self::AskReads { term, packages }
+            }
+            7 => Self::Reads {
+                term,
+                stated: read_option(&mut reader, "what it reads", SignedReads::read)?,
             },
             tag => {
                 return Err(Malformed::UnknownTag {
@@ -520,7 +559,7 @@ impl Memory {
     /// damaged round would let a voter contradict itself.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-memory/1");
+        let mut writer = Writer::new("myko/strict-memory/2");
         write_option(
             &mut writer,
             self.promised.as_ref(),
@@ -555,7 +594,7 @@ impl Memory {
             return Err(Malformed::Invalid("what a voter kept matches its hash"));
         }
         sealed.finish()?;
-        let mut reader = Reader::new(kept, "myko/strict-memory/1")?;
+        let mut reader = Reader::new(kept, "myko/strict-memory/2")?;
         let memory = Self {
             promised: read_option(&mut reader, "a promised round", |reader| {
                 Ok((ListVersion::read(reader)?, Round::read(reader)?))
