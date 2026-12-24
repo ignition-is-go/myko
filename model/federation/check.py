@@ -249,8 +249,7 @@ def merge_model(case, m):
 # no node ids.
 # Two holders: N1 starts with the a branch and N2 with b2. One holder: N1
 # starts with e1 and every entry reaches it in any chain order. That checks
-# every per-holder property at voter counts two holders cannot reach. A full
-# holder starts with every entry.
+# every per-holder property at voter counts two holders cannot reach.
 FORK_E = {"e1": ("k1", 1, None), "a2": ("k1", 2, "e1"), "a3": ("k1", 3, "a2"),
           "b2": ("k1", 2, "e1"), "c1": ("k2", 1, None)}
 # Coverage used by the rule: a receipt for r covers these post-fork entries.
@@ -289,6 +288,7 @@ O_CUT = {(): set(), ("a2",): {"a2"}, ("a3",): {"a2", "a3"}, ("b2",): {"b2"},    
 #   two-cuts              a voter signs a second cut for the key
 #   cut-unheld            a voter signs a cut that names an entry it does not hold
 #   removal-fork-only     a voter signs a removal only after it has seen both branches
+#   refuse-empty-cut      a voter refuses a cut that names no entry
 # Alternative, reported and not a mutation:
 #   alt-hold-both         the verifier's proposal: one receipt suffices unless receipts cover two branches
 # Findings:
@@ -350,12 +350,8 @@ def fork_view(ns, k, m):
     return frozenset(acc), frozen
 
 
-def fork_model(k, decide, rules, signer=False, ENTRIES=("a2", "a3", "b2"), holders=2, full=False):
+def fork_model(k, decide, rules, signer=False, ENTRIES=("a2", "a3", "b2"), holders=2):
     fork_view.cache_clear()
-    parts = {}
-
-    def share(x):                                      # one copy of each equal part, to save memory
-        return parts.setdefault(x, x)
     m, off = split_rules(rules)
     D = tuple(f"D{i + 1}" for i in range(k))          # voters; every voter signs receipts
     S = ("S1",) if signer else ()                      # a receipt signer that does not vote
@@ -432,7 +428,7 @@ def fork_model(k, decide, rules, signer=False, ENTRIES=("a2", "a3", "b2"), holde
                         out.append((f"{d} publishes receipt for {r} to {b}",
                                     (replace(nodes, j, (held, rc | {(d, r)}, rm, af)), sigs, None, w_wrote)))
             if decide and (rsig is None or m == "two-cuts") and (has_fork(seen) or m != "removal-fork-only"):
-                for c in OFFERED:
+                for c in OFFERED[m == "refuse-empty-cut":]:
                     if ((seen >= set(c) or m == "cut-unheld") and c != rsig
                             and (rcpt <= covered(c) or m == "removal-below-receipt")):
                         out.append((f"{d} signs the removal with the cut {'+'.join(c) or 'e1'}",
@@ -529,18 +525,31 @@ def fork_model(k, decide, rules, signer=False, ENTRIES=("a2", "a3", "b2"), holde
         # Symmetry reduction: voters are interchangeable, so they are renamed in an order fixed by their own
         # state. Every check counts voters and never names one, so this is sound; traces show the new names.
         nodes, sigs, ro, w = s
+        per = [by_voter(ns) for ns in nodes]
+        order = tuple(sorted(range(k), key=lambda i: (sig_key(sigs[i]), [p[i] for p in per])))
+        return (tuple(renamed(ns, order) for ns in nodes),
+                share(tuple(share(sigs[old]) for old in order) + sigs[k:]), ro, w)
 
-        def key(i):
-            return (tuple(sorted(sigs[i][0])), tuple(sorted(sigs[i][1])),
-                    sigs[i][2] is not None, sigs[i][2] or (),
-                    tuple(tuple(tuple(sorted(r for d, r in part or () if d == D[i])) for part in ns[1:]) for ns in nodes))
-        order = sorted(range(k), key=key)
+    # The parts of a state repeat far more often than states do, so each is worked out and stored once.
+    @functools.lru_cache(maxsize=None)
+    def share(x):
+        return x
+
+    @functools.lru_cache(maxsize=None)
+    def sig_key(sig):
+        return tuple(sorted(sig[0])), tuple(sorted(sig[1])), sig[2] is not None, sig[2] or ()
+
+    @functools.lru_cache(maxsize=None)
+    def by_voter(ns):
+        return [[sorted(r for d, r in part or () if d == v) for part in ns[1:]] for v in D]
+
+    @functools.lru_cache(maxsize=None)
+    def renamed(ns, order):
         ren = {D[old]: D[new] for new, old in enumerate(order)}
 
         def rr(x):
             return None if x is None else frozenset((ren.get(d, d), r) for d, r in x)
-        nn = tuple(share((h, rr(rc), rr(rm), rr(af))) for h, rc, rm, af in nodes)
-        return (nn, share(tuple(share(sigs[old]) for old in order) + sigs[k:]), ro, w)
+        return share((ns[0], rr(ns[1]), rr(ns[2]), rr(ns[3])))
 
     def succ_c(s):
         return [(lab, canon(t)) for lab, t in succ(s)]
@@ -549,7 +558,7 @@ def fork_model(k, decide, rules, signer=False, ENTRIES=("a2", "a3", "b2"), holde
              (frozenset({"e1", "b2"}), frozenset(), frozenset(), None)),
             tuple((frozenset(), frozenset(), None) for _ in SIG), None, False)
     if holders == 1:
-        init = (((frozenset({"e1", *ENTRIES} if full else {"e1"}), frozenset(), frozenset(), None),),) + init[1:]
+        init = (((frozenset({"e1"}), frozenset(), frozenset(), None),),) + init[1:]
     return canon(init), succ_c, inv, final, step, post
 
 
@@ -1227,7 +1236,8 @@ MERGE_MUT = ("height-wins", "arrival-lww", "show-replaced", "shown-lowest", "sho
 FORK_MUT = ("first-seen", "receipt-before-report", "one-receipt", "half-counts", "accept-both", "new-key-early",
             "old-key-after-fork", "no-freeze", "dishonest-receipt", "removal-ignored", "removal-one-branch",
             "count-non-voter", "removal-non-voter", "removal-minority", "removal-needs-both", "removal-below-receipt",
-            "receipt-after-cut", "two-cuts", "cut-unheld", "removal-fork-only")
+            "receipt-after-cut", "two-cuts", "cut-unheld", "removal-fork-only",
+            "refuse-empty-cut")
 FOUND_MUT = ("claimed-id", "owner-by-name", "first-name-wins", "owner-unknown")
 VERIFY_MUT = ("half-counts", "new-only", "old-only", "any-two", "one-designated", "skip-walk",
               "skip-when-queued", "reverify-current",
@@ -1240,13 +1250,13 @@ ROUNDS_MUT = ("round-free", "fix-minority", "lowest-vote", "vote-below-promise",
 CUTS_MUT = ROUNDS_MUT + ("cut-over-receipts", "receipt-in-promise", "receipt-after-vote")
 FULL, FORK, CHAIN = ("a2", "a3", "b2"), ("a2", "b2"), ("a2", "a3")      # CHAIN has no fork: a lost key
 E_NAME = {FULL: "", FORK: " no-a3", CHAIN: " no-fork"}
-# (voters, owner decides, receipt-only signer, entries, holders, run mutations). Holders "full" is one holder that
-# starts with every entry. Four voters with FULL and an empty holder passed 14 GB without finishing, so they use it.
+# (voters, owner decides, receipt-only signer, entries, holders, run mutations). Four voters with FULL and every cut
+# were stopped at 7.6 GB after 18 minutes without finishing, so they run with FORK and with CHAIN.
 FORK_SCEN = ((1, True, False, FULL, 2, True), (2, True, False, FULL, 2, False), (2, True, False, FORK, 2, True),
              (1, False, False, FULL, 2, True), (2, False, False, FULL, 2, True), (3, False, False, FULL, 2, False),
              (3, False, False, FORK, 2, True), (4, False, False, FORK, 2, True), (3, True, False, FORK, 2, False),
              (2, False, True, FORK, 2, True), (2, True, True, FORK, 1, True), (3, True, False, CHAIN, 1, True),
-             (3, True, False, FULL, 1, False), (4, True, False, FULL, "full", False))
+             (3, True, False, FULL, 1, False), (4, True, False, CHAIN, 1, False), (4, True, False, FORK, 1, False))
 # Findings: a rule set, some checks off, and the check the run must end on ("" means it must pass).
 FORK_FIND = {(3, True, False, CHAIN, 1): (("receipt-under-cut", ""), ("removal-minority~FREEZE", "NEW-KEY"),
                                           ("removal-needs-both~FREEZE", "REMOVAL")),
@@ -1269,13 +1279,13 @@ def runs():
                       lambda case=case, m=m: bfs(*merge_model(case, m))))
     for k, decide, signer, entries, holders, muts in FORK_SCEN:
         sc = (f"{k} voters" + (" +signer" if signer else "") + E_NAME[entries]
-              + ("" if decide else " undecided") + {1: " one-holder", "full": " full-holder"}.get(holders, ""))
+              + ("" if decide else " undecided") + {1: " one-holder"}.get(holders, ""))
         args = (k, decide, signer, entries, holders)
         todo = [("intended", "intended")] + [(m, "mutation") for m in (FORK_MUT if muts else ())]
         todo += [("alt-hold-both", "alternative")] + [(m, "expect:" + w) for m, w in FORK_FIND.get(args, ())]
         for m, kind in todo:
             R.append(("fork", sc, m, kind, lambda m=m, a=args: bfs(
-                *fork_model(a[0], a[1], m, a[2], a[3], 2 if a[4] == 2 else 1, a[4] == "full"))))
+                *fork_model(a[0], a[1], m, *a[2:]))))
     for m in ("intended",) + FOUND_MUT:
         R.append(("founding", "second founding", m, "intended" if m == "intended" else "mutation",
                   lambda m=m: bfs(*found_model(m))))
