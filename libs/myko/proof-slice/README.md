@@ -939,11 +939,13 @@ After that change histories 0 to 119,999 ended with no disagreement (measured). 
 
 `tests/order.rs` holds no row. It hands one set of 15 entries to a node in many orders and expects the same answer for each entry. Three parts of the set are tried in every order, 720, 120 and 120 of them, and the whole set in 300 orders from a seed written in the test (measured).
 
-Rows 354 to 434 came with unit 10, Sessions. Each names what was broken, alone, in a scratch copy, and a test that then failed (measured). Rows whose test is the random histories failed no rule test. `edge_session_beyond_its_rights` should also hold row 354 (read from code).
+Rows 354 to 434 came with the first build of unit 10, Sessions. Each names what was broken, alone, in a scratch copy, and a test that then failed (measured, against that build). Rows whose test is the random histories failed no rule test. Rows 354, 362 and 404 have a rule test now.
+
+Rows 435 to 523 came when an end was made final, a voter was made to judge each proof, and a login was made to count only under the root that states it. 89 rules were broken alone against that code, with the random histories switched off. 88 made a rule test fail (measured). Among them are the nine that an earlier review found held by nothing. Seventeen passed at first, and a test was added or made stricter for each. Row 474 is the one left. A session that lists a root names its key there, so an entry nothing names is refused by the check of the session's list before a voter looks at its name (read from code).
 
 | # | Crate | What was broken | What failed |
 | --- | --- | --- | --- |
-| 354 | myko-node | Session key not checked | the random histories (`tests/session_histories.rs`) |
+| 354 | myko-node | Session key not checked | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
 | 355 | myko-node | Session of any root | `a_session_under_another_principal_is_worth_nothing_here` (`tests/sessions.rs`) |
 | 356 | myko-node | Page keys of another issuer | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
 | 357 | myko-node | Login of another provider | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
@@ -951,7 +953,7 @@ Rows 354 to 434 came with unit 10, Sessions. Each names what was broken, alone, 
 | 359 | myko-node | A proofs page begins sessions | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
 | 360 | myko-node | Any node signs a session | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
 | 361 | myko-node | Session of any length | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
-| 362 | myko-node | Length off by one | the random histories (`tests/session_histories.rs`) |
+| 362 | myko-node | Length off by one | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
 | 363 | myko-node | Missing proof is fine | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
 | 364 | myko-node | Sessions page proves | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
 | 365 | myko-node | Proof page role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
@@ -993,7 +995,7 @@ Rows 354 to 434 came with unit 10, Sessions. Each names what was broken, alone, 
 | 401 | myko-node | Engine: ended session holds | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
 | 402 | myko-node | Engine: withdrawn logins listed | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
 | 403 | myko-node | Engine: unpermitted session holds | the random histories (`tests/session_histories.rs`) |
-| 404 | myko-node | Engine: dependents of the session's parts | the random histories (`tests/session_histories.rs`) |
+| 404 | myko-node | Engine: dependents of the session's parts | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
 | 405 | myko-node | Login names nobody | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
 | 406 | myko-sign-in | Algorithm | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
 | 407 | myko-sign-in | Critical extensions | `a_token_is_read_only_in_the_one_form_a_provider_must_offer` (`tests/sessions.rs`) |
@@ -1024,6 +1026,95 @@ Rows 354 to 434 came with unit 10, Sessions. Each names what was broken, alone, 
 | 432 | myko-entry | Entry: rights at any root | `a_session_covers_a_type_under_a_root_at_any_major` (entry `src/statement_rules.rs`) |
 | 433 | myko-entry | Entry: rights ordered | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
 | 434 | myko-entry | Entry: session has no end | `only_a_statement_with_a_start_or_an_end_has_one` (entry `src/statement_rules.rs`) |
+| 435 | myko-entry | Terms without the login in their hash | `the_terms_of_a_session_have_one_form_and_one_nonce` (entry `src/statement_rules.rs`) |
+| 436 | myko-entry | Proof nonce without the login | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| 437 | myko-entry | Proof nonce without the chain | `a_proof_names_one_statement_at_one_place_on_one_page` (entry `src/statement_rules.rs`) |
+| 438 | myko-entry | Kind of a proof's acceptance | `each_statement_kind_has_the_bytes_of_its_vector` (entry `src/statement_rules.rs`) |
+| 439 | myko-sign-in | Talk: a login of somebody else in the terms | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| 440 | myko-sign-in | Talk: a token that names its person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| 441 | myko-sign-in | Talk: an account of several people | `an_account_that_passes_to_somebody_else_lets_nobody_in_until_the_owner_says_whose` (`tests/sessions.rs`) |
+| 442 | myko-sign-in | Talk: the page of another node | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 443 | myko-sign-in | Talk: the last moment of the keys | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| 444 | myko-sign-in | Talk: the last moment of the token | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 445 | myko-sign-in | Talk: the furthest a token may be ahead | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 446 | myko-sign-in | Talk: terms that end now | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| 447 | myko-sign-in | Talk: the longest terms | `an_edge_begins_only_what_is_in_time_and_on_its_own_page` (`tests/sessions.rs`) |
+| 448 | myko-sign-in | Talk: a sign-in for reading names its page | `a_sign_in_for_reading_is_good_for_its_own_page` (`tests/sessions.rs`) |
+| 449 | myko-sign-in | A claim in capitals names the person | `a_node_keeps_no_token_that_names_the_person` (`tests/sessions.rs`) |
+| 450 | myko-sign-in | A claim under a web address names the person | `a_node_keeps_no_token_that_names_the_person` (`tests/sessions.rs`) |
+| 451 | myko-sign-in | A mail address in any claim names the person | `a_node_keeps_no_token_that_names_the_person` (`tests/sessions.rs`) |
+| 452 | myko-sign-in | An audience is no mail address | `a_node_keeps_no_token_that_names_the_person` (`tests/sessions.rs`) |
+| 453 | myko-sign-in | The last moment of the keys in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| 454 | myko-node | The longest session in the rules | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| 455 | myko-node | The key of another session | `a_session_is_used_by_its_own_key_alone` (`tests/sessions.rs`) |
+| 456 | myko-node | Page of another provider than the keys | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 457 | myko-node | A session signed by another node than its page's | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 458 | myko-node | Login at another provider | `an_edge_begins_no_session_that_the_person_did_not_sign_in_for` (`tests/sessions.rs`) |
+| 459 | myko-node | Login of another account | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 460 | myko-node | A proof on the page that began the session | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` (`tests/sessions.rs`) |
+| 461 | myko-node | An owner with one node makes its proofs there | `a_sole_node_accepts_the_proofs_made_on_its_own_page` (`tests/sessions.rs`) |
+| 462 | myko-node | A proof page on a node without the role | `a_proof_page_is_on_a_node_of_the_owner_with_that_role` (`tests/sessions.rs`) |
+| 463 | myko-node | A proof of another person | `a_proof_is_the_word_of_the_sessions_own_person` (`tests/sessions.rs`) |
+| 464 | myko-node | A proof with no person there | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 465 | myko-node | A proof at the last moment of its session | `every_limit_of_a_session_includes_its_last_moment` (`tests/sessions.rs`) |
+| 466 | myko-node | A proof after the end of its session | `a_proof_is_the_persons_own_word_for_one_statement_at_one_place` (`tests/sessions.rs`) |
+| 467 | myko-node | An acceptance under another root | `a_voter_accepts_under_the_root_of_the_entry` (`tests/sessions.rs`) |
+| 468 | myko-node | A proof with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
+| 469 | myko-node | An acceptance past a fork counts | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| 470 | myko-node | The worst acceptance is taken, not the best | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| 471 | myko-node | A sign-in statement that was withdrawn | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
+| 472 | myko-node | A sign-in statement that is set aside | `a_voter_accepts_no_proof_on_a_page_that_is_set_aside` (`tests/sessions.rs`) |
+| 473 | myko-node | Voter: an entry with no place yet | `a_voter_accepts_no_proof_of_an_entry_with_no_place_yet` (`tests/sessions.rs`) |
+| 474 | myko-node | Voter: an entry whose signer nothing names | nothing, see below |
+| 475 | myko-node | Voter: a session that is over | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
+| 476 | myko-node | Voter: a page that was withdrawn | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
+| 477 | myko-node | Voter: a login that was withdrawn | `a_voter_judges_the_login_and_the_keys_of_the_proof_itself` (`tests/sessions.rs`) |
+| 478 | myko-node | Voter: keys that were withdrawn | `a_voter_judges_the_login_and_the_keys_of_the_proof_itself` (`tests/sessions.rs`) |
+| 479 | myko-node | Voter: a page on a node that serves sessions | `no_proof_is_made_where_sessions_begin_unless_the_owner_has_one_node` (`tests/sessions.rs`) |
+| 480 | myko-node | Voter: the one node of an owner | `a_sole_node_accepts_the_proofs_made_on_its_own_page` (`tests/sessions.rs`) |
+| 481 | myko-node | Voter: the last moment a proof is fresh | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` (`tests/sessions.rs`) |
+| 482 | myko-node | Voter: a proof that is too old | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
+| 483 | myko-node | Voter: a proof dated ahead | `a_voter_accepts_a_proof_only_while_it_is_fresh_by_its_own_clock` (`tests/sessions.rs`) |
+| 484 | myko-node | Voter: a proof that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
+| 485 | myko-node | An end reaches the same terms stated again | `an_ended_session_does_not_come_back_when_it_is_stated_again` (`tests/sessions.rs`) |
+| 486 | myko-node | An end by the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 487 | myko-node | An end by the login | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 488 | myko-node | An end by the keys | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 489 | myko-node | An end counts past a fork of its maker's chain | `an_end_counts_past_a_fork_of_the_chain_of_whoever_made_it` (`tests/sessions.rs`) |
+| 490 | myko-node | An end that names an entry not held | `a_write_below_an_end_not_held_stands_for_now` (`tests/sessions.rs`) |
+| 491 | myko-node | A fork of the key ends the session | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 492 | myko-node | What most voters saw before the fork stands | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 493 | myko-node | A forked key still opens the node | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 494 | myko-node | The last moment of a session on an idle node | `an_idle_node_holds_no_session_past_its_time` (`tests/sessions.rs`) |
+| 495 | myko-node | An ended session still opens the node | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 496 | myko-node | A session on a statement set aside opens the node | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
+| 497 | myko-node | A write in a session that is set aside | `a_session_stated_past_a_fork_holds_nowhere` (`tests/sessions.rs`) |
+| 498 | myko-node | A header of the edge that began the session | `a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled` (`tests/sessions.rs`) |
+| 499 | myko-node | An owner speaks for another principal | `an_owner_does_not_speak_for_another_principal` (`tests/sessions.rs`) |
+| 500 | myko-node | An acceptance said in a session | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
+| 501 | myko-node | An acceptance by a node with no vote | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
+| 502 | myko-node | The removal of an acceptance | `a_statement_waits_for_the_word_of_one_voter_in_any_order` (`tests/sessions.rs`) |
+| 503 | myko-node | A control change under a root off the list | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| 504 | myko-node | A control change with a bad proof | `a_control_change_needs_a_proof_though_the_person_owns_the_root` (`tests/sessions.rs`) |
+| 505 | myko-node | A control change with no acceptance | `a_control_change_waits_for_a_voter_too` (`tests/sessions.rs`) |
+| 506 | myko-node | A statement whose acceptance is set aside | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| 507 | myko-node | A removal whose acceptance is set aside | `a_removal_counts_only_while_the_acceptance_of_its_proof_does` (`tests/sessions.rs`) |
+| 508 | myko-node | Two lapses, and a header that could undo one | `a_write_lost_twice_waits_for_nobody_who_could_undo_one` (`tests/sessions.rs`) |
+| 509 | myko-node | A header that may be the acceptance | `a_header_from_a_voter_may_be_the_acceptance_a_proof_waits_for` (`tests/sessions.rs`) |
+| 510 | myko-node | Engine: who waits for an acceptance | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
+| 511 | myko-node | Engine: an acceptance arrives | `what_is_not_stored_begins_ends_and_accepts_nothing_in_a_session` (`tests/journal_failure.rs`) |
+| 512 | myko-node | Engine: what rests on an acceptance | `an_acceptance_past_a_fork_waits_for_a_majority` (`tests/sessions.rs`) |
+| 513 | myko-node | Engine: writes that rest on the page | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 514 | myko-node | Engine: writes that rest on the login | `a_session_ends_with_the_login_the_page_or_the_keys_it_rests_on` (`tests/sessions.rs`) |
+| 515 | myko-node | Engine: writes that rest on the keys | `an_end_reaches_a_session_stated_with_other_keys` (`tests/sessions.rs`) |
+| 516 | myko-node | Engine: a fork reaches the key's other chains | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 517 | myko-node | Engine: receipts for a forked session key | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 518 | myko-node | Engine: a key that wrote nothing in a session | `nobody_freezes_a_voter_by_naming_its_key_in_a_session` (`tests/sessions.rs`) |
+| 519 | myko-node | Engine: logins that were withdrawn are listed | `a_provider_that_changes_its_keys_ends_no_session_and_old_keys_begin_none` (`tests/sessions.rs`) |
+| 520 | myko-node | Node: a receipt for a forked session key | `a_fork_of_the_key_ends_the_session_under_every_root` (`tests/sessions.rs`) |
+| 521 | myko-node | Node: the clock is read when asked | `a_copied_request_is_worth_nothing_again_elsewhere_or_after_the_end` (`tests/sessions.rs`) |
+| 522 | myko-node | Node: a voter states an acceptance unasked | `a_voter_accepts_no_proof_that_rests_on_what_was_withdrawn` (`tests/sessions.rs`) |
+| 523 | myko-node | Node: a session that names the person | `no_session_and_no_acceptance_carries_a_name` (`tests/sessions.rs`) |
 
 `tests/session_histories.rs` makes random histories of accounts at two providers, pages, keys, sessions, writes and statements with right and wrong proofs, grants, removals, receipts and forks. Three nodes take each in orders of their own, a fourth never sees some of the content, and a fifth is offline until the end. Every answer is compared with `src/plain.rs`, which asks the test provider whether it issued a token and checks no signature of one. Pages then talk to the nodes, and any message may be said again anywhere. Histories 0 to 59,999 ended with no disagreement (measured), in 24,578,380 deliveries, 248,168 restarts and 644,760 messages.
 
