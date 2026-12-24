@@ -77,7 +77,7 @@ pub async fn run<J: Journal, S: Signer>(
     };
     connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
     connection.set_max_concurrent_bi_streams(VarInt::from_u32(u32::from(!is_dialer)));
-    connection.set_receive_window(VarInt::from_u32(shared.options.window_bytes));
+    connection.set_receive_window(VarInt::from_u32(shared.options.stranger_window_bytes));
     let Some(binding) = binding(&connection, from, to) else {
         return refuse(&connection);
     };
@@ -110,7 +110,7 @@ pub async fn run<J: Journal, S: Signer>(
         if let Ok((send, receive)) = streams {
             tokio::select! {
                 () = write(shared, id, send, waiting) => {}
-                () = read(shared, id, receive, &longest, (theirs, binding)) => {}
+                () = read(shared, id, (&connection, receive), &longest, (theirs, binding)) => {}
                 // NOTE(ts): what arrives on a stream that nobody reads is
                 // kept, up to a window for each. The endpoint's settings
                 // allow many streams before this node has a say.
@@ -152,11 +152,11 @@ async fn write<J: Journal, S: Signer>(
 async fn read<J: Journal, S: Signer>(
     shared: &Shared<J, S>,
     id: LinkId,
-    mut receive: RecvStream,
+    (connection, mut receive): (&Connection, RecvStream),
     longest: &AtomicUsize,
     (from, binding): (End, Binding),
 ) {
-    let mut is_first = true;
+    let mut is_proof = true;
     loop {
         let mut length = [0; 4];
         if receive.read_exact(&mut length).await.is_err() {
@@ -174,7 +174,7 @@ async fn read<J: Journal, S: Signer>(
             Some(Err(_)) => return,
             None => return broke(shared, id, Closing::Silent).await,
         }
-        let read = if std::mem::take(&mut is_first) {
+        let read = if is_proof {
             match Proved::read(&bytes, from, &binding) {
                 Some(proof) => Read::Proof(proof),
                 None => return broke(shared, id, Closing::Refused).await,
@@ -189,6 +189,10 @@ async fn read<J: Journal, S: Signer>(
         if taken.await.is_err() {
             // NOTE(ts): the hub closed the connection.
             return std::future::pending().await;
+        }
+        if is_proof {
+            connection.set_receive_window(VarInt::from_u32(shared.options.window_bytes));
+            is_proof = false;
         }
     }
 }

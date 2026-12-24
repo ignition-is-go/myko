@@ -1,5 +1,7 @@
 //! What an operator can set about the connections themselves.
 
+use iroh::endpoint::{QuicTransportConfig, VarInt};
+
 /// Limits and times, besides those of [`myko_peer::Options`]. A time is in
 /// milliseconds. A limit in time is off at 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,9 @@ pub struct Options {
     /// How many bytes a peer may have on their way that this node has not
     /// read.
     pub window_bytes: u32,
+    /// The same before the peer proved its key. It holds from the first byte
+    /// on only for an endpoint that is made with [`Options::transport`].
+    pub stranger_window_bytes: u32,
     /// How often the hub looks at the clock.
     pub tick_ms: u64,
     /// For how long messages of peers are taken in before they are stored
@@ -37,9 +42,25 @@ impl Default for Options {
             dial_ms: 10_000,
             frame_ms: 30_000,
             window_bytes: 1024 * 1024,
+            stranger_window_bytes: 16 * 1024,
             tick_ms: 250,
             round_ms: 5,
             events: 1024,
         }
+    }
+}
+
+impl Options {
+    /// The endpoint's own defaults, with `stranger_window_bytes` for what a
+    /// connection may send at first. An endpoint without this keeps up to
+    /// 1.25 MB for each stream of a connection that proved nothing.
+    ///
+    /// Another protocol on the same endpoint has this window as well, until
+    /// it sets one of its own on the connection.
+    #[must_use]
+    pub fn transport(&self) -> QuicTransportConfig {
+        QuicTransportConfig::builder()
+            .receive_window(VarInt::from_u32(self.stranger_window_bytes))
+            .build()
     }
 }

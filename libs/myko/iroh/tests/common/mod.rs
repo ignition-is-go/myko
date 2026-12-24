@@ -65,8 +65,14 @@ pub fn endpoint_key(number: u8) -> SecretKey {
 }
 
 pub async fn endpoint(number: u8, port: u16) -> Outcome<Endpoint> {
+    endpoint_of(endpoint_key(number), port).await
+}
+
+/// An endpoint on this machine that talks to no relay and no lookup.
+pub async fn endpoint_of(key: SecretKey, port: u16) -> Outcome<Endpoint> {
     Ok(Endpoint::builder(presets::Minimal)
-        .secret_key(endpoint_key(number))
+        .secret_key(key)
+        .transport_config(Options::default().transport())
         .relay_mode(RelayMode::Disabled)
         .portmapper_config(PortmapperConfig::Disabled)
         .clear_ip_transports()
@@ -301,14 +307,7 @@ impl Stranger {
     }
 
     pub async fn with_key(number: u32, key: SecretKey) -> Outcome<Self> {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .secret_key(key)
-            .relay_mode(RelayMode::Disabled)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .clear_ip_transports()
-            .bind_addr("127.0.0.1:0")?
-            .bind()
-            .await?;
+        let endpoint = endpoint_of(key, 0).await?;
         Ok(Self { endpoint, number })
     }
 

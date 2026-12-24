@@ -149,7 +149,10 @@ async fn a_peer_with_another_key_learns_nothing() -> Outcome {
     for events in [&mut events, &mut theirs] {
         let event = tokio::time::timeout(MOST, events.recv()).await??;
         assert!(
-            matches!(event, Event::Closed { peer: None, .. }),
+            matches!(
+                event,
+                Event::Closed { peer: None, .. } | Event::TurnedAway { .. }
+            ),
             "{event:?}"
         );
     }
@@ -207,8 +210,7 @@ async fn a_proof_is_of_no_use_to_who_passes_it_on() -> Outcome {
     assert!(
         matches!(
             event,
-            Event::Closed {
-                peer: None,
+            Event::TurnedAway {
                 why: Some(Closing::Refused),
                 ..
             }
@@ -244,6 +246,20 @@ fn reason(error: &iroh::endpoint::ConnectionError) -> String {
     }
 }
 
+/// Waits until the program is told that a stranger was turned away for `cause`.
+async fn turned_away(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    cause: Closing,
+) -> Outcome {
+    loop {
+        let event = tokio::time::timeout(MOST, events.recv()).await??;
+        if let Event::TurnedAway { why, count } = event {
+            assert_eq!((why, count), (Some(cause), 1));
+            return Ok(());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_peers_are_cut_off_and_others_go_on() -> Outcome {
     let folder = scratch()?;
@@ -263,26 +279,31 @@ async fn bad_peers_are_cut_off_and_others_go_on() -> Outcome {
     two.handle
         .dial(one.key(), one.address()?, About::Everything)
         .await?;
-    let cases: [(&[u8], &str); 5] = [
+    let mut events = one.handle.events();
+    let cases: [(&[u8], Closing); 5] = [
         // Longer than a stranger may send.
-        (&[0xff, 0xff, 0xff, 0xff], "a frame was too long"),
-        (&[0, 0, 0, 3, 1, 2, 3], "refused"),
+        (&[0xff, 0xff, 0xff, 0xff], Closing::TooLong),
+        (&[0, 0, 0, 3, 1, 2, 3], Closing::Refused),
         // A frame that never ends.
-        (&[0, 0, 0, 9, 1], "no answer in time"),
-        (&[0], "no answer in time"),
-        (&[0, 0, 0, 0], "refused"),
+        (&[0, 0, 0, 9, 1], Closing::Silent),
+        (&[0], Closing::Silent),
+        (&[0, 0, 0, 0], Closing::Refused),
     ];
     for (number, (bytes, expected)) in (20..).zip(cases) {
         let connection = throw(number, &one, bytes).await?;
         one.write(project, &format!("one {number}"), b"1").await?;
         let error = tokio::time::timeout(MOST, connection.closed()).await?;
-        assert_eq!(reason(&error), expected);
+        // It is told nothing of the cause, which only this node's program
+        // hears.
+        assert_eq!(reason(&error), "refused");
+        turned_away(&mut events, expected).await?;
     }
     // One that opens no stream at all.
     let silent = endpoint(30, 0).await?;
     let connection = silent.connect(one.address()?, ALPN).await?;
     let error = tokio::time::timeout(MOST, connection.closed()).await?;
-    assert_eq!(reason(&error), "no answer in time");
+    assert_eq!(reason(&error), "refused");
+    turned_away(&mut events, Closing::Silent).await?;
     until("the good peer has all", MOST, || {
         same([&one, &two], project, 5)
     })
@@ -303,9 +324,11 @@ async fn a_frame_has_its_own_time_limit() -> Outcome {
         ..quick()
     };
     let one = station(folder.path(), 0, 0, options).await?;
+    let mut events = one.handle.events();
     let connection = throw(20, &one, &[0, 0, 0, 9, 1]).await?;
     let error = tokio::time::timeout(MOST, connection.closed()).await?;
-    assert_eq!(reason(&error), "no answer in time");
+    assert_eq!(reason(&error), "refused");
+    turned_away(&mut events, Closing::Silent).await?;
     one.stop().await
 }
 

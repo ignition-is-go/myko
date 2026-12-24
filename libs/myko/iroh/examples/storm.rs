@@ -6,7 +6,7 @@
 //! connect, do nothing or worse, and connect again when they are cut off.
 //! Meanwhile named nodes that were never here dial it, one after another.
 //!
-//! `storm [folder] [keys] [tasks of each] [silent|guest|forged] [seconds]`
+//! `storm [folder] [keys] [tasks of each] [silent|guest|forged] [seconds] [places of strangers]`
 
 #![allow(clippy::print_stdout)]
 
@@ -75,8 +75,12 @@ impl Drop for Crowd {
     }
 }
 
-async fn storm(folder: &Path, words: [&str; 4]) -> Outcome {
-    let one = station(folder, 0, 0, Options::default()).await?;
+async fn storm(folder: &Path, words: [&str; 4], places: Option<&str>) -> Outcome {
+    let mut options = Options::default();
+    if let Some(places) = places {
+        options.peer.strangers = places.parse()?;
+    }
+    let one = station(folder, 0, 0, options).await?;
     let (owner, project) = one.found(100).await?;
     let port = one.address()?.ip_addrs().next().ok_or("no address")?.port();
     let friend = station(folder, 1, 0, Options::default()).await?;
@@ -111,9 +115,15 @@ async fn storm(folder: &Path, words: [&str; 4]) -> Outcome {
     let most = Duration::from_secs(words[3].parse::<u64>()?.saturating_sub(10));
     let mut number = 10_u8;
     let mut peak = 0;
-    while started.elapsed() < most && number < 60 {
+    while started.elapsed() < most && number < 250 {
         let named = station(folder, number, 0, Options::default()).await?;
         one.handle.name(named.key(), About::Everything).await?;
+        // Of every second one the node knows where it will come from.
+        let is_expected = number % 2 == 1;
+        if is_expected {
+            let endpoint = named.address()?.id;
+            one.handle.expect(named.key(), endpoint).await?;
+        }
         named.want(&[owner, project]).await?;
         let dialed = Instant::now();
         named
@@ -137,7 +147,7 @@ async fn storm(folder: &Path, words: [&str; 4]) -> Outcome {
         let stored = written.elapsed();
         peak = peak.max(status("VmRSS:")?);
         println!(
-            "named node {number}: got in {got_in} after {took:?}, a question took {worst:?} at \
+            "named node {number}, expected {is_expected}: got in {got_in} after {took:?}, a question took {worst:?} at \
              the most, a write {stored:?}"
         );
         number = number.saturating_add(1);
@@ -154,6 +164,10 @@ async fn storm(folder: &Path, words: [&str; 4]) -> Outcome {
     let friend_is_here = peers
         .iter()
         .any(|peer| peer.key == friend.key() && peer.link.is_some());
+    println!(
+        "the longest steps of the node's thread: {:?}",
+        one.handle.load()
+    );
     println!("the friend is still connected: {friend_is_here}");
     friend.stop().await?;
     one.stop().await
@@ -174,10 +188,11 @@ fn main() -> Outcome {
             port.parse()?,
             seconds.parse()?,
         )),
-        [folder, keys, tasks, way, seconds] => {
+        [folder, keys, tasks, way, seconds, places @ ..] => {
             let folder = tempfile::tempdir_in(folder)?;
-            runtime.block_on(storm(folder.path(), [keys, tasks, way, seconds]))
+            let words = [*keys, *tasks, *way, *seconds];
+            runtime.block_on(storm(folder.path(), words, places.first().copied()))
         }
-        _ => Err("storm folder keys tasks silent|guest|forged seconds".into()),
+        _ => Err("storm folder keys tasks silent|guest|forged seconds [places]".into()),
     }
 }

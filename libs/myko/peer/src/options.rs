@@ -97,7 +97,7 @@ impl Default for Options {
             asks: 8,
             tell_bytes: 1024 * 1024,
             limits: BTreeMap::new(),
-            strangers: 64,
+            strangers: 1024,
             guests: 64,
             answer_ms: 30_000,
             refresh_ms: 60_000,

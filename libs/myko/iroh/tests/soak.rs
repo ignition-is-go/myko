@@ -172,6 +172,7 @@ impl Proxy {
             std::thread::spawn(move || {
                 let mut dice = u64::from(is_forth).wrapping_add(1);
                 let mut bytes = vec![0; 65536];
+                let mut held: Vec<Vec<u8>> = Vec::new();
                 while !over.load(Ordering::Relaxed) {
                     let got = if is_forth {
                         front.recv_from(&mut bytes).map(|(size, from)| {
@@ -192,10 +193,26 @@ impl Proxy {
                         continue;
                     }
                     passed.fetch_add(1, Ordering::Relaxed);
-                    if is_forth {
-                        back.send(datagram).ok();
-                    } else if let Ok(Some(to)) = client.lock().map(|client| *client) {
-                        front.send_to(datagram, to).ok();
+                    // On a line that loses packets, others are overtaken and
+                    // some come twice.
+                    let mut go = vec![datagram.to_vec()];
+                    if loss.load(Ordering::Relaxed) > 0 {
+                        dice = roll(dice);
+                        match dice.checked_rem(10) {
+                            Some(0..3) => held.append(&mut go),
+                            Some(3) => go.push(datagram.to_vec()),
+                            _ => {}
+                        }
+                    }
+                    if !go.is_empty() {
+                        go.append(&mut held);
+                    }
+                    for datagram in go {
+                        if is_forth {
+                            back.send(&datagram).ok();
+                        } else if let Ok(Some(to)) = client.lock().map(|client| *client) {
+                            front.send_to(&datagram, to).ok();
+                        }
                     }
                 }
             });
