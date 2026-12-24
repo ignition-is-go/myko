@@ -27,7 +27,7 @@ use crate::{
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
-use walk::{Answer, Walks};
+use walk::{Answer, Gap, Walks};
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -790,8 +790,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .collect();
         Ok(Answer {
             value,
-            gaps: self.gaps(root, &Part::All),
+            gaps: self.holder_gaps(root),
         })
+    }
+
+    /// What this node lacks to know every holder of `root`.
+    fn holder_gaps(&self, root: &Root) -> Vec<Gap> {
+        let mut gaps = self.gaps(root, &Part::All);
+        gaps.extend(self.engine.unlisted(root).into_iter().map(Gap::Unjudged));
+        gaps
     }
 
     /// Every node that may hold something of `root` now: the owner's, each
@@ -833,7 +840,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         Answer {
             value,
-            gaps: self.gaps(root, &Part::All),
+            gaps: self.holder_gaps(root),
         }
     }
 

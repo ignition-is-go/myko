@@ -433,16 +433,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 }
             }
         }
-        // NOTE(ts): the owner's nodes first. Their statements name every other
-        // signer, and an asker may have no room for an entry whose signer
-        // nothing names yet.
         let relevant = self.relevant(root, &served, &listed);
-        let (first, then): (Vec<_>, Vec<_>) = relevant.iter().partition(|chain| {
-            self.engine
-                .opening(chain)
-                .is_some_and(|(key, _)| self.engine.lists(root, &key))
-        });
-        for chain in first.into_iter().chain(then) {
+        for chain in &relevant {
             if !page.has_room() {
                 more = true;
                 break;
@@ -681,11 +673,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
             })
     }
 
-    /// What the change `kept` rests on: the statement it names, and what
-    /// that in turn needs.
+    /// What `kept` rests on: for a change the statement it names and what that
+    /// in turn needs, and for a grant the founding of whom it is for.
     fn basis(&self, kept: &Kept) -> Vec<EntryId> {
         let founding = |principal| self.engine.foundings(&Root::Principal(principal));
         let Some(change) = change_of(kept) else {
+            if let Some(Statement::Grant(grant)) = kept.statement()
+                && let Holder::Principal(principal) = grant.holder
+            {
+                return founding(principal);
+            }
             return Vec::new();
         };
         let mut basis = founding(change.made_for);

@@ -45,8 +45,7 @@ pub enum Gap {
     /// The first entry of the chain that is held as a header alone and may
     /// be of the part.
     Withheld { chain: ChainId, number: Sequence },
-    /// A receipt names an entry that this node does not hold, or a source
-    /// gave one that this node had no place for.
+    /// A receipt names an entry that this node does not hold.
     Behind(ChainHead),
     /// An entry that waits for another one, or for a build that reads it.
     Unjudged(EntryId),
@@ -92,10 +91,6 @@ pub struct Walk {
     /// The entries this source gave of a chain where it lacks some that this
     /// node listed. It knows these, so they are listed too.
     shared: BTreeMap<ChainId, BTreeSet<EntryId>>,
-    /// Whether this node kept no copy of an entry it was given, and whether
-    /// it stored one, since it last asked from the start.
-    missed: bool,
-    stored: bool,
     /// The starts whose members were asked for in this walk.
     refreshed: BTreeSet<EntityRef>,
     queue: Vec<EntityRef>,
@@ -156,9 +151,6 @@ pub(super) struct Walks {
     /// node may not be shown what names the signer of one, and a header there
     /// can hide a change all the same.
     given: BTreeMap<Root, BTreeSet<ChainId>>,
-    /// The last entry of each chain that a node on the owner's list gave and
-    /// this node did not keep.
-    missed: BTreeMap<Root, BTreeMap<ChainId, ChainHead>>,
     /// The entries held whole, by each part they are of.
     index: BTreeMap<(Root, Part), Places>,
     /// The chains with an entry held whole that is no change.
@@ -236,7 +228,6 @@ fn note_key(root: &Root, kind: u8, part: Option<&Part>) -> Vec<u8> {
 
 const WANTS: u8 = b'w';
 const GIVEN: u8 = b'g';
-const MISSED: u8 = b'x';
 const EXTENT: u8 = b'e';
 const BATCH: u8 = b'b';
 const MEMBERS: u8 = b'm';
@@ -259,18 +250,6 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
         let chain = std::str::from_utf8(part).map_err(|_| Malformed::NotUtf8("a chain"))?;
         let chain = ChainId::parse(chain)?;
         walks.given.entry(root).or_default().insert(chain);
-        return Ok(());
-    }
-    if *kind == MISSED {
-        let Extent { upto, outside, .. } = Extent::decode(value)?;
-        for ((chain, number), entry) in upto.into_iter().zip(outside) {
-            let head = ChainHead {
-                chain,
-                number,
-                entry,
-            };
-            walks.missed.entry(root).or_default().insert(chain, head);
-        }
         return Ok(());
     }
     let part = Part::decode_all(part)?.pop_first().ok_or_else(unknown)?;
@@ -612,16 +591,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     !self.engine.is_linked(&head.entry)
                         && Some(head.number) > self.floor(&head.chain, extent)
                 })
-                .map(|head| Gap::Behind(*head)),
-        );
-        // NOTE(ts): this node never held it, so no number speaks of it.
-        gaps.extend(
-            self.walks
-                .missed
-                .get(root)
-                .into_iter()
-                .flat_map(BTreeMap::values)
-                .filter(|head| !self.engine.is_linked(&head.entry))
                 .map(|head| Gap::Behind(*head)),
         );
         gaps

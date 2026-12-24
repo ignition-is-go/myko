@@ -552,86 +552,6 @@ fn a_root_that_nobody_asked_for_costs_a_node_nothing() -> Outcome {
     Ok(())
 }
 
-/// A source gives what it holds from the first entry on. One that this node
-/// had no place for is not in its journal, so it is noted, and no number the
-/// source states covers it.
-#[test]
-fn an_entry_this_node_did_not_keep_is_a_gap_until_it_is_given_again() -> Outcome {
-    let (mut w, [a, b, c]) = World::trio()?;
-    let root = w.project;
-    for who in [a, b, c] {
-        want(&mut w, who, &[Part::All])?;
-    }
-    walk(&mut w, a, b)?;
-    walk(&mut w, a, c)?;
-    w.mesh.write(a, root, "a", "title", b"first")?;
-    let waits = w.mesh.write(a, root, "a", "title", b"second")?;
-    w.mesh.write(c, root, "b", "title", b"first")?;
-    let unknown = w.mesh.write(c, root, "b", "title", b"second")?;
-    walk(&mut w, c, a)?;
-    // The first is kept, and waits for the one before it. The second is of a
-    // chain this node holds nothing of, so nothing says who signed it.
-    for (lost, kept, gap) in [
-        (&waits, Some(true), Gap::Unjudged(waits.header().id())),
-        (&unknown, None, Gap::Behind(head_of(&unknown)?)),
-    ] {
-        let source = w.mesh.node(a)?.key();
-        let mut walking = w.mesh.node(b)?.walk(root, source);
-        w.mesh.node(b)?.ask(&mut walking, ROOM).ok_or("no ask")?;
-        let head = head_of(lost)?;
-        let cut = Reply::Entries {
-            entries: vec![Delivery::Full(lost.clone()).encode()],
-            whole: vec![Part::All, Part::Evidence],
-            upto: vec![head],
-            moved: Vec::new(),
-            heads: Vec::new(),
-            more: false,
-        };
-        w.mesh
-            .node_mut(b)?
-            .take_reply(&mut walking, &cut.encode())?;
-        assert_eq!(whole(&w, b, lost)?, kept);
-        for _ in 0..2 {
-            assert!(gaps(&w, b, &Part::All)?.contains(&gap));
-            w.mesh.restart(b)?;
-        }
-    }
-    walk(&mut w, a, b)?;
-    assert_eq!(gaps(&w, b, &Part::All)?, []);
-    Ok(())
-}
-
-/// The statement that names a signer comes before what that signer wrote.
-#[test]
-fn the_owners_chains_are_given_before_those_they_name() -> Outcome {
-    let (mut w, [a, b]) = World::pair()?;
-    let root = w.project;
-    let mut theirs = BTreeSet::new();
-    for number in 0..6 {
-        let id = format!("n{number}");
-        let who = guest(&mut w, a, &format!("guest {number}"), &[&id])?;
-        want(&mut w, who, &[one(&id)])?;
-        walk(&mut w, a, who)?;
-        w.mesh.node_mut(who)?.state_reads(root)?;
-        want(&mut w, a, &[Part::All])?;
-        walk(&mut w, who, a)?;
-        theirs.insert(ChainId::of(&w.mesh.node(who)?.key(), &root));
-    }
-    let given = deliveries(&reply(
-        &mut w,
-        a,
-        b,
-        &entries(root, &[Part::All]),
-        ROOM * 4,
-    )?)?;
-    let order: Vec<bool> = given
-        .iter()
-        .map(|bytes| Ok(theirs.contains(&myko_entry::Unverified::decode(bytes)?.header().chain())))
-        .collect::<Outcome<_>>()?;
-    assert!(order.contains(&true) && order.is_sorted(), "{order:?}");
-    Ok(())
-}
-
 #[test]
 fn a_walk_from_a_source_that_repeats_itself_ends() -> Outcome {
     let (mut w, [a, b]) = World::pair()?;
@@ -1006,6 +926,36 @@ fn a_level_waits_for_every_holder_and_not_only_the_owners_nodes() -> Outcome {
     w.mesh.remove(a, root, &grant, &said)?;
     let holders = w.mesh.node(a)?.holders(&w.project);
     assert!(!holders.value.contains_key(&id));
+    Ok(())
+}
+
+/// A grant to a principal names its nodes only to who holds its founding. A
+/// node without it cannot count them, and says so.
+#[test]
+fn a_holder_that_a_node_cannot_name_leaves_a_level_unsure() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let guest = w.mesh.start("guest")?;
+    let (person, founding) = w
+        .mesh
+        .found_principal(guest, &[(guest, myko_proof_slice::EVERY_ROLE)])?;
+    let id = w.mesh.node(guest)?.id();
+    w.mesh.grant_type(a, w.project, person, &note())?;
+    want(&mut w, b, &[Part::All])?;
+    walk(&mut w, a, b)?;
+    for who in [a, b] {
+        let node = w.mesh.node(who)?;
+        assert!(!node.holders(&w.project).is_complete());
+        assert!(!node.ready(&w.project)?.is_complete());
+        assert!(node.gaps(&w.project, &notes()).is_empty());
+    }
+    // The one that has it hands it over, though nobody asked for its root.
+    w.mesh
+        .deliver_unasked(a, &Delivery::Full(founding).encode())?;
+    walk(&mut w, a, b)?;
+    for who in [a, b] {
+        let holders = w.mesh.node(who)?.holders(&w.project);
+        assert!(holders.value.contains_key(&id) && holders.is_complete());
+    }
     Ok(())
 }
 

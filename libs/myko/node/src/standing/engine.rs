@@ -1143,9 +1143,12 @@ impl Engine {
         self.unjudged.get(chain).into_iter().flatten()
     }
 
-    /// Whether something this node keeps waits for the founding of `root`.
+    /// Whether something this node keeps waits for the founding of `root`, or
+    /// a permitted grant names the principal it founds.
     pub(crate) fn awaits_founding(&self, root: &Root) -> bool {
+        let is_granted = |id| self.facts.granting.contains_key(id);
         self.waits.contains_key(&Asked::Founding(*root))
+            || matches!(root, Root::Principal(id) if is_granted(id))
     }
 
     /// Whether the statement `id` lets its holder act now, by this node's
@@ -1207,6 +1210,19 @@ impl Engine {
                 .iter()
                 .any(|member| member.key == *key)
         })
+    }
+
+    /// The grants under `root` that stand now and whose principal this node
+    /// does not hold the founding of, so it cannot tell which nodes they are
+    /// for.
+    pub(crate) fn unlisted(&self, root: &Root) -> Vec<EntryId> {
+        self.facts
+            .granting
+            .iter()
+            .filter(|(id, roots)| roots.contains(root) && self.principal(id).is_none())
+            .flat_map(|(id, _)| Facts::listed(self.facts.grants.get(&(*root, *id))))
+            .filter(|id| self.speaks_now(id))
+            .collect()
     }
 
     /// Every node that may hold something of `root` now, whatever lets it:

@@ -12,8 +12,8 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError, Note, Record};
 
 use super::{
-    BATCH, EXTENT, GIVEN, Held, ID_BYTES, MEMBERS, MISSED, Name, Stage, Taken, WANTS, Walk,
-    at_major, change_of, extents_of, is_of, note_key, notes_of,
+    BATCH, EXTENT, GIVEN, Held, ID_BYTES, MEMBERS, Name, Stage, Taken, WANTS, Walk, at_major,
+    change_of, extents_of, is_of, note_key, notes_of,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -265,8 +265,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
             known: BTreeMap::new(),
             shared: BTreeMap::new(),
-            missed: false,
-            stored: false,
             refreshed: BTreeSet::new(),
             queue: Vec::new(),
             listing: BTreeSet::new(),
@@ -398,8 +396,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The entries to name to a source, past `after`: the headers that some
-    /// part does not explain, then the changes that wait for what they rest
-    /// on.
+    /// part does not explain, then the changes and the grants that wait for
+    /// what they rest on.
     fn names(&self, root: &Root, after: Option<Name>, space: usize) -> Vec<Name> {
         let spans = self.spans(root);
         let limit = space.checked_div(ID_BYTES).unwrap_or(1).max(1);
@@ -456,6 +454,17 @@ impl<J: Journal, S: Signer> Node<J, S> {
             waiting.sort_unstable();
             waiting
         });
+        let grants = self.engine.unlisted(root).into_iter().filter_map(|id| {
+            let kept = self.engine.kept(&id)?;
+            Some(Name {
+                rests: true,
+                chain: kept.chain,
+                number: kept.number,
+                entry: id,
+            })
+        });
+        let mut rests: Vec<_> = rests.chain(grants).collect();
+        rests.sort_unstable();
         lacks
             .chain(rests)
             .filter(|name| Some(*name) > after)
@@ -541,11 +550,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             walk.known.insert(head.chain, known);
             again = true;
         }
-        // NOTE(ts): what was stored since may name the signer of an entry this
-        // node did not keep. Every new round needs an entry newly stored.
-        if std::mem::take(&mut walk.missed) && std::mem::take(&mut walk.stored) {
-            again = true;
-        }
         if !again && believed {
             again = self.settle(&walk.root, &whole, walk.space)?;
         }
@@ -618,10 +622,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// was new.
     fn take_entries(
         &mut self,
-        walk: &mut Walk,
+        walk: &Walk,
         entries: &[Vec<u8>],
     ) -> Result<(Vec<Taken>, bool), JournalError> {
-        let root = &walk.root.clone();
+        let root = &walk.root;
         let mut all = Vec::new();
         let mut further = false;
         for bytes in entries {
@@ -634,20 +638,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .opening()
                 .or_else(|| self.engine.opening(&chain))
                 .map(|(_, under)| under);
-            let believed = self.engine.lists(root, &walk.source);
-            let head = number.map(|number| ChainHead {
-                chain,
-                number,
-                entry,
-            });
-            if under.is_none()
-                && believed
-                && let Some(head) = head
-            {
-                // It comes after one that this node did not keep.
-                self.note_missed(root, head)?;
-                walk.missed = true;
-            }
             // NOTE(ts): a source gives entries of the root asked for, and the
             // foundings that something held waits for. A node that took
             // anything else could be made to store what it never asked for.
@@ -660,28 +650,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }
             // NOTE(ts): noted before the entry is stored, so a node that stops
             // in between knows too much of the chain and never too little.
-            if under == Some(*root) && believed {
+            if under == Some(*root) && self.engine.lists(root, &walk.source) {
                 self.note_given(root, chain)?;
             }
             let was = self.engine.kept(&entry).map(Kept::is_full);
             let verdict = self.receive(bytes)?;
-            let is = self.engine.kept(&entry).map(Kept::is_full);
-            if is != was {
-                further = true;
-                walk.stored = true;
-            }
-            let is_sound = !matches!(
-                verdict,
-                Verdict::Refused(Refusal::Malformed(_) | Refusal::Unsound(_))
-            );
-            if is.is_none()
-                && believed
-                && is_sound
-                && let Some(head) = head
-            {
-                self.note_missed(root, head)?;
-                walk.missed = true;
-            }
+            further |= self.engine.kept(&entry).map(Kept::is_full) != was;
             all.push(Taken {
                 entry,
                 chain,
@@ -702,27 +676,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(())
     }
 
-    /// Notes an entry that a source that is believed gave and that this node
-    /// did not keep. A part is not whole until it is held.
-    fn note_missed(&mut self, root: &Root, head: ChainHead) -> Result<(), JournalError> {
-        let missed = self.walks.missed.entry(*root).or_default();
-        if missed
-            .get(&head.chain)
-            .is_some_and(|was| was.number >= head.number)
-        {
-            return Ok(());
-        }
-        missed.insert(head.chain, head);
-        let mut key = note_key(root, MISSED, None);
-        key.extend(head.chain.to_string().into_bytes());
-        let value = Extent {
-            upto: BTreeMap::from([(head.chain, head.number)]),
-            outside: BTreeSet::from([head.entry]),
-            ..Extent::default()
-        };
-        self.journal.note(vec![(key, Some(value.encode()))])
-    }
-
     /// Notes how far a source that is believed gave everything of the parts
     /// it holds whole. Answers whether that is further than before.
     fn note_upto(
@@ -734,9 +687,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let sure: Vec<_> = upto
             .iter()
             .filter(|head| {
-                let missed = self.walks.missed.get(root);
                 self.engine.last(&head.chain).is_none()
-                    && missed.is_none_or(|missed| !missed.contains_key(&head.chain))
                     || self.engine.is_linked(&head.entry)
                         && self.engine.kept(&head.entry).is_some_and(|kept| {
                             (kept.chain, kept.number) == (head.chain, head.number)
