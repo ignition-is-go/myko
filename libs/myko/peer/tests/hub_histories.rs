@@ -780,3 +780,13 @@ fn hubs_agree_whatever_happens_between_them() -> Outcome {
     }
     Ok(())
 }
+
+/// Histories that failed once, or that fail when a rule for walks is taken
+/// out that few others need.
+#[test]
+fn histories_that_found_faults() -> Outcome {
+    for number in [2102, 7309, 8195, 23090] {
+        run(number, &mut Tally::default())?;
+    }
+    Ok(())
+}

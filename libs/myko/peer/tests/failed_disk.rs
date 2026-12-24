@@ -17,7 +17,7 @@ use myko_entry::{
 };
 use myko_journal::{Journal, MemoryJournal};
 use myko_journal_redb::{Options as FileOptions, RedbJournal, StorageBackend};
-use myko_node::{Build, Clock, Entropy, Env, Identity};
+use myko_node::{Build, Clock, Entropy, Env, Identity, Node};
 use myko_peer::{About, Hub, LinkId, Out};
 use myko_proof_slice::{EVERY_ROLE, note, relaxed};
 
@@ -117,11 +117,15 @@ fn key(seed: u8) -> Keypair {
     Keypair::from_seed(&[seed; 32])
 }
 
-fn hub<J: Journal>(seed: u8, journal: J, opened: u8) -> Outcome<Hub<J, Keypair>> {
-    let env = Env {
+fn env(seed: u8, opened: u8) -> Env {
+    Env {
         clock: Box::new(Still(u64::from(opened))),
         entropy: Box::new(Random(Dice(u64::from(seed) << 8 | u64::from(opened)))),
-    };
+    }
+}
+
+fn hub<J: Journal>(seed: u8, journal: J, opened: u8) -> Outcome<Hub<J, Keypair>> {
+    let env = env(seed, opened);
     let build = Build::opaque().reading("proof-slice-notes", 9);
     let identity = Identity::first(key(seed));
     let mut hub = Hub::open(identity, journal, build, env, options(), [opened; 16])?;
@@ -267,5 +271,36 @@ fn what_was_told_is_in_the_file_after_any_failure() -> Outcome {
     println!("{failures} failed steps, {named} entries told or written before them");
     assert!(failures > 20, "the disk hardly failed");
     assert!(named > 0, "nothing was told");
+    Ok(())
+}
+
+#[test]
+fn a_node_saw_nobody_that_it_could_not_note() -> Outcome {
+    let peer = key(1).public();
+    let mut failures = 0_u32;
+    for step in 0.. {
+        let disk = Disk::default();
+        let open = |opened| -> Outcome<_> {
+            let identity = Identity::first(key(2));
+            let build = Build::opaque();
+            Ok(Node::open(identity, file(&disk)?, build, env(2, opened))?)
+        };
+        let mut node = open(1)?;
+        disk.with(|platter| platter.left = Some(step));
+        let noted = node.saw([peer]);
+        disk.with(|platter| platter.left = None);
+        assert_eq!(
+            node.last_seen().contains_key(&peer),
+            noted.is_ok(),
+            "step {step}"
+        );
+        drop(node);
+        if noted.is_ok() {
+            assert_eq!(open(2)?.last_seen().get(&peer), Some(&WallTime(1)));
+            break;
+        }
+        failures = failures.saturating_add(1);
+    }
+    assert!(failures > 0, "the disk never failed");
     Ok(())
 }
