@@ -2450,6 +2450,13 @@ fn a_grant_to_a_principal_nobody_knows_yet_leaves_no_part_unsure() -> Outcome {
         assert_eq!(whole(&w, who, &late)?, Some(false));
         assert_eq!(gaps(&w, who, &one("b"))?, []);
         assert!(!gaps(&w, who, &Part::Mine)?.is_empty());
+        // Neither may ask what the note contains.
+        let missing = w.mesh.node(who)?.missing(&w.project);
+        assert!(
+            missing
+                .iter()
+                .all(|(part, _)| *part == Part::Under(at("b")))
+        );
     }
     w.mesh
         .node_mut(a)?
@@ -2497,5 +2504,30 @@ fn a_reply_made_before_a_move_was_known_makes_nothing_sure() -> Outcome {
             assert_eq!(gaps(&w, asker, wanted)?, []);
         }
     }
+    Ok(())
+}
+
+/// A node of the owner that holds a grant as a header alone cannot tell whose
+/// it is. The holder gets it from the next one.
+#[test]
+fn a_header_may_be_a_grant_to_who_asks() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let holder = guest(&mut w, b, "holder", &["a"])?;
+    let other = w.mesh.write(a, w.project, "b", "title", b"one")?;
+    let grant = grant_to(&w, holder, Access::Read, one_scope("b"))?;
+    let grant = w.mesh.node_mut(a)?.state(w.project, grant)?;
+    want(&mut w, b, &[one("a")])?;
+    walk(&mut w, a, b)?;
+    for entry in [&other, &grant] {
+        assert_eq!(whole(&w, b, entry)?, Some(false));
+    }
+    want(&mut w, holder, &[one("a")])?;
+    walk(&mut w, b, holder)?;
+    assert_eq!(whole(&w, holder, &grant)?, Some(false));
+    assert_eq!(gaps(&w, holder, &one("a"))?, []);
+    assert!(!gaps(&w, holder, &Part::Mine)?.is_empty());
+    w.mesh.walk(b, a, w.project)?;
+    walk(&mut w, a, holder)?;
+    assert_eq!(whole(&w, holder, &grant)?, Some(true));
     Ok(())
 }
