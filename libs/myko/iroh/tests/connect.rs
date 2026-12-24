@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{Outcome, Station, at, endpoint, keys, same, scratch, station, until};
 use iroh::endpoint::VarInt;
@@ -244,6 +244,45 @@ fn reason(error: &iroh::endpoint::ConnectionError) -> String {
         }
         other => format!("{other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
+    let folder = scratch()?;
+    let options = Options {
+        dial_first_ms: 20,
+        dial_most_ms: 60_000,
+        ..Options::default()
+    };
+    let one = station(folder.path(), 0, 0, options).await?;
+    let rude = endpoint(9, 0).await?;
+    rude.set_alpns(vec![ALPN.to_vec()]);
+    let port = rude.bound_sockets().first().ok_or("no socket")?.port();
+    let next = async || {
+        let incoming = rude.accept().await.ok_or("closed")?;
+        Outcome::Ok((incoming.await?, Instant::now()))
+    };
+    one.handle
+        .dial(keys(9).public(), at(9, port), About::Everything)
+        .await?;
+    let started = Instant::now();
+    for _ in 0..8 {
+        let (connection, _) = tokio::time::timeout(MOST, next()).await??;
+        connection.close(VarInt::from_u32(1), b"");
+    }
+    // Seven waits of 20 ms and twice as long each time, each up to a half
+    // shorter: 2540 ms at the most and 1270 ms at the least.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1270), "{took:?}");
+    // One that lasted longer than the wait that was next begins anew.
+    let (connection, _) = tokio::time::timeout(MOST, next()).await??;
+    tokio::time::sleep(Duration::from_millis(6000)).await;
+    connection.close(VarInt::from_u32(1), b"");
+    let dropped = Instant::now();
+    let (_, came) = tokio::time::timeout(MOST, next()).await??;
+    let took = came.duration_since(dropped);
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+    one.stop().await
 }
 
 /// Waits until the program is told that a stranger was turned away for `cause`.

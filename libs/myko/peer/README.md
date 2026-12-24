@@ -5,7 +5,8 @@ What two Myko nodes say to each other, over any connection that carries frames i
 ## The seam
 
 ```text
-attach(link, binding, dialed, now)   a new connection, and the key that must be at its other end if this node dialed it
+attach(link, binding, origin, dialed, now)
+                                     a new connection, where its other end is, and the key that must be there if this node dialed it
 received(link, bytes, now)           one frame arrived
 sent(link)                           the driver is about to write the oldest frame it was given
 closed(link, now)                    the connection is gone
@@ -15,6 +16,8 @@ release(now) -> out, events          store what was written, then give out what 
 longest(link)                        how long the next frame may be
 ```
 
+A first frame can be checked anywhere with `Proved::read` and be given to `proved(link, proof, now)` instead of `received`. So the thread that owns the node checks no signature of a stranger.
+
 A driver must give four things. Frames of one connection arrive whole and in order. The bytes of the connection are encrypted between its two ends. `binding` is 32 bytes that both ends of this connection work out and nobody else can make equal on another connection. The peer's node key is known before it is dialed.
 
 The iroh driver takes the binding from the secret of the TLS session. A browser cannot read that secret. A WebSocket driver can hash a random value from each end with the origin that was dialed, and the server must check that origin. That is a design and is not built.
@@ -23,13 +26,34 @@ The iroh driver takes the binding from the secret of the TLS session. A browser 
 
 The node key is not the key of the connection. The endpoint proves its own key when the connection is made. The node then signs the binding, its end of the connection, its key and its run. The two keys can hold the same secret, and nothing relies on that.
 
-The end that dialed proves its key first. The other end checks it, and answers with its own proof only when it lets that key in. The dialer goes on only with the key it dialed. Whoever is refused is told `refused` and no reason. Nothing about a root is said before both proofs.
+The end that dialed proves its key first. The other end checks it, and answers with its own proof only when it lets that key in. The dialer goes on only with the key it dialed. Nothing about a root is said before both proofs.
+
+So whoever holds the endpoint that was dialed learns the node key of the dialer. That is allowed. A node dials only an endpoint that it was given for a named node, and the connection proves that endpoint before a byte is sent. One of the two must speak first, and the dialer is the one that chose whom to speak to.
+
+Whoever proved no key is told `refused` when it is cut off, whatever the cause. The cause is in `Event::Closed`, which the driver may count and log.
+
+## Strangers
+
+Keys of endpoints are free to make. So a connection that proved no node key is worth little, and none may keep a named node out.
+
+- An endpoint has one such connection. A newer one takes the place of the older.
+- All strangers share `strangers` places. When they are full, the oldest is cut off and the newcomer stays. A peer proves its key within a round trip, so it is in before the others push it out.
+- The endpoint of a named peer has a place of its own. The hub knows it when the peer proved its key from there, or when the program says so with `Hub::expect`. It holds two for a peer, the one it was told and the one that was proved last. It forgets the second at a restart, and `Peer::origin` is there for a program that keeps it.
+
+Two nodes may share an endpoint key. Each is known by its node key, and both stay connected. While both are still to prove their keys, one can push out the other, which dials again. A node in this place trusts the other as much as itself with the endpoint and with nothing about its node key.
+
+## Whom a removal shuts out
+
+A name says whom to ask, and does not outweigh the statements a node holds. When a removal, or the end of a grant, takes from a peer all that it might read of a root, its connection is closed with nothing more sent, and it is not asked about the root. A peer that lost all roots is refused when it connects, and `Hub::is_withdrawn` tells the driver not to dial it. This is worked out from the statements, so it holds after a restart.
+
+What this node does not know yet it cannot act on. A write that such a peer made before it was shut out, and that nobody else holds, stays with it.
 
 What a peer can learn:
 
 - **Before it proved a key:** that something speaks this protocol at the endpoint. With `Admit::Only`, a key that is not let in learns no more than that.
 - **With a proved key and no right:** the node's key, what it takes in one frame, and the kinds it knows. An ask about any root is answered as if the root did not exist, and no news is told.
-- **With a right to a part:** when something of the root changed. A peer that may read all of it is told a hash of the newest entries.
+- **With a right to a part:** when something in that part changed, when a statement about itself came, when open evidence of the root came, and when this node became sure of more of the part. It is told nothing of other changes, and no hash.
+- **With a right to all of a root:** when something of it changed, with a hash of the newest entries.
 - **When this node asks it:** an ask names the root and the newest entry of each chain. So only a peer that is named for the root, or that may read something of it, is asked.
 
 ## Keeping up
@@ -44,11 +68,11 @@ A node that copies all of a root and lacks nothing says so with a hash. News tha
 
 ## Stored first
 
-The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush fails, every frame that waited is dropped, every connection is closed with `this node stopped because its journal failed`, and every later call is refused until the node is opened again. The program's own writes go to the journal at once and are not held back.
+The hub gives the node a journal that holds writes back. `release` stores all of them in one flush and only then gives out the frames. When a flush fails, every frame that waited is dropped, every connection is closed, those of peers that proved their key with `this node stopped because its journal failed`, and every later call is refused until the node is opened again. The program's own writes go to the journal at once and are not held back.
 
 ## Room for other messages
 
-An ask, its answer and a message without an answer each name a kind. `Hub::on` adds a kind. Each side says which kinds it knows, so it is not asked for others. One that is asked all the same answers that it does not know the kind, and the connection lives. A frame of an unknown kind is passed over. `kind` keeps names for votes, sessions and live values. None of them is built.
+An ask, its answer and a message without an answer each name a kind. `Hub::on` adds a kind, with a `Limit` of how many one peer may send in a time. `Options::limits` sets another for any kind, walks and news among them. Over the limit an ask is answered with `later` and how long to wait, and a message is dropped. The count is kept for the peer, so a new connection does not begin anew. Each side says which kinds it knows, so it is not asked for others. One that is asked all the same answers that it does not know the kind, and the connection lives. A frame of an unknown kind is passed over. `kind` keeps names for votes, sessions and live values. None of them is built.
 
 ## Limits
 
@@ -58,7 +82,9 @@ All are fields of `Options`. Times are in milliseconds and 0 turns a time off.
 | --- | --- | --- |
 | `admit` | anyone with a key | Whom the node lets in |
 | `hello_bytes`, `hello_ms` | 1 KiB, 10 s | The first frame, and the wait for it |
-| `strangers` | 64 | Connections without a proof |
+| `strangers` | 1024 | Connections without a proof. The oldest makes room |
+| `limits` | none | How many asks and messages of a kind one peer may send |
+| `rights` | 1000 | Pairs of a peer and a root that are looked at again at each tick, since time ends rights. 0 is all |
 | `guests` | 64 | Peers that are not named and may read nothing |
 | `guest_bytes` | 64 KiB | A frame of a guest |
 | `frame_bytes` | 8 MiB | A frame of any other peer |
@@ -68,10 +94,10 @@ All are fields of `Options`. Times are in milliseconds and 0 turns a time off.
 | `answer_ms` | 30 s | The wait for an answer |
 | `refresh_ms` | 60 s | A walk without news |
 | `seen_ms` | 60 s | How often the time of a connected peer is noted |
-| `lull_after`, `lull_ms` | 8, 1 s | News from a peer whose last walks brought nothing |
+| `lull_after`, `lull_ms` | 8, 1 s | Walks after so many that brought nothing, whatever the peer answered |
 
 An entry longer than `frame_bytes` of the asker cannot be copied to it. The program is told with `Event::Stuck`.
 
 ## Tests
 
-`tests/rules.rs` takes one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. `MYKO_HISTORIES` sets how many.
+`tests/rules.rs` and `tests/strangers_and_rights.rs` take one rule at a time with a peer played by hand. `tests/hub_histories.rs` runs random histories of seven hubs with cuts, kills, failing disks, and news that is lost, doubled and moved. `MYKO_HISTORIES` sets how many.

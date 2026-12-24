@@ -99,7 +99,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             return self.end(id, Closing::Busy, Closing::Busy);
         }
         if is_named && let Some(origin) = origin {
-            self.known.prove(hello.key, origin);
+            self.places.prove(hello.key, origin);
         }
         if end == End::Listener {
             self.greet(id, end, Some(&hello.key));
@@ -107,6 +107,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         if let Some(link) = self.links.get_mut(&id) {
             link.stage = Stage::Open(Box::new(open));
         }
+        self.places.leave(id, origin);
         self.open.insert(hello.key, id);
         self.see(hello.key, id);
         self.events.push(Event::Opened {

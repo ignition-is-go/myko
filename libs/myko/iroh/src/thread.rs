@@ -104,15 +104,16 @@ impl<J: Journal, S: Signer> Owner<J, S> {
             let started = Instant::now();
             let mut load = Load::default();
             let mut read = Taken::new();
-            for (id, new) in batch.lanes {
-                self.merge(id, new, &mut read);
-            }
-            load.arrivals = started.elapsed();
             for work in batch.works {
                 let started = Instant::now();
                 work(&mut self.hub, &mut self.waiting);
                 load.work = load.work.max(started.elapsed());
             }
+            let arrived = Instant::now();
+            for (id, new) in batch.lanes {
+                self.merge(id, new, &mut read);
+            }
+            load.arrivals = arrived.elapsed();
             self.take_frames(&mut read, &mut load);
             self.take_ends();
             if batch.stopping {

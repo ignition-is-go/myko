@@ -22,7 +22,7 @@ use crate::{
 };
 use link::{Awaited, Link, Pending, Stage};
 use meter::Meters;
-use places::Known;
+use places::Places;
 
 /// The names of what two nodes ask and tell each other. A node says which it
 /// knows. An ask of any other is answered with [`Outcome::UnknownKind`], and
@@ -222,7 +222,7 @@ pub struct Hub<J: Journal, S: Signer> {
     run: [u8; 16],
     now: u64,
     named: BTreeMap<PublicKey, About>,
-    known: Known,
+    places: Places,
     links: BTreeMap<LinkId, Link>,
     /// The one open connection with each peer.
     open: BTreeMap<PublicKey, LinkId>,
@@ -286,7 +286,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
             run,
             now: 0,
             named: BTreeMap::new(),
-            known: Known::default(),
+            places: Places::default(),
             links: BTreeMap::new(),
             open: BTreeMap::new(),
             lost: BTreeMap::new(),
@@ -331,7 +331,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         self.named.insert(peer, about);
         if let Some(link) = self.open.get(&peer).copied() {
             if let Some(origin) = self.links.get(&link).and_then(|link| link.origin) {
-                self.known.prove(peer, origin);
+                self.places.prove(peer, origin);
             }
             self.state_terms(link);
         }
@@ -343,7 +343,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// its key once has one without this, until the next start.
     pub fn expect(&mut self, peer: PublicKey, origin: Origin) {
         if self.named.contains_key(&peer) {
-            self.known.give(peer, origin);
+            self.places.give(peer, origin);
         }
     }
 
@@ -365,7 +365,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
     /// Takes the name back and closes the connection.
     pub fn forget(&mut self, peer: &PublicKey) {
         self.named.remove(peer);
-        self.known.forget(peer);
+        self.places.forget(peer);
         self.lost.remove(peer);
         if let Some(link) = self.open.get(peer) {
             self.close(*link, Closing::Leaving);
@@ -455,7 +455,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                     key,
                     link,
                     named: self.named.contains_key(&key),
-                    origin: self.known.proved(&key),
+                    origin: self.places.proved(&key),
                     last_seen: seen.get(&key).copied(),
                     sent: counts.map_or((0, 0), |link| link.sent),
                     received: counts.map_or((0, 0), |link| link.received),
@@ -694,12 +694,12 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         })
     }
 
-    /// Whether the hub hears a connection before those of strangers.
+    /// Whether a connection is to be heard before those of strangers. It is
+    /// when its peer proved a key, or when it comes from where a named peer
+    /// is known to be.
     #[must_use]
     pub fn is_familiar(&self, id: LinkId) -> bool {
-        self.links
-            .get(&id)
-            .is_some_and(|link| !matches!(link.stage, Stage::Listening))
+        self.links.contains_key(&id) && !self.places.is_stranger(id)
     }
 
     /// The longest frame to read from a connection now. A driver asks again
@@ -795,6 +795,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
         let Some(link) = self.links.remove(&id) else {
             return;
         };
+        self.places.leave(id, link.origin);
         let mut dialed = None;
         let peer = match link.stage {
             Stage::Open(open) => {
@@ -980,7 +981,7 @@ impl<J: Journal, S: Signer> Hub<J, S> {
                 self.greet(id, end, Some(&peer));
             }
         } else {
-            self.seat(id);
+            self.seat(id, origin);
         }
     }
 }

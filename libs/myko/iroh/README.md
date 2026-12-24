@@ -13,6 +13,8 @@ handle.dial(peer_key, peer_address, About::Everything).await?;
 handle.with(move |node| node.write(root, draft)).await??;
 ```
 
+Give the endpoint `.transport_config(options.transport())`. Without it a connection may store 1.25 MB on each stream before this crate sees it.
+
 The program makes the endpoint. So it decides which relays, lookups and local addresses are used, and other protocols share the endpoint. This crate names none. The endpoints of the tests have no relay, no lookup and no port mapping, and are bound to this machine.
 
 ## How it runs
@@ -23,6 +25,18 @@ A peer that was given to `dial` is dialed whenever it is not connected. The wait
 
 A connection that falls silent without an end is given up after 30 seconds, which is the endpoint's idle time. The program can set another in the endpoint's transport configuration.
 
+## Strangers
+
+`dial` tells the hub which endpoint a peer has, so that peer has a place of its own when it is the one that dials. For a peer that only dials this node, use `expect`. The first frame of a connection is checked in the task that read it, and the node's thread takes known endpoints and open connections first. The program hears of strangers in one `Event::TurnedAway` for each cause and tick, and the same goes to `tracing`.
+
+What someone with many keys and addresses can still do:
+
+- Fill the endpoint's socket. All protocols of the endpoint read from it, and the kernel drops what it has no room for, those of a named peer among them. That is the wait which is left under attack, and only a limit in front of the endpoint helps.
+- Make the endpoint do handshakes, each with its memory until it is over.
+- Take the places of guests with node keys that nobody named. `Admit::Only` ends that.
+
+`Peering::load` tells what kept the node's thread longest.
+
 ## Options
 
 | Option | Default | |
@@ -32,10 +46,11 @@ A connection that falls silent without an end is given up after 30 seconds, whic
 | `dial_ms` | 10 s | One dial. 0 leaves it to the endpoint |
 | `frame_ms` | 30 s | The rest of a frame after its length. 0 is no limit |
 | `window_bytes` | 1 MiB | Bytes on their way from one peer |
+| `stranger_window_bytes` | 16 KiB | The same before its proof |
 | `tick_ms` | 250 ms | How often the hub looks at the clock |
 | `round_ms` | 5 ms | How long peers are heard before a flush |
 | `events` | 1024 | Events kept for a slow reader |
 
 ## Tests
 
-`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost.
+`tests/connect.rs` runs nodes in one process, with peers that send garbage, too much, too little or nothing, and one that passes a proof on. `tests/strangers.rs` sends crowds, and `examples/storm.rs` measures larger ones. `tests/soak.rs` runs processes that write while they are killed, stopped and cut from each other. `MYKO_SOAK_SECONDS` and `MYKO_SOAK_NODES` make it long. `examples/measure.rs` prints how soon a write shows and what peers cost.
