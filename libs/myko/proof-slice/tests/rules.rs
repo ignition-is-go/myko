@@ -528,3 +528,40 @@ fn a_receipt_on_a_forked_chain_repeats_the_head_named_before() -> Outcome {
     assert!(receipt.heads().contains(&head_of(&left)?));
     Ok(())
 }
+
+/// A voter's entry of a kind this build does not read may be a removal, for
+/// all the node can tell. So what rests on a statement names it, as it would
+/// a header.
+#[test]
+fn content_of_an_unknown_kind_is_content_the_node_lacks() -> Outcome {
+    let (mut w, [granter, voter, reader]) = World::trio()?;
+    let guest = w.mesh.start("guest")?;
+    w.join(guest)?;
+    let grant = w.mesh.grant(granter, w.project, guest, "note")?;
+    let draft = relaxed("note", "title", b"one")?;
+    let write = w.mesh.write_under(guest, &grant, w.project, &draft)?;
+    let theirs = w.mesh.write(voter, w.project, "note", "title", b"two")?;
+    let rename = |content: &mut Vec<u8>| {
+        if let Some(at) = content
+            .windows(13)
+            .position(|window| window == b"myko/change/3")
+        {
+            content.splice(at..at.saturating_add(13), b"myko/future/1".iter().copied());
+        }
+    };
+    let unread = tamper(&theirs, &w.mesh.key(voter)?, |_| {}, rename)?;
+    let id = Unverified::decode(&unread)?.header().id();
+    for entry in [&grant, &write] {
+        w.mesh.deliver(reader, entry)?;
+    }
+    w.mesh.deliver_bytes(reader, &unread)?;
+    let standing = w
+        .mesh
+        .node(reader)?
+        .standing_of(&write.header().id())
+        .ok_or("the write is kept")?;
+    assert_eq!(standing.verdict, Verdict::Accepted);
+    assert!(standing.provisional);
+    assert_eq!(standing.lacks, Some(id));
+    Ok(())
+}

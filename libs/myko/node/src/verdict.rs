@@ -54,6 +54,9 @@ pub enum Awaiting {
     /// write for this principal. An entry names its grant, so this is never
     /// said of one.
     Grant(PrincipalId),
+    /// The content of an entry the node holds as a header alone. It may be
+    /// the acceptance a lent write needs, and the node cannot tell.
+    Content(EntryId),
     /// Something accepted that names the entry's signer, whose first key
     /// gives this node id: the owner's list, or a statement under the root.
     Naming(NodeId),

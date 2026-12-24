@@ -632,7 +632,7 @@ fn the_browser_the_edge_the_owner_and_the_person_end_a_session_and_nobody_else()
 /// A receipt settled the write. Then a node hears that somebody who may end
 /// the session said something, and not what.
 #[test]
-fn a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional() -> Outcome {
+fn a_header_from_anybody_who_may_end_a_session_keeps_its_writes_unsettled() -> Outcome {
     let mut desk = Desk::new()?;
     let session = desk.session("tab")?;
     let elsewhere = desk.session("other-tab")?;
@@ -655,7 +655,7 @@ fn a_header_from_anybody_who_may_end_a_session_keeps_its_writes_provisional() ->
         let id = write.header().id();
         let standing = desk.w.mesh.node(at)?.standing_of(&id).ok_or("the write")?;
         assert_eq!(standing.verdict, Verdict::Accepted);
-        Ok(!standing.provisional)
+        Ok(standing.is_settled())
     };
     for (which, entry) in said.iter().enumerate() {
         let node = desk.w.mesh.clone_machine(b)?;

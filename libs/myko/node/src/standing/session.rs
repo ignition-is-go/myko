@@ -13,7 +13,7 @@ use myko_entry::{
 use myko_sign_in::token::{BadToken, Claims, check};
 
 use super::{
-    Force, Kept, NodeId, Owner, Reads, View, designated_as, hides_the_word_of, named, owner,
+    Force, Kept, NodeId, Owner, Reads, View, designated_as, hidden_word_of, named, owner,
     principal, under, votes,
 };
 use crate::verdict::{Awaiting, Refusal, Verdict};
@@ -220,23 +220,21 @@ pub fn holds<V: View>(
     };
     rests_on(*id, session)
         .iter()
-        .fold(Force::Final, |force, on| {
+        .fold(Force::FINAL, |force, on| {
             force.and(under(view, kept, on, now, reads))
         })
 }
 
-/// Whether anybody who may end the session `id` signed an entry, under the
-/// owner, that this node holds as a header alone. The session's own key is
-/// one of its person's.
-pub fn hides_an_end<V: View>(view: &V, id: &EntryId) -> bool {
-    let Some((began, Statement::Session(session))) = view
-        .kept(id)
-        .and_then(|kept| Some((kept, kept.statement()?)))
-    else {
-        return false;
+/// An entry under the owner that this node holds as a header alone, signed by
+/// somebody who may end the session `id`. The session's own key is one of its
+/// person's.
+pub fn hidden_end<V: View>(view: &V, id: &EntryId) -> Option<EntryId> {
+    let began = view.kept(id)?;
+    let Statement::Session(session) = began.statement()? else {
+        return None;
     };
-    let theirs = |id: &PrincipalId| hides_the_word_of(view, &began.root, id);
-    view.hides(&began.root, &began.key)
-        || owner(view, &began.root).is_ok_and(|owner| theirs(&owner.id))
-        || person_of(view, session).is_some_and(|person| theirs(&person))
+    let theirs = |id: &PrincipalId| hidden_word_of(view, &began.root, id);
+    view.hidden_in(&began.root, &began.key)
+        .or_else(|| theirs(&owner(view, &began.root).ok()?.id))
+        .or_else(|| theirs(&person_of(view, session)?))
 }
