@@ -719,7 +719,12 @@ fn a_renewal_brings_back_no_write_made_under_the_old_grant() -> Outcome {
     assert_eq!(stands(&b.w, one, &before)?, Some((cut.clone(), false)));
     assert_eq!(stands(&b.w, one, &after)?, FINAL);
     assert_eq!(
-        b.w.mesh.node(one)?.held(&root)?,
+        b.w.mesh
+            .node(one)?
+            .held(&root)?
+            .into_iter()
+            .map(|(id, standing)| (id, standing.verdict))
+            .collect::<Vec<_>>(),
         [(before.header().id(), cut)]
     );
     Ok(())

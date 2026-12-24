@@ -5157,6 +5157,7 @@ version = "8.1.0"
 dependencies = [
  "myko-entry",
  "myko-journal",
+ "myko-node",
  "redb",
  "tempfile",
  "thiserror 2.0.20",

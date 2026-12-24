@@ -448,7 +448,7 @@ fn levels(w: &World, who: Who) -> Outcome<Levels> {
             [&*notes(), LAMPS].map(|package| match node.level(root, package) {
                 LevelReading::At(level) | LevelReading::Held { root: level, .. } => Some(level),
                 LevelReading::NotLinked { root } => Some(root),
-                LevelReading::Unrecorded => None,
+                LevelReading::Unrecorded | LevelReading::Stopped => None,
             })
         })
         .collect())

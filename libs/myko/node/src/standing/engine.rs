@@ -35,8 +35,8 @@ use myko_entry::{
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Dating, Force, Judged, Kept, Owner, Reads, Refusal, Standing,
-    Verdict, View, admit, answer, borrowed, judge, judge_force, link, owner, under,
+    Admission, Awaiting, Body, Dating, Judged, Kept, Owner, Reads, Refusal, Standing, Verdict,
+    View, admit, answer, borrowed, judge, judge_force, link, owner, under,
 };
 
 /// A question linking and permission ask whose answer can change. An entry
@@ -84,9 +84,9 @@ struct Facts {
     tops: BTreeMap<ChainId, ChainHead>,
     /// The chains under each root whose key is named there.
     named_chains: BTreeMap<Root, BTreeSet<ChainId>>,
-    /// How many entries in the chain of a key under a root this node cannot
+    /// The entries in the chain of a key under a root that this node cannot
     /// read.
-    hidden: BTreeMap<(Root, PublicKey), usize>,
+    hidden: BTreeMap<(Root, PublicKey), BTreeSet<(Sequence, EntryId)>>,
     permitted: BTreeSet<EntryId>,
     /// The founding of each root.
     roots: BTreeMap<Root, EntryId>,
@@ -190,8 +190,10 @@ impl Facts {
                 .insert(kept.chain);
         }
         if kept.is_hidden() {
-            let hidden = self.hidden.entry((kept.root, kept.key)).or_default();
-            *hidden = hidden.saturating_add(1);
+            self.hidden
+                .entry((kept.root, kept.key))
+                .or_default()
+                .insert((kept.number, id));
         }
     }
 
@@ -200,11 +202,8 @@ impl Facts {
         let Some(kept) = self.kept.get(id) else {
             return;
         };
-        if self.in_chain.contains(id)
-            && kept.is_hidden()
-            && let Some(hidden) = self.hidden.get_mut(&(kept.root, kept.key))
-        {
-            *hidden = hidden.saturating_sub(1);
+        if let Some(hidden) = self.hidden.get_mut(&(kept.root, kept.key)) {
+            hidden.remove(&(kept.number, *id));
         }
     }
 
@@ -442,10 +441,20 @@ impl View for Facts {
             .collect()
     }
 
-    fn hides(&self, root: &Root, key: &PublicKey) -> bool {
-        self.hidden
-            .get(&(*root, *key))
-            .is_some_and(|hidden| *hidden > 0)
+    fn receipts_by(&self, signer: &ChainId, chain: &ChainId, number: Sequence) -> Vec<EntryId> {
+        self.signed
+            .get(&(*signer, *chain))
+            .into_iter()
+            // The latest first, since it is the likeliest to have seen more.
+            .flat_map(|receipts| receipts.range(..=number).rev())
+            .flat_map(|(_, ids)| ids)
+            .copied()
+            .collect()
+    }
+
+    fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
+        let hidden = self.hidden.get(&(*root, *key))?;
+        hidden.first().map(|(_, id)| *id)
     }
 }
 
@@ -460,6 +469,9 @@ struct Dependents {
     dated: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// Those of them that one more receipt can change.
     undecided: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
+    /// The entries whose judgment asked what a signer had seen of a chain,
+    /// by the signer's chain and that one, with the number it asked up to.
+    seen: BTreeMap<(ChainId, ChainId), BTreeSet<(Sequence, EntryId)>>,
     /// The entries whose judgment read the clock, by the moment at which
     /// their answer can change.
     wakes: BTreeMap<u64, BTreeSet<EntryId>>,
@@ -617,7 +629,7 @@ impl Engine {
                         body: Body::Withheld,
                     };
                     let force = under(&self.facts, &next, id, self.now, &mut Reads::default());
-                    let allows = !matches!(force, Force::Lapsed(_));
+                    let allows = force.lapse.is_none();
                     let end = grant.not_after.map_or(u64::MAX, |end| end.0);
                     Some((allows, end, Reverse(*id)))
                 }
@@ -854,6 +866,8 @@ impl Engine {
     /// Marks what may change when an entry counts for the first time, or
     /// reaches further than it did. A receipt then only adds to what receipts
     /// say of an entry's time, so an entry whose time is settled stays out.
+    /// It takes something back only when it shows that its signer had seen a
+    /// removal before a receipt that is held already.
     fn mark_reached(&self, id: &EntryId, dirty: &mut BTreeSet<EntryId>) {
         let Some(receipt) = self.facts.kept.get(id).and_then(Kept::receipt) else {
             for dependent in self.resting_on(id) {
@@ -861,7 +875,23 @@ impl Engine {
             }
             return;
         };
+        let signed = self
+            .facts
+            .kept
+            .get(id)
+            .map(|kept| (kept.chain, kept.number));
         for head in receipt.heads() {
+            if let Some((signer, number)) = signed
+                && let Some(asked) = self.dependents.seen.get(&(signer, head.chain))
+            {
+                dirty.extend(
+                    asked
+                        .iter()
+                        .rev()
+                        .take_while(|(up_to, _)| *up_to >= number)
+                        .map(|(_, id)| *id),
+                );
+            }
             for past in self.past_fork(&head.chain) {
                 self.mark(past, dirty);
             }
@@ -998,6 +1028,13 @@ impl Engine {
                 .entry(chain)
                 .or_default()
                 .insert(place);
+        }
+        for (signer, of, number) in &judged.reads.seen {
+            self.dependents
+                .seen
+                .entry((*signer, *of))
+                .or_default()
+                .insert((*number, id));
         }
         if matches!(judged.reads.dating, Dating::Open | Dating::Late(_)) {
             self.dependents
@@ -1180,7 +1217,7 @@ impl Engine {
         if matches!(self.statement(id), Some(Statement::Lending(_))) {
             force = force.and(borrowed(&self.facts, &next, id, &mut reads));
         }
-        !matches!(force, Force::Lapsed(_))
+        force.lapse.is_none()
     }
 
     pub(crate) fn statement(&self, id: &EntryId) -> Option<&Statement> {

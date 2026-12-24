@@ -627,14 +627,16 @@ impl Mesh {
     }
 
     /// The shelf `at` keeps `entry` on. `None` when it does not hold it, or
-    /// refuses it and holds its place in its chain alone.
+    /// refuses it and holds its place in its chain alone. A refused entry
+    /// that lies on the accepted shelf is a fault, and is answered as it is.
     pub fn shelf(&self, at: Who, entry: &Entry) -> Outcome<Option<Shelf>> {
         let (node, id) = (self.node(at)?, entry.header().id());
         let refused = |standing: Standing| matches!(&standing.verdict, Verdict::Refused(reason) if *reason != Refusal::NoAcceptance);
-        if node.standing_of(&id).is_some_and(refused) {
+        let lies_on = node.journal().entry(&id)?.map(|record| record.shelf);
+        if lies_on != Some(Shelf::Accepted) && node.standing_of(&id).is_some_and(refused) {
             return Ok(None);
         }
-        Ok(node.journal().entry(&id)?.map(|record| record.shelf))
+        Ok(lies_on)
     }
 
     /// What `at` shows for one field of a note.
