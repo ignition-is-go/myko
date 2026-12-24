@@ -19,8 +19,8 @@ use myko::{
     identity::UserId,
     item::{item_origin, item_origin_conflicts, registered_entity_types},
     server::{
-        DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider, LogLoad, NotLoaded,
-        PersistError, PersistHealth, Persister,
+        CheckedPersistError, DurableStore, EventRecord, GroupedWrite, HistoryReplayProvider,
+        LogLoad, NotLoaded, PersistError, PersistHealth, Persister, RevisionGuard,
     },
     wire::{MEvent, MEventType},
 };
@@ -1177,6 +1177,31 @@ impl NodePersister {
         }
     }
 
+    /// Queues `whole` as one commit.
+    fn accept_whole(&self, whole: Whole) -> Result<(), PersistError> {
+        let Some(first) = whole.writes.first() else {
+            return Ok(());
+        };
+        for write in &whole.writes {
+            self.can_be_stored(&write.record)?;
+        }
+        // The group is let in whole once there is room, or one that is larger
+        // than the limit would wait for ever.
+        let mut state = self.room(&first.record.event)?;
+        let entity_type = Arc::clone(&first.record.event.item_type);
+        let count = whole.writes.len();
+        self.hand_over(&state, Request::Work(Work::Whole(Box::new(whole))))
+            .map_err(|message| PersistError {
+                entity_type,
+                message,
+            })?;
+        for _ in 0..count {
+            self.health.record_enqueue();
+            self.gate.accepted(&mut state);
+        }
+        Ok(())
+    }
+
     /// Refuses a write that no entry can say.
     fn can_be_stored(&self, record: &EventRecord) -> Result<(), PersistError> {
         let event = &record.event;
@@ -1303,35 +1328,42 @@ impl Persister for NodePersister {
         writes: Vec<GroupedWrite>,
         finished: Option<(&str, &UserId)>,
     ) -> Result<(), String> {
-        let Some(first) = writes.first() else {
+        if writes.is_empty() {
             return self.flush();
-        };
-        for write in &writes {
-            self.can_be_stored(&write.record)
-                .map_err(|error| error.to_string())?;
         }
-        // The group is let in whole once there is room, or one that is larger
-        // than the limit would wait for ever.
-        let mut state = self
-            .room(&first.record.event)
-            .map_err(|error| error.to_string())?;
-        let count = writes.len();
         let (reply, answer) = flume::bounded(1);
-        let work = Work::Whole(Box::new(Whole {
+        self.accept_whole(Whole {
             writes: writes
                 .into_iter()
                 .map(|GroupedWrite { record, preview }| Write { record, preview })
                 .collect(),
             finish: finished.map(|(tx, user)| finish_of(tx, user)),
             reply: Some(reply),
-        }));
-        self.hand_over(&state, Request::Work(work))?;
-        for _ in 0..count {
-            self.health.record_enqueue();
-            self.gate.accepted(&mut state);
-        }
-        drop(state);
+        })
+        .map_err(|error| error.to_string())?;
         self.answer(&answer)
+    }
+
+    /// Queues the batch as one commit, and returns before it is on the disk,
+    /// as every other write does. Only this server writes the journal, so the
+    /// guard holds. A crash leaves the whole batch or none of it.
+    // NOTE(ts): a batch that waited and then failed would still be stored once
+    // the disk is back, while the caller had applied nothing of it.
+    fn persist_checked(
+        &self,
+        records: Vec<EventRecord>,
+        _guard: &RevisionGuard,
+    ) -> Result<(), CheckedPersistError> {
+        let writes = records.into_iter().map(|record| Write {
+            record,
+            preview: None,
+        });
+        self.accept_whole(Whole {
+            writes: writes.collect(),
+            finish: None,
+            reply: None,
+        })
+        .map_err(CheckedPersistError::Failed)
     }
 
     fn flush(&self) -> Result<(), String> {

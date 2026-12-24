@@ -338,10 +338,10 @@ struct Tables<'t> {
     boundaries: Table<'t, &'static str, u64>,
     levels: Table<'t, (&'static str, u32), u64>,
     /// The id of each entry, to check what a change names.
-    ids: Table<'t, u64, &'static str>,
+    ids: Table<'t, u64, [u8; 32]>,
 }
 
-const IDS: TableDefinition<u64, &str> = TableDefinition::new("ids");
+const IDS: TableDefinition<u64, [u8; 32]> = TableDefinition::new("ids");
 
 impl<'t> Tables<'t> {
     fn open(txn: &'t WriteTransaction) -> Result<Self, Fault> {
@@ -372,7 +372,7 @@ impl<'t> Tables<'t> {
             }
             Opened::Content(Content::Change(change)) => {
                 self.ids
-                    .insert(number, record.header().id().to_string().as_str())
+                    .insert(number, record.header().id().as_bytes())
                     .map_err(fault)?;
                 self.change(root, number, &change)
             }
@@ -417,15 +417,15 @@ impl<'t> Tables<'t> {
             .and_then(|origin| origin.operation.as_ref())
             .is_some_and(|operation| operation.undoes.is_some());
 
-        let passes_over = !migrated && self.passes_over(ty, id, change)?;
         let (count, tangled) = self
             .rows
             .get((ty, id))
             .map_err(fault)?
             .map_or((0, false), |row| row.value());
         let count = count.saturating_add(u64::from(!migrated));
+        let tangled = tangled || (!migrated && self.passes_over(ty, id, change)?);
         self.rows
-            .insert((ty, id), (count, tangled || passes_over))
+            .insert((ty, id), (count, tangled))
             .map_err(fault)?;
         let flags = [
             (migrated, MIGRATED),
@@ -558,7 +558,7 @@ impl<'t> Tables<'t> {
             Ok(id.is_some_and(|id| {
                 seen.entries()
                     .iter()
-                    .any(|entry| entry.to_string() == id.value())
+                    .any(|entry| *entry.as_bytes() == id.value())
             }))
         };
         match &change.edit {
