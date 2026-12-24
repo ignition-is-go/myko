@@ -115,6 +115,7 @@ fn open_counted(w: &World, who: Who, now: u64) -> Outcome<(CountingNode, Rc<Cell
             clock: Box::new(Still(now)),
             entropy: Box::new(Still(now)),
         },
+        None,
     )?;
     Ok((node, reads))
 }

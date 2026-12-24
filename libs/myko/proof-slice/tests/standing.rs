@@ -544,6 +544,7 @@ fn an_arrival_and_what_it_moves_are_stored_together_or_not_at_all() -> Outcome {
                 clock: Box::new(Still(0)),
                 entropy: Box::new(Still(0)),
             },
+            None,
         )?;
         // The grant arrives. It moves the write out of quarantine.
         let taken = node.receive(&bytes);

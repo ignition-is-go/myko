@@ -157,6 +157,7 @@ impl<'a> Bench<'a> {
                 clock: Box::new(Shared(Rc::clone(&self.now))),
                 entropy: Box::new(Fresh(Rc::clone(&self.drawn))),
             },
+            None,
         )?)
     }
 

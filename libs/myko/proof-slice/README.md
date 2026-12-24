@@ -232,6 +232,7 @@ A `Record` is a `Durable` and a `Shelf`. The shelves are accepted, quarantined a
 | `NotInForce(Lapse)` | The statement it rests on was removed before it, had not started, had ended, or is itself past an uncovered fork. | held |
 | `Forked(Fork)` | It shares its number with another entry. | held |
 | `Duplicate` | Already held. | no change |
+| `NoRoom` | It would wait in quarantine, and the owner's limit leaves no room. The sender sends it again later. | not kept |
 | `Refused(Refusal)` | It breaks a rule. | held, as its header would be. Not kept when it does not decode, when its link is broken or when its chain is not known. A lent write that nobody accepted waits in quarantine. |
 
 A `Fork` names a key, a chain and a number. It has no field for a cause.
@@ -243,6 +244,25 @@ A node's own write passes the same checks as a received entry. Nothing is writte
 A writer is a designated node of the root's owner on the list the founding names, or a node that a statement lets act, or a designated node of a principal that holds a grant. Everything wider answers with the `Missing` unit it waits for.
 
 `Node::standing_of(entry)` gives the verdict of an entry the node holds, whether it is provisional, and an entry whose content it lacks for a full answer. `Node::held(root)` gives the same for each held entry of a root, and lists nothing that waits in quarantine. An entry is provisional when it is accepted by this node's clock alone, or while an entry a removal names is not held. `Node::expire()` reads the clock and judges again what the clock decides. The node calls it at each delivery and each own write. `Node::audit()` compares the node with the standing function applied to its journal, and a correct node returns nothing.
+
+### The limit on quarantine
+
+`Node::open` takes an `Option<QuarantineLimit>`. The owner of the node sets it, and no crate here has a number of its own. With `None` the node keeps every entry that waits, and a stranger can fill its memory and its disk.
+
+| Field | Bounds |
+| --- | --- |
+| `each` | What one signing key has waiting, under all roots together. A named signer has this share as well, for entries that arrive before the one they follow. |
+| `strangers` | What all signers have waiting together that nothing accepted named under the root when their entries came. |
+
+Each is a `Room` of entries and of bytes. Bytes are counted as an entry is sent. 20,000 entries of 17 MB as sent took 95 MB of memory, or 4.8 KB for each, the test journal in memory included. Sending 40,000 more under 200 other keys took under 1 MB more (measured, `by_hand_memory_of_a_full_quarantine`). So an owner sets both.
+
+**The newest is not kept.** An entry that would not be in its chain, and that there is no room for, answers `NoRoom` and leaves no trace in memory or in the journal. The node is then as if it had never been sent. So no other answer changes, and the entry is judged as new when it comes again. What is kept is never given up for something newer, so nobody can push an entry out.
+
+**An entry in its chain needs no room.** Once something accepted names a signer, the limit does not touch its linked entries. So nodes that kept different things agree once each is sent the same entries again, for as long as that brings anything.
+
+**An entry that others turn on needs no room.** That is one that links into a chain in use and could fork it, one that a receipt or a removal names as a head, and one that an entry in its chain waits for, directly or through others that wait. Without them two nodes could be sent the same entries and never agree. Only signers that count can make one needed, apart from a lender in the chain of its own offer.
+
+`Node::quarantine` shows what each key has waiting and how much of it was not kept since the node opened. It lists no more keys with nothing waiting than `strangers` allows entries, and counts the rest together.
 
 ### State by field
 
@@ -394,7 +414,9 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A read of a field scans every write the field ever had.** A later performance unit bounds it.
 - **`chains`, `forks` and `set_aside` return whole lists with no limit.** The unit that needs paging adds it.
 - **A statement stands on one voter's signature.** The roadmap lists grants and removals as strict records. The majority proof belongs to strict commit (unit 5), and a statement then carries a `Decision` like any strict change.
-- **Quarantine has no limit.** An entry that waits is kept, with no bound on how many a key may leave, how large they are, or how long they stay. The limits are a unit of their own, which is not built. That unit may drop a whole entry only when its signer is not named or it is not linked. In a named chain it may drop content and must keep the header, since the shape of the chain is judged from headers. It can count by the key that signed. `Standing::in_chain` tells the two apart.
+- **The limit on quarantine covers entries that are not in their chain, and nothing else.** Three things have no bound yet (read from code). A node accepts the founding of any principal, whatever that principal's nodes then write under its own root, and any lender's offer under a borrower's root. Which roots a node takes entries of is for Walks (unit 3). An entry of a named signer that waits for its evidence, or that is held, is kept whatever the limit, since dropping its content would leave a header that other answers name as missing. The roadmap asks for a bound per key on held entries, and that is not built.
+- **Strangers can fill what they share.** Keys cost nothing, so a share for each key does not stop one that makes many. Nothing they send pushes out what is kept. A signer that is about to be named can find no room, and its sender sends the entries again once it is named. Entries of strangers that are never named stay until the owner raises the limit. Clearing them needs a way to remove a record, which the `Journal` trait does not have.
+- **An offer behind a write waits with it.** A lender's own write under the borrower's root is worth nothing before an offer is accepted. An offer that comes after one in the lender's chain is kept only when the write is. While strangers fill the node, such an offer waits, and so does what rests on it. A node writes no such chain, since it refuses its own write there.
 - **A lender can cut finished work by naming an early entry.** A lender's removal that names a last entry decides by that entry, and nothing compares it with the receipts.
 - **A fork at a removal brings back what the removal cut.** A removal past an uncovered fork of its own chain is in force for nothing, like any evidence there. So a voter that forks its chain at its own removal undoes it until a branch is covered. Strict commit (unit 5) and key replacement (unit 4) settle it.
 - **A lending is accepted under the borrower's root because it is well formed.** Its signer is a voter of the lender it names, and nothing asks whether the borrower knows that lender. It lets nobody act until the borrower accepts it, but it sits in the borrower's root without waiting, as a node key statement did before this round.
@@ -809,6 +831,15 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 371 | myko-node | That holds for a level decision | `a_level_decision_that_is_not_stored_raises_nothing` (`tests/journal_failure.rs`) | yes |
 | 372 | myko-node | That holds for what the clock moves | `a_clock_whose_moves_are_not_stored_ends_nothing` (`tests/journal_failure.rs`) | yes |
 | 373 | myko-node | A node signs nothing after an own entry that may not be stored | `an_own_write_that_is_not_stored_is_no_head_to_sign_after` (`tests/journal_failure.rs`) | yes |
+| 374 | myko-node | With no limit a node keeps every entry that waits | `a_node_with_no_limit_keeps_every_entry` (`tests/quarantine.rs`) | yes |
+| 375 | myko-node | One key has its share, strangers have theirs together, and what is kept stays | `a_key_has_its_share_and_strangers_share_the_rest` (`tests/quarantine.rs`) | yes |
+| 376 | myko-node | Bytes are bounded as entries are, and content with no room leaves its header | `bytes_run_out_as_entries_do` (`tests/quarantine.rs`) | yes |
+| 377 | myko-node | A signer that is named needs no room, and leaves what it had | `a_signer_that_is_named_needs_no_room` (`tests/quarantine.rs`) | yes |
+| 378 | myko-node | Strangers take nothing from a named signer's share | `strangers_take_nothing_from_a_named_signer` (`tests/quarantine.rs`) | yes |
+| 379 | myko-node | An entry that a receipt names as a head needs no room | `an_entry_that_a_receipt_names_needs_no_room` (`tests/quarantine.rs`) | yes |
+| 380 | myko-node | An entry that may fork a chain in use, or that one in its chain waits for, needs no room | `an_entry_that_may_fork_a_chain_in_use_needs_no_room` (`tests/quarantine.rs`) | yes |
+| 381 | myko-node | The list of signers is bounded, and the rest are counted together | `the_list_of_signers_is_bounded_as_the_quarantine_is` (`tests/quarantine.rs`) | yes |
+| 382 | myko-node | A lower limit drops nothing and takes nothing more | `a_lower_limit_drops_nothing_and_takes_nothing_more` (`tests/quarantine.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

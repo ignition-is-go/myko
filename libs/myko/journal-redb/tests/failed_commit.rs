@@ -265,6 +265,7 @@ fn a_node_signs_no_second_entry_for_the_number_of_a_failed_write() {
                 journal,
                 build,
                 env,
+                None,
             )
             .unwrap_or_else(|error| panic!("{error}"))
         };

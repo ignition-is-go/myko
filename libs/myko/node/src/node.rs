@@ -15,6 +15,7 @@ use myko_journal::{Journal, JournalError, Record, Shelf};
 use crate::{
     env::Env,
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
+    quarantine::{Quarantine, QuarantineLimit},
     standing::{
         Kept, Standing,
         engine::{Engine, Moves},
@@ -106,6 +107,9 @@ pub struct Node<J, S> {
     /// The entries this node keeps and last answered as refused. The sender
     /// of one is told how it stands when it hands it over again.
     refused: BTreeSet<EntryId>,
+    /// What waits for something to name its signer, against the owner's
+    /// limit.
+    quarantine: Quarantine,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
 }
@@ -122,6 +126,11 @@ pub struct Disagreement {
     pub node: Option<Standing>,
     /// The shelf the entry lies on in the journal.
     pub shelf: Option<Shelf>,
+}
+
+/// The bytes of an entry as it is sent.
+fn sent(delivery: &Delivery) -> u64 {
+    u64::try_from(delivery.encode().len()).unwrap_or(u64::MAX)
 }
 
 /// Every record of `journal`.
@@ -164,6 +173,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// stopped at any point, or whose clock moved while it was stopped,
     /// opens as if it had never stopped.
     ///
+    /// `limit` bounds what this node keeps of entries that nothing accepted
+    /// has a use for yet. It is for the owner of the node to set, and this
+    /// crate has no number of its own. With `None` the node keeps every such
+    /// entry, and a stranger can fill its memory and its disk. A journal that
+    /// holds more than the limit is opened whole, and takes no more until
+    /// enough of it has left quarantine.
+    ///
     /// # Errors
     ///
     /// Returns an error if the journal cannot be read or written.
@@ -172,6 +188,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         mut journal: J,
         build: Build,
         env: Env,
+        limit: Option<QuarantineLimit>,
     ) -> Result<Self, JournalError> {
         let starts = journal.start()?;
         let records = load(&journal)?;
@@ -187,6 +204,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         let mut state = State::default();
         let mut levels = Levels::default();
+        let mut quarantine = Quarantine::new(limit);
+        engine.placed();
         let mut corrected = Vec::new();
         for mut record in records {
             let id = record.header().id();
@@ -198,7 +217,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 record.shelf = shelf;
                 corrected.push(record.clone());
             }
-            if let Some((_, root)) = engine.opening(&record.header().chain()) {
+            if let Some((key, root)) = engine.opening(&record.header().chain()) {
+                if !standing.in_chain {
+                    let bytes = sent(record.delivery());
+                    quarantine.enter(id, key, !engine.is_named(&root, &key), bytes);
+                }
                 state.index(root, &record, &standing);
                 levels.index(root, &record, &standing);
             }
@@ -216,6 +239,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             build,
             levels,
             refused: BTreeSet::new(),
+            quarantine,
             failure: None,
         })
     }
@@ -250,6 +274,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.state = State::default();
             self.levels = Levels::default();
             self.refused = BTreeSet::new();
+            self.quarantine = Quarantine::new(self.quarantine.limit());
         }
         result
     }
@@ -1099,10 +1124,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): an entry with no place in its chain is not kept. One
         // whose content is refused is, since the entries after it link to
         // it, and a node that holds its header alone keeps them.
-        if held.is_none()
-            && self.engine.would(&kept).verdict == Verdict::Refused(Refusal::BrokenLink)
-        {
+        let would = self.engine.would(&kept);
+        if held.is_none() && would.verdict == Verdict::Refused(Refusal::BrokenLink) {
             return Ok(Verdict::Refused(Refusal::BrokenLink));
+        }
+        if !would.in_chain && !self.has_room(&kept, sent(durable.delivery())) {
+            return Ok(Verdict::NoRoom);
         }
         self.take(durable, kept)?;
         let verdict = self
@@ -1112,6 +1139,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused.insert(id);
         }
         Ok(verdict)
+    }
+
+    /// Whether this node keeps an entry that is not in its chain. One that it
+    /// has no room for is noted.
+    fn has_room(&mut self, kept: &Kept, bytes: u64) -> bool {
+        let stranger = !self.engine.is_named(&kept.root, &kept.key);
+        let room = self
+            .quarantine
+            .has_room(&kept.id, &kept.key, stranger, bytes)
+            || self.engine.matters(kept);
+        if !room {
+            self.quarantine.refuse(kept.key, bytes);
+        }
+        room
+    }
+
+    /// What waits in this node's quarantine, whose it is, and what the node
+    /// had no room for.
+    #[must_use]
+    pub const fn quarantine(&self) -> &Quarantine {
+        &self.quarantine
     }
 
     /// The answer to an entry this node already holds. A sender that was
@@ -1343,6 +1391,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(());
         }
         self.journal.commit(batch.clone())?;
+        for id in self.engine.placed() {
+            self.quarantine.leave(&id);
+        }
+        if let Some(record) = batch
+            .first()
+            .filter(|record| Some(record.header().id()) == new)
+            && let Some((key, root)) = self.engine.opening(&record.header().chain())
+            && let Some(standing) = self.engine.standing(&record.header().id())
+            && !standing.in_chain
+        {
+            let stranger = !self.engine.is_named(&root, &key);
+            let bytes = sent(record.delivery());
+            self.quarantine
+                .enter(record.header().id(), key, stranger, bytes);
+        }
         for record in &batch {
             if let Some((_, root)) = self.engine.opening(&record.header().chain())
                 && let Some(standing) = self.engine.standing(&record.header().id())

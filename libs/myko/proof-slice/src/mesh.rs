@@ -17,7 +17,7 @@ use myko_entry::{
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
-    Migration, Node, Refusal, Shown, Standing, Verdict, WriteError, standing,
+    Migration, Node, QuarantineLimit, Refusal, Shown, Standing, Verdict, WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -73,6 +73,7 @@ const NOTES: &str = "proof-slice-notes";
 struct Seat {
     seed: [u8; 32],
     build: Build,
+    limit: Option<QuarantineLimit>,
     node: TestNode,
 }
 
@@ -100,7 +101,13 @@ impl Mesh {
         Self::default()
     }
 
-    fn open(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<TestNode> {
+    fn open(
+        &mut self,
+        seed: [u8; 32],
+        journal: MemoryJournal,
+        build: Build,
+        limit: Option<QuarantineLimit>,
+    ) -> Outcome<TestNode> {
         let mut entropy = Seeded {
             seed,
             drawn: self.opened,
@@ -119,6 +126,7 @@ impl Mesh {
                     drawn: 0,
                 }),
             },
+            limit,
         )?)
     }
 
@@ -131,8 +139,13 @@ impl Mesh {
     }
 
     fn add(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<Who> {
-        let node = self.open(seed, journal, build.clone())?;
-        self.seats.push(Seat { seed, build, node });
+        let node = self.open(seed, journal, build.clone(), None)?;
+        self.seats.push(Seat {
+            seed,
+            build,
+            limit: None,
+            node,
+        });
         Ok(Who(self.seats.len().saturating_sub(1)))
     }
 
@@ -177,6 +190,13 @@ impl Mesh {
     /// Stops a node and starts it again as `build`, on the same journal.
     pub fn install(&mut self, who: Who, build: Build) -> Outcome {
         self.seat_mut(who)?.build = build;
+        self.restart(who)
+    }
+
+    /// Stops a node and starts it again with a limit on its quarantine. A
+    /// node of a mesh has none until a test sets one.
+    pub fn limit_quarantine(&mut self, who: Who, limit: Option<QuarantineLimit>) -> Outcome {
+        self.seat_mut(who)?.limit = limit;
         self.restart(who)
     }
 
@@ -240,9 +260,11 @@ impl Mesh {
 
     /// Stops a node and starts it on `disk`, as a restore from a backup does.
     pub fn roll_back(&mut self, who: Who, disk: MemoryJournal) -> Outcome {
-        let Seat { seed, build, .. } = self.seat(who)?;
-        let (seed, build) = (*seed, build.clone());
-        let node = self.open(seed, disk, build)?;
+        let Seat {
+            seed, build, limit, ..
+        } = self.seat(who)?;
+        let (seed, build, limit) = (*seed, build.clone(), *limit);
+        let node = self.open(seed, disk, build, limit)?;
         self.seat_mut(who)?.node = node;
         self.audited(who)
     }

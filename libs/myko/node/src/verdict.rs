@@ -194,6 +194,12 @@ pub enum Verdict {
     /// allow it at its point in its chain.
     NotInForce(Lapse),
     Refused(Refusal),
+    /// Not kept, and nothing is wrong with it. It would wait in quarantine,
+    /// and the owner's limit leaves no room for it. The sender still has it
+    /// and sends it again, and it is judged then as if it were new. Once
+    /// something accepted names its signer and the entry before it is held,
+    /// it needs no room.
+    NoRoom,
 }
 
 /// What a node says about the newest entry of a chain it holds a copy of.

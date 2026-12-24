@@ -92,6 +92,7 @@ impl Standing {
             Verdict::Pending(_)
             | Verdict::Unjudged(_)
             | Verdict::Refused(_)
+            | Verdict::NoRoom
             | Verdict::Duplicate => Shelf::Quarantined,
         }
     }

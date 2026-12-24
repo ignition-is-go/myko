@@ -737,6 +737,7 @@ const fn ending(standing: &Standing) -> &'static str {
         Verdict::Accepted if standing.provisional => "accepted for now",
         Verdict::Accepted => "accepted",
         Verdict::Withheld => "withheld",
+        Verdict::NoRoom => "no room",
         Verdict::Duplicate => "duplicate",
         Verdict::Pending(_) => "waiting",
         Verdict::Unjudged(_) => "not judged by this build",

@@ -80,6 +80,8 @@ struct Facts {
     forks: BTreeMap<ChainId, Sequence>,
     /// The linked entries whose signer is named.
     in_chain: BTreeSet<EntryId>,
+    /// Those of them that are new there since the node last asked.
+    placed: Vec<EntryId>,
     /// The entry of each chain with the highest number that is in it.
     tops: BTreeMap<ChainId, ChainHead>,
     /// The chains under each root whose key is named there.
@@ -157,6 +159,7 @@ impl Facts {
         if !self.in_chain.insert(id) {
             return;
         }
+        self.placed.push(id);
         let head = kept.head();
         self.tops
             .entry(kept.chain)
@@ -585,6 +588,47 @@ impl Engine {
             })
             .max()
             .map(|(_, _, Reverse(id))| id)
+    }
+
+    /// The entries that are in their chain now and were not when this was
+    /// last asked.
+    pub(crate) fn placed(&mut self) -> Vec<EntryId> {
+        std::mem::take(&mut self.facts.placed)
+    }
+
+    /// Whether something permitted names `key` as a signer under `root`.
+    pub(crate) fn is_named(&self, root: &Root, key: &PublicKey) -> bool {
+        self.facts.is_named(root, key)
+    }
+
+    /// Whether how an entry in its chain stands can turn on whether this node
+    /// keeps `kept`, which is not in its own chain. There are three ways.
+    ///
+    /// It links into a chain that holds an entry that is, and may fork it.
+    /// A receipt or a removal names it as a head. Or an entry in its chain
+    /// names it and waits, or waits for one that waits for it.
+    pub(crate) fn matters(&self, kept: &Kept) -> bool {
+        if self.facts.tops.contains_key(&kept.chain) && link(&self.facts, kept).is_ok() {
+            return true;
+        }
+        // NOTE(ts): it reads only entries that wait and are kept, and each
+        // once, so the limit that asks this bounds what it costs as well.
+        let mut seen = BTreeSet::from([kept.id]);
+        let mut stack = vec![kept.id];
+        while let Some(id) = stack.pop() {
+            if self.dependents.naming.contains_key(&id) || self.facts.in_chain.contains(&id) {
+                return true;
+            }
+            let waiting = self.waits.get(&Asked::Entry(id));
+            stack.extend(
+                waiting
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|id| seen.insert(*id)),
+            );
+        }
+        false
     }
 
     /// How `kept` would stand if it arrived now. Nothing changes.
