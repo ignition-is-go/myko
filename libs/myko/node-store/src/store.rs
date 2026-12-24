@@ -215,8 +215,12 @@ pub struct Status {
 /// The store goes on accepting writes, keeps them in order, and tries again
 /// by itself every [`StoreOptions::retry_delay`] until the journal takes
 /// them. Each try opens the journal again, because redb refuses every call
-/// after one failure until it is reopened. The server's Postgres persister
-/// does the same while its database is away. So the rows a server shows are
+/// after one failure until it is reopened. That checks the whole file, so on a
+/// large journal a try takes longer. The entries that waited are committed as
+/// they were signed, also when the commit that failed was stored after all. A
+/// node that met the failure itself answers nothing more, and the store opens
+/// another on the journal before it builds the writes it held. The server's
+/// Postgres persister also goes on by itself while its database is away. So the rows a server shows are
 /// the rows a restart finds once the disk is back. A process killed before
 /// that loses them.
 ///

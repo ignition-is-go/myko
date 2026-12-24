@@ -74,23 +74,22 @@ fn a_commit_that_failed_and_is_found_stored_is_not_signed_again() {
     let persister = store.persister();
     persister.persist(note("before")).unwrap();
     store.flush().unwrap();
-    let reported = store.status();
 
-    control.set(|disk| disk.lands_and_fails = true);
-    persister.persist(note("landed")).unwrap();
-    store.flush().unwrap_err();
+    fail_together(&store, &control, vec![note("landed")], true);
     let landed = numbers(&control.records(), &store.chain());
-    assert_eq!(control.ids(), ["before", "landed"]);
+    assert_eq!(control.ids(), ["before", "filler", "landed"]);
     // It is on the disk, and nobody knows. So it is not reported.
     let status = store.status();
-    assert_eq!((status.head, status.pending), (reported.head, 1));
+    let filler = landed.get(landed.len() - 2).copied();
+    assert_eq!(status.head.map(|head| head.entry), filler);
+    assert_eq!(status.pending, 1);
     assert!(status.failure.is_some());
 
     // The same row again, and one more, while the disk is away.
     persister.persist(note("landed")).unwrap();
     persister.persist(titled("landed", "changed")).unwrap();
     store.flush().unwrap();
-    assert_eq!(control.ids(), ["before", "landed", "landed"]);
+    assert_eq!(control.ids(), ["before", "filler", "landed", "landed"]);
     let after = numbers(&control.records(), &store.chain());
     let (last, kept) = after.split_last().unwrap();
     assert_eq!(kept, landed, "an entry was signed again");
@@ -327,6 +326,28 @@ fn mine_after(control: &Control, count: usize) -> Vec<String> {
     ids.skip(count).collect()
 }
 
+/// Writes `rows` as one commit, which fails, stored after all or lost. A
+/// commit of the row "filler" is held up while they queue behind it. The store
+/// must have met no hold before.
+fn fail_together(store: &NodeStore, control: &Control, rows: Vec<MEvent>, stored: bool) {
+    let persister = store.persister();
+    let failures = control.failures();
+    control.set(|disk| disk.hold = true);
+    persister.persist(note("filler")).unwrap();
+    control.until_holds(1);
+    for row in rows {
+        persister.persist(row).unwrap();
+    }
+    control.set(|disk| disk.passes = 1);
+    control.until_holds(2);
+    fail_next(control, stored);
+    control.set(|disk| disk.hold = false);
+    control.until_failures(failures + 1);
+    until("the failure is not reported", || {
+        store.status().failure.is_some()
+    });
+}
+
 /// Makes the next commit fail, stored after all or lost.
 fn fail_next(control: &Control, stored: bool) {
     control.set(|disk| {
@@ -349,12 +370,13 @@ fn deletes_and_updates_that_wait_for_the_disk_each_land_once() {
         }
         store.flush().unwrap();
 
-        fail_next(&control, stored);
-        persister.persist(removed("signed-del")).unwrap();
-        persister.persist(titled("signed-set", "new")).unwrap();
-        persister.persist(titled("both", "new")).unwrap();
-        store.flush().unwrap_err();
-        assert_eq!(control.ids().len(), if stored { 8 } else { 5 });
+        let signed = vec![
+            removed("signed-del"),
+            titled("signed-set", "new"),
+            titled("both", "new"),
+        ];
+        fail_together(&store, &control, signed, stored);
+        assert_eq!(control.ids().len(), if stored { 9 } else { 6 });
         persister.persist(removed("held-del")).unwrap();
         persister.persist(titled("held-set", "new")).unwrap();
         persister.persist(removed("both")).unwrap();
@@ -364,7 +386,7 @@ fn deletes_and_updates_that_wait_for_the_disk_each_land_once() {
         store.flush().unwrap();
 
         assert_eq!(
-            mine_after(&control, 5),
+            mine_after(&control, 6),
             [
                 "signed-del",
                 "signed-set",
