@@ -11,6 +11,7 @@
 mod common;
 
 use std::{
+    collections::BTreeSet,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -20,14 +21,17 @@ use common::{
     fixed_env,
     held::{Control, LIMIT, Release, note, open, open_again, titled},
 };
-use myko::item::item_origin;
+use myko::{
+    item::item_origin,
+    wire::{MEvent, MEventType},
+};
 use myko_entry::{
-    Access, Authority, ChainId, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Grant, Holder,
-    Keypair, NodeId, Payload, Root, Scope, Seen, Sequence, Signer as _, Statement, Subject,
-    TypeName, WallTime,
+    Access, Authority, ChainId, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Grant,
+    Holder, Keypair, NodeId, Opened, Payload, Root, Scope, Seen, Sequence, Signer as _, Statement,
+    Subject, TypeName, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record};
-use myko_node::{Build, Draft, Identity, Node};
+use myko_node::{Build, Draft, Identity, Node, Shown};
 use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::DurableStore as _;
 
@@ -260,10 +264,190 @@ fn a_node_that_stops_in_a_write_is_opened_again_and_each_write_lands_once() {
         for id in ["mine", "n1", "n2"] {
             assert_eq!(
                 node.shown(root, &ty, &Subject::Entity(id.into()), "title"),
-                myko_node::Shown::Value(b"\"later\"".to_vec()),
+                Shown::Value(b"\"later\"".to_vec()),
                 "{id} after {reads_each_open} reads"
             );
         }
+        // The node opened next draws no bytes that the stopped one drew.
+        let drawn = groups(node.journal());
+        let different: BTreeSet<_> = drawn.iter().collect();
+        assert_eq!(different.len(), drawn.len());
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
+/// The random group id of every change in the store's own chain.
+fn groups(records: &MemoryJournal) -> Vec<[u8; 16]> {
+    let key = Keypair::from_seed(&[5; 32]);
+    let writer = NodeId::of_first_key(&key.public());
+    records
+        .records()
+        .filter_map(|record| {
+            let Delivery::Full(entry) = record.delivery() else {
+                return None;
+            };
+            match entry.open().unwrap() {
+                Opened::Content(Content::Change(change)) if change.writer == writer => {
+                    Some(change.group.0)
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn removed(id: &str) -> MEvent {
+    let mut event = note(id);
+    event.change_type = MEventType::DEL;
+    event
+}
+
+/// What a new node shows of the titles of `ids`. A row that was removed shows
+/// no value.
+fn titles(records: MemoryJournal, root: Root, ids: &[&str]) -> Vec<Option<String>> {
+    let mut node = Node::open(
+        Identity::first(Keypair::from_seed(&[9; 32])),
+        records,
+        Build::opaque(),
+        fixed_env(),
+    )
+    .unwrap();
+    assert_eq!(node.audit().unwrap(), Vec::new());
+    let here = item_origin("StoreNote").unwrap();
+    let ty = TypeName::new(here.package, "StoreNote", here.major);
+    ids.iter()
+        .map(
+            |id| match node.shown(root, &ty, &Subject::Entity((*id).into()), "title") {
+                Shown::Value(bytes) => Some(serde_json::from_slice(&bytes).unwrap()),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// The ids that the store's own chain changes, past the first `count`.
+fn mine_after(control: &Control, count: usize) -> Vec<String> {
+    let ids = control.ids().into_iter().filter(|id| id != "theirs");
+    ids.skip(count).collect()
+}
+
+/// Makes the next commit fail, stored after all or lost.
+fn fail_next(control: &Control, stored: bool) {
+    control.set(|disk| {
+        disk.lands_and_fails = stored;
+        disk.fail = !stored;
+    });
+}
+
+/// Deletes and updates wait while the disk fails: some signed before the
+/// commit failed, some accepted after it. Each lands once.
+#[test]
+fn deletes_and_updates_that_wait_for_the_disk_each_land_once() {
+    for stored in [true, false] {
+        let (store, control, path) = open("deletes-wait", never_by_itself());
+        let _release = Release(Arc::clone(&control));
+        let persister = store.persister();
+        let ids = ["signed-del", "signed-set", "held-del", "held-set", "both"];
+        for id in ids {
+            persister.persist(note(id)).unwrap();
+        }
+        store.flush().unwrap();
+
+        fail_next(&control, stored);
+        persister.persist(removed("signed-del")).unwrap();
+        persister.persist(titled("signed-set", "new")).unwrap();
+        persister.persist(titled("both", "new")).unwrap();
+        store.flush().unwrap_err();
+        assert_eq!(control.ids().len(), if stored { 8 } else { 5 });
+        persister.persist(removed("held-del")).unwrap();
+        persister.persist(titled("held-set", "new")).unwrap();
+        persister.persist(removed("both")).unwrap();
+        // Accepted twice, and the second changes nothing.
+        persister.persist(removed("signed-del")).unwrap();
+        control.set(|disk| disk.fail = false);
+        store.flush().unwrap();
+
+        assert_eq!(
+            mine_after(&control, 5),
+            [
+                "signed-del",
+                "signed-set",
+                "both",
+                "held-del",
+                "held-set",
+                "both"
+            ],
+            "stored: {stored}"
+        );
+        assert_eq!(
+            titles(control.records(), Root::Principal(store.owner()), &ids),
+            [
+                None,
+                Some("new".to_owned()),
+                None,
+                Some("new".to_owned()),
+                None
+            ],
+            "stored: {stored}"
+        );
+        store.close().unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+}
+
+/// The node itself stops at a delete. The delete and those after it are not
+/// judged by the stopped node, which would find no row and drop them. The
+/// first commit of the next node fails too, stored or lost.
+#[test]
+fn a_delete_that_meets_a_stopped_node_is_not_dropped() {
+    for stored in [true, false] {
+        let ends = WallTime(now().0 + 1500);
+        let (store, control, path) = with_a_grant("delete-stops", ends);
+        let _release = Release(Arc::clone(&control));
+        let persister = store.persister();
+        for id in ["gone", "kept"] {
+            persister.persist(note(id)).unwrap();
+        }
+        store.flush().unwrap();
+        let before = mine_after(&control, 0).len();
+        assert!(now() < ends, "the grant ended before the test began");
+        until("the grant did not end", || now() > ends);
+
+        control.set(|disk| {
+            disk.reads_left = Some(0);
+            disk.reads_each_open = Some(0);
+        });
+        persister.persist(removed("mine")).unwrap();
+        until("the node did not stop", || store.status().failure.is_some());
+        let failures = control.failures();
+        persister.persist(removed("gone")).unwrap();
+        persister.persist(titled("kept", "new")).unwrap();
+        fail_next(&control, stored);
+        control.set(|disk| {
+            disk.reads_left = None;
+            disk.reads_each_open = None;
+        });
+        control.until_failures(failures + 1);
+        control.set(|disk| disk.fail = false);
+        store.flush().unwrap();
+
+        assert_eq!(
+            mine_after(&control, before),
+            ["mine", "gone", "kept"],
+            "stored: {stored}"
+        );
+        assert_eq!(
+            titles(
+                control.records(),
+                Root::Principal(store.owner()),
+                &["mine", "gone", "kept"]
+            ),
+            [None, None, Some("new".to_owned())],
+            "stored: {stored}"
+        );
+        store.close().unwrap();
+        drop(store);
         std::fs::remove_dir_all(&path).unwrap();
     }
 }

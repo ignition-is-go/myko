@@ -15,8 +15,14 @@ A supervisor must give the process longer to stop than the store needs to
 write what waits. One that kills it sooner loses those writes. The log says
 how many are left while the store closes.
 
-A store written before levels were recorded need not open. Nothing was
-released with that format.
+A store that another build wrote, in a form this one does not read, is refused
+and left as it was. Nothing was released with an older form.
+
+Each try to reach a disk that failed opens the journal again, and an open reads
+the whole file to check it for damage. That took 0.5 to 0.6 seconds for a file
+of 570 MB that the system had in memory (measured). A large journal therefore
+needs a `MYKO_NODE_STORE_FLUSH_TIMEOUT_SECS` longer than that read, or a close
+gives up on a disk that has come back.
 
 Memory grows with every write, not only with rows. Each rewrite of one field
 of a small row added about 3.8 KB of resident memory (measured over 90,000

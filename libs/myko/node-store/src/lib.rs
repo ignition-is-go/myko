@@ -59,12 +59,25 @@
 //!   report is unhealthy and says why for as long as the store is open. Other
 //!   packages go on.
 //!
-//! A store written before levels were recorded need not open.
+//! # A folder that is refused
+//!
+//! An open refuses, says why, and writes no entry when another process holds
+//! the folder, when the journal is damaged or gone, when the key file and the
+//! journal do not belong together, when another build wrote entries that this
+//! one does not read, and when the node's own chain has an entry that is
+//! missing, forked, held without its content or not accepted. See
+//! [`StartError`]. A damaged journal file is left byte for byte as it was. A
+//! store written before levels were recorded, or before a change named the
+//! statement it is written under, need not open.
 //!
 //! # A disk that hangs or fails
 //!
 //! The store keeps what it accepts and goes on by itself when the disk is
-//! back. [`NodeStore::status`] is read from memory and answers meanwhile. It
+//! back. A commit that failed may be stored all the same. The entries that
+//! waited are kept as they were signed and committed again, which changes
+//! nothing where they are stored, so no number is signed twice. A node whose
+//! journal failed in one of its own calls answers nothing more, and the store
+//! opens another on the same journal. [`NodeStore::status`] is read from memory and answers meanwhile. It
 //! gives out only what is on the disk. When writes have waited for
 //! [`STALL_TIMEOUT_ENV`] with none stored, the health report is unhealthy. It
 //! is unhealthy too while writes are stored and one still waited that long,
