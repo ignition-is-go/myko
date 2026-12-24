@@ -242,6 +242,8 @@ One voter is enough, as for any statement until strict commit (unit 5). A voter 
 
 A fork names nothing. After one, a write of the key below the fork of its chain stands when a receipt of one voter covers it, under every root. A write from the fork up needs a majority, as in any chain. A voter that knows of the fork names no later head for any chain of that key, once the key has written in a session. Terms can name any key without a word of its holder, so naming alone changes nothing for a key.
 
+What a voter had heard of is read today from the heads its receipts name and from where they lie in its chain. That is not sound after a fork, since an honest signer repeats an old head there and never names the removal (measured in a review of the base). The next change makes a receipt name each removal its signer holds. The rule above and the next one then read those names alone.
+
 **A voter confirms nothing past an end it knows.** An end lies under the owner's root and the writes under others. So nobody can read from a receipt which of the two its signer heard of first. The signer knows. Its receipts stop before the first entry past an end, for each chain of the session's key. An entry that it holds as a header is measured against every session of the key. An end that waits for the entry before it counts here too. One that waits for a voter to accept its proof does not. Old keys of a provider can prove such an end, and it would stop every voter from confirming the session's work though each of them refuses it. So a voter that holds such an end goes on confirming until one voter accepts it (read from code).
 
 Until an offline node hears of an end it shows what a stolen session writes, and no longer than the session's time.
