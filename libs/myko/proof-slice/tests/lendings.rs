@@ -1,5 +1,5 @@
-//! Random histories of one lending: what a signer had seen, what a duplicate
-//! acceptance keeps, and what a node says when it lacks a content.
+//! Random histories of one lending: what a signer had seen, what a removed
+//! acceptance ends, and what a node says when it lacks a content.
 //!
 //! One principal lends a node to another. Its two voters offer and withdraw.
 //! The borrower's three voters accept, accept twice, withdraw and sign
@@ -29,7 +29,9 @@ use myko_entry::{
 };
 use myko_node::{Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
-    EVERY_ROLE, Mesh, Outcome, Who, head_of,
+    EVERY_ROLE, Mesh, Outcome, Who,
+    finality::given_back,
+    head_of,
     plain::{Plain, plain},
     relaxed,
 };
@@ -500,6 +502,11 @@ fn run(seed: u64, tally: &mut Tally) -> Outcome {
         }
         tally.entries = tally.entries.saturating_add(1);
     }
+    // The set grows one entry at a time. Nothing a removal cut comes back.
+    let mut order = set;
+    dice.shuffle(&mut order);
+    order.sort_by_key(|entry| entry.header().founds().is_none());
+    wrong.extend(given_back(&order, loan.mesh.now()));
     tally.histories = tally.histories.saturating_add(1);
     if wrong.is_empty() {
         return Ok(());

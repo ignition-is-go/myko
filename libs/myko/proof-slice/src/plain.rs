@@ -551,36 +551,38 @@ impl Set {
         {
             unread |= voters_hide;
             let signers_hide = self.hides(one.root, owner, signs);
-            if !self.all.get(&under).is_some_and(|under| self.counts(under)) {
-                return down(voters_hide);
-            }
-            let mut removals = self.removals(one.root, under);
-            removals.retain(|(signed, _)| self.counts(signed));
             let lending = match self.statement(one.root, under) {
                 Some(Statement::Lending(lending)) => Some(lending),
                 _ => None,
             };
-            // Which removals cut it, and whether each could come undone.
+            let halves = lending.map_or_else(Vec::new, |_| self.acceptances(one.root, under));
+            // Which removals cut it, and whether a receipt could still show
+            // that it was finished before.
             let mut cuts = Vec::new();
-            for (signed, removal) in &removals {
-                let named = removal.last().iter().find(|head| head.chain == one.chain);
-                match named {
-                    None if lending.is_some() => {
-                        unread |= signers_hide;
-                        if !self.was_finished(one, signed) {
-                            cuts.push(signers_hide);
+            for removed in std::iter::once(under).chain(halves.iter().map(|half| half.id)) {
+                for (signed, removal) in self.removals(one.root, removed) {
+                    let named = removal.last().iter().find(|head| head.chain == one.chain);
+                    match named {
+                        None if lending.is_some() && removed == under => {
+                            unread |= signers_hide;
+                            if !self.was_finished(one, signed) {
+                                cuts.push(signers_hide);
+                            }
                         }
+                        None => cuts.push(false),
+                        Some(head) => match self.reaches(head, one) {
+                            Some(true) => {}
+                            Some(false) => cuts.push(false),
+                            None => for_now = true,
+                        },
                     }
-                    None => cuts.push(self.past_a_fork(signed) && voters_hide),
-                    Some(head) => match self.reaches(head, one) {
-                        Some(true) => {}
-                        Some(false) => cuts.push(self.past_a_fork(signed) && voters_hide),
-                        None => for_now = true,
-                    },
                 }
             }
             if !cuts.is_empty() {
                 return down(cuts.iter().all(|undone| *undone));
+            }
+            if !self.all.get(&under).is_some_and(|under| self.counts(under)) {
+                return down(voters_hide);
             }
             match self.in_time(one, under) {
                 Some(true) => {}
@@ -588,10 +590,8 @@ impl Set {
                 None => for_now = true,
             }
             if let Some(lending) = lending {
-                match self.is_borrowed(one, under) {
-                    Some(true) => {}
-                    Some(false) => return down(voters_hide),
-                    None => for_now = true,
+                if !halves.iter().any(|half| self.counts(half)) {
+                    return down(voters_hide);
                 }
                 unread |= self.hides(one.root, lending.lender, votes);
             }
@@ -630,43 +630,6 @@ impl Set {
             && self.acceptances(one.root, id).is_empty()
     }
 
-    /// Whether some acceptance of the lending that counts leaves the entry.
-    /// `None` when only one that rests on a missing entry does.
-    ///
-    /// An acceptance is cut by its own removals, and by those of another that
-    /// its signer had seen.
-    fn is_borrowed(&self, one: &One, lending: EntryId) -> Option<bool> {
-        let halves = self.acceptances(one.root, lending);
-        let left: Vec<Option<bool>> = halves
-            .iter()
-            .filter(|half| self.counts(half))
-            .map(|half| {
-                let mut left = Some(true);
-                for of in &halves {
-                    for (signed, removal) in self.removals(one.root, of.id) {
-                        if !self.counts(signed) || of.id != half.id && !self.saw(half, signed) {
-                            continue;
-                        }
-                        let named = removal.last().iter().find(|head| head.chain == one.chain);
-                        match named.map_or(Some(false), |head| self.reaches(head, one)) {
-                            Some(true) => {}
-                            Some(false) => return Some(false),
-                            None => left = None,
-                        }
-                    }
-                }
-                left
-            })
-            .collect();
-        if left.contains(&Some(true)) {
-            Some(true)
-        } else if left.contains(&None) {
-            None
-        } else {
-            Some(false)
-        }
-    }
-
     fn removals(&self, root: Root, statement: EntryId) -> Vec<(&One, &Removal)> {
         self.stated(root)
             .filter_map(|(one, stated)| match stated {
@@ -703,11 +666,11 @@ impl Set {
     }
 
     /// Whether a receipt covers the entry whose signer had not seen the
-    /// removal.
+    /// removal. A signer with two branches does not say.
     fn was_finished(&self, one: &One, removal: &One) -> bool {
         self.covering(one)
             .iter()
-            .any(|(signed, _)| !self.saw(signed, removal))
+            .any(|(signed, _)| !self.past_a_fork(signed) && !self.saw(signed, removal))
     }
 
     /// Whether the entry was written in the time of `statement`. `None` when

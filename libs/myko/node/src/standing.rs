@@ -26,10 +26,11 @@
 //! Force. An entry below the fork of its chain is judged as if there were no
 //! fork. An entry at or past it stands only while receipts from a majority
 //! of the owner's voters cover it, and only a receipt below the fork of its
-//! own signer's chain counts there. A statement, a removal or a receipt is
-//! in force when it is permitted and stands that way. A change stands when
-//! the statement it names is in force, no removal in force cuts it, and its
-//! time is inside the statement's span.
+//! own signer's chain counts there. A statement or a receipt is in force
+//! when it is permitted and stands that way. A removal is in force once it is
+//! permitted, wherever its chain forks, so a fork takes away and never gives
+//! back. A change stands when the statement it names is in force, no removal
+//! cuts it, and its time is inside the statement's span.
 //!
 //! A node that holds an entry as a header knows less, and says so. While the
 //! content of such an entry could change an answer, the answer names the
@@ -1018,6 +1019,9 @@ fn force_of<V: View>(
         ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => id,
     };
     let force = under(view, kept, id, now, reads);
+    // NOTE(ts): asked of a lapsed entry too. A lapse that a receipt could
+    // still undo hides no removal, which nothing undoes.
+    //
     // Whoever may withdraw the statement could have done so.
     let withdrawn_by = |lender| Force {
         rests: Rests {
@@ -1027,9 +1031,8 @@ fn force_of<V: View>(
         ..Force::FINAL
     };
     match view.kept(id).and_then(Kept::statement) {
-        _ if force.lapse.is_some() => force,
         Some(Statement::Lending(lending)) => force
-            .and(borrowed(view, kept, id, reads))
+            .and(borrowed(view, kept, id))
             .and(withdrawn_by(Some(lending.lender))),
         _ => force.and(withdrawn_by(None)),
     }
@@ -1037,48 +1040,35 @@ fn force_of<V: View>(
 
 /// Whether the borrower's half of a lending allowed `kept`.
 ///
-/// One acceptance that stands is enough, so the removal of a duplicate ends
-/// nothing. An acceptance whose signer had seen the removal of another is no
-/// duplicate of it. It accepts again, and brings back nothing that removal
-/// cut, as a renewed grant does.
-fn borrowed<V: View>(view: &V, kept: &Kept, lending: &EntryId, reads: &mut Reads) -> Force {
+/// One acceptance that stands is enough. The removal of any acceptance
+/// withdraws the borrower's half, for good. If another acceptance stood in
+/// for it, whoever delivers one late would give back what was taken away.
+fn borrowed<V: View>(view: &V, kept: &Kept, lending: &EntryId) -> Force {
     let acceptances = view.acceptances_of(lending);
-    let removals: Vec<_> = acceptances
+    let accepted = acceptances
         .iter()
-        .flat_map(|id| removals_in_force(view, id))
-        .collect();
-    let mut best: Option<Force> = None;
-    for id in &acceptances {
-        let Some(acceptance) = view.kept(id).filter(|half| in_force(view, half)) else {
-            continue;
-        };
-        let mut force = Force::FINAL;
-        for (removing, removal) in &removals {
-            if removal.removes == Removed::Statement(*id)
-                || had_seen(view, acceptance, removing, reads)
-            {
-                let reached = reach(view, removal.last_in(&kept.chain), kept);
-                force = force.and(left_by(view, removing, removal, reached));
-            }
+        .filter_map(|id| view.kept(id))
+        .any(|half| in_force(view, half));
+    let half = if accepted {
+        Force {
+            rests: Rests::VOTERS,
+            ..Force::FINAL
         }
-        let rank = |force: &Force| (force.lapse.is_some(), force.provisional);
-        if best.as_ref().is_none_or(|best| rank(&force) < rank(best)) {
-            best = Some(force);
-        }
-    }
-    let force = best.unwrap_or_else(|| {
+    } else {
         Force::lapsed(
             Lapse::SetAside {
                 statement: *lending,
             },
             Rests::VOTERS,
         )
-    });
-    // Whatever ended these, another voter of the borrower may have accepted.
-    Force {
-        rests: force.rests.or(Rests::VOTERS),
-        ..force
-    }
+    };
+    acceptances
+        .iter()
+        .flat_map(|id| removals(view, id))
+        .fold(half, |force, (removing, removal)| {
+            let reached = reach(view, removal.last_in(&kept.chain), kept);
+            force.and(left_by(removing, removal, reached))
+        })
 }
 
 /// Whether the statement `id` allowed `kept` at its point in its chain.
@@ -1096,10 +1086,12 @@ pub fn under<V: View>(
     let Some(statement) = stated.statement() else {
         return set_aside;
     };
+    let mut force = uncut(view, kept, id, reads);
+    // NOTE(ts): receipts can bring a statement past a fork in force. Nothing
+    // undoes a removal, so a removal is the reason that is given.
     if !in_force(view, stated) {
-        return set_aside;
+        force = set_aside.and(force);
     }
-    let force = uncut(view, kept, id, reads);
     let span = statement.span();
     if !span.is_bounded() || force.lapse.is_some() {
         return force;
@@ -1107,8 +1099,12 @@ pub fn under<V: View>(
     force.and(in_span(view, kept, id, span, now, reads))
 }
 
-/// The removals of the statement `id` that are in force.
-fn removals_in_force<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
+/// The permitted removals of the statement `id`.
+///
+/// NOTE(ts): a removal cuts wherever it lies in its signer's chain, past a
+/// fork and uncovered too. If a fork set it aside, any second entry with its
+/// number would give back what it took away.
+fn removals<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &'a Removal)> {
     view.removals_of(id)
         .iter()
         .filter_map(|removal| {
@@ -1118,35 +1114,34 @@ fn removals_in_force<'a, V: View>(view: &'a V, id: &EntryId) -> Vec<(&'a Kept, &
                 _ => None,
             }
         })
-        .filter(|(removing, _)| in_force(view, removing))
         .collect()
 }
 
 /// Whether every removal of the statement `id` leaves `kept` standing.
 ///
-/// Each removal in force decides alone. Past the entry it names for this
-/// chain nothing stands, whatever a receipt covers and whichever arrived
-/// first. Two removals leave what both leave.
+/// Each removal decides alone. Past the entry it names for this chain
+/// nothing stands, whatever a receipt covers and whichever arrived first.
+/// Two removals leave what both leave.
 fn uncut<V: View>(view: &V, kept: &Kept, id: &EntryId, reads: &mut Reads) -> Force {
     let lent = matches!(
         view.kept(id).and_then(Kept::statement),
         Some(Statement::Lending(_))
     );
     let mut force = Force::FINAL;
-    for (removing, removal) in removals_in_force(view, id) {
+    for (removing, removal) in removals(view, id) {
         let last = removal.last_in(&kept.chain);
         force = force.and(if lent && last.is_none() {
             finished(view, kept, removing, removal, reads)
         } else {
-            left_by(view, removing, removal, reach(view, last, kept))
+            left_by(removing, removal, reach(view, last, kept))
         });
     }
     force
 }
 
-/// What one removal in force leaves of an entry that lies at `reached`
-/// against the last entry it names.
-fn left_by<V: View>(view: &V, removing: &Kept, removal: &Removal, reached: Reach) -> Force {
+/// What one removal leaves of an entry that lies at `reached` against the
+/// last entry it names. Nothing that arrives later gives back what it cuts.
+const fn left_by(removing: &Kept, removal: &Removal, reached: Reach) -> Force {
     match reached {
         Reach::On => Force::FINAL,
         Reach::Unknown => Force {
@@ -1155,16 +1150,13 @@ fn left_by<V: View>(view: &V, removing: &Kept, removal: &Removal, reached: Reach
         },
         Reach::Off => {
             let Removed::Statement(statement) = removal.removes;
-            let lapse = Lapse::Removed {
-                statement,
-                removal: removing.id,
-            };
-            // Receipts brought it in force there, and a later one can end that.
-            if is_past_fork(view, removing) {
-                Force::lapsed(lapse, Rests::VOTERS)
-            } else {
-                Force::lapsed(lapse, Rests::NOBODY)
-            }
+            Force::lapsed(
+                Lapse::Removed {
+                    statement,
+                    removal: removing.id,
+                },
+                Rests::NOBODY,
+            )
         }
     }
 }
@@ -1172,7 +1164,9 @@ fn left_by<V: View>(view: &V, removing: &Kept, removal: &Removal, reached: Reach
 /// Whether the signer of `by` had seen `what` when it signed `by`: its own
 /// chain up to there holds `what`, or a receipt that names a head reaching
 /// it. What a signer once named it has seen, whatever its later receipts
-/// leave out. A head the node has not linked may reach it, and counts.
+/// leave out. A head the node has not linked may reach it, and counts. `by`
+/// lies below the fork of its chain, so every entry with a lower number is
+/// one it links back to.
 fn had_seen<V: View>(view: &V, by: &Kept, what: &Kept, reads: &mut Reads) -> bool {
     let holds = |head: &ChainHead, of: &Kept| !matches!(reach(view, Some(head), of), Reach::Off);
     reads.seen.push((by.chain, what.chain, by.number));
@@ -1181,7 +1175,6 @@ fn had_seen<V: View>(view: &V, by: &Kept, what: &Kept, reads: &mut Reads) -> boo
             .receipts_by(&by.chain, &what.chain, by.number)
             .iter()
             .filter_map(|id| view.kept(id))
-            .filter(|earlier| holds(&by.head(), earlier))
             .filter_map(Kept::receipt)
             .flat_map(Receipt::heads)
             .any(|head| holds(head, what))
@@ -1216,6 +1209,10 @@ fn covering<'a, V: View>(
 ///
 /// It was when a receipt in force of the borrower covers it, and whoever
 /// signed that receipt had not seen the removal. No clock is read.
+///
+/// A receipt at or past the fork of its signer's chain does not answer, even
+/// when a majority covers it. A signer that named the removal could sign on
+/// another branch as if it had not.
 fn finished<V: View>(
     view: &V,
     kept: &Kept,
@@ -1223,10 +1220,13 @@ fn finished<V: View>(
     removal: &Removal,
     reads: &mut Reads,
 ) -> Force {
-    let mut receipts: Vec<&Kept> = covering(view, kept).map(|(signed, _)| signed).collect();
+    let mut receipts: Vec<&Kept> = covering(view, kept)
+        .map(|(signed, _)| signed)
+        .filter(|signed| !is_past_fork(view, signed))
+        .collect();
     receipts.sort_unstable_by_key(|signed| (signed.number, signed.id));
     // NOTE(ts): a signer that had seen the removal at one receipt had seen it
-    // at every later one, so the first of each branch answers for the rest.
+    // at every later one, so the first of each chain answers for the rest.
     let mut asked: Vec<&Kept> = Vec::new();
     for signed in receipts {
         if asked
@@ -1247,7 +1247,7 @@ fn finished<V: View>(
     reads.dated(Dating::Open);
     Force {
         rests: Rests::SIGNERS,
-        ..left_by(view, removing, removal, Reach::Off)
+        ..left_by(removing, removal, Reach::Off)
     }
 }
 

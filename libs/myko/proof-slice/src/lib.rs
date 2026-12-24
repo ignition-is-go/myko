@@ -9,6 +9,7 @@
 // case can end at `?`, and none of them needs its errors listed.
 #![allow(clippy::missing_errors_doc, clippy::must_use_candidate)]
 
+pub mod finality;
 mod mesh;
 pub mod plain;
 pub mod reference;

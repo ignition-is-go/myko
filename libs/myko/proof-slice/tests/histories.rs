@@ -17,8 +17,9 @@
 //! answer is the standing function applied to the whole set, which no node
 //! computed and which has no order. That function shares its rules with the
 //! node, so its answer is compared with [`mod@plain`], which shares nothing.
-//! Last, the node that holds headers knows less than the others and never
-//! says otherwise.
+//! Then, the node that holds headers knows less than the others and never
+//! says otherwise. Last, the set grows by one entry at a time in an order of
+//! its own, and no entry that a removal cut is shown again.
 //!
 //! `MYKO_HISTORIES` sets how many histories run, and `MYKO_HISTORY_THREADS`
 //! on how many threads.
@@ -39,7 +40,9 @@ use myko_entry::{
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
 use myko_proof_slice::{
-    EVERY_ROLE, Outcome, Who, World, head_of, note,
+    EVERY_ROLE, Outcome, Who, World,
+    finality::given_back,
+    head_of, note,
     plain::{Plain, plain},
     reference, relaxed,
 };
@@ -229,15 +232,30 @@ impl History {
         content: &Content,
         name: String,
     ) -> Outcome<Entry> {
-        let who = self.who(by)?;
-        let key = self.w.mesh.key(who)?.public();
-        let opens = Opens::Under(self.root(root));
         let branches = self
             .lines
             .entry((by, root))
             .or_insert_with(|| vec![Vec::new()]);
         let chosen = dice.below(branches.len());
-        let branch = branches.get_mut(chosen).ok_or("no such branch")?;
+        self.sign_on(chosen, (by, root), content, name)
+    }
+
+    /// Signs `content` at the end of one branch of a chain.
+    fn sign_on(
+        &mut self,
+        chosen: usize,
+        (by, root): (usize, usize),
+        content: &Content,
+        name: String,
+    ) -> Outcome<Entry> {
+        let who = self.who(by)?;
+        let key = self.w.mesh.key(who)?.public();
+        let opens = Opens::Under(self.root(root));
+        let branch = self
+            .lines
+            .get_mut(&(by, root))
+            .and_then(|branches| branches.get_mut(chosen))
+            .ok_or("no such branch")?;
         let place = match branch.last() {
             None => Place::First { key, opens },
             Some(last) => Place::Next(Link::after(&head_of(last)?).ok_or("the chain is full")?),
@@ -273,6 +291,42 @@ impl History {
             let branch: Vec<Entry> = first.iter().take(cut).cloned().collect();
             branches.push(branch);
         }
+    }
+
+    /// The signer of a removal signs a second entry with the removal's
+    /// number, or with a number a little before it, as a copy of its disk
+    /// does.
+    fn fork_a_removal(&mut self, dice: &mut Dice, step: usize) -> Outcome {
+        let Ok((removal, _)) = dice.pick(&self.removals) else {
+            return Ok(());
+        };
+        let found = self.lines.iter().find_map(|(line, branches)| {
+            let (branch, at) = branches.iter().find_map(|branch| {
+                Some((branch, branch.iter().position(|entry| *entry == removal)?))
+            })?;
+            Some((*line, branch.clone(), at, branches.len()))
+        });
+        let Some((line, mut branch, at, chosen)) = found.filter(|(.., taken)| *taken < 4) else {
+            return Ok(());
+        };
+        branch.truncate(at.saturating_sub(dice.below(3)));
+        let (by, root) = line;
+        let owner = if root == PROJECT {
+            self.w.owner
+        } else {
+            self.borrower
+        };
+        self.lines.entry(line).or_default().push(branch);
+        self.written = self.written.wrapping_add(1);
+        let draft = relaxed("own", "f", &self.written.to_be_bytes())?;
+        let change = self.w.mesh.change(self.who(by)?, owner, draft)?;
+        self.sign_on(
+            chosen,
+            line,
+            &Content::Change(Box::new(change)),
+            format!("{step}: a second entry beside a removal by {by}"),
+        )?;
+        Ok(())
     }
 
     /// A random entry of a random branch of one chain, as a removal or a
@@ -664,7 +718,12 @@ impl History {
                 28..=30 => self.state_key(dice, step)?,
                 31..=33 => self.raise(dice, step)?,
                 34..=61 => self.write(dice, step)?,
-                62..=79 => self.remove(dice, step)?,
+                62..=79 => {
+                    self.remove(dice, step)?;
+                    if dice.chance(35) {
+                        self.fork_a_removal(dice, step)?;
+                    }
+                }
                 _ => self.receipt(dice, step)?,
             }
         }
@@ -681,6 +740,8 @@ struct Tally {
     stale_restarts: u64,
     clock_moves: u64,
     forked_histories: u64,
+    /// Histories whose set was grown one entry at a time.
+    grown: u64,
     /// Histories where the node that holds headers lacks the content of
     /// changes alone.
     only_changes_withheld: u64,
@@ -710,6 +771,7 @@ impl Tally {
         self.stale_restarts = self.stale_restarts.saturating_add(other.stale_restarts);
         self.clock_moves = self.clock_moves.saturating_add(other.clock_moves);
         self.forked_histories = self.forked_histories.saturating_add(other.forked_histories);
+        self.grown = self.grown.saturating_add(other.grown);
         self.only_changes_withheld = self
             .only_changes_withheld
             .saturating_add(other.only_changes_withheld);
@@ -792,7 +854,15 @@ fn restart_stale(w: &mut World, at: Who, dice: &mut Dice) -> Outcome {
 }
 
 fn durable(made: &Made) -> Outcome<Durable> {
-    let verified = Unverified::from(Delivery::Full(made.entry.clone()))
+    placed(made, Delivery::Full(made.entry.clone()))
+}
+
+fn header(made: &Made) -> Outcome<Durable> {
+    placed(made, Delivery::Withheld(made.entry.header().clone()))
+}
+
+fn placed(made: &Made, delivery: Delivery) -> Outcome<Durable> {
+    let verified = Unverified::from(delivery)
         .verify(&made.key)
         .map_err(|unsound| format!("{}: {unsound:?}", made.name))?;
     match verified.placed() {
@@ -1142,6 +1212,28 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     }
 
     failures.extend(against_the_functions(&w, whole, &entries, tally)?);
+    if dice.chance(50) {
+        let mut arrivals = Vec::new();
+        for record in w.mesh.node(*one)?.journal().records() {
+            let id = record.header().id();
+            if entries.iter().all(|made| made.entry.header().id() != id) {
+                arrivals.push(record.durable().clone());
+            }
+        }
+        let mut order = entries.clone();
+        dice.shuffle(&mut order);
+        for made in &order {
+            if dice.chance(30) {
+                arrivals.push(header(made)?);
+            }
+        }
+        dice.shuffle(&mut order);
+        for made in &order {
+            arrivals.push(durable(made)?);
+        }
+        failures.extend(given_back(&arrivals, w.mesh.now()));
+        tally.grown = tally.grown.saturating_add(1);
+    }
     tally.histories = tally.histories.saturating_add(1);
     if failures.is_empty() {
         return Ok(());
@@ -1215,7 +1307,7 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
     }
     println!(
         "histories {}, with a fork {}, deliveries {}, restarts {}, restarts on a stale disk {}, \
-         clock moves {}, disagreements {}\nbeside headers: changes alone withheld in {}, final {}, \
+         clock moves {}, grown one by one {}, disagreements {}\nbeside headers: changes alone withheld in {}, final {}, \
          for now where a full holder is sure {}, covered and naming what it lacks {}, of which \
          withdrawn for a full holder {}",
         tally.histories,
@@ -1224,6 +1316,7 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
         tally.restarts,
         tally.stale_restarts,
         tally.clock_moves,
+        tally.grown,
         failures.len(),
         tally.only_changes_withheld,
         tally.final_beside_headers,
