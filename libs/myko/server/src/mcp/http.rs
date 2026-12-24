@@ -171,6 +171,21 @@ fn is_json(head: &AdmittedRequest) -> bool {
     })
 }
 
+async fn refuse_media_type(
+    mut stream: TcpStream,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    write_full(
+        &mut stream,
+        415,
+        "Unsupported Media Type",
+        &[("Content-Type", "text/plain; charset=utf-8")],
+        b"Send Content-Type: application/json.\n",
+    )
+    .await?;
+    shutdown_cleanly(stream).await;
+    Ok(())
+}
+
 async fn run_post(
     mut stream: TcpStream,
     ctx: Arc<MykoServerContext>,
@@ -183,16 +198,7 @@ async fn run_post(
         session.check()?;
     }
     if !is_json(&head) {
-        write_full(
-            &mut stream,
-            415,
-            "Unsupported Media Type",
-            &[("Content-Type", "text/plain; charset=utf-8")],
-            b"Send Content-Type: application/json.\n",
-        )
-        .await?;
-        shutdown_cleanly(stream).await;
-        return Ok(());
+        return refuse_media_type(stream).await;
     }
     let content_length: usize = head
         .header("Content-Length")
