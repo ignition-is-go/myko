@@ -20,6 +20,8 @@ use myko_node::{
     Migration, Node, Refusal, Shown, Standing, Verdict, WriteError, standing,
 };
 
+use crate::reference;
+
 /// What a case returns. A case that reaches a part of the model this build
 /// does not have fails with the `Missing` unit as its error.
 pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
@@ -370,13 +372,37 @@ impl Mesh {
         Ok(found)
     }
 
-    /// Fails the case unless the node agrees with the standing function.
+    /// Where a node shows anything but what every entry on its disk gives.
+    fn audit_shown(&self, who: Who) -> Outcome<Vec<String>> {
+        let node = self.node(who)?;
+        let held: Vec<Record> = node.journal().records().cloned().collect();
+        let mut found = Vec::new();
+        for ((root, ty, subject), expected) in reference::shown(&held, self.now()) {
+            let shown: BTreeMap<String, Shown> = node
+                .fields(root, &ty, &subject)?
+                .map(|(field, shown)| (field.to_owned(), shown))
+                .collect();
+            let above = |shown: &Shown| matches!(shown, Shown::NeedsNewer { .. });
+            if shown != expected && !shown.values().any(above) {
+                found.push(format!(
+                    "{subject:?} is {expected:?}, and the node shows {shown:?}"
+                ));
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fails the case unless the node agrees with the standing function, and
+    /// shows what the entries that stand give.
     pub fn audited(&mut self, who: Who) -> Outcome {
         if self.unaudited {
             return Ok(());
         }
         match self.audit(who)?.as_slice() {
-            [] => Ok(()),
+            [] => match self.audit_shown(who)?.as_slice() {
+                [] => Ok(()),
+                found => Err(format!("the node disagrees with the merge rule: {found:#?}").into()),
+            },
             found => {
                 Err(format!("the node disagrees with the standing function: {found:#?}").into())
             }

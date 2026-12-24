@@ -140,6 +140,10 @@ impl<J: Journal> Grouped<J> {
         Ok(count)
     }
 
+    fn keeps(&self) -> bool {
+        self.inner.borrow().as_ref().is_some_and(J::keeps_notes)
+    }
+
     fn all_notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
         let mut notes: BTreeMap<_, _> = self.read(J::notes)?.into_iter().collect();
         for (name, value) in &self.waiting.borrow().notes {
@@ -224,6 +228,10 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.take_in(batch, notes)
     }
 
+    fn keeps_notes(&self) -> bool {
+        self.0.keeps()
+    }
+
     fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
         self.0.all_notes()
     }
@@ -268,6 +276,10 @@ impl<J: Journal> Journal for Grouped<J> {
 
     fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         self.take_in(batch, notes)
+    }
+
+    fn keeps_notes(&self) -> bool {
+        self.keeps()
     }
 
     fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {

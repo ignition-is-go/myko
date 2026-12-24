@@ -31,10 +31,10 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Entry, EntryId, Grant,
-    Holder, Lending, LendingAccepted, Link, ListVersion, NodeKey, Opened, Opens, Place, Placed,
-    PrincipalId, PublicKey, Receipt, Removal, Removed, Roles, Root, Scope, Sequence, Signer as _,
-    Signs, Statement, Subject, Unverified, WallTime,
+    Access, ActsBy, ActsFor, ChainHead, ChainId, Content, Delivery, Durable, Edit, Entry, EntryId,
+    Grant, Height, Holder, Lending, LendingAccepted, Link, ListVersion, NodeKey, Opened, Opens,
+    Place, Placed, PrincipalId, PublicKey, Receipt, Removal, Removed, Roles, Root, Scope, Seen,
+    Sequence, Signer as _, Signs, Statement, Subject, Unverified, WallTime,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{HeadReading, Lapse, LevelReading, Refusal, Standing, Verdict, standing};
@@ -148,6 +148,7 @@ struct History {
     acceptances: Vec<Entry>,
     removals: Vec<(Entry, usize)>,
     written: u64,
+    last_written: BTreeMap<Subject, EntryId>,
 }
 
 impl History {
@@ -203,6 +204,7 @@ impl History {
             acceptances: Vec::new(),
             removals: Vec::new(),
             written: 0,
+            last_written: BTreeMap::new(),
         })
     }
 
@@ -444,17 +446,34 @@ impl History {
         if dice.chance(20) {
             draft.ty.major = 2;
         }
+        // Most writers name the last write of the subject, as one that saw
+        // it does. Some name any entry.
+        let last = self.last_written.get(&draft.subject).copied();
+        let named = match dice.below(10) {
+            0..=6 => last,
+            7 => Some(dice.pick(&self.made)?.entry.header().id()),
+            _ => None,
+        };
+        let height = Height::above(vec![Height::FIRST; usize::from(dice.chance(50))]);
+        let seen = Seen::new(named.into_iter().collect()).at(height);
+        draft.edit = if dice.chance(8) {
+            Edit::Remove(seen)
+        } else {
+            draft.edit.map_seen(|_, _| seen.clone())
+        };
+        let subject = draft.subject.clone();
         if dice.chance(10) || self.statements.is_empty() {
             // A voter's own write for the owner, under no statement.
             let by = dice.pick(&VOTERS)?;
             let change = self.w.mesh.change(self.who(by)?, self.w.owner, draft)?;
-            self.sign(
+            let entry = self.sign(
                 dice,
                 by,
                 PROJECT,
                 &Content::Change(Box::new(change)),
                 format!("{step}: owner write by {by}"),
             )?;
+            self.last_written.insert(subject, entry.header().id());
             return Ok(());
         }
         let stated = dice.pick(&self.statements)?;
@@ -488,13 +507,14 @@ impl History {
         };
         let mut change = self.w.mesh.change(self.who(by)?, made_for, draft)?;
         change.by = acts_by;
-        self.sign(
+        let entry = self.sign(
             dice,
             by,
             root,
             &Content::Change(Box::new(change)),
             format!("{step}: write by {by} under {under}"),
         )?;
+        self.last_written.insert(subject, entry.header().id());
         Ok(())
     }
 
@@ -663,7 +683,13 @@ impl History {
                 23..=27 => self.accept(dice, step)?,
                 28..=30 => self.state_key(dice, step)?,
                 31..=33 => self.raise(dice, step)?,
-                34..=61 => self.write(dice, step)?,
+                // A writer writes several times in a row, so its chain has
+                // entries that nothing else names.
+                34..=61 => {
+                    for _ in 0..=dice.below(4) {
+                        self.write(dice, step)?;
+                    }
+                }
                 62..=79 => self.remove(dice, step)?,
                 _ => self.receipt(dice, step)?,
             }
@@ -680,6 +706,10 @@ struct Tally {
     restarts: u64,
     stale_restarts: u64,
     clock_moves: u64,
+    /// Starts that did not read every entry.
+    from_notes: u64,
+    /// How many entries of a journal were not in memory at the end.
+    on_disk: usize,
     forked_histories: u64,
     /// Histories where the node that holds headers lacks the content of
     /// changes alone.
@@ -708,6 +738,8 @@ impl Tally {
         self.deliveries = self.deliveries.saturating_add(other.deliveries);
         self.restarts = self.restarts.saturating_add(other.restarts);
         self.stale_restarts = self.stale_restarts.saturating_add(other.stale_restarts);
+        self.from_notes = self.from_notes.saturating_add(other.from_notes);
+        self.on_disk = self.on_disk.saturating_add(other.on_disk);
         self.clock_moves = self.clock_moves.saturating_add(other.clock_moves);
         self.forked_histories = self.forked_histories.saturating_add(other.forked_histories);
         self.only_changes_withheld = self
@@ -839,6 +871,8 @@ fn deliver(
             tally.deliveries = tally.deliveries.saturating_add(1);
             if rough && dice.chance(6) {
                 w.mesh.restart(at)?;
+                let from_notes = w.mesh.node(at)?.in_memory().from_notes;
+                tally.from_notes = tally.from_notes.saturating_add(u64::from(from_notes));
                 tally.restarts = tally.restarts.saturating_add(1);
             }
             if rough && dice.chance(4) {
@@ -1123,6 +1157,10 @@ fn run(seed: u64, size: usize, tally: &mut Tally) -> Outcome {
     for receiver in &history.receivers {
         w.mesh.expire(*receiver)?;
         check_level(&w, *receiver)?;
+        let node = w.mesh.node(*receiver)?;
+        let left = node.journal().records().count();
+        let left = left.saturating_sub(node.in_memory().judged);
+        tally.on_disk = tally.on_disk.saturating_add(left);
     }
     let mut failures = contradictions(
         &w,
@@ -1215,6 +1253,7 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
     }
     println!(
         "histories {}, with a fork {}, deliveries {}, restarts {}, restarts on a stale disk {}, \
+         starts from notes {}, entries left on the disk {}, \
          clock moves {}, disagreements {}\nbeside headers: changes alone withheld in {}, final {}, \
          for now where a full holder is sure {}, covered and naming what it lacks {}, of which \
          withdrawn for a full holder {}",
@@ -1223,6 +1262,8 @@ fn every_node_stands_where_the_standing_function_puts_the_whole_set() -> Outcome
         tally.deliveries,
         tally.restarts,
         tally.stale_restarts,
+        tally.from_notes,
+        tally.on_disk,
         tally.clock_moves,
         failures.len(),
         tally.only_changes_withheld,

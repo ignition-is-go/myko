@@ -132,6 +132,11 @@ pub trait Journal {
         self.commit(batch)
     }
 
+    /// Whether [`Journal::commit_noted`] stores notes.
+    fn keeps_notes(&self) -> bool {
+        false
+    }
+
     /// Every note stored, ordered by name.
     ///
     /// # Errors

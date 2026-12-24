@@ -109,6 +109,19 @@ pub struct Node<J, S> {
     refused: BTreeSet<EntryId>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
+    from_notes: bool,
+}
+
+/// How much of its journal a node holds in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InMemory {
+    /// The entries whose standing can still change.
+    pub judged: usize,
+    /// The changes that something shown may still rest on.
+    pub shown: usize,
+    /// Whether the node opened from what the journal had noted. It read every
+    /// entry otherwise.
+    pub from_notes: bool,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -149,6 +162,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Some(marks) => restore(&mut journal, &marks, now)?,
             None => None,
         };
+        let from_notes = restored.is_some();
         let Memory {
             engine,
             state,
@@ -168,7 +182,19 @@ impl<J: Journal, S: Signer> Node<J, S> {
             levels,
             refused: BTreeSet::new(),
             failure: None,
+            from_notes,
         })
+    }
+
+    /// How many entries this node holds in memory. The rest are on the disk,
+    /// and the node reads one when an answer needs it.
+    #[must_use]
+    pub fn in_memory(&self) -> InMemory {
+        InMemory {
+            judged: self.engine.ids().count(),
+            shown: self.state.held(),
+            from_notes: self.from_notes,
+        }
     }
 
     /// Why this node is stopped, or `None` while it runs.
@@ -831,7 +857,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let mut drafts = Vec::new();
         for (ty, subject, rewrites) in self.state.unmigrated(root, package, at, to) {
             let subject = self.subject_at(&root, subject, package, to);
-            let mut rounds: Vec<(BTreeSet<Box<str>>, Vec<FieldEdit>)> = Vec::new();
+            let mut rounds: Vec<(BTreeSet<Arc<str>>, Vec<FieldEdit>)> = Vec::new();
             for rewrite in rewrites {
                 let value = rewrite
                     .value

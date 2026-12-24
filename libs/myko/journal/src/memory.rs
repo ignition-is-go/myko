@@ -73,6 +73,10 @@ impl Journal for MemoryJournal {
         Ok(())
     }
 
+    fn keeps_notes(&self) -> bool {
+        true
+    }
+
     fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
         Ok(self.notes.clone().into_iter().collect())
     }

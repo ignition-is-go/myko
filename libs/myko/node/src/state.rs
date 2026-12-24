@@ -41,6 +41,7 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
 
 use myko_entry::{
@@ -50,6 +51,7 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
 use crate::{
+    few::Few,
     level::{At, Rewrite},
     standing::Standing,
 };
@@ -111,7 +113,7 @@ impl PartialEq<Vec<u8>> for Alternate {
 /// Where a name replaces the entry it names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Scope {
-    Field(Box<str>),
+    Field(Arc<str>),
     Subject,
 }
 
@@ -152,11 +154,13 @@ impl SubjectKey {
 #[derive(Debug, Clone)]
 struct Write {
     /// `None` deletes the field or removes the subject.
-    value: Option<Vec<u8>>,
+    value: Option<Box<[u8]>>,
     height: Height,
     major: u32,
     /// Whether a migration wrote it.
     migrated: bool,
+    /// Whether no change replaces it at every level.
+    stands: bool,
 }
 
 /// One naming of an entry: where, by whom, at which major, and whether a
@@ -165,18 +169,15 @@ type Naming = (Scope, EntryId, u32, bool);
 
 #[derive(Debug, Default, Clone)]
 struct FieldState {
-    writes: BTreeMap<EntryId, Write>,
-    /// The writes that no change replaces at every level.
-    standing: BTreeSet<EntryId>,
+    writes: Few<EntryId, Write>,
 }
 
 #[derive(Debug, Default, Clone)]
 struct SubjectState {
-    fields: BTreeMap<Box<str>, FieldState>,
-    removals: BTreeMap<EntryId, Write>,
-    /// The removals that no change replaces in every field at every level.
-    standing: BTreeSet<EntryId>,
-    named: BTreeMap<EntryId, BTreeSet<Naming>>,
+    fields: Few<Arc<str>, FieldState>,
+    /// One stands until a change replaces it in every field at every level.
+    removals: Few<EntryId, Write>,
+    named: Few<EntryId, Few<Naming, ()>>,
     /// Whether some entry of the subject may have been left on the disk.
     folded: bool,
 }
@@ -191,7 +192,7 @@ impl SubjectState {
     /// this leaves out of the standing sets is never current.
     fn settled(&self, entry: &EntryId, write: &Write, field: Option<&str>) -> bool {
         self.named.get(entry).is_some_and(|names| {
-            names.iter().any(|(scope, _, by, migrated)| {
+            names.keys().any(|(scope, _, by, migrated)| {
                 *by == write.major
                     && (!migrated || write.migrated)
                     && match scope {
@@ -204,7 +205,7 @@ impl SubjectState {
 
     /// Brings the standing sets in line for `entry` where `scope` reaches.
     /// `fields` are the fields `entry` wrote.
-    fn settle(&mut self, entry: &EntryId, scope: &Scope, fields: &[Box<str>]) {
+    fn settle(&mut self, entry: &EntryId, scope: &Scope, fields: &[Arc<str>]) {
         let fields = match scope {
             Scope::Field(field) => std::slice::from_ref(field),
             Scope::Subject => fields,
@@ -215,12 +216,12 @@ impl SubjectState {
                 .get(field)
                 .and_then(|held| held.writes.get(entry))
                 .is_some_and(|write| !self.settled(entry, write, Some(field)));
-            if let Some(held) = self.fields.get_mut(field) {
-                if stands {
-                    held.standing.insert(*entry);
-                } else {
-                    held.standing.remove(entry);
-                }
+            if let Some(write) = self
+                .fields
+                .get_mut(field)
+                .and_then(|held| held.writes.get_mut(entry))
+            {
+                write.stands = stands;
             }
         }
         if *scope == Scope::Subject {
@@ -228,35 +229,31 @@ impl SubjectState {
                 .removals
                 .get(entry)
                 .is_some_and(|removal| !self.settled(entry, removal, None));
-            if stands {
-                self.standing.insert(*entry);
-            } else {
-                self.standing.remove(entry);
+            if let Some(removal) = self.removals.get_mut(entry) {
+                removal.stands = stands;
             }
         }
     }
 
     /// The standing writes of `field`.
     fn writes(&self, field: &str) -> impl Iterator<Item = (&EntryId, &Write)> {
-        self.fields.get(field).into_iter().flat_map(|held| {
-            held.standing
-                .iter()
-                .filter_map(|id| held.writes.get_key_value(id))
-        })
+        self.fields
+            .get(field)
+            .into_iter()
+            .flat_map(|held| held.writes.iter())
+            .filter(|(_, write)| write.stands)
     }
 
     /// The standing removals.
     fn removed(&self) -> impl Iterator<Item = (&EntryId, &Write)> {
-        self.standing
-            .iter()
-            .filter_map(|id| self.removals.get_key_value(id))
+        self.removals.iter().filter(|(_, removal)| removal.stands)
     }
 
     /// Whether a change that takes part at `at` replaces `entry`, written at
     /// `major`, in `field`. `None` asks for one that does in every field.
     fn replaced(&self, entry: &EntryId, major: u32, field: Option<&str>, at: At<'_>) -> bool {
         self.named.get(entry).is_some_and(|names| {
-            names.iter().any(|(scope, _, by, migrated)| {
+            names.keys().any(|(scope, _, by, migrated)| {
                 *by >= major
                     && at.takes(*by, *migrated)
                     && match scope {
@@ -287,7 +284,7 @@ impl SubjectState {
                     && !self.replaced(id, write.major, Some(field), at)
             })
             .map(|(id, write)| Alternate {
-                value: write.value.clone(),
+                value: write.value.as_ref().map(|value| value.to_vec()),
                 height: write.height,
                 entry: *id,
                 major: write.major,
@@ -340,13 +337,14 @@ impl SubjectState {
 /// `names` leaves out the entries that are on the disk.
 #[derive(Debug, Clone)]
 struct Contribution {
-    key: SubjectKey,
-    fields: Vec<Box<str>>,
+    key: Arc<SubjectKey>,
+    fields: Vec<Arc<str>>,
     removal: bool,
     names: Vec<(EntryId, Scope)>,
     major: u32,
     migrated: bool,
-    at: (ChainId, Sequence),
+    /// Its place, when a migration made it.
+    at: Option<Box<(ChainId, Sequence)>>,
 }
 
 impl Contribution {
@@ -362,7 +360,9 @@ impl Contribution {
 /// The merged state of every subject a node holds accepted changes of.
 #[derive(Debug, Default, Clone)]
 pub struct State {
-    subjects: BTreeMap<SubjectKey, SubjectState>,
+    subjects: BTreeMap<Arc<SubjectKey>, SubjectState>,
+    /// Each name of a package, a type or a field, once.
+    texts: BTreeSet<Arc<str>>,
     by_entry: BTreeMap<EntryId, Contribution>,
     /// The major of each permitted change that this node holds with its
     /// content and that does not stand. It takes no part in what is shown. A migration
@@ -564,7 +564,12 @@ impl State {
             .subjects
             .get(&stated.key)
             .and_then(|state| state.named.get(&id));
-        queue.extend(named.into_iter().flatten().map(|(_, by, _, _)| *by));
+        queue.extend(
+            named
+                .into_iter()
+                .flat_map(Few::keys)
+                .map(|(_, by, _, _)| *by),
+        );
         Ok(())
     }
 
@@ -589,7 +594,7 @@ impl State {
             .chain(state.removals.keys())
             .copied()
             .collect();
-        for (_, by, _, _) in state.named.values().flatten() {
+        for (_, by, _, _) in state.named.values().flat_map(Few::keys) {
             found.insert(*by);
         }
         for id in &found {
@@ -625,40 +630,39 @@ impl State {
         self.touched.insert(id);
         let major = stated.change.ty.major;
         let migrated = stated.migrated;
-        let state = self.subjects.entry(stated.key.clone()).or_default();
+        let key = self.key(&stated.key);
+        let state = self.subjects.entry(Arc::clone(&key)).or_default();
         let mut contribution = Contribution {
-            key: stated.key.clone(),
+            key,
             fields: Vec::new(),
             removal: false,
             names: Vec::new(),
             major,
             migrated,
-            at: stated.at,
+            at: migrated.then(|| Box::new(stated.at)),
         };
         let mut name = |seen: &Seen, scope: Scope, state: &mut SubjectState| {
             for named in seen.entries().iter().filter(|id| !on_disk.contains(id)) {
-                state
-                    .named
-                    .entry(*named)
-                    .or_default()
-                    .insert((scope.clone(), id, major, migrated));
+                if let Some(names) = state.named.or_default(*named) {
+                    names.insert((scope.clone(), id, major, migrated), ());
+                }
                 contribution.names.push((*named, scope.clone()));
             }
         };
         match &stated.change.edit {
             Edit::Fields(edits) => {
                 for edit in edits.edits() {
-                    let field: Box<str> = (*edit.field).into();
-                    let held = state.fields.entry(field.clone()).or_default();
-                    held.writes.insert(
-                        id,
-                        Write {
-                            value: edit.value.as_ref().map(|value| value.as_bytes().to_vec()),
-                            height: edit.seen.height(),
-                            major,
-                            migrated,
-                        },
-                    );
+                    let field = text(&mut self.texts, &edit.field);
+                    let write = Write {
+                        value: edit.value.as_ref().map(|value| value.as_bytes().into()),
+                        height: edit.seen.height(),
+                        major,
+                        migrated,
+                        stands: true,
+                    };
+                    if let Some(held) = state.fields.or_default(Arc::clone(&field)) {
+                        held.writes.insert(id, write);
+                    }
                     name(&edit.seen, Scope::Field(field.clone()), state);
                     contribution.fields.push(field);
                 }
@@ -671,6 +675,7 @@ impl State {
                         height: seen.height(),
                         major,
                         migrated,
+                        stands: true,
                     },
                 );
                 name(seen, Scope::Subject, state);
@@ -690,6 +695,17 @@ impl State {
         }
         state.settle(&id, &Scope::Subject, &contribution.fields);
         self.by_entry.insert(id, contribution);
+    }
+
+    /// `key` as the index holds it, with every name in it shared.
+    fn key(&mut self, key: &SubjectKey) -> Arc<SubjectKey> {
+        if let Some((held, _)) = self.subjects.get_key_value(key) {
+            return Arc::clone(held);
+        }
+        let mut key = key.clone();
+        key.ty.package = text(&mut self.texts, &key.ty.package);
+        key.ty.name = text(&mut self.texts, &key.ty.name);
+        Arc::new(key)
     }
 
     /// Whether nothing in memory needs `id`: it is replaced everywhere at
@@ -739,15 +755,14 @@ impl State {
             for field in &by.fields {
                 if let Some(held) = state.fields.get_mut(field) {
                     held.writes.remove(&id);
-                    held.standing.remove(&id);
                 }
             }
             state.removals.remove(&id);
-            state.standing.remove(&id);
             if !by.names.is_empty() {
                 self.witnesses.insert(id, by.names.len());
             }
-            for (_, namer, _, _) in state.named.remove(&id).into_iter().flatten() {
+            let named = state.named.remove(&id).unwrap_or_default();
+            for (_, namer, _, _) in named.keys().cloned() {
                 if let Some(namer_by) = self.by_entry.get_mut(&namer) {
                     namer_by.names.retain(|(named, _)| *named != id);
                     queue.push(namer);
@@ -760,6 +775,11 @@ impl State {
                 }
             }
         }
+    }
+
+    /// How many changes the index holds whole.
+    pub fn held(&self) -> usize {
+        self.by_entry.len()
     }
 
     /// Notes a change that is held and does not stand, when an index is
@@ -849,7 +869,8 @@ impl State {
 
     /// Takes in the names an entry on the disk made of entries in memory.
     fn witness(&mut self, id: EntryId, stated: &Stated, is_whole: impl Fn(&EntryId) -> bool) {
-        let state = self.subjects.entry(stated.key.clone()).or_default();
+        let key = self.key(&stated.key);
+        let state = self.subjects.entry(key).or_default();
         let (major, migrated) = (stated.change.ty.major, stated.migrated);
         let mut names = Vec::new();
         match &stated.change.edit {
@@ -866,11 +887,9 @@ impl State {
         names.retain(|(named, _)| is_whole(named));
         self.witnesses.insert(id, names.len());
         for (named, scope) in names {
-            state
-                .named
-                .entry(named)
-                .or_default()
-                .insert((scope.clone(), id, major, migrated));
+            if let Some(names) = state.named.or_default(named) {
+                names.insert((scope.clone(), id, major, migrated), ());
+            }
             let fields = wrote(&self.by_entry, &named, &stated.key);
             state.settle(&named, &scope, fields);
         }
@@ -888,7 +907,6 @@ impl State {
         for field in &contribution.fields {
             if let Some(held) = state.fields.get_mut(field) {
                 held.writes.remove(id);
-                held.standing.remove(id);
                 if held.writes.is_empty() {
                     state.fields.remove(field);
                 }
@@ -896,7 +914,6 @@ impl State {
         }
         if contribution.removal {
             state.removals.remove(id);
-            state.standing.remove(id);
         }
         for (named, scope) in contribution.names {
             let name = (scope, *id, contribution.major, contribution.migrated);
@@ -1079,7 +1096,7 @@ impl State {
                     && &*by.key.ty.package == package
                     && by.major == major
             })
-            .map(|(id, by)| (by.at, *id))
+            .map(|(id, by)| (&by.at, *id))
             .collect();
         entries.sort_unstable();
         entries.into_iter().map(|(_, id)| id).collect()
@@ -1226,7 +1243,7 @@ impl State {
             .fields
             .get(field)
             .into_iter()
-            .flat_map(|held| &held.writes)
+            .flat_map(|held| held.writes.iter())
             .filter(|(id, write)| {
                 write.migrated
                     && write.major < to
@@ -1240,16 +1257,26 @@ impl State {
     }
 }
 
+/// `name` as `texts` holds it.
+fn text(texts: &mut BTreeSet<Arc<str>>, name: &str) -> Arc<str> {
+    if let Some(held) = texts.get(name) {
+        return Arc::clone(held);
+    }
+    let name: Arc<str> = name.into();
+    texts.insert(Arc::clone(&name));
+    name
+}
+
 /// The fields `entry` wrote, when it changed the subject `key` names. A name
 /// reaches no further than its own subject.
 fn wrote<'a>(
     by_entry: &'a BTreeMap<EntryId, Contribution>,
     entry: &EntryId,
     key: &SubjectKey,
-) -> &'a [Box<str>] {
+) -> &'a [Arc<str>] {
     by_entry
         .get(entry)
-        .filter(|held| held.key == *key)
+        .filter(|held| *held.key == *key)
         .map_or(&[], |held| &held.fields)
 }
 
@@ -1350,8 +1377,8 @@ mod tests {
     fn by_the_rule(state: &SubjectState, field: &str, at: At<'_>) -> Vec<EntryId> {
         let writes = state.fields.get(field).into_iter();
         let mut current: Vec<_> = writes
-            .flat_map(|held| &held.writes)
-            .chain(&state.removals)
+            .flat_map(|held| held.writes.iter())
+            .chain(state.removals.iter())
             .filter(|(id, write)| {
                 at.takes(write.major, write.migrated)
                     && !state.replaced(id, write.major, Some(field), at)

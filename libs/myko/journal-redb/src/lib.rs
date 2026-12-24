@@ -53,6 +53,11 @@ const CHAINS: TableDefinition<&str, ()> = TableDefinition::new("chains");
 /// What the node asks to have kept beside the entries.
 const NOTES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("notes");
 
+/// How many threads read a long list of entries.
+const READERS: usize = 4;
+/// How many entries are not worth another thread.
+const FEW: usize = 256;
+
 const FORMAT_KEY: &str = "format";
 const LAYOUT_KEY: &str = "layout";
 const STARTS_KEY: &str = "starts";
@@ -691,6 +696,10 @@ impl Journal for RedbJournal {
         self.writing(|| self.commit_unguarded(&batch, &notes))
     }
 
+    fn keeps_notes(&self) -> bool {
+        true
+    }
+
     fn notes(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, JournalError> {
         self.guarded(|| self.notes_unguarded())
     }
@@ -769,9 +778,32 @@ impl RedbJournal {
         let read = self.db().map_err(storage)?.begin_read().map_err(storage)?;
         let records = read.open_table(RECORDS).map_err(storage)?;
         let set_aside = read.open_table(SET_ASIDE).map_err(storage)?;
-        ids.iter()
-            .filter_map(|id| Self::read_record(&records, &set_aside, &id.to_string()).transpose())
-            .collect()
+        let read = |ids: &[EntryId]| -> Result<Vec<Record>, JournalError> {
+            ids.iter()
+                .filter_map(|id| {
+                    Self::read_record(&records, &set_aside, &id.to_string()).transpose()
+                })
+                .collect()
+        };
+        // NOTE(ts): nearly all the time goes to checking each entry against
+        // its id, so a long list is shared out.
+        let readers = std::thread::available_parallelism().map_or(1, usize::from);
+        let share = ids.len().div_ceil(readers.min(READERS)).max(FEW);
+        if ids.len() <= share {
+            return read(ids);
+        }
+        std::thread::scope(|scope| {
+            let read = &read;
+            let shares: Vec<_> = ids
+                .chunks(share)
+                .map(|ids| scope.spawn(move || read(ids)))
+                .collect();
+            let mut found = Vec::with_capacity(ids.len());
+            for share in shares {
+                found.extend(share.join().map_err(|_| storage(PANICKED))??);
+            }
+            Ok(found)
+        })
     }
 
     fn commit_unguarded(&self, batch: &[Record], notes: &[Note]) -> Result<(), JournalError> {

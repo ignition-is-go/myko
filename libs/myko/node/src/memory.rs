@@ -46,7 +46,7 @@ const RUN: u8 = 2;
 const STATE: u8 = 3;
 
 /// How many entries a start reads from the journal at a time.
-const AT_ONCE: usize = 1024;
+const AT_ONCE: usize = 8192;
 
 pub struct Memory {
     pub engine: Engine,
@@ -301,6 +301,17 @@ pub fn read_all<J: Journal>(
             corrected.push(Record::new(record.durable().clone(), shelf));
         }
     }
+    let memory = |engine, state| Memory {
+        engine,
+        state,
+        levels,
+    };
+    if !journal.keeps_notes() {
+        if !corrected.is_empty() {
+            journal.commit(corrected)?;
+        }
+        return Ok(memory(engine, state));
+    }
     let mut notes = Notes::write(engine.all_marks(), state.all_marks(), []);
     let kept: BTreeSet<&[u8]> = notes.iter().map(|note| &*note.name).collect();
     let gone: Vec<Note> = stale
@@ -310,11 +321,7 @@ pub fn read_all<J: Journal>(
         .collect();
     notes.extend(gone);
     journal.commit_noted(corrected, notes)?;
-    Ok(Memory {
-        engine,
-        state,
-        levels,
-    })
+    Ok(memory(engine, state))
 }
 
 /// The key and the root of every chain in the journal.

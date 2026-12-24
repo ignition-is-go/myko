@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod env;
+mod few;
 mod level;
 mod memory;
 mod node;
@@ -18,7 +19,7 @@ mod verdict;
 
 pub use env::{Clock, Entropy, Env};
 pub use level::{Build, LevelReading, LevelRefused, Migration, Readiness, Upgrade};
-pub use node::{Disagreement, Draft, Identity, Node, WriteError};
+pub use node::{Disagreement, Draft, Identity, InMemory, Node, WriteError};
 pub use standing::{Standing, reference::standing};
 pub use state::{Alternate, Shown};
 pub use verdict::{Awaiting, Comparison, Fork, HeadReading, Lapse, Missing, Refusal, Verdict};

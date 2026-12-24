@@ -502,7 +502,7 @@ impl RootLevels {
 pub struct Rewrite {
     /// The type at the major the value was written at.
     pub ty: TypeName,
-    pub field: Box<str>,
+    pub field: Arc<str>,
     pub value: Option<Vec<u8>>,
     pub names: Vec<EntryId>,
 }
