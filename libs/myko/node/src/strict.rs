@@ -373,8 +373,6 @@ pub struct Attempt {
     pub term: Term,
     pub wish: Option<(RecordVersion, Motion)>,
     pub since: WallTime,
-    /// A voter's own round is above this one.
-    pub is_outranked: bool,
     heard: BTreeMap<NodeId, Promised>,
     promises: Vec<Promise>,
     proposal: Option<Proposal>,
@@ -387,7 +385,6 @@ impl Attempt {
             term,
             wish,
             since,
-            is_outranked: false,
             heard: BTreeMap::new(),
             promises: Vec::new(),
             proposal: None,
@@ -464,7 +461,6 @@ impl Attempt {
     /// one version.
     pub fn holds_the_round<S: Signer>(&self, seat: &Seat<'_, S>, memory: &Memory) -> bool {
         self.term.list == seat.list
-            && !self.is_outranked
             && seat.own_round(memory) == Some(self.term.round)
             && self.proposal.as_ref().is_some_and(|proposal| {
                 memory

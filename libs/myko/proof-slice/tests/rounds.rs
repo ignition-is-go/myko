@@ -1091,14 +1091,19 @@ impl<J: Disk> History<J> {
         if !is_stored {
             self.paper[at][record] = before;
         } else if let Some(open) = open {
-            let page = &mut self.paper[at][record];
+            let page = &self.paper[at][record];
             let shown: Vec<_> = open
                 .shown
                 .values()
                 .cloned()
                 .chain([(page.cast.clone(), page.newest)])
                 .collect();
-            if let Some((version, change)) = choice(&shown, open.wish.as_ref()) {
+            let next = choice(&shown, open.wish.as_ref());
+            // A level below the last one is refused, and only the round it
+            // leaves was stored.
+            let next = next.filter(|(version, change)| !self.lowers(record, *version, change));
+            let page = &mut self.paper[at][record];
+            if let Some((version, change)) = next {
                 page.promised = open.round;
                 page.cast = Some(Cast {
                     version,
@@ -1134,6 +1139,15 @@ impl<J: Disk> History<J> {
             return Err("a node knows what was never stored".into());
         }
         self.waits_as_the_page_says(at)
+    }
+
+    /// Whether `change` is a level below the one decided just before.
+    fn lowers(&self, record: usize, version: u64, change: &str) -> bool {
+        let level = |change: &str| self.motions.get(change).and_then(level_of);
+        self.decided(record, version - 1)
+            .iter()
+            .filter_map(|below| level(below))
+            .any(|below| level(change).is_some_and(|to| to < below))
     }
 
     /// After a failed commit a node answers no voter and asks nothing.

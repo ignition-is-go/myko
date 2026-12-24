@@ -283,16 +283,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Hears that the own round of `voter` is `own`. A voter behind this
     /// node's try is asked for the number after its own, since it promises no
     /// other. One that is not behind is why the try may fail.
-    fn lift(&mut self, voter: NodeId, record: &RecordId, own: Option<Round>) -> Step {
-        let Some(attempt) = self.deciding.attempts.get_mut(record) else {
+    fn lift(&self, voter: NodeId, record: &RecordId, own: Option<Round>) -> Step {
+        let Some(attempt) = self.deciding.attempts.get(record) else {
             return Step::default();
         };
         let asked = attempt.term.round;
         match own {
-            Some(own) if own > asked => {
-                attempt.is_outranked = true;
-                Outcome::Outranked(own).into()
-            }
+            Some(own) if own > asked => Outcome::Outranked(own).into(),
             _ if !attempt.waits_for(&voter) => Step::default(),
             // It gave this promise already, and the promise was lost or is
             // still on its way.
