@@ -1,0 +1,90 @@
+# The stored types of this crate, for each major at which one changed.
+# After a change run:  MYKO_STORED_TYPES=write cargo test --test stored_types
+# A major that was released is never edited.
+
+major 8
+
+at 8
+stored PermissionAuthority
+  actor: @PermissionAuditActor
+  changeId: string
+  id: string
+  mode: @PermissionChangeMode
+  reason: string
+  revision: u64
+stored PermissionGrant
+  allow: list<string>
+  authorityId: string
+  id: string
+  resource: @PermissionResource
+  subject: @PermissionGrantSubject
+stored PermissionGroup
+  authorityId: string
+  enabled: bool
+  id: string
+  name: string
+stored PermissionMembership
+  authorityId: string
+  groupId: string
+  id: string
+  principalId: string
+stored PermissionOverride
+  authorityId: string
+  grantee: @PermissionGrantee
+  id: string
+  rule: @PermissionRule
+stored PermissionPrincipal
+  authorityId: string
+  email: string? or default
+  enabled: bool
+  id: string
+  issuer: string
+  kind: @PermissionPrincipalKind
+  name: string
+  subject: string
+stored PermissionRole
+  authorityId: string
+  enabled: bool
+  id: string
+  name: string
+  rules: list<@PermissionRule>
+stored PermissionRoleBinding
+  authorityId: string
+  grantee: @PermissionGrantee
+  id: string
+  roleId: string
+stored PermissionRoleRule
+  authorityId: string
+  email: @PermissionEmailMatch
+  id: string
+  roleId: string
+type PermissionAuditActor enum
+  Operator: {identity: string}
+  Principal: {issuer: string, subject: string}
+type PermissionChangeMode enum
+  Administration: nothing
+  Bootstrap: nothing
+  Recovery: nothing
+type PermissionEffect enum
+  Allow: nothing
+  Deny: nothing
+type PermissionEmailMatch enum
+  Domain: string
+  Exact: string
+  Pattern: string
+type PermissionGrantSubject enum
+  Principal: string
+  Role: string
+type PermissionGrantee enum
+  Group: string
+  Principal: string
+type PermissionPrincipalKind enum
+  Agent: nothing
+  Service: nothing
+  User: nothing
+type PermissionResource
+  entityType: string
+  id: string
+type PermissionRule
+  effect: @PermissionEffect
+  scope: string

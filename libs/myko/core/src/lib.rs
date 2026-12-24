@@ -111,7 +111,7 @@ pub const WS_MAX_FRAME_SIZE_BYTES: usize = 1024 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 pub use core::saga;
 pub use core::{
-    command, common, graph, item, query, reflection, relationship, report, request, view,
+    command, common, graph, item, query, reflection, relationship, report, request, stored, view,
 };
 
 pub use erased_serde;
@@ -409,6 +409,9 @@ macro_rules! submit_message_event {
         });
     };
 }
+
+// The shapes of the rows this crate stores.
+stored_types!();
 
 #[cfg(test)]
 pub(crate) mod test_util {
