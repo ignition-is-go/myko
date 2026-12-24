@@ -13,8 +13,8 @@ use myko_entry::{
 use myko_journal::{Journal, JournalError};
 
 use super::{
-    BOOKMARK, EXTENT, End, GIVEN, Item, LABELS, Stage, Taken, WANTS, Walk, at_major, change_of,
-    facts::Labels, is_of, note_key,
+    BOOKMARK, EXTENT, End, GIVEN, Item, LABELS, Pass, Stage, Taken, WANTS, Walk, at_major,
+    change_of, facts::Labels, is_of, note_key,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -219,7 +219,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             root,
             source,
             stage: Stage::Entries,
-            resumed: false,
+            pass: Pass::Whole,
             after: None,
             is_bounded: false,
             until: None,
@@ -325,7 +325,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }) else {
             return;
         };
-        walk.resumed = !matches!(bookmark, Bookmark::Entries { after: None, .. });
+        if !matches!(bookmark, Bookmark::Entries { after: None, .. }) {
+            walk.pass = Pass::Rest;
+        }
         match bookmark {
             Bookmark::Entries {
                 after,
@@ -431,11 +433,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         let (root, source) = (walk.root, walk.source);
         let none = BTreeMap::new();
-        let noted = self.walks.bookmarks.get(&root).unwrap_or(&none);
+        let places = self.walks.bookmarks.get(&root).unwrap_or(&none);
         // NOTE(ts): the start is noted too while another source has a place.
         // Else a source that came to its end would go on from that place each
         // time, and one that is always cut never be asked for what is before.
-        let is_shared = noted
+        let is_shared = places
             .iter()
             .any(|(of, bookmark)| *of != source && *bookmark != Bookmark::START);
         let mut changed = BTreeMap::new();
@@ -443,9 +445,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Some(bookmark) => drop(changed.insert(source, Some(bookmark))),
             None if is_shared => drop(changed.insert(source, Some(Bookmark::START))),
             // No source has a place any more.
-            None => changed.extend(noted.keys().map(|of| (*of, None))),
+            None => changed.extend(places.keys().map(|of| (*of, None))),
         }
-        changed.retain(|of, bookmark| noted.get(of) != bookmark.as_ref());
+        changed.retain(|of, bookmark| places.get(of) != bookmark.as_ref());
         let notes = changed
             .iter()
             .map(|(of, bookmark)| {
@@ -1284,8 +1286,8 @@ impl Walk {
     /// Ends a walk that came to the end of what it asks. One that began in the
     /// middle goes through all of it first.
     fn end_pass(&mut self) {
-        if self.resumed {
-            self.resumed = false;
+        if self.pass == Pass::Rest {
+            self.pass = Pass::Whole;
             self.stage = Stage::Entries;
             self.after = None;
             self.is_bounded = false;

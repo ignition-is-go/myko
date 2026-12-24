@@ -172,14 +172,20 @@ impl Setting {
     }
 
     /// One walk after another from `from`, each cut after one reply, until
-    /// `to` holds half of what `from` does. `lie` changes each reply.
-    fn half(&mut self, from: Who, to: Who, mut lie: impl FnMut(&mut Reply)) -> Outcome {
+    /// `to` holds so many quarters of what `from` does. `lie` changes each reply.
+    fn some(
+        &mut self,
+        quarters: usize,
+        from: Who,
+        to: Who,
+        mut lie: impl FnMut(&mut Reply),
+    ) -> Outcome {
         let root = self.w.project;
         let source = self.w.mesh.node(from)?.key();
         let held = |s: &Self, who| -> Outcome<usize> {
             Ok(s.w.mesh.node(who)?.journal().records().count())
         };
-        while held(self, to)? < held(self, from)? / 2 {
+        while held(self, to)? < (held(self, from)? / 4).saturating_mul(quarters) {
             let mut walk = self.w.mesh.node(to)?.walk(root, source)?;
             let step = |_: &Ask, reply: &mut Reply| lie(reply);
             let mesh = &mut self.w.mesh;
@@ -341,7 +347,7 @@ fn each_way(s: &mut Setting, parts: &[Part]) -> Outcome {
         }
         let notes = disk(&s.w, s.cut)?.1;
         assert!(of_kind(&notes, b'b').is_empty());
-        for kind in [b'w', b'g', b'e'] {
+        for kind in *b"wge" {
             assert_eq!(of_kind(&notes, kind), of_kind(&wanted.1, kind));
         }
         assert_eq!(s.w.mesh.audit(s.cut)?, []);
@@ -383,7 +389,7 @@ fn a_walk_that_went_on_is_through_only_after_every_chain() -> Outcome {
     let mut s = setting(60)?;
     let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
     s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
-    s.half(one, to, |_| ())?;
+    s.some(2, one, to, |_| ())?;
     let new = s.write_first(one)?;
     // The other source goes on from there as well.
     for from in [one, two] {
@@ -401,7 +407,7 @@ fn a_source_that_never_came_back_hides_no_chain_of_another() -> Outcome {
     let (root, [gone, two], to) = (s.w.project, s.sources, s.cut);
     let new = s.write_first(two)?;
     s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
-    s.half(gone, to, |_| ())?;
+    s.some(2, gone, to, |_| ())?;
     assert!(!s.holds(to, &new)?);
     let source = s.w.mesh.node(two)?.key();
     for _ in 0..100 {
@@ -436,7 +442,7 @@ fn a_part_is_not_sure_by_the_word_of_a_source_that_is_not_believed() -> Outcome 
         // It leaves out the first chain. The one that is believed does not
         // say that it knows any part.
         let hidden = s.last_of_first()?;
-        s.half(liar, to, |reply| {
+        s.some(2, liar, to, |reply| {
             if let Reply::Entries {
                 entries, walked, ..
             } = reply
@@ -512,7 +518,7 @@ fn a_node_that_stops_copying_forgets_where_a_walk_was() -> Outcome {
     let mut s = setting(60)?;
     let (root, [one, _], to) = (s.w.project, s.sources, s.cut);
     s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
-    s.half(one, to, |_| ())?;
+    s.some(2, one, to, |_| ())?;
     assert_eq!(of_kind(&disk(&s.w, to)?.1, b'b').len(), 1);
     let source = s.w.mesh.node(one)?.key();
     let mut open = s.w.mesh.node(to)?.walk(root, source)?;
@@ -520,7 +526,7 @@ fn a_node_that_stops_copying_forgets_where_a_walk_was() -> Outcome {
     let stopped = disk(&s.w, to)?.1;
     assert!(of_kind(&stopped, b'b').is_empty());
     window(&mut s.w, &mut open, one, to)?;
-    assert!(disk(&s.w, to)?.1 == stopped);
+    assert_eq!(disk(&s.w, to)?.1, stopped);
     s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
     uncut(&mut s.w, one, to)?;
     assert!(s.w.mesh.node(to)?.missing(&root)?.is_empty());
@@ -533,7 +539,7 @@ fn a_source_that_refuses_keeps_its_place() -> Outcome {
     let mut s = setting(60)?;
     let (root, [one, _], to) = (s.w.project, s.sources, s.cut);
     s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
-    s.half(one, to, |_| ())?;
+    s.some(2, one, to, |_| ())?;
     let before = disk(&s.w, to)?.1;
     let source = s.w.mesh.node(one)?.key();
     let node = s.w.mesh.node_mut(to)?;
@@ -541,7 +547,7 @@ fn a_source_that_refuses_keeps_its_place() -> Outcome {
     assert!(node.ask(&mut walk, ROOM)?.is_some());
     node.take_reply(&mut walk, &Reply::Nothing.encode())?;
     assert_eq!(walk.end(), Some(End::Refused));
-    assert!(disk(&s.w, to)?.1 == before);
+    assert_eq!(disk(&s.w, to)?.1, before);
     Ok(())
 }
 
@@ -555,7 +561,7 @@ fn chains_that_nothing_names_are_passed_like_any_other() -> Outcome {
     for _ in 0..40 {
         s.write_first(one)?;
     }
-    let last = s.last_of_first()?;
+    let newest = s.last_of_first()?;
     let part = [Part::Of(Scope::Root)];
     let relay = guest(&mut s.w, one, "relay")?;
     s.w.mesh.node_mut(relay)?.want(root, part.clone())?;
@@ -596,7 +602,7 @@ fn chains_that_nothing_names_are_passed_like_any_other() -> Outcome {
             }
         }
         println!("{windows} replies, asks to {longest} bytes, notes to {largest}, {wanted} held");
-        assert!(s.holds(to, &last)?);
+        assert!(s.holds(to, &newest)?);
         assert!(longest < ROOM.saturating_mul(2), "{longest}");
         assert!(largest < ROOM.saturating_mul(2), "{largest}");
         least = windows.max(least);
@@ -659,10 +665,10 @@ fn the_other_branch_of_a_chain_comes_by_walks_that_are_cut() -> Outcome {
 /// A source that was not asked before goes on where another one was.
 #[test]
 fn another_source_goes_on_where_the_first_one_was() -> Outcome {
-    let mut s = setting(60)?;
+    let mut s = setting(200)?;
     let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
     s.w.mesh.node_mut(to)?.want(root, [Part::All])?;
-    s.half(one, to, |_| ())?;
+    s.some(3, one, to, |_| ())?;
     let held = s.w.mesh.node(to)?.journal().records().count();
     let source = s.w.mesh.node(two)?.key();
     let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
@@ -676,8 +682,13 @@ fn another_source_goes_on_where_the_first_one_was() -> Outcome {
 /// that the wanted changes wait for.
 #[test]
 fn headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut() -> Outcome {
-    let mut s = setting(200)?;
+    let mut s = setting(300)?;
     let (root, [one, _]) = (s.w.project, s.sources);
+    let mut wanted: Vec<EntryId> = Vec::new();
+    for writer in s.writers.iter_mut().step_by(3) {
+        wanted.extend(writer.last.as_ref().map(|last| last.header().id()));
+        writer.write(&mut s.w, &[one], "hidden")?;
+    }
     let relay = guest(&mut s.w, one, "relay")?;
     let to = guest(&mut s.w, one, "asker")?;
     s.w.mesh
@@ -688,12 +699,6 @@ fn headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut() -> Outcome 
     s.w.mesh.relay(one, relay, &signer, None)?;
     let part = Part::subject(&note(), &Subject::Entity("a".into()));
     s.w.mesh.node_mut(to)?.want(root, [part])?;
-    let wanted: Vec<EntryId> = s
-        .writers
-        .iter()
-        .step_by(3)
-        .filter_map(|writer| Some(writer.last.as_ref()?.header().id()))
-        .collect();
     let source = s.w.mesh.node(relay)?.key();
     for windows in 0..400_u32 {
         let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
@@ -708,8 +713,25 @@ fn headers_that_stay_in_question_do_not_hold_up_a_walk_that_is_cut() -> Outcome 
         }
         if left == 0 {
             println!("{windows} replies until all is judged");
+            break;
+        }
+        assert!(windows < 399, "{left} changes still wait");
+    }
+    // They are among the headers after some more, come to the end, and so begin
+    // again and bring what is new.
+    for _ in 0..5 {
+        let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+        window(&mut s.w, &mut walk, relay, to)?;
+    }
+    let new = s.write_first(one)?;
+    uncut(&mut s.w, one, relay)?;
+    for windows in 0..400_u32 {
+        let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
+        window(&mut s.w, &mut walk, relay, to)?;
+        if s.holds(to, &new)? {
+            println!("{windows} replies until the new one came");
             return Ok(());
         }
     }
-    Err("the walks never came to what the changes wait for".into())
+    Err("the walks never came to the end".into())
 }

@@ -108,6 +108,14 @@ pub enum End {
     BrokenOff,
 }
 
+/// How much of what it asks a walk goes through until it comes to the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Whole,
+    /// It began where another one was cut. A whole pass follows.
+    Rest,
+}
+
 /// One walk from one source, on the asker's side. A new one goes on where a
 /// lost one stopped, after the last reply that the node took.
 #[derive(Debug)]
@@ -115,9 +123,7 @@ pub struct Walk {
     root: Root,
     source: PublicKey,
     stage: Stage,
-    /// Whether this one began where another one was cut. It goes on from
-    /// there to the end, and then through all of it once.
-    resumed: bool,
+    pass: Pass,
     /// The source gave what it has of the chains up to this one.
     after: Option<ChainId>,
     /// Whether the last chain of the current ask is chosen.
