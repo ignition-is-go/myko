@@ -47,7 +47,7 @@ use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList, Opened,
     Place, PrincipalId, PublicKey, Receipt, Removed, Root, RuleSet, Sequence, Span, Statement,
-    WallTime, is_majority,
+    TypeName, WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -159,6 +159,11 @@ impl Kept {
     /// removal or a receipt.
     pub(crate) const fn is_hidden(&self) -> bool {
         matches!(self.body, Body::Withheld | Body::Unread(_))
+    }
+
+    /// Whether it is a change of something of type `ty`.
+    pub(crate) fn is_change_of(&self, ty: &TypeName) -> bool {
+        matches!(&self.body, Body::Read(Content::Change(change)) if change.ty == *ty)
     }
 
     pub(crate) fn statement(&self) -> Option<&Statement> {
@@ -554,7 +559,12 @@ fn permit_change<V: View>(
     let (key, root) = (&kept.key, &kept.root);
     let refused = |refusal: Refusal| Err(Verdict::Refused(refusal));
     let covers = |grant: &Grant| {
-        if grant.allows(Access::Write, &change.ty, &change.subject) {
+        // NOTE(ts): a holder of any grant may say what its own build reads.
+        // The level waits for every holder, so each must be able to answer.
+        let (reads, of_writer) = Control::reads(&change.writer);
+        if grant.allows(Access::Write, &change.ty, &change.subject)
+            || change.ty == reads && change.subject == of_writer
+        {
             Ok(())
         } else {
             refused(Refusal::OutsideGrant)

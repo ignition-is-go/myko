@@ -94,7 +94,10 @@ fn take(w: &mut World, to: Who, entries: &[&Entry]) -> Outcome {
 }
 
 fn shows(w: &World, who: Who, ty: &TypeName, id: &str, field: &str) -> Outcome<Shown> {
-    Ok(w.mesh.node(who)?.shown(w.project, ty, &entity(id), field))
+    Ok(w.mesh
+        .node(who)?
+        .shown(w.project, ty, &entity(id), field)
+        .value)
 }
 
 fn title(w: &World, who: Who, id: &str) -> Outcome<Shown> {
@@ -501,7 +504,10 @@ fn a_subject_is_the_same_at_every_level() -> Outcome {
     )?;
     for major in [1, 2] {
         assert_eq!(
-            w.mesh.node(a)?.shown(project, &link, &edge(major), "why"),
+            w.mesh
+                .node(a)?
+                .shown(project, &link, &edge(major), "why")
+                .value,
             value(b"NEW")
         );
     }
@@ -530,7 +536,7 @@ fn a_migrated_edge_is_the_same_edge_in_one_shape() -> Outcome {
     sync(&mut w, a, b)?;
     for node in [a, b] {
         assert_eq!(
-            w.mesh.node(node)?.shown(project, &link, &edge, "why"),
+            w.mesh.node(node)?.shown(project, &link, &edge, "why").value,
             value(b"OLD")
         );
     }
@@ -857,7 +863,7 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
         silent.insert(w.mesh.node(who)?.id(), None);
     }
     assert_eq!(
-        w.mesh.node(a)?.ready(&project)?.remove(&notes()),
+        w.mesh.node(a)?.ready(&project)?.value.remove(&notes()),
         Some(Readiness {
             level: 1,
             to: None,
@@ -875,6 +881,7 @@ fn a_level_rises_to_the_least_that_every_designated_node_reads() -> Outcome {
         Ok(w.mesh
             .node(a)?
             .ready(&project)?
+            .value
             .remove(&notes())
             .ok_or("notes have a level")?)
     };
@@ -1306,7 +1313,7 @@ fn a_node_that_said_two_things_reads_the_least() -> Outcome {
             },
         )?;
     }
-    let ready = w.mesh.node(a)?.ready(&project)?;
+    let ready = w.mesh.node(a)?.ready(&project)?.value;
     assert_eq!(ready.get(&notes()).and_then(|ready| ready.to), Some(2));
     Ok(())
 }

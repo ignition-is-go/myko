@@ -11,8 +11,6 @@ use myko_entry::{
 /// place that still waited for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Missing {
-    #[error("walks: the serving gate, replication by walk, and widening")]
-    Walks,
     #[error("strict commit: gathering votes between nodes, and one line of versions per record")]
     StrictCommit,
     #[error("node list change: applying a change, and walking through list versions")]

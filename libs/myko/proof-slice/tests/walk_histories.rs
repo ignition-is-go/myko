@@ -1,0 +1,1125 @@
+//! Random histories of nodes that copy parts of a root from each other.
+//!
+//! In each, the owner's nodes, two nodes with statements of their own, two
+//! nodes of a person with a grant and a phone of the owner write, remove,
+//! grant, withdraw, sign receipts, raise a level and fork, while every node
+//! walks any other in pieces, is stopped in the middle, and changes what it
+//! wants.
+//!
+//! After each reply two things are checked with what the harness knows and
+//! no node does. A node that says an answer is complete holds no header that
+//! hides a change of it. A node was given no content that the statements at
+//! the source did not let it read.
+//!
+//! At the end every node walks the owner's nodes. What it then holds and
+//! answers is compared with a plain reading of its scope: the changes of the
+//! whole set that its parts cover, and nothing else for a node that started
+//! with nothing.
+//!
+//! `MYKO_HISTORIES`, `MYKO_HISTORY_THREADS` and `MYKO_HISTORY_FROM` are as
+//! in the histories of standing.
+
+#![allow(clippy::panic_in_result_fn)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use myko_entry::{
+    Access, ActsBy, ActsFor, Authority, Change, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
+    FieldEdits, Grant, Holder, NodeId, Opened, Part, Payload, PrincipalId, Removal, Removed, Roles,
+    Root, Scope, Seen, Statement, Subject, TypeName, WallTime,
+};
+use myko_journal::Shelf;
+use myko_node::{Draft, Gap, Shown, Walk, WriteError};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
+
+const DEFAULT_HISTORIES: u64 = 300;
+const NOTES: [&str; 7] = ["x", "x/a", "x/a/b", "y", "y/a", "y/b", "z"];
+const FIELDS: [&str; 2] = ["title", "body"];
+const ROOMS: [usize; 5] = [1, 400, 1500, 5000, 200_000];
+
+struct Dice(u64);
+
+impl Dice {
+    const fn roll(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        let bound = u64::try_from(bound).unwrap_or(u64::MAX).max(1);
+        usize::try_from(self.roll().checked_rem(bound).unwrap_or(0)).unwrap_or(0)
+    }
+
+    fn chance(&mut self, percent: usize) -> bool {
+        self.below(100) < percent
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> Outcome<T> {
+        Ok(from
+            .get(self.below(from.len()))
+            .ok_or("nothing to pick from")?
+            .clone())
+    }
+}
+
+#[derive(Debug, Default)]
+struct Tally {
+    histories: u64,
+    walks: u64,
+    cut_walks: u64,
+    replies: u64,
+    restarts: u64,
+    rescoped: u64,
+    forks: u64,
+    complete: u64,
+    incomplete: u64,
+    compared: u64,
+    withheld: u64,
+    moved: u64,
+    swept: u64,
+}
+
+impl Tally {
+    fn add(&mut self, other: &Self) {
+        for (mine, theirs) in [
+            (&mut self.histories, other.histories),
+            (&mut self.walks, other.walks),
+            (&mut self.cut_walks, other.cut_walks),
+            (&mut self.replies, other.replies),
+            (&mut self.restarts, other.restarts),
+            (&mut self.rescoped, other.rescoped),
+            (&mut self.forks, other.forks),
+            (&mut self.complete, other.complete),
+            (&mut self.incomplete, other.incomplete),
+            (&mut self.compared, other.compared),
+            (&mut self.withheld, other.withheld),
+            (&mut self.moved, other.moved),
+            (&mut self.swept, other.swept),
+        ] {
+            *mine = mine.saturating_add(theirs);
+        }
+    }
+}
+
+struct History {
+    w: World,
+    dice: Dice,
+    servers: [Who; 3],
+    /// A designated node that copies only some parts.
+    phone: Who,
+    guests: [Who; 2],
+    /// Both nodes of one person.
+    persons: [Who; 2],
+    person: PrincipalId,
+    /// Every entry any node made, whole, with the root it sits under.
+    made: BTreeMap<EntryId, Entry>,
+    trace: Vec<String>,
+}
+
+fn link() -> TypeName {
+    TypeName::new(&note().package, "Link", 1)
+}
+
+fn note_ref(id: &str) -> myko_entry::EntityRef {
+    myko_entry::EntityRef {
+        ty: note(),
+        id: id.into(),
+    }
+}
+
+fn entity(id: &str) -> Subject {
+    Subject::Entity(id.into())
+}
+
+fn content_of(entry: &Entry) -> Option<Content> {
+    match entry.open() {
+        Ok(Opened::Content(content)) => Some(content),
+        _ => None,
+    }
+}
+
+fn change_of(entry: &Entry) -> Option<Change> {
+    match content_of(entry)? {
+        Content::Change(change) => Some(*change),
+        _ => None,
+    }
+}
+
+/// Whether two names are of one type, whatever their majors.
+fn same_type(one: &TypeName, other: &TypeName) -> bool {
+    (&one.package, &one.name) == (&other.package, &other.name)
+}
+
+fn scope_has(scope: &Scope, change: &Change) -> bool {
+    match scope {
+        Scope::Root => matches!(change.subject, Subject::Entity(_)),
+        Scope::Type(ty) => same_type(ty, &change.ty),
+        Scope::Subject { ty, subject } => {
+            same_type(ty, &change.ty)
+                && match (subject, &change.subject) {
+                    (Subject::Entity(one), Subject::Entity(other)) => one == other,
+                    (
+                        Subject::Edge { from, to },
+                        Subject::Edge {
+                            from: other_from,
+                            to: other_to,
+                        },
+                    ) => {
+                        same_type(&from.ty, &other_from.ty)
+                            && from.id == other_from.id
+                            && same_type(&to.ty, &other_to.ty)
+                            && to.id == other_to.id
+                    }
+                    _ => false,
+                }
+        }
+    }
+}
+
+/// The changes a part covers. `under` gives what a note contains.
+fn part_has(part: &Part, change: &Change, under: &dyn Fn(&str) -> BTreeSet<String>) -> bool {
+    match part {
+        Part::All => true,
+        Part::Of(scope) => scope_has(scope, change),
+        Part::Under(start) => {
+            same_type(&change.ty, &note())
+                && matches!(&change.subject, Subject::Entity(id) if under(&start.id).contains(&**id))
+        }
+        Part::Evidence | Part::These(_) => false,
+    }
+}
+
+impl History {
+    fn new(seed: u64) -> Outcome<Self> {
+        let (mut w, [a, b, c, phone]) = World::with([
+            ("a", EVERY_ROLE),
+            ("b", EVERY_ROLE),
+            ("c", EVERY_ROLE),
+            ("phone", Roles::default()),
+        ])?;
+        let guests = [w.mesh.start("guest")?, w.mesh.start("other")?];
+        let persons = [w.mesh.start("person")?, w.mesh.start("tablet")?];
+        let (person, founding) = w.mesh.found_principal(
+            persons[0],
+            &[(persons[0], EVERY_ROLE), (persons[1], EVERY_ROLE)],
+        )?;
+        for who in [a, b, c, persons[1]] {
+            w.mesh.deliver(who, &founding)?;
+        }
+        let mut history = Self {
+            made: BTreeMap::new(),
+            dice: Dice(seed),
+            servers: [a, b, c],
+            phone,
+            guests,
+            persons,
+            person,
+            trace: Vec::new(),
+            w,
+        };
+        for entry in history.w.foundings.clone().into_iter().chain([founding]) {
+            history.made.insert(entry.header().id(), entry);
+        }
+        let project = history.w.project;
+        for server in history.servers {
+            history
+                .w
+                .mesh
+                .node_mut(server)?
+                .want(project, [Part::All])?;
+        }
+        for who in history.partial() {
+            history.rescope(who)?;
+        }
+        Ok(history)
+    }
+
+    const fn partial(&self) -> [Who; 5] {
+        let ([one, other], [person, tablet]) = (self.guests, self.persons);
+        [self.phone, one, other, person, tablet]
+    }
+
+    fn everyone(&self) -> Vec<Who> {
+        self.servers.into_iter().chain(self.partial()).collect()
+    }
+
+    fn note(&mut self, what: String) {
+        self.trace.push(what);
+    }
+
+    fn part(&mut self) -> Outcome<Part> {
+        let id = self.dice.pick(&NOTES)?;
+        Ok(match self.dice.below(10) {
+            0 => Part::All,
+            1 => Part::Of(Scope::Root),
+            2 => Part::Of(Scope::Type(note())),
+            3 => Part::Of(Scope::Type(link())),
+            4..=6 => Part::Under(note_ref(self.dice.pick(&["x", "x", "y", "x/a"])?)),
+            _ => Part::Of(Scope::Subject {
+                ty: note(),
+                subject: entity(id),
+            }),
+        })
+    }
+
+    fn rescope(&mut self, who: Who) -> Outcome {
+        let mut parts = vec![self.part()?];
+        if self.dice.chance(40) {
+            parts.push(self.part()?);
+        }
+        self.note(format!("{who:?} wants {parts:?}"));
+        let project = self.w.project;
+        self.w.mesh.node_mut(who)?.want(project, parts)?;
+        self.w.mesh.audited(who)?;
+        self.check_claims(who)
+    }
+
+    fn draft(&mut self) -> Outcome<Draft> {
+        let id = self.dice.pick(&NOTES)?;
+        if self.dice.chance(12) {
+            let ends = (self.dice.pick(&NOTES)?, self.dice.pick(&NOTES)?);
+            return Ok(Draft {
+                ty: link(),
+                subject: Subject::Edge {
+                    from: note_ref(ends.0),
+                    to: note_ref(ends.1),
+                },
+                edit: Self::set("title", Some(b"linked"))?,
+                authority: Authority::Relaxed,
+            });
+        }
+        let edit = match self.dice.below(10) {
+            0 => Edit::Remove(Seen::default()),
+            1 | 2 => {
+                let above = self.dice.pick(&["x", "y", "x/a", "z"])?;
+                Self::set("in", Some(above.as_bytes()))?
+            }
+            3 => Self::set("in", None)?,
+            _ => {
+                let value = self.dice.below(1000).to_string();
+                let field = self.dice.pick(&FIELDS)?;
+                Self::set(field, Some(value.as_bytes()))?
+            }
+        };
+        Ok(Draft {
+            ty: note(),
+            subject: entity(id),
+            edit,
+            authority: Authority::Relaxed,
+        })
+    }
+
+    fn set(field: &str, value: Option<&[u8]>) -> Outcome<Edit> {
+        Ok(Edit::Fields(
+            FieldEdits::new(vec![FieldEdit {
+                field: field.into(),
+                value: value.map(Payload::new),
+                seen: Seen::default(),
+            }])
+            .ok_or("an edit names a field")?,
+        ))
+    }
+
+    /// Keeps what a node made. A node that may not write answers so, and
+    /// that is no failure of a history.
+    fn keep(&mut self, by: Who, made: Result<Entry, WriteError>) -> Outcome<Option<Entry>> {
+        match made {
+            Ok(entry) => {
+                self.note(format!(
+                    "{by:?} made {} at {:?}: {:?}",
+                    entry.header().id(),
+                    entry.header().number(),
+                    content_of(&entry)
+                ));
+                self.made.insert(entry.header().id(), entry.clone());
+                self.w.mesh.audited(by)?;
+                Ok(Some(entry))
+            }
+            Err(WriteError::NotAccepted(_) | WriteError::Level(_)) => Ok(None),
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    /// The statements `who` holds that name it, whole.
+    fn statements_of(&self, who: Who) -> Outcome<Vec<EntryId>> {
+        let id = self.w.mesh.node(who)?.id();
+        Ok(self
+            .made
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(content_of(entry), Some(Content::Statement(statement))
+                    if names(&statement, id))
+            })
+            .map(|(id, _)| *id)
+            .collect())
+    }
+
+    fn write(&mut self, by: Who) -> Outcome<Option<Entry>> {
+        let project = self.w.project;
+        let mut draft = self.draft()?;
+        if let myko_node::LevelReading::At(level) = self.w.mesh.level(by, project, &draft.ty)? {
+            draft.ty.major = level;
+        }
+        let person = self.person;
+        let made = if self.persons.contains(&by) {
+            self.w.mesh.node_mut(by)?.write_for(project, person, draft)
+        } else if self.guests.contains(&by) {
+            let statements = self.statements_of(by)?;
+            if statements.is_empty() {
+                return Ok(None);
+            }
+            let under = self.dice.pick(&statements)?;
+            self.w.mesh.node_mut(by)?.write_under(project, under, draft)
+        } else if self.dice.chance(70) {
+            self.w.mesh.node_mut(by)?.write_seen(project, draft)
+        } else {
+            self.w.mesh.node_mut(by)?.write(project, draft)
+        };
+        self.keep(by, made)
+    }
+
+    fn state(&mut self) -> Outcome {
+        let project = self.w.project;
+        let by = self.dice.pick(&self.servers.clone())?;
+        let id = self.dice.pick(&NOTES)?;
+        let ends = self.dice.pick(&[None, None, None, Some(400), Some(3000)])?;
+        let now = self.w.mesh.now().0;
+        let not_after = ends.map(|after: u64| WallTime(now.saturating_add(after)));
+        let statement = match self.dice.below(10) {
+            0 | 1 => {
+                let statements: Vec<_> = self
+                    .made
+                    .values()
+                    .filter(|entry| {
+                        matches!(content_of(entry), Some(Content::Statement(statement))
+                            if !matches!(*statement, Statement::Removal(_)))
+                    })
+                    .cloned()
+                    .collect();
+                if statements.is_empty() {
+                    return Ok(());
+                }
+                let gone = self.dice.pick(&statements)?;
+                let mut heads = Vec::new();
+                for who in self.partial() {
+                    let key = self.w.mesh.node(who)?.key();
+                    let chain = myko_entry::ChainId::of(&key, &project);
+                    if let myko_node::HeadReading::Current(head) =
+                        self.w.mesh.node(by)?.head(&chain)?
+                        && self.dice.chance(80)
+                    {
+                        heads.push(head);
+                    }
+                }
+                Statement::Removal(
+                    Removal::new(Removed::Statement(gone.header().id()), heads)
+                        .ok_or("a removal names each chain once")?,
+                )
+            }
+            2 => Statement::ActsFor(ActsFor {
+                node: self.w.mesh.node(self.guests[1])?.id(),
+                principal: self.w.owner,
+                not_before: None,
+                not_after,
+            }),
+            kind => Statement::Grant(Grant {
+                holder: if kind < 6 {
+                    Holder::Principal(self.person)
+                } else {
+                    let guest = self.dice.pick(&self.guests.clone())?;
+                    Holder::Node(self.w.mesh.node(guest)?.id())
+                },
+                access: self
+                    .dice
+                    .pick(&[Access::Write, Access::Write, Access::Read])?,
+                scope: match self.dice.below(5) {
+                    0 => Scope::Root,
+                    1 => Scope::Type(note()),
+                    2 => Scope::Type(link()),
+                    _ => Scope::Subject {
+                        ty: note(),
+                        subject: entity(id),
+                    },
+                },
+                not_before: None,
+                not_after,
+            }),
+        };
+        let made = self.w.mesh.node_mut(by)?.state(project, statement);
+        self.keep(by, made)?;
+        Ok(())
+    }
+
+    /// One node's disk is set back by one write, so it signs two entries
+    /// with one number. The lost one is held elsewhere.
+    fn fork(&mut self, tally: &mut Tally) -> Outcome {
+        let everyone = self.everyone();
+        let by = self.dice.pick(&everyone)?;
+        let disk = self.w.mesh.snapshot(by)?;
+        let Some(lost) = self.write(by)? else {
+            return Ok(());
+        };
+        let to = self.dice.pick(&self.servers.clone())?;
+        self.w.mesh.roll_back(by, disk)?;
+        if to == by {
+            return self.w.mesh.deliver(by, &lost).map(|_| ());
+        }
+        self.w.mesh.deliver(to, &lost)?;
+        self.note(format!("{by:?} forgot it, and {to:?} was handed it"));
+        self.write(by)?;
+        tally.forks = tally.forks.saturating_add(1);
+        Ok(())
+    }
+
+    /// The parts `who` may read at `source`, read plainly: from the entries
+    /// the source shows as accepted, the statements that name `who`, less
+    /// those that a removal it shows names and those out of their time.
+    fn may_read(&self, source: Who, who: Who) -> Outcome<Vec<Part>> {
+        if self.servers.contains(&who) || who == self.phone {
+            return Ok(vec![Part::All]);
+        }
+        let id = self.w.mesh.node(who)?.id();
+        let node = self.w.mesh.node(source)?;
+        let mut parts = Vec::new();
+        let mut gone = BTreeSet::new();
+        let now = self.w.mesh.now();
+        for record in node.journal().records() {
+            let (Shelf::Accepted, Delivery::Full(entry)) = (record.shelf, record.delivery()) else {
+                continue;
+            };
+            let Some(Content::Statement(statement)) = content_of(entry) else {
+                continue;
+            };
+            let holds = |holder: &Holder| match holder {
+                Holder::Node(node) => *node == id,
+                Holder::Principal(principal) => {
+                    *principal == self.person && self.persons.contains(&who)
+                }
+            };
+            let part = match &*statement {
+                Statement::Removal(removal) => {
+                    let Removed::Statement(statement) = removal.removes;
+                    gone.insert(statement);
+                    continue;
+                }
+                Statement::Grant(grant)
+                    if holds(&grant.holder) && grant.not_after.is_none_or(|end| now <= end) =>
+                {
+                    Part::Of(grant.scope.clone())
+                }
+                Statement::ActsFor(acts)
+                    if acts.node == id && acts.not_after.is_none_or(|end| now <= end) =>
+                {
+                    Part::All
+                }
+                _ => continue,
+            };
+            parts.push((entry.header().id(), part));
+        }
+        Ok(parts
+            .into_iter()
+            .filter(|(id, _)| !gone.contains(id))
+            .map(|(_, part)| part.plain())
+            .collect())
+    }
+
+    /// What `at` shows to be contained in each note, itself included, worked
+    /// out by trying every note until nothing is added.
+    fn under(&self, at: Who, start: &str) -> Outcome<BTreeSet<String>> {
+        let node = self.w.mesh.node(at)?;
+        let mut above = BTreeMap::new();
+        for id in NOTES {
+            let shown = node.shown(self.w.project, &note(), &entity(id), "in").value;
+            let named = match shown {
+                Shown::Value(value) | Shown::Older { value, .. } => Some(value),
+                Shown::Collision(alternates) => {
+                    alternates.into_iter().filter_map(|one| one.value).min()
+                }
+                _ => None,
+            };
+            let touched = !matches!(
+                node.shown(self.w.project, &note(), &entity(id), "title")
+                    .value,
+                Shown::Unknown
+            );
+            let container = match named {
+                Some(named) => Some(String::from_utf8(named)?),
+                None => id.rsplit_once('/').map(|(above, _)| above.to_owned()),
+            };
+            if let Some(container) = container.filter(|_| touched) {
+                above.insert(id.to_owned(), container);
+            }
+        }
+        let mut found = BTreeSet::from([start.to_owned()]);
+        loop {
+            let more: Vec<_> = above
+                .iter()
+                .filter(|(id, container)| found.contains(*container) && !found.contains(*id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            if more.is_empty() {
+                return Ok(found);
+            }
+            found.extend(more);
+        }
+    }
+
+    /// Fails when `who` says an answer is complete and holds a header that
+    /// hides a change of it.
+    fn check_claims(&self, who: Who) -> Outcome {
+        let node = self.w.mesh.node(who)?;
+        let project = self.w.project;
+        let mut hidden = Vec::new();
+        for record in node.journal().records() {
+            if let Delivery::Withheld(header) = record.delivery()
+                && let Some(entry) = self.made.get(&header.id())
+                && let Some(change) = change_of(entry)
+            {
+                hidden.push((header.id(), change));
+            }
+        }
+        let mut parts: Vec<_> = NOTES
+            .iter()
+            .map(|id| Scope::Subject {
+                ty: note(),
+                subject: entity(id),
+            })
+            .chain([Scope::Root, Scope::Type(note()), Scope::Type(link())])
+            .map(Part::Of)
+            .collect();
+        parts.push(Part::All);
+        for part in parts {
+            if !node.gaps(&project, &part).is_empty() {
+                continue;
+            }
+            for (id, change) in &hidden {
+                if part_has(&part, change, &|_| BTreeSet::new()) {
+                    return Err(format!("{who:?} calls {part:?} complete and lacks {id}").into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails when `to` was given content that the statements at `from` did
+    /// not let it read.
+    fn check_given(&self, from: Who, to: Who, had: &BTreeSet<EntryId>, may: &[Part]) -> Outcome {
+        let node = self.w.mesh.node(to)?;
+        let id = node.id();
+        let full = full(&self.w, to)?;
+        let bases: BTreeSet<_> = full
+            .iter()
+            .filter_map(|id| change_of(self.made.get(id)?))
+            .filter_map(|change| match change.by {
+                ActsBy::Statement(id) | ActsBy::Grant { grant: id, .. } => Some(id),
+                ActsBy::Designation(_) => None,
+            })
+            .collect();
+        for given in full.difference(had) {
+            let entry = self.made.get(given).ok_or("an entry nobody made")?;
+            let allowed = match content_of(entry) {
+                Some(Content::Change(change)) => {
+                    let evidence = &*change.ty.package == myko_entry::CONTROL
+                        && !change.ty.name.contains("reads");
+                    evidence
+                        || may
+                            .iter()
+                            .any(|part| part_has(part, &change, &|_| BTreeSet::new()))
+                }
+                Some(Content::Statement(statement)) => match &*statement {
+                    Statement::Removal(_) | Statement::LendingAccepted(_) => true,
+                    statement => {
+                        may.contains(&Part::All)
+                            || names(statement, id)
+                            || matches!(statement, Statement::Grant(grant)
+                                if grant.holder == Holder::Principal(self.person)
+                                    && self.persons.contains(&to))
+                            || bases.contains(given)
+                    }
+                },
+                _ => true,
+            };
+            if !allowed {
+                return Err(format!(
+                    "{from:?} gave {to:?} {given}, which it may not read: {:?}, of {may:?}",
+                    content_of(entry)
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// One walk, cut after `most` replies.
+    fn walk(&mut self, from: Who, to: Who, most: usize, room: usize, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let source = self.w.mesh.node(from)?.key();
+        let mut walk: Walk = self.w.mesh.node(to)?.walk(project, source);
+        self.note(format!("{to:?} walks {from:?}, {most} replies of {room}"));
+        tally.walks = tally.walks.saturating_add(1);
+        for _ in 0..most {
+            let had = full(&self.w, to)?;
+            // Read first: a walk moves no statement at the source.
+            let may = self.may_read(from, to)?;
+            let Some(taken) = self.w.mesh.step(&mut walk, from, to, room, |_| ())? else {
+                return Ok(());
+            };
+            tally.replies = tally.replies.saturating_add(1);
+            if may.is_empty() && !taken.is_empty() {
+                return Err(format!("{from:?} answered {to:?}, which may read nothing").into());
+            }
+            self.check_given(from, to, &had, &may)?;
+            self.check_claims(to)?;
+        }
+        if !walk.is_done() {
+            tally.cut_walks = tally.cut_walks.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// A walk to its end. It fails when that takes more replies than any
+    /// history here can need.
+    fn walk_whole(&mut self, from: Who, to: Who, tally: &mut Tally) -> Outcome {
+        let room = self.dice.pick(&[300, 3000, 200_000])?;
+        let cut = tally.cut_walks;
+        self.walk(from, to, 3000, room, tally)?;
+        if tally.cut_walks != cut {
+            return Err(format!("the walk of {to:?} from {from:?} did not end").into());
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, tally: &mut Tally) -> Outcome {
+        self.w.mesh.advance(10);
+        let everyone = self.everyone();
+        let (one, other) = (self.dice.pick(&everyone)?, self.dice.pick(&everyone)?);
+        match self.dice.below(100) {
+            0..=29 => {
+                self.write(one)?;
+            }
+            30..=41 => self.state()?,
+            42..=47 => {
+                let by = self.dice.pick(&self.servers.clone())?;
+                let project = self.w.project;
+                let made = self.w.mesh.node_mut(by)?.sign_receipt(project);
+                self.keep(by, made)?;
+            }
+            48..=50 => self.fork(tally)?,
+            51..=55 => {
+                let who = self.dice.pick(&self.partial())?;
+                self.rescope(who)?;
+                tally.rescoped = tally.rescoped.saturating_add(1);
+            }
+            56..=59 => {
+                self.note(format!("{one:?} restarts"));
+                self.w.mesh.restart(one)?;
+                self.check_claims(one)?;
+                tally.restarts = tally.restarts.saturating_add(1);
+            }
+            60..=61 => {
+                let project = self.w.project;
+                let package = note().package;
+                let server = self.dice.pick(&self.servers.clone())?;
+                if let Ok(entry) = self.w.mesh.raise(server, project, &[(&*package, 2)]) {
+                    self.keep(server, Ok(entry))?;
+                }
+            }
+            62..=65 => self.sweep(tally)?,
+            _ if one != other => {
+                let most = self.dice.pick(&[1, 2, 3, 5, 50])?;
+                let room = self.dice.pick(&ROOMS)?;
+                self.walk(one, other, most, room, tally)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Has a node sweep, often after a removal it saw. Only a node of the
+    /// owner may remove anything, and only what a removed note contained.
+    fn sweep(&mut self, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let everyone = self.everyone();
+        let mut by = self.dice.pick(&everyone)?;
+        if self.dice.chance(60) {
+            by = self.dice.pick(&self.servers.clone())?;
+            let mut draft = self.draft()?;
+            draft.ty = note();
+            draft.subject = entity(self.dice.pick(&["x", "x/a", "y"])?);
+            draft.edit = Edit::Remove(Seen::default());
+            if let myko_node::LevelReading::At(level) = self.w.mesh.level(by, project, &note())? {
+                draft.ty.major = level;
+            }
+            let made = self.w.mesh.node_mut(by)?.write_seen(project, draft);
+            self.keep(by, made)?;
+        }
+        let mut contents = BTreeMap::new();
+        for id in NOTES {
+            contents.insert(id, self.under(by, id)?);
+        }
+        let live: BTreeSet<_> = NOTES
+            .into_iter()
+            .filter(|id| self.is_live(by, id).unwrap_or(true))
+            .collect();
+        let swept = self.w.mesh.node_mut(by)?.sweep(project)?;
+        if !swept.is_empty() && !self.servers.contains(&by) && by != self.phone {
+            return Err(format!("{by:?} swept and is no node of the owner").into());
+        }
+        for entry in swept {
+            tally.swept = tally.swept.saturating_add(1);
+            let change = change_of(&entry).ok_or("a sweep writes changes")?;
+            let Subject::Entity(id) = &change.subject else {
+                return Err("a sweep removed an edge".into());
+            };
+            let orphan = contents.iter().any(|(above, under)| {
+                *above != &**id && !live.contains(above) && under.contains(&**id)
+            });
+            if !orphan {
+                return Err(format!("{by:?} swept {id}, which nothing removed contained").into());
+            }
+            self.keep(by, Ok(entry))?;
+        }
+        Ok(())
+    }
+
+    fn is_live(&self, at: Who, id: &str) -> Outcome<bool> {
+        let node = self.w.mesh.node(at)?;
+        Ok(FIELDS.iter().chain(&["in"]).any(|field| {
+            !matches!(
+                node.shown(self.w.project, &note(), &entity(id), field)
+                    .value,
+                Shown::Absent | Shown::Unknown
+            )
+        }))
+    }
+
+    /// Has the owner's nodes copy from every node until none has anything
+    /// for another.
+    fn settle(&mut self, tally: &mut Tally) -> Outcome {
+        for _ in 0..8 {
+            let before: Vec<_> = self
+                .servers
+                .iter()
+                .map(|who| Ok(full(&self.w, *who)?.len()))
+                .collect::<Outcome<_>>()?;
+            for to in self.servers {
+                for from in self.everyone() {
+                    if from != to {
+                        self.walk_whole(from, to, tally)?;
+                    }
+                }
+            }
+            let after: Vec<_> = self
+                .servers
+                .iter()
+                .map(|who| Ok(full(&self.w, *who)?.len()))
+                .collect::<Outcome<_>>()?;
+            if before == after {
+                return Ok(());
+            }
+        }
+        Err("the owner's nodes did not settle".into())
+    }
+
+    /// Compares how one entry stands, and what its subject shows.
+    fn compare_entry(&self, who: Who, whole: Who, id: &EntryId, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let (node, reference) = (self.w.mesh.node(who)?, self.w.mesh.node(whole)?);
+        let (one, other) = (node.standing_of(id), reference.standing_of(id));
+        let verdict = |standing: Option<myko_node::Standing>| standing.map(|now| now.verdict);
+        if verdict(one.clone()) != verdict(other.clone()) {
+            return Err(format!("{who:?} has {id} as {one:?} and not as {other:?}").into());
+        }
+        let Some(change) = self.made.get(id).and_then(change_of) else {
+            return Ok(());
+        };
+        for field in FIELDS.iter().chain(&["in"]) {
+            let one = node
+                .shown(project, &change.ty, &change.subject, field)
+                .value;
+            let other = reference
+                .shown(project, &change.ty, &change.subject, field)
+                .value;
+            if one != other {
+                return Err(format!(
+                    "{who:?} shows {one:?} and not {other:?} for {:?} {field}",
+                    change.subject
+                )
+                .into());
+            }
+            tally.compared = tally.compared.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Compares what `who` holds and answers with the plain reading of its
+    /// scope over what the owner's node `whole` holds.
+    fn compare(&self, who: Who, whole: Who, fresh: bool, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let may = self.may_read(whole, who)?;
+        let (node, reference) = (self.w.mesh.node(who)?, self.w.mesh.node(whole)?);
+        let (mine, theirs) = (full(&self.w, who)?, full(&self.w, whole)?);
+        let wants: Vec<Part> = node.wants(&project).cloned().collect();
+        let mut contents = BTreeMap::new();
+        for id in NOTES {
+            contents.insert(id.to_owned(), self.under(whole, id)?);
+        }
+        let under = |id: &str| contents.get(id).cloned().unwrap_or_default();
+        let granted =
+            |part: &Part| match part {
+                Part::All => may.contains(&Part::All),
+                Part::Under(_) => may.contains(&Part::All) || may.contains(&Part::Of(Scope::Root)),
+                Part::Of(Scope::Subject { ty, .. }) => may.contains(part)
+                    || may.contains(&Part::All)
+                    || may.contains(&Part::Of(Scope::Root))
+                    || may.iter().any(
+                        |one| matches!(one, Part::Of(Scope::Type(other)) if same_type(ty, other)),
+                    ),
+                _ => may.contains(part) || may.contains(&Part::All),
+            };
+        let mut expected = BTreeSet::new();
+        for part in wants.iter().filter(|part| granted(part)) {
+            let gaps = node.gaps(&project, part);
+            if !gaps.is_empty() {
+                let unjudged: Vec<_> = gaps
+                    .iter()
+                    .filter_map(|gap| match gap {
+                        Gap::Unjudged(id) => {
+                            Some((node.standing_of(id), reference.standing_of(id)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                return Err(
+                    format!("{who:?} is not sure of {part:?}: {gaps:?} {unjudged:?}").into(),
+                );
+            }
+            tally.complete = tally.complete.saturating_add(1);
+            for id in &theirs {
+                if let Some(change) = self.made.get(id).and_then(change_of)
+                    && part_has(part, &change, &under)
+                {
+                    expected.insert(*id);
+                }
+            }
+            let (mut one, mut other) = (
+                node.list(project, part).value,
+                reference.list(project, part).value,
+            );
+            one.sort();
+            other.sort();
+            if one != other {
+                return Err(format!("{who:?} lists {one:?} in {part:?} and not {other:?}").into());
+            }
+        }
+        for part in wants.iter().filter(|part| !granted(part)) {
+            if fresh && node.gaps(&project, part).is_empty() {
+                return Err(format!("{who:?} is sure of {part:?} and may not read it").into());
+            }
+            tally.incomplete = tally.incomplete.saturating_add(1);
+        }
+        if let Some(lacks) = expected.difference(&mine).next() {
+            return Err(format!("{who:?} lacks {lacks} of what it wants, {wants:?}").into());
+        }
+        for id in &expected {
+            self.compare_entry(who, whole, id, tally)?;
+        }
+        if fresh {
+            for id in mine.difference(&expected) {
+                let entry = self.made.get(id).ok_or("an entry nobody made")?;
+                if let Some(change) = change_of(entry)
+                    && &*change.ty.package != myko_entry::CONTROL
+                {
+                    return Err(format!("{who:?} holds {id}, which it does not want").into());
+                }
+            }
+        }
+        for record in node.journal().records() {
+            if matches!(record.delivery(), Delivery::Withheld(_)) {
+                tally.withheld = tally.withheld.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, tally: &mut Tally) -> Outcome {
+        self.settle(tally)?;
+        let [a, b, c] = self.servers;
+        for other in [b, c] {
+            if full(&self.w, a)? != full(&self.w, other)? {
+                return Err(format!("{a:?} and {other:?} walked the same and differ").into());
+            }
+        }
+        for server in self.servers {
+            let gaps = self.w.mesh.node(server)?.gaps(&self.w.project, &Part::All);
+            if !gaps.is_empty() {
+                return Err(format!("{server:?} is not sure of everything: {gaps:?}").into());
+            }
+        }
+        for who in self.partial() {
+            if self.dice.chance(30) {
+                self.rescope(who)?;
+                tally.moved = tally.moved.saturating_add(1);
+            }
+            let first = self.dice.pick(&self.servers.clone())?;
+            if self.dice.chance(50) {
+                let room = self.dice.pick(&ROOMS)?;
+                self.walk(first, who, 2, room, tally)?;
+                self.w.mesh.restart(who)?;
+            }
+            let second = self.dice.pick(&self.servers.clone())?;
+            self.walk_whole(second, who, tally)?;
+            self.compare(who, a, false, tally)
+                .map_err(|failure| format!("after its last walk: {failure}"))?;
+            let twin = self.w.mesh.blank_twin(who)?;
+            let parts: Vec<_> = self
+                .w
+                .mesh
+                .node(who)?
+                .wants(&self.w.project)
+                .cloned()
+                .collect();
+            let project = self.w.project;
+            self.w.mesh.node_mut(twin)?.want(project, parts)?;
+            self.twin_walk(first, twin, who, tally)?;
+        }
+        Ok(())
+    }
+
+    /// Has a node in the place of `who`, with nothing, copy the same from
+    /// `from`, and compares it alike.
+    fn twin_walk(&mut self, from: Who, twin: Who, who: Who, tally: &mut Tally) -> Outcome {
+        let project = self.w.project;
+        let room = self.dice.pick(&[1500, 200_000])?;
+        self.w.mesh.walk_in(from, twin, project, room)?;
+        let stand_in = std::mem::replace(self.seat_of(who)?, twin);
+        let outcome = self.compare(twin, self.servers[0], true, tally);
+        *self.seat_of(twin)? = stand_in;
+        outcome.map_err(|failure| format!("a twin of {who:?} from nothing: {failure}").into())
+    }
+
+    /// Where the cast has `who`.
+    fn seat_of(&mut self, who: Who) -> Outcome<&mut Who> {
+        std::iter::once(&mut self.phone)
+            .chain(&mut self.guests)
+            .chain(&mut self.persons)
+            .find(|seat| **seat == who)
+            .ok_or_else(|| "not one that copies parts".into())
+    }
+}
+
+fn names(statement: &Statement, id: NodeId) -> bool {
+    match statement {
+        Statement::Grant(grant) => grant.holder == Holder::Node(id),
+        Statement::ActsFor(acts) => acts.node == id,
+        _ => false,
+    }
+}
+
+/// The entries `who` holds whole under the project.
+fn full(w: &World, who: Who) -> Outcome<BTreeSet<EntryId>> {
+    let journal = w.mesh.node(who)?.journal();
+    let under: BTreeMap<_, Root> = journal
+        .records()
+        .filter_map(|record| Some((record.header().chain(), record.header().opening()?.1)))
+        .collect();
+    Ok(journal
+        .records()
+        .filter(|record| under.get(&record.header().chain()) == Some(&w.project))
+        .filter(|record| matches!(record.delivery(), Delivery::Full(_)))
+        .map(|record| record.header().id())
+        .collect())
+}
+
+fn run(number: u64, tally: &mut Tally) -> Outcome {
+    let seed = number.wrapping_mul(7919).wrapping_add(31);
+    let mut history = History::new(seed)?;
+    let size = [6, 12, 20, 35, 60]
+        .get(usize::try_from(number % 5).unwrap_or(0))
+        .copied()
+        .unwrap_or(20);
+    let mut outcome = Ok(());
+    for _ in 0..size {
+        outcome = history.act(tally);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    let outcome = outcome.and_then(|()| history.finish(tally));
+    tally.histories = tally.histories.saturating_add(1);
+    outcome.map_err(|failure| {
+        format!(
+            "history {number}, size {size}\n  {}\n{failure}",
+            history.trace.join("\n  ")
+        )
+        .into()
+    })
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+#[test]
+fn every_node_holds_and_answers_what_its_scope_covers() -> Outcome {
+    let histories = setting("MYKO_HISTORIES", DEFAULT_HISTORIES);
+    let threads = setting("MYKO_HISTORY_THREADS", 2).max(1);
+    let first = setting("MYKO_HISTORY_FROM", 0);
+    let mut workers = Vec::new();
+    for thread in 0..threads {
+        workers.push(std::thread::spawn(move || {
+            let mut tally = Tally::default();
+            let mut failures = Vec::new();
+            for number in (0..histories).filter(|number| number % threads == thread) {
+                if let Err(failure) = run(first.saturating_add(number), &mut tally) {
+                    failures.push(failure.to_string());
+                }
+            }
+            (tally, failures)
+        }));
+    }
+    let mut tally = Tally::default();
+    let mut failures = Vec::new();
+    for worker in workers {
+        let (counted, failed) = worker.join().map_err(|_| "a worker stopped")?;
+        tally.add(&counted);
+        failures.extend(failed);
+    }
+    println!("{tally:?}, failures {}", failures.len());
+    let mut kinds: BTreeMap<String, (usize, &str)> = BTreeMap::new();
+    for failure in &failures {
+        let last = failure.lines().last().unwrap_or_default();
+        let kind = last.chars().filter(|one| !one.is_ascii_hexdigit());
+        let first = failure.lines().next().unwrap_or_default();
+        let (count, _) = kinds.entry(kind.take(60).collect()).or_insert((0, first));
+        *count = count.saturating_add(1);
+    }
+    for (kind, (count, such_as)) in kinds {
+        println!("  {count} of {kind}, such as {such_as}");
+    }
+    if let Some(shortest) = failures.iter().min_by_key(|failure| failure.len()) {
+        println!("{shortest}");
+        return Err(format!("{} histories fail", failures.len()).into());
+    }
+    // The histories reach what they are for.
+    for (name, count) in [
+        ("cut walks", tally.cut_walks),
+        ("restarts", tally.restarts),
+        ("changed scopes", tally.rescoped),
+        ("forks", tally.forks),
+        ("answers that are complete", tally.complete),
+        ("answers that are not", tally.incomplete),
+        ("values compared", tally.compared),
+        ("headers", tally.withheld),
+        ("sweeps", tally.swept),
+    ] {
+        assert!(count > 0 || histories < DEFAULT_HISTORIES, "no {name}");
+    }
+    Ok(())
+}

@@ -14,7 +14,7 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, Content, Control, Delivery, Entry, EntryId, MigrationId, NodeId, Opened,
+    Authority, Content, Control, Delivery, EntityRef, Entry, EntryId, MigrationId, NodeId, Opened,
     RecordVersion, Root, TypeName,
 };
 use myko_journal::Record;
@@ -26,6 +26,14 @@ use crate::standing::Standing;
 ///
 /// It must be pure. Two nodes that migrate one value then write one value.
 pub type Upgrade = Arc<dyn Fn(&TypeName, &str, &[u8]) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Reads which entity one entity of a type is contained in, from its id and
+/// from its fields as the node shows them.
+///
+/// It must be pure, and every node that follows the containment must answer
+/// alike. An entity it gives `None` for is contained in nothing.
+pub type Container =
+    Arc<dyn Fn(&str, &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<EntityRef> + Send + Sync>;
 
 /// A type by its package and its name, whatever its major.
 type TypeKey = (Arc<str>, Arc<str>);
@@ -43,6 +51,7 @@ pub struct Build {
     fields: BTreeMap<TypeKey, BTreeSet<Arc<str>>>,
     controls: BTreeSet<Arc<str>>,
     requires: BTreeMap<(Arc<str>, u32), BTreeMap<Arc<str>, u32>>,
+    containers: BTreeMap<TypeKey, Container>,
 }
 
 impl fmt::Debug for Build {
@@ -66,6 +75,7 @@ impl Build {
             fields: BTreeMap::new(),
             controls: BTreeSet::new(),
             requires: BTreeMap::new(),
+            containers: BTreeMap::new(),
         }
     }
 
@@ -83,6 +93,7 @@ impl Build {
             fields: BTreeMap::new(),
             controls: BTreeSet::new(),
             requires: BTreeMap::new(),
+            containers: BTreeMap::new(),
         }
     }
 
@@ -129,6 +140,25 @@ impl Build {
             .or_default()
             .insert(other.into(), at_least);
         self
+    }
+
+    /// This build with the function that says what an entity of `ty` is
+    /// contained in. It goes to a copy with the entity it is contained in,
+    /// and is removed when that entity is.
+    #[must_use]
+    pub fn contained(mut self, ty: &TypeName, container: Container) -> Self {
+        self.containers
+            .insert((Arc::clone(&ty.package), Arc::clone(&ty.name)), container);
+        self
+    }
+
+    pub(crate) fn container(&self, ty: &TypeName) -> Option<&Container> {
+        self.containers
+            .get(&(Arc::clone(&ty.package), Arc::clone(&ty.name)))
+    }
+
+    pub(crate) fn has_containers(&self) -> bool {
+        !self.containers.is_empty()
     }
 
     pub(crate) const fn packages(&self) -> &BTreeMap<Arc<str>, u32> {
@@ -305,10 +335,10 @@ pub struct Migration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Readiness {
     pub level: u32,
-    /// The greatest major every designated node said it reads, when that is
+    /// The greatest major every holder said it reads, when that is
     /// above the level.
     pub to: Option<u32>,
-    /// The designated nodes that keep the level from the newest major any of
+    /// The holders that keep the level from the newest major any of
     /// them reads, with what each last said it reads. `None` for one that has
     /// said nothing.
     pub blocking: BTreeMap<NodeId, Option<u32>>,

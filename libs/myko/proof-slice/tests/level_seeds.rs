@@ -275,12 +275,12 @@ fn shown(w: &World, who: Who) -> Outcome<Vec<Shown>> {
     let mut all = Vec::new();
     for id in IDS {
         for field in FIELDS {
-            all.push(w.mesh.node(who)?.shown(
-                w.project,
-                &note(),
-                &Subject::Entity(id.into()),
-                field,
-            ));
+            all.push(
+                w.mesh
+                    .node(who)?
+                    .shown(w.project, &note(), &Subject::Entity(id.into()), field)
+                    .value,
+            );
         }
     }
     Ok(all)

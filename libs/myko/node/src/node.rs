@@ -1,3 +1,5 @@
+pub mod walk;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -5,10 +7,10 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    Edit, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group, Link,
-    ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Payload, Place, Placed, PrincipalId,
-    PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence, Signer,
-    Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote,
+    Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group,
+    Link, ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Part, Payload, Place, Placed,
+    PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence,
+    Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record, Shelf};
 
@@ -16,13 +18,16 @@ use crate::{
     env::Env,
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
     standing::{
-        Kept, Standing,
+        Body, Kept, Standing,
         engine::{Engine, Moves},
         reference::standing,
     },
     state::{Shown, State},
+    tree::Tree,
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
+
+use walk::{Answer, Walks};
 
 /// Who a node is: its id and the key it signs with now.
 ///
@@ -106,6 +111,10 @@ pub struct Node<J, S> {
     /// The entries this node keeps and last answered as refused. The sender
     /// of one is told how it stands when it hands it over again.
     refused: BTreeSet<EntryId>,
+    /// What each entity is contained in, as the state shows it.
+    tree: Tree,
+    /// What this node copies, and how far it knows it.
+    walks: Walks,
 }
 
 /// A kept entry whose standing in the node, or whose shelf in the journal,
@@ -183,38 +192,34 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 engine.arrive(Kept::of(record.durable(), *opening));
             }
         }
-        let mut state = State::default();
-        let mut levels = Levels::default();
         let mut corrected = Vec::new();
-        for mut record in records {
-            let id = record.header().id();
-            let Some(standing) = engine.standing(&id) else {
-                continue;
-            };
-            let shelf = standing.shelf();
-            if record.shelf != shelf {
-                record.shelf = shelf;
-                corrected.push(record.clone());
-            }
-            if let Some((_, root)) = engine.opening(&record.header().chain()) {
-                state.index(root, &record, &standing);
-                levels.index(root, &record, &standing);
+        for record in &records {
+            if let Some(standing) = engine.standing(&record.header().id())
+                && record.shelf != standing.shelf()
+            {
+                corrected.push(Record::new(record.durable().clone(), standing.shelf()));
             }
         }
         if !corrected.is_empty() {
             journal.commit(corrected)?;
         }
-        Ok(Self {
+        let walks = Walks::read(journal.notes()?)?;
+        let mut node = Self {
             identity,
             journal,
             env,
             starts,
             engine,
-            state,
+            state: State::default(),
             build,
-            levels,
+            levels: Levels::default(),
             refused: BTreeSet::new(),
-        })
+            tree: Tree::default(),
+            walks,
+        };
+        node.reindex(&records);
+        node.finish_narrowing()?;
+        Ok(node)
     }
 
     /// Stops the node and hands back its journal.
@@ -555,7 +560,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// # Errors
     ///
     /// As [`Node::write`].
-    pub fn write_seen(&mut self, root: Root, mut draft: Draft) -> Result<Entry, WriteError> {
+    pub fn write_seen(&mut self, root: Root, draft: Draft) -> Result<Entry, WriteError> {
+        let draft = self.naming_seen(root, draft);
+        self.write(root, draft)
+    }
+
+    fn naming_seen(&self, root: Root, mut draft: Draft) -> Draft {
         let Draft {
             ty, subject, edit, ..
         } = &draft;
@@ -572,13 +582,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ),
             (None, Some(at)) => self.state.seen_by_removal(root, ty, subject, at),
         });
-        self.write(root, draft)
+        draft
     }
 
     /// What this node shows for one field of one subject under `root`, at
-    /// the root's level. The major in `ty` plays no part.
+    /// the root's level. The major in `ty` plays no part. The answer says
+    /// what this node lacks to be sure of it.
     #[must_use]
-    pub fn shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
+    pub fn shown(
+        &self,
+        root: Root,
+        ty: &TypeName,
+        subject: &Subject,
+        field: &str,
+    ) -> Answer<Shown> {
+        Answer {
+            value: self.read_shown(root, ty, subject, field),
+            gaps: self.gaps(&root, &Part::subject(ty, subject)),
+        }
+    }
+
+    fn read_shown(&self, root: Root, ty: &TypeName, subject: &Subject, field: &str) -> Shown {
         let Some(at) = self.state_level(&root, ty) else {
             return Shown::Unknown;
         };
@@ -667,6 +691,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Says under `root` which majors this build reads, when that is not
     /// what the node said last. `None` when there is nothing to say.
     ///
+    /// Every holder says it, since a level waits for all of them. A node that
+    /// is not designated says it under a statement that names it, or under a
+    /// grant to a principal that lists it, whatever that covers.
+    ///
     /// # Errors
     ///
     /// As [`Node::write`].
@@ -683,7 +711,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(None);
         };
         let (ty, subject) = Control::reads(&id);
-        self.write_seen(
+        let draft = self.naming_seen(
             root,
             Draft {
                 ty,
@@ -691,8 +719,33 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 edit,
                 authority: Authority::Relaxed,
             },
-        )
-        .map(Some)
+        );
+        let acting = self.acting(&root)?;
+        let group = self.group();
+        self.change(root, acting, draft, group).map(Some)
+    }
+
+    /// Whatever lets this node write under `root` now, its designation
+    /// first.
+    fn acting(&self, root: &Root) -> Result<Acting, WriteError> {
+        let key = self.key();
+        if !self.engine.lists(root, &key)
+            && let Some(statement) = self.engine.speaking(root, &self.identity.node).first()
+        {
+            return self.under(root, *statement);
+        }
+        if !self.engine.lists(root, &key)
+            && let Some((grant, made_for)) = self.engine.granted_through(root, &key).first()
+        {
+            return Ok(Acting {
+                made_for: *made_for,
+                by: ActsBy::Grant {
+                    grant: *grant,
+                    list: ListVersion::FIRST,
+                },
+            });
+        }
+        self.for_owner(root)
     }
 
     /// The newest major of `package` that `node` said it reads. The least
@@ -708,36 +761,75 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// For each package with a level under `root`, whether it can rise and
-    /// which designated nodes are in the way. A node that has not said what
-    /// it reads is in the way.
+    /// which nodes are in the way. A node that has not said what it reads is
+    /// in the way.
     ///
-    /// It counts designated nodes and no other holder.
+    /// It counts every node that [`Node::holders`] lists. A partial copy can
+    /// lack a holder, so a level is raised only on an answer that is complete.
     ///
     /// # Errors
     ///
     /// None in this build, which answers from memory. A node that reads
     /// its journal for the answer returns the journal's error.
-    pub fn ready(&self, root: &Root) -> Result<BTreeMap<Arc<str>, Readiness>, JournalError> {
-        let Ok(owner) = self.engine.owner(root) else {
-            return Ok(BTreeMap::new());
-        };
-        Ok(self
+    pub fn ready(
+        &self,
+        root: &Root,
+    ) -> Result<Answer<BTreeMap<Arc<str>, Readiness>>, JournalError> {
+        let holders = self.engine.holders(root);
+        let value = self
             .levels
             .all(root)
             .into_iter()
             .map(|(package, level)| {
-                let said = owner
-                    .nodes
-                    .members()
+                let said = holders
                     .iter()
-                    .map(|member| {
-                        let reads = self.said_reads(*root, &member.node, &package);
-                        (member.node, reads)
-                    })
+                    .map(|node| (*node, self.said_reads(*root, node, &package)))
                     .collect();
                 (package, Readiness::of(level, said))
             })
-            .collect())
+            .collect();
+        Ok(Answer {
+            value,
+            gaps: self.gaps(root, &Part::All),
+        })
+    }
+
+    /// Every node that may hold something of `root` now: the owner's, each
+    /// that a statement names, and those of each principal with a grant. Each
+    /// comes with the time that the newest change or receipt it wrote here
+    /// states, or `None` when this node holds none.
+    ///
+    /// A holder that keeps a level from rising and was silent for long shows
+    /// here. A person decides about it: removing its grant takes it off this
+    /// list.
+    #[must_use]
+    pub fn holders(&self, root: &Root) -> Answer<BTreeMap<NodeId, Option<WallTime>>> {
+        let mut value: BTreeMap<_, _> = self
+            .engine
+            .holders(root)
+            .into_iter()
+            .map(|node| (node, None))
+            .collect();
+        for chain in self.engine.chains_under(root) {
+            let line: Vec<_> = self.engine.line(&chain, None).collect();
+            let newest = line
+                .iter()
+                .rev()
+                .find_map(|(_, id)| match &self.engine.kept(id)?.body {
+                    Body::Read(Content::Change(change)) => Some((change.writer, change.time)),
+                    Body::Read(Content::Receipt(receipt)) => Some((receipt.signer, receipt.time)),
+                    _ => None,
+                });
+            if let Some((node, time)) = newest
+                && let Some(heard) = value.get_mut(&node)
+            {
+                *heard = (*heard).max(Some(time));
+            }
+        }
+        Answer {
+            value,
+            gaps: self.gaps(root, &Part::All),
+        }
     }
 
     /// Writes every value of `package` under `root` as `to` has it. Nobody
@@ -1276,14 +1368,72 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(());
         }
         self.journal.commit(batch.clone())?;
-        for record in &batch {
+        self.reindex(&batch);
+        Ok(())
+    }
+
+    /// Takes what these records say, as they stand now, into everything this
+    /// node answers from.
+    fn reindex(&mut self, records: &[Record]) {
+        let mut releveled = BTreeSet::new();
+        let (levels, _) = Control::levels();
+        for record in records {
+            let id = record.header().id();
             if let Some((_, root)) = self.engine.opening(&record.header().chain())
-                && let Some(standing) = self.engine.standing(&record.header().id())
+                && let Some(standing) = self.engine.standing(&id)
             {
                 self.state.index(root, record, &standing);
                 self.levels.index(root, record, &standing);
+                if let Some(kept) = self.engine.kept(&id) {
+                    self.walks.index(kept);
+                    if kept.is_change_of(&levels) {
+                        releveled.insert(root);
+                    }
+                }
             }
         }
-        Ok(())
+        let mut touched = self.state.take_touched();
+        if !self.build.has_containers() {
+            return;
+        }
+        // NOTE(ts): the values an entity shows are those of the root's level,
+        // so what contains it can change when the level does.
+        for root in releveled {
+            touched.extend(self.state.subjects(root).filter_map(|(ty, subject)| {
+                let Subject::Entity(id) = subject else {
+                    return None;
+                };
+                let entity = EntityRef {
+                    ty: ty.clone(),
+                    id: id.clone(),
+                };
+                Some((root, entity))
+            }));
+        }
+        for (root, entity) in touched {
+            let container = self.container_of(root, &entity);
+            self.tree.put(root, entity, container);
+        }
+    }
+
+    /// What this node shows `entity` to be contained in. An entity with
+    /// several concurrent values in a field it is read from is contained in
+    /// what the least of them says, on every node alike.
+    fn container_of(&self, root: Root, entity: &EntityRef) -> Option<EntityRef> {
+        let read = self.build.container(&entity.ty)?;
+        let at = self.levels.of(&root, &entity.ty.package)?;
+        self.build.reads(&entity.ty.package, at.level).ok()?;
+        let subject = Subject::Entity(entity.id.clone());
+        // NOTE(ts): an entity whose every change was taken back is contained
+        // in nothing, as on a node that never accepted one.
+        self.state.current(root, &entity.ty, &subject, "", at)?;
+        let value = |field: &str| {
+            self.state
+                .current(root, &entity.ty, &subject, field, at)?
+                .into_iter()
+                .filter_map(|alternate| alternate.value)
+                .min()
+        };
+        read(&entity.id, &value).map(|container| container.plain())
     }
 }

@@ -82,10 +82,11 @@ fn check(w: &World, who: Who, newest: Option<u32>) -> Outcome {
     for ty in [typed("Note", 1), typed("Task", 1), typed("Task", 3)] {
         assert_eq!(w.mesh.level(who, w.project, &ty)?, expected);
         for id in ["one", "two"] {
-            let shown =
-                w.mesh
-                    .node(who)?
-                    .shown(w.project, &ty, &Subject::Entity(id.into()), "title");
+            let shown = w
+                .mesh
+                .node(who)?
+                .shown(w.project, &ty, &Subject::Entity(id.into()), "title")
+                .value;
             if matches!(expected, LevelReading::Held { .. }) {
                 assert!(matches!(shown, Shown::NeedsNewer { .. }), "{shown:?}");
                 continue;
@@ -126,12 +127,17 @@ fn state(w: &World, who: Who) -> Outcome<Vec<Shown>> {
     let mut all = Vec::new();
     for name in ["Note", "Task"] {
         for id in ["one", "two"] {
-            all.push(w.mesh.node(who)?.shown(
-                w.project,
-                &typed(name, 1),
-                &Subject::Entity(id.into()),
-                "title",
-            ));
+            all.push(
+                w.mesh
+                    .node(who)?
+                    .shown(
+                        w.project,
+                        &typed(name, 1),
+                        &Subject::Entity(id.into()),
+                        "title",
+                    )
+                    .value,
+            );
         }
     }
     Ok(all)

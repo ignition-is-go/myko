@@ -15,9 +15,10 @@ pub mod reference;
 mod unbuilt;
 
 pub use mesh::{
-    EVERY_ROLE, Mesh, Outcome, TestNode, Who, World, draft, head_of, named, note, relaxed, removal,
+    Cursor, EVERY_ROLE, Mesh, Outcome, TestNode, Who, World, draft, head_of, named, note, relaxed,
+    removal,
 };
 pub use unbuilt::{
-    Claim, Client, Commit, Cursor, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,
+    Claim, Client, Commit, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,
     Migration, Replacement, Session, Shown, StartCheck,
 };

@@ -319,7 +319,7 @@ fn a_grant_of_one_type_migrates_no_other() -> Outcome {
     let subject = Subject::Entity("n".into());
     for (ty, expected) in [(at(2), b"NOTE"), (task(2), b"TASK")] {
         assert_eq!(
-            w.mesh.node(b)?.shown(root, &ty, &subject, "title"),
+            w.mesh.node(b)?.shown(root, &ty, &subject, "title").value,
             value(expected)
         );
     }

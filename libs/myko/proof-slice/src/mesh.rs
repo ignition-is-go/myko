@@ -1,23 +1,23 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     rc::Rc,
     sync::Arc,
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Authority, CONTROL, ChainHead, ChainId, Change, Content, Decision,
-    Delivery, Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Grant, Group, Holder,
-    Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, Member, Millis, NodeList,
-    Opens, Payload, Place, PrincipalId, RecordVersion, Removal, Removed, Roles, Root, RootKind,
-    RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs, Statement, Subject, ThingId,
-    TypeName, Unsigned, WallTime, is_majority,
+    Access, ActsBy, ActsFor, Ask, Authority, CONTROL, ChainHead, ChainId, Change, Content,
+    Decision, Delivery, Edit, EntityRef, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
+    Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion, Member,
+    Millis, NodeList, Opened, Opens, Part, Payload, Place, PrincipalId, RecordVersion, Removal,
+    Removed, Roles, Root, RootKind, RuleSet, Salt, Scope, Seen, Sequence, Signer as _, Signs,
+    Statement, Subject, ThingId, TypeName, Unsigned, WallTime, is_majority,
 };
 use myko_journal::{Journal as _, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
-    Migration, Node, Refusal, Shown, Standing, Verdict, WriteError, standing,
+    Migration, Node, Refusal, Shown, Standing, Taken, Verdict, Walk, WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
@@ -145,6 +145,7 @@ impl Mesh {
             Build::opaque().controlled_by(LATER_CONTROL),
             |build, (package, newest)| build.reading(package, newest),
         );
+        let build = build.contained(&note(), Arc::new(note_above));
         self.start_built(name, build)
     }
 
@@ -253,6 +254,14 @@ impl Mesh {
         let (seed, build) = (*seed, build.clone());
         let disk = self.snapshot(who)?;
         self.add(seed, disk, build)
+    }
+
+    /// Starts a second node with the key of `who` and an empty journal, to
+    /// see what a node in its place copies from nothing.
+    pub fn blank_twin(&mut self, who: Who) -> Outcome<Who> {
+        let Seat { seed, build, .. } = self.seat(who)?;
+        let (seed, build) = (*seed, build.clone());
+        self.add(seed, MemoryJournal::new(), build)
     }
 
     /// Founds a principal on `founder`, designating `members`.
@@ -632,7 +641,8 @@ impl Mesh {
     pub fn shown(&self, at: Who, root: Root, entity: &str, field: &str) -> Outcome<Shown> {
         Ok(self
             .node(at)?
-            .shown(root, &note(), &Subject::Entity(entity.into()), field))
+            .shown(root, &note(), &Subject::Entity(entity.into()), field)
+            .value)
     }
 
     /// A write that names what `by` had seen of each field it sets.
@@ -713,15 +723,16 @@ impl Mesh {
         self.raise(by, root, &raises)
     }
 
-    /// Migrates and raises every package that each designated node said it
-    /// can read at a higher major. `None` when there is none.
+    /// Migrates and raises every package that every holder said it can read
+    /// at a higher major. `None` when there is none.
     ///
-    /// It counts designated nodes only, so it is for tests. A product that
-    /// did this would hold every other holder that reads less.
+    /// It takes the answer of `by` as it is. A product raises a level only
+    /// when that answer is complete.
     pub fn raise_when_ready(&mut self, by: Who, root: Root) -> Outcome<Option<Entry>> {
         let ready: BTreeMap<_, _> = self
             .node(by)?
             .ready(&root)?
+            .value
             .into_iter()
             .filter_map(|(package, ready)| Some((package, ready.to?)))
             .collect();
@@ -998,6 +1009,197 @@ impl Mesh {
         change.by = ActsBy::Statement(evidence.header().id());
         self.forge_content(by, root, &Content::Change(Box::new(change)))
     }
+}
+
+/// Where a resumed walk starts: after this number of the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub chain: ChainId,
+    pub after: Sequence,
+}
+
+/// The bytes of entries in one reply of the walks here. It is one of many
+/// that would do, and small enough that a walk takes several replies.
+const ROOM: usize = 4096;
+
+/// The verbs of walks: which entries one node copies from another.
+impl Mesh {
+    /// Has `to` copy what the grants that name it cover, or everything when
+    /// none does.
+    pub fn want_granted(&mut self, to: Who, root: Root) -> Outcome {
+        let node = self.node(to)?;
+        let id = node.id();
+        let mut parts = Vec::new();
+        for record in node.journal().records() {
+            if record.shelf == Shelf::Accepted
+                && let Delivery::Full(entry) = record.delivery()
+                && let Ok(Opened::Content(Content::Statement(statement))) = entry.open()
+                && let Statement::Grant(grant) = &*statement
+                && grant.holder == Holder::Node(id)
+            {
+                parts.push(Part::Of(grant.scope.clone()));
+            }
+        }
+        if parts.is_empty() {
+            parts.push(Part::All);
+        }
+        self.node_mut(to)?.want(root, parts)?;
+        self.audited(to)
+    }
+
+    /// Asks `from` once for `to`, and hands the reply back. Answers what `to`
+    /// took. `edit` changes the ask on its way.
+    pub fn step(
+        &mut self,
+        walk: &mut Walk,
+        from: Who,
+        to: Who,
+        room: usize,
+        edit: impl FnOnce(&mut Ask),
+    ) -> Outcome<Option<Vec<Taken>>> {
+        let asker = self.node(to)?.key();
+        let Some(bytes) = self.node(to)?.ask(walk, room) else {
+            return Ok(None);
+        };
+        let mut ask = Ask::decode(&bytes)?;
+        edit(&mut ask);
+        let reply = self.node_mut(from)?.serve(&asker, &ask.encode(), room)?;
+        let taken = self.node_mut(to)?.take_reply(walk, &reply)?;
+        self.audited(to)?;
+        Ok(Some(taken))
+    }
+
+    /// Walks all that `to` wants of `root` from `from`, with replies of about
+    /// `space` bytes.
+    pub fn walk_in(&mut self, from: Who, to: Who, root: Root, space: usize) -> Outcome<Vec<Taken>> {
+        let source = self.node(from)?.key();
+        let mut walk = self.node(to)?.walk(root, source);
+        let mut all = Vec::new();
+        while let Some(taken) = self.step(&mut walk, from, to, space, |_| ())? {
+            all.extend(taken);
+        }
+        Ok(all)
+    }
+
+    pub fn walk(&mut self, from: Who, to: Who, root: Root) -> Outcome<Vec<Taken>> {
+        self.walk_in(from, to, root, ROOM)
+    }
+
+    fn walk_chain(
+        &mut self,
+        from: Who,
+        to: Who,
+        chain: &ChainId,
+        after: Option<Sequence>,
+        through: Option<Sequence>,
+    ) -> Outcome<Vec<Verdict>> {
+        let first = self.node(from)?.journal().at(chain, Sequence::FIRST)?;
+        let (_, root) = first
+            .iter()
+            .find_map(|record| record.header().opening())
+            .ok_or("the source does not hold the start of the chain")?;
+        self.want_granted(to, root)?;
+        let known: Vec<_> = match after {
+            None => Vec::new(),
+            Some(after) => self
+                .node(to)?
+                .journal()
+                .at(chain, after)?
+                .iter()
+                .map(|record| (*chain, record.header().id()))
+                .collect(),
+        };
+        let source = self.node(from)?.key();
+        let mut walk = self.node(to)?.walk(root, source);
+        let mut verdicts = Vec::new();
+        let mut from_start = Some(known);
+        // NOTE(ts): one entry for each reply, so the walk can be cut after any.
+        let space = if through.is_some() { 1 } else { ROOM };
+        loop {
+            let cut = from_start.take();
+            let taken = self.step(&mut walk, from, to, space, |ask| {
+                if let (Some(known), Ask::Entries { tips, parts, .. }) = (cut, ask) {
+                    tips.retain(|(of, _)| of != chain);
+                    tips.extend(known);
+                    for wanted in parts {
+                        wanted.upto.retain(|(of, _)| of != chain);
+                    }
+                }
+            })?;
+            let Some(taken) = taken else {
+                return Ok(verdicts);
+            };
+            for one in taken.into_iter().filter(|one| one.chain == *chain) {
+                verdicts.push(one.verdict);
+                if through.is_some() && one.number == through {
+                    return Ok(verdicts);
+                }
+            }
+            if walk.is_done() && through.is_some() {
+                walk = self.node(to)?.walk(root, source);
+            }
+        }
+    }
+
+    /// `from` serves `chain` to `to` from its start: content where `to` may
+    /// read it, and the header alone where it may not.
+    pub fn serve(&mut self, from: Who, to: Who, chain: &ChainId) -> Outcome<Vec<Verdict>> {
+        self.walk_chain(from, to, chain, None, None)
+    }
+
+    /// As `serve`, interrupted after `through`. The cursor says where to
+    /// resume.
+    pub fn serve_through(
+        &mut self,
+        from: Who,
+        to: Who,
+        chain: &ChainId,
+        through: Sequence,
+    ) -> Outcome<(Vec<Verdict>, Cursor)> {
+        let verdicts = self.walk_chain(from, to, chain, None, Some(through))?;
+        let cursor = Cursor {
+            chain: *chain,
+            after: through,
+        };
+        Ok((verdicts, cursor))
+    }
+
+    /// `from` serves `to` the rest of a walk from `cursor`.
+    pub fn resume(&mut self, from: Who, to: Who, cursor: &Cursor) -> Outcome<Vec<Verdict>> {
+        self.walk_chain(from, to, &cursor.chain, Some(cursor.after), None)
+    }
+
+    /// Has `at` sweep every root it holds. Answers how many children that
+    /// lost their parent it removed.
+    pub fn sweeps(&mut self, at: Who) -> Outcome<usize> {
+        let roots: BTreeSet<_> = self
+            .node(at)?
+            .journal()
+            .records()
+            .filter_map(|record| record.header().opening())
+            .map(|(_, root)| root)
+            .collect();
+        let mut swept = 0_usize;
+        for root in roots {
+            swept = swept.saturating_add(self.node_mut(at)?.sweep(root)?.len());
+        }
+        self.audited(at)?;
+        Ok(swept)
+    }
+}
+
+/// The note that contains a note: the one its field `in` names, or else the
+/// one whose id is the path above its own.
+fn note_above(id: &str, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<EntityRef> {
+    let named = read("in").and_then(|named| String::from_utf8(named).ok());
+    let above = match &named {
+        Some(named) => named,
+        None => id.rsplit_once('/')?.0,
+    };
+    Some(EntityRef {
+        ty: note(),
+        id: above.into(),
+    })
 }
 
 /// An entry as the head of its chain.

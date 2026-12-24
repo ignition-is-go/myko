@@ -249,6 +249,9 @@ pub struct State {
     /// content and that does not stand. It takes no part in what is shown. A migration
     /// reads it, to tell a source that was set aside from one not held.
     set_aside: BTreeMap<EntryId, u32>,
+    /// The entities whose accepted changes are not what they were when
+    /// [`State::take_touched`] was last called.
+    touched: BTreeSet<(Root, EntityRef)>,
 }
 
 impl State {
@@ -275,6 +278,7 @@ impl State {
         }
         let key = SubjectKey::new(root, &change.ty, &change.subject);
         let migrated = change.migration(&root).is_some();
+        self.touch(&key);
         let state = self.subjects.entry(key.clone()).or_default();
         let mut contribution = Contribution {
             key,
@@ -329,11 +333,67 @@ impl State {
         self.by_entry.insert(id, contribution);
     }
 
+    fn touch(&mut self, key: &SubjectKey) {
+        if let Subject::Entity(id) = &key.subject {
+            self.touched.insert((
+                key.root,
+                EntityRef {
+                    ty: key.ty.clone(),
+                    id: id.clone(),
+                },
+            ));
+        }
+    }
+
+    /// The entities that changed since this was last called.
+    pub fn take_touched(&mut self) -> BTreeSet<(Root, EntityRef)> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// Every subject under `root` that this node holds an accepted change
+    /// of, each with its type at no major.
+    pub fn subjects(&self, root: Root) -> impl Iterator<Item = (&TypeName, &Subject)> {
+        self.subjects
+            .keys()
+            .filter(move |key| key.root == root)
+            .map(|key| (&key.ty, &key.subject))
+    }
+
+    /// Whether a subject has a value in any field at `at`.
+    pub fn is_live(&self, root: Root, ty: &TypeName, subject: &Subject, at: At<'_>) -> bool {
+        self.subjects
+            .get(&SubjectKey::new(root, ty, subject))
+            .is_some_and(|state| {
+                state.fields.keys().any(|field| {
+                    state
+                        .current(field, at)
+                        .iter()
+                        .any(|alternate| alternate.value.is_some())
+                })
+            })
+    }
+
+    /// Whether a removal of the subject takes part at `at` and nothing was
+    /// set after it.
+    pub fn is_removed(&self, root: Root, ty: &TypeName, subject: &Subject, at: At<'_>) -> bool {
+        !self.is_live(root, ty, subject, at)
+            && self
+                .subjects
+                .get(&SubjectKey::new(root, ty, subject))
+                .is_some_and(|state| {
+                    state
+                        .removals
+                        .values()
+                        .any(|removal| at.takes(removal.major, removal.migrated))
+                })
+    }
+
     fn forget(&mut self, id: &EntryId) {
         self.set_aside.remove(id);
         let Some(contribution) = self.by_entry.remove(id) else {
             return;
         };
+        self.touch(&contribution.key);
         let Some(state) = self.subjects.get_mut(&contribution.key) else {
             return;
         };
