@@ -192,7 +192,8 @@ A strict record is one subject with one line of versions.
 | `Roles` | What a member signs, and whether it hosts the proof page. `Signs` is `Nothing`, `Receipts` or `Votes`. A voter that signs no receipts cannot be written. |
 | `NodeList` | Members with roles. Sorted, with no node or key twice and at least one voter. A majority counts voters only. |
 | `Motion` | Type, subject and edit. It is what is voted on, and it names no carrier. A change of a level also carries what a majority of the voters reads. That stands outside its hash. |
-| `SignedReads` | A voter, the greatest major its build reads of each package it was asked for, and its signature over the owner and those. |
+| `SignedReads` | A voter, the greatest major its build reads of each package it was asked for, and its signature over a `Following` and those. |
+| `Following` | Owner, root and the finished version of the level that a change follows, 0 for the first. It names the one change that a statement is for. |
 | `Ballot` | Owner, root, type, subject, record version, list version and the motion's hash. A voter signs it with the round. |
 | `Round` | A number and the proposer's node id. The higher number is higher, then the greater id. |
 | `Decision` | Record version, list version, round and votes. A strict change carries it. |
@@ -215,12 +216,12 @@ The protocol is fifteen sentences, checked by a model. `node/src/strict.rs` and 
 | --- | --- | --- |
 | 1. A vote signs owner, record, version, list version, round and hash | `Ballot::signing_bytes` | `a_vote_and_a_promise_reproduce_their_vectors`, `a_majority_votes_in_one_round` |
 | 2. A round is a number and its proposer. A voter goes up by one number at most, from 1 under each list | `Seat::take_round` | `a_voter_goes_up_by_one_number_at_most`, `a_lying_proposer_pays_a_request_for_each_number` |
-| 3. The own round, the newest finished version and the kept vote are on disk | `Memory`, `Node::keep`, `Deciding::memory` | `a_killed_voter_never_contradicts_what_it_sent`, `what_a_voter_keeps_survives_or_is_refused` |
+| 3. The own round, the newest finished version and the kept vote are on disk | `Memory`, `OwnRound`, `Node::keep`, `Node::keep_round`, `Deciding::memory` | `a_killed_voter_never_contradicts_what_it_sent`, `what_a_voter_keeps_survives_or_is_refused` |
 | 4. Read, check and write are one step, and nothing is sent before it is on disk | `Node::answer`, `Node::keep` | `a_voter_whose_disk_failed_is_silent_until_it_is_opened_again`, `a_killed_voter_never_contradicts_what_it_sent`, `a_node_leaves_the_trace_of_a_broken_rule_where_the_rule_is_broken` |
 | 5. A promise is for one record, list version and round above the own one, and shows the kept vote and the newest finished version, whole | `Seat::promise`, `Term::promise` | `a_promise_holds_within_one_list_version`, `a_promise_covers_every_field`, `nodes_do_what_the_model_does` |
 | 6. The version after the newest finished one, with the change of the highest vote shown for it. A sole voter too | `choose`, `is_borne_out`, `Seat::decide_alone` | `a_proposer_checks_what_a_promise_shows`, `a_proposal_follows_the_highest_vote_shown`, `a_sole_voter_is_bound_to_the_highest_vote_it_holds` |
-| 7. What a voter checks before it signs, the proposer first | `Seat::check`, `Attempt::propose`, `Motion::verify_ready` | `a_voter_refuses_a_proposal_that_breaks_a_rule`, `a_voter_signs_one_change_in_a_round`, `a_proposer_obeys_its_own_promise`, `a_change_is_judged_by_itself_and_the_version_below`, `a_voter_signs_a_level_that_a_majority_reads` |
-| 8. A majority of one list signed one version, round and hash, and the finished version carries the votes | `Attempt::voted`, `Finished::verify` | `votes_of_two_rounds_are_no_decision`, `a_finished_record_proves_itself_to_one_list`, `a_proposer_counts_votes_for_its_own_proposal` |
+| 7. What a voter checks before it signs, the proposer first. A level needs statements of a majority that it reads it, made for the change after the version below | `Seat::check`, `Attempt::propose`, `Motion::verify_ready` | `a_voter_refuses_a_proposal_that_breaks_a_rule`, `a_voter_signs_one_change_in_a_round`, `a_proposer_obeys_its_own_promise`, `a_change_is_judged_by_itself_and_the_version_below`, `a_voter_signs_a_level_that_a_majority_reads`, `statements_made_before_a_level_was_decided_raise_no_later_one` |
+| 8. A majority of one list signed one version, round and hash, and the finished version carries the votes. A finished level carries those statements too, and proves nothing without them | `Attempt::voted`, `Finished::verify`, `Motion::verify_ready` | `votes_of_two_rounds_are_no_decision`, `a_finished_record_proves_itself_to_one_list`, `a_proposer_counts_votes_for_its_own_proposal`, `statements_prove_one_change` |
 | 9. Change of the list | Not built. Unit 6 | |
 | 10. What a vote for it carries | Not built. Unit 6 | |
 | 11. Move to the next list | Not built. Unit 6 | |
@@ -236,7 +237,7 @@ The protocol is fifteen sentences, checked by a model. `node/src/strict.rs` and 
 | 9 | The type of the node list, whose change is one `Edit`. Its acceptances travel beside the edit, so that the hash leaves them out | The hash covers type, subject and edit. The list version is in every vote, promise, own round and finished version |
 | 10 | A tail after the hash in the vote text, for this type alone: kept votes, the hash of the table, receipts | The type is written before the tail, so a reader knows whether one follows. Every other vote keeps its bytes |
 | 10 | A frozen voter: no promise and no other vote under the old list | The kept vote of the list record says so. It is one more check in `Seat::take_round` and `Seat::check` |
-| 11 | A note that says which list the owner's voter moved to, and all votes taken over, in one commit | `commit_noted` takes any number of notes. A note's name starts with its kind, and `Deciding::load` must then sort by it |
+| 11 | A note that says which list the owner's voter moved to, and all votes taken over, in one commit | `commit_noted` takes any number of notes. A note's name starts with its kind, and `Deciding::load` tells the two kinds there are apart by it |
 | 11 | The list a finished version names, which may be an older one | `Seat::verify` takes the current list. `seat` is the one place that says which that is, and answers `ListVersion::FIRST` now |
 | 13 | A tail after the kept vote in the promise text, for this type alone: receipts, each with its list version. The entries of the cut travel beside the edit | As for the vote text. `Promised` and `Proposal` carry them as they carry a motion |
 | 14 | A check before a receipt is signed, and one in `choose` for the cut | `Deciding` holds the note of the removal's record, in the same node and journal as the receipts |
@@ -278,7 +279,7 @@ An owner with one voter signs one vote and writes one entry. Nothing is sent, an
 | `Propose` | term, record version, motion, the finished record below or none, promises, the proposer's vote |
 | `Voted` | term, vote (voter, signature) |
 | `Declined` | term, then one of: the voter's own round or none, the newest finished record |
-| `AskReads` | term, the names of the packages in order |
+| `AskReads` | term, the names of the packages in order, the finished record that the change follows or none |
 | `Reads` | term, then what the voter reads of those, signed, or none when it reads none |
 
 A term is owner, record, list version and round. A latest vote is record version, list version, round and motion hash. `Prepare`, `Declined` and `AskReads` carry no signature, so the transport must say truthfully who sent a message. Every vote, promise and finished record is checked by its signatures.
@@ -291,14 +292,16 @@ A node uses it through six calls. `Node::decide` asks for a motion at a version.
 
 - **They stand outside the hash of the change**, as the acceptances of a list change do. So the same change with other statements is the same version, and votes for it add up.
 - **A half-finished level is carried onward with the statements it came with.** Whoever finishes it asks nobody, and may read nothing of it (measured, `a_half_decided_level_is_finished_by_voters_that_do_not_read_it`). A promise that shows a level without its statements is not counted.
-- **A statement says what ran when it was signed.** It holds for every level it covers, and a later try uses it again. One that an older build made does not reach a newer level, so that voter is asked again after its upgrade (measured, `a_statement_says_what_ran_when_it_was_signed`).
+- **A statement is for one change.** It names the finished version that the change follows. It counts for the change after that one and for no other, so what a build said before a level was decided raises nothing after it (measured, `statements_made_before_a_level_was_decided_raise_no_later_one`). A later try for the same version uses it again, for every level it covers.
+- **A voter is shown the version below.** It checks that this version is finished, since it may not know it yet. When it knows a newer one it signs nothing and answers with that (measured, `a_voter_speaks_only_for_the_change_that_is_next`). So a proposer asks only once the version below is finished (measured, `nobody_speaks_for_a_change_that_follows_an_open_one`).
+- **A statement says what ran when it was signed.** One that an older build made does not reach a newer level, so that voter is asked again after its upgrade (measured, `a_statement_says_what_ran_when_it_was_signed`).
 - **A build that is put back after it signed takes nothing back.** Its voter still votes, and holds the package once the level is decided. So does a voter that never stated it.
 - **A voter answers only the proposer of a round on that root's level.** It answers for the packages it is asked about and signs nothing else.
 - **`Outcome::NotReady` tells the proposer** which voter does not read the level, and what it reads. `Node::waiting` lists it among those that are missing.
 
-**What a message costs.** A node takes a small multiple of a message's bytes to read and check it, and once what it keeps of that record. A list of votes, promises or statements may hold no more than the list has voters and one for each. The names are checked before the first signature, and one signed text is held at a time. So the bound comes from the list, and no number is fixed (measured, `tests/message_cost.rs`, from 4 kB to 8 MB for each kind of message and entry). It checks at most one signature of each voter in each list, and each covers a text that names the subject.
+**What a message costs.** A node takes a small multiple of a message's bytes to read and check it, and what its answer carries. A request for a promise costs its own bytes and those of the answer, and stores only the round (measured, `a_small_question_costs_what_its_answer_carries`). A vote stores the change once. A list of votes, promises or statements may hold no more than the list has voters and one for each. The names are checked before the first signature, and one signed text is held at a time. So the bound comes from the list, and no number is fixed (measured, `tests/message_cost.rs`, from 4 kB to 8 MB for each kind of message and entry). It checks at most one signature of each voter in each list, and each covers a text that names the subject.
 
-**On disk before it is sent.** For each record it voted on, a voter keeps the round it promised with its list version, its latest vote with the motion and the time it first voted for that version, and the newest finished version. That is one note in the journal, sealed with its own hash. A note that does not read stops the node at open. The note is replaced in one transaction, and the message is handed out after it. A failed commit may be on disk whole or not at all. So after one the node answers no voter and asks nothing until it is opened again. `tests/strict_kill.rs` kills voters on disk before and after every commit.
+**On disk before it is sent.** For each record it voted on, a voter keeps the round it promised with its list version, its latest vote with the motion and the time it first voted for that version, and the newest finished version. The round alone moves far more often than the rest, so it has a small note of its own. The other note is written again only when the vote or the finished version changes. Both are sealed with their own hash, and the higher round of the two counts at open. A note that does not read stops the node at open. A note is replaced in one transaction, and the message is handed out after it. A failed commit may be on disk whole or not at all. So after one the node answers no voter and asks nothing until it is opened again. `tests/strict_kill.rs` kills voters on disk before and after every commit.
 
 **What each decision does to state.** The newest decided version of a record rules each field it sets. A relaxed change to that field is accepted and takes no part, whatever it names and whenever it arrives. Fields that no decision set stay relaxed. A decision counts while its carrier is held for a fork or a lapse, since the voters made it.
 
@@ -322,11 +325,11 @@ A level costs more by what the voters state.
 | --- | --- | --- | --- | --- | --- |
 | 1 | any | 3 | 0 | 0 | 1 |
 | 3 | first | 7 | 2 | 6 | 4 |
-| 3 | next | 4 | 1 | 2 | 3 |
+| 3 | next | 5 | 2 | 4 | 3 |
 | 5 | first | 10 | 2 | 12 | 6 |
-| 5 | next | 5 | 1 | 4 | 4 |
+| 5 | next | 7 | 2 | 8 | 4 |
 
-The question goes out beside the request for a promise. In the rows for the next level the statements for the first cover it. When they do not, the voters are asked in one more trip.
+The question goes out beside the request for a promise when there is one. For the next level the proposer still holds its round and needs no promise, so the question is a trip of its own.
 
 ### Journal
 
@@ -519,7 +522,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **The byte layout of the entry id is this crate's own.** The rule says the id covers the header and the signature. The exact bytes are not in the id rules yet, so there is no vector to test against (read from the id rules).
 - **A majority assumes honest voters.** A voter that signs two motions in one round can have a version decided two ways. So can one that hides from a promise a vote that it cast in a lower round. In both cases two of its signatures contradict each other and prove it (measured, `tests/rounds.rs`). Nothing collects that proof yet. A voter that lies about what it reads can only add its own name to the readers. It splits nothing.
 - **A voter restored from an old copy of its disk forgets its promises.** It can then sign against them, and one version is decided two ways. Its own disk cannot show this, so the start must compare a count with what other nodes last saw of it. To ask the others for its highest round is not enough (inferred), since a proposer that it does not hear may still hold a promise of its own. So it must sign no promise, vote or proposal under that version of the list, and return under a later one, with a new key or with the votes that the change of the list carries. A sole voter has nobody to compare with, so its backup needs a rule of its own.
-- **One note stays on disk for each record that several voters decided.** Nothing removes one.
+- **Two notes stay on disk for each record that several voters decided.** Nothing removes one.
 - **A relaxed write to a decided field is accepted and shows nothing.** `Node::write` does not refuse it.
 - **The journal trait is synchronous.** Whether that fits a browser store is not determined.
 - **`reach` walks a forked chain one step at a time**, from the entry a head names down to the entry asked about. Below the fork it walks nothing.
@@ -981,7 +984,7 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 408 | myko-node | A voter signs a level only with those statements, and other statements are no other change | `a_voter_signs_a_level_that_a_majority_reads` (node `src/strict/rules.rs`) | yes |
 | 409 | myko-node | A proposer waits for the statements, and counts no promise that shows a level without them | `a_proposer_needs_the_statements_of_a_level` (node `src/strict/rules.rs`) | yes |
 | 410 | myko-node | A half-decided level is finished by voters that do not read it | `a_half_decided_level_is_finished_by_voters_that_do_not_read_it` (`tests/readiness.rs`) | yes |
-| 411 | myko-node | A statement serves every level it covers, after the build is put back too | `a_statement_says_what_ran_when_it_was_signed` (`tests/readiness.rs`) | yes |
+| 411 | myko-node | A statement serves every try for its change, after the build is put back too | `a_statement_says_what_ran_when_it_was_signed` (`tests/readiness.rs`) | yes |
 | 412 | myko-node | A statement counts whenever it comes | `a_statement_counts_whenever_it_comes` (`tests/readiness.rs`) | yes |
 | 413 | myko-node | A voter tells what it reads only to the proposer of a round on the level | `only_a_voter_that_proposes_a_level_is_told` (`tests/readiness.rs`) | yes |
 | 414 | myko-node | A sole voter states it for itself and asks nobody | `a_sole_voter_says_it_for_itself` (`tests/readiness.rs`) | yes |
@@ -990,6 +993,11 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 417 | myko-node | A message costs a small multiple of its bytes | `a_message_costs_a_small_multiple_of_its_bytes` (`tests/message_cost.rs`) | yes |
 | 418 | myko-node | An entry costs a small multiple of its bytes | `an_entry_costs_a_small_multiple_of_its_bytes` (`tests/message_cost.rs`) | yes |
 | 419 | myko-node | A migration writes no new form of what the voters decided | `a_migration_leaves_a_decided_value_to_the_voters` (`tests/strict.rs`) | yes |
+| 420 | myko-entry | A statement counts for the change after the version it names, and for no other | `statements_prove_one_change` (entry `src/rules/reads.rs`) | yes |
+| 421 | myko-node | Statements made before a level was decided raise no later one | `statements_made_before_a_level_was_decided_raise_no_later_one` (`tests/readiness.rs`) | yes |
+| 422 | myko-node | A voter speaks only for the change that is next, and is shown that the one below is finished | `a_voter_speaks_only_for_the_change_that_is_next` (`tests/readiness.rs`) | yes |
+| 423 | myko-node | Nobody is asked about a change that follows an open one | `nobody_speaks_for_a_change_that_follows_an_open_one` (`tests/readiness.rs`) | yes |
+| 424 | myko-node | A small question costs its bytes and those of its answer, and rewrites no change | `a_small_question_costs_what_its_answer_carries` (`tests/message_cost.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 

@@ -21,8 +21,8 @@ use crate::{
     key::{Keypair, PublicKey, Signature, Signer as _},
     level::{CONTROL, Control, Majors},
     rounds::{
-        Declined, Finished, LatestVote, Memory, Message, Motion, Promise, Promised, Proposal,
-        RecordId, Term,
+        Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised,
+        Proposal, RecordId, Term,
     },
     strict::{
         Ballot, Cast, Decision, InvalidList, ListChangeRefused, ListProposal, ListVersion,
@@ -1212,6 +1212,12 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         Message::AskReads {
             term: term.clone(),
             packages: vec!["package-one".into(), "package-two".into()],
+            below: None,
+        },
+        Message::AskReads {
+            term: term.clone(),
+            packages: vec!["package-one".into()],
+            below: Some(Box::new(finished(&level, 1, &[1, 2]))),
         },
         Message::Reads {
             term: term.clone(),
@@ -1244,7 +1250,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:2b37771a02313d3e24262c5becc94affb11b47a4bd387d8cb6c85c443b07dccb"
+        "blake3:e32665d48d94091fad4eae27dab43b7c2b13f48aaff5d61ebd6fc3f349eba7b6"
     );
     Ok(())
 }
@@ -1254,8 +1260,12 @@ fn messages_reproduce_their_vector() -> Outcome {
 fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
     let x = motion("note", "x")?;
     let term = term(&x);
+    let own = OwnRound {
+        list: term.list,
+        round: term.round,
+    };
     let memory = Memory {
-        promised: Some((term.list, term.round)),
+        promised: Some(own),
         latest: Some((
             LatestVote {
                 record: RecordVersion(2),
@@ -1281,6 +1291,19 @@ fn what_a_voter_keeps_survives_or_is_refused() -> Outcome {
         Digest::of("vector", &bytes).to_string(),
         "blake3:ee4b7c05e08798f5c4c957edb881d8cd0664c5aab891229812862a0f362f5526"
     );
+    // Its own round stands apart, under a name of its own.
+    let bytes = own.encode();
+    assert_eq!(OwnRound::decode(&bytes)?, own);
+    for at in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        *damaged.get_mut(at).ok_or("a byte")? ^= 1;
+        assert!(OwnRound::decode(&damaged).is_err(), "byte {at}");
+    }
+    assert!(Memory::decode(&bytes).is_err() && OwnRound::decode(&memory.encode()).is_err());
+    let (memory_name, round_name) = (term.record.to_bytes(), term.record.round_to_bytes());
+    assert_eq!(RecordId::round_from_bytes(&round_name)?, term.record);
+    assert!(RecordId::from_bytes(&round_name).is_err());
+    assert!(RecordId::round_from_bytes(&memory_name).is_err());
     Ok(())
 }
 

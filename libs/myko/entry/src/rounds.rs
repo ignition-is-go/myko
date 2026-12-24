@@ -12,12 +12,15 @@ use crate::{
     hash::Digest,
     id::{NodeId, PrincipalId, Root},
     key::{PublicKey, Signature, Signer},
-    reads::{SignedReads, read_ready, write_ready},
+    reads::{Following, SignedReads, read_ready, write_ready},
     strict::{
         Ballot, Decision, ListVersion, MajorityRefused, NodeList, RecordVersion, Round, Vote,
     },
     subject::{Subject, TypeName},
 };
+
+const MEMORY_NAME: &str = "myko/strict-record/1";
+const ROUND_NAME: &str = "myko/strict-record-round/1";
 
 /// One strict record: a subject with one line of versions, whatever major a
 /// change names its type at.
@@ -54,19 +57,40 @@ impl RecordId {
         &self.subject
     }
 
-    /// The bytes a node stores what it keeps of this record under.
+    /// The name a node stores its [`Memory`] of this record under.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-record/1");
-        self.write(&mut writer);
-        writer.finish()
+        self.named(MEMORY_NAME)
     }
 
     /// # Errors
     ///
     /// Refuses bytes that [`RecordId::to_bytes`] did not give.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(bytes, "myko/strict-record/1")?;
+        Self::of_name(bytes, MEMORY_NAME)
+    }
+
+    /// The name a node stores its [`OwnRound`] of this record under.
+    #[must_use]
+    pub fn round_to_bytes(&self) -> Vec<u8> {
+        self.named(ROUND_NAME)
+    }
+
+    /// # Errors
+    ///
+    /// Refuses bytes that [`RecordId::round_to_bytes`] did not give.
+    pub fn round_from_bytes(bytes: &[u8]) -> Result<Self, Malformed> {
+        Self::of_name(bytes, ROUND_NAME)
+    }
+
+    fn named(&self, kind: &'static str) -> Vec<u8> {
+        let mut writer = Writer::new(kind);
+        self.write(&mut writer);
+        writer.finish()
+    }
+
+    fn of_name(bytes: &[u8], kind: &'static str) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(bytes, kind)?;
         let id = Self::read(&mut reader)?;
         reader.finish()?;
         Ok(id)
@@ -188,7 +212,8 @@ impl Finished {
         }
         let ballot = self.motion.ballot(owner, root, *record, list);
         nodes.verify_majority(&ballot, round, self.decision.votes())?;
-        self.motion.verify_ready(owner, nodes)
+        self.motion
+            .verify_ready(&Following::below(owner, root, *record), nodes)
     }
 
     fn write(&self, writer: &mut Writer) {
@@ -405,6 +430,10 @@ pub enum Message {
     AskReads {
         term: Term,
         packages: Vec<Arc<str>>,
+        /// The version that the change follows. `None` for the first change.
+        /// A voter may not know yet that it is finished, and says nothing of
+        /// a change that follows an open one.
+        below: Option<Box<Finished>>,
     },
     /// What the voter's build reads of the packages asked about, but for
     /// those it does not know. `None` when it knows none.
@@ -430,7 +459,7 @@ impl Message {
 
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut writer = Writer::new("myko/strict-message/2");
+        let mut writer = Writer::new("myko/strict-message/3");
         match self {
             Self::Prepare { term } => term.write(writer.tag(1)),
             Self::Promised { term, promised } => {
@@ -460,11 +489,16 @@ impl Message {
                     Declined::Finished(finished) => finished.write(writer.tag(2)),
                 }
             }
-            Self::AskReads { term, packages } => {
+            Self::AskReads {
+                term,
+                packages,
+                below,
+            } => {
                 term.write(writer.tag(6));
                 writer.list(packages, |writer, package| {
                     writer.text(package);
                 });
+                write_option(&mut writer, below.as_deref(), Finished::write);
             }
             Self::Reads { term, stated } => {
                 term.write(writer.tag(7));
@@ -478,7 +512,7 @@ impl Message {
     ///
     /// Refuses bytes that are not in the one form of a message.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut reader = Reader::new(bytes, "myko/strict-message/2")?;
+        let mut reader = Reader::new(bytes, "myko/strict-message/3")?;
         let tag = reader.tag("the message")?;
         let term = Term::read(&mut reader)?;
         let message = match tag {
@@ -521,7 +555,12 @@ impl Message {
                     Ok(Arc::from(reader.text("a package")?))
                 })?;
                 strictly_ascending(&packages, Arc::clone, "packages are ordered")?;
-                Self::AskReads { term, packages }
+                Self::AskReads {
+                    term,
+                    packages,
+                    below: read_option(&mut reader, "the version below", Finished::read)?
+                        .map(Box::new),
+                }
             }
             7 => Self::Reads {
                 term,
@@ -543,8 +582,9 @@ impl Message {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Memory {
     /// Its own round: the highest it promised or signed in, under this version
-    /// of the node list. Round numbers start again under the next one.
-    pub promised: Option<(ListVersion, Round)>,
+    /// of the node list. Round numbers start again under the next one. A later
+    /// one may stand beside this memory in an [`OwnRound`].
+    pub promised: Option<OwnRound>,
     /// Its latest vote, which is the one of the highest round, with its
     /// motion, and when the node first voted for that version, by its own
     /// clock. The time is for an operator.
@@ -560,14 +600,10 @@ impl Memory {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut writer = Writer::new("myko/strict-memory/2");
-        write_option(
-            &mut writer,
-            self.promised.as_ref(),
-            |(list, round), writer| {
-                writer.u64(list.get());
-                round.write(writer);
-            },
-        );
+        write_option(&mut writer, self.promised.as_ref(), |own, writer| {
+            writer.u64(own.list.get());
+            own.round.write(writer);
+        });
         write_option(
             &mut writer,
             self.latest.as_ref(),
@@ -578,26 +614,20 @@ impl Memory {
             },
         );
         write_option(&mut writer, self.finished.as_ref(), Finished::write);
-        let kept = writer.finish();
-        let mut sealed = Writer::new("myko/strict-memory-sealed/1");
-        sealed.bytes(&kept).text(&memory_hash(&kept).to_string());
-        sealed.finish()
+        seal(&writer.finish())
     }
 
     /// # Errors
     ///
     /// Refuses bytes that do not match their hash.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
-        let mut sealed = Reader::new(bytes, "myko/strict-memory-sealed/1")?;
-        let kept = sealed.bytes("what a voter kept")?;
-        if Digest::parse(sealed.text("its hash")?)? != memory_hash(kept) {
-            return Err(Malformed::Invalid("what a voter kept matches its hash"));
-        }
-        sealed.finish()?;
-        let mut reader = Reader::new(kept, "myko/strict-memory/2")?;
+        let mut reader = Reader::new(unseal(bytes)?, "myko/strict-memory/2")?;
         let memory = Self {
             promised: read_option(&mut reader, "a promised round", |reader| {
-                Ok((ListVersion::read(reader)?, Round::read(reader)?))
+                Ok(OwnRound {
+                    list: ListVersion::read(reader)?,
+                    round: Round::read(reader)?,
+                })
             })?,
             latest: read_option(&mut reader, "a latest vote", |reader| {
                 Ok((
@@ -611,6 +641,56 @@ impl Memory {
         reader.finish()?;
         Ok(memory)
     }
+}
+
+/// A voter's own round of one record, kept apart from its [`Memory`]. A voter
+/// is asked for a promise far more often than for a vote, and a promise moves
+/// nothing else. So it writes these few bytes, and not the change it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnRound {
+    pub list: ListVersion,
+    pub round: Round,
+}
+
+impl OwnRound {
+    /// The bytes a journal stores, which end in their own hash.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut writer = Writer::new("myko/strict-own-round/1");
+        writer.u64(self.list.get());
+        self.round.write(&mut writer);
+        seal(&writer.finish())
+    }
+
+    /// # Errors
+    ///
+    /// Refuses bytes that do not match their hash.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut reader = Reader::new(unseal(bytes)?, "myko/strict-own-round/1")?;
+        let own = Self {
+            list: ListVersion::read(&mut reader)?,
+            round: Round::read(&mut reader)?,
+        };
+        reader.finish()?;
+        Ok(own)
+    }
+}
+
+/// `kept` with its own hash behind it.
+fn seal(kept: &[u8]) -> Vec<u8> {
+    let mut sealed = Writer::new("myko/strict-memory-sealed/1");
+    sealed.bytes(kept).text(&memory_hash(kept).to_string());
+    sealed.finish()
+}
+
+fn unseal(bytes: &[u8]) -> Result<&[u8], Malformed> {
+    let mut sealed = Reader::new(bytes, "myko/strict-memory-sealed/1")?;
+    let kept = sealed.bytes("what a voter kept")?;
+    if Digest::parse(sealed.text("its hash")?)? != memory_hash(kept) {
+        return Err(Malformed::Invalid("what a voter kept matches its hash"));
+    }
+    sealed.finish()?;
+    Ok(kept)
 }
 
 fn memory_hash(kept: &[u8]) -> Digest {

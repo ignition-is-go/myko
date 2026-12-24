@@ -12,9 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Decision, Declined, Finished, LatestVote, ListVersion, MajorityRefused, Majors, Malformed,
-    Member, Memory, Motion, NodeId, NodeList, PrincipalId, Promise, Promised, Proposal, PublicKey,
-    RecordVersion, Round, SignedReads, Signer, Term, Vote, WallTime, is_majority,
+    Decision, Declined, Finished, Following, LatestVote, ListVersion, MajorityRefused, Majors,
+    Malformed, Member, Memory, Motion, NodeId, NodeList, OwnRound, PrincipalId, Promise, Promised,
+    Proposal, PublicKey, RecordId, RecordVersion, Round, SignedReads, Signer, Term, Vote, WallTime,
+    is_majority,
 };
 
 /// Why a voter does not sign a proposal that an honest proposer never sends.
@@ -56,7 +57,7 @@ impl From<ProposalRefused> for Unsigned {
 }
 
 /// The version after `finished`.
-fn next(finished: Option<&Finished>) -> Option<RecordVersion> {
+pub fn next(finished: Option<&Finished>) -> Option<RecordVersion> {
     finished.map_or(RecordVersion(0), Finished::version).next()
 }
 
@@ -126,12 +127,18 @@ impl<S: Signer> Seat<'_, S> {
         finished.verify(self.owner, term.record.root(), self.nodes, self.list)
     }
 
-    /// This voter's own round: the highest it promised or signed in under the
-    /// list it votes under now.
-    pub fn own_round(&self, memory: &Memory) -> Option<Round> {
-        memory
-            .promised
-            .and_then(|(list, round)| (list == self.list).then_some(round))
+    /// This voter's own round, of the one it `promised` last: the highest it
+    /// promised or signed in under the list it votes under now.
+    pub fn own_round(&self, promised: Option<OwnRound>) -> Option<Round> {
+        promised
+            .filter(|own| own.list == self.list)
+            .map(|own| own.round)
+    }
+
+    /// The change that a statement of readiness is for, when that change is
+    /// version `record` of the level of the root of `of`.
+    fn following(&self, of: &RecordId, record: RecordVersion) -> Following {
+        Following::below(self.owner, of.root(), record)
     }
 
     /// Makes `round` this voter's own, or answers with the one it has.
@@ -140,8 +147,12 @@ impl<S: Signer> Seat<'_, S> {
     /// voter to a number that no other round can follow, and each number costs
     /// whoever asks for it one request. A signature is under no such bound,
     /// since the promises of a majority come with the proposal.
-    pub fn take_round(&self, memory: &Memory, round: Round) -> Result<Memory, Option<Round>> {
-        let own = self.own_round(memory);
+    pub fn take_round(
+        &self,
+        promised: Option<OwnRound>,
+        round: Round,
+    ) -> Result<OwnRound, Option<Round>> {
+        let own = self.own_round(promised);
         let number = own.map_or(0, |own| own.number);
         if own.is_some_and(|own| round <= own)
             || round.number == 0
@@ -149,26 +160,30 @@ impl<S: Signer> Seat<'_, S> {
         {
             return Err(own);
         }
-        Ok(Memory {
-            promised: Some((self.list, round)),
-            ..memory.clone()
+        Ok(OwnRound {
+            list: self.list,
+            round,
         })
     }
 
-    /// Promises `term`, or names this voter's own round.
+    /// Promises `term`, or names this voter's own round. The answer shows all
+    /// that this voter keeps, so it takes it.
     pub fn promise(
         &self,
-        memory: &Memory,
+        memory: Memory,
         term: &Term,
-    ) -> Result<(Memory, Promised), Option<Round>> {
-        let kept = self.take_round(memory, term.round)?;
-        let latest = memory.latest.as_ref();
+    ) -> Result<(OwnRound, Promised), Option<Round>> {
+        let own = self.take_round(memory.promised, term.round)?;
+        let (latest, motion) = memory
+            .latest
+            .map(|(vote, motion, _)| (vote, motion))
+            .unzip();
         let promised = Promised {
-            promise: term.promise(self.node, latest.map(|(vote, ..)| *vote), self.key),
-            motion: latest.map(|(_, motion, _)| motion.clone()),
-            finished: memory.finished.clone(),
+            promise: term.promise(self.node, latest, self.key),
+            motion,
+            finished: memory.finished,
         };
-        Ok((kept, promised))
+        Ok((own, promised))
     }
 
     /// Votes for `proposal`, or says why not.
@@ -228,7 +243,7 @@ impl<S: Signer> Seat<'_, S> {
                 newest.clone(),
             ))));
         }
-        let own = self.own_round(memory);
+        let own = self.own_round(memory.promised);
         if own.is_some_and(|own| own > term.round) {
             return Err(Unsigned::Declined(Declined::At(own)));
         }
@@ -251,7 +266,7 @@ impl<S: Signer> Seat<'_, S> {
         // could leave the version half decided for good.
         proposal
             .motion
-            .verify_ready(self.owner, self.nodes)
+            .verify_ready(&self.following(&term.record, proposal.record), self.nodes)
             .map_err(ProposalRefused::NotReady)?;
         Ok(())
     }
@@ -274,7 +289,10 @@ impl<S: Signer> Seat<'_, S> {
             .filter(|(latest, ..)| latest.record == proposal.record)
             .map_or(now, |(.., since)| *since);
         Memory {
-            promised: Some((self.list, proposal.term.round)),
+            promised: Some(OwnRound {
+                list: self.list,
+                round: proposal.term.round,
+            }),
             latest: Some((self.cast(proposal), proposal.motion.clone(), since)),
             finished: newer(memory.finished.clone(), proposal.below.clone()),
         }
@@ -292,7 +310,7 @@ impl<S: Signer> Seat<'_, S> {
     ) -> Result<Choice<Finished>, ProposalRefused> {
         Ok(match choose([Shown::of(memory)], wish)? {
             Choice::Nothing(newest) => Choice::Nothing(newest),
-            Choice::Unready => Choice::Unready,
+            Choice::Unready(below) => Choice::Unready(below),
             Choice::Propose(version, motion, below) => {
                 let ballot = motion.ballot(self.owner, term.record.root(), version, self.list);
                 let vote = ballot.vote(&term.round, self.node, self.key);
@@ -361,7 +379,7 @@ fn choose<'p>(
         Some((wanted, motion)) if *wanted == version => {
             may_follow(motion, newest)?;
             if lacks_ready(motion) {
-                Ok(Choice::Unready)
+                Ok(Choice::Unready(below))
             } else {
                 Ok(Choice::Propose(version, motion.clone(), below))
             }
@@ -378,8 +396,8 @@ pub enum Choice<M = Motion> {
     /// newest finished version is this one.
     Nothing(Option<Finished>),
     /// It is free to propose its wish, which is a level, and no majority said
-    /// yet that it reads it.
-    Unready,
+    /// yet that it reads it. The level follows this finished version.
+    Unready(Option<Finished>),
 }
 
 /// Whether `motion` is a level without what the voters read.
@@ -419,7 +437,8 @@ impl Attempt {
     }
 
     /// Wishes for something else, with what the voters said they read for the
-    /// wish before. A statement holds for any level that it covers.
+    /// wish before. A statement holds for any level that it covers and that
+    /// follows the same finished version.
     pub fn wish_for<S: Signer>(
         &mut self,
         seat: &Seat<'_, S>,
@@ -430,8 +449,10 @@ impl Attempt {
         self.asked = false;
         self.ready.clear();
         // A caller may hand in a level that carries its statements already.
-        if let Some((_, motion)) = &mut self.wish
-            && motion.verify_ready(seat.owner, seat.nodes).is_err()
+        if let Some((version, motion)) = &mut self.wish
+            && motion
+                .verify_ready(&seat.following(&self.term.record, *version), seat.nodes)
+                .is_err()
         {
             motion.ready.clear();
         }
@@ -456,10 +477,11 @@ impl Attempt {
     /// Takes what a voter says it reads. Answers whether this statement makes
     /// the majority, which happens once for a wish.
     pub fn stated<S: Signer>(&mut self, seat: &Seat<'_, S>, stated: SignedReads) -> bool {
-        let Some(levels) = self.unready() else {
+        let (Some(levels), Some((version, _))) = (self.unready(), &self.wish) else {
             return false;
         };
-        if !stated.reads.cover(&levels) || !stated.is_signed(seat.owner, seat.nodes) {
+        let following = seat.following(&self.term.record, *version);
+        if !stated.reads.cover(&levels) || !stated.is_signed(&following, seat.nodes) {
             return false;
         }
         self.ready.insert(stated.voter, stated);
@@ -528,7 +550,11 @@ impl Attempt {
             promised
                 .motion
                 .as_ref()
-                .is_none_or(|motion| motion.verify_ready(seat.owner, seat.nodes).is_ok())
+                .zip(latest.as_ref())
+                .is_none_or(|(motion, latest)| {
+                    let following = seat.following(&self.term.record, latest.record);
+                    motion.verify_ready(&following, seat.nodes).is_ok()
+                })
         };
         let shows_a_finished = || {
             promised.finished.as_ref().is_none_or(|finished| {
@@ -565,7 +591,7 @@ impl Attempt {
     /// one version.
     pub fn holds_the_round<S: Signer>(&self, seat: &Seat<'_, S>, memory: &Memory) -> bool {
         self.term.list == seat.list
-            && seat.own_round(memory) == Some(self.term.round)
+            && seat.own_round(memory.promised) == Some(self.term.round)
             && self.proposal.as_ref().is_some_and(|proposal| {
                 memory
                     .finished
@@ -584,11 +610,12 @@ impl Attempt {
         now: WallTime,
     ) -> Result<(Memory, Proposal), Unsigned> {
         if self.promises.is_empty() {
-            let (_, own) = seat
-                .promise(memory, &self.term)
+            seat.take_round(memory.promised, self.term.round)
                 .map_err(|round| Unsigned::Declined(Declined::At(round)))?;
+            let latest = memory.latest.as_ref().map(|(vote, ..)| *vote);
             self.promises = self.heard.values().map(|heard| heard.promise).collect();
-            self.promises.push(own.promise);
+            self.promises
+                .push(self.term.promise(seat.node, latest, seat.key));
         }
         let ballot = motion.ballot(seat.owner, self.term.record.root(), record, seat.list);
         let vote = ballot.vote(&self.term.round, seat.node, seat.key);

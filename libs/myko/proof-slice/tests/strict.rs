@@ -997,12 +997,12 @@ fn what_a_decision_costs() -> Outcome {
         let notes = counted.nodes[0].journal().notes()?;
         assert_eq!(notes.is_empty(), voters == 1);
     }
-    // Each voter of the majority signs what it reads as well. A statement
-    // that covers the next level is used again.
+    // Each voter of the majority signs what it reads as well, for each change
+    // anew.
     for (voters, first, next) in [
         (1, cost(3, 0, 0, 1), cost(3, 0, 0, 1)),
-        (3, cost(7, 2, 6, 4), cost(4, 1, 2, 3)),
-        (5, cost(10, 2, 12, 6), cost(5, 1, 4, 4)),
+        (3, cost(7, 2, 6, 4), cost(5, 2, 4, 3)),
+        (5, cost(10, 2, 12, 6), cost(7, 2, 8, 4)),
     ] {
         let mut counted = Counted::new(voters)?;
         assert_eq!(counted.decide(1, level(1)?)?, first, "{voters} voters");

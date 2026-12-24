@@ -15,8 +15,8 @@ use crate::{
     bytes::{Malformed, Writer},
     content::{Authority, Change, Edit, FieldEdit, FieldEdits, Group, Seen},
     hash::Digest,
-    id::{MigrationId, NodeId, PrincipalId, Root},
-    reads::verify_ready,
+    id::{MigrationId, NodeId, Root},
+    reads::{Following, verify_ready},
     rounds::Motion,
     strict::{MajorityRefused, NodeList},
     subject::{Payload, Subject, TypeName},
@@ -202,8 +202,9 @@ impl Motion {
     }
 
     /// Checks what a change of a level needs beside its votes: a majority of
-    /// the voters of `nodes`, the list of `owner`, said that they read it.
-    /// Any other change needs nothing, and carries nothing.
+    /// the voters of `nodes`, the owner's list, said that they read it, for
+    /// the change that `following` names. Any other change needs nothing, and
+    /// carries nothing.
     ///
     /// # Errors
     ///
@@ -211,10 +212,10 @@ impl Motion {
     /// not cover what the change names.
     pub fn verify_ready(
         &self,
-        owner: PrincipalId,
+        following: &Following,
         nodes: &NodeList,
     ) -> Result<(), MajorityRefused> {
-        verify_ready(self.levels().as_ref(), &self.ready, owner, nodes)
+        verify_ready(self.levels().as_ref(), &self.ready, following, nodes)
     }
 
     /// The majors this motion decides, when it is one of the level record.
@@ -238,11 +239,11 @@ impl Change {
     /// As [`Motion::verify_ready`].
     pub fn verify_ready(
         &self,
-        owner: PrincipalId,
+        following: &Following,
         nodes: &NodeList,
     ) -> Result<(), MajorityRefused> {
         let levels = levels(&self.ty, &self.edit);
-        verify_ready(levels.as_ref(), self.authority.ready(), owner, nodes)
+        verify_ready(levels.as_ref(), self.authority.ready(), following, nodes)
     }
 
     /// Whether every type this change names is in one shape for each package.

@@ -46,9 +46,9 @@ pub mod reference;
 
 use myko_entry::{
     Access, ActsBy, Authority, ChainHead, ChainId, Change, Content, Control, Decision, Delivery,
-    Durable, EntryId, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId, NodeList,
-    Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removal, Removed,
-    Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
+    Durable, EntryId, Following, FoundPrincipal, Grant, Holder, ListVersion, Malformed, NodeId,
+    NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId, RecordVersion, Removal,
+    Removed, Roles, Root, RuleSet, Sequence, Span, Statement, WallTime, is_majority,
 };
 use myko_journal::Shelf;
 
@@ -320,7 +320,10 @@ fn agreed(change: &Change, owner: Owner<'_>, root: &Root) -> Result<(), Verdict>
                 .map_err(Refusal::NoMajority)
                 .and_then(|()| {
                     change
-                        .verify_ready(owner.id, owner.nodes)
+                        .verify_ready(
+                            &Following::below(owner.id, *root, decision.record),
+                            owner.nodes,
+                        )
                         .map_err(Refusal::NotReady)
                 })
                 .map_err(Verdict::Refused)

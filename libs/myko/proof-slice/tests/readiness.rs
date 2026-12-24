@@ -10,8 +10,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use myko_entry::{
-    Authority, Content, Control, Entry, MajorityRefused, Majors, Message, Motion, NodeId, Opened,
-    RecordId, RecordVersion, SignedReads,
+    Authority, Content, Control, Declined, Entry, Finished, Following, MajorityRefused, Majors,
+    Message, Motion, NodeId, Opened, RecordId, RecordVersion, SignedReads,
 };
 use myko_node::{
     Build, LevelReading, LevelRefused, Outcome as Learned, Refusal, Step, Verdict, WriteError,
@@ -215,8 +215,8 @@ fn a_half_decided_level_is_finished_by_voters_that_do_not_read_it() -> Outcome {
 }
 
 /// A statement holds after the build that made it is gone. So a retry uses
-/// it and asks nobody. It does not serve a later level, and then the voters
-/// are asked again, in the round that the proposer holds.
+/// it and asks nobody. It serves no later change, and then the voters are
+/// asked again, in the round that the proposer holds.
 #[test]
 fn a_statement_says_what_ran_when_it_was_signed() -> Outcome {
     let (mut w, [a, b, _]) = World::trio()?;
@@ -251,6 +251,143 @@ fn a_statement_says_what_ran_when_it_was_signed() -> Outcome {
     let expected = [("ask reads", 2), ("reads", 1), ("propose", 2), ("voted", 1)];
     assert_eq!(sent, Sent::from(expected));
     assert_eq!(readers(&entry_of(&learned)?)?.get(&b_id), Some(&3));
+    Ok(())
+}
+
+/// Builds that read 9 decide level 2, and then all are put back to builds that
+/// read 2. What they said before level 2 was decided raises nothing after it.
+#[test]
+fn statements_made_before_a_level_was_decided_raise_no_later_one() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let all = [a, b, c];
+    let step = decide(&mut w, a, 2, 1)?;
+    let (learned, _) = carried(&mut w, a, &all, step, |_, _| true)?;
+    let two = entry_of(&learned)?;
+    let Ok(Opened::Content(Content::Change(change))) = two.open() else {
+        return Err("a change".into());
+    };
+    let old = change.authority.ready().to_vec();
+    assert!(old.iter().all(|stated| stated.reads.get()[LAMPS] == 9));
+    for who in all {
+        w.mesh.deliver(who, &two)?;
+        runs(&mut w, who, 2)?;
+    }
+    runs(&mut w, a, 9)?;
+    let mut wish = level(9)?;
+    wish.ready = old;
+    let project = w.project;
+    let step = w
+        .mesh
+        .node_mut(a)?
+        .decide(project, wish, RecordVersion(2))?;
+    let (learned, sent) = carried(&mut w, a, &all, step, |_, _| true)?;
+    assert_eq!(sent.get("ask reads"), Some(&2), "{learned:?}");
+    assert_eq!(sent.get("propose"), None, "nobody but a reads 9");
+    assert_eq!(at(&w, b)?, LevelReading::At(2));
+    Ok(())
+}
+
+/// A level is half decided while a node asks for the one after it. Nobody is
+/// asked about the second before the first is finished, and then everybody is.
+#[test]
+fn nobody_speaks_for_a_change_that_follows_an_open_one() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let step = decide(&mut w, a, 2, 1)?;
+    let no_votes = |_: &NodeId, message: &Message| !matches!(message, Message::Voted { .. });
+    carried(&mut w, a, &[a, b, c], step, no_votes)?;
+    let step = decide(&mut w, c, 9, 2)?;
+    assert!(step.send.iter().all(|(_, one)| kind(one) == "prepare"));
+    // The first is finished in c's round. Then every voter is put back.
+    let first_only = |_: &NodeId, message: &Message| kind(message) != "ask reads";
+    let (learned, sent) = carried(&mut w, c, &[a, b, c], step, first_only)?;
+    let one = entry_of(&learned)?;
+    assert_eq!(sent.get("ask reads"), Some(&2));
+    for who in [a, b] {
+        w.mesh.deliver(who, &one)?;
+        runs(&mut w, who, 2)?;
+    }
+    let step = decide(&mut w, c, 9, 2)?;
+    let (learned, sent) = carried(&mut w, c, &[a, b, c], step, |_, _| true)?;
+    assert_eq!((sent.get("reads"), sent.get("propose")), (Some(&2), None));
+    assert_eq!(learned.len(), 2, "{learned:?}");
+    Ok(())
+}
+
+/// A voter is shown that the version below is finished, and answers with a
+/// newer one when it knows it.
+#[test]
+fn a_voter_speaks_only_for_the_change_that_is_next() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (a_id, b_id) = (w.mesh.node(a)?.id(), w.mesh.node(b)?.id());
+    let first = decide(&mut w, a, 2, 1)?;
+    let old = first.send[2].1.clone();
+    assert_eq!(kind(&old), "ask reads");
+    let (learned, _) = carried(&mut w, a, &[a, c], first, |_, _| true)?;
+    let one = entry_of(&learned)?;
+    let step = decide(&mut w, a, 3, 2)?;
+    let ask = |step: &Step| step.send.iter().find(|(to, _)| *to == b_id).cloned();
+    let (_, next) = ask(&step).ok_or("it asks b")?;
+    let Message::AskReads {
+        term,
+        packages,
+        below: Some(below),
+    } = next.clone()
+    else {
+        return Err("it shows the version below".into());
+    };
+    // Votes of a minority finish nothing, and neither does another version.
+    let decision = &below.decision;
+    let forged = |version, votes: usize| Message::AskReads {
+        term: term.clone(),
+        packages: packages.clone(),
+        below: Some(Box::new(Finished {
+            decision: myko_entry::Decision::new(
+                RecordVersion(version),
+                decision.list,
+                decision.round,
+                decision.votes()[..votes].to_vec(),
+            ),
+            ..(*below).clone()
+        })),
+    };
+    for (version, votes) in [(1, 1), (2, 2)] {
+        let step = w.mesh.node_mut(b)?.answer(a_id, forged(version, votes))?;
+        assert!(step.send.is_empty() && step.outcome.is_none());
+    }
+    // b did not know version 1, and is shown it.
+    let step = w.mesh.node_mut(b)?.answer(a_id, next)?;
+    let [
+        (
+            _,
+            Message::Reads {
+                stated: Some(stated),
+                ..
+            },
+        ),
+    ] = step.send.as_slice()
+    else {
+        return Err(format!("it answers: {step:?}").into());
+    };
+    let nodes = w.mesh.node(b)?.designated(&w.owner)?.ok_or("a list")?;
+    for record in 1..=3 {
+        let following = Following::below(w.owner, w.project, RecordVersion(record));
+        assert_eq!(stated.is_signed(&following, &nodes), record == 2);
+    }
+    w.mesh.deliver(b, &one)?;
+    let step = w.mesh.node_mut(b)?.answer(a_id, old)?;
+    let [
+        (
+            _,
+            Message::Declined {
+                why: Declined::Finished(newest),
+                ..
+            },
+        ),
+    ] = step.send.as_slice()
+    else {
+        return Err(format!("it names the newest: {step:?}").into());
+    };
+    assert_eq!(newest.version(), RecordVersion(1));
     Ok(())
 }
 
@@ -290,7 +427,8 @@ fn a_caller_may_bring_the_statements() -> Outcome {
     let sign = |w: &World, who: Who, to| -> Outcome<SignedReads> {
         let reads = majors(&[(LAMPS, to)])?;
         let id = w.mesh.node(who)?.id();
-        Ok(SignedReads::sign(w.owner, id, reads, &w.mesh.key(who)?))
+        let first = Following::below(w.owner, project, RecordVersion(1));
+        Ok(SignedReads::sign(&first, id, reads, &w.mesh.key(who)?))
     };
     for (short, asks) in [(1, Some(&2)), (2, None)] {
         let mut wish = level(2)?;
@@ -353,7 +491,12 @@ fn only_a_voter_that_proposes_a_level_is_told() -> Outcome {
         .map(|(_, message)| message)
         .find(|message| kind(message) == "ask reads")
         .ok_or("it asks")?;
-    let Message::AskReads { term, packages } = ask.clone() else {
+    let Message::AskReads {
+        term,
+        packages,
+        below: None,
+    } = ask.clone()
+    else {
         return Err("it asks".into());
     };
     assert_eq!(packages, [LAMPS.into()]);
@@ -364,6 +507,7 @@ fn only_a_voter_that_proposes_a_level_is_told() -> Outcome {
     let with = |term, packages: &[&str]| Message::AskReads {
         term,
         packages: packages.iter().map(|one| (*one).into()).collect(),
+        below: None,
     };
     for (from, message) in [
         (stranger, ask.clone()),
@@ -421,7 +565,8 @@ fn a_level_without_its_statements_is_refused_by_everybody() -> Outcome {
     let own = |to: u32, name: Who, key: Who| -> Outcome<SignedReads> {
         let reads = majors(&[(LAMPS, to)])?;
         let id = w.mesh.node(name)?.id();
-        Ok(SignedReads::sign(owner, id, reads, &w.mesh.key(key)?))
+        let following = Following::below(owner, project, record);
+        Ok(SignedReads::sign(&following, id, reads, &w.mesh.key(key)?))
     };
     let id = |who| w.mesh.node(who).map(myko_node::Node::id);
     let minority = |signed| MajorityRefused::Minority { signed, voters: 3 };

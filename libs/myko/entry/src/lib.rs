@@ -41,10 +41,10 @@ pub use header::{
 pub use id::{ChainId, EntryId, KeylessId, MigrationId, NodeId, PrincipalId, Root, ThingId};
 pub use key::{BadSignature, Keypair, PublicKey, Signature, Signer};
 pub use level::{CONTROL, Control, Majors};
-pub use reads::SignedReads;
+pub use reads::{Following, SignedReads};
 pub use rounds::{
-    Declined, Finished, LatestVote, Memory, Message, Motion, Promise, Promised, Proposal, RecordId,
-    Term,
+    Declined, Finished, LatestVote, Memory, Message, Motion, OwnRound, Promise, Promised, Proposal,
+    RecordId, Term,
 };
 pub use statement::{
     Access, ActsFor, Grant, Holder, Lending, LendingAccepted, NodeKey, Removal, Removed, Scope,

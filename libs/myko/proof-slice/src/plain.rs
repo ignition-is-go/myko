@@ -12,9 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
     Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
-    EntityRef, EntryId, FoundPrincipal, Holder, ListVersion, Member, NodeId, NodeList, Opened,
-    Place, PrincipalId, PublicKey, Receipt, Removal, Removed, Root, RuleSet, Statement, Subject,
-    TypeName, WallTime,
+    EntityRef, EntryId, Following, FoundPrincipal, Holder, ListVersion, Member, NodeId, NodeList,
+    Opened, Place, PrincipalId, PublicKey, Receipt, RecordVersion, Removal, Removed, Root, RuleSet,
+    Statement, Subject, TypeName, WallTime,
 };
 use myko_node::{Standing, Verdict};
 
@@ -434,7 +434,7 @@ impl Set {
                     .nodes
                     .verify_majority(&ballot, &decision.round, decision.votes())
                     .is_ok()
-                    && says_who_reads(change, owner, &founding.nodes)
+                    && says_who_reads(change, owner, one.root, &founding.nodes)
             })
     }
 
@@ -796,11 +796,24 @@ fn same_record(one: &Change, other: &Change) -> bool {
         }
 }
 
-/// Whether more than half of the voters signed that they read what a change
-/// of the level names. Any other change needs none.
-fn says_who_reads(change: &Change, owner: PrincipalId, nodes: &NodeList) -> bool {
+/// Whether more than half of the voters signed, for the version of `root`'s
+/// level that this change is, that they read what it names. Any other change
+/// needs none.
+fn says_who_reads(change: &Change, owner: PrincipalId, root: Root, nodes: &NodeList) -> bool {
     let Ok(Some(Control::Levels(levels))) = Control::of(change) else {
         return change.authority.ready().is_empty();
+    };
+    let Some(before) = change
+        .authority
+        .decision()
+        .and_then(|decision| decision.record.0.checked_sub(1))
+    else {
+        return false;
+    };
+    let following = Following {
+        owner,
+        root,
+        version: RecordVersion(before),
     };
     let mut readers = BTreeSet::new();
     for stated in change.authority.ready() {
@@ -810,7 +823,7 @@ fn says_who_reads(change: &Change, owner: PrincipalId, nodes: &NodeList) -> bool
                 .get()
                 .iter()
                 .all(|(package, level)| stated.reads.get()[package] >= *level);
-        if !reads_all || !stated.is_signed(owner, nodes) || !readers.insert(stated.voter) {
+        if !reads_all || !stated.is_signed(&following, nodes) || !readers.insert(stated.voter) {
             return false;
         }
     }

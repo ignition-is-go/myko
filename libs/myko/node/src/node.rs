@@ -27,7 +27,6 @@ use crate::{
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
-pub use deciding::finished_of;
 pub use deciding::{Outcome, Step, Waiting};
 
 /// Who a node is: its id and the key it signs with now.

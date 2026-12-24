@@ -50,9 +50,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{Content, Control};
 use myko_entry::{
-    Decision, Declined, Delivery, Entry, Finished, LatestVote, ListVersion, Majors, Message,
-    Motion, NodeId, PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion, Root, Round,
-    SignedReads, Subject, Term,
+    Decision, Declined, Delivery, Entry, Finished, Following, LatestVote, ListVersion, Majors,
+    Message, Motion, NodeId, PrincipalId, Promise, Promised, Proposal, RecordId, RecordVersion,
+    Root, Round, SignedReads, Subject, Term,
 };
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{LevelReading, Outcome as Learned, Shown, Step, WriteError};
@@ -160,6 +160,8 @@ struct Tally {
     unread_lies: u64,
     /// Voters that said they do not read the level asked for.
     not_ready: u64,
+    /// Questions about a change that is no longer the next one.
+    passed: u64,
     /// Levels that stopped half decided, finished by a node that does not
     /// read them.
     finished_unread: u64,
@@ -197,6 +199,7 @@ impl Tally {
         self.unread_votes += other.unread_votes;
         self.unread_lies += other.unread_lies;
         self.not_ready += other.not_ready;
+        self.passed += other.passed;
         self.finished_unread += other.finished_unread;
         for (sum, more) in self.splits.iter_mut().zip(other.splits) {
             *sum += more;
@@ -233,9 +236,10 @@ struct History<J> {
     is_split: bool,
     /// Disks fail while this holds.
     disks_fail: bool,
-    /// The major each voter's build reads, and every one it ever did.
+    /// The major each voter's build reads.
     reads: Vec<u32>,
-    ever_read: Vec<BTreeSet<u32>>,
+    /// What each honest voter said it reads, for each version of the level.
+    stated: BTreeMap<(usize, u64), BTreeSet<u32>>,
     /// The liar's promises: the record, the round, and the vote it showed.
     hidden: Vec<(usize, paper::Round, Option<Cast>)>,
 }
@@ -293,7 +297,7 @@ impl<J: Disk> History<J> {
         };
         let mut history = Self {
             reads: vec![0; size],
-            ever_read: vec![BTreeSet::new(); size],
+            stated: BTreeMap::new(),
             hidden: Vec::new(),
             dice,
             mesh,
@@ -338,7 +342,6 @@ impl<J: Disk> History<J> {
         self.mesh.install(who, build)?;
         self.tries.retain(|(of, _), _| *of != at);
         self.reads[at] = reads;
-        self.ever_read[at].insert(reads);
         Ok(())
     }
 
@@ -477,24 +480,7 @@ impl<J: Disk> History<J> {
                     })
                 })
             });
-            // Or it promised a round and showed less than it had signed below
-            // it, and a majority was told that nothing binds it.
-            let hides = self.hidden.iter().any(|(of, promised, shown)| {
-                *of == record
-                    && self.votes.iter().any(|((of, version), votes)| {
-                        *of == record
-                            && votes.iter().any(|((round, change), signers)| {
-                                let cast = Cast {
-                                    version: *version,
-                                    round: *round,
-                                    change: change.clone(),
-                                };
-                                self.liar.is_some_and(|(liar, _)| signers.contains(&liar))
-                                    && round < promised
-                                    && Some(&cast) > shown.as_ref()
-                            })
-                    })
-            });
+            let hides = self.hides_what_split(record, version);
             self.tally.splits[usize::from(!evidence)] += 1;
             if !evidence && !hides {
                 return Err(
@@ -504,6 +490,41 @@ impl<J: Disk> History<J> {
             self.is_split = true;
         }
         Ok(())
+    }
+
+    /// Whether a vote that the liar hid is what let this version be decided
+    /// two ways. It is one of the votes that decided the first change. The
+    /// liar promised a later round, up to the one that decided the other
+    /// change, and showed less than that vote.
+    fn hides_what_split(&self, record: usize, version: u64) -> bool {
+        let Some((liar, _)) = self.liar else {
+            return false;
+        };
+        let Some(votes) = self.votes.get(&(record, version)) else {
+            return false;
+        };
+        let decided = || {
+            votes
+                .iter()
+                .filter(|(_, signers)| self.is_majority(signers.len()))
+        };
+        decided().any(|((first, change), signers)| {
+            let cast = Cast {
+                version,
+                round: *first,
+                change: change.clone(),
+            };
+            signers.contains(&liar)
+                && decided().any(|((second, other), _)| {
+                    other != change
+                        && self.hidden.iter().any(|(of, promised, shown)| {
+                            *of == record
+                                && first < promised
+                                && promised <= second
+                                && shown.as_ref() < Some(&cast)
+                        })
+                })
+        })
     }
 
     /// A finished record that any node hands out was decided by the votes
@@ -523,16 +544,17 @@ impl<J: Disk> History<J> {
                 .ok_or("the owner")?,
             ListVersion::FIRST,
         )?;
-        if self.is_unread(&finished.motion)? {
+        if self.is_unread(&finished.motion, version)? {
             return Err("a level is finished and no majority reads it".into());
         }
         Ok((version, change))
     }
 
     /// Whether a level lacks a majority that says it reads it, checked against
-    /// each voter's key. Anything else needs no such word, and may carry
-    /// none. An honest voter said only what a build of its own did read.
-    fn is_unread(&self, motion: &Motion) -> Outcome<bool> {
+    /// each voter's key, for this version. Anything else needs no such word,
+    /// and may carry none. An honest voter said only what its build read at
+    /// some time while this version was the next one.
+    fn is_unread(&self, motion: &Motion, version: u64) -> Outcome<bool> {
         let Some(level) = level_of(motion) else {
             return Ok(!motion.ready.is_empty());
         };
@@ -541,17 +563,25 @@ impl<J: Disk> History<J> {
         for stated in &motion.ready {
             let who = self.place(&stated.voter)?;
             let key = self.mesh.key(self.voters[who])?;
-            let again = SignedReads::sign(self.owner, stated.voter, stated.reads.clone(), &key);
+            let following = self.following(version);
+            let again = SignedReads::sign(&following, stated.voter, stated.reads.clone(), &key);
             let reads = stated.reads.get();
             let is_signed = again == *stated;
             let covers = reads.len() == 1 && reads.get(LAMPS).is_some_and(|to| *to >= level);
             is_sound &= is_signed && covers && readers.insert(who);
-            let is_honest = reads.values().all(|to| self.ever_read[who].contains(to));
+            let is_honest = self
+                .stated
+                .get(&(who, version))
+                .is_some_and(|said| reads.values().all(|to| said.contains(to)));
             if is_signed && !self.is_liar(who) && !is_honest {
                 return Err("an honest voter said it reads what it never did".into());
             }
         }
         Ok(!is_sound || !self.is_majority(readers.len()))
+    }
+
+    fn following(&self, version: u64) -> Following {
+        Following::below(self.owner, self.root, RecordVersion(version))
     }
 
     /// What a proposal asks, with its signatures checked against what was
@@ -602,7 +632,8 @@ impl<J: Disk> History<J> {
             below: (below, below_is_proven),
             shown,
             has_a_bad_promise,
-            is_unsound: level_of(&proposal.motion) < before || self.is_unread(&proposal.motion)?,
+            is_unsound: level_of(&proposal.motion) < before
+                || self.is_unread(&proposal.motion, proposal.record.0)?,
         })
     }
 
@@ -637,6 +668,12 @@ impl<J: Disk> History<J> {
             .filter(|round| *round > known.promised);
         let label = wish.map(|(version, motion)| (*version, self.label(motion)));
         let is_willing = self.is_willing(at, wish.map(|(_, motion)| motion))?;
+        if let Some((version, _)) = wish
+            && record == LEVELS
+            && *version == known.newest + 1
+        {
+            self.states(at, *version);
+        }
         let failure = self.set_to_fail(at)?;
         let node = self.mesh.node_mut(self.voters[at])?;
         let answered = match wish {
@@ -717,6 +754,12 @@ impl<J: Disk> History<J> {
             open.wish = label;
         }
         self.took(at, step, Some(record))
+    }
+
+    /// Writes down that a voter may say now what it reads, for this version.
+    fn states(&mut self, at: usize, version: u64) {
+        let said = self.stated.entry((at, version)).or_default();
+        said.insert(self.reads[at]);
     }
 
     /// A sole voter decides at once, and sends nothing.
@@ -807,6 +850,17 @@ impl<J: Disk> History<J> {
             if let Message::Propose(proposal) = &message {
                 self.proposed(at, proposal)?;
             }
+            if let Message::AskReads { below, .. } = &message {
+                let below = match below {
+                    Some(finished) => self.is_true(LEVELS, finished)?.0,
+                    None => 0,
+                };
+                let open = self.tries.get(&(at, LEVELS)).ok_or("no try is open")?;
+                if open.wish.as_ref().map(|(version, _)| *version) != Some(below + 1) {
+                    return Err("it asks for a change that does not come next".into());
+                }
+                self.states(at, below + 1);
+            }
             let to = self.place(&to)?;
             if let Message::Prepare { term, .. } = &message {
                 let record = self.record(&term.record)?;
@@ -869,7 +923,7 @@ impl<J: Disk> History<J> {
             return Err("an honest proposal is refused".into());
         }
         self.tally.refused_lies += 1;
-        self.tally.unread_lies += u64::from(self.is_unread(&proposal.motion)?);
+        self.tally.unread_lies += u64::from(self.is_unread(&proposal.motion, proposal.record.0)?);
         Ok(())
     }
 
@@ -933,7 +987,13 @@ impl<J: Disk> History<J> {
             }
             Message::Declined { .. } | Message::AskReads { .. } | Message::Reads { .. } => None,
         };
-        let asks_what_it_reads = matches!(message, Message::AskReads { .. });
+        let asks_what_it_reads = match &message {
+            Message::AskReads { below, .. } => Some(match below {
+                Some(finished) => self.is_true(LEVELS, finished)?.0,
+                None => 0,
+            }),
+            _ => None,
+        };
         let sender = self.ids[from];
         let may_propose = matches!(message, Message::Promised { .. } | Message::Reads { .. });
         let is_for_a_proposer = !matches!(
@@ -956,13 +1016,30 @@ impl<J: Disk> History<J> {
         if let Some((version, change)) = vote {
             self.signed(to, record, version, round, &change)?;
         }
-        if asks_what_it_reads {
-            let [(_, Message::Reads { stated, .. })] = step.send.as_slice() else {
-                return Err(format!("it does not say what it reads: {step:?}").into());
-            };
-            let expected = level(self.reads[to])?;
-            if stated.as_ref().map(|stated| stated.reads.clone()) != expected.levels() {
-                return Err(format!("voter {to} says it reads {stated:?}").into());
+        if let Some(below) = asks_what_it_reads {
+            match step.send.as_slice() {
+                [(_, Message::Reads { stated, .. })] if before.newest <= below => {
+                    self.states(to, below + 1);
+                    let reads = level(self.reads[to])?.levels().ok_or("a level")?;
+                    let key = self.mesh.key(self.voters[to])?;
+                    let following = self.following(below + 1);
+                    let own = SignedReads::sign(&following, self.ids[to], reads, &key);
+                    if *stated != Some(own) {
+                        return Err(format!("voter {to} says it reads {stated:?}").into());
+                    }
+                }
+                [
+                    (
+                        _,
+                        Message::Declined {
+                            why: Declined::Finished(newest),
+                            ..
+                        },
+                    ),
+                ] if newest.version().0 == before.newest && before.newest > below => {
+                    self.tally.passed += 1;
+                }
+                _ => return Err(format!("it does not say what it reads: {step:?}").into()),
             }
         }
         self.tally.not_ready += u64::from(matches!(step.outcome, Some(Learned::NotReady { .. })));
@@ -1039,11 +1116,13 @@ impl<J: Disk> History<J> {
         let key = self.mesh.key(self.voters[liar])?;
         let term = message.term().clone();
         let answer = match message {
-            Message::AskReads { .. } if self.dice.chance(80) => {
+            Message::AskReads { below, .. } if self.dice.chance(80) => {
                 let reads = level(self.any_major()?)?.levels().ok_or("a level")?;
+                let below = below.as_ref().map_or(0, |one| one.version().0);
+                let following = self.following(below + 1);
                 Message::Reads {
                     term,
-                    stated: Some(SignedReads::sign(self.owner, self.ids[liar], reads, &key)),
+                    stated: Some(SignedReads::sign(&following, self.ids[liar], reads, &key)),
                 }
             }
             Message::Prepare { .. } if lies == Lies::InSignatures => {
@@ -1081,12 +1160,13 @@ impl<J: Disk> History<J> {
 
     /// The motion with what a liar says that the voters read: what they said,
     /// or less, or what it made up.
-    fn with_readers(&mut self, liar: usize, motion: Motion) -> Outcome<Motion> {
+    fn with_readers(&mut self, liar: usize, motion: Motion, version: u64) -> Outcome<Motion> {
         let Some(levels) = motion.levels() else {
             return Ok(motion);
         };
         let key = self.mesh.key(self.voters[liar])?;
-        let sign = |voter, reads| SignedReads::sign(self.owner, voter, reads, &key);
+        let following = self.following(version);
+        let sign = |voter, reads| SignedReads::sign(&following, voter, reads, &key);
         let mut ready = self.lies[LEVELS].reads.clone();
         match self.dice.below(10) {
             0 => ready.clear(),
@@ -1139,6 +1219,7 @@ impl<J: Disk> History<J> {
                 let ask = Message::AskReads {
                     term: term.clone(),
                     packages: vec![LAMPS.into()],
+                    below: self.lies[record].newest.clone().map(Box::new),
                 };
                 self.wire.push((liar, to, ask));
             }
@@ -1219,7 +1300,7 @@ impl<J: Disk> History<J> {
                 }
                 self.lies[record].said = Some((version, motion.clone()));
             }
-            let motion = self.with_readers(liar, motion)?;
+            let motion = self.with_readers(liar, motion, version)?;
             let ballot = motion.ballot(self.owner, self.root, RecordVersion(version), term.list);
             let proposal = Proposal {
                 term: term.clone(),

@@ -4,23 +4,50 @@
 //! voters, and without them for nobody. So whether it is valid can be read
 //! from the change alone, and no voter is asked what its own build reads
 //! once the change is made.
+//!
+//! A statement is for one change of the level: the one that follows the
+//! finished version it names. Once another version is finished it is for
+//! nothing, and the voters are asked again. So a build that is gone since
+//! then never speaks for a later level.
 
 use std::collections::BTreeMap;
 
 use crate::{
     bytes::{Malformed, Reader, Writer, strictly_ascending},
-    id::{NodeId, PrincipalId},
+    id::{NodeId, PrincipalId, Root},
     key::{Signature, Signer},
     level::Majors,
-    strict::{MajorityRefused, NodeList},
+    strict::{MajorityRefused, NodeList, RecordVersion},
 };
+
+/// The one change of a root's level that a statement is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Following {
+    pub owner: PrincipalId,
+    pub root: Root,
+    /// The finished version of the level record that the change follows. 0
+    /// for the first change.
+    pub version: RecordVersion,
+}
+
+impl Following {
+    /// What the change that is version `record` follows.
+    #[must_use]
+    pub const fn below(owner: PrincipalId, root: Root, record: RecordVersion) -> Self {
+        Self {
+            owner,
+            root,
+            version: RecordVersion(record.0.saturating_sub(1)),
+        }
+    }
+}
 
 /// A voter's signature over the greatest major of some packages that the
 /// build it runs reads.
 ///
-/// It names the owner the voter votes for, and no root, version or round. So
-/// it serves every change of these packages up to these majors. It says what
-/// ran when it was signed, and nothing takes it back.
+/// The signature is also over what [`Following`] names. No round and no major
+/// of the change is in it, so whoever finishes a change that was left half
+/// decided uses the same statements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedReads {
     pub voter: NodeId,
@@ -62,9 +89,12 @@ impl Majors {
 }
 
 impl SignedReads {
-    fn text(owner: PrincipalId) -> Writer {
-        let mut writer = Writer::new("myko/signed-reads/1");
-        writer.text(&owner.to_string());
+    fn text(following: &Following) -> Writer {
+        let mut writer = Writer::new("myko/signed-reads/2");
+        writer
+            .text(&following.owner.to_string())
+            .text(&following.root.to_string())
+            .u64(following.version.0);
         writer
     }
 
@@ -73,10 +103,11 @@ impl SignedReads {
         reads.write(writer);
     }
 
-    /// States for `owner` that the build of `voter` reads these.
+    /// States for the change `following` names that the build of `voter`
+    /// reads these.
     #[must_use]
-    pub fn sign(owner: PrincipalId, voter: NodeId, reads: Majors, signer: &impl Signer) -> Self {
-        let mut text = Self::text(owner);
+    pub fn sign(following: &Following, voter: NodeId, reads: Majors, signer: &impl Signer) -> Self {
+        let mut text = Self::text(following);
         Self::write_signed(&mut text, voter, &reads);
         let signature = signer.sign(text.written());
         Self {
@@ -86,11 +117,12 @@ impl SignedReads {
         }
     }
 
-    /// Checks that a voter of `nodes`, the list of `owner`, signed this.
+    /// Checks that a voter of `nodes`, the owner's list, signed this for the
+    /// change `following` names.
     #[must_use]
-    pub fn is_signed(&self, owner: PrincipalId, nodes: &NodeList) -> bool {
+    pub fn is_signed(&self, following: &Following, nodes: &NodeList) -> bool {
         nodes.voter(&self.voter).is_some_and(|member| {
-            let mut text = Self::text(owner);
+            let mut text = Self::text(following);
             Self::write_signed(&mut text, self.voter, &self.reads);
             member.key.verify(text.written(), &self.signature).is_ok()
         })
@@ -125,15 +157,15 @@ pub fn read_ready(reader: &mut Reader<'_>) -> Result<Vec<SignedReads>, Malformed
     Ok(ready)
 }
 
-/// Checks that a majority of the voters of `nodes`, the list of `owner`, said
-/// that they read `levels`. Every statement must be of a voter, and cover
-/// them.
+/// Checks that a majority of the voters of `nodes`, the owner's list, said
+/// for this change that they read `levels`. Every statement must be of a
+/// voter, and cover them.
 ///
 /// `None` is for a change of anything else, which carries no statement.
 pub fn verify_ready(
     levels: Option<&Majors>,
     ready: &[SignedReads],
-    owner: PrincipalId,
+    following: &Following,
     nodes: &NodeList,
 ) -> Result<(), MajorityRefused> {
     let Some(levels) = levels else {
@@ -144,7 +176,7 @@ pub fn verify_ready(
     if let Some(short) = ready.iter().find(|stated| !stated.reads.cover(levels)) {
         return Err(MajorityRefused::DoesNotRead(short.voter));
     }
-    let mut text = SignedReads::text(owner);
+    let mut text = SignedReads::text(following);
     let start = text.len();
     nodes.tally(
         ready,

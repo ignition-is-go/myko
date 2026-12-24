@@ -8,12 +8,12 @@ use std::{
 
 use myko_entry::{
     Access, ActsBy, ActsFor, Authority, Ballot, CONTROL, ChainHead, ChainId, Change, Content,
-    Decision, Declined, Delivery, Edit, Entry, FieldEdit, FieldEdits, FoundPrincipal, FoundThing,
-    Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link, ListVersion,
-    MajorityRefused, Member, Message, Millis, Motion, NodeList, Opens, Payload, Place, PrincipalId,
-    RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet, Salt, Scope,
-    Seen, Sequence, SignedReads, Signer as _, Signs, Statement, Subject, Term, ThingId, TypeName,
-    Unsigned, Vote, WallTime,
+    Decision, Declined, Delivery, Edit, Entry, FieldEdit, FieldEdits, Following, FoundPrincipal,
+    FoundThing, Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link,
+    ListVersion, MajorityRefused, Member, Message, Millis, Motion, NodeList, Opens, Payload, Place,
+    PrincipalId, RecordId, RecordVersion, Removal, Removed, Roles, Root, RootKind, Round, RuleSet,
+    Salt, Scope, Seen, Sequence, SignedReads, Signer as _, Signs, Statement, Subject, Term,
+    ThingId, TypeName, Unsigned, Vote, WallTime,
 };
 use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
@@ -493,11 +493,12 @@ impl<J: Disk> Mesh<J> {
         let Some(levels) = Motion::from(draft).levels() else {
             return Ok(Authority::Strict(decision));
         };
+        let following = Following::below(owner, root, record);
         let mut ready = voters
             .iter()
             .map(|who| {
                 let (voter, key) = (self.node(*who)?.id(), self.key(*who)?);
-                Ok(SignedReads::sign(owner, voter, levels.clone(), &key))
+                Ok(SignedReads::sign(&following, voter, levels.clone(), &key))
             })
             .collect::<Outcome<Vec<_>>>()?;
         ready.sort_by_key(|stated| stated.voter);

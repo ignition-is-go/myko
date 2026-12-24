@@ -1,15 +1,28 @@
 //! What the voters read, and what a change of a level carries of it.
 
 use super::*;
-use crate::SignedReads;
+use crate::{Following, SignedReads};
 
 fn owner() -> PrincipalId {
     PrincipalId(digest("owner"))
 }
 
+fn thing(name: &str) -> Root {
+    Root::Thing(ThingId(digest(name)))
+}
+
+/// The change that the statements here are for: the first of the level.
+fn first() -> Following {
+    Following {
+        owner: owner(),
+        root: thing("thing"),
+        version: RecordVersion(0),
+    }
+}
+
 fn signed(seed: u8, reads: &[(&str, u32)]) -> Result<SignedReads, Box<dyn Error>> {
     Ok(SignedReads::sign(
-        owner(),
+        &first(),
         node(seed),
         majors(reads)?,
         &key(seed),
@@ -43,23 +56,38 @@ fn with(ready: Vec<SignedReads>) -> Result<Motion, Box<dyn Error>> {
 fn a_statement_of_what_a_voter_reads_covers_every_field() -> Outcome {
     let nodes = voters(&[1, 2])?;
     let stated = signed(1, &[("one", 2)])?;
-    assert!(stated.is_signed(owner(), &nodes));
-    assert!(!stated.is_signed(PrincipalId(digest("other")), &nodes));
-    assert!(!stated.is_signed(owner(), &voters(&[2])?));
+    assert!(stated.is_signed(&first(), &nodes));
+    for another in [
+        Following {
+            owner: PrincipalId(digest("other")),
+            ..first()
+        },
+        Following {
+            root: thing("other"),
+            ..first()
+        },
+        Following {
+            version: RecordVersion(1),
+            ..first()
+        },
+    ] {
+        assert!(!stated.is_signed(&another, &nodes), "{another:?}");
+    }
+    assert!(!stated.is_signed(&first(), &voters(&[2])?));
     let only_receipts = NodeList::new(vec![member(1, RECEIPTS_ONLY), member(2, VOTER)])?;
-    assert!(!stated.is_signed(owner(), &only_receipts));
+    assert!(!stated.is_signed(&first(), &only_receipts));
     for reads in [&[("one", 3)][..], &[("two", 2)], &[("one", 2), ("two", 2)]] {
         let altered = SignedReads {
             reads: majors(reads)?,
             ..stated.clone()
         };
-        assert!(!altered.is_signed(owner(), &nodes), "{reads:?}");
+        assert!(!altered.is_signed(&first(), &nodes), "{reads:?}");
     }
     let lent = SignedReads {
         voter: node(2),
         ..stated
     };
-    assert!(!lent.is_signed(owner(), &nodes));
+    assert!(!lent.is_signed(&first(), &nodes));
     Ok(())
 }
 
@@ -68,7 +96,7 @@ fn a_statement_of_what_a_voter_reads_covers_every_field() -> Outcome {
 #[test]
 fn a_level_needs_a_majority_that_says_it_reads_it() -> Outcome {
     let nodes = voters(&[1, 2, 3])?;
-    let check = |ready| Ok::<_, Box<dyn Error>>(with(ready)?.verify_ready(owner(), &nodes));
+    let check = |ready| Ok::<_, Box<dyn Error>>(with(ready)?.verify_ready(&first(), &nodes));
     let whole = &[("one", 2), ("two", 3)][..];
     assert_eq!(check(vec![signed(1, whole)?, signed(2, whole)?])?, Ok(()));
     let later = &[("one", 9), ("two", 3)][..];
@@ -119,10 +147,10 @@ fn only_a_level_carries_what_the_voters_read() -> Outcome {
         ..motion("note", "x")?
     };
     assert_eq!(
-        other.verify_ready(owner(), &nodes),
+        other.verify_ready(&first(), &nodes),
         Err(MajorityRefused::DoesNotRead(node(1)))
     );
-    assert_eq!(motion("note", "x")?.verify_ready(owner(), &nodes), Ok(()));
+    assert_eq!(motion("note", "x")?.verify_ready(&first(), &nodes), Ok(()));
 
     let names = (other.ty.clone(), other.subject.clone());
     assert_eq!(
@@ -141,6 +169,22 @@ fn only_a_level_carries_what_the_voters_read() -> Outcome {
             "a level is a decision with what the voters read"
         ))
     );
+    Ok(())
+}
+
+/// Statements are for the one change that follows the version they name. So
+/// they prove no later one, of whatever major.
+#[test]
+fn statements_prove_one_change() -> Outcome {
+    let nodes = voters(&[1, 2, 3])?;
+    let to = &[("one", 2)][..];
+    let motion = level(to, &[1, 2])?;
+    let root = term(&motion).record.root();
+    for (version, holds) in [(1, true), (2, false), (3, false)] {
+        let verified =
+            finished(&motion, version, &[1, 2]).verify(owner(), root, &nodes, ListVersion::FIRST);
+        assert_eq!(verified.is_ok(), holds, "version {version}: {verified:?}");
+    }
     Ok(())
 }
 
@@ -215,6 +259,7 @@ fn what_the_voters_read_is_named_once_in_order() -> Outcome {
         let ask = Message::AskReads {
             term: term.clone(),
             packages,
+            below: None,
         };
         assert_eq!(
             Message::decode(&ask.encode()),
@@ -239,7 +284,7 @@ fn a_statement_of_what_a_voter_reads_reproduces_its_vector() -> Outcome {
     let stated = signed(1, &[("package-one", 2), ("package-two", 0x0102_0304)])?;
     assert_eq!(
         stated.signature.to_string(),
-        "ed25519:4af584e74d7231cdfb1bbfdf4c95ff190546eaf464ed528077c735e8820c09f2afb9c974c5834b35f525be9067cbe4a3cbdbc4d6065debebd3d49621c1d40e0a"
+        "ed25519:d59a87c47311791b763e239048e5a14866f02da0dfd857d13ece4f302238954cc5b6408ce24ec9e84c31903f4d17cef7557ba4b99e7f93f603fd427a19cc6701"
     );
     Ok(())
 }

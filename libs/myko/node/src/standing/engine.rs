@@ -29,13 +29,11 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, ChainHead, ChainId, Content, EntryId, Finished, FoundPrincipal, Grant, Holder,
-    NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence, Statement,
-    Subject, TypeName, WallTime,
+    Access, ActsBy, ChainHead, ChainId, Change, Content, Decision, EntryId, FoundPrincipal, Grant,
+    Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion, Removed, Root, Sequence,
+    Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
-
-use crate::node::finished_of;
 
 use super::{
     Admission, Awaiting, Body, Dating, Judged, Kept, Owner, Reads, Standing, Verdict, View, admit,
@@ -543,12 +541,12 @@ impl Engine {
         self.facts.fork_point(chain)
     }
 
-    /// The newest finished version of `record` that an entry carries.
-    pub(crate) fn newest_decided(&self, record: &RecordId) -> Option<Finished> {
+    /// The change that carries the newest finished version of `record`.
+    pub(crate) fn newest_decided(&self, record: &RecordId) -> Option<(&Change, &Decision)> {
         let (_, carriers) = self.facts.decided.get(record)?.last_key_value()?;
         let (_, first) = carriers.first()?;
         match &self.facts.kept.get(first)?.body {
-            Body::Read(Content::Change(change)) => finished_of(change),
+            Body::Read(Content::Change(change)) => Some((change, change.authority.decision()?)),
             _ => None,
         }
     }

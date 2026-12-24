@@ -96,8 +96,13 @@ fn majors(all: &[(&str, u32)]) -> Outcome<Majors> {
 }
 
 fn reads(voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads> {
+    reads_for(1, voter, all)
+}
+
+/// What a voter says for the change that is version `record` of the level.
+fn reads_for(record: u64, voter: u8, all: &[(&str, u32)]) -> Outcome<SignedReads> {
     Ok(SignedReads::sign(
-        owner(),
+        &Following::below(owner(), root(), RecordVersion(record)),
         id(voter),
         majors(all)?,
         &key(voter),
@@ -115,9 +120,13 @@ fn bare_level(raises: &[(&str, u32)]) -> Outcome<Motion> {
     })
 }
 
-/// A level that A and B said they read.
+/// A level that A and B said they read, as the first version.
 fn levels(raises: &[(&str, u32)]) -> Outcome<Motion> {
-    let mut ready = vec![reads(A, raises)?, reads(B, raises)?];
+    levels_at(1, raises)
+}
+
+fn levels_at(record: u64, raises: &[(&str, u32)]) -> Outcome<Motion> {
+    let mut ready = vec![reads_for(record, A, raises)?, reads_for(record, B, raises)?];
     ready.sort_by_key(|stated| stated.voter);
     Ok(Motion {
         ready,
@@ -203,10 +212,31 @@ fn refused(why: ProposalRefused) -> Result<Memory, Unsigned> {
     Err(Unsigned::Refused(why))
 }
 
+fn own_round(number: u64, proposer: u8) -> Option<OwnRound> {
+    Some(OwnRound {
+        list: ListVersion::FIRST,
+        round: round(number, proposer),
+    })
+}
+
+/// What `seat` answers to `term`, and what it keeps after.
+fn promises(
+    seat: &Seat<'_, Keypair>,
+    memory: &Memory,
+    term: &Term,
+) -> Result<(Memory, Promised), Option<Round>> {
+    let (own, promised) = seat.promise(memory.clone(), term)?;
+    let kept = Memory {
+        promised: Some(own),
+        ..memory.clone()
+    };
+    Ok((kept, promised))
+}
+
 /// What a voter keeps that promised this round and signed nothing.
 fn at(number: u64, proposer: u8) -> Memory {
     Memory {
-        promised: Some((ListVersion::FIRST, round(number, proposer))),
+        promised: own_round(number, proposer),
         ..Memory::default()
     }
 }
@@ -222,39 +252,39 @@ fn a_voter_goes_up_by_one_number_at_most() -> Outcome {
     let later = Seat { list: second, ..a };
     let (low, high) = if id(B) < id(C) { (B, C) } else { (C, B) };
     for number in [0, 2, 3, u64::MAX] {
-        assert_eq!(
-            a.take_round(&Memory::default(), round(number, B)),
-            Err(None)
-        );
+        assert_eq!(a.take_round(None, round(number, B)), Err(None));
     }
     assert_eq!(
-        a.take_round(&Memory::default(), round(1, high)),
-        Ok(at(1, high))
+        a.take_round(None, round(1, high)),
+        Ok(own_round(1, high).ok_or("a round")?)
     );
     let own = Err(Some(round(4, low)));
     for (number, proposer) in [(6, low), (6, high), (u64::MAX, high), (4, low), (3, high)] {
-        assert_eq!(a.take_round(&at(4, low), round(number, proposer)), own);
+        assert_eq!(
+            a.take_round(own_round(4, low), round(number, proposer)),
+            own
+        );
         let term = plain_term(number, proposer)?;
         assert_eq!(
-            a.promise(&at(4, low), &term).err(),
+            promises(&a, &at(4, low), &term).err(),
             Some(own.clone().err().flatten())
         );
     }
     for (number, proposer) in [(4, high), (5, low), (5, high)] {
         assert_eq!(
-            a.take_round(&at(4, low), round(number, proposer)),
-            Ok(at(number, proposer))
+            a.take_round(own_round(4, low), round(number, proposer)),
+            Ok(own_round(number, proposer).ok_or("a round")?)
         );
     }
-    assert_eq!(later.take_round(&at(4, low), round(2, B)), Err(None));
-    assert!(later.take_round(&at(4, low), round(1, B)).is_ok());
+    assert_eq!(later.take_round(own_round(4, low), round(2, B)), Err(None));
+    assert!(later.take_round(own_round(4, low), round(1, B)).is_ok());
     // A vote needs no promise by this voter and is under no such bound.
     let term = plain_term(9, B)?;
     let proposal = forge(&term, 1, &motion("x")?, free(&term, &[B, C]))?;
     let (memory, _) = a
         .vote(&at(1, C), &proposal, NOW)
         .map_err(|_| "A signs in a round far above its own")?;
-    assert_eq!(a.own_round(&memory), Some(term.round));
+    assert_eq!(a.own_round(memory.promised), Some(term.round));
     Ok(())
 }
 
@@ -268,9 +298,7 @@ fn signing_in_a_round_promises_it() -> Outcome {
     let (one, two) = (plain_term(1, A)?, plain_term(2, C)?);
     let (nodes, key) = (list(&voters)?, key(B));
     let b = on(&nodes, B, &key);
-    let (memory, _) = b
-        .promise(&Memory::default(), &one)
-        .map_err(|_| "B is free")?;
+    let (memory, _) = promises(&b, &Memory::default(), &one).map_err(|_| "B is free")?;
     let memory = ask(
         &voters,
         B,
@@ -278,14 +306,14 @@ fn signing_in_a_round_promises_it() -> Outcome {
         &forge(&two, 1, &z, free(&two, &[A, C]))?,
     )?
     .map_err(|_| "B signs in the higher round")?;
-    assert_eq!(memory.promised, Some((ListVersion::FIRST, two.round)));
+    assert_eq!(memory.promised, own_round(2, C));
     let late = forge(&one, 1, &x, free(&one, &[A, B]))?;
     assert_eq!(
         ask(&voters, B, &memory, &late)?,
         Err(Unsigned::Declined(Declined::At(Some(two.round))))
     );
     let three = plain_term(3, B)?;
-    let (_, shown) = b.promise(&memory, &three).map_err(|_| "a higher round")?;
+    let (_, shown) = promises(&b, &memory, &three).map_err(|_| "a higher round")?;
     assert_eq!(shown.motion, Some(z.clone()));
     assert_eq!(
         shown.promise.latest,
@@ -331,12 +359,10 @@ fn a_proposer_obeys_its_own_promise() -> Outcome {
     let (one, two) = (plain_term(1, A)?, plain_term(2, C)?);
     let wish = (RecordVersion(1), motion("x")?);
     let mut attempt = Attempt::new(one.clone(), Some(wish.clone()), NOW);
-    let (_, promised) = b
-        .promise(&Memory::default(), &one)
-        .map_err(|_| "B is free")?;
+    let (_, promised) = promises(&b, &Memory::default(), &one).map_err(|_| "B is free")?;
     assert!(attempt.promised(&a, promised));
     assert!(attempt.is_ready(&a));
-    let (memory, _) = a.promise(&at(1, C), &two).map_err(|_| "A is free")?;
+    let (memory, _) = promises(&a, &at(1, C), &two).map_err(|_| "A is free")?;
     let to_propose = || (wish.0, wish.1.clone(), None);
     let outranked = Unsigned::Declined(Declined::At(Some(two.round)));
     assert_eq!(
@@ -372,10 +398,9 @@ fn a_promise_holds_within_one_list_version() -> Outcome {
         list: second,
         ..one.clone()
     };
-    let (memory, _) = b.promise(&at(8, C), &nine).map_err(|_| "B is free")?;
-    assert_eq!(b.promise(&memory, &one).err(), Some(Some(nine.round)));
-    let (_, promised) = b_later
-        .promise(&memory, &one_later)
+    let (memory, _) = promises(&b, &at(8, C), &nine).map_err(|_| "B is free")?;
+    assert_eq!(promises(&b, &memory, &one).err(), Some(Some(nine.round)));
+    let (_, promised) = promises(&b_later, &memory, &one_later)
         .map_err(|_| "the old promise binds under the old list")?;
 
     let x = motion("x")?;
@@ -409,7 +434,10 @@ fn a_promise_holds_within_one_list_version() -> Outcome {
     };
     assert!(!attempt.holds_the_round(&third, &memory));
     let promised_again = Memory {
-        promised: Some((third.list, attempt.term.round)),
+        promised: Some(OwnRound {
+            list: third.list,
+            round: attempt.term.round,
+        }),
         ..memory
     };
     assert!(!attempt.holds_the_round(&third, &promised_again));
@@ -737,7 +765,7 @@ fn a_proposer_checks_what_a_promise_shows() -> Outcome {
     let chosen = |attempt: &Attempt, memory: &Memory| -> Outcome<_> {
         Ok(match attempt.choose(memory)? {
             Choice::Propose(version, motion, _) => Some((version.0, motion)),
-            Choice::Nothing(_) | Choice::Unready => None,
+            Choice::Nothing(_) | Choice::Unready(_) => None,
         })
     };
     let none = Memory::default();
@@ -830,7 +858,7 @@ fn a_proposer_counts_votes_for_its_own_proposal() -> Outcome {
 fn a_change_is_judged_by_itself_and_the_version_below() -> Outcome {
     let voters = [A, B, C];
     let up = levels(&[("package", 3)])?;
-    let down = levels(&[("package", 2)])?;
+    let down = levels_at(2, &[("package", 2)])?;
     let term = term(up.record(root()), 2, A);
     let over = |motion: &Motion| -> Outcome<Proposal> {
         Ok(Proposal {
@@ -843,12 +871,18 @@ fn a_change_is_judged_by_itself_and_the_version_below() -> Outcome {
         ask(&voters, C, &none, &over(&down)?)?,
         refused(ProposalRefused::LowersALevel)
     );
-    for allowed in [
-        up.clone(),
-        levels(&[("package", 4)])?,
-        levels(&[("other", 1)])?,
-    ] {
+    for allowed in [&[("package", 3)][..], &[("package", 4)], &[("other", 1)]] {
+        let allowed = levels_at(2, allowed)?;
         assert!(ask(&voters, C, &none, &over(&allowed)?)?.is_ok());
+    }
+    // What was said for the version below is said for that one alone.
+    for spent in [up.clone(), levels(&[("package", 4)])?] {
+        assert!(matches!(
+            ask(&voters, C, &none, &over(&spent)?)?,
+            Err(Unsigned::Refused(ProposalRefused::NotReady(
+                MajorityRefused::BadSignature(_)
+            )))
+        ));
     }
 
     // A sole voter asks nobody, so it is held to the same before it signs.
@@ -996,12 +1030,13 @@ fn a_proposer_needs_the_statements_of_a_level() -> Outcome {
     let wish = Some((RecordVersion(1), bare.clone()));
     let mut free = Attempt::new(term.clone(), wish.clone(), NOW);
     assert!(free.promised(&a, shows(None)));
-    assert!(matches!(free.choose(&none)?, Choice::Unready));
+    assert!(matches!(free.choose(&none)?, Choice::Unready(None)));
     for (stated, makes_it) in [
         (reads(A, &raises)?, false),
         (reads(A, &raises)?, false),
         (reads(B, &[("package", 2)])?, false),
         (reads(5, &raises)?, false),
+        (reads_for(2, B, &raises)?, false),
         (
             SignedReads {
                 voter: id(C),
@@ -1047,7 +1082,7 @@ fn a_proposer_needs_the_statements_of_a_level() -> Outcome {
     let wish = (RecordVersion(1), bare);
     assert!(matches!(
         alone.decide_alone(&none, &term, Some(&wish))?,
-        Choice::Unready
+        Choice::Unready(None)
     ));
     Ok(())
 }

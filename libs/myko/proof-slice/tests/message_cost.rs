@@ -23,10 +23,11 @@ use std::{
 
 use myko_entry::{
     ActsBy, Authority, Cast, ChainHead, ChainId, Change, Content, Control, Decision, Declined,
-    Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finished, FoundPrincipal, Keypair, LatestVote,
-    ListProposal, ListVersion, Majors, Member, Message, Millis, Motion, NodeId, NodeList, Payload,
-    Promise, Promised, Proposal, Receipt, RecordId, RecordVersion, Removal, Removed, Root, Round,
-    Seen, Sequence, SignedReads, Signer as _, Statement, Subject, Term, Vote, WallTime,
+    Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finished, Following, FoundPrincipal, Keypair,
+    LatestVote, ListProposal, ListVersion, Majors, Member, Message, Millis, Motion, NodeId,
+    NodeList, Payload, Promise, Promised, Proposal, Receipt, RecordId, RecordVersion, Removal,
+    Removed, Root, Round, Seen, Sequence, SignedReads, Signer as _, Statement, Subject, Term, Vote,
+    WallTime,
 };
 use myko_journal::Journal as _;
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, note};
@@ -376,7 +377,7 @@ fn every_message(size: usize) -> Outcome {
         let sign = |who: Who| -> Outcome<SignedReads> {
             let id = w.mesh.node(who)?.id();
             Ok(SignedReads::sign(
-                w.owner,
+                &Following::below(w.owner, w.project, RecordVersion(1)),
                 id,
                 majors.clone(),
                 &w.mesh.key(who)?,
@@ -385,6 +386,12 @@ fn every_message(size: usize) -> Outcome {
         let ready = sorted(vec![sign(a)?, sign(b)?]);
         let promises = vec![asked.promise(a)?, asked.promise(b)?];
         let stated = ready.first().cloned();
+        let whole = Motion {
+            ready: ready.clone(),
+            ..motion.clone()
+        };
+        let votes = vec![asked.vote(&whole, a)?, asked.vote(&whole, b)?];
+        let below = finished(&whole, votes, term.round);
         sent.push((
             "a level with its statements",
             asked.proposal(Motion { ready, ..motion }, promises)?,
@@ -396,13 +403,16 @@ fn every_message(size: usize) -> Outcome {
                 stated,
             },
         ));
-        sent.push((
-            "a question of what it reads",
-            Message::AskReads {
-                term,
-                packages: majors.get().keys().cloned().collect(),
-            },
-        ));
+        for below in [None, Some(Box::new(below))] {
+            sent.push((
+                "a question of what it reads",
+                Message::AskReads {
+                    term: term.clone(),
+                    packages: majors.get().keys().cloned().collect(),
+                    below,
+                },
+            ));
+        }
     }
     for (what, message) in &sent {
         hand(&mut w, a, b, what, message)?;
@@ -414,6 +424,76 @@ fn every_message(size: usize) -> Outcome {
 fn a_message_costs_a_small_multiple_of_its_bytes() -> Outcome {
     for size in [1 << 12, 1 << 16, 1 << 20] {
         every_message(size)?;
+    }
+    Ok(())
+}
+
+/// A voter that keeps a long change is asked for one promise after another.
+/// Each costs the bytes of the question and of the answer, which shows the
+/// change, and stores a few bytes. A question that gets no promise costs its
+/// own bytes.
+#[test]
+fn a_small_question_costs_what_its_answer_carries() -> Outcome {
+    for (value, seen) in [(1 << 21, 0), (1, (1 << 21) / 90)] {
+        let (mut w, [a, b, _]) = World::trio()?;
+        let long = motion("note", fields(vec![field("f".into(), value, seen)])?);
+        let asked = Asked::new(&w, a, long.record(w.project))?;
+        let mut term = asked.term.clone();
+        let promises = vec![asked.promise(a)?, asked.promise(b)?];
+        let proposal = asked.proposal(long, promises)?;
+        let a_id = w.mesh.node(a)?.id();
+        let voted = w.mesh.node_mut(b)?.answer(a_id, proposal)?;
+        assert!(matches!(voted.send[..], [(_, Message::Voted { .. })]));
+        let kept = |w: &World| -> Outcome<Vec<myko_journal::Note>> {
+            let mut notes = w.mesh.node(b)?.journal().notes()?;
+            notes.retain(|note| note.value.len() > 1 << 20);
+            Ok(notes)
+        };
+        let before = kept(&w)?;
+        assert_eq!(before.len(), 1);
+        for number in 2..5 {
+            term.round.number = number;
+            let bytes = Message::Prepare { term: term.clone() }.encode();
+            for is_new in [true, false] {
+                let node = w.mesh.node_mut(b)?;
+                let (step, held, taken) =
+                    cost(|| Message::decode(&bytes).map(|message| node.answer(a_id, message)));
+                let step = step??;
+                let [(_, answer)] = step.send.as_slice() else {
+                    return Err("one answer".into());
+                };
+                assert_eq!(matches!(answer, Message::Promised { .. }), is_new);
+                let carries = answer.encode().len();
+                println!(
+                    "{} bytes, answer {carries}, holds {held}, takes {taken}",
+                    bytes.len()
+                );
+                assert_eq!(carries > 1 << 20, is_new);
+                assert!(held <= bytes.len() + carries + SMALL, "holds {held}");
+                assert!(taken <= bytes.len() + carries + 2 * SMALL, "takes {taken}");
+            }
+        }
+        assert_eq!(kept(&w)?, before);
+        // It stands after a restart: the round, and the change it signed.
+        w.mesh.restart(b)?;
+        term.round.number = 6;
+        let step = w
+            .mesh
+            .node_mut(b)?
+            .answer(a_id, Message::Prepare { term })?;
+        let [
+            (
+                _,
+                Message::Declined {
+                    why: Declined::At(Some(own)),
+                    ..
+                },
+            ),
+        ] = step.send.as_slice()
+        else {
+            return Err(format!("it says its own round: {step:?}").into());
+        };
+        assert_eq!(own.number, 4);
     }
     Ok(())
 }

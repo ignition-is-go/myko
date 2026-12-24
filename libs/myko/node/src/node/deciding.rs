@@ -13,17 +13,17 @@ use std::{
 };
 
 use myko_entry::{
-    Authority, Control, Declined, Entry, Finished, ListVersion, Majors, Memory, Message, Motion,
-    NodeId, PrincipalId, Proposal, RecordId, RecordVersion, Root, Round, SignedReads, Signer, Term,
-    WallTime,
+    Authority, Control, Declined, Entry, Finished, Following, ListVersion, Majors, Memory, Message,
+    Motion, NodeId, OwnRound, Proposal, RecordId, RecordVersion, Root, Round, SignedReads, Signer,
+    Term, WallTime,
 };
 use myko_journal::{Journal, JournalError, Note};
 
 use super::{Draft, Node, WriteError};
 use crate::{
-    level::LevelRefused,
+    level::{Build, LevelRefused},
     standing::engine::Engine,
-    strict::{Attempt, Choice, ProposalRefused, Seat, Unsigned, newer},
+    strict::{Attempt, Choice, ProposalRefused, Seat, Unsigned, newer, next},
     verdict::{Refusal, Verdict},
 };
 
@@ -112,11 +112,20 @@ impl Deciding {
     pub fn load(notes: Vec<Note>) -> Result<Self, JournalError> {
         let unreadable = |malformed| JournalError(format!("what a voter kept: {malformed}"));
         let mut memories = BTreeMap::new();
+        let mut rounds = Vec::new();
         for Note { name, value } in notes {
-            memories.insert(
-                RecordId::from_bytes(&name).map_err(unreadable)?,
-                Memory::decode(&value).map_err(unreadable)?,
-            );
+            if let Ok(record) = RecordId::round_from_bytes(&name) {
+                rounds.push((record, OwnRound::decode(&value).map_err(unreadable)?));
+            } else {
+                memories.insert(
+                    RecordId::from_bytes(&name).map_err(unreadable)?,
+                    Memory::decode(&value).map_err(unreadable)?,
+                );
+            }
+        }
+        for (record, own) in rounds {
+            let memory: &mut Memory = memories.entry(record).or_default();
+            memory.promised = memory.promised.max(Some(own));
         }
         Ok(Self {
             memories,
@@ -127,16 +136,54 @@ impl Deciding {
     /// What the node keeps of `record`, with the newest finished version it
     /// holds as an entry.
     fn memory(&self, engine: &Engine, node: &NodeId, record: &RecordId) -> Memory {
-        let mut memory = self.memories.get(record).cloned().unwrap_or_default();
-        memory.finished = newer(memory.finished, engine.newest_decided(record));
+        let kept = self.memories.get(record);
+        let noted = kept.and_then(|kept| kept.finished.as_ref());
+        let carried = engine
+            .newest_decided(record)
+            .filter(|(_, decision)| noted.is_none_or(|noted| noted.version() < decision.record));
+        Memory {
+            promised: self.promised(engine, node, record),
+            latest: kept.and_then(|kept| kept.latest.clone()),
+            finished: match carried {
+                Some((change, decision)) => Some(Finished {
+                    motion: Motion::of(change),
+                    decision: decision.clone(),
+                }),
+                None => noted.cloned(),
+            },
+        }
+    }
+
+    /// The round the node promised or signed in last, without a copy of
+    /// anything else it keeps of `record`.
+    fn promised(&self, engine: &Engine, node: &NodeId, record: &RecordId) -> Option<OwnRound> {
+        let kept = self.memories.get(record);
         // NOTE(ts): a sole voter writes the entry and no note. Its signature
         // there is what says which round it signed in.
-        if let Some(Finished { decision, .. }) = &memory.finished
-            && decision.votes().iter().any(|vote| vote.voter == *node)
-        {
-            memory.promised = memory.promised.max(Some((decision.list, decision.round)));
-        }
-        memory
+        let noted = kept.and_then(|kept| kept.finished.as_ref());
+        noted
+            .map(|finished| &finished.decision)
+            .into_iter()
+            .chain(engine.newest_decided(record).map(|(_, decision)| decision))
+            .filter(|decision| decision.votes().iter().any(|vote| vote.voter == *node))
+            .map(|decision| OwnRound {
+                list: decision.list,
+                round: decision.round,
+            })
+            .chain(kept.and_then(|kept| kept.promised))
+            .max()
+    }
+
+    /// The newest finished version of `record` that the node knows of.
+    fn newest(&self, engine: &Engine, record: &RecordId) -> RecordVersion {
+        let noted = self
+            .memories
+            .get(record)
+            .and_then(|kept| kept.finished.as_ref())
+            .map(Finished::version);
+        noted
+            .max(engine.newest_decided(record).map(|(_, one)| one.record))
+            .unwrap_or(RecordVersion(0))
     }
 }
 
@@ -247,9 +294,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
         match message {
             Message::Prepare { .. } => self.asked_to_promise(from, term),
             Message::Propose(proposal) => self.asked_to_vote(&proposal),
-            Message::AskReads { packages, .. } => {
-                Ok(self.asked_what_it_reads(from, term, &packages))
-            }
+            Message::AskReads {
+                packages, below, ..
+            } => Ok(self.asked_what_it_reads(from, term, &packages, below.as_deref())),
             Message::Reads { stated, .. } => self.hears_what_it_reads(from, &term.record, stated),
             Message::Promised { .. } if is_below => {
                 Ok(self.lift(from, &term.record, Some(term.round)))
@@ -326,22 +373,48 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
     }
 
-    /// Says which major of each package this build reads. Nothing is kept of
-    /// it. It says what runs now, and binds this node to nothing.
-    fn asked_what_it_reads(&self, from: NodeId, term: Term, packages: &[Arc<str>]) -> Step {
+    /// Says which major of each package this build reads, for the change that
+    /// follows `below`. Nothing is kept of it. It says what runs now, and
+    /// binds this node to nothing.
+    ///
+    /// It says so only once `below` is finished, and while no later version
+    /// is. So what it says before a version is decided serves nothing after.
+    fn asked_what_it_reads(
+        &self,
+        from: NodeId,
+        term: Term,
+        packages: &[Arc<str>],
+        below: Option<&Finished>,
+    ) -> Step {
         let (ty, subject) = Control::levels();
         let root = term.record.root();
-        if term.round.proposer != from || term.record != RecordId::new(root, &ty, &subject) {
+        let Some(seat) = seat(&self.engine, &self.identity, &root) else {
+            return Step::default();
+        };
+        if term.round.proposer != from
+            || term.record != RecordId::new(root, &ty, &subject)
+            || below.is_some_and(|below| {
+                below.motion.record(root) != term.record || seat.verify(&term, below).is_err()
+            })
+        {
             return Step::default();
         }
-        let stated = self.says_it_reads(term.owner, packages);
+        let version = below.map_or(RecordVersion(0), Finished::version);
+        if self.deciding.newest(&self.engine, &term.record) > version {
+            let memory = self
+                .deciding
+                .memory(&self.engine, &self.identity.node, &term.record);
+            return memory.finished.map_or_else(Step::default, |newest| {
+                declined(from, term, Declined::Finished(Box::new(newest)))
+            });
+        }
+        let following = Following {
+            owner: term.owner,
+            root,
+            version,
+        };
+        let stated = says_it_reads(&self.build, &seat, &following, packages);
         Step::sending(from, Message::Reads { term, stated })
-    }
-
-    fn says_it_reads(&self, owner: PrincipalId, packages: &[Arc<str>]) -> Option<SignedReads> {
-        let reads = self.build.states(packages)?;
-        let super::Identity { node, key, .. } = &self.identity;
-        Some(SignedReads::sign(owner, *node, reads, key))
     }
 
     /// Takes what `from` says it reads, in whatever round it was asked. The
@@ -397,13 +470,18 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if term.round.proposer != from {
             return Ok(Step::default());
         }
-        let memory = self
-            .deciding
-            .memory(&self.engine, &self.identity.node, &term.record);
-        match seat.promise(&memory, &term) {
+        // NOTE(ts): anybody on the list may ask, again and again. So what the
+        // node keeps is copied only into an answer that shows it.
+        let id = &self.identity.node;
+        let own = self.deciding.promised(&self.engine, id, &term.record);
+        if let Err(own) = seat.take_round(own, term.round) {
+            return Ok(declined(from, term, Declined::At(own)));
+        }
+        let memory = self.deciding.memory(&self.engine, id, &term.record);
+        match seat.promise(memory, &term) {
             Err(own) => Ok(declined(from, term, Declined::At(own))),
-            Ok((memory, promised)) => {
-                self.keep(&term.record, memory)?;
+            Ok((own, promised)) => {
+                self.keep_round(&term.record, own)?;
                 let promised = Box::new(promised);
                 Ok(Step::sending(from, Message::Promised { term, promised }))
             }
@@ -575,18 +653,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Outcome::NotNext(memory.finished.map(Box::new)).into());
         }
         let now = self.env.clock.now();
-        // What the voters said they read for the try before, and what this
-        // node reads itself.
-        let mut said = self
+        // What the voters said they read for the try before.
+        let said = self
             .deciding
             .attempts
             .get_mut(&record)
             .map(Attempt::take_ready)
             .unwrap_or_default();
-        if let Some(levels) = wish.as_ref().and_then(|(_, motion)| motion.levels()) {
-            let packages: Vec<_> = levels.get().keys().cloned().collect();
-            said.extend(self.says_it_reads(seat.owner, &packages));
-        }
         if let Some(attempt) = self.deciding.attempts.get_mut(&record)
             && attempt.holds_the_round(&seat, &memory)
         {
@@ -595,7 +668,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return self.propose(&record);
         }
         let number = seat
-            .own_round(&memory)
+            .own_round(memory.promised)
             .map_or(0, |own| own.number)
             .checked_add(1)
             .ok_or(WriteError::RoundsUsedUp)?;
@@ -609,11 +682,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
         };
         let mut attempt = Attempt::new(term.clone(), None, now);
+        // A level that follows a version this node does not know finished
+        // waits for it, and then the voters are asked.
+        let is_next = wish
+            .as_ref()
+            .is_some_and(|(wanted, _)| next(memory.finished.as_ref()) == Some(*wanted));
         attempt.wish_for(&seat, wish, said);
+        let asks = if is_next {
+            ask_what_they_read(&self.build, &seat, &mut attempt, memory.finished.as_ref())
+        } else {
+            Vec::new()
+        };
         if seat.nodes.voters() == 1 {
             return match seat.decide_alone(&memory, &term, attempt.wish.as_ref())? {
                 Choice::Nothing(newest) => Ok(Outcome::NotNext(newest.map(Box::new)).into()),
-                Choice::Unready => Ok(Outcome::NotReady {
+                Choice::Unready(_) => Ok(Outcome::NotReady {
                     voter: seat.node,
                     reads: None,
                 }
@@ -622,7 +705,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             };
         }
         let mut step = to_others(&seat, &Message::Prepare { term });
-        step.send.extend(ask_what_they_read(&seat, &mut attempt));
+        step.send.extend(asks);
         let record = attempt.term.record.clone();
         self.deciding.attempts.insert(record, attempt);
         Ok(step)
@@ -631,14 +714,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Makes the round of an open try this node's own, if it is not yet, so
     /// that the next try is above it.
     fn leave_round(&mut self, record: &RecordId) -> Result<(), JournalError> {
-        let memory = self
+        let own = self
             .deciding
-            .memory(&self.engine, &self.identity.node, record);
+            .promised(&self.engine, &self.identity.node, record);
         let taken = seat(&self.engine, &self.identity, &record.root())
             .zip(self.deciding.attempts.get(record))
             .filter(|(seat, attempt)| attempt.term.list == seat.list)
-            .and_then(|(seat, attempt)| seat.take_round(&memory, attempt.term.round).ok());
-        taken.map_or(Ok(()), |memory| self.keep(record, memory))
+            .and_then(|(seat, attempt)| seat.take_round(own, attempt.term.round).ok());
+        taken.map_or(Ok(()), |own| self.keep_round(record, own))
     }
 
     /// Proposes what the promises oblige this node to, or what it wants.
@@ -653,14 +736,21 @@ impl<J: Journal, S: Signer> Node<J, S> {
         ) else {
             return Ok(Step::default());
         };
-        let choice = match attempt.choose(&memory) {
-            Ok(Choice::Propose(version, motion, below)) => (version, motion, below),
-            Ok(Choice::Unready) => {
+        let mut choice = attempt.choose(&memory);
+        if let Ok(Choice::Unready(below)) = &choice {
+            let send = ask_what_they_read(&self.build, &seat, attempt, below.as_ref());
+            if attempt.unready().is_some() {
                 return Ok(Step {
-                    send: ask_what_they_read(&seat, attempt),
+                    send,
                     outcome: None,
                 });
             }
+            // What this node reads itself made the majority.
+            choice = attempt.choose(&memory);
+        }
+        let choice = match choice {
+            Ok(Choice::Propose(version, motion, below)) => (version, motion, below),
+            Ok(Choice::Unready(_)) => return Ok(Step::default()),
             Ok(Choice::Nothing(newest)) => {
                 if let Some(newest) = newest {
                     return self.learn(record, newest);
@@ -733,25 +823,32 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let known = self
             .deciding
             .memory(&self.engine, &self.identity.node, record);
+        let is_news = known
+            .finished
+            .as_ref()
+            .is_none_or(|known| known.version() < finished.version());
+        let was = known.promised;
         let mut memory = Memory {
-            finished: newer(known.finished.clone(), Some(finished)),
-            ..known.clone()
+            finished: newer(known.finished, Some(finished)),
+            ..known
         };
         let seat = seat(&self.engine, &self.identity, &record.root());
         let is_over = if let (Some(seat), Some(attempt)) =
             (seat, self.deciding.attempts.get(record))
             && !attempt.holds_the_round(&seat, &memory)
         {
-            memory = seat
-                .take_round(&memory, attempt.term.round)
-                .unwrap_or(memory);
+            if let Ok(own) = seat.take_round(memory.promised, attempt.term.round) {
+                memory.promised = Some(own);
+            }
             true
         } else {
             false
         };
         let newest = memory.finished.clone().map(Box::new);
-        if memory != known {
+        if is_news {
             self.keep(record, memory)?;
+        } else if let Some(own) = memory.promised.filter(|own| Some(*own) != was) {
+            self.keep_round(record, own)?;
         }
         if is_over {
             self.deciding.attempts.remove(record);
@@ -789,6 +886,20 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.deciding.memories.insert(record.clone(), memory);
         Ok(())
     }
+
+    /// Stores this node's own round of `record`, and none of the rest that it
+    /// keeps, since that is as it was.
+    fn keep_round(&mut self, record: &RecordId, own: OwnRound) -> Result<(), JournalError> {
+        let note = Note {
+            name: record.round_to_bytes(),
+            value: own.encode(),
+        };
+        let stored = self.journal.commit_noted(Vec::new(), vec![note]);
+        self.or_stop(stored)?;
+        let memory = self.deciding.memories.entry(record.clone()).or_default();
+        memory.promised = memory.promised.max(Some(own));
+        Ok(())
+    }
 }
 
 /// This node's place under the owner of `root`, voter or not. `None` while
@@ -821,16 +932,51 @@ fn to_others<S>(seat: &Seat<'_, S>, message: &Message) -> Step {
     }
 }
 
-/// Asks every other voter what it reads of the level that `attempt` wishes
-/// for. It asks nothing for any other wish, and nothing twice.
-fn ask_what_they_read<S>(seat: &Seat<'_, S>, attempt: &mut Attempt) -> Vec<(NodeId, Message)> {
+fn says_it_reads<S: Signer>(
+    build: &Build,
+    seat: &Seat<'_, S>,
+    following: &Following,
+    packages: &[Arc<str>],
+) -> Option<SignedReads> {
+    let reads = build.states(packages)?;
+    Some(SignedReads::sign(following, seat.node, reads, seat.key))
+}
+
+/// Says what this node reads of the level that `attempt` wishes for, which
+/// follows `below`, and asks every other voter. It asks nothing for any other
+/// wish, nothing twice, and nobody once it has a majority.
+fn ask_what_they_read<S: Signer>(
+    build: &Build,
+    seat: &Seat<'_, S>,
+    attempt: &mut Attempt,
+    below: Option<&Finished>,
+) -> Vec<(NodeId, Message)> {
     let Some(levels) = attempt.unready().filter(|_| !attempt.asked) else {
         return Vec::new();
     };
     attempt.asked = true;
     let term = attempt.term.clone();
-    let packages = levels.get().keys().cloned().collect();
-    to_others(seat, &Message::AskReads { term, packages }).send
+    let packages: Vec<_> = levels.get().keys().cloned().collect();
+    let following = Following {
+        owner: seat.owner,
+        root: term.record.root(),
+        version: below.map_or(RecordVersion(0), Finished::version),
+    };
+    if let Some(own) = says_it_reads(build, seat, &following, &packages)
+        && attempt.stated(seat, own)
+    {
+        return Vec::new();
+    }
+    let below = below.cloned().map(Box::new);
+    to_others(
+        seat,
+        &Message::AskReads {
+            term,
+            packages,
+            below,
+        },
+    )
+    .send
 }
 
 fn declined(to: NodeId, term: Term, why: Declined) -> Step {
@@ -853,12 +999,4 @@ impl From<Outcome> for Step {
             outcome: Some(outcome),
         }
     }
-}
-
-/// The decision a strict change carries, with what it decided.
-pub fn finished_of(change: &myko_entry::Change) -> Option<Finished> {
-    Some(Finished {
-        motion: Motion::of(change),
-        decision: change.authority.decision()?.clone(),
-    })
 }
