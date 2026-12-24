@@ -26,7 +26,7 @@ Totals: 9 covered, 4 covered in part, 15 coverable, 3 not model questions.
 | 17 | Crash mid-migration | coverable | migration steps with a crash action. Property: no reader sees a mixed level |
 | 18 | Header privacy | not a model question | a property of the header bytes and the hash with a random value, tested on the format |
 | 19 | New holder | coverable | a holder takeover with state transfer. Property: never serves empty state as current |
-| 20 | Forked chain | covered in part | fork: FREEZE, HOLD, AT-MOST-ONE, NEW-KEY, FLIP on every state, KEEP-BOTH and agreement at rest, the removal's literal result with its cut, its voter majority, and a holder that has the removal but not both branches. Missing: that the new key keeps the same node id (the model has no node ids), and the cause field ("neither calls it theft") |
+| 20 | Forked chain | covered in part | fork: FREEZE, HOLD, AT-MOST-ONE, NEW-KEY, FLIP on every state, KEEP-BOTH and agreement at rest, the removal's literal result with its cut, its voter majority, and a holder that has the removal but not both branches, and a removal of a lost key with no fork. rounds: the vote on the cut. Missing: that the new key keeps the same node id (the model has no node ids), and the cause field ("neither calls it theft") |
 | 21 | Restore then write | coverable | the fork model with a rolled-back writer that asks a peer at start |
 | 22 | Cloned machine | coverable | the fork model with two live writers on one key |
 | 23 | Second founding | covered | founding: STRANGER and ORDER-DEPENDENT on every state, literal final ids |
