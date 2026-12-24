@@ -556,6 +556,9 @@ fn kill_at_random_moments() {
     );
 }
 
+/// The byte and the bit of a redb 4.6.0 header that pick the commit to open.
+const PRIMARY: (usize, u8) = (9, 1);
+
 /// Storage that keeps a copy of itself after every change.
 #[derive(Debug, Clone)]
 struct Filmed {
@@ -603,6 +606,10 @@ impl StorageBackend for Filmed {
 /// Stops a journal after every single write it makes, through commits and a
 /// close, and opens what is left. None is taken for damage, no reported entry
 /// is lost, and no part of an unreported batch shows.
+///
+/// The last stop before redb switches to a commit has all of the commit, so
+/// `open` must find it there. That fails if `open` stops looking, or if a new
+/// redb moves the header fields it looks at.
 #[test]
 fn a_stop_after_any_write_opens() {
     let film = Filmed {
@@ -621,6 +628,11 @@ fn a_stop_after_any_write_opens() {
     let mut newer = 0;
     let mut check = |before: u64, after: u64| {
         let stops = std::mem::take(&mut *film.frames());
+        let bits: Vec<u8> = stops
+            .iter()
+            .map(|bytes| bytes[PRIMARY.0] & PRIMARY.1)
+            .collect();
+        let mut tops = Vec::new();
         for bytes in stops {
             let journal = RedbJournal::open_backend(common::Memory::of(bytes), Options::default())
                 .unwrap_or_else(|error| panic!("write {frames}, {before} to {after}: {error}"));
@@ -640,7 +652,21 @@ fn a_stop_after_any_write_opens() {
                 let want = if at <= top { want.as_slice() } else { &[] };
                 assert!(found == want, "write {frames}: number {at} is not right");
             }
+            tops.push(top);
             frames += 1;
+        }
+        if before != after {
+            let switches: Vec<usize> = (1..bits.len())
+                .filter(|&at| bits[at] != bits[at - 1])
+                .collect();
+            let [switch] = switches[..] else {
+                panic!("{before} to {after}: redb switched commits at writes {switches:?}");
+            };
+            assert_eq!(
+                tops[switch - 1],
+                after,
+                "the whole commit in the spare slot was not opened"
+            );
         }
     };
     film.frames().clear();

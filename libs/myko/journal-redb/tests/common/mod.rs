@@ -8,10 +8,10 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FoundPrincipal, Group, Keypair,
-    Link, ListVersion, Member, Millis, NodeId, NodeList, Opens, Place, Placed, PrincipalId,
-    PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen, Signer as _, Signs, Starts, Subject,
-    TypeName, Unsigned, Unverified, WallTime,
+    ActsBy, Authority, Change, Content, Delivery, Edit, Entry, FieldEdit, FieldEdits,
+    FoundPrincipal, Group, Keypair, Link, ListVersion, Member, Millis, NodeId, NodeList, Opens,
+    Payload, Place, Placed, PrincipalId, PublicKey, Roles, Root, RootKind, RuleSet, Salt, Seen,
+    Signer as _, Signs, Starts, Subject, TypeName, Unsigned, Unverified, WallTime,
 };
 use myko_journal::{Record, Shelf};
 use myko_journal_redb::StorageBackend;
@@ -89,6 +89,21 @@ impl Chain {
 
     /// The entry after `previous`, told apart from its siblings by `salt`.
     pub fn after(&self, previous: &Entry, salt: u64) -> Entry {
+        self.edit_after(previous, salt, Edit::Remove(Seen::default()))
+    }
+
+    /// As [`Self::after`], with a field of `size` bytes.
+    pub fn sized_after(&self, previous: &Entry, salt: u64, size: usize) -> Entry {
+        let edits = FieldEdits::new(vec![FieldEdit {
+            field: "text".into(),
+            value: Some(Payload::new(vec![0x5a; size])),
+            seen: Seen::default(),
+        }])
+        .unwrap_or_else(|| panic!("one field is not named twice"));
+        self.edit_after(previous, salt, Edit::Fields(edits))
+    }
+
+    fn edit_after(&self, previous: &Entry, salt: u64, edit: Edit) -> Entry {
         let head = previous
             .header()
             .head()
@@ -107,7 +122,7 @@ impl Chain {
                 group: Group([0; 16]),
                 ty: TypeName::new("journal-redb-test", "Note", 1),
                 subject: Subject::Entity("note".into()),
-                edit: Edit::Remove(Seen::default()),
+                edit,
                 authority: Authority::Relaxed,
                 fresh_proof: None,
                 time: WallTime(0),
