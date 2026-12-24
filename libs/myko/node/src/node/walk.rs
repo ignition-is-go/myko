@@ -38,7 +38,7 @@ use myko_entry::{
     Bookmark, ChainHead, ChainId, Change, Content, EntityRef, EntryId, Extent, Malformed, Part,
     PublicKey, Root, Scope, Sequence, Signer, Spots, Statement, Subject, TypeName, decode_labels,
 };
-use myko_journal::{Journal, JournalError, Note, Noted};
+use myko_journal::{Journal, JournalError, Note, NoteEdit};
 
 use self::facts::Labels;
 use super::Node;
@@ -307,16 +307,25 @@ const EXTENT: u8 = b'e';
 const LABELS: u8 = b'l';
 const BOOKMARK: u8 = b'b';
 
+const fn keep(name: Vec<u8>, value: Vec<u8>) -> NoteEdit {
+    NoteEdit::Keep(Note { name, value })
+}
+
+/// The root that a note of a walk starts with, and the rest of its name.
+/// `None` for every other note of a node. Those start with the length of
+/// their kind in eight bytes, so with a zero, and a root never does.
+fn split_key(key: &[u8]) -> Option<(Root, &[u8])> {
+    let split = key.iter().position(|byte| *byte == 0)?;
+    let (root, rest) = key.split_at(split);
+    let root = Root::parse(std::str::from_utf8(root).ok()?).ok()?;
+    Some((root, rest.get(1..)?))
+}
+
 /// What the notes of a node say of its walks.
 fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malformed> {
     let unknown = || Malformed::Invalid("a note of a known kind");
-    let split = key.iter().position(|byte| *byte == 0).ok_or_else(unknown)?;
-    let (root, rest) = key.split_at(split);
-    let root = Root::parse(std::str::from_utf8(root).map_err(|_| Malformed::NotUtf8("the root"))?)?;
-    let (kind, part) = rest
-        .get(1..)
-        .and_then(<[u8]>::split_first)
-        .ok_or_else(unknown)?;
+    let (root, rest) = split_key(key).ok_or_else(unknown)?;
+    let (kind, part) = rest.split_first().ok_or_else(unknown)?;
     match *kind {
         WANTS => {
             walks.wants.insert(root, Part::decode_all(value)?);
@@ -350,10 +359,12 @@ fn read_note(walks: &mut Walks, key: &[u8], value: &[u8]) -> Result<(), Malforme
 }
 
 impl Walks {
-    pub(super) fn read(notes: Vec<Noted>) -> Result<Self, JournalError> {
+    /// Takes what the walks noted out of the notes of a journal, and leaves
+    /// the others.
+    pub(super) fn take_from(notes: &mut Vec<Note>) -> Result<Self, JournalError> {
         let mut walks = Self::default();
-        for (key, value) in notes {
-            read_note(&mut walks, &key, &value)
+        for note in notes.extract_if(.., |note| split_key(&note.name).is_some()) {
+            read_note(&mut walks, &note.name, &note.value)
                 .map_err(|malformed| JournalError(format!("a note is damaged: {malformed}")))?;
         }
         Ok(walks)
@@ -639,12 +650,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// Writes notes, and then lets `then` take them into memory. A node whose
     /// journal fails here is stopped, so what it answers is never ahead of
     /// what is stored, and never behind it for good.
-    fn note(&mut self, notes: Vec<Note>, then: impl FnOnce(&mut Self)) -> Result<(), JournalError> {
+    fn note(
+        &mut self,
+        notes: Vec<NoteEdit>,
+        then: impl FnOnce(&mut Self),
+    ) -> Result<(), JournalError> {
         self.running()?;
-        if !notes.is_empty() {
-            let result = self.journal.note(notes);
-            self.or_stop(result)?;
-        }
+        self.store(notes)?;
         then(self);
         Ok(())
     }

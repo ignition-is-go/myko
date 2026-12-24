@@ -9,7 +9,7 @@ use std::{cell::Cell, rc::Rc};
 use myko_entry::{
     Ask, ChainId, EntityRef, EntryId, Keypair, Part, Sequence, Starts, Subject, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 use myko_node::{Clock, Draft, Entropy, Env, Identity, Node};
 use myko_proof_slice::{Outcome, Who, World, note, relaxed};
 
@@ -40,9 +40,17 @@ impl Journal for Counting {
         self.inner.start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         add(&self.count.written, batch.len());
-        self.inner.commit(batch)
+        self.inner.commit_noted(batch, notes)
+    }
+
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
 
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
@@ -66,19 +74,6 @@ impl Journal for Counting {
 
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         self.inner.forks()
-    }
-
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        let size = notes
-            .iter()
-            .map(|(key, value)| key.len().saturating_add(value.as_ref().map_or(0, Vec::len)))
-            .sum();
-        add(&self.count.noted, size);
-        self.inner.note(notes)
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
-        self.inner.notes()
     }
 
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {

@@ -7,7 +7,7 @@ use std::{
 };
 
 use myko_entry::{ChainHead, ChainId, EntryId, Sequence, Starts};
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 
 /// A journal over `J` whose commits wait for [`Grouped::flush`].
 ///
@@ -116,8 +116,12 @@ impl<J: Journal> Grouped<J> {
     /// Returns the journal's error. The records keep waiting, so a later
     /// flush tries them again.
     pub fn flush(&self) -> Result<usize, JournalError> {
+        self.flush_noted(Vec::new())
+    }
+
+    fn flush_noted(&self, notes: Vec<NoteEdit>) -> Result<usize, JournalError> {
         let batch = self.waiting.borrow().batch.clone();
-        if batch.is_empty() {
+        if batch.is_empty() && notes.is_empty() {
             return Ok(0);
         }
         let count = batch.len();
@@ -125,7 +129,7 @@ impl<J: Journal> Grouped<J> {
             .borrow_mut()
             .as_mut()
             .ok_or_else(closed)?
-            .commit(batch)?;
+            .commit_noted(batch, notes)?;
         *self.waiting.borrow_mut() = Waiting::default();
         Ok(count)
     }
@@ -134,26 +138,20 @@ impl<J: Journal> Grouped<J> {
         self.inner.borrow_mut().as_mut().ok_or_else(closed)?.start()
     }
 
-    /// Notes are not grouped. One can say what the node holds, so every entry
-    /// that waits is on the disk before it, and a crash in between leaves a
-    /// node that knows too little of itself and never too much.
-    fn note_down(&self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.flush()?;
-        self.inner
-            .borrow_mut()
-            .as_mut()
-            .ok_or_else(closed)?
-            .note(notes)
-    }
-
-    fn take_in(&self, batch: Vec<Record>) -> Result<(), JournalError> {
+    /// Notes are not grouped. A voter's answer leaves once its note is stored,
+    /// and a note may speak of entries that wait, so all of it goes to the
+    /// disk in one commit.
+    ///
+    /// A note that failed does not wait. The node that wrote it is stopped and
+    /// its answer never left.
+    fn take_in(&self, batch: Vec<Record>, notes: Vec<NoteEdit>) -> Result<(), JournalError> {
         let mut waiting = self.waiting.borrow_mut();
         waiting.index.commit(batch.clone())?;
         waiting.batch.extend(batch);
         let count = waiting.batch.len();
         drop(waiting);
-        if self.spill.get().is_some_and(|full| count >= full) {
-            self.flush()?;
+        if !notes.is_empty() || self.spill.get().is_some_and(|full| count >= full) {
+            self.flush_noted(notes)?;
         }
         Ok(())
     }
@@ -191,15 +189,15 @@ impl<J: Journal> Journal for Shared<J> {
         self.0.count_start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.0.take_in(batch)
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        self.0.take_in(batch, notes)
     }
 
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.0.note_down(notes)
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.0.notes()
     }
 
@@ -233,15 +231,15 @@ impl<J: Journal> Journal for Grouped<J> {
         self.count_start()
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.take_in(batch)
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
+        self.take_in(batch, notes)
     }
 
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.note_down(notes)
-    }
-
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
         self.read(J::notes)
     }
 

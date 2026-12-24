@@ -125,28 +125,30 @@ fn a_journal_that_is_gone_is_not_replaced_by_an_empty_one() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// A build before walks kept its journal in layout 2, which had no notes.
+/// Layout 2 had no notes, and layouts 3 and 4 were forms of them built apart.
 #[test]
 fn a_journal_of_an_older_layout_is_refused_by_name_and_left_as_it_was() {
     let folder = written("older-layout");
-    let db = redb::Database::create(folder.join("journal.redb")).unwrap();
-    let txn = db.begin_write().unwrap();
-    txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
-        .unwrap()
-        .insert("layout", 2_u32.to_be_bytes().as_slice())
-        .unwrap();
-    let notes = redb::TableDefinition::<&[u8], &[u8]>::new("notes");
-    assert!(txn.delete_table(notes).unwrap());
-    txn.commit().unwrap();
-    drop(db);
-    let before = files(&folder);
-    let refused = refusal(&folder);
-    assert!(
-        refused.contains("journal.redb did not open")
-            && refused.contains("layout version 2, and this build knows only 3"),
-        "{refused}"
-    );
-    assert_eq!(files(&folder), before);
+    for older in 1..5_u32 {
+        let db = redb::Database::create(folder.join("journal.redb")).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(redb::TableDefinition::<&str, &[u8]>::new("meta"))
+            .unwrap()
+            .insert("layout", older.to_be_bytes().as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+        drop(db);
+        let before = files(&folder);
+        let refused = refusal(&folder);
+        assert!(
+            refused.contains("journal.redb did not open")
+                && refused.contains(&format!(
+                    "layout version {older}, and this build knows only 5"
+                )),
+            "{refused}"
+        );
+        assert_eq!(files(&folder), before);
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

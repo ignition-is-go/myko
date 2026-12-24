@@ -7,7 +7,7 @@ use myko_entry::{
     Unverified, WallTime,
 };
 
-use crate::{Journal, Record, Shelf};
+use crate::{Journal, Note, NoteEdit, Record, Shelf};
 
 fn entry(key: &Keypair, place: Place, content: &Content, salt: u8) -> Entry {
     Unsigned::new(
@@ -100,6 +100,49 @@ fn fixture() -> Result<Fixture, String> {
     })
 }
 
+fn note(name: &[u8], value: &[u8]) -> Note {
+    Note {
+        name: name.to_vec(),
+        value: value.to_vec(),
+    }
+}
+
+fn write_notes(journal: &mut impl Journal) -> Result<(), String> {
+    for (name, value) in [("b", "first"), ("a", "one"), ("b", "second")] {
+        journal
+            .commit_noted(
+                Vec::new(),
+                vec![note(name.as_bytes(), value.as_bytes()).into()],
+            )
+            .map_err(|error| error.to_string())?;
+    }
+    // One commit takes the edits in their order.
+    journal
+        .commit_noted(
+            Vec::new(),
+            vec![
+                note(b"c", b"gone").into(),
+                NoteEdit::Remove(b"c".to_vec()),
+                NoteEdit::Remove(b"never".to_vec()),
+                NoteEdit::Remove(b"d".to_vec()),
+                note(b"d", b"back").into(),
+            ],
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn expect_notes(journal: &impl Journal) -> Result<(), String> {
+    expect(
+        journal.notes().map_err(|error| error.to_string())?
+            == [
+                note(b"a", b"one"),
+                note(b"b", b"second"),
+                note(b"d", b"back"),
+            ],
+        "a note did not survive a reopen, or an edit did not replace or remove one",
+    )
+}
+
 /// Checks that a journal keeps the contract of [`Journal`].
 ///
 /// `open` makes an empty journal. `reopen` closes the journal it is given and
@@ -136,7 +179,10 @@ pub fn conformance<J: Journal>(
         ])
         .map_err(fail)?;
 
+    write_notes(&mut journal)?;
+
     let mut journal = reopen(journal);
+    expect_notes(&journal)?;
     expect(
         journal.start().map_err(fail)? == Starts(2),
         "the start count did not survive a reopen",
@@ -210,37 +256,5 @@ pub fn conformance<J: Journal>(
     expect(
         aside == both,
         "the entries off the accepted shelf are not listed, ordered by id",
-    )?;
-    notes(journal, reopen)
-}
-
-/// Notes are kept by key.
-fn notes<J: Journal>(mut journal: J, reopen: impl Fn(J) -> J) -> Result<(), String> {
-    let fail = |error: crate::JournalError| error.to_string();
-    let (first_key, second_key) = (b"one".to_vec(), b"two".to_vec());
-    journal
-        .note(vec![
-            (second_key.clone(), Some(b"b".to_vec())),
-            (first_key.clone(), Some(b"a".to_vec())),
-        ])
-        .map_err(fail)?;
-    let mut journal = reopen(journal);
-    expect(
-        journal.notes().map_err(fail)?
-            == [
-                (first_key.clone(), b"a".to_vec()),
-                (second_key.clone(), b"b".to_vec()),
-            ],
-        "the notes did not survive a reopen, ordered by key",
-    )?;
-    journal
-        .note(vec![
-            (first_key, None),
-            (second_key.clone(), Some(b"c".to_vec())),
-        ])
-        .map_err(fail)?;
-    expect(
-        journal.notes().map_err(fail)? == [(second_key, b"c".to_vec())],
-        "a note was not replaced or removed",
     )
 }

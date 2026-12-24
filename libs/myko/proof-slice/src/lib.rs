@@ -11,12 +11,13 @@
 
 mod mesh;
 pub mod plain;
+pub mod plain_rounds;
 pub mod reference;
 mod unbuilt;
 
 pub use mesh::{
-    Cursor, Disk, EVERY_ROLE, Mesh, Outcome, TestNode, Who, World, draft, head_of, named, note,
-    relaxed, removal,
+    Cursor, Disk, EVERY_ROLE, Mesh, Outcome, TestNode, UNSEEN, Who, World, draft, head_of, named,
+    note, relaxed, removal,
 };
 pub use unbuilt::{
     Claim, Client, Commit, EdgeAttempt, EffectRun, Handover, Job, JobResult, LevelReading,

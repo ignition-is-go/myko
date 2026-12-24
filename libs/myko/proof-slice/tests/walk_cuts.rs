@@ -13,7 +13,7 @@ use myko_entry::{
     FieldEdits, Grant, Group, Holder, Keypair, Link, NodeId, Opens, Part, Payload, Place, Reply,
     Scope, Seen, Signer as _, Statement, Subject, Unverified, WallTime,
 };
-use myko_journal::{MemoryJournal, Shelf};
+use myko_journal::{MemoryJournal, Note, Shelf};
 use myko_node::{End, Gap, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, note};
 
@@ -197,7 +197,7 @@ impl Setting {
 }
 
 /// What a disk holds: the bytes of every entry with its shelf, and the notes.
-type Disk = (BTreeMap<EntryId, (Vec<u8>, Shelf)>, Vec<(Vec<u8>, Vec<u8>)>);
+type Disk = (BTreeMap<EntryId, (Vec<u8>, Shelf)>, Vec<Note>);
 
 fn disk(w: &World, who: Who) -> Outcome<Disk> {
     let journal: MemoryJournal = w.mesh.snapshot(who)?;
@@ -214,10 +214,13 @@ fn disk(w: &World, who: Who) -> Outcome<Disk> {
 
 /// The notes of one kind. The kind is the last byte before the part, after
 /// the root and a zero.
-fn of_kind(notes: &[(Vec<u8>, Vec<u8>)], kind: u8) -> Vec<&(Vec<u8>, Vec<u8>)> {
+fn of_kind(notes: &[Note], kind: u8) -> Vec<&Note> {
     let is_of =
         |key: &[u8]| key.split(|byte| *byte == 0).nth(1).and_then(<[u8]>::first) == Some(&kind);
-    notes.iter().filter(|(key, _)| is_of(key)).collect()
+    notes
+        .iter()
+        .filter(|Note { name: key, .. }| is_of(key))
+        .collect()
 }
 
 /// One reply of a walk. Answers whether there was more to ask.
@@ -587,7 +590,7 @@ fn chains_that_nothing_names_are_passed_like_any_other() -> Outcome {
             s.w.mesh.node_mut(to)?.take_reply(&mut walk, &reply)?;
             windows = windows.saturating_add(1);
             longest = ask.len().max(longest);
-            for (_, value) in of_kind(&disk(&s.w, to)?.1, b'b') {
+            for Note { value, .. } in of_kind(&disk(&s.w, to)?.1, b'b') {
                 largest = value.len().max(largest);
             }
             if is_cut {

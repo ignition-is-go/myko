@@ -1,3 +1,4 @@
+mod deciding;
 pub mod walk;
 
 use std::{
@@ -8,25 +9,29 @@ use std::{
 use myko_entry::{
     ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Delivery, Durable,
     Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal, FoundThing, Group,
-    Link, ListVersion, Majors, MigrationId, NodeId, NodeList, Opens, Part, Payload, Place, Placed,
-    PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen, Sequence,
-    Signer, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified, Vote, WallTime,
+    Link, ListVersion, Majors, Mark, MigrationId, NodeId, NodeList, Opens, Part, Payload, Place,
+    Placed, PrincipalId, PublicKey, Receipt, RecordVersion, Root, RootKind, RuleSet, Salt, Seen,
+    Sequence, Signer, StartId, Starts, Statement, Subject, ThingId, TypeName, Unsigned, Unverified,
+    WallTime,
 };
-use myko_journal::{Journal, JournalError, Record, Shelf};
+use myko_journal::{Journal, JournalError, NoteEdit, Record, Shelf};
 
 use crate::{
     env::Env,
     level::{At, Build, LevelReading, LevelRefused, Levels, Migration, Readiness},
+    marks::Marks,
     standing::{
         Body, Kept, Standing,
         engine::{Engine, Moves},
         reference::standing,
     },
     state::{Shown, State},
+    strict::ProposalRefused,
     tree::Tree,
     verdict::{Awaiting, Comparison, Fork, HeadReading, Missing, Refusal, Verdict},
 };
 
+pub use deciding::{Outcome, Step, Waiting};
 use walk::{Answer, Gap, Walks};
 
 /// Who a node is: its id and the key it signs with now.
@@ -77,6 +82,12 @@ pub enum WriteError {
     /// writer, never a receiver's verdict.
     #[error(transparent)]
     Level(#[from] LevelRefused),
+    #[error("only a voter of the root's owner proposes a strict change")]
+    NotAVoter,
+    #[error("a voter promised the highest round there is")]
+    RoundsUsedUp,
+    #[error(transparent)]
+    Proposal(#[from] ProposalRefused),
 }
 
 /// Whom a write is made for, and what lets this node make it.
@@ -115,6 +126,13 @@ pub struct Node<J, S> {
     tree: Tree,
     /// What this node copies, and how far it knows it.
     walks: Walks,
+    /// What this node promised and voted, and the versions it tries to
+    /// decide.
+    deciding: deciding::Deciding,
+    /// Which signatures toward decisions it made.
+    marks: Marks,
+    /// One that it was shown and did not know.
+    forgotten: Option<Mark>,
     /// Why the journal failed, once it has. The node is stopped then.
     failure: Option<JournalError>,
 }
@@ -182,9 +200,15 @@ impl<J: Journal, S: Signer> Node<J, S> {
         identity: Identity<S>,
         mut journal: J,
         build: Build,
-        env: Env,
+        mut env: Env,
     ) -> Result<Self, JournalError> {
         let starts = journal.start()?;
+        let mut start = [0; 16];
+        env.entropy.fill(&mut start);
+        let mut notes = journal.notes()?;
+        let walks = Walks::take_from(&mut notes)?;
+        let marks = Marks::new(StartId(start), Marks::take_from(&mut notes)?);
+        let deciding = deciding::Deciding::load(notes)?;
         let records = load(&journal)?;
         let mut engine = Engine::new(env.clock.now());
         let openings: BTreeMap<ChainId, (PublicKey, Root)> = records
@@ -207,7 +231,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if !corrected.is_empty() {
             journal.commit(corrected)?;
         }
-        let walks = Walks::read(journal.notes()?)?;
         let mut node = Self {
             identity,
             journal,
@@ -220,6 +243,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
             refused: BTreeSet::new(),
             tree: Tree::default(),
             walks,
+            deciding,
+            marks,
+            forgotten: None,
             failure: None,
         };
         node.reindex(&records);
@@ -259,6 +285,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.refused = BTreeSet::new();
             self.tree = Tree::default();
             self.walks = Walks::default();
+            self.deciding = deciding::Deciding::default();
         }
         result
     }
@@ -443,8 +470,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// its designated nodes. The entry is durable before this returns.
     ///
     /// The node states the height of each field, or of the removal, from the
-    /// entries the draft names there. A height in the draft is replaced. The
-    /// votes of a strict draft cover the edit with its heights.
+    /// entries the draft names there. A height in the draft is replaced. A
+    /// strict draft is written as it was voted. [`Node::decide`] makes one.
     ///
     /// The draft's type names the major its values are in, and that must be
     /// the root's level. The node never relabels a value.
@@ -570,12 +597,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
 
     /// The content of the change that `draft` is, as `acting` writes it.
     fn content(&self, root: Root, acting: Acting, draft: Draft, group: Group) -> Content {
-        let edit = draft.edit.map_seen(|field, seen| {
-            let height = self
-                .state
-                .height_above(root, &draft.ty, &draft.subject, field, seen);
-            seen.clone().at(height)
-        });
+        let edit = match draft.authority {
+            // The votes cover the edit with its heights.
+            Authority::Strict(_) | Authority::Level { .. } => draft.edit,
+            Authority::Relaxed => draft.edit.map_seen(|field, seen| {
+                let height = self
+                    .state
+                    .height_above(root, &draft.ty, &draft.subject, field, seen);
+                seen.clone().at(height)
+            }),
+        };
         Content::Change(Box::new(Change {
             writer: self.identity.node,
             made_for: acting.made_for,
@@ -1053,8 +1084,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 
     /// The one change that raises each of these packages, and the version of
-    /// the level record it takes. The owner's voters vote on it, and
-    /// [`Node::write`] writes it with their votes.
+    /// the level record it takes. [`Node::decide`] puts it to the
+    /// owner's voters.
     ///
     /// # Errors
     ///
@@ -1107,41 +1138,6 @@ impl<J: Journal, S: Signer> Node<J, S> {
             },
             self.levels.next_record(&root),
         ))
-    }
-
-    /// This node's vote for `draft` as `record` of its subject. It counts when
-    /// the node is a voter of the root's owner.
-    ///
-    /// # Errors
-    ///
-    /// Refuses a level that this build does not read, or does not state that
-    /// it reads. A receiver cannot check what a voter's build reads, so this
-    /// is the only place that can.
-    pub fn vote(
-        &self,
-        root: Root,
-        draft: &Draft,
-        record: RecordVersion,
-    ) -> Result<Vote, WriteError> {
-        self.running()?;
-        let owner = self.owner_or_refuse(&root)?;
-        if draft.ty == Control::levels().0 {
-            let majors = Majors::read(&draft.edit).map_err(|_| LevelRefused::NothingToRaise)?;
-            for (package, major) in majors.get() {
-                self.build.may_sign(package, *major)?;
-            }
-        }
-        Ok(draft
-            .edit
-            .ballot(
-                owner,
-                root,
-                &draft.ty,
-                &draft.subject,
-                record,
-                ListVersion::FIRST,
-            )
-            .vote(self.identity.node, &self.identity.key))
     }
 
     /// Every field of one subject that this node holds an accepted change of,
@@ -1280,6 +1276,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(Verdict::Refused(Refusal::BrokenLink));
         }
         self.take(durable, kept)?;
+        self.look_for_forgotten(&opening.1, &id);
+        self.end_overtaken()?;
         let verdict = self
             .standing_of(&id)
             .map_or(Verdict::Duplicate, |standing| standing.verdict);
@@ -1528,7 +1526,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if batch.is_empty() {
             return Ok(());
         }
-        self.journal.commit(batch.clone())?;
+        // NOTE(ts): a sole voter signs its decision here, and the count of
+        // what it signed is stored in the same commit.
+        let counted = self.marks.unstored().map(NoteEdit::Keep);
+        self.journal
+            .commit_noted(batch.clone(), counted.into_iter().collect())?;
+        self.marks.are_stored();
         self.reindex(&batch);
         Ok(())
     }

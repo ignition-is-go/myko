@@ -10,11 +10,11 @@ use myko_entry::{
     Placing, PublicKey, Reply, Root, Scope, Seen, Sequence, Signer, Spots, Statement, Subject,
     Unverified, encode_labels, newest_digest, note_name,
 };
-use myko_journal::{Journal, JournalError};
+use myko_journal::{Journal, JournalError, NoteEdit};
 
 use super::{
     BOOKMARK, EXTENT, End, GIVEN, Item, LABELS, Pass, Stage, Taken, WANTS, Walk, at_major,
-    change_of, facts::Labels, is_of, note_key,
+    change_of, facts::Labels, is_of, keep, note_key,
 };
 use crate::{
     node::{Draft, Node, WriteError},
@@ -100,12 +100,12 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 held.entry(part.clone()).or_insert_with(|| extent.clone());
             }
         }
-        let mut notes = vec![(note_key(&root, WANTS, None), Some(Part::encode_all(&wants)))];
+        let mut notes = vec![keep(note_key(&root, WANTS, None), Part::encode_all(&wants))];
         for part in was.iter().filter(|part| !held.contains_key(*part)) {
-            notes.push((note_key(&root, EXTENT, Some(part)), None));
+            notes.push(NoteEdit::Remove(note_key(&root, EXTENT, Some(part))));
         }
         for (part, extent) in &held {
-            notes.push((note_key(&root, EXTENT, Some(part)), Some(extent.encode())));
+            notes.push(keep(note_key(&root, EXTENT, Some(part)), extent.encode()));
         }
         let labels = if unlabeled.is_empty() {
             Vec::new()
@@ -150,7 +150,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if let Some(labels) = self.walks.labels.get(&root) {
             keys.extend(labels.notes.iter().cloned());
         }
-        let notes = keys.into_iter().map(|key| (key, None)).collect();
+        let notes = keys.into_iter().map(NoteEdit::Remove).collect();
         self.note(notes, |node| {
             node.walks.wants.remove(&root);
             node.walks.held.remove(&root);
@@ -169,7 +169,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// Returns the journal's error once it has failed. Two stopped nodes would
     /// give the same hash, and so seem to hold the same.
-    pub fn newest(&self, root: &Root) -> Result<[u8; 32], JournalError> {
+    pub fn newest_digest(&self, root: &Root) -> Result<[u8; 32], JournalError> {
         self.running()?;
         let tips: Vec<_> = self
             .told_chains(root)
@@ -454,8 +454,11 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let notes = changed
             .iter()
             .map(|(of, bookmark)| {
-                let value = bookmark.as_ref().map(Bookmark::encode);
-                (bookmark_key(&root, of), value)
+                let key = bookmark_key(&root, of);
+                match bookmark {
+                    Some(bookmark) => keep(key, bookmark.encode()),
+                    None => NoteEdit::Remove(key),
+                }
             })
             .collect();
         self.note(notes, |node| {
@@ -923,8 +926,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
             {
                 continue;
             }
-            // NOTE(ts): noted before the entry is stored, so a node that stops
-            // in between knows too much of the chain and never too little.
+            // NOTE(ts): this note speaks of the chain and of what the source
+            // did, and of no entry that this node holds. So it may come before
+            // the entry. A node that stops in between knows too much of the
+            // chain and never too little.
             if under == Some(*root) && self.engine.lists(root, &walk.source) {
                 self.note_given(root, chain)?;
             }
@@ -950,7 +955,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             return Ok(());
         }
         let root = *root;
-        self.note(vec![(given_key(&root, chain), Some(Vec::new()))], |node| {
+        self.note(vec![keep(given_key(&root, chain), Vec::new())], |node| {
             node.walks.given.entry(root).or_default().insert(chain);
         })
     }
@@ -987,7 +992,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<(), JournalError> {
         let notes = changed
             .iter()
-            .map(|(part, extent)| (note_key(&root, EXTENT, Some(part)), Some(extent.encode())))
+            .map(|(part, extent)| keep(note_key(&root, EXTENT, Some(part)), extent.encode()))
             .collect();
         self.note(notes, |node| {
             node.walks.held.entry(root).or_default().extend(changed);
@@ -1226,6 +1231,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// node of the owner. A partial copy that sees a child without its
     /// container, or a container without its children, removes nothing.
     ///
+    /// It leaves an entity with a value that the owner's voters decided, and
+    /// all that is in it. Only they take that value away, so a removal here
+    /// would change nothing, and each sweep would write one more.
+    ///
     /// # Errors
     ///
     /// Returns an error if an entry could not be written. Those before it
@@ -1254,7 +1263,10 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     continue;
                 };
                 let ty = at_major(&entity.ty, at.level);
-                if !self.state.is_live(root, &ty, &subject, at) || !self.is_whole(&root, &entity) {
+                if !self.state.is_live(root, &ty, &subject, at)
+                    || self.state.has_decided(root, &ty, &subject, at)
+                    || !self.is_whole(&root, &entity)
+                {
                     continue;
                 }
                 swept.push(self.write_seen(
@@ -1530,9 +1542,9 @@ fn label_key(root: &Root, bytes: &[u8]) -> Vec<u8> {
     key
 }
 
-fn label_note(root: &Root, labels: &[(Option<Placing>, Spots)]) -> Option<myko_journal::Note> {
+fn label_note(root: &Root, labels: &[(Option<Placing>, Spots)]) -> Option<NoteEdit> {
     (!labels.is_empty()).then(|| {
         let bytes = encode_labels(labels);
-        (label_key(root, &bytes), Some(bytes))
+        keep(label_key(root, &bytes), bytes)
     })
 }

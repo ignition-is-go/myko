@@ -13,7 +13,7 @@ use myko_entry::{
     ChainId, Delivery, Entry, EntryId, Keypair, Part, Receipt, Removal, Removed, Root, Scope,
     Sequence, Signer as _, Starts, Statement, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record};
+use myko_journal::{Journal, JournalError, MemoryJournal, Note, NoteEdit, Record};
 use myko_node::{
     Clock, Entropy, Env, Gap, Identity, LevelReading, LevelRefused, Node, Shown, WriteError,
 };
@@ -45,7 +45,11 @@ impl Journal for FailsOnce {
     fn start(&mut self) -> Result<Starts, JournalError> {
         self.inner.start()
     }
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError> {
         self.commits.set(self.commits.get().saturating_add(1));
         match self.fault.get() {
             Some(Fault::Lost) => {
@@ -54,11 +58,14 @@ impl Journal for FailsOnce {
             }
             Some(Fault::Stored) => {
                 self.fault.set(None);
-                self.inner.commit(batch)?;
+                self.inner.commit_noted(batch, notes)?;
                 Err(broken())
             }
-            _ => self.inner.commit(batch),
+            _ => self.inner.commit_noted(batch, notes),
         }
+    }
+    fn notes(&self) -> Result<Vec<Note>, JournalError> {
+        self.inner.notes()
     }
     fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
         if self.fault.get() == Some(Fault::Read) {
@@ -78,12 +85,6 @@ impl Journal for FailsOnce {
     }
     fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
         self.inner.forks()
-    }
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.inner.note(notes)
-    }
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
-        self.inner.notes()
     }
     fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
         self.inner.set_aside()
@@ -273,7 +274,7 @@ impl<'a> Bench<'a> {
         let part = Part::Of(Scope::Root);
         assert!(node.copies(&root).is_err());
         assert!(node.wants(&root).is_err());
-        assert!(node.newest(&root).is_err());
+        assert!(node.newest_digest(&root).is_err());
         assert!(node.gaps(&root, &part).is_err());
         assert!(node.missing(&root).is_err());
         assert!(node.list(root, &part).is_err());

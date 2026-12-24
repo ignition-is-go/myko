@@ -1,110 +1,67 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     error::Error,
-    ops::Deref,
     rc::Rc,
     sync::Arc,
 };
 
 use myko_entry::{
-    Access, ActsBy, ActsFor, Ask, Authority, CONTROL, ChainHead, ChainId, Change, Content,
-    Decision, Delivery, Edit, EntityRef, Entry, EntryId, FieldEdit, FieldEdits, FoundPrincipal,
-    FoundThing, Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime, Link,
-    ListVersion, Member, Millis, NodeList, Opened, Opens, Part, Payload, Place, PrincipalId,
-    RecordVersion, Removal, Removed, Reply, Roles, Root, RootKind, RuleSet, Salt, Scope, Seen,
-    Sequence, Signer as _, Signs, Starts, Statement, Subject, ThingId, TypeName, Unsigned,
-    WallTime, is_majority,
+    Access, ActsBy, ActsFor, Ask, Authority, Ballot, CONTROL, ChainHead, ChainId, Change, Content,
+    Decision, Declined, Delivery, Edit, EntityRef, Entry, FieldEdit, FieldEdits, Following,
+    FoundPrincipal, FoundThing, Grant, Group, Holder, Keypair, Lending, LendingAccepted, Lifetime,
+    Link, ListVersion, MajorityRefused, Mark, Member, Message, Millis, Motion, NodeList, Opened,
+    Opens, Part, Payload, Place, PrincipalId, RecordId, RecordVersion, Removal, Removed, Reply,
+    Roles, Root, RootKind, Round, RuleSet, Salt, Scope, Seen, Sequence, SignedReads, Signer as _,
+    Signs, StartId, Statement, Subject, Term, ThingId, TypeName, Unsigned, Vote, WallTime,
 };
-use myko_journal::{Journal, JournalError, MemoryJournal, Note, Noted, Record, Shelf};
+use myko_journal::{Failure, Journal, MemoryJournal, Record, Shelf};
 use myko_node::{
     Build, Clock, Disagreement, Draft, Entropy, Env, HeadReading, Identity, LevelReading,
-    Migration, Node, Refusal, Shown, Standing, Taken, Verdict, Walk, WriteError, standing,
+    Migration, Node, Outcome as Learned, Refusal, Shown, Standing, Step, Taken, Verdict, Walk,
+    WriteError, standing,
 };
 
 /// What a case returns. A case that reaches a part of the model this build
 /// does not have fails with the `Missing` unit as its error.
 pub type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
-pub type TestNode = Node<Disk, Keypair>;
+use crate::unbuilt::Commit;
 
-/// A node's journal, which a case can have fail.
-pub struct Disk {
-    inner: MemoryJournal,
-    /// How many more commits work before one fails, and whether that one is
-    /// stored all the same.
-    fails: Rc<Cell<Option<(u32, bool)>>>,
+pub type TestNode = Node<MemoryJournal, Keypair>;
+
+/// A journal a mesh can open again and read whole.
+pub trait Disk: Journal + Sized {
+    /// An empty one.
+    fn blank() -> Outcome<Self>;
+
+    /// What a node finds that starts on this disk after a power cut now.
+    fn again(&self) -> Outcome<Self>;
+
+    /// Every record on it.
+    fn everything(&self) -> Outcome<Vec<Record>>;
+
+    /// Makes the next commit fail, or takes that back.
+    fn fail_next(&self, failure: Option<Failure>);
 }
 
-impl Deref for Disk {
-    type Target = MemoryJournal;
-
-    fn deref(&self) -> &MemoryJournal {
-        &self.inner
-    }
-}
-
-impl Disk {
-    fn write(
-        &mut self,
-        write: impl FnOnce(&mut MemoryJournal) -> Result<(), JournalError>,
-    ) -> Result<(), JournalError> {
-        match self.fails.get() {
-            None => write(&mut self.inner),
-            Some((0, stored)) => {
-                self.fails.set(None);
-                if stored {
-                    write(&mut self.inner)?;
-                }
-                Err(JournalError("the disk failed".to_owned()))
-            }
-            Some((left, stored)) => {
-                self.fails.set(Some((left.saturating_sub(1), stored)));
-                write(&mut self.inner)
-            }
-        }
-    }
-}
-
-impl Journal for Disk {
-    fn start(&mut self) -> Result<Starts, JournalError> {
-        self.inner.start()
+impl Disk for MemoryJournal {
+    fn blank() -> Outcome<Self> {
+        Ok(Self::new())
     }
 
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
-        self.write(|inner| inner.commit(batch))
+    fn again(&self) -> Outcome<Self> {
+        let copy = self.clone();
+        copy.fail_next(None);
+        Ok(copy)
     }
 
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError> {
-        self.write(|inner| inner.note(notes))
+    fn everything(&self) -> Outcome<Vec<Record>> {
+        Ok(self.records().cloned().collect())
     }
 
-    fn notes(&self) -> Result<Vec<Noted>, JournalError> {
-        self.inner.notes()
-    }
-
-    fn entry(&self, id: &EntryId) -> Result<Option<Record>, JournalError> {
-        self.inner.entry(id)
-    }
-
-    fn at(&self, chain: &ChainId, number: Sequence) -> Result<Vec<Record>, JournalError> {
-        self.inner.at(chain, number)
-    }
-
-    fn top(&self, chain: &ChainId) -> Result<Option<Sequence>, JournalError> {
-        self.inner.top(chain)
-    }
-
-    fn chains(&self) -> Result<Vec<ChainId>, JournalError> {
-        self.inner.chains()
-    }
-
-    fn forks(&self) -> Result<Vec<(ChainId, Sequence)>, JournalError> {
-        self.inner.forks()
-    }
-
-    fn set_aside(&self) -> Result<Vec<Record>, JournalError> {
-        self.inner.set_aside()
+    fn fail_next(&self, failure: Option<Failure>) {
+        Self::fail_after(self, 0, failure);
     }
 }
 
@@ -116,6 +73,13 @@ pub struct Who(usize);
 pub const EVERY_ROLE: Roles = Roles {
     signs: Signs::Votes,
     hosts_proof_page: true,
+};
+
+/// The mark of what a case signs with a node's key and without the node. Its
+/// journal does not count it.
+pub const UNSEEN: Mark = Mark {
+    start: StartId([0; 16]),
+    count: std::num::NonZeroU64::MIN,
 };
 
 struct ManualClock(Rc<Cell<u64>>);
@@ -152,21 +116,20 @@ const STATED: [(&str, u32); 2] = [(NOTES, 9), ("proof-slice-lamps", 9)];
 
 const NOTES: &str = "proof-slice-notes";
 
-struct Seat {
+struct Seat<J> {
     seed: [u8; 32],
     build: Build,
-    node: TestNode,
+    node: Node<J, Keypair>,
 }
 
 /// Nodes in one process, each with its own journal. Nothing moves between
 /// them unless a case delivers it, so a case decides what each node sees.
-#[derive(Default)]
-pub struct Mesh {
+pub struct Mesh<J = MemoryJournal> {
     clock: Rc<Cell<u64>>,
     /// How many nodes were opened, so each run of each node draws its own
     /// random bytes. Two copies of one machine then write different entries.
     opened: u64,
-    seats: Vec<Seat>,
+    seats: Vec<Seat<J>>,
     /// The last entry signed for each chain without its node's own checks.
     /// The node does not hold it, so the next one cannot be placed from the
     /// node's journal.
@@ -176,13 +139,42 @@ pub struct Mesh {
     pub unaudited: bool,
 }
 
+impl<J> Default for Mesh<J> {
+    fn default() -> Self {
+        Self {
+            clock: Rc::default(),
+            opened: 0,
+            seats: Vec::new(),
+            forged: RefCell::default(),
+            unaudited: false,
+        }
+    }
+}
+
 impl Mesh {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    fn open(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<TestNode> {
+    /// Has the journal of `who` fail once, after so many commits that work.
+    /// `stored` says whether the failed one is on the disk all the same. No
+    /// number takes the failure back.
+    pub fn fail_after(&self, who: Who, works: Option<u32>, stored: bool) -> Outcome {
+        let failure = if stored {
+            Failure::Everything
+        } else {
+            Failure::Nothing
+        };
+        self.node(who)?
+            .journal()
+            .fail_after(works.unwrap_or(0), works.map(|_| failure));
+        Ok(())
+    }
+}
+
+impl<J: Disk> Mesh<J> {
+    fn open(&mut self, seed: [u8; 32], journal: J, build: Build) -> Outcome<Node<J, Keypair>> {
         let mut entropy = Seeded {
             seed,
             drawn: self.opened,
@@ -192,10 +184,7 @@ impl Mesh {
         entropy.fill(&mut reseed);
         Ok(Node::open(
             Identity::first(Keypair::from_seed(&seed)),
-            Disk {
-                inner: journal,
-                fails: Rc::default(),
-            },
+            journal,
             build,
             Env {
                 clock: Box::new(ManualClock(Rc::clone(&self.clock))),
@@ -207,15 +196,15 @@ impl Mesh {
         )?)
     }
 
-    fn seat(&self, who: Who) -> Outcome<&Seat> {
+    fn seat(&self, who: Who) -> Outcome<&Seat<J>> {
         Ok(self.seats.get(who.0).ok_or("no such node")?)
     }
 
-    fn seat_mut(&mut self, who: Who) -> Outcome<&mut Seat> {
+    fn seat_mut(&mut self, who: Who) -> Outcome<&mut Seat<J>> {
         Ok(self.seats.get_mut(who.0).ok_or("no such node")?)
     }
 
-    fn add(&mut self, seed: [u8; 32], journal: MemoryJournal, build: Build) -> Outcome<Who> {
+    fn add(&mut self, seed: [u8; 32], journal: J, build: Build) -> Outcome<Who> {
         let node = self.open(seed, journal, build.clone())?;
         self.seats.push(Seat { seed, build, node });
         Ok(Who(self.seats.len().saturating_sub(1)))
@@ -238,7 +227,7 @@ impl Mesh {
     pub fn start_built(&mut self, name: &str, build: Build) -> Outcome<Who> {
         self.add(
             *blake3::hash(name.as_bytes()).as_bytes(),
-            MemoryJournal::new(),
+            J::blank()?,
             build,
         )
     }
@@ -270,11 +259,11 @@ impl Mesh {
         Ok(self.seat(who)?.build.clone())
     }
 
-    pub fn node(&self, who: Who) -> Outcome<&TestNode> {
+    pub fn node(&self, who: Who) -> Outcome<&Node<J, Keypair>> {
         Ok(&self.seat(who)?.node)
     }
 
-    pub fn node_mut(&mut self, who: Who) -> Outcome<&mut TestNode> {
+    pub fn node_mut(&mut self, who: Who) -> Outcome<&mut Node<J, Keypair>> {
         Ok(&mut self.seat_mut(who)?.node)
     }
 
@@ -320,21 +309,12 @@ impl Mesh {
     }
 
     /// A copy of a node's disk as it is now.
-    pub fn snapshot(&self, who: Who) -> Outcome<MemoryJournal> {
-        Ok(self.node(who)?.journal().inner.clone())
-    }
-
-    /// Has the journal of `who` fail once, after so many commits that work.
-    /// `stored` says whether the failed one is on the disk all the same. No
-    /// number takes the failure back.
-    pub fn fail_after(&self, who: Who, works: Option<u32>, stored: bool) -> Outcome {
-        let fails = &self.node(who)?.journal().fails;
-        fails.set(works.map(|works| (works, stored)));
-        Ok(())
+    pub fn snapshot(&self, who: Who) -> Outcome<J> {
+        self.node(who)?.journal().again()
     }
 
     /// Stops a node and starts it on `disk`, as a restore from a backup does.
-    pub fn roll_back(&mut self, who: Who, disk: MemoryJournal) -> Outcome {
+    pub fn roll_back(&mut self, who: Who, disk: J) -> Outcome {
         let Seat { seed, build, .. } = self.seat(who)?;
         let (seed, build) = (*seed, build.clone());
         let node = self.open(seed, disk, build)?;
@@ -355,7 +335,7 @@ impl Mesh {
     pub fn blank_twin(&mut self, who: Who) -> Outcome<Who> {
         let Seat { seed, build, .. } = self.seat(who)?;
         let (seed, build) = (*seed, build.clone());
-        self.add(seed, MemoryJournal::new(), build)
+        self.add(seed, J::blank()?, build)
     }
 
     /// Founds a principal on `founder`, designating `members`.
@@ -452,9 +432,9 @@ impl Mesh {
         let mut found = self.node_mut(who)?.audit()?;
         let now = WallTime(self.clock.get());
         let node = self.node(who)?;
-        let records: Vec<&Record> = node.journal().records().collect();
-        let reference = standing(records.iter().map(|record| record.durable()), now);
-        for record in records {
+        let records = node.journal().everything()?;
+        let reference = standing(records.iter().map(Record::durable), now);
+        for record in &records {
             let entry = record.header().id();
             let expected = reference.get(&entry);
             let answered = node.standing_of(&entry);
@@ -514,7 +494,9 @@ impl Mesh {
         Ok(verdicts)
     }
 
-    /// The votes of `voters` for `draft` as `record` of its subject.
+    /// Votes of `voters` for `draft` as `record` of its subject, signed with
+    /// their keys and without asking the nodes. It is what voters that break
+    /// their promises sign. [`Mesh::commit_strict`] asks the nodes.
     pub fn decide(
         &self,
         owner: PrincipalId,
@@ -531,15 +513,35 @@ impl Mesh {
             record,
             ListVersion::FIRST,
         );
+        let proposer = *voters.first().ok_or("nobody votes")?;
+        let round = Round {
+            number: 1,
+            proposer: self.node(proposer)?.id(),
+        };
         let cast = voters
             .iter()
-            .map(|who| Ok(ballot.vote(self.node(*who)?.id(), &self.key(*who)?)))
+            .map(|who| Ok(ballot.vote(&round, self.node(*who)?.id(), UNSEEN, &self.key(*who)?)))
             .collect::<Outcome<Vec<_>>>()?;
-        Ok(Authority::Strict(Decision::new(
-            record,
-            ListVersion::FIRST,
-            cast,
-        )))
+        let decision = Decision::new(record, ListVersion::FIRST, round, cast);
+        let Some(levels) = Motion::from(draft).levels() else {
+            return Ok(Authority::Strict(decision));
+        };
+        let following = Following::below(owner, root, record);
+        let mut ready = voters
+            .iter()
+            .map(|who| {
+                let (voter, key) = (self.node(*who)?.id(), self.key(*who)?);
+                Ok(SignedReads::sign(
+                    &following,
+                    voter,
+                    levels.clone(),
+                    UNSEEN,
+                    &key,
+                ))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        ready.sort_by_key(|stated| stated.voter);
+        Ok(Authority::Level { decision, ready })
     }
 
     /// A change signed with `by`'s key that did not pass `by`'s own checks,
@@ -756,17 +758,152 @@ impl Mesh {
         Ok(self.node(at)?.serves(&root))
     }
 
-    /// `draft` written by `by` as `record`, with the vote of every voter of
-    /// the root's owner that is a node of this mesh and does not refuse.
+    /// Has `proposer` ask for `draft` as `record` and carries every message
+    /// between it and the voters in `reachable`, until none is left. Answers
+    /// what the proposer learned last.
+    fn exchange(
+        &mut self,
+        proposer: Who,
+        root: Root,
+        draft: &Draft,
+        record: RecordVersion,
+        reachable: &[Who],
+    ) -> Outcome<Option<Learned>> {
+        let Step { send, outcome } =
+            self.node_mut(proposer)?
+                .decide(root, Motion::from(draft), record)?;
+        let mut learned = outcome;
+        let from = self.node(proposer)?.id();
+        let mut wire: VecDeque<_> = send
+            .into_iter()
+            .map(|(to, message)| (from, to, message))
+            .collect();
+        while let Some((from, to, message)) = wire.pop_front() {
+            for who in reachable.iter().chain([&proposer]) {
+                if self.node(*who)?.id() != to {
+                    continue;
+                }
+                let message = Message::decode(&message.encode())?;
+                let step = self.node_mut(*who)?.answer(from, message)?;
+                self.audited(*who)?;
+                wire.extend(
+                    step.send
+                        .into_iter()
+                        .map(|(next, message)| (to, next, message)),
+                );
+                if *who == proposer && step.outcome.is_some() {
+                    learned = step.outcome;
+                }
+                break;
+            }
+        }
+        Ok(learned)
+    }
+
+    /// `proposer` gathers votes from the nodes it can reach and writes the
+    /// strict entry if a majority agreed, and hands it to them. Each voter
+    /// keeps its promise durably.
+    pub fn commit_strict(
+        &mut self,
+        proposer: Who,
+        root: Root,
+        draft: &Draft,
+        record: RecordVersion,
+        reachable: &[Who],
+    ) -> Outcome<Commit> {
+        if let Some(Learned::Decided { finished, entry }) =
+            self.exchange(proposer, root, draft, record, reachable)?
+            && finished.version() == record
+            && finished.motion.hash() == Motion::from(draft).hash()
+        {
+            let entry = entry.map(|entry| *entry);
+            for voter in reachable.iter().filter(|voter| **voter != proposer) {
+                if let Some(entry) = &entry {
+                    self.deliver(*voter, entry)?;
+                }
+            }
+            return Ok(Commit {
+                verdict: Verdict::Accepted,
+                entry,
+            });
+        }
+        let node = self.node(proposer)?;
+        let owner = node.owner_of(&root)?.ok_or("the owner is not held")?;
+        let list = node.designated(&owner)?.ok_or("the owner is not held")?;
+        Ok(Commit {
+            verdict: Verdict::Refused(Refusal::NoMajority(MajorityRefused::Minority {
+                signed: 0,
+                voters: list.voters(),
+            })),
+            entry: None,
+        })
+    }
+
+    /// `voter` votes, or declines because of an earlier vote or because
+    /// the version is finished. The voter is asked for a promise by another
+    /// one, and its answer says what it may vote for.
+    pub fn vote(&mut self, voter: Who, ballot: &Ballot) -> Outcome<Option<Vote>> {
+        let node = self.node(voter)?;
+        let list = node.designated(&ballot.owner)?.ok_or("no owner")?;
+        let asks = list
+            .members()
+            .iter()
+            .find(|member| member.roles.votes() && member.node != node.id())
+            .ok_or("no other voter")?
+            .node;
+        let record = RecordId::new(ballot.root, &ballot.ty, &ballot.subject);
+        let mut round = Round {
+            number: 1,
+            proposer: asks,
+        };
+        let promised = loop {
+            let term = Term {
+                owner: ballot.owner,
+                record: record.clone(),
+                list: ballot.list,
+                round,
+            };
+            let step = self
+                .node_mut(voter)?
+                .answer(asks, Message::Prepare { term })?;
+            match step.send.into_iter().next() {
+                Some((_, Message::Promised { promised, .. })) => break promised,
+                Some((
+                    _,
+                    Message::Declined {
+                        why: Declined::At(Some(own)),
+                        ..
+                    },
+                )) if own.number >= round.number => {
+                    round.number = own.number.checked_add(1).ok_or("the last round")?;
+                }
+                _ => return Ok(None),
+            }
+        };
+        let finished = promised
+            .finished
+            .map_or(RecordVersion(0), |finished| finished.version());
+        let is_free = finished < ballot.record
+            && promised.promise.latest.is_none_or(|latest| {
+                latest.record < ballot.record
+                    || latest.record == ballot.record && latest.change == ballot.change
+            });
+        // Its journal counts the promise, so it knows this mark again.
+        let mark = promised.promise.mark;
+        let (id, key) = (self.node(voter)?.id(), self.key(voter)?);
+        Ok(is_free.then(|| ballot.vote(&round, id, mark, &key)))
+    }
+
+    /// `draft` decided as `record`, or as the next version that is free, by
+    /// every voter of the root's owner that is a node of this mesh, and
+    /// written by `by`.
     ///
     /// Fails with a voter's reason when too few vote.
-    // NOTE(ts): strict commit (unit 5) gathers votes between nodes. Until
-    // then the mesh asks each voter, and the voter's own checks answer.
     pub fn write_decided(
         &mut self,
         by: Who,
         root: Root,
-        mut draft: Draft,
+        draft: &Draft,
         record: RecordVersion,
     ) -> Outcome<Entry> {
         let node = self.node(by)?;
@@ -774,26 +911,46 @@ impl Mesh {
             .owner_of(&root)?
             .ok_or("the root's owner is not held")?;
         let list = node.designated(&owner)?.ok_or("the owner is not held")?;
-        let mut votes = Vec::new();
+        let motion = Motion::from(draft);
+        let mut voters = Vec::new();
         let mut reason = None;
-        for seat in &self.seats {
-            if list
+        for (at, seat) in self.seats.iter().enumerate() {
+            let is_voter = list
                 .member(&seat.node.id())
-                .is_some_and(|member| member.roles.votes() && member.key == seat.node.key())
-            {
-                match seat.node.vote(root, &draft, record) {
-                    Ok(vote) => votes.push(vote),
-                    Err(refused) => reason = Some(refused),
-                }
+                .is_some_and(|member| member.roles.votes() && member.key == seat.node.key());
+            if is_voter && seat.node.owner_of(&root)?.is_some() {
+                voters.push(Who(at));
+                reason = seat.node.willing(&root, &motion).err().or(reason);
             }
         }
-        if let Some(refused) = reason
-            && !is_majority(votes.len(), list.voters())
-        {
-            return Err(refused.into());
+        let proposer = if voters.contains(&by) {
+            by
+        } else {
+            *voters.first().ok_or("no voter is a node of the mesh")?
+        };
+        let mut at = record;
+        for _ in 0..2 {
+            match self.exchange(proposer, root, draft, at, &voters)? {
+                Some(Learned::Decided {
+                    finished,
+                    entry: Some(entry),
+                }) if finished.motion.hash() == motion.hash() => {
+                    return if proposer == by {
+                        Ok(*entry)
+                    } else {
+                        Ok(self.node_mut(by)?.carry(root, &finished)?)
+                    };
+                }
+                Some(Learned::NotNext(Some(newest))) => {
+                    at = newest.version().next().ok_or("the last version")?;
+                }
+                _ => break,
+            }
         }
-        draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, votes));
-        Ok(self.node_mut(by)?.write(root, draft)?)
+        Err(reason.map_or_else(
+            || "the voters did not decide it".into(),
+            |refused| WriteError::from(refused).into(),
+        ))
     }
 
     /// One decision that raises each of these packages.
@@ -803,7 +960,7 @@ impl Mesh {
             .map(|(package, level)| ((*package).into(), *level))
             .collect();
         let (draft, record) = self.node(by)?.draft_levels(root, &raises)?;
-        self.write_decided(by, root, draft, record)
+        self.write_decided(by, root, &draft, record)
     }
 
     /// One upgrade that raises every type in `types` to `level` together.
@@ -850,7 +1007,7 @@ impl Mesh {
     pub fn require_statement(&mut self, by: Who, root: Root, kind: &str) -> Outcome<Entry> {
         let mut draft = relaxed(kind, "terms", b"as the owner decided")?;
         draft.ty = TypeName::new(CONTROL, kind, 1);
-        self.write_decided(by, root, draft, RecordVersion(1))
+        self.write_decided(by, root, &draft, RecordVersion(1))
     }
 
     /// Writes each value of `ty`'s package as `upgrade` makes it, and stops
@@ -922,7 +1079,7 @@ impl Mesh {
 }
 
 /// The verbs of statements: who may write what, said by signed entries.
-impl Mesh {
+impl<J: Disk> Mesh<J> {
     fn owner_of(&self, at: Who, root: Root) -> Outcome<PrincipalId> {
         Ok(self
             .node(at)?

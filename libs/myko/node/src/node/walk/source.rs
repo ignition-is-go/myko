@@ -204,13 +204,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ) -> Result<Vec<u8>, JournalError> {
         self.expire()?;
         let reply = match Ask::decode(ask) {
-            Ok(ask) => self.answer(asker, &ask, space)?,
+            Ok(ask) => self.reply_to(asker, &ask, space)?,
             Err(_) => Reply::Nothing,
         };
         Ok(reply.encode())
     }
 
-    fn answer(&self, asker: &PublicKey, ask: &Ask, space: usize) -> Result<Reply, JournalError> {
+    fn reply_to(&self, asker: &PublicKey, ask: &Ask, space: usize) -> Result<Reply, JournalError> {
         let root = *ask.root();
         if !self.serves(&root) {
             return Ok(Reply::Nothing);

@@ -8,7 +8,7 @@
 //! set of entries and of nothing else.
 
 use myko_entry::{
-    Authority, ChainId, Content, Control, Delivery, Opened, PublicKey, Root, Sequence, WallTime,
+    ChainId, Content, Control, Delivery, Opened, PublicKey, Root, Sequence, WallTime,
 };
 use myko_journal::{Journal, JournalError, Record};
 use myko_node::{Standing, standing};
@@ -60,9 +60,7 @@ pub fn level(held: &[Record], root: &Root, package: &str) -> Option<u32> {
                     (&*founding.ty.package == package).then_some(founding.ty.major)
                 }
                 Ok(Opened::Content(Content::Change(change))) => {
-                    let Authority::Strict(_) = &change.authority else {
-                        return None;
-                    };
+                    change.authority.decision()?;
                     let Ok(Some(Control::Levels(majors))) = Control::of(&change) else {
                         return None;
                     };

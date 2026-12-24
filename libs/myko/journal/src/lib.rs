@@ -12,7 +12,7 @@ mod conformance;
 mod memory;
 
 pub use conformance::conformance;
-pub use memory::MemoryJournal;
+pub use memory::{Failure, MemoryJournal};
 use myko_entry::{ChainId, Delivery, Durable, EntryId, Sequence, SignedHeader, Starts};
 
 /// Where a stored entry stands.
@@ -93,15 +93,33 @@ impl Record {
     }
 }
 
+/// A small value a node keeps under a name and writes over, such as what it
+/// promised as a voter, or how far it copied a root. The journal does not
+/// read either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// What a commit does to one note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoteEdit {
+    /// Stores the note over the one with its name.
+    Keep(Note),
+    /// Removes the note with this name, if there is one.
+    Remove(Vec<u8>),
+}
+
+impl From<Note> for NoteEdit {
+    fn from(note: Note) -> Self {
+        Self::Keep(note)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the journal failed: {0}")]
 pub struct JournalError(pub String);
-
-/// A key, and what to keep under it. `None` keeps nothing.
-pub type Note = (Vec<u8>, Option<Vec<u8>>);
-
-/// A key, and what is kept under it.
-pub type Noted = (Vec<u8>, Vec<u8>);
 
 /// Durable storage for one node. Two processes never open one journal.
 pub trait Journal {
@@ -122,22 +140,33 @@ pub trait Journal {
     /// # Errors
     ///
     /// Returns an error unless the whole batch is durable.
-    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError>;
+    fn commit(&mut self, batch: Vec<Record>) -> Result<(), JournalError> {
+        self.commit_noted(batch, Vec::new())
+    }
 
-    /// Stores what the node notes about itself under each key, all of it or
-    /// none. `None` removes a note. The journal does not read a note.
+    /// Stores `batch` as [`Journal::commit`] does, and makes the edits to the
+    /// notes in their order: all of it, or none.
+    ///
+    /// This is the one way to write a note. A note can speak of entries, those
+    /// of `batch` and any committed before. So a journal that holds entries
+    /// back stores them in the same step, and no note is ever on the disk
+    /// without an entry that it speaks of.
     ///
     /// # Errors
     ///
-    /// Returns an error unless every note is durable.
-    fn note(&mut self, notes: Vec<Note>) -> Result<(), JournalError>;
+    /// Returns an error unless all of it is durable.
+    fn commit_noted(
+        &mut self,
+        batch: Vec<Record>,
+        notes: Vec<NoteEdit>,
+    ) -> Result<(), JournalError>;
 
-    /// Every note, ordered by key.
+    /// Every stored note, ordered by name. A node reads them when it opens.
     ///
     /// # Errors
     ///
     /// Returns an error if the journal cannot be read.
-    fn notes(&self) -> Result<Vec<Noted>, JournalError>;
+    fn notes(&self) -> Result<Vec<Note>, JournalError>;
 
     /// # Errors
     ///
