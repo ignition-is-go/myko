@@ -2902,14 +2902,13 @@ fn a_voter_counts_a_withdrawal_that_still_waits() -> Outcome {
             let mut desk = Desk::new()?;
             let session = owners_session(&mut desk, "tab")?;
             let other = owners_session(&mut desk, "other-tab")?;
+            let withdrawn = |statement| (statement, Refusal::SignInWithdrawn { statement });
             let (gone, refusal) = match gone {
                 0 => (session, Refusal::SessionOver),
                 1 => (desk.keys[0], Refusal::SessionOver),
                 // The login of the proof, which the session does not name.
-                at => {
-                    let statement = [desk.login[0], desk.proofs[0]][at - 2];
-                    (statement, Refusal::SignInWithdrawn { statement })
-                }
+                2 => withdrawn(desk.login[0]),
+                _ => withdrawn(desk.proofs[0]),
             };
             let entry = proven_grant(&mut desk, ("tab", session), |_| {})?;
             let [a, b, _] = desk.voters;
