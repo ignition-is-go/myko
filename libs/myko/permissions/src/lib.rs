@@ -29,6 +29,8 @@ mod runtime;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[allow(deprecated)]
 pub mod storage;
+pub use inspection::*;
+
 pub use commands::{
     ApplyPermissionChanges, ApplyPermissionChangesArgs, ApplyPermissionGrantChanges,
     ApplyPermissionGrantChangesArgs, RemovePermissionGrant, RemovePermissionGrantArgs,
@@ -44,7 +46,6 @@ pub use commands::{
     UpsertPermissionRoleArgs, UpsertPermissionRoleBinding, UpsertPermissionRoleBindingArgs,
 };
 pub use error::{PermissionError, PermissionResult};
-pub use inspection::*;
 
 /// The entity types that hold persisted permissions. A host keeps them on a
 /// durable persister, or grants are lost at restart.

@@ -44,20 +44,27 @@
 //!
 //! # Levels
 //!
-//! The store records one major version for each package that defines a type,
-//! its level, and writes the package's rows at it. A first start records the
-//! majors of the program that starts.
+//! The store records one major for each package that defines a type, its
+//! level, and writes the package's rows at it. The major comes from the
+//! package's `stored-types.txt`, which [`myko::stored`] describes. It is the
+//! last one at which a stored type changed. So a build of another release that
+//! changed none has the same level, and the two read each other's rows. A
+//! package without that file has the major of its version, and its next major
+//! hides its rows. The store logs that at WARN.
 //!
-//! - A program with a greater major, and a [`Readers`] that reads every row
-//!   of the majors before it, rewrites those rows at the start and raises the
-//!   level. See [`NodeStore::open_reading`]. This cannot be undone: a level
-//!   never goes down.
-//! - A program with a greater major that lacks a reader, or whose reader
-//!   refuses a value, and a program with a lower major, hold the package. Its
-//!   rows stay in the journal, the server does not get them, and a write of
-//!   its types is refused. [`Status::held`] counts them, and the health
-//!   report is unhealthy and says why for as long as the store is open. Other
-//!   packages go on.
+//! - A program with a greater major whose readers take every row of the majors
+//!   before it rewrites those rows at the start and raises the level. A type
+//!   that did not change needs no reader. This cannot be undone: a level never
+//!   goes down.
+//! - A program that lacks a reader, or whose reader refuses a value, one with
+//!   a lower major, and one whose types are not as its file has them, hold the
+//!   package. Its rows stay in the journal, the server does not get them, and
+//!   a write of its types is refused with the reason. The log and the health
+//!   report say why and how many rows of which type and major, for as long as
+//!   the store is open, and [`Status::held`] counts them. Other packages go
+//!   on. The first program that can take the rows shows them again.
+//! - Rows of a type that has another name or another package now are written
+//!   under the new one at the start.
 //!
 //! # A folder that is refused
 //!

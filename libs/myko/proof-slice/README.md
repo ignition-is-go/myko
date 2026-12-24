@@ -340,9 +340,9 @@ A type's version is the major of the package that defines it. A root has one lev
 - **Holders that are not designated do not say what they read.** They need a statement to write under the root. So automatic raising counts designated nodes only for now, until the unit that decides who holds a root (Walks) adds the rest. No product code may drive it before that. With one designated node of five, upgrading that one makes `ready` answer yes, and the raise would hold the other four.
 - **`Node::serves` gates what is sent.** Walks calls it.
 - **A header alone hides a decision.** A node that was refused the content of a level decision does not learn the level, as with any change.
-- **Two majors that declare one shape are not joined.** A node that reads the first is held at the second. The declaration and its fingerprint are not built.
+- **Two majors that declare one shape are not joined by the node.** A node that reads the first is held at the second. A type crate's `stored-types.txt` avoids it: its major rises only when a stored shape changes, and `Build` states that major (see `myko::stored`).
 - **Publishers are not pinned.** The level record names packages and no publisher.
-- **A reader maps one field to itself.** A major that renames, splits or joins fields needs a wider reader.
+- **A reader maps one field to itself, or takes it away.** A major that splits or joins fields needs a wider reader. One that renames a field keeps the old name as an alias.
 - **The rule set version is not in the level record yet.** There is one rule set.
 - **A type that moves to another package is not built.** Its values stay under the package they were written in, and no migration takes them across.
 - **Two level decisions that race are not ordered.** Each can name a major the other's writer did not know of. The level is the greatest, and one node publishing 2 while another that does not know publishes 3 leaves both migrated values in a collision (measured). One line of versions for the record, which Strict commit brings, rules this out (inferred).

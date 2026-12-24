@@ -3,11 +3,13 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
+    clippy::panic_in_result_fn,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects
 )]
 
 mod builds;
+mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,6 +17,8 @@ use std::{
 };
 
 use builds::{BUILDS, Build, Running};
+use myko_entry::TypeName;
+use myko_node::Build as Reads;
 use serde_json::{Value, json};
 
 /// How many random histories to run.
@@ -154,6 +158,50 @@ fn rows_come_along_over_three_majors_and_a_build_without_a_reader_holds_them() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Another node can write what this one never would.
+#[test]
+fn a_row_that_arrives_at_an_older_major_or_under_an_older_name_is_taken_in() {
+    let folder = folder("late");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.set("Ranked", &json!({ "id": "a", "rank": 7, "note": "n" }))
+        .unwrap();
+    one.close();
+    {
+        // Raised by hand, so the row stays as the first major has it.
+        let reads = Reads::opaque().reading("fixture-notes", 3);
+        let (mut node, root) = common::node_of(&folder, reads);
+        common::raise(&mut node, root, "fixture-notes", 3);
+    }
+    let mut three = Running::start(Build::Three);
+    let ranked = json!({ "a": { "id": "a", "rank": { "value": 7, "unit": "Steps" } } });
+    let found = three.open(&folder);
+    assert_eq!(found["rows"], json!({ "Ranked": ranked }));
+    let tag = |label: &str| json!({ "id": "a", "label": label, "weight": 0 });
+    three.set("Tag", &tag("new")).unwrap();
+    three.close();
+
+    let old = TypeName::new("fixture-notes", "Tag", 3);
+    for (id, label) in [("a", "\"old\""), ("b", "\"new\"")] {
+        let quoted = format!("\"{id}\"");
+        common::write_row(&folder, &old, id, &[("id", &quoted), ("label", label)]);
+    }
+    for _ in 0..2 {
+        let found = three.open(&folder);
+        // Of two rows that differ, the one under the type's name now stands.
+        let other = json!({ "id": "b", "label": "new", "weight": 0 });
+        let tags = json!({ "a": tag("new"), "b": other });
+        assert_eq!(found["rows"], json!({ "Ranked": ranked, "Tag": tags }));
+        assert_eq!(
+            found["unregistered"],
+            json!({ "fixture-notes/Tag@3": 1 }),
+            "the other one stays in the journal"
+        );
+        three.close();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn an_old_export_goes_through_the_same_readers() {
     let entity = |ty: &str, data: Value| json!({ "entityType": ty, "data": data });
@@ -238,7 +286,7 @@ fn home(build: Build, ty: &str) -> Option<(&'static str, u32)> {
     };
     match ty {
         "Loose" => Some(("fixture-unread", notes.min(2))),
-        "Early" => Some(("fixture-early", u32::from(notes == 3))).filter(|_| notes > 1),
+        "Early" => (notes > 1).then_some(("fixture-early", u32::from(notes == 3))),
         "Page" => (notes == 3).then_some(("fixture-notes", 3)),
         "Mark" if notes < 3 => Some(("fixture-first", 1)),
         "Tag" | "Mark" if notes == 3 => Some(("fixture-tags", 1)),

@@ -138,7 +138,7 @@ pub fn settle<J: Journal, S: Signer>(
     moves::find(node, root, packages, &mut held)?;
 
     let mut raises = BTreeMap::new();
-    let mut raised = Vec::new();
+    let mut done = Vec::new();
     for (package, writes) in packages
         .iter()
         .filter(|(package, _)| !held.contains_key(*package))
@@ -165,10 +165,11 @@ pub fn settle<J: Journal, S: Signer>(
                 // Its row is one that does not decode.
                 let left = node.left_to_migrate(root, package, *writes);
                 if matches!(left, Ok(1..)) {
-                    node.migrate(root, package, *writes).map_err(failed)?;
+                    node.migrate(root, package, *writes)
+                        .map_err(|error| failed(&error))?;
                 }
                 if level < *writes {
-                    raised.push((*package, level, *writes, left.unwrap_or_default()));
+                    done.push((*package, level, *writes, left.unwrap_or_default()));
                 }
             }
             LevelReading::Stopped => return Err(stopped(node)),
@@ -186,14 +187,16 @@ pub fn settle<J: Journal, S: Signer>(
     if !raises.is_empty() {
         let (mut draft, record) = node
             .draft_levels(root, &raises)
-            .map_err(|error| failed(error.into()))?;
-        let vote = node.vote(root, &draft, record).map_err(failed)?;
+            .map_err(|error| failed(&error.into()))?;
+        let vote = node
+            .vote(root, &draft, record)
+            .map_err(|error| failed(&error))?;
         draft.authority = Authority::Strict(Decision::new(record, ListVersion::FIRST, vec![vote]));
-        node.write(root, draft).map_err(failed)?;
+        node.write(root, draft).map_err(|error| failed(&error))?;
     }
     node.journal().flush()?;
     // Said only now that it is on the disk.
-    for (package, from, to, changes) in raised {
+    for (package, from, to, changes) in done {
         tracing::warn!(package, from, to, changes, "raised the package's level");
     }
 
@@ -239,7 +242,7 @@ fn in_the_way<J: Journal, S: Signer>(
                             ),
                         );
                     }
-                    Err(error) => return Err(failed(error)),
+                    Err(error) => return Err(failed(&error)),
                 }
             }
             LevelReading::At(level) if level > *writes => {
@@ -261,7 +264,7 @@ fn in_the_way<J: Journal, S: Signer>(
     Ok(held)
 }
 
-pub fn failed(error: WriteError) -> StartError {
+pub fn failed(error: &WriteError) -> StartError {
     StartError::Level(error.to_string())
 }
 

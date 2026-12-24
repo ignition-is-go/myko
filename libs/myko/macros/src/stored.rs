@@ -1,5 +1,7 @@
 //! The stored form of a type, from its definition, and a crate's file of them.
 
+use std::collections::BTreeSet;
+
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use serde_derive_internals::{Ctxt, Derive, ast, attr};
@@ -109,14 +111,16 @@ impl Parse for AllGone {
             let content;
             parenthesized!(content in input);
             let name = content.parse()?;
-            let mut reads = Vec::new();
-            if content.parse::<Option<Token![,]>>()?.is_some() && !content.is_empty() {
+            let has_reads = content.parse::<Option<Token![,]>>()?.is_some() && !content.is_empty();
+            let reads = if has_reads {
                 let word: Ident = content.parse()?;
                 if word != "reads" {
                     return Err(syn::Error::new(word.span(), "expected `reads(...)`"));
                 }
-                reads = parse_reads(&content)?;
-            }
+                parse_reads(&content)?
+            } else {
+                Vec::new()
+            };
             all.push((name, reads));
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
@@ -251,6 +255,7 @@ pub fn derive(input: &DeriveInput, krate: &syn::Path) -> Result<TokenStream> {
     let form = form(input, krate)?;
     Ok(quote! {
         #[automatically_derived]
+        #[allow(deprecated)]
         impl #impls #krate::stored::Stored for #name #types #wheres {
             fn stored(shapes: &mut #krate::stored::Shapes) -> ::std::string::String {
                 #form
@@ -367,6 +372,18 @@ fn part(field: &ast::Field<'_>, krate: &syn::Path) -> Result<TokenStream> {
     Ok(probe(field.ty, krate))
 }
 
+/// Each name besides `read` that a field or a variant goes by.
+fn other_names<'a>(
+    aliases: &'a BTreeSet<String>,
+    read: &str,
+    written: &'a str,
+) -> BTreeSet<&'a str> {
+    let mut names: BTreeSet<_> = aliases.iter().map(String::as_str).collect();
+    names.insert(written);
+    names.remove(read);
+    names
+}
+
 /// The lines of named fields.
 fn named(fields: &[ast::Field<'_>], krate: &syn::Path) -> Result<TokenStream> {
     let mut lines = Vec::new();
@@ -393,13 +410,7 @@ fn named(fields: &[ast::Field<'_>], krate: &syn::Path) -> Result<TokenStream> {
             flags.push_str(", written under another name");
         }
         lines.push(quote!({ let form = #form; body.line(#read, &form, #flags); }));
-        let others = attrs
-            .aliases()
-            .iter()
-            .map(String::as_str)
-            .chain([written])
-            .filter(|alias| *alias != read);
-        for alias in others.collect::<std::collections::BTreeSet<_>>() {
+        for alias in other_names(attrs.aliases(), read, written) {
             lines.push(quote!(body.alias(#alias, #read);));
         }
     }
@@ -463,13 +474,7 @@ fn variant(variant: &ast::Variant<'_>, krate: &syn::Path) -> Result<TokenStream>
             flags.push_str(says);
         }
     }
-    let others = attrs
-        .aliases()
-        .iter()
-        .map(String::as_str)
-        .chain([written])
-        .filter(|alias| *alias != read)
-        .collect::<std::collections::BTreeSet<_>>();
+    let others = other_names(attrs.aliases(), read, written);
     Ok(quote! {
         { let form = #form; body.line(#read, &form, #flags); }
         #(body.alias(#others, #read);)*

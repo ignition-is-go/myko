@@ -279,5 +279,7 @@ fn put<J: Journal, S: Signer>(
         edit,
         authority: Authority::Relaxed,
     };
-    node.write_seen(root, draft).map(drop).map_err(failed)
+    node.write_seen(root, draft)
+        .map(drop)
+        .map_err(|error| failed(&error))
 }

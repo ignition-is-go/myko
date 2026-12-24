@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic_in_result_fn,
+    clippy::items_after_statements,
+    reason = "tests"
+)]
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

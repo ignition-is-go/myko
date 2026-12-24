@@ -193,7 +193,7 @@ fn take_marker_attr(input_struct: &mut syn::ItemStruct, attr_name: &str) -> bool
 #[proc_macro_derive(Stored, attributes(stored_as))]
 pub fn derive_stored(input: TokenStream) -> TokenStream {
     stored::derive(&parse_macro_input!(input as syn::DeriveInput), &myko_path())
-        .unwrap_or_else(|error| error.into_compile_error())
+        .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
@@ -207,7 +207,7 @@ pub fn derive_stored(input: TokenStream) -> TokenStream {
 pub fn stored_types(input: TokenStream) -> TokenStream {
     let gone = parse_macro_input!(input as stored::AllGone);
     stored::types(&gone, &myko_path())
-        .unwrap_or_else(|error| error.into_compile_error())
+        .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
 
@@ -1159,11 +1159,7 @@ fn myko_subtype_expand(args: SubtypeArgs, mut item: syn::Item) -> proc_macro2::T
     };
     // The form of a type whose serde is written by hand is for its author to
     // state, with `myko::stored_as!`.
-    let stored_derive_tokens = if manual_serde {
-        quote!()
-    } else {
-        quote!(, #krate::Stored)
-    };
+    let stored_derive_tokens = (!manual_serde).then(|| quote!(, #krate::Stored));
     let has_export_override = export_as.is_some();
     let ts_derive_tokens = if has_export_override {
         quote!()
