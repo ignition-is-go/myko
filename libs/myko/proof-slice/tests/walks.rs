@@ -427,6 +427,7 @@ fn a_chain_given_by_the_owner_counts_though_its_signer_is_not_named() -> Outcome
     node.take_reply(&mut walking, &given.encode())?;
     assert_eq!(whole(&w, guest, &grant)?, Some(false));
     assert_eq!(gaps(&w, guest, &one("a"))?, []);
+    w.mesh.restart(guest)?;
     let second = write(&mut w, b"two")?;
     w.mesh.deliver_header(guest, &second)?;
     assert_eq!(whole(&w, guest, &second)?, Some(false));
