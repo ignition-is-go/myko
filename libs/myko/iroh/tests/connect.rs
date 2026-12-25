@@ -280,14 +280,14 @@ async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
         .dial(keys(9).public(), at(9, port), About::Everything)
         .await?;
     let started = Instant::now();
-    for _ in 0..8 {
+    for _ in 0..9 {
         let (connection, _) = tokio::time::timeout(MOST, next()).await??;
         connection.close(VarInt::from_u32(1), b"");
     }
-    // Seven waits of 20 ms and twice as long each time, each up to a half
-    // shorter: 2540 ms at the most and 1270 ms at the least.
+    // Eight waits of 20 ms and twice as long each time, each up to a half
+    // shorter: 5100 ms at the most and 2550 ms at the least.
     let took = started.elapsed();
-    assert!(took >= Duration::from_millis(1270), "{took:?}");
+    assert!(took >= Duration::from_millis(2550), "{took:?}");
     // The key of that endpoint moves to a node that calls. It was in, so when
     // it is gone it is dialed as soon as at first.
     rude.close().await;
@@ -315,7 +315,9 @@ async fn a_peer_that_drops_each_connection_is_dialed_ever_less() -> Outcome {
     rude.set_alpns(vec![ALPN.to_vec()]);
     tokio::time::timeout(MOST, next_of(&rude)).await??;
     let took = gone.elapsed();
-    assert!(took < Duration::from_millis(1000), "{took:?}");
+    // A first packet that came before the socket is sent again after 1000 ms.
+    // The next wait would be of 5120 ms, or half of that.
+    assert!(took < Duration::from_millis(2000), "{took:?}");
     one.stop().await
 }
 
@@ -372,7 +374,8 @@ async fn a_dial_that_got_through_makes_the_next_ones_quick_again() -> Outcome {
     let rude = bind(port).await?;
     tokio::time::timeout(MOST, next_of(&rude)).await??;
     let took = gone.elapsed();
-    assert!(took < Duration::from_millis(1500), "{took:?}");
+    // The next wait would be of 5120 ms, or half of that.
+    assert!(took < Duration::from_millis(2000), "{took:?}");
     one.stop().await
 }
 
