@@ -361,8 +361,23 @@ pub trait Persister: Send + Sync + 'static {
         Err("durable persistence acknowledgement is unsupported".into())
     }
 
-    /// Write a group of records and return once they are durable. `finished`
-    /// names the transaction and the user that the group is all of, and says
+    /// Wait until the history holds every write made before this, and every
+    /// operation that wrote one is at its end. An operation is one commit, and
+    /// a flush can split it. The caller holds no lock that such an operation
+    /// needs. If it runs in one itself, that one can be split.
+    /// # Errors
+    /// Returns an error when durable acknowledgement is unavailable or fails.
+    fn settle(&self) -> Result<(), String> {
+        self.flush()
+    }
+
+    /// Says that the operation of this thread is about to make a group for
+    /// [`Self::persist_whole`]. Others can see its rows before that is called.
+    fn announce_whole(&self) {}
+
+    /// Take a group of records. Returns before they are durable: an operation
+    /// waits for its store, and for a store that joins none the caller calls
+    /// [`Self::flush`] once it holds no lock. `finished` names the transaction and the user that the group is all of, and says
     /// that the transaction is at its end.
     ///
     /// A backend that can must store all of it in one step, so that a crash
@@ -370,8 +385,7 @@ pub trait Persister: Send + Sync + 'static {
     /// after the other, and leaves the end to [`Self::complete_transaction`].
     ///
     /// # Errors
-    /// Returns an error when a record is refused or durable acknowledgement
-    /// fails. The backend can still store the group later.
+    /// Returns an error when a record is refused.
     fn persist_whole(
         &self,
         writes: Vec<GroupedWrite>,
@@ -381,7 +395,7 @@ pub trait Persister: Send + Sync + 'static {
             self.persist_record_with_preview(write.record, write.preview)
                 .map_err(|error| error.to_string())?;
         }
-        self.flush()
+        Ok(())
     }
 
     /// Write `records` together, durably, only if `guard` still holds in the
@@ -524,19 +538,36 @@ impl PersisterRouter {
             .filter_map(|persister| persister.operations())
     }
 
+    /// The stores that keep a history, each once.
+    fn histories(&self) -> impl Iterator<Item = &Arc<dyn Persister>> {
+        let mut seen = std::collections::HashSet::new();
+        self.default
+            .iter()
+            .chain(self.overrides.values())
+            .filter(move |persister| {
+                persister.supports_provenance()
+                    && seen.insert(Arc::as_ptr(persister).cast::<()>().addr())
+            })
+    }
+
     /// Waits until the history has every write made before this. A store that
     /// keeps no provenance has no history to read, so nothing waits for it
     /// here. The answer to a command waits for every store, see
     /// [`Operation`](super::Operation).
-    pub(crate) fn flush_all(&self) -> Result<(), String> {
-        let mut seen = std::collections::HashSet::new();
-        for persister in self.default.iter().chain(self.overrides.values()) {
-            let key = Arc::as_ptr(persister).cast::<()>().addr();
-            if persister.supports_provenance() && seen.insert(key) {
-                persister.flush()?;
-            }
-        }
-        Ok(())
+    pub(crate) fn settle_all(&self) -> Result<(), String> {
+        self.histories()
+            .try_for_each(|persister| persister.settle())
+    }
+
+    pub(crate) fn flush_what_no_answer_waits_for(&self) -> Result<(), String> {
+        self.histories()
+            .filter(|persister| persister.operations().is_none())
+            .try_for_each(|persister| persister.flush())
+    }
+
+    pub(crate) fn announce_whole(&self) {
+        self.histories()
+            .for_each(|persister| persister.announce_whole());
     }
 
     /// Get the shared health state from the default persister.

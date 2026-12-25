@@ -612,9 +612,10 @@ pub trait HistoryReading: sealed::Sealed {
         key: &crate::server::HistoryEntityKey,
         window: &crate::wire::QueryWindow,
     ) -> Result<crate::server::HistoryPage, String> {
-        self.__history_replay()
-            .ok_or_else(|| "No history replay provider configured".to_string())?
-            .entity_history_page(key, window)
+        let provider = self
+            .__history_replay()
+            .ok_or_else(|| "No history replay provider configured".to_string())?;
+        crate::server::aside(|| provider.entity_history_page(key, window))
     }
 
     /// Stream cell for committed history rows observed by the backend.
@@ -645,7 +646,7 @@ pub trait Replaying: ServerScoped + HistoryReading {
         let provider = ctx
             .history_replay()
             .ok_or_else(|| "No history replay provider configured".to_string())?;
-        provider.replay_to_store(until, &ctx.handler_registry)
+        crate::server::aside(|| provider.replay_to_store(until, &ctx.handler_registry))
     }
 }
 

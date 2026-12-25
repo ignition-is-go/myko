@@ -30,6 +30,7 @@ use myko_node::{
 
 pub mod caller;
 pub mod faults;
+pub mod user;
 
 pub mod note {
     use myko::prelude::*;
@@ -763,6 +764,13 @@ pub mod held {
                 return Err(JournalError("the disk said nothing more".to_owned()));
             }
             Ok(())
+        }
+
+        /// A commit that is held lets readers through, as redb does.
+        fn reader(&self) -> Option<Self> {
+            Some(Self {
+                control: Arc::clone(&self.control),
+            })
         }
 
         fn notes(&self) -> Result<Vec<Note>, JournalError> {

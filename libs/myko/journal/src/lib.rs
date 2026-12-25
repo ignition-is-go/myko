@@ -127,6 +127,16 @@ pub trait Journal {
     /// Returns an error unless all of it is durable.
     fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError>;
 
+    /// A second handle on this journal for a thread that only reads. It sees
+    /// each commit once that is durable, and a commit under way does not hold
+    /// it up. `None` when a read has to wait for the commit.
+    fn reader(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Every stored note, ordered by name. A node reads them when it opens.
     ///
     /// # Errors

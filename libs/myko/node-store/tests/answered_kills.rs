@@ -2,7 +2,8 @@
 //! many clients load a server, which is killed at a random moment, many times
 //! over. What was answered is then compared with what the journal holds.
 //!
-//! `MYKO_NODE_STORE_ANSWER_KILLS` sets how many times it is killed.
+//! `MYKO_NODE_STORE_ANSWER_KILLS` sets how many times it is killed, and
+//! `MYKO_NODE_STORE_ANSWER_HANGS` how many times its disk hangs before that.
 //!
 //! The ignored test `delay` measures how long a command takes and how many
 //! are answered in a second.
@@ -33,14 +34,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::faults::Draws;
+use common::faults::{self, Draws, Faults};
 use many::{DeleteLoadRow, PutRows, SetLoadRowTitle};
 use myko::{
     client::{ConnectionStatus, MykoClient},
     command::CommandId,
     hyphae::{Signal, Watchable as _},
+    wire::{MEvent, MEventType},
 };
-use myko_node_store::NodeStore;
+use myko_node_store::{NodeStore, StoreOptions};
 use myko_server::MykoServer;
 
 mod many {
@@ -79,6 +81,9 @@ mod many {
 
 const FOLDER_ENV: &str = "MYKO_NODE_STORE_ANSWER_FOLDER";
 const ADDRESS_ENV: &str = "MYKO_NODE_STORE_ANSWER_ADDRESS";
+/// The disk of the server hangs once this many milliseconds are over.
+const HANG_ENV: &str = "MYKO_NODE_STORE_ANSWER_HANG_AFTER";
+const HANGS_ENV: &str = "MYKO_NODE_STORE_ANSWER_HANGS";
 const KILLS_ENV: &str = "MYKO_NODE_STORE_ANSWER_KILLS";
 const LIMIT: Duration = Duration::from_secs(120);
 const CLIENTS: u64 = 16;
@@ -93,7 +98,20 @@ fn child() {
         return;
     };
     let address: SocketAddr = std::env::var(ADDRESS_ENV).unwrap().parse().unwrap();
-    let store = NodeStore::open(PathBuf::from(folder)).unwrap();
+    let folder = PathBuf::from(folder);
+    let store = match std::env::var(HANG_ENV) {
+        Err(_) => NodeStore::open(folder).unwrap(),
+        Ok(after) => {
+            let after = Duration::from_millis(after.parse().unwrap());
+            let faults = Faults::new(1);
+            let store = faults::open(&folder, &faults, StoreOptions::default());
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                faults.hang.store(true, Ordering::SeqCst);
+            });
+            store
+        }
+    };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let server = MykoServer::builder()
         .with_bind_addr(address)
@@ -111,13 +129,17 @@ impl Drop for Server {
     }
 }
 
-fn spawn(folder: &Path) -> (Server, SocketAddr) {
+fn spawn(folder: &Path, hang_after: Option<Duration>) -> (Server, SocketAddr) {
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
+    let mut command = Command::new("sh");
+    if let Some(after) = hang_after {
+        command.env(HANG_ENV, after.as_millis().to_string());
+    }
     let server = Server(
-        Command::new("sh")
+        command
             .args(["-c", r#"ulimit -c 0; ulimit -f 4194304; exec "$0" "$@""#])
             .arg(std::env::current_exe().unwrap())
             .args(["child", "--exact", "--ignored"])
@@ -193,9 +215,8 @@ enum Sent {
 }
 
 /// What a client did until the server was gone, and whether each was answered.
-fn load(address: SocketAddr, round: u64, client: u64, ready: &AtomicU64) -> Vec<(Sent, bool)> {
+fn load(address: SocketAddr, round: u64, client: u64, answered: &AtomicU64) -> Vec<(Sent, bool)> {
     let caller = Caller::connect(address);
-    ready.fetch_add(1, Ordering::SeqCst);
     let draws = Draws::new(round * 1000 + client);
     let mut sent = Vec::new();
     for number in 0_u64.. {
@@ -247,7 +268,10 @@ fn load(address: SocketAddr, round: u64, client: u64, ready: &AtomicU64) -> Vec<
             }
         };
         match answer {
-            Some(Ok(())) => sent.push((what, true)),
+            Some(Ok(())) => {
+                sent.push((what, true));
+                answered.fetch_add(1, Ordering::SeqCst);
+            }
             Some(Err(error)) => panic!("a command failed: {error}"),
             None => {
                 sent.push((what, false));
@@ -258,9 +282,54 @@ fn load(address: SocketAddr, round: u64, client: u64, ready: &AtomicU64) -> Vec<
     sent
 }
 
+/// Waits until `answered` is `count` or more, or has not moved for a while.
+fn until_answered(answered: &AtomicU64, count: u64, still: Duration) {
+    let (mut last, mut since) = (0, Instant::now());
+    loop {
+        let now = answered.load(Ordering::SeqCst);
+        if now >= count || since.elapsed() > still {
+            return;
+        }
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// The kill comes after a number of answers and not after a time, so a slow
+/// machine changes nothing about what the round shows.
 #[test]
 fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
     let kills: u64 = std::env::var(KILLS_ENV).map_or(10, |set| set.parse().unwrap());
+    run(
+        kills,
+        |_| None,
+        |draws, answered| {
+            let count = 1 + draws.below(400);
+            until_answered(answered, count, LIMIT);
+            assert!(answered.load(Ordering::SeqCst) >= count, "no answers");
+        },
+    );
+}
+
+/// A disk that hangs answers nobody. What was answered before is there after
+/// the kill, and what was not is there as a whole or not at all.
+#[test]
+fn a_kill_while_the_disk_hangs_loses_no_answered_command() {
+    let hangs: u64 = std::env::var(HANGS_ENV).map_or(4, |set| set.parse().unwrap());
+    run(
+        hangs,
+        |draws| Some(Duration::from_millis(draws.below(1500))),
+        |_, answered| until_answered(answered, u64::MAX, Duration::from_secs(2)),
+    );
+}
+
+fn run(
+    kills: u64,
+    hang_after: impl Fn(&Draws) -> Option<Duration>,
+    until: impl Fn(&Draws, &AtomicU64),
+) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -276,23 +345,18 @@ fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
             folder = common::folder("answered");
             sent.clear();
         }
-        let (server, address) = spawn(&folder);
-        let ready = Arc::new(AtomicU64::new(0));
+        let (server, address) = spawn(&folder, hang_after(&draws));
+        let answers = Arc::new(AtomicU64::new(0));
         let clients: Vec<_> = (0..CLIENTS)
             .map(|client| {
-                let (handle, ready) = (runtime.handle().clone(), Arc::clone(&ready));
+                let (handle, answers) = (runtime.handle().clone(), Arc::clone(&answers));
                 std::thread::spawn(move || {
                     let _entered = handle.enter();
-                    load(address, round, client, &ready)
+                    load(address, round, client, &answers)
                 })
             })
             .collect();
-        let deadline = Instant::now() + LIMIT;
-        while ready.load(Ordering::SeqCst) < CLIENTS {
-            assert!(Instant::now() < deadline, "too few clients");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        std::thread::sleep(Duration::from_millis(draws.below(500)));
+        until(&draws, &answers);
         drop(server);
         for client in clients {
             for (what, ok) in client.join().unwrap() {
@@ -335,11 +399,12 @@ fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
         "{kills} kills, {CLIENTS} clients, {answered} commands answered, 0 lost, 0 in part; of \
          those not answered {whole} were found stored and {absent} not, counted at each kill"
     );
-    assert!(answered > 0);
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// `MYKO_NODE_STORE_DELAY_CLIENTS`, `_ROWS`, `_SECONDS` and `_ROUNDS`.
+/// `MYKO_NODE_STORE_DELAY_CLIENTS`, `_ROWS`, `_SECONDS` and `_ROUNDS`. `_LIVE`
+/// is how many values a second a sender writes beside them that nobody waits
+/// for.
 #[test]
 #[ignore = "a measurement"]
 fn delay() {
@@ -356,7 +421,7 @@ fn delay() {
         .unwrap();
     for round in 0..number("ROUNDS", 1) {
         let folder = common::folder("delay");
-        let (server, address) = spawn(&folder);
+        let (server, address) = spawn(&folder, None);
         let (measures, ends) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -391,6 +456,34 @@ fn delay() {
                 })
             })
             .collect();
+        let sender = {
+            let (live, ends, handle) = (
+                number("LIVE", 0),
+                Arc::clone(&ends),
+                runtime.handle().clone(),
+            );
+            std::thread::spawn(move || {
+                let _entered = handle.enter();
+                let sender = Caller::connect(address);
+                let (began, mut sent) = (Instant::now(), 0_u64);
+                while live > 0 && !ends.load(Ordering::SeqCst) {
+                    let due = u64::try_from(began.elapsed().as_millis()).unwrap() * live / 1000;
+                    let events = (sent..due)
+                        .map(|number| {
+                            let row = many::LoadRow {
+                                id: format!("live {}", number % 1000).as_str().into(),
+                                title: number.to_string(),
+                                body: String::new(),
+                            };
+                            MEvent::from_item(&row, MEventType::SET, "sender")
+                        })
+                        .collect();
+                    sender.0.send_event_batch(events).unwrap();
+                    sent = due;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
         while ready.load(Ordering::SeqCst) < clients {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -402,6 +495,7 @@ fn delay() {
             .into_iter()
             .flat_map(|caller| caller.join().unwrap())
             .collect();
+        sender.join().unwrap();
         took.sort_unstable();
         let at = |of: usize| took.get(took.len() * of / 100).unwrap();
         println!(

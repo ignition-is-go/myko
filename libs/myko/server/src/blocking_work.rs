@@ -7,6 +7,7 @@
 //! when their connection closes.
 
 use std::{
+    cell::RefCell,
     env,
     error::Error,
     fmt,
@@ -17,6 +18,7 @@ use std::{
     },
 };
 
+use tokio::runtime::RuntimeFlavor;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -68,6 +70,26 @@ impl Error for BlockingWorkError {
             Self::LaneClosed { .. } => None,
             Self::Join(error) => Some(error),
         }
+    }
+}
+
+thread_local! {
+    /// The place in its lane of the job this thread runs.
+    static PLACE: RefCell<Option<ActiveJobGuard>> = const { RefCell::new(None) };
+}
+
+/// Runs `work`, which can wait for a disk, and keeps nobody from working for
+/// that long. A job of a lane gives its place in it to another one, and goes on
+/// without a place after that. A thread that drives tasks hands them to
+/// another thread.
+pub fn step_aside(work: &mut dyn FnMut()) {
+    drop(PLACE.with(RefCell::take));
+    let drives_tasks = tokio::runtime::Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if drives_tasks {
+        tokio::task::block_in_place(work);
+    } else {
+        work();
     }
 }
 
@@ -148,7 +170,15 @@ impl BlockingLane {
             _permit: permit,
         };
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            /// Also when the job panics.
+            struct Leave;
+            impl Drop for Leave {
+                fn drop(&mut self) {
+                    drop(PLACE.with(RefCell::take));
+                }
+            }
+            PLACE.with(|place| place.replace(Some(guard)));
+            let _leave = Leave;
             job()
         })
         .await
@@ -240,7 +270,7 @@ mod tests {
         time::Duration,
     };
 
-    use super::BlockingLane;
+    use super::{BlockingLane, step_aside};
 
     async fn wait_for_count(counter: &AtomicUsize, expected: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -250,6 +280,40 @@ mod tests {
         })
         .await
         .expect("lane count did not settle");
+    }
+
+    /// Jobs that wait for a disk keep no other from running, here or in the
+    /// tasks of the runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_job_that_steps_aside_gives_its_place_to_the_next() {
+        let lane = Arc::new(BlockingLane::new("test", 1));
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let waits = std::sync::Mutex::new(waits);
+        let first = {
+            let lane = lane.clone();
+            tokio::spawn(async move {
+                let wait = move || {
+                    step_aside(&mut || {
+                        let waits = waits.lock().map(|waits| waits.recv());
+                        assert!(waits.is_ok_and(|waited| waited.is_ok()));
+                    });
+                };
+                lane.run("waits", wait).await
+            })
+        };
+        // It does not wait for the first, and it leaves the lane free.
+        wait_for_count(&lane.active, 0).await;
+        for _ in 0..2 {
+            let ran = tokio::time::timeout(Duration::from_secs(5), lane.run("next", || ()));
+            assert!(ran.await.is_ok_and(|ran| ran.is_ok()));
+        }
+        let task = tokio::spawn(async move {
+            step_aside(&mut || go_on.send(()).unwrap_or_default());
+        });
+        assert!(task.await.is_ok());
+        assert!(first.await.is_ok_and(|ran| ran.is_ok()));
+        assert_eq!(lane.active.load(Ordering::SeqCst), 0);
+        assert_eq!(lane.semaphore.available_permits(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,7 +1,7 @@
 //! Checked multi-transaction reversal and inspectable, user-scoped history.
 use super::{
     Changes, TransactionUndo, UndoReadContext, contains_undoable_changes, dependencies, failure,
-    fresh_history, prepare_changes_with, validate_target,
+    fresh, fresh_history, prepare_changes_with, validate_target,
 };
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -253,12 +253,11 @@ pub fn undo_log_matching(
     mut matches: impl FnMut(&dyn HistoryReplayProvider, &TransactionHistory) -> Result<bool, String>,
 ) -> Result<UndoLogPage, CommandError> {
     ctx.undo_actor()?;
-    let registry = ctx.__server_ctx().registry.clone();
-    registry.coordinate_exclusive(|| {
-        ctx.__server_ctx()
-            .flush_history_writes()
-            .map_err(|e| failure(ctx, e))?;
-        let histories = candidates(ctx, limit, &mut matches)?;
+    fresh::settle(ctx)?;
+    let histories = crate::server::aside(|| candidates(ctx, limit, &mut matches))?;
+    // Somebody can have written since. An entry whose rows changed then differs
+    // from the rows as they are, and is shown as blocked.
+    ctx.__server_ctx().registry.coordinate_exclusive(|| {
         let next_before = (histories.len() == limit)
             .then(|| histories.last().map(|(id, _)| *id))
             .flatten();
@@ -295,17 +294,7 @@ pub fn undo_range_matching(
     mut matches: impl FnMut(&dyn HistoryReplayProvider, &TransactionHistory) -> Result<bool, String>,
 ) -> Result<UndoBatchResult, CommandError> {
     let user = ctx.user_id()?.clone();
-    let registry = ctx.__server_ctx().registry.clone();
-    registry.coordinate_exclusive(|| {
-        ctx.__server_ctx()
-            .flush_history_writes()
-            .map_err(|e| failure(ctx, e))?;
-        if registry.transactions.busy_user(&user, ctx.tx()) {
-            return Err(failure(
-                ctx,
-                "user still has active commands or pending saga work",
-            ));
-        }
+    let select = || {
         if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err(failure(
                 ctx,
@@ -324,6 +313,9 @@ pub fn undo_range_matching(
                 "Undo history changed. Refresh the log and select the range again.",
             ));
         }
+        Ok(histories)
+    };
+    let undo = |histories: Vec<(i64, TransactionHistory)>| {
         let mut overlay = Overlay::new();
         let mut counts = Vec::new();
         for (_, history) in &histories {
@@ -343,7 +335,7 @@ pub fn undo_range_matching(
             .ok_or_else(|| failure(ctx, "select at least one transaction"))?;
         let undo = ctx.clone().for_undo(primary.clone());
         // One group, as in `reverse`.
-        crate::server::MykoServerContext::persist_whole(
+        ctx.__server_ctx().persist_whole(
             (ctx.tx(), &user),
             || {
                 undo.emit_replace_any_batch(upserts, deletes)?;
@@ -364,5 +356,18 @@ pub fn undo_range_matching(
             |error| failure(ctx, error),
         )?;
         Ok(result)
+    };
+    fresh::stored(ctx, || {
+        fresh::act_on(
+            ctx.__server_ctx(),
+            || super::is_at_rest(ctx, &user),
+            || fresh::settle(ctx),
+            select,
+            |histories| fresh::Relies {
+                histories: histories.iter().map(|(_, history)| history).collect(),
+                latest_of: Some(user.clone()),
+            },
+            undo,
+        )
     })
 }

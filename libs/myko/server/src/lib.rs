@@ -388,6 +388,7 @@ impl MykoServerBuilder {
     /// Build the server.
     #[must_use]
     pub fn build(self) -> MykoServer {
+        myko::server::set_step_aside(blocking_work::step_aside);
         let bind_addr = self
             .bind_addr
             .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 5155)));

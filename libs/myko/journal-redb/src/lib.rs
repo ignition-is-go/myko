@@ -141,16 +141,21 @@ pub enum OpenError {
 
 /// A journal kept in one redb file or storage backend.
 #[derive(Debug)]
-pub struct RedbJournal {
+pub struct RedbJournal(Arc<Opened>);
+
+/// What a journal and its [`Journal::reader`]s share. The file is closed when
+/// the last of them is dropped.
+#[derive(Debug)]
+struct Opened {
     /// `None` only while the journal is dropped.
     db: Option<Database>,
-    /// The open lock file, held for the life of the journal. `None` for a
+    /// The open lock file, held for the life of the journal. Empty for a
     /// journal opened on a backend, which locks its own storage.
     #[allow(
         dead_code,
         reason = "held only so the lock lasts as long as the journal"
     )]
-    lock: Option<File>,
+    lock: OnceLock<File>,
     /// Why every later call refuses, once one does.
     broken: OnceLock<&'static str>,
 }
@@ -207,7 +212,7 @@ fn lock_path(path: &Path) -> Result<PathBuf, OpenError> {
     sibling(path, ".lock")
 }
 
-impl Drop for RedbJournal {
+impl Drop for Opened {
     /// redb commits what it freed when a database is closed, and panics when it
     /// meets a damaged page there. The caller's thread must outlive that. The
     /// next open names the damage.
@@ -274,14 +279,14 @@ impl RedbJournal {
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self, OpenError> {
         let path = path.as_ref();
         let lock = lock(&lock_path(path)?)?;
-        let mut journal = catch_unwind(AssertUnwindSafe(|| Self::open_locked(path, options)))
+        let journal = catch_unwind(AssertUnwindSafe(|| Self::open_locked(path, options)))
             .map_err(|panic| {
                 OpenError::Damaged(format!(
                     "redb panicked reading it: {}",
                     panic_text(panic.as_ref())
                 ))
             })??;
-        journal.lock = Some(lock);
+        journal.0.lock.get_or_init(|| lock);
         Ok(journal)
     }
 
@@ -410,16 +415,16 @@ impl RedbJournal {
         Ok(Some(journal))
     }
 
-    const fn new(db: Database) -> Self {
-        Self {
+    fn new(db: Database) -> Self {
+        Self(Arc::new(Opened {
             db: Some(db),
-            lock: None,
+            lock: OnceLock::new(),
             broken: OnceLock::new(),
-        }
+        }))
     }
 
     fn db(&self) -> Result<&Database, StorageError> {
-        self.db.as_ref().ok_or(StorageError::DatabaseClosed)
+        self.0.db.as_ref().ok_or(StorageError::DatabaseClosed)
     }
 
     /// Runs one journal call, unless an earlier one left the journal in doubt.
@@ -430,11 +435,11 @@ impl RedbJournal {
         &self,
         call: impl FnOnce() -> Result<T, JournalError>,
     ) -> Result<T, JournalError> {
-        if let Some(why) = self.broken.get() {
+        if let Some(why) = self.0.broken.get() {
             return Err(JournalError((*why).to_owned()));
         }
         catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
-            self.broken.get_or_init(|| PANICKED);
+            self.0.broken.get_or_init(|| PANICKED);
             Err(JournalError(format!(
                 "redb panicked reading the file, which is damaged: {}",
                 panic_text(panic.as_ref())
@@ -486,7 +491,7 @@ impl RedbJournal {
         self.guarded(|| {
             call().inspect_err(|_| {
                 if self.db().is_ok_and(|db| db.begin_write().is_err()) {
-                    self.broken.get_or_init(|| FAILED);
+                    self.0.broken.get_or_init(|| FAILED);
                 }
             })
         })
@@ -687,6 +692,11 @@ impl Journal for RedbJournal {
 
     fn commit_noted(&mut self, batch: Vec<Record>, notes: Vec<Note>) -> Result<(), JournalError> {
         self.writing(|| self.commit_unguarded(&batch, &notes))
+    }
+
+    /// redb serves reads from the commit before while one is on its way.
+    fn reader(&self) -> Option<Self> {
+        Some(Self(Arc::clone(&self.0)))
     }
 
     fn notes(&self) -> Result<Vec<Note>, JournalError> {

@@ -1,6 +1,7 @@
 //! Authenticated, conflict-checked append-only transaction reversal.
 use std::sync::Arc;
 mod dependencies;
+mod fresh;
 
 use crate::{
     command::{CommandContext, CommandError, CommandHandler},
@@ -88,16 +89,22 @@ impl CommandHandler for UndoTransaction {
         if ctx.tx().is_empty() || ctx.tx().contains('\0') {
             return Err(failure(&ctx, "undo transaction ID is invalid"));
         }
-        let registry = ctx.__server_ctx().registry.clone();
-        registry.coordinate_exclusive(|| {
-            ctx.__server_ctx()
-                .flush_history_writes()
-                .map_err(|error| failure(&ctx, error))?;
-            let provider = fresh_history(&ctx)?;
-            let history = provider
-                .user_transaction_history(&user, &self.transaction_id, &[])
-                .map_err(|error| failure(&ctx, error))?;
-            reverse(ctx, &user, history)
+        fresh::stored(&ctx, || {
+            fresh::act_on(
+                ctx.__server_ctx(),
+                || Ok(()),
+                || fresh::settle(&ctx),
+                || {
+                    fresh_history(&ctx)?
+                        .user_transaction_history(&user, &self.transaction_id, &[])
+                        .map_err(|error| failure(&ctx, error))
+                },
+                |history| fresh::Relies {
+                    histories: vec![history],
+                    latest_of: None,
+                },
+                |history| reverse(&ctx, &user, history),
+            )
         })
     }
 }
@@ -110,8 +117,10 @@ impl CommandHandler for UndoLastTransaction {
 
 /// Reverse the caller's latest transaction selected by a trusted domain policy.
 ///
-/// The policy runs under the same local authority lock as conflict validation
-/// and inverse writes. A matching conflict is returned, never skipped.
+/// The policy reads the history while others write, so it can run again for the
+/// same transaction, when somebody changed what the undo rests on. Conflict
+/// validation and inverse writes run under the local authority lock. A matching
+/// conflict is returned, never skipped.
 /// # Errors
 /// Returns authentication, history, policy or reversal errors without forcing conflicts.
 pub fn undo_latest_matching(
@@ -125,18 +134,8 @@ pub fn undo_latest_matching(
     if ctx.tx().is_empty() || ctx.tx().contains('\0') {
         return Err(failure(&ctx, "undo transaction ID is invalid"));
     }
-    let registry = ctx.__server_ctx().registry.clone();
-    registry.coordinate_exclusive(|| {
-        ctx.__server_ctx()
-            .flush_history_writes()
-            .map_err(|error| failure(&ctx, error))?;
+    let latest = || {
         let provider = fresh_history(&ctx)?;
-        if registry.transactions.busy_user(&user, ctx.tx()) {
-            return Err(failure(
-                &ctx,
-                "user still has active commands or pending saga work",
-            ));
-        }
         let mut before = None;
         loop {
             let page = provider
@@ -160,11 +159,40 @@ pub fn undo_latest_matching(
                 if contains_undoable_changes(&history)
                     && matches(provider.as_ref(), &history).map_err(|error| failure(&ctx, error))?
                 {
-                    return reverse(ctx, &user, history).map(Some);
+                    return Ok(Some(history));
                 }
             }
         }
+    };
+    fresh::stored(&ctx, || {
+        fresh::act_on(
+            ctx.__server_ctx(),
+            || is_at_rest(&ctx, &user),
+            || fresh::settle(&ctx),
+            latest,
+            |found| fresh::Relies {
+                histories: found.iter().collect(),
+                latest_of: Some(user.clone()),
+            },
+            |found| {
+                found
+                    .map(|history| reverse(&ctx, &user, history))
+                    .transpose()
+            },
+        )
     })
+}
+
+/// Refuses while `user` has work under way that would be their latest.
+fn is_at_rest(ctx: &CommandContext, user: &crate::identity::UserId) -> Result<(), CommandError> {
+    let transactions = &ctx.__server_ctx().registry.transactions;
+    if transactions.busy_user(user, ctx.tx()) {
+        return Err(failure(
+            ctx,
+            "user still has active commands or pending saga work",
+        ));
+    }
+    Ok(())
 }
 
 fn fresh_history(
@@ -188,13 +216,13 @@ fn fresh_history(
 }
 
 fn reverse(
-    ctx: CommandContext,
+    ctx: &CommandContext,
     user: &crate::identity::UserId,
     history: TransactionHistory,
 ) -> Result<UndoTransactionResult, CommandError> {
-    validate_target(&ctx, user, &history)?;
-    let (mut upserts, deletes) = prepare_changes(&ctx, &history)?;
-    dependencies::validate(&ctx, &upserts, &deletes)?;
+    validate_target(ctx, user, &history)?;
+    let (mut upserts, deletes) = prepare_changes(ctx, &history)?;
+    dependencies::validate(ctx, &upserts, &deletes)?;
     crate::server::ProposedState {
         server: Some(ctx.__server_ctx().as_ref()),
         request: Some(ctx.req.clone()),
@@ -204,7 +232,7 @@ fn reverse(
         deletes: &deletes,
     }
     .validate(true)
-    .map_err(|error| failure(&ctx, error))?;
+    .map_err(|error| failure(ctx, error))?;
     let count = upserts.len().saturating_add(deletes.len());
     let target = history.transaction_id;
     let result = UndoTransactionResult {
@@ -221,18 +249,18 @@ fn reverse(
     };
     ctx.__server_ctx()
         .require_undo_backend(TransactionUndo::ENTITY_NAME_STATIC)
-        .map_err(|error| failure(&ctx, error))?;
+        .map_err(|error| failure(ctx, error))?;
     upserts.push(Arc::new(receipt));
     if ctx.user_id()? != user {
         return Err(failure(
-            &ctx,
+            ctx,
             "authenticated user changed while planning undo",
         ));
     }
-    let undo = ctx.for_undo(target);
+    let undo = ctx.clone().for_undo(target);
     // The reversal, its receipt and its end are stored as one, so a crash
     // cannot leave a part that nobody could undo or finish.
-    crate::server::MykoServerContext::persist_whole(
+    ctx.__server_ctx().persist_whole(
         (undo.tx(), user),
         || undo.emit_replace_any_batch(upserts, deletes),
         |error| failure(&undo, error),

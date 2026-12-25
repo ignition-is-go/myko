@@ -4166,23 +4166,35 @@ impl MykoServerContext {
         })
     }
 
-    pub(crate) fn flush_history_writes(&self) -> Result<(), String> {
-        self.persisters.flush_all()
+    /// Waits until the history has every write made before this. The caller
+    /// holds no lock, see [`Persister::settle`](super::Persister::settle).
+    pub(crate) fn settle_history(&self) -> Result<(), String> {
+        super::aside(|| self.persisters.settle_all())
     }
 
-    /// Runs `emit`, and stores everything it writes on this thread as one
-    /// group, on the disk before this returns. The group is all of the
-    /// transaction `tx` of `user`, and says that it is at its end.
+    /// Waits for the stores that keep a history and that no answer waits for.
+    pub(crate) fn flush_what_no_answer_waits_for(&self) -> Result<(), String> {
+        super::aside(|| self.persisters.flush_what_no_answer_waits_for())
+    }
+
+    /// Runs `emit`, and hands everything it writes on this thread to its
+    /// store as one group. The group is all of the transaction `tx` of `user`,
+    /// and says that it is at its end. The answer to the operation that this
+    /// runs in waits until it is on the disk.
     ///
     /// Each backend that can stores its group in one step, so a crash leaves
     /// all of it or none. When `emit` fails, what it wrote until then is in
     /// memory, so it is stored all the same, and the transaction is not at its
     /// end.
     pub(crate) fn persist_whole<T, E>(
+        &self,
         (tx, user): (&str, &crate::identity::UserId),
         emit: impl FnOnce() -> Result<T, E>,
         failed: impl Fn(String) -> E,
     ) -> Result<T, E> {
+        // Others see each row as soon as it is made, and an answer of theirs
+        // that rests on it must not come before the group is handed over.
+        self.persisters.announce_whole();
         let group = Group::begin();
         let emitted = emit();
         let mut backends: Vec<(Arc<dyn crate::server::Persister>, Vec<_>)> = Vec::new();

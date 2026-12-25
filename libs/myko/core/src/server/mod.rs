@@ -55,9 +55,12 @@ pub use pending_writes::PendingWrites;
 pub mod persister;
 mod provenance;
 pub use provenance::{EventRecord, OperationProvenance};
+mod aside;
 mod protocol;
 mod relationship_manager;
 pub mod report_cache_stats;
+pub(crate) use aside::aside;
+pub use aside::{StepAside, set_step_aside};
 mod stored_answer;
 pub use stored_answer::{
     NotStored, Operation, OperationId, StoresOperations, Unstored, WhenStored,
