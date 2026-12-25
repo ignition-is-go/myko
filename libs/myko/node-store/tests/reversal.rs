@@ -139,7 +139,8 @@ impl Mesh {
         };
         let identity = Identity::first(Keypair::from_seed(&[200; 32]));
         let build = Build::opaque().reading(PACKAGE, 1);
-        let node = Node::open(identity, MemoryJournal::new(), build, env).unwrap();
+        let mut node = Node::open(identity, MemoryJournal::new(), build, env).unwrap();
+        node.want(self.root, [Part::All]).unwrap();
         self.nodes.push(node);
         self.clocks.push(clock);
         self.share();

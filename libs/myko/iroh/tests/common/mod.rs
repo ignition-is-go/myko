@@ -94,16 +94,28 @@ pub async fn endpoint(number: u8, port: u16) -> Outcome<Endpoint> {
 }
 
 /// An endpoint on this machine that talks to no relay and no lookup.
+/// With a port of its own it waits until the endpoint that had it before is
+/// gone. The system frees a port a moment after that one is closed.
 pub async fn endpoint_of(key: SecretKey, port: u16) -> Outcome<Endpoint> {
-    Ok(Endpoint::builder(presets::Minimal)
-        .secret_key(key)
-        .transport_config(Options::default().transport().build())
-        .relay_mode(RelayMode::Disabled)
-        .portmapper_config(PortmapperConfig::Disabled)
-        .clear_ip_transports()
-        .bind_addr(format!("127.0.0.1:{port}"))?
-        .bind()
-        .await?)
+    let since = std::time::Instant::now();
+    loop {
+        let bound = Endpoint::builder(presets::Minimal)
+            .secret_key(key.clone())
+            .transport_config(Options::default().transport().build())
+            .relay_mode(RelayMode::Disabled)
+            .portmapper_config(PortmapperConfig::Disabled)
+            .clear_ip_transports()
+            .bind_addr(format!("127.0.0.1:{port}"))?
+            .bind()
+            .await;
+        match bound {
+            Ok(endpoint) => return Ok(endpoint),
+            Err(_) if port != 0 && since.elapsed() < Duration::from_secs(5) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 pub struct Station {
