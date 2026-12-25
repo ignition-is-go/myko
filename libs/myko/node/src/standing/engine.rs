@@ -29,16 +29,16 @@ use std::{
 };
 
 use myko_entry::{
-    Access, ActsBy, CONTROL, ChainHead, ChainId, Change, Content, Decision, Digest, EntryId,
+    Access, CONTROL, ChainHead, ChainId, Change, Content, Decision, Digest, EntryId,
     FoundPrincipal, Grant, Holder, NodeId, PrincipalId, PublicKey, RecordId, RecordVersion,
     Removed, Right, Root, Sequence, Session, SignsInFor, Statement, Subject, TypeName, WallTime,
 };
 use myko_journal::Shelf;
 
 use super::{
-    Admission, Awaiting, Body, Cut, Dating, Judged, Kept, Lapse, Owner, Reads, Rests, Standing,
-    Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner, rests_on,
-    session, speaks_for, uncut, under, unlinked, voting_keys,
+    Admission, Awaiting, Body, Cut, Dating, Judged, Kept, Lapse, Named, Owner, Reads, Rests,
+    Standing, Verdict, View, admit, answer, is_judged, judge, judge_force, link, obstacle, owner,
+    rests_on, session, speaks_for, uncut, under, unlinked, voting_keys,
 };
 use crate::verdict::{ChainStop, Fork, StoppedBy};
 
@@ -137,8 +137,8 @@ struct Facts {
     /// than every earlier one: the number of the receipt, and the head. Both
     /// numbers rise along the list.
     words: BTreeMap<(ChainId, ChainId), Vec<(Sequence, ChainHead)>>,
-    /// The receipts in a signer's chain that name a removal.
-    namings: BTreeMap<(ChainId, EntryId), BTreeSet<EntryId>>,
+    /// The receipts in a signer's chain that name a removal or an end.
+    namings: BTreeMap<(ChainId, Named), BTreeSet<EntryId>>,
     /// The entries under a root that are removals, or that are for all this
     /// node can tell, whether or not anything links or permits them.
     doubtful: BTreeMap<Root, BTreeSet<EntryId>>,
@@ -151,11 +151,11 @@ struct Facts {
     /// The principals under each root whose statements permitted changes rest
     /// on.
     speakers: BTreeMap<Root, BTreeSet<PrincipalId>>,
-    /// The sessions that changes under each root are made in, each by one of
-    /// its statements. A change that waits for a voter to accept its proof
-    /// counts too, since a receipt covers it.
+    /// The sessions that changes under each root are made in, or transactions
+    /// finished, each by one of its statements. A change that waits for a voter
+    /// to accept its proof counts too, since a receipt covers it.
     used: BTreeMap<Root, BTreeMap<Terms, EntryId>>,
-    /// The keys that signed those changes.
+    /// The keys that signed those entries.
     session_signers: BTreeSet<PublicKey>,
     /// The entries that carry each decided version of each strict record,
     /// the lowest number first.
@@ -259,20 +259,14 @@ impl Facts {
         }
     }
 
-    /// Notes the session that a change under a root is made in.
+    /// Notes the session that an entry under a root is signed in.
     fn note_session(&mut self, id: &EntryId) {
-        let Some((root, session)) = self.kept.get(id).and_then(|kept| match &kept.body {
-            Body::Read(Content::Change(change)) => match &change.by {
-                ActsBy::Session { session, .. } => Some((kept.root, *session)),
-                _ => None,
-            },
-            _ => None,
-        }) else {
+        let signed = self.kept.get(id);
+        let signed = signed.and_then(|kept| Some((kept.key, kept.root, *kept.session()?)));
+        let Some((key, root, session)) = signed else {
             return;
         };
-        if let Some(kept) = self.kept.get(id) {
-            self.session_signers.insert(kept.key);
-        }
+        self.session_signers.insert(key);
         if let Some(terms) = self.terms.get(&session) {
             let used = self.used.entry(root).or_default();
             used.entry(*terms).or_insert(session);
@@ -431,12 +425,13 @@ impl Facts {
                         .or_default()
                         .insert((head.number, id));
                 }
-                let (heads, removals) = (receipt.heads().to_vec(), receipt.removals().to_vec());
+                let heads = receipt.heads().to_vec();
+                let named: Vec<Named> = Named::all_in(receipt).collect();
                 for head in heads {
                     self.say(chain, number, head);
                 }
-                for removal in removals {
-                    self.namings.entry((chain, removal)).or_default().insert(id);
+                for named in named {
+                    self.namings.entry((chain, named)).or_default().insert(id);
                 }
             }
             Content::Statement(statement) => {
@@ -701,8 +696,8 @@ impl View for Facts {
         Self::listed(self.session_keys.get(&(*owner, *person)))
     }
 
-    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId> {
-        Self::listed(self.namings.get(&(*signer, *removal)))
+    fn namings(&self, signer: &ChainId, named: &Named) -> Vec<EntryId> {
+        Self::listed(self.namings.get(&(*signer, *named)))
     }
 
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
@@ -756,7 +751,7 @@ impl View for Facts {
 struct Dependents {
     /// The changes that name a statement.
     users: BTreeMap<EntryId, BTreeSet<EntryId>>,
-    /// The changes made in a session, by the session and by its key.
+    /// What was signed in a session, by the session and by its key.
     in_session: BTreeMap<Terms, BTreeSet<EntryId>>,
     by_session_key: BTreeMap<PublicKey, BTreeSet<EntryId>>,
     /// The receipts and removals that name an entry as a head.
@@ -765,9 +760,9 @@ struct Dependents {
     dated: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
     /// Those of them that one more receipt can change.
     undecided: BTreeMap<ChainId, BTreeSet<(Sequence, EntryId)>>,
-    /// The entries whose judgment asked whether a signer knew of a removal,
-    /// by the signer's chain and the removal, with the number it asked up to.
-    knew: BTreeMap<(ChainId, EntryId), BTreeSet<(Sequence, EntryId)>>,
+    /// The entries whose judgment asked whether a signer named something, by
+    /// the signer's chain and what it was, with the number it asked up to.
+    knew: BTreeMap<(ChainId, Named), BTreeSet<(Sequence, EntryId)>>,
     /// The entries whose judgment read the clock, by the moment at which
     /// their answer can change.
     wakes: BTreeMap<u64, BTreeSet<EntryId>>,
@@ -1106,9 +1101,6 @@ impl Engine {
     /// remove it, or the owner in person, and the receipt covers no change
     /// whose statement this node lacks ([`Self::head_to_name`]). So whoever may
     /// withdraw what it covers is known here.
-    ///
-    /// The end of a session lies under its owner's own root, wherever its key
-    /// wrote. So a receipt names an entry of another root there.
     pub(crate) fn removals_to_name(&self, root: &Root, own: &ChainId) -> Vec<EntryId> {
         let Ok(owner) = self.owner(root) else {
             return Vec::new();
@@ -1119,11 +1111,6 @@ impl Engine {
             .flat_map(|founding| voting_keys(&founding.nodes))
             .chain(self.facts.session_keys(&owner.id, &owner.id))
             .collect();
-        let used = self.facts.used.get(root);
-        let ends = used
-            .into_iter()
-            .flat_map(BTreeMap::values)
-            .flat_map(|id| session::known_ends(&self.facts, id, owner));
         // NOTE(ts): a node whose own chain forked signs nothing more in it, so
         // what one of its receipts names, every later one follows.
         let doubtful = self.facts.doubtful.get(root).into_iter().flatten();
@@ -1131,11 +1118,27 @@ impl Engine {
             .filter_map(|id| self.facts.kept.get(id))
             .filter(|kept| removers.contains(&kept.key))
             .map(|kept| kept.id)
-            .chain(ends)
-            .filter(|id| !self.facts.namings.contains_key(&(*own, *id)))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+            .filter(|id| !self.is_named_by(own, Named::Removal(*id)))
             .collect()
+    }
+
+    /// What the next receipt in the chain `own` under `root` names as the ends
+    /// of sessions: those of each session that signed something here, but for
+    /// what the chain has named before.
+    ///
+    /// The end of a session lies under its owner's own root, wherever its key
+    /// wrote. So a receipt names an entry of another root there.
+    pub(crate) fn ends_to_name(&self, root: &Root, own: &ChainId) -> Vec<EntryId> {
+        let used = self.facts.used.get(root);
+        used.into_iter()
+            .flat_map(BTreeMap::values)
+            .flat_map(|id| session::known_ends(&self.facts, id))
+            .filter(|id| !self.is_named_by(own, Named::End(*id)))
+            .collect()
+    }
+
+    fn is_named_by(&self, own: &ChainId, named: Named) -> bool {
+        self.facts.namings.contains_key(&(*own, named))
     }
 
     /// The grant that `key` names when it writes one more change of `ty` and
@@ -1511,23 +1514,18 @@ impl Engine {
         let Some(kept) = self.facts.kept.get(id) else {
             return;
         };
+        if let Some(session) = kept.session() {
+            if let Some(terms) = self.facts.terms.get(session) {
+                let written = &mut self.dependents.in_session;
+                written.entry(*terms).or_default().insert(*id);
+            }
+            let signed = &mut self.dependents.by_session_key;
+            signed.entry(kept.key).or_default().insert(*id);
+        }
         let heads = match (&kept.body, kept.statement()) {
             (Body::Read(Content::Change(change)), _) => {
-                let named = match &change.by {
-                    ActsBy::Designation(_) => None,
-                    ActsBy::Statement(named) | ActsBy::Grant { grant: named, .. } => Some(*named),
-                    ActsBy::Session { session, grant, .. } => {
-                        if let Some(terms) = self.facts.terms.get(session) {
-                            let written = &mut self.dependents.in_session;
-                            written.entry(*terms).or_default().insert(*id);
-                        }
-                        let signed = &mut self.dependents.by_session_key;
-                        signed.entry(kept.key).or_default().insert(*id);
-                        *grant
-                    }
-                };
-                if let Some(named) = named {
-                    self.dependents.users.entry(named).or_default().insert(*id);
+                if let Some(named) = rests_on(change) {
+                    self.dependents.users.entry(*named).or_default().insert(*id);
                 }
                 return;
             }
@@ -1633,9 +1631,9 @@ impl Engine {
             .kept
             .get(id)
             .map(|kept| (kept.chain, kept.number));
-        for removal in receipt.removals() {
+        for named in Named::all_in(receipt) {
             if let Some((signer, number)) = signed
-                && let Some(asked) = self.dependents.knew.get(&(signer, *removal))
+                && let Some(asked) = self.dependents.knew.get(&(signer, named))
             {
                 dirty.extend(
                     asked
@@ -1679,10 +1677,10 @@ impl Engine {
                 continue;
             };
             untouched.insert(resting);
-            for (signer, removal, number) in &reads.knew {
+            for (signer, named, number) in &reads.knew {
                 self.dependents
                     .knew
-                    .entry((*signer, *removal))
+                    .entry((*signer, *named))
                     .or_default()
                     .insert((*number, resting));
             }
@@ -1706,13 +1704,10 @@ impl Engine {
         };
         // The removal ends the session of a change, or withdraws the one
         // statement that it names besides.
-        let session = match &kept.body {
-            Body::Read(Content::Change(change)) => match &change.by {
-                ActsBy::Session { session, .. } => session::ends_by(&self.facts, session, removing),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
+        let session = kept.session();
+        let session = session.map_or_else(Vec::new, |session| {
+            session::ends_by(&self.facts, session, removing)
+        });
         let cuts = if session.is_empty() {
             vec![Cut::of(removing)?]
         } else {
@@ -1882,10 +1877,10 @@ impl Engine {
                 .or_default()
                 .insert(place);
         }
-        for (signer, removal, number) in &judged.reads.knew {
+        for (signer, named, number) in &judged.reads.knew {
             self.dependents
                 .knew
-                .entry((*signer, *removal))
+                .entry((*signer, *named))
                 .or_default()
                 .insert((*number, id));
         }

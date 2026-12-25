@@ -479,7 +479,9 @@ impl History {
         id: &str,
     ) -> Result<Option<String>, String> {
         self.checked(|| {
-            let last = self.view_of_own_chain()?.newest(ty, id, u64::MAX)?;
+            let last = self
+                .view_of_own_chain()?
+                .newest(&stored(ty), id, u64::MAX)?;
             Ok(last.map(|place| place.user))
         })
     }
@@ -575,6 +577,14 @@ impl Reading<'_> {
         }
     }
 
+    /// Each entry of `whose`, with the type's name and the id of its row.
+    fn parts(&self, whose: Whose<'_>) -> Result<Vec<(u64, String, String)>, String> {
+        let parts = self.view.parts(whose)?.into_iter();
+        parts
+            .map(|(number, ty, id)| Ok((number, here(&ty)?.to_owned(), id)))
+            .collect()
+    }
+
     /// `value` of `field` as `to` has it, from the major it was written at.
     fn value(&self, from: u32, to: &TypeName, field: &str, value: &[u8]) -> Result<Value, String> {
         let bytes = if from == to.major {
@@ -603,7 +613,10 @@ impl Reading<'_> {
         until: u64,
     ) -> Result<Option<Map<String, Value>>, String> {
         let mut row = Map::new();
-        match self.view.source(&ty.package, &ty.name, id, until)? {
+        match self
+            .view
+            .source(&index::type_key(&ty.package, &ty.name), id, until)?
+        {
             Source::Fields(fields) => {
                 for (field, number) in fields {
                     let value = self.field_in(ty, &field, number)?;
@@ -675,6 +688,7 @@ impl Reading<'_> {
     ) -> Result<Event, String> {
         let change = self.change(number)?;
         if change.ty.name != ty.name
+            || change.ty.package != ty.package
             || !matches!(&change.subject, Subject::Entity(held) if **held == *id)
         {
             return Err(index::fault(format!("entry {number} is not of {ty} {id}")));
@@ -747,10 +761,10 @@ impl Reading<'_> {
         self.view.open(user, before, |first, transaction| {
             let whose = Whose { transaction, user };
             for (_, ty, _) in self.view.parts(whose)? {
-                let package = item_origin(&ty).map(|origin| origin.package);
-                let reads = package.is_some_and(|package| {
-                    unread.get(package).is_none_or(|before| first > *before)
-                });
+                let reads = here(&ty).is_ok()
+                    && unread
+                        .get(index::of_type_key(&ty).0)
+                        .is_none_or(|before| first > *before);
                 if !reads {
                     return Ok(true);
                 }
@@ -762,6 +776,25 @@ impl Reading<'_> {
     /// Forgets the entries read so far, so a long read holds few of them.
     fn forget(&mut self) {
         self.changes.clear();
+    }
+}
+
+/// The name in the tables of the type that this build calls `name`. A name it
+/// does not define has no rows.
+fn stored(name: &str) -> String {
+    index::type_key(item_origin(name).map_or("", |origin| origin.package), name)
+}
+
+/// The type's name, when the rows under `key` are of the type that this build
+/// calls so.
+fn here(key: &str) -> Result<&str, String> {
+    let (package, name) = index::of_type_key(key);
+    if item_origin(name).is_some_and(|origin| origin.package == package) {
+        Ok(name)
+    } else {
+        Err(format!(
+            "this build does not define the type {name} of {package}"
+        ))
     }
 }
 

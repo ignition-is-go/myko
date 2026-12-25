@@ -24,6 +24,8 @@ pub enum State {
     /// These parts are here as headers alone.
     Lacks(BTreeSet<EntryId>),
     Undone,
+    /// Voters decided it, or it is of a control type.
+    Fixed,
 }
 
 /// A transaction of a person: its session and its id.
@@ -35,7 +37,9 @@ struct Made {
     person: PrincipalId,
     session: EntryId,
     transaction: Option<String>,
-    row: (String, Subject),
+    /// Voters decided it, or it is of a control type.
+    is_fixed: bool,
+    row: (String, String, Subject),
     undoes: Vec<EntryId>,
 }
 
@@ -106,7 +110,11 @@ impl PlainUndo {
 
     fn undoes<'a>(&'a self, undo: &'a Made) -> impl Iterator<Item = &'a Made> {
         self.made.iter().filter(|made| {
-            undo.undoes.contains(&made.id) && made.person == undo.person && made.row == undo.row
+            undo.undoes.contains(&made.id)
+                && !undo.is_fixed
+                && !made.is_fixed
+                && made.person == undo.person
+                && made.row == undo.row
         })
     }
 
@@ -126,6 +134,9 @@ impl PlainUndo {
     }
 
     fn state(&self, name: &Name, parts: &[&Made]) -> State {
+        if parts.iter().any(|part| part.is_fixed) {
+            return State::Fixed;
+        }
         let said: Vec<&Said> = self
             .said
             .iter()
@@ -193,13 +204,21 @@ impl PlainUndo {
     }
 }
 
+/// The subject with the ends of an edge at no major.
+fn any_major(subject: &Subject) -> Subject {
+    let mut subject = subject.clone();
+    if let Subject::Edge { from, to } = &mut subject {
+        from.ty.major = 0;
+        to.ty.major = 0;
+    }
+    subject
+}
+
 fn made(id: EntryId, number: u64, change: &Change) -> Option<Made> {
     let ActsBy::Session { session, .. } = change.by else {
         return None;
     };
-    if &*change.ty.package == CONTROL || change.authority.decision().is_some() {
-        return None;
-    }
+    let is_fixed = &*change.ty.package == CONTROL || change.authority.decision().is_some();
     let undoes = change
         .origin
         .as_ref()
@@ -213,8 +232,14 @@ fn made(id: EntryId, number: u64, change: &Change) -> Option<Made> {
         transaction: change
             .origin
             .as_ref()
-            .map(|origin| origin.transaction.to_string()),
-        row: (change.ty.name.to_string(), change.subject.clone()),
+            .map(|origin| origin.transaction.to_string())
+            .filter(|name| !is_fixed && EntryId::parse(name).is_err()),
+        is_fixed,
+        row: (
+            change.ty.package.to_string(),
+            change.ty.name.to_string(),
+            any_major(&change.subject),
+        ),
         undoes: match undoes {
             Some(Undoes::Entries(entries)) => entries,
             _ => Vec::new(),

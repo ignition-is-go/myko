@@ -480,9 +480,11 @@ fn ends_among<'a, V: View>(
             rests_on(same, session).map(|on| (on, since.filter(|_| on == session.keys)))
         })
         .flat_map(|(on, since)| {
-            removals(&on)
-                .into_iter()
-                .map(move |cut| Cut { since, ..cut })
+            removals(&on).into_iter().map(move |cut| Cut {
+                since,
+                is_end: true,
+                ..cut
+            })
         })
         .collect()
 }
@@ -527,72 +529,21 @@ fn enders<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Enders {
     }
 }
 
-/// Every entry this node holds that ends the session `id`, or that may do so
-/// for all it can tell. A receipt that covers what was written in the session
-/// names these, so that everybody can read what its signer knew.
+/// What a receipt that covers something signed in the session `id` names as
+/// its ends: every entry that makes one, so that everybody can read what its
+/// signer knew.
 ///
-/// A removal that waits for the entry before it, for what it removes, or for a
-/// voter to accept its proof is among them. So is a header that a key which
-/// may end the session signed. A name binds nobody: one that never ends the
-/// session says nothing.
-///
-/// NOTE(ts): of a removal that waits, nobody can always tell whether its signer
-/// may end the session, since the founding or the session that says so can be
-/// what it waits for. So a stranger can have an entry named here, once in the
-/// chain of each signer that keeps it.
-///
-/// It names what no voter accepted too. A voter may accept it later, and the
-/// receipt then says that its signer had heard of it.
-pub fn known_ends<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Vec<EntryId> {
-    let root = Root::Principal(owner.id);
-    let same: Vec<(EntryId, &Session)> = view
-        .same_session(id)
-        .into_iter()
-        .filter_map(|same| Some((same, stated(view, &same)?)))
-        .collect();
-    let on: BTreeSet<EntryId> = same
+/// An end is known once it counts. This node then holds it whole, with all
+/// that it needs, and whoever may end the session signed it. A header, and an
+/// end that waits for another entry or for the word of a voter, is no end yet.
+/// If a receipt named those, a server could show the header of an end early,
+/// and take away with its content, at a time of its own choice, all that the
+/// voters confirmed between.
+pub fn known_ends<V: View>(view: &V, id: &EntryId) -> Vec<EntryId> {
+    view.same_session(id)
         .iter()
-        .flat_map(|(same, session)| rests_on(*same, session))
-        .collect();
-    let refused = |removal: &Kept| {
-        obstacle(view, removal).is_none()
-            && !matches!(
-                permit(view, removal),
-                Ok(()) | Err(Verdict::Pending(Awaiting::ProofAcceptance(_)))
-            )
-    };
-    let said = |on: &EntryId| {
-        view.removals_said(on)
-            .into_iter()
-            .filter(|removal| view.kept(removal).is_some_and(|removal| !refused(removal)))
-            .collect::<Vec<_>>()
-    };
-    // A statement of the same terms under other keys makes an end of what
-    // withdrew those keys, so whoever knows of one says that too.
-    let keys: BTreeSet<EntryId> = same.iter().map(|(_, session)| session.keys).collect();
-    let restated = same
-        .iter()
-        .filter(|(_, session)| keys.len() > 1 && !said(&session.keys).is_empty())
-        .map(|(same, _)| *same);
-    let enders = enders(view, id, owner);
-    let keys = enders.alone.into_iter().chain(enders.with_a_voter);
-    let waits = keys.flat_map(|key| {
-        let hidden = view.all_hidden_in(&root, &key);
-        waiting(view, &root, std::iter::once(key))
-            .filter(|removal| {
-                removal.is_hidden()
-                    || removal
-                        .removes()
-                        .is_some_and(|removed| may_state(view, &removed, id))
-            })
-            .map(|removal| removal.id)
-            .chain(hidden)
-            .collect::<Vec<_>>()
-    });
-    on.iter()
-        .flat_map(said)
-        .chain(restated)
-        .chain(waits)
+        .flat_map(|same| ends(view, same))
+        .flat_map(|cut| std::iter::once(cut.removing.id).chain(cut.since.map(|since| since.id)))
         .collect()
 }
 

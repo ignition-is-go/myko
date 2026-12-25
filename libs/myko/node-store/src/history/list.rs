@@ -296,7 +296,7 @@ fn hydrate(history: &History, user: &str) -> Result<(u64, Vec<UndoListSeed>, boo
     let mut reading = history.read()?;
     let mut found = Vec::new();
     reading.open(user, u64::MAX, |first, whose| {
-        let parts = reading.view.parts(whose)?;
+        let parts = reading.parts(whose)?;
         if parts.iter().any(|(_, ty, _)| is_undoable_entity(ty)) {
             found.push((first, whose.transaction.to_owned(), parts));
         }
@@ -428,7 +428,8 @@ fn block(
         if !seed.keys.contains_key(&key(row.0, row.1)) {
             continue;
         }
-        reading.view.in_the_way(whose, row, *bounds, |place| {
+        let stored = (&*super::stored(row.0), row.1);
+        reading.view.in_the_way(whose, stored, *bounds, |place| {
             let held = found
                 .entry((place.transaction, place.user, place.again))
                 .or_default();

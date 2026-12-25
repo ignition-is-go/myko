@@ -61,7 +61,7 @@ impl Reading<'_> {
         };
         let mut records = Vec::new();
         let mut rows: BTreeMap<HistoryEntityKey, (u64, u64)> = BTreeMap::new();
-        for (number, ty, id) in self.view.parts(whose)? {
+        for (number, ty, id) in self.parts(whose)? {
             let named = self.ty(&ty)?;
             let record = self.event(&named, &id, number)?.record;
             if *record.event.tx != *whose.transaction {
@@ -123,12 +123,13 @@ impl Reading<'_> {
     ) -> Result<TransactionChange, String> {
         let ty = self.ty(&key.item_type)?;
         let (name, id) = (&*key.item_type, &*key.item_id);
+        let stored = super::stored(name);
         let ended = self.event(&ty, id, last)?;
         // The row as it was when the transaction began, not as its last change
         // left it. A rewrite to a new major can lie between the two, and then
         // only the later one is there to read.
         let until = first.saturating_sub(1);
-        let before = match self.view.newest(name, id, until)? {
+        let before = match self.view.newest(&stored, id, until)? {
             None => None,
             // No undo reads the row that a removal took away. It is there for
             // a reader, when this build can still read it.
@@ -141,11 +142,11 @@ impl Reading<'_> {
         .map(|event| event.record.event);
         let latest = self
             .view
-            .newest(name, id, u64::MAX)?
+            .newest(&stored, id, u64::MAX)?
             .map_or(last, |place| place.number);
         let mut blocking = None;
         self.view
-            .in_the_way(whose, (name, id), (first, last), |place| {
+            .in_the_way(whose, (&stored, id), (first, last), |place| {
                 let passed = place.user == whose.user
                     && !place.again
                     && ignored.iter().any(|tx| **tx == *place.transaction);
@@ -179,14 +180,16 @@ impl Reading<'_> {
         let mut found = Vec::new();
         let mut total = 0_u64;
         for ty in history_storage_types(&key.item_type) {
-            total = total.saturating_add(self.view.count(&ty, &key.item_id)?);
+            let stored = super::stored(&ty);
+            total = total.saturating_add(self.view.count(&stored, &key.item_id)?);
             let mut taken = 0_usize;
             if wanted > 0 {
-                self.view.changes(&ty, &key.item_id, 0, u64::MAX, |place| {
-                    found.push((place.number, ty.clone()));
-                    taken = taken.saturating_add(1);
-                    Ok(taken < wanted)
-                })?;
+                self.view
+                    .changes(&stored, &key.item_id, 0, u64::MAX, |place| {
+                        found.push((place.number, ty.clone()));
+                        taken = taken.saturating_add(1);
+                        Ok(taken < wanted)
+                    })?;
             }
         }
         found.sort_unstable_by(|left, right| right.cmp(left));
@@ -214,6 +217,9 @@ impl Reading<'_> {
     ) -> Result<Arc<StoreRegistry>, String> {
         let mut rows: HashMap<String, Vec<String>> = HashMap::new();
         self.view.rows(|ty, id| {
+            let Ok(ty) = super::here(ty) else {
+                return Ok(());
+            };
             if handler_registry.item_parser(ty).is_some() {
                 rows.entry(ty.to_owned()).or_default().push(id.to_owned());
             }
@@ -225,9 +231,10 @@ impl Reading<'_> {
                 continue;
             };
             let ty = self.ty(&name)?;
+            let stored = super::stored(&name);
             for id in ids {
                 let mut newest = None;
-                self.view.changes(&name, &id, 0, u64::MAX, |place| {
+                self.view.changes(&stored, &id, 0, u64::MAX, |place| {
                     let then = place.time <= until;
                     newest = then.then_some(place);
                     Ok(!then)
@@ -344,7 +351,11 @@ impl HistoryReplayProvider for Provider {
         let until = u64::try_from(row_id).unwrap_or(0);
         self.history.checked(|| {
             let mut reading = self.history.read()?;
-            let Some(place) = reading.view.newest(&key.item_type, &key.item_id, until)? else {
+            let Some(place) =
+                reading
+                    .view
+                    .newest(&super::stored(&key.item_type), &key.item_id, until)?
+            else {
                 return Ok(None);
             };
             let ty = reading.ty(&key.item_type)?;

@@ -22,6 +22,7 @@ use std::{
     rc::Rc,
 };
 
+use myko::item::item_origin;
 use myko_entry::{
     ActsFor, Authority, Change, Content, Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finish,
     FoundPrincipal, Keypair, Member, Millis, Motion, NodeList, Opened, Operation, Origin, Payload,
@@ -34,6 +35,11 @@ use myko_node_store::reversal::{Histories, Refusal, RowPlan, Whose};
 
 const RECEIPT: &str = "TransactionUndo";
 const PACKAGE: &str = "reversal-test";
+
+/// The package of the rows that the framework keeps for undo.
+fn framework() -> &'static str {
+    item_origin(RECEIPT).unwrap().package
+}
 
 struct Hand(Rc<Cell<u64>>);
 
@@ -59,7 +65,7 @@ fn row_type() -> TypeName {
 }
 
 fn receipt_type() -> TypeName {
-    TypeName::new(PACKAGE, RECEIPT, 1)
+    TypeName::new(framework(), RECEIPT, 1)
 }
 
 fn entity(id: &str) -> Subject {
@@ -88,7 +94,7 @@ impl Mesh {
                 entropy: Box::new(Counted(u64::from(at) << 32)),
             };
             let key = Keypair::from_seed(&[at + 1; 32]);
-            let build = Build::opaque().reading(PACKAGE, 1);
+            let build = Build::opaque().reading(PACKAGE, 1).reading(framework(), 1);
             let journal = MemoryJournal::new();
             nodes.push(Node::open(Identity::first(key), journal, build, env).unwrap());
             clocks.push(clock);
@@ -136,7 +142,7 @@ impl Mesh {
             entropy: Box::new(Counted(u64::MAX << 32)),
         };
         let identity = Identity::first(Keypair::from_seed(&[200; 32]));
-        let build = Build::opaque().reading(PACKAGE, 1);
+        let build = Build::opaque().reading(PACKAGE, 1).reading(framework(), 1);
         let node = Node::open(identity, MemoryJournal::new(), build, env).unwrap();
         self.nodes.push(node);
         self.clocks.push(clock);
@@ -175,7 +181,10 @@ impl Mesh {
 
     /// All nodes decide that the package is at major 1.
     fn decide_level(&mut self) {
-        let raises = std::iter::once((PACKAGE.into(), 1)).collect();
+        let raises = [PACKAGE, framework()]
+            .into_iter()
+            .map(|package| (package.into(), 1))
+            .collect();
         let (draft, version) = self.nodes[0].draft_levels(self.root, &raises).unwrap();
         self.decide(0, Motion::from(&draft), version);
     }
@@ -632,7 +641,7 @@ fn a_boundary_ends_the_undo_of_what_came_before_it() {
     mesh.edit(0, &by("before", "ann"), "a", &[("title", "one")]);
     mesh.edit(1, &by("beside", "ann"), "b", &[("title", "two")]);
     let draft = Draft {
-        ty: TypeName::new(PACKAGE, "UndoHistoryBoundary", 1),
+        ty: TypeName::new(framework(), "UndoHistoryBoundary", 1),
         subject: entity("line"),
         edit: values([("id", Some("line"))].into_iter()),
         authority: Authority::Relaxed,

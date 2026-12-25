@@ -665,8 +665,9 @@ fn receipt_heads_are_named_once_in_chain_order() -> Outcome {
 }
 
 #[test]
-fn a_receipt_names_removals_once_in_id_order() -> Outcome {
+fn a_receipt_names_removals_and_ends_once_in_id_order() -> Outcome {
     let mut removals = ["one removal", "another"].map(|name| EntryId(digest(name)));
+    let mut ends = ["one end", "another end"].map(|name| EntryId(digest(name)));
     let receipt = Receipt::new(
         PrincipalId(digest("owner")),
         ListVersion::FIRST,
@@ -675,36 +676,37 @@ fn a_receipt_names_removals_once_in_id_order() -> Outcome {
         WallTime(7),
     )
     .ok_or("no heads")?
-    .naming([removals.as_slice(), &removals].concat());
+    .naming([removals.as_slice(), &removals].concat())
+    .ending([ends.as_slice(), &ends].concat());
     removals.sort_unstable();
+    ends.sort_unstable();
     assert_eq!(receipt.removals(), removals);
-    let [low, high] = removals.map(|removal| removal.to_string());
+    assert_eq!(receipt.ends(), ends);
+    let named = [removals, ends].map(|names| names.map(|name| name.to_string()));
+    let [[low, high], [first, last]] = &named;
     let receipt = Content::Receipt(receipt);
-    // The heads, the removals and the time end the content.
+    // The heads, the removals, the ends and the time end the content.
     let layout = raw(|writer| {
-        writer.u64(0).u64(2).text(&low).text(&high).u64(7);
+        writer.u64(0).u64(2).text(low).text(high);
+        writer.u64(2).text(first).text(last).u64(7);
     });
     let sealed = Sealed::seal(&receipt, Salt([0; 32]));
     assert!(sealed.bytes.ends_with(&layout));
     assert_eq!(
         sealed.hash().0.to_string(),
-        "blake3:7ebf06d45c56fd0ca745e380f0afb884e0a24f8ce4071b5e70ca545777af035a"
+        "blake3:bf0936f06d8084b667a1e57db7a666776272000d3091f447a6615c577e9e7a55"
     );
-    let swapped = raw(|writer| {
-        writer.text(&high).text(&low);
-    });
-    let twice = raw(|writer| {
-        writer.text(&low).text(&low);
-    });
-    let in_order = raw(|writer| {
-        writer.text(&low).text(&high);
-    });
-    for wrong in [swapped, twice] {
-        let opened = open_edited(&receipt, |bytes| replace(bytes, &in_order, &wrong))?;
-        assert_eq!(
-            opened,
-            Err(Malformed::Invalid("removals are ordered by id"))
-        );
+    let refusals = ["removals are ordered by id", "ends are ordered by id"];
+    for ([low, high], refusal) in named.iter().zip(refusals) {
+        let pair = |one: &str, other: &str| {
+            raw(|writer| {
+                writer.text(one).text(other);
+            })
+        };
+        for wrong in [pair(high, low), pair(low, low)] {
+            let opened = open_edited(&receipt, |bytes| replace(bytes, &pair(low, high), &wrong))?;
+            assert_eq!(opened, Err(Malformed::Invalid(refusal)));
+        }
     }
     Ok(())
 }

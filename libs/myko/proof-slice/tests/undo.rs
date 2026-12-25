@@ -8,14 +8,15 @@
 
 use std::sync::Arc;
 
+use myko::item::item_origin;
 use myko_entry::{
-    Access, ActsBy, Authority, ChainId, Change, Content, Delivery, Edit, Entry, EntryId, FieldEdit,
-    FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Holder, IssuerKeys, Login, Millis,
-    NodeId, Operation, Origin, Payload, PrincipalId, Removal, Removed, Right, Root, Scope, Seen,
-    SessionTerms, SignInPage, Signer as _, SignsInFor, Statement, Subject, TypeName, Undoes,
-    WallTime,
+    Access, ActsBy, Authority, ChainId, Change, Content, Delivery, Edit, EntityRef, Entry, EntryId,
+    FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Holder, IssuerKeys,
+    Login, Millis, NodeId, Operation, Origin, Payload, PrincipalId, RecordVersion, Removal,
+    Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage, Signer as _, SignsInFor,
+    Statement, Subject, TypeName, Undoes, WallTime,
 };
-use myko_node::{Awaiting, Draft, Refusal as Refused, Shown, Verdict, WriteError};
+use myko_node::{Awaiting, Draft, Lapse, Refusal as Refused, Shown, Verdict, WriteError};
 use myko_node_store::reversal::{
     Asked, Did, Doer, Done, Histories, Parts, Refusal, UndoRefused, Undone, done_by, undo,
 };
@@ -55,6 +56,7 @@ impl Tab {
 struct Town {
     w: World,
     voter: Who,
+    second: Who,
     servers: [Who; 2],
     guest: PrincipalId,
     friend: PrincipalId,
@@ -171,6 +173,7 @@ impl Town {
         let mut town = Self {
             w,
             voter,
+            second,
             servers,
             guest,
             friend,
@@ -298,6 +301,22 @@ impl Town {
             session: stated.header().id(),
             person,
         })
+    }
+
+    /// A type of the same name in another package, and the guest's grant for it.
+    fn lamp_note(&mut self) -> Outcome<(TypeName, EntryId)> {
+        let ty = TypeName::new("proof-slice-lamps", "Note", 1);
+        let granted = self.w.mesh.node_mut(self.voter)?.state(
+            self.w.project,
+            Statement::Grant(Grant {
+                holder: Holder::Principal(self.guest),
+                access: Access::Write,
+                scope: Scope::Type(ty.clone()),
+                not_before: None,
+                not_after: None,
+            }),
+        )?;
+        Ok((ty, granted.header().id()))
     }
 
     /// Writes in one transaction that is not at its end.
@@ -975,10 +994,14 @@ fn a_finish_is_signed_with_the_key_of_the_session_under_a_root_it_reaches() -> O
         town.w.mesh.deliver(near, &unknown)?,
         Verdict::Pending(Awaiting::Statement(_))
     ));
-    // The server may say it for the person after they left.
+    // A key whose session has ended says nothing more. What was open is at its
+    // end by then.
     town.w.mesh.set_now(NOW + LONGEST + 1);
     let late = town.forge(tab, &finished(tab.session)?)?;
-    assert_eq!(town.w.mesh.deliver(near, &late)?, Verdict::Accepted);
+    assert!(matches!(
+        town.w.mesh.deliver(near, &late)?,
+        Verdict::NotInForce(Lapse::Expired { .. })
+    ));
     for at in [near, tab.node] {
         town.w.mesh.audited(at)?;
     }
@@ -1206,17 +1229,7 @@ fn an_undo_reaches_no_row_of_the_same_name_in_another_package() -> Outcome {
     let [near, far] = town.servers;
     let voter = town.voter;
     let project = town.w.project;
-    let lamp_note = TypeName::new("proof-slice-lamps", "Note", 1);
-    let lamps = town.w.mesh.node_mut(voter)?.state(
-        project,
-        Statement::Grant(Grant {
-            holder: Holder::Principal(town.guest),
-            access: Access::Write,
-            scope: Scope::Type(lamp_note.clone()),
-            not_before: None,
-            not_after: None,
-        }),
-    )?;
+    let (lamp_note, lamps) = town.lamp_note()?;
     town.share(&[voter, near, far])?;
     let wide = town.sign_in("wide", 0, 0)?;
     let parts = town.edit(wide, "edit", vec![set(note(), "n", &[("title", "1")])?])?;
@@ -1234,7 +1247,7 @@ fn an_undo_reaches_no_row_of_the_same_name_in_another_package() -> Outcome {
     )?;
     change.by = ActsBy::Session {
         session: small.session,
-        grant: Some(lamps.header().id()),
+        grant: Some(lamps),
         proof: None,
     };
     let claim = town.forge(small, &Content::Change(Box::new(change)))?;
@@ -1279,5 +1292,244 @@ fn a_finish_by_a_key_whose_session_ended_counts_for_nothing() -> Outcome {
     let next = town.sign_in("next", 1, 1)?;
     town.copy(voter, next.node)?;
     town.undo(next, &tab.did("e1"), "u")??;
+    Ok(())
+}
+
+/// A change that voters decided, in an entry of the session's own key.
+fn carried(town: &Town, tab: Tab, draft: &Draft, named: &str) -> Outcome<Entry> {
+    let mut change = town.change(tab, draft.clone(), Some(origin(named, None)))?;
+    change.authority.clone_from(&draft.authority);
+    town.forge(tab, &Content::Change(Box::new(change)))
+}
+
+fn decided(town: &Town, id: &str, value: &str) -> Outcome<Draft> {
+    let mut draft = set(note(), id, &[("title", value)])?;
+    draft.authority = town.w.mesh.decide(
+        town.w.owner,
+        town.w.project,
+        &draft,
+        RecordVersion(1),
+        &[town.voter, town.second],
+    )?;
+    Ok(draft)
+}
+
+/// The holder of a session's key carries a decision and says that it is a part
+/// of what the person did. The person sees it, and undoes the rest.
+#[test]
+fn what_a_session_carries_and_no_undo_takes_back_is_listed_on_its_own() -> Outcome {
+    let mut town = Town::new()?;
+    let [near, far] = town.servers;
+    let tab = town.sign_in("tab", 0, 0)?;
+    town.title(tab, "edit", "one")?;
+    let decision = carried(&town, tab, &decided(&town, "m", "decided")?, "edit")?;
+    let id = decision.header().id();
+    town.w.mesh.deliver(tab.node, &decision)?;
+    // The person's own key says that it takes the decision back.
+    let claim = Some(origin("claim", Undoes::entries([id])));
+    let claim = town.change(tab, set(note(), "m", &[("other", "x")])?, claim)?;
+    let claim = town.forge(tab, &Content::Change(Box::new(claim)))?;
+    town.w.mesh.deliver(tab.node, &claim)?;
+    town.share(&[tab.node, town.voter, town.second, near, far])?;
+    for at in [town.voter, far] {
+        let list = town.list(at, town.guest)?;
+        let alone = list
+            .iter()
+            .find(|done| done.did == tab.did(&id.to_string()));
+        let alone = alone.ok_or("the decision is not listed")?;
+        assert_eq!(alone.refused, Some(Refusal::Fixed));
+        assert_eq!(alone.changes, [id]);
+        let claimed = list.iter().find(|done| done.did == tab.did("claim"));
+        assert!(!claimed.ok_or("the claim")?.is_undo);
+        assert!(town.open(at, town.guest)?.contains(&"edit".to_owned()));
+    }
+    let undone = town.undo(tab, &tab.did(&id.to_string()), "u-1")?;
+    assert_eq!(undone, refusal(Refusal::Fixed));
+    town.undo(tab, &tab.did("edit"), "u-2")??;
+    assert_eq!(town.shown(tab.node, "n", "title")?, None);
+    Ok(())
+}
+
+/// The voters decided a field before the person wrote in the row. The holder of
+/// a session's key signs the same decision again, after the person's change.
+#[test]
+fn an_old_decision_carried_again_keeps_nothing_from_being_undone() -> Outcome {
+    let mut town = Town::new()?;
+    let [near, far] = town.servers;
+    let old = decided(&town, "n", "decided")?;
+    let project = town.w.project;
+    let first = town
+        .w
+        .mesh
+        .node_mut(town.voter)?
+        .write(project, old.clone())?;
+    town.share(&[town.voter, town.second, near, far])?;
+    let tab = town.sign_in("tab", 0, 0)?;
+    let mine = set(note(), "n", &[("title", "mine"), ("body", "mine")])?;
+    town.edit(tab, "edit", vec![mine])?;
+    let again = carried(&town, tab, &old, "again")?;
+    assert_ne!(again.header().id(), first.header().id());
+    assert_eq!(town.w.mesh.deliver(tab.node, &again)?, Verdict::Accepted);
+    town.undo(tab, &tab.did("edit"), "u")??;
+    assert_eq!(town.shown(tab.node, "n", "body")?, None);
+    Ok(())
+}
+
+/// A change that names no transaction has its entry's id for one. The holder of
+/// the key names that id afterwards, and leaves it open.
+#[test]
+fn a_change_that_names_another_entry_joins_nothing() -> Outcome {
+    let mut town = Town::new()?;
+    let tab = town.sign_in("tab", 0, 0)?;
+    town.share(&[town.servers[0], town.voter])?;
+    let alone = town.change(tab, set(note(), "n", &[("title", "1")])?, None)?;
+    let alone = town.forge(tab, &Content::Change(Box::new(alone)))?;
+    town.w.mesh.deliver(town.voter, &alone)?;
+    let name = alone.header().id().to_string();
+    let joins = Some(origin(&name, None));
+    let joins = town.change(tab, set(note(), "m", &[("title", "2")])?, joins)?;
+    let joins = town.forge(tab, &Content::Change(Box::new(joins)))?;
+    town.w.mesh.deliver(town.voter, &joins)?;
+    let list = town.list(town.voter, town.guest)?;
+    assert_eq!(list.len(), 2);
+    for entry in [&alone, &joins] {
+        let id = entry.header().id();
+        let done = list.iter().find(|done| done.changes == [id]);
+        let done = done.ok_or("a change that is not listed on its own")?;
+        assert_eq!(done.did, tab.did(&id.to_string()));
+        assert_eq!(done.refused, None);
+    }
+    Ok(())
+}
+
+/// Two sessions of one person make the same row, and neither knew the other.
+/// Each can be undone, and neither waits for the other.
+#[test]
+fn of_two_rows_made_at_once_by_one_person_each_can_be_undone() -> Outcome {
+    let mut town = Town::new()?;
+    let one = town.sign_in("one", 0, 0)?;
+    let two = town.sign_in("two", 1, 1)?;
+    for (tab, value) in [(one, "1"), (two, "2")] {
+        let row = set(note(), "n", &[("id", "n"), ("title", value)])?;
+        town.edit(tab, "make", vec![row])?;
+    }
+    let [near, far] = town.servers;
+    town.share(&[one.node, two.node, near, far])?;
+    town.undo(one, &one.did("make"), "u-1")??;
+    assert_eq!(town.shown(one.node, "n", "title")?.as_deref(), Some("2"));
+    town.undo(one, &two.did("make"), "u-2")??;
+    assert_eq!(town.shown(one.node, "n", "title")?, None);
+    Ok(())
+}
+
+/// The framework's boundary ends the undo of what users did before it. A
+/// session that may write anything there makes none.
+#[test]
+fn a_session_draws_no_boundary() -> Outcome {
+    let mut town = Town::new()?;
+    let (voter, project) = (town.voter, town.w.project);
+    let package = item_origin("UndoHistoryBoundary")
+        .ok_or("the type")?
+        .package;
+    let boundary = TypeName::new(package, "UndoHistoryBoundary", 1);
+    let whole = town.w.mesh.node_mut(voter)?.state(
+        project,
+        Statement::Grant(Grant {
+            holder: Holder::Principal(town.guest),
+            access: Access::Write,
+            scope: Scope::Root,
+            not_before: None,
+            not_after: None,
+        }),
+    )?;
+    town.share(&[voter, town.servers[0]])?;
+    let right = Right {
+        root: project,
+        ty: boundary.clone(),
+    };
+    let tab = town.sign_in_for("tab", 0, 0, vec![right])?;
+    let by = Origin {
+        operation: origin("edit", None).operation.map(|operation| Operation {
+            user: Some("ann".into()),
+            ..operation
+        }),
+        ..origin("edit", None)
+    };
+    let node = town.w.mesh.node_mut(voter)?;
+    let theirs = node.write_seen_from(project, set(note(), "m", &[("title", "1")])?, Some(by))?;
+    let user = Finish {
+        transaction: "edit".into(),
+        user: "ann".into(),
+    };
+    node.finish_transactions(project, vec![user])?;
+    let mut drawn = origin("boundary", None);
+    if let Some(operation) = &mut drawn.operation {
+        operation.command = "myko:undo-history-boundary".into();
+    }
+    let mut draft = set(boundary, "b", &[("id", "b")])?;
+    draft.edit = draft
+        .edit
+        .map_seen(|_, _| Seen::new(vec![theirs.header().id()]));
+    let mut change = town.change(tab, draft, Some(drawn))?;
+    change.by = ActsBy::Session {
+        session: tab.session,
+        grant: Some(whole.header().id()),
+        proof: None,
+    };
+    let drawn = town.forge(tab, &Content::Change(Box::new(change)))?;
+    town.copy(tab.node, voter)?;
+    assert_eq!(town.w.mesh.deliver(voter, &drawn)?, Verdict::Accepted);
+    let histories = Histories::of(project, town.w.mesh.node(voter)?.records(&project)?);
+    assert_eq!(histories.undoable("ann"), ["edit".into()]);
+    assert_eq!(town.list(voter, town.guest)?.len(), 1);
+    Ok(())
+}
+
+/// Two builds name the ends of an edge at the majors that each reads. It is one
+/// edge, for the node and for undo.
+#[test]
+fn an_edge_is_one_row_whatever_major_its_ends_are_named_at() -> Outcome {
+    let mut town = Town::new()?;
+    let (ty, lamps) = town.lamp_note()?;
+    let (near, project) = (town.servers[0], town.w.project);
+    town.copy(town.voter, near)?;
+    let right = Right {
+        root: project,
+        ty: ty.clone(),
+    };
+    let tab = town.sign_in_for("tab", 0, 0, vec![right])?;
+    let mut before = Seen::default();
+    for (major, name) in [(1, "first"), (2, "second")] {
+        let end = |id: &str| EntityRef {
+            ty: TypeName { major, ..note() },
+            id: id.into(),
+        };
+        let mut draft = set(ty.clone(), "n", &[("title", name)])?;
+        draft.subject = Subject::Edge {
+            from: end("a"),
+            to: end("b"),
+        };
+        draft.edit = draft.edit.map_seen(|_, _| before.clone());
+        let mut change = town.change(tab, draft, Some(origin(name, None)))?;
+        change.by = ActsBy::Session {
+            session: tab.session,
+            grant: Some(lamps),
+            proof: None,
+        };
+        let entry = town.forge(tab, &Content::Change(Box::new(change)))?;
+        assert_eq!(town.w.mesh.deliver(near, &entry)?, Verdict::Accepted);
+        before = Seen::new(vec![entry.header().id()]);
+    }
+    let records = town.w.mesh.node(near)?.records(&project)?;
+    let histories = Histories::of(project, records).with_sessions(|_| true);
+    let blocking = |name: &str| -> Outcome<Vec<Option<EntryId>>> {
+        let rows = histories.plan(tab.did(name), &[], |_| (1, [1].into()))?;
+        Ok(rows.into_iter().map(|row| row.blocking).collect())
+    };
+    assert_eq!(
+        Seen::new(blocking("first")?.into_iter().flatten().collect()),
+        before
+    );
+    assert_eq!(blocking("second")?, [None]);
     Ok(())
 }

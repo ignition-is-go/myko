@@ -37,9 +37,10 @@ use std::{
     path::Path,
 };
 
+use myko::item::item_origin;
 use myko_entry::{
     CONTROL, Change, Content, Control, Delivery, Edit, FinishedTransactions, Opened, Origin, Root,
-    Subject,
+    Subject, TypeName,
 };
 use myko_journal::Record;
 use myko_journal_redb::Checked;
@@ -50,7 +51,7 @@ use redb::{
 
 /// Raised when what a table holds changes. A file of another form is made
 /// again.
-const FORM: u64 = 3;
+const FORM: u64 = 4;
 
 /// Entries indexed between two flushes of the index. It bounds what a crash
 /// makes the next open read again.
@@ -60,6 +61,7 @@ pub const RECEIPT: &str = "TransactionUndo";
 pub const BOUNDARY: &str = "UndoHistoryBoundary";
 pub const BOUNDARY_COMMAND: &str = "myko:undo-history-boundary";
 
+/// The type of a row, by [`type_key`], and the row's id.
 type RowKey = (&'static str, &'static str);
 type Pair = (&'static str, &'static str);
 type Triple = (&'static str, &'static str, &'static str);
@@ -100,6 +102,23 @@ const REMOVED: u8 = 2;
 const AGAIN: u8 = 4;
 /// The command that made the entry undoes a transaction.
 const UNDOES: u8 = 8;
+
+/// The name of a type in the tables. Two packages may each have a type of one
+/// name, and their rows are not the same rows.
+pub fn type_key(package: &str, name: &str) -> String {
+    format!("{package}\0{name}")
+}
+
+/// The package and the name of a type in the tables.
+pub fn of_type_key(key: &str) -> (&str, &str) {
+    key.split_once('\0').unwrap_or(("", key))
+}
+
+/// Whether `ty` is the type `name` of this framework, and not one that another
+/// package gave the same name.
+pub fn is_own_type(ty: &TypeName, name: &str) -> bool {
+    *ty.name == *name && item_origin(name).is_some_and(|origin| *origin.package == *ty.package)
+}
 
 /// One change of one row, as the index has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,7 +450,8 @@ impl<'t> Tables<'t> {
         let Subject::Entity(id) = &change.subject else {
             return Ok(());
         };
-        let (ty, id) = (&*change.ty.name, &**id);
+        let ty = type_key(&change.ty.package, &change.ty.name);
+        let (ty, id) = (&*ty, &**id);
         let migrated = change.migration(root).is_some();
         let removal = matches!(change.edit, Edit::Remove(_));
         let is_decided = change.authority.decision().is_some();
@@ -502,7 +522,7 @@ impl<'t> Tables<'t> {
         self.parts
             .insert((whose.transaction, whose.user, number), (ty, id))
             .map_err(fault)?;
-        self.special(number, change, whose, (ty, id), removal)
+        self.special(number, change, whose, id, removal)
     }
 
     fn bounds(&self, whose: Whose<'_>) -> Result<Option<(u64, u64, bool, u64)>, Fault> {
@@ -516,7 +536,7 @@ impl<'t> Tables<'t> {
         number: u64,
         change: &Change,
         whose: Whose<'_>,
-        (ty, id): (&str, &str),
+        id: &str,
         removal: bool,
     ) -> Result<(), Fault> {
         let operation = change
@@ -528,7 +548,7 @@ impl<'t> Tables<'t> {
             .map(|transaction| &**transaction);
         // NOTE(ts): only the command that undoes can say what it undoes, so an
         // ordinary write of a receipt's row is no receipt.
-        if ty == RECEIPT && !removal && undoes == Some(id) {
+        if is_own_type(&change.ty, RECEIPT) && !removal && undoes == Some(id) {
             self.receipts
                 .insert((id, whose.user, whose.transaction), ())
                 .map_err(fault)?;
@@ -536,7 +556,7 @@ impl<'t> Tables<'t> {
                 .insert((whose.transaction, whose.user, id), ())
                 .map_err(fault)?;
         }
-        if ty == BOUNDARY
+        if is_own_type(&change.ty, BOUNDARY)
             && !removal
             && whose.user.is_empty()
             && operation.is_some_and(|operation| &*operation.command == BOUNDARY_COMMAND)
@@ -681,7 +701,8 @@ fn standing(
     let Subject::Entity(id) = &change.subject else {
         return Ok(None);
     };
-    let row = (&*change.ty.name, &**id);
+    let ty = type_key(&change.ty.package, &change.ty.name);
+    let row = (&*ty, &**id);
     Ok(written(writes, levels, &change.ty.package, row, field, u64::MAX)?.map(|found| found.0))
 }
 
@@ -1000,7 +1021,7 @@ impl View {
     }
 
     /// Where the state of the row at entry `until` comes from.
-    pub fn source(&self, package: &str, ty: &str, id: &str, until: u64) -> Result<Source, Fault> {
+    pub fn source(&self, ty: &str, id: &str, until: u64) -> Result<Source, Fault> {
         let tangled = self
             .table(ROWS)?
             .get((ty, id))
@@ -1021,7 +1042,7 @@ impl View {
         let writes = self.table(WRITES)?;
         let mut sources = Vec::new();
         for field in fields(&writes, ty, id)? {
-            if let Some(number) = self.field(package, ty, id, &field, until)? {
+            if let Some(number) = self.field(ty, id, &field, until)? {
                 sources.push((field, number));
             }
         }
@@ -1030,19 +1051,12 @@ impl View {
 
     /// The entry that wrote the value `field` has at entry `until`. It is
     /// right only for a row whose changes name each other.
-    pub fn field(
-        &self,
-        package: &str,
-        ty: &str,
-        id: &str,
-        field: &str,
-        until: u64,
-    ) -> Result<Option<u64>, Fault> {
+    pub fn field(&self, ty: &str, id: &str, field: &str, until: u64) -> Result<Option<u64>, Fault> {
         let removed = last(&self.table(REMOVALS)?, (ty, id, 0), (ty, id, until))?;
         let found = written(
             &self.table(WRITES)?,
             &self.table(LEVELS)?,
-            package,
+            of_type_key(ty).0,
             (ty, id),
             field,
             until,

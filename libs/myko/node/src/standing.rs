@@ -230,6 +230,19 @@ impl Kept {
         }
     }
 
+    /// The session in which the key of one wrote this change, or says that a
+    /// transaction there is at its end.
+    pub(crate) const fn session(&self) -> Option<&EntryId> {
+        match &self.body {
+            Body::Read(Content::FinishedInSession(finished)) => Some(&finished.session),
+            Body::Read(Content::Change(change)) => match &change.by {
+                ActsBy::Session { session, .. } => Some(session),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The chains this entry opens: its own, when it is the first of one,
     /// and those of a session's key under each root the session reaches. A
     /// chain id is the hash of a key and a root, so whoever says it is right.
@@ -335,8 +348,8 @@ pub trait View {
     /// once. The first with a hidden entry is the one an answer names.
     fn session_keys(&self, owner: &PrincipalId, person: &PrincipalId) -> Vec<PublicKey>;
 
-    /// The receipts in the chain of `signer` that name `removal`.
-    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId>;
+    /// The receipts in the chain of `signer` that name `named`.
+    fn namings(&self, signer: &ChainId, named: &Named) -> Vec<EntryId>;
 
     /// The first entry in the chain of `key` under `root` whose content this
     /// node does not know.
@@ -595,8 +608,6 @@ fn permit_content<V: View>(view: &V, kept: &Kept, content: &Content) -> Result<(
             designated_as(owner.nodes, &finished.writer, key),
             Refusal::NotDesignated,
         ),
-        // NOTE(ts): the end of the session does not touch it. What it says is
-        // of the past, and a session that is over has no open transaction.
         Content::FinishedInSession(finished) => {
             let used = session::used(view, kept, &finished.session, owner)?;
             allowed(
@@ -900,6 +911,11 @@ fn permit_change<V: View>(
             proof,
         } => {
             let used = session::used(view, kept, session, owner)?;
+            // NOTE(ts): undo and every list pass over what a migration wrote.
+            // A session holds no such right, so its key hides nothing so.
+            if change.migration(root).is_some() {
+                return refused(Refusal::MigrationInSession);
+            }
             if NodeId::of_first_key(key) != change.writer || used.person != change.made_for {
                 return refused(Refusal::NotTheStatedActor);
             }
@@ -990,6 +1006,25 @@ fn covers(grant: &Grant, change: &Change) -> Result<(), Verdict> {
         Ok(())
     } else {
         Err(Verdict::Refused(Refusal::OutsideGrant))
+    }
+}
+
+/// What a receipt names besides the heads it covers, by the list it is in.
+///
+/// Of a removal its signer says that it holds it, in whatever state. Of the
+/// end of a session it says that the end counted. So whoever shows a header
+/// first and says later what it is ends nothing that was confirmed between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Named {
+    Removal(EntryId),
+    End(EntryId),
+}
+
+impl Named {
+    /// Everything `receipt` names so.
+    pub fn all_in(receipt: &Receipt) -> impl Iterator<Item = Self> {
+        let removals = receipt.removals().iter().copied().map(Self::Removal);
+        removals.chain(receipt.ends().iter().copied().map(Self::End))
     }
 }
 
@@ -1084,9 +1119,9 @@ pub struct Reads {
     /// clock before one of them and a clock at or after it.
     pub wakes: Vec<u64>,
     pub dating: Dating,
-    /// Each time it asked whether a signer knew of a removal: the signer's
-    /// chain, the removal, and the number up to which the chain was read.
-    pub knew: Vec<(ChainId, EntryId, Sequence)>,
+    /// Each time it asked whether a signer named something: the signer's
+    /// chain, what it was, and the number up to which the chain was read.
+    pub knew: Vec<(ChainId, Named, Sequence)>,
 }
 
 impl Reads {
@@ -1254,7 +1289,10 @@ impl<'a, V: View> Spares<'a, V> {
                     .collect()
             })
             .iter()
-            .any(|signed| !knew(self.view, signed, &other.id, &mut Reads::default()))
+            .any(|signed| {
+                let end = Named::End(other.id);
+                !knew(self.view, signed, end, &mut Reads::default())
+            })
     }
 }
 
@@ -1267,14 +1305,14 @@ fn awaited<V: View>(
     owner: Owner<'_>,
     spares: &Spares<'_, V>,
 ) -> Option<EntryId> {
-    let Body::Read(Content::Change(change)) = &kept.body else {
-        return None;
-    };
-    if let ActsBy::Session { session, .. } = &change.by
+    if let Some(session) = kept.session()
         && let Some(waited) = session::awaited(view, session, owner, spares)
     {
         return Some(waited);
     }
+    let Body::Read(Content::Change(change)) = &kept.body else {
+        return None;
+    };
     let under = rests_on(change)?;
     let statement = view.kept(under)?.statement()?;
     // The voters that may remove the statement itself, and the sessions
@@ -1486,7 +1524,11 @@ pub fn unlinked<V: View>(view: &V, kept: &Kept, verdict: Verdict) -> Verdict {
     }
     match permit(view, kept) {
         Err(
-            refused @ Verdict::Refused(Refusal::OutsideSessionRights | Refusal::NotTheSessionKey),
+            refused @ Verdict::Refused(
+                Refusal::OutsideSessionRights
+                | Refusal::NotTheSessionKey
+                | Refusal::MigrationInSession,
+            ),
         ) => refused,
         _ => verdict,
     }
@@ -1530,10 +1572,15 @@ pub fn judge_force<V: View>(view: &V, kept: &Kept, now: WallTime) -> Judged {
             return judged;
         }
     }
-    let Body::Read(Content::Change(change)) = &kept.body else {
-        return judged;
+    let force = match &kept.body {
+        Body::Read(Content::Change(change)) => force_of(view, kept, change, now, &mut judged.reads),
+        // NOTE(ts): it says which entries were one transaction, so it is worth
+        // what a write of its session at this place is worth.
+        Body::Read(Content::FinishedInSession(finished)) => {
+            session::holds(view, kept, &finished.session, now, &mut judged.reads)
+        }
+        _ => return judged,
     };
-    let force = force_of(view, kept, change, now, &mut judged.reads);
     judged.standing.provisional = force.provisional;
     match force.lapse {
         None => judged.rests = judged.rests.or(force.rests),
@@ -1589,11 +1636,18 @@ fn is_past_fork<V: View>(view: &V, kept: &Kept) -> bool {
 }
 
 /// Whether a permitted statement or receipt is in force: it sits below the
-/// fork of its chain, or a majority covers it. One with a proof needs the
-/// acceptance of the proof in force as well.
+/// fork of its chain, or a majority covers it.
+///
+/// What a person said themselves does not ask where it lies. The start of a
+/// session carries their sign-in for its terms, and a statement through one a
+/// proof that a voter accepted. The key that signed the entry lies with a
+/// server, which could fork the chain when it likes, and take away what
+/// voters confirmed on such a statement long before.
 fn in_force<V: View>(view: &V, kept: &Kept) -> bool {
-    counts(view, kept)
-        && session::acceptance(view, kept).is_none_or(|acceptance| acceptance.is_in_force)
+    if let Some(acceptance) = session::acceptance(view, kept) {
+        return acceptance.is_in_force;
+    }
+    matches!(kept.statement(), Some(Statement::Session(_))) || counts(view, kept)
 }
 
 /// Whether an entry sits below the fork of its chain, or a majority covers it.
@@ -1824,16 +1878,23 @@ pub fn under<V: View>(
     if !span.is_bounded() || force.lapse.is_some() {
         return force;
     }
-    force.and(in_span(view, kept, (id, span), Daters::Signers, now, reads))
+    // NOTE(ts): asked of who wrote, and not of what the statement is.
+    let daters = if kept.session().is_some() {
+        Daters::Voters
+    } else {
+        Daters::Signers
+    };
+    force.and(in_span(view, kept, (id, span), daters, now, reads))
 }
 
 /// Whose receipts say when an entry was there.
 #[derive(Clone, Copy)]
 pub enum Daters {
     Signers,
-    /// For what is written in a session. Its key lies with a server, and a
-    /// receipt that dates a write back keeps it for good. So the owner of the
-    /// root says it through a node that may speak for them.
+    /// For what is written in a session, against each span it has to lie in.
+    /// Its key lies with a server, and a receipt that dates a write back keeps
+    /// it for good. So the owner of the root says it through a node that may
+    /// speak for them.
     Voters,
 }
 
@@ -1846,6 +1907,8 @@ pub struct Cut<'a> {
     /// the removal alone does not. It restates a session under other keys of
     /// the provider. Whoever signed it made the cut.
     pub since: Option<&'a Kept>,
+    /// It ends a session, and withdraws no statement that a change names.
+    pub is_end: bool,
 }
 
 impl<'a> Cut<'a> {
@@ -1855,14 +1918,23 @@ impl<'a> Cut<'a> {
                 removing,
                 removal,
                 since: None,
+                is_end: false,
             }),
             _ => None,
         }
     }
 
     /// The entries that make the cut. A signer knew of it once it named each.
-    fn made(&self) -> impl Iterator<Item = &'a Kept> {
-        std::iter::once(self.removing).chain(self.since)
+    fn made(&self) -> impl Iterator<Item = Named> {
+        let is_end = self.is_end;
+        let made = std::iter::once(self.removing).chain(self.since);
+        made.map(move |one| {
+            if is_end {
+                Named::End(one.id)
+            } else {
+                Named::Removal(one.id)
+            }
+        })
     }
 
     /// Whether a last entry that the removal names cuts finished work too. It
@@ -2027,12 +2099,12 @@ fn first_words<'a, V: View>(view: &'a V, kept: &'a Kept) -> Vec<&'a Kept> {
     first
 }
 
-/// Whether the signer of the receipt `by` knew of `removal`: that receipt
-/// names it, or one before it on its own branch does. Where the removal lies,
-/// and which heads the signer names, say nothing.
-fn knew<V: View>(view: &V, by: &Kept, removal: &EntryId, reads: &mut Reads) -> bool {
-    reads.knew.push((by.chain, *removal, by.number));
-    view.namings(&by.chain, removal)
+/// Whether the signer of the receipt `by` knew of what `named` says: that
+/// receipt names it, or one before it on its own branch does. Where the removal
+/// lies, and which heads the signer names, say nothing.
+fn knew<V: View>(view: &V, by: &Kept, named: Named, reads: &mut Reads) -> bool {
+    reads.knew.push((by.chain, named, by.number));
+    view.namings(&by.chain, &named)
         .iter()
         .filter_map(|id| view.kept(id))
         .any(|naming| reaches(view, &by.head(), naming))
@@ -2044,7 +2116,7 @@ fn knew<V: View>(view: &V, by: &Kept, removal: &EntryId, reads: &mut Reads) -> b
 fn finished<V: View>(view: &V, receipts: &[&Kept], cut: &Cut<'_>, reads: &mut Reads) -> Force {
     if receipts
         .iter()
-        .any(|signed| cut.made().any(|one| !knew(view, signed, &one.id, reads)))
+        .any(|signed| cut.made().any(|one| !knew(view, signed, one, reads)))
     {
         reads.dated(Dating::Settled);
         return Force::FINAL;

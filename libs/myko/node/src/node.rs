@@ -1386,7 +1386,9 @@ impl<J: Journal, S: Signer> Node<J, S> {
     ///
     /// The receipt also names each removal under `root` that this node holds
     /// and that no earlier receipt in its chain names, so that what it covers
-    /// from now on is not taken for work that was finished before.
+    /// from now on is not taken for work that was finished before. Apart from
+    /// those it names the ends that count here of the sessions it covers
+    /// something of.
     ///
     /// # Errors
     ///
@@ -1410,7 +1412,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             self.env.clock.now(),
         )
         .ok_or(WriteError::Unbuildable("a receipt names each chain once"))?
-        .naming(self.engine.removals_to_name(&root, &own));
+        .naming(self.engine.removals_to_name(&root, &own))
+        .ending(self.engine.ends_to_name(&root, &own));
         self.append(&Target::Under(root), &Content::Receipt(receipt))
     }
 

@@ -10,7 +10,8 @@ use myko_entry::{
 };
 
 use super::{
-    Admission, Kept, Standing, View, admit, answer, judge, link, principal, session::person_of,
+    Admission, Kept, Named, Standing, View, admit, answer, judge, link, principal,
+    session::person_of,
 };
 
 /// How each entry of `kept` stands at `now`.
@@ -387,12 +388,12 @@ impl View for Set {
             .collect()
     }
 
-    fn namings(&self, signer: &ChainId, removal: &EntryId) -> Vec<EntryId> {
+    fn namings(&self, signer: &ChainId, named: &Named) -> Vec<EntryId> {
         self.permitted()
             .filter(|kept| kept.chain == *signer)
             .filter(|kept| {
                 kept.receipt()
-                    .is_some_and(|receipt| receipt.removals().contains(removal))
+                    .is_some_and(|receipt| Named::all_in(receipt).any(|one| one == *named))
             })
             .map(|kept| kept.id)
             .collect()

@@ -42,6 +42,9 @@
 //! transaction never reaches past the session it was begun in. So no session
 //! joins, ends or blocks a transaction of another.
 //!
+//! A row is known by its type, with the package, and its subject. So an undo
+//! reaches no row of a type of the same name in another package.
+//!
 //! What a user did is undone by the name of the transaction, as one node
 //! does. The rest of this section says what is different for a person.
 //!
@@ -53,7 +56,10 @@
 //! wherever the entries are, and an undo that stopped half way goes on from
 //! there.
 //!
-//! A change in a session that names no transaction is one of its own. A
+//! A change in a session that names no transaction is one of its own, and so is
+//! one that names an entry's id. What a session carried and no undo takes back
+//! is one of its own too: what voters decided, and a control change. The
+//! person sees it, and it keeps nothing else from being undone. A
 //! transaction is at its end when the session said so after its last part, or
 //! is over.
 //!
@@ -81,16 +87,18 @@ use std::{
     sync::Arc,
 };
 
+use myko::item::item_origin;
 use myko_entry::{
     ActsBy, CONTROL, ChainId, Change, Content, Delivery, Edit, EntryId, FinishedInSession,
-    FinishedTransactions, Opened, Origin, PrincipalId, Root, Seen, Subject, TypeName, Undoes,
+    FinishedTransactions, Opened, Origin, PrincipalId, RecordVersion, Root, Seen, Subject,
+    TypeName, Undoes,
 };
 use myko_journal::{Record, Shelf};
 use myko_node::{Shown, shown_by};
 
 pub use self::in_session::{Asked, Blocked, Done, Parts, UndoRefused, Undone, done_by, undo};
 pub use crate::history::index::Whose;
-use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT, user_of};
+use crate::history::index::{BOUNDARY, BOUNDARY_COMMAND, RECEIPT, is_own_type, user_of};
 
 /// Who did something, as far as undo goes.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +157,10 @@ pub enum Refusal {
     Undo,
     #[error("the transaction began before the undo history of its node did")]
     BeforeBoundary,
+    /// Voters decided the change, or it is of a control type. The person's
+    /// session carried it, and no undo takes such a change back.
+    #[error("no undo takes back what voters decided or a control change")]
+    Fixed,
     /// The session said that these are parts, and this node holds their
     /// headers alone.
     #[error("this node lacks {} parts of the transaction", .0.len())]
@@ -184,7 +196,10 @@ pub type Level = (u32, BTreeSet<u32>);
 const ID: &str = "id";
 
 type Clock = BTreeMap<ChainId, u64>;
-type Row = (Arc<str>, Subject);
+
+/// The row that a change is of: its type with the package, and its subject,
+/// whatever major the change names them at. The node knows a row by the same.
+type Row = (TypeName, Subject);
 
 struct Held {
     record: Record,
@@ -194,13 +209,17 @@ struct Held {
     /// The last entry of each chain that its writer knew. An entry of its own
     /// chain counts, and it does not count itself.
     knew: Clock,
+    /// The same for a change that voters decided, but by the names in it
+    /// alone. Whoever carries a decision chooses the place of the entry, and
+    /// says nothing by it of what the voters knew.
+    decided_on: Option<Clock>,
     /// Its writer's clock, or the greatest one it knew when that is later.
     time: u64,
     /// Its transaction was at its end in its chain, so it is no part of it.
     /// Never so in a session.
     again: bool,
     /// The transaction whose id the change has. A rewrite is in none, and
-    /// neither is a version that voters decided.
+    /// neither is a version that voters decided, unless a session carried it.
     did: Option<Did>,
 }
 
@@ -249,8 +268,21 @@ impl Held {
         self.did.as_ref().is_some_and(|did| did.by.is_same(doer))
     }
 
+    /// Whether no undo takes the change back.
+    fn is_fixed(&self) -> bool {
+        self.change().is_some_and(is_fixed)
+    }
+
+    /// The version of its row that voters decided it to be.
+    fn version(&self) -> Option<RecordVersion> {
+        let decision = self.change()?.authority.decision();
+        decision.map(|decision| decision.record)
+    }
+
     fn after(&self, other: &Self) -> bool {
-        self.knew
+        self.decided_on
+            .as_ref()
+            .unwrap_or(&self.knew)
             .get(&other.chain)
             .is_some_and(|number| *number >= other.number)
     }
@@ -274,20 +306,43 @@ pub struct Histories {
     boundaries: Vec<EntryId>,
 }
 
+const fn is_in_session(change: &Change) -> bool {
+    matches!(change.by, ActsBy::Session { .. })
+}
+
+/// Whether no undo takes `change` back: voters decided it, or it is of a
+/// control type.
+fn is_fixed(change: &Change) -> bool {
+    change.authority.decision().is_some() || &*change.ty.package == CONTROL
+}
+
+/// The transaction that a change in a session names. The holder of the key
+/// chooses the name.
+///
+/// The id of an entry is no name. A change that names nothing has its own id
+/// for one, and nothing that comes later can join it. A change that no undo
+/// takes back is on its own too, or it would keep the rest from being undone.
+fn named_in_session(change: &Change) -> Option<&Arc<str>> {
+    change
+        .origin
+        .as_ref()
+        .map(|origin| &origin.transaction)
+        .filter(|name| !is_fixed(change) && EntryId::parse(name).is_err())
+}
+
 /// The transaction of the change `id`.
 fn did_of(id: &EntryId, change: &Change) -> Option<Did> {
-    if change.authority.decision().is_some() {
-        return None;
-    }
     if let ActsBy::Session { session, .. } = &change.by {
-        let named = change.origin.as_ref().map(|origin| &origin.transaction);
         return Some(Did {
-            transaction: named.map_or_else(|| id.to_string().into(), Arc::clone),
+            transaction: named_in_session(change).map_or_else(|| id.to_string().into(), Arc::clone),
             by: Doer::Person {
                 person: change.made_for,
                 session: *session,
             },
         });
+    }
+    if is_fixed(change) {
+        return None;
     }
     let origin = change.origin.as_ref()?;
     Some(Did {
@@ -401,8 +456,12 @@ impl Histories {
             return Kept::Withheld;
         };
         match entry.open() {
-            Ok(Opened::Content(Content::Change(change))) if &*change.ty.package != CONTROL => {
-                let migrated = change.migration(&self.root).is_some();
+            Ok(Opened::Content(Content::Change(change)))
+                if is_in_session(&change) || &*change.ty.package != CONTROL =>
+            {
+                // NOTE(ts): a change in a session is its person's, whatever
+                // group it states. No node accepts one of a migration.
+                let migrated = !is_in_session(&change) && change.migration(&self.root).is_some();
                 Kept::Change { change, migrated }
             }
             Ok(Opened::Content(Content::FinishedTransactions(finished))) => {
@@ -428,6 +487,7 @@ impl Histories {
             chain,
             number,
             knew: Clock::new(),
+            decided_on: None,
             time: 0,
             again: false,
             did: match &content {
@@ -449,6 +509,19 @@ impl Histories {
             .copied()
             .chain(before)
             .collect();
+        if let Some(change) = held.change()
+            && change.authority.decision().is_some()
+        {
+            let mut on = Clock::new();
+            for known in named(change).filter_map(|known| self.held.get(known)) {
+                let knew = known.decided_on.as_ref().unwrap_or(&known.knew);
+                for (chain, number) in knew {
+                    merge(&mut on, *chain, *number);
+                }
+                merge(&mut on, known.chain, known.number);
+            }
+            held.decided_on = Some(on);
+        }
         for known in known.iter().filter_map(|known| self.held.get(known)) {
             for (chain, number) in &known.knew {
                 merge(&mut held.knew, *chain, *number);
@@ -458,10 +531,7 @@ impl Histories {
         }
         match &held.content {
             Kept::Change { change, .. } => {
-                self.rows
-                    .entry((Arc::clone(&change.ty.name), change.subject.clone()))
-                    .or_default()
-                    .push(id);
+                self.rows.entry(row_of(change)).or_default().push(id);
                 if let Some(did) = &held.did {
                     if let Doer::Person { session, .. } = did.by {
                         let ending = self
@@ -469,7 +539,7 @@ impl Histories {
                             .entry((session, Arc::clone(&did.transaction)))
                             .or_default();
                         // One that names no transaction is all there is of it.
-                        ending.is_said = change.origin.is_none();
+                        ending.is_said = named_in_session(change).is_none();
                     } else {
                         let ended = self.chains.entry(did.clone()).or_default();
                         held.again = *ended.entry(chain).or_default();
@@ -562,6 +632,8 @@ impl Histories {
             .filter_map(|id| self.held.get(id))
             .filter(move |named| {
                 held.did.as_ref().is_some_and(|did| named.is_by(&did.by))
+                    && !held.is_fixed()
+                    && !named.is_fixed()
                     && named.change().map(row_of) == change.map(row_of)
             })
     }
@@ -642,8 +714,11 @@ impl Histories {
         if did.by.is_person() {
             return self.parts(did).next().is_some() && self.open_parts(did).is_empty();
         }
+        let Some(origin) = item_origin(RECEIPT) else {
+            return false;
+        };
         let receipt = (
-            Arc::from(RECEIPT),
+            TypeName::new(origin.package, RECEIPT, 0),
             Subject::Entity(Arc::clone(&did.transaction)),
         );
         self.all(self.rows.get(&receipt))
@@ -701,6 +776,8 @@ impl Histories {
         let is_person = did.by.is_person();
         if self.parts(did).next().is_none() && lacks.is_empty() {
             Err(Refusal::Unknown)
+        } else if self.parts(did).any(Held::is_fixed) {
+            Err(Refusal::Fixed)
         } else if !is_person && self.is_undo(did) {
             Err(Refusal::Undo)
         } else if !self.is_at_its_end(did) {
@@ -739,6 +816,7 @@ impl Histories {
             .into_iter()
             .map(|did| Done {
                 did: did.clone(),
+                changes: self.parts(did).map(Held::id).collect(),
                 is_undo: self
                     .parts(did)
                     .any(|part| self.takes_back(part).next().is_some()),
@@ -840,9 +918,17 @@ impl Histories {
         let is_part = |held: &Held| takes.contains(&held.id());
         let all: Vec<&Held> = self.all(self.rows.get(row)).collect();
         let parts: Vec<&Held> = all.iter().copied().filter(|held| is_part(held)).collect();
-        let ty = &parts.first()?.change()?.ty;
+        let Change { ty, subject, .. } = parts.first()?.change()?;
         let follows = |held: &Held| parts.iter().any(|part| held.after(part));
-        let precedes = |held: &Held| parts.iter().any(|part| part.after(held));
+        // A second entry with a decision stands where the first does.
+        let precedes = |held: &Held| {
+            let version = held.version();
+            all.iter()
+                .filter(|one| {
+                    one.id() == held.id() || version.is_some() && one.version() == version
+                })
+                .any(|one| parts.iter().any(|part| part.after(one)))
+        };
         let (gone, undos) = self.taken(row, &takes);
         let (major, published) = level(ty);
         let shown = |wanted: &dyn Fn(&Held) -> bool| {
@@ -860,7 +946,7 @@ impl Histories {
                 .iter()
                 .filter(|held| wanted(held) && !is_back(held))
                 .map(|held| &held.record);
-            shown_by(self.root, ty, &row.1, records, major, &published)
+            shown_by(self.root, ty, subject, records, major, &published)
         };
         let before = shown(&|held| !is_part(held) && !follows(held));
         let last = shown(&|held| is_part(held) || !follows(held) || precedes(held));
@@ -883,14 +969,17 @@ impl Histories {
                 .any(|(field, shown)| **field == *ID && is_value(shown));
         let part_removes = parts.iter().any(|part| removes(part));
         let meets = |held: &Held| {
+            // Of two changes that a person made without knowing the other, the
+            // undo of one leaves the other. If each were in the way of the
+            // other, neither could be undone.
+            if did.by.is_person() && held.is_by(&did.by) {
+                return false;
+            }
             let is_whole = made || part_removes || removes(held);
-            // Of two values that a person wrote without knowing the other, the
-            // undo of one leaves the other.
             is_whole
-                || !(did.by.is_person() && held.is_by(&did.by))
-                    && held
-                        .change()
-                        .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
+                || held
+                    .change()
+                    .is_some_and(|change| fields_of(change).any(|field| fields.contains(field)))
         };
         let blocking = all.iter().rev().find(|held| {
             let own = held.is_by(&did.by);
@@ -914,7 +1003,7 @@ impl Histories {
         });
         Some(RowPlan {
             ty: ty.clone(),
-            subject: row.1.clone(),
+            subject: subject.clone(),
             before,
             last,
             blocking: blocking.map(|held| held.id()),
@@ -925,7 +1014,10 @@ impl Histories {
 }
 
 fn row_of(change: &Change) -> Row {
-    (Arc::clone(&change.ty.name), change.subject.clone())
+    (
+        change.ty.clone().at_any_major(),
+        change.subject.clone().at_any_major(),
+    )
 }
 
 const fn is_value(shown: &Shown) -> bool {
@@ -960,7 +1052,7 @@ fn receipt_of(change: &Change) -> Option<&str> {
     let Subject::Entity(id) = &change.subject else {
         return None;
     };
-    (&*change.ty.name == RECEIPT
+    (is_own_type(&change.ty, RECEIPT)
         && matches!(change.edit, Edit::Fields(_))
         && undoes(change) == Some(&**id))
     .then_some(&**id)
@@ -968,7 +1060,8 @@ fn receipt_of(change: &Change) -> Option<&str> {
 
 fn is_boundary(change: &Change) -> bool {
     let operation = own_origin(change).and_then(|origin| origin.operation.as_ref());
-    &*change.ty.name == BOUNDARY
+    !is_in_session(change)
+        && is_own_type(&change.ty, BOUNDARY)
         && matches!(change.edit, Edit::Fields(_))
         && operation.is_some_and(|operation| {
             operation.user.is_none() && &*operation.command == BOUNDARY_COMMAND

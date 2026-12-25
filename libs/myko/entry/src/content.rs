@@ -22,7 +22,7 @@ use crate::{
 const FOUND_PRINCIPAL: &str = "myko/found-principal/1";
 const FOUND_THING: &str = "myko/found-thing/1";
 const CHANGE: &str = "myko/change/7";
-const RECEIPT: &str = "myko/receipt/2";
+const RECEIPT: &str = "myko/receipt/3";
 const CHANGE_NODES: &str = "myko/change-nodes/1";
 const THROUGH: &str = "myko/through-session/1";
 const FINISHED: &str = "myko/finished/1";
@@ -1074,8 +1074,13 @@ impl Change {
 /// It also names the removals its signer holds. A signer names each of them
 /// once in its chain, in the next receipt it signs, so what it knew at a
 /// receipt is what that receipt and those before it name. An id it cannot
-/// read may be named as well, since it may be a removal. A name is an id
-/// alone, so it may be of an entry under another root.
+/// read may be named as well, since it may be a removal.
+///
+/// Apart from those it names the ends of sessions, each once too. Those are
+/// what ends a session in which something it covers was signed, and each one
+/// counted when the receipt was signed. An end that the signer holds as a
+/// header, or that waits for another entry, is not among them. The ends lie
+/// under the owner's own root, wherever the session's key wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     pub owner: PrincipalId,
@@ -1083,6 +1088,7 @@ pub struct Receipt {
     pub signer: NodeId,
     heads: Vec<ChainHead>,
     removals: Vec<EntryId>,
+    ends: Vec<EntryId>,
     pub time: WallTime,
 }
 
@@ -1104,6 +1110,7 @@ impl Receipt {
             signer,
             heads,
             removals: Vec::new(),
+            ends: Vec::new(),
             time,
         })
     }
@@ -1115,6 +1122,16 @@ impl Receipt {
         removals.sort();
         removals.dedup();
         self.removals = removals;
+        self
+    }
+
+    /// This receipt, naming `ends` as the ends of sessions that its signer
+    /// knows to count and had not named before.
+    #[must_use]
+    pub fn ending(mut self, mut ends: Vec<EntryId>) -> Self {
+        ends.sort();
+        ends.dedup();
+        self.ends = ends;
         self
     }
 
@@ -1139,6 +1156,12 @@ impl Receipt {
         &self.removals
     }
 
+    /// The ends of sessions this receipt names, in the order of their ids.
+    #[must_use]
+    pub fn ends(&self) -> &[EntryId] {
+        &self.ends
+    }
+
     fn write(&self, writer: &mut Writer) {
         writer
             .text(&self.owner.to_string())
@@ -1152,6 +1175,9 @@ impl Receipt {
         });
         writer.list(&self.removals, |writer, removal| {
             writer.text(&removal.to_string());
+        });
+        writer.list(&self.ends, |writer, end| {
+            writer.text(&end.to_string());
         });
         writer.u64(self.time.0);
     }
@@ -1173,12 +1199,15 @@ impl Receipt {
             EntryId::parse(reader.text("a removal")?)
         })?;
         strictly_ascending(&removals, |removal| *removal, "removals are ordered by id")?;
+        let ends = reader.list("the ends", |reader| EntryId::parse(reader.text("an end")?))?;
+        strictly_ascending(&ends, |end| *end, "ends are ordered by id")?;
         Ok(Self {
             owner,
             list,
             signer,
             heads,
             removals,
+            ends,
             time: WallTime(reader.u64("the time")?),
         })
     }

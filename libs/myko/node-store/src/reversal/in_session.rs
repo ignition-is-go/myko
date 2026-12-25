@@ -20,6 +20,8 @@ use super::{Did, Histories, Refusal, RowPlan};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Done {
     pub did: Did,
+    /// Every change of it that this node holds.
+    pub changes: Vec<EntryId>,
     /// It took back something that the person did before.
     pub is_undo: bool,
     /// Why this node cannot undo it now.

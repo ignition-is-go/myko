@@ -24,6 +24,7 @@ serde_json.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
+myko.workspace = true
 myko-journal-redb = { path = "../journal-redb" }
 myko-node-store = { path = "../node-store" }
 tempfile = "3"

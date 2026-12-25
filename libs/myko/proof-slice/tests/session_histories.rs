@@ -1389,6 +1389,7 @@ fn lists<J: Journal, S: Signer>(
                     None => State::Open,
                     Some(NotUndone::Unfinished) => State::Unfinished,
                     Some(NotUndone::Undone) => State::Undone,
+                    Some(NotUndone::Fixed) => State::Fixed,
                     Some(NotUndone::Lacks(parts)) => State::Lacks(parts.into_iter().collect()),
                     Some(other) => return Err(format!("{other:?} for a person").into()),
                 };
@@ -1398,6 +1399,7 @@ fn lists<J: Journal, S: Signer>(
                     (State::Unfinished, _) => "undo: not at its end",
                     (State::Undone, _) => "undo: undone",
                     (State::Lacks(_), _) => "undo: lacks parts",
+                    (State::Fixed, _) => "undo: what no undo takes back",
                 });
                 let name = (session, done.did.transaction.to_string());
                 if listed.insert(name, (done.is_undo, state)).is_some() {

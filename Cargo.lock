@@ -5264,6 +5264,7 @@ version = "8.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "myko",
  "myko-entry",
  "myko-journal",
  "myko-journal-redb",
