@@ -152,6 +152,9 @@ impl Noted {
                 Err(shared) => self.from.push(shared),
             }
         }
+        // Many of them can have read from the same one.
+        let mut held = HashSet::new();
+        self.from.retain(|link| held.insert(Arc::as_ptr(link)));
         self.folded = self.from.len();
     }
 }
@@ -303,7 +306,7 @@ mod tests {
 
     #[test]
     fn many_rows_become_their_type_and_many_links_what_they_hold() {
-        let reads = Arc::new(Reads::default());
+        let [reads, shared, of_the_first] = [(); 3].map(|()| Arc::new(Reads::default()));
         reading_for(Some(reads.clone()), || {
             for id in 0..ROWS_OF_A_TYPE {
                 note_row("Note", &id.to_string().into());
@@ -311,13 +314,19 @@ mod tests {
             for id in 0..LINKS * 4 {
                 let other = Arc::new(Reads::default());
                 other.noted().a_row("Part", &id.to_string().into());
+                other.note_all_of(&shared);
+                if id == 0 {
+                    other.note_all_of(&of_the_first);
+                }
                 note_all_of(&other);
             }
         });
+        // One that somebody else still holds can read more.
+        of_the_first.note_type("Later");
         let all = reads.rests_on();
-        assert_eq!(all.types, HashSet::from(["Note".into()]));
+        assert_eq!(all.types, HashSet::from(["Note".into(), "Later".into()]));
         assert_eq!(all.rows.len(), LINKS * 4);
-        assert!(reads.noted().from.len() <= LINKS);
+        assert!(reads.noted().from.len() <= LINKS * 2);
     }
 
     #[test]
