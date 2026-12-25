@@ -33,7 +33,7 @@ sign any value. SPLIT holds on every state (1,413,260 states).
 **The rule covers one change of the list, and it can wait forever.** If the old voter it needs is lost, no other
 signature can take its place. A stops for good, B signs x, C signs z. Either value could still have a majority, so
 the version is never decided, though B and C are alive (`stop`, STUCK in 3 steps). A second change is not modeled
-here. The branch `fed-model-rounds` replaces this rule with rounds that carry votes across changes. Build from that.
+here. `federation/SEQUENCE.md` replaces this rule. There a change of the list carries no votes. Build from that.
 
 Each restriction is needed. Dropping either one splits. The step counts below leave out learning the change, which
 the model no longer has as a step, because a voter may always wait:
@@ -110,14 +110,14 @@ Assumed, not shown:
 - **Promises are on disk before they are sent.** A voter that restarts and forgets its promise splits the version in
   9 steps, even though it kept its votes (`forget-promise`).
 - **A round has one proposer.** This model takes it as given and does not say how. The protocol in
-  `model/federation/ROUNDS.md` on the branch `fed-model-rounds` puts the proposer's node id in the round number.
+  `federation/SEQUENCE.md` puts the proposer's node id in the round number.
 - **Voters and proposers are honest.** Nothing here covers a voter that signs twice or a proposer that lies about the
   promises it holds.
 - A proposer reads the promises it holds at one moment.
 
 **The design text does not imply rounds.** Its signed vote holds the owner, record, record version, list version and
 hash, with no round, and it treats two different signatures at one version as proof of a fault. Rounds together with
-a change of the list, a second change and rival changes are checked on `fed-model-rounds`, not here.
+a change of the list, a second change and rival changes are checked by `federation/sequence.py`, not here.
 
 ## 5. A forked entry stands only if receipts from a majority of the voters cover it (fork)
 
@@ -145,6 +145,8 @@ flip: with two or more voters, a holder lets a2 stand on one receipt, then a rec
 again. With one voter it is the adopted rule. The adopted rule has no flip, so it is the better of the two.
 
 ## 6. Removing a key: what the voters sign and when a holder acts (fork, rounds)
+
+Sentences 13 and 15 of `federation/SEQUENCE.md` replace the rules of this section. What the runs here found still holds.
 
 A key is removed because it forked, or because it was wiped, lost or stolen with no fork in sight. The rules are the
 same. An earlier version of this file let voters sign only after they saw a fork, and did not say so.
