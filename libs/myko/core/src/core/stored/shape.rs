@@ -115,9 +115,7 @@ fn canonical(value: &Value) -> String {
             fields.sort_by_key(|(name, _)| *name);
             let fields: Vec<_> = fields
                 .into_iter()
-                .map(|(name, value)| {
-                    format!("{}:{}", Value::from(name.as_str()), canonical(value))
-                })
+                .map(|(name, value)| format!("{}:{}", Value::from(name.as_str()), canonical(value)))
                 .collect();
             format!("{{{}}}", fields.join(","))
         }
@@ -673,7 +671,10 @@ mod tests {
     fn what_is_not_known_is_never_a_text_that_somebody_states() {
         let line = format!("a: list<{}>", Shapes::unknown("why \"so\""));
         assert_eq!(unknown_in(&line).as_deref(), Some("why \"so\""));
-        for stated in [r#"a: string or "unknown ""#, r#"a: custom "unknown \"x\"" as "y""#] {
+        for stated in [
+            r#"a: string or "unknown ""#,
+            r#"a: custom "unknown \"x\"" as "y""#,
+        ] {
             assert_eq!(unknown_in(stated), None, "{stated}");
         }
     }

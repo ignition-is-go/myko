@@ -700,15 +700,18 @@ impl Reading<'_> {
         let Some((package, plain)) = name.split_once('/') else {
             return Ok(None);
         };
-        let taken = stored::sources()
-            .find(|(_, source)| source.package == package && source.name == plain);
-        let Some((linked, source)) = taken
-            .and_then(|(package, source)| Some((stored::linked().get(package)?, source)))
+        let taken =
+            stored::sources().find(|(_, source)| source.package == package && source.name == plain);
+        let Some((linked, source)) =
+            taken.and_then(|(package, source)| Some((stored::linked().get(package)?, source)))
         else {
             return Ok(None);
         };
         let majors = self.view.majors(package)?;
-        let level = majors.iter().filter(|(_, by)| **by <= until).map(|(major, _)| *major);
+        let level = majors
+            .iter()
+            .filter(|(_, by)| **by <= until)
+            .map(|(major, _)| *major);
         let ty = TypeName::new(package, plain, level.max().unwrap_or_default());
         let mut row = Map::new();
         for (field, major, value) in self.values(&ty, id, until)? {

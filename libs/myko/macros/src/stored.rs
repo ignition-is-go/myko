@@ -144,7 +144,8 @@ impl Parse for Was {
                  whether the shape is the same",
             ));
         };
-        names_each(&reads, until.base10_parse()?).map_err(|why| syn::Error::new(name.span(), why))?;
+        names_each(&reads, until.base10_parse()?)
+            .map_err(|why| syn::Error::new(name.span(), why))?;
         Ok(Self {
             name: LitStr::new(bare, name.span()),
             moved: Some((package.to_owned(), until, reads)),

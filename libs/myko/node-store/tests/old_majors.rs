@@ -13,7 +13,7 @@ mod common;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use builds::{BUILDS, Build, Running};
@@ -212,6 +212,177 @@ fn a_row_that_arrives_at_an_older_major_or_under_an_older_name_is_taken_in() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// A row can arrive under the old name after the new one was deleted.
+#[test]
+fn a_row_that_was_deleted_under_its_new_name_does_not_come_back() {
+    let folder = folder("deleted");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    one.set("Tag", &json!({ "id": "a", "label": "l" })).unwrap();
+    one.set("Draft", &json!({ "id": "a", "body": "b" }))
+        .unwrap();
+    one.close();
+    let mut three = Running::start(Build::Three);
+    three.open(&folder);
+    for ty in ["Tag", "Page"] {
+        three.del(ty, "a").unwrap();
+    }
+    three.close();
+
+    for (ty, field) in [("Tag", "label"), ("Draft", "body")] {
+        let old = TypeName::new("fixture-notes", ty, 3);
+        for (id, quoted) in [("a", "\"a\""), ("b", "\"b\"")] {
+            common::write_over_row(&folder, &old, id, &[("id", quoted), (field, "\"late\"")]);
+        }
+    }
+    let rows = json!({
+        "Tag": { "b": { "id": "b", "label": "late", "weight": 0 } },
+        "Page": { "b": { "id": "b", "body": "late", "pinned": false } },
+    });
+    for _ in 0..2 {
+        let found = three.open(&folder);
+        assert_eq!(found["rows"], rows, "only what nobody deleted");
+        assert_eq!(found["unregistered"], json!({}));
+        assert_eq!(found["health"], "None");
+        three.close();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Nothing holds the package, and still somebody has to know.
+#[test]
+fn a_row_that_does_not_decode_is_counted_in_the_health() {
+    let folder = folder("undecodable");
+    let mut three = Running::start(Build::Three);
+    three.open(&folder);
+    three.close();
+    let ty = TypeName::new("fixture-unread", "Loose", 2);
+    for id in ["a", "b"] {
+        let quoted = format!("\"{id}\"");
+        common::write_row(&folder, &ty, id, &[("id", &quoted), ("size", "5")]);
+    }
+    let found = three.open(&folder);
+    assert_eq!(found["held"], json!({}));
+    assert_eq!(found["undecodable"], json!({ "fixture-unread/Loose@2": 2 }));
+    let health = found["health"].as_str().unwrap();
+    assert!(
+        health.contains("2 of fixture-unread/Loose@2") && health.contains("expected a string"),
+        "{health}"
+    );
+    three.close();
+
+    // One that this build holds besides is there too.
+    let mut one = Running::start(Build::One);
+    let mark = TypeName::new("fixture-tags", "Mark", 1);
+    common::write_row(&folder, &mark, "a", &[("id", "\"a\""), ("at", "5")]);
+    let found = one.open(&folder);
+    let health = found["health"].as_str().unwrap();
+    assert!(health.contains("holds rows back"), "{health}");
+    one.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn an_undo_reaches_over_a_new_major_and_not_over_a_rename() {
+    let folder = folder("undo");
+    let mut one = Running::start(Build::One);
+    one.open(&folder);
+    let ranked = |rank: i64| json!({ "id": "a", "rank": rank, "note": "n" });
+    for (tx, ty, row) in [
+        ("made", "Ranked", ranked(7)),
+        ("moved", "Ranked", ranked(9)),
+        ("draft", "Draft", json!({ "id": "a", "body": "b" })),
+        ("tag", "Tag", json!({ "id": "a", "label": "l" })),
+        ("mark", "Mark", json!({ "id": "a", "at": 9 })),
+    ] {
+        assert_eq!(one.edit(tx, ty, &row, false), Ok(json!(1)));
+    }
+    let all = json!(["mark", "tag", "draft", "moved", "made"]);
+    assert_eq!(one.ask(&json!({ "do": "offered" })), Ok(all.clone()));
+    one.close();
+    let before = chrono::Utc::now().to_rfc3339();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let mut three = Running::start(Build::Three);
+    three.open(&folder);
+    // What was made under another name is not offered, and whoever asks for it
+    // is told.
+    let offered = three.ask(&json!({ "do": "offered" }));
+    assert_eq!(offered, Ok(json!(["moved", "made"])));
+    for (tx, name) in [
+        ("draft", "fixture-notes/Draft is fixture-notes/Page now"),
+        ("tag", "fixture-notes/Tag is fixture-tags/Tag now"),
+        ("mark", "fixture-first/Mark is fixture-tags/Mark now"),
+    ] {
+        let why = three.undo(tx, &format!("u-{tx}")).unwrap_err();
+        assert!(why.contains(name), "{why}");
+    }
+    // The field that is gone since is not in the row.
+    three.undo("moved", "u1").unwrap();
+    let was = json!({ "id": "a", "rank": { "value": 7, "unit": "Steps" } });
+    let history = three.ask(&json!({ "do": "history", "type": "Ranked", "id": "a" }));
+    assert_eq!(history.unwrap()[0], was);
+    // What came after the rename goes back to the row that was taken in.
+    for (tx, ty, row, was) in [
+        (
+            "tag2",
+            "Tag",
+            json!({ "id": "a", "label": "new", "weight": 4 }),
+            json!({ "a": { "id": "a", "label": "l", "weight": 0 } }),
+        ),
+        (
+            "page2",
+            "Page",
+            json!({ "id": "a", "body": "new", "pinned": true }),
+            json!({ "a": { "id": "a", "body": "b", "pinned": false } }),
+        ),
+    ] {
+        three.edit(tx, ty, &row, false).unwrap();
+        three.undo(tx, &format!("u-{tx}")).unwrap();
+        let now = chrono::Utc::now() + chrono::Duration::seconds(1);
+        let now = now.to_rfc3339();
+        let rows = three.ask(&json!({ "do": "replay", "type": ty, "until": now }));
+        assert_eq!(rows, Ok(was), "{ty}");
+    }
+    // The rows of a time before the rename are there under the name now.
+    for (ty, was) in [
+        (
+            "Page",
+            json!({ "a": { "id": "a", "body": "b", "pinned": false } }),
+        ),
+        (
+            "Tag",
+            json!({ "a": { "id": "a", "label": "l", "weight": 0 } }),
+        ),
+        ("Mark", json!({ "a": { "id": "a", "at": "9" } })),
+        (
+            "Ranked",
+            json!({ "a": { "id": "a", "rank": { "value": 9, "unit": "Steps" } } }),
+        ),
+    ] {
+        let rows = three.ask(&json!({ "do": "replay", "type": ty, "until": before }));
+        assert_eq!(rows, Ok(was), "{ty}");
+    }
+    three.close();
+
+    let found = three.open(&folder);
+    assert_eq!(
+        found["rows"],
+        json!({
+            "Ranked": { "a": was },
+            "Page": { "a": { "id": "a", "body": "b", "pinned": false } },
+            "Tag": { "a": { "id": "a", "label": "l", "weight": 0 } },
+            "Mark": { "a": { "id": "a", "at": "9" } },
+        })
+    );
+    three.undo("made", "u2").unwrap();
+    three.close();
+    let found = three.open(&folder);
+    assert_eq!(found["rows"]["Ranked"], Value::Null);
+    three.close();
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// The crate the row is under is not linked, and the one that takes it is held.
 #[test]
 fn a_row_that_cannot_be_moved_is_held_and_told() {
@@ -308,7 +479,26 @@ struct Said {
 #[derive(Debug, Default, Clone)]
 struct Model {
     levels: BTreeMap<&'static str, u32>,
+    /// Whether a build opened it that has other names.
+    is_split: bool,
     rows: BTreeMap<(&'static str, String), Said>,
+    /// The changes of each row since it has the name it has, the newest last.
+    /// One in a transaction has the row from before it.
+    changes: BTreeMap<(&'static str, String), Vec<Option<(String, Option<Said>)>>>,
+    /// The rows that were deleted under a name that their type took later.
+    deleted: BTreeSet<(&'static str, String)>,
+    /// Rows that arrived under an old name, by that and the name now, and that
+    /// are in the journal still.
+    late: BTreeMap<(&'static str, &'static str, String), Said>,
+}
+
+/// `said` of the row `ty` as the third build has it.
+fn of_three(ty: &str, said: &mut Said) {
+    match ty {
+        "Draft" | "Tag" | "Page" => said.more = Some(said.more.unwrap_or_default()),
+        "Ranked" => said.more = None,
+        _ => {}
+    }
 }
 
 const NOTES: [&str; 5] = ["Plain", "Ranked", "Dropped", "Draft", "Tag"];
@@ -356,29 +546,42 @@ impl Model {
             };
             self.levels.insert(package, major);
         }
+        if build >= Build::Three && !self.is_split {
+            // No change from before a rename is offered.
+            self.is_split = true;
+            self.deleted.clear();
+            self.changes
+                .retain(|(ty, _), _| !["Draft", "Tag", "Mark"].contains(ty));
+            for ((ty, _), all) in &mut self.changes {
+                for (_, before) in all.iter_mut().flatten() {
+                    before.iter_mut().for_each(|said| of_three(ty, said));
+                }
+            }
+        }
         if build >= Build::Three {
             self.levels.insert("fixture-first", 2);
             self.rows = std::mem::take(&mut self.rows)
                 .into_iter()
                 .map(|((ty, id), mut said)| {
-                    let ty = match ty {
-                        "Draft" => {
-                            said.more = Some(said.more.unwrap_or_default());
-                            "Page"
-                        }
-                        "Tag" => {
-                            said.more = Some(said.more.unwrap_or_default());
-                            "Tag"
-                        }
-                        "Ranked" => {
-                            said.more = None;
-                            "Ranked"
-                        }
-                        ty => ty,
-                    };
+                    of_three(ty, &mut said);
+                    let ty = if ty == "Draft" { "Page" } else { ty };
                     ((ty, id), said)
                 })
                 .collect();
+            for ((_, now, id), said) in std::mem::take(&mut self.late) {
+                let key = (now, id.clone());
+                match self.rows.get(&key) {
+                    Some(there) if *there != said => {
+                        let old = if now == "Page" { "Draft" } else { now };
+                        self.late.insert((old, now, id), said);
+                    }
+                    None if !self.deleted.contains(&key) => {
+                        self.changes.entry(key.clone()).or_default().push(None);
+                        self.rows.insert(key, said);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -412,6 +615,15 @@ impl Model {
             } else {
                 *unregistered.entry(name).or_default() += 1;
             }
+        }
+        for (old, ..) in self.late.keys() {
+            let name = format!("fixture-notes/{old}@{}", self.levels["fixture-notes"]);
+            let counts = if held.contains("fixture-notes") {
+                &mut kept
+            } else {
+                &mut unregistered
+            };
+            *counts.entry(name).or_default() += 1;
         }
         assert_eq!(found["rows"], json!(rows));
         assert_eq!(found["held"], json!(kept));
@@ -477,6 +689,7 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
     let folder = folder("random");
     let mut model = Model::default();
     let opens = 2 + dice.below(5);
+    let mut step = 0;
     for _ in 0..opens {
         let at = usize::try_from(dice.below(4)).unwrap();
         let build = BUILDS[at];
@@ -508,7 +721,21 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
                 "Plain", "Ranked", "Dropped", "Draft", "Page", "Tag", "Loose", "Early", "Mark",
             ];
             let ty = types[usize::try_from(dice.below(9)).unwrap()];
-            let Some((package, _)) = home(build, ty) else {
+            if dice.below(3) == 0 {
+                step += 1;
+                let mut rows: Vec<_> = model.changes.keys().cloned().collect();
+                rows.retain(|(ty, _)| {
+                    home(build, ty).is_some_and(|(package, _)| !held.contains(package))
+                });
+                if !rows.is_empty() {
+                    let below = u64::try_from(rows.len()).unwrap();
+                    let key = rows.swap_remove(usize::try_from(dice.below(below)).unwrap());
+                    let by = format!("undo-{step}");
+                    undo(&mut running[at], build, &mut model, key, &by, tally);
+                }
+                continue;
+            }
+            let Some((package, major)) = home(build, ty) else {
                 continue;
             };
             let id = format!("r{}", dice.below(4));
@@ -519,10 +746,14 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
             };
             let said = kept(build, ty, i64::try_from(dice.below(1000)).unwrap(), more);
             let is_del = dice.below(4) == 0;
-            let answer = if is_del {
-                running[at].del(ty, &id)
-            } else {
-                running[at].set(ty, &row(build, ty, &id, &said))
+            step += 1;
+            // It says at which major the row was.
+            let tx = format!("{major}-{step}");
+            let is_edit = dice.below(2) == 0;
+            let answer = match (is_edit, is_del) {
+                (true, _) => running[at].edit(&tx, ty, &row(build, ty, &id, &said), is_del),
+                (false, true) => running[at].del(ty, &id),
+                (false, false) => running[at].set(ty, &row(build, ty, &id, &said)),
             };
             if held.contains(package) {
                 let why = answer.unwrap_err();
@@ -532,15 +763,88 @@ fn history(seed: u64, running: &mut [Running; 4], tally: &mut BTreeMap<&'static 
             }
             answer.unwrap();
             *tally.entry("writes").or_default() += 1;
-            if is_del {
-                model.rows.remove(&key);
+            let before = if is_del {
+                model.rows.remove(&key)
             } else {
-                model.rows.insert(key, said);
+                model.rows.insert(key.clone(), said.clone())
+            };
+            if before == (!is_del).then_some(said) {
+                continue;
             }
+            if is_del {
+                model.deleted.insert(key.clone());
+            }
+            let change = is_edit.then_some((tx, before));
+            model.changes.entry(key).or_default().push(change);
         }
-        running[at].close();
+        if dice.below(6) == 0 {
+            // What was stored is there after a kill.
+            running[at].ask(&json!({ "do": "flush" })).unwrap();
+            std::mem::replace(&mut running[at], Running::start(build)).kill();
+            *tally.entry("killed after a flush").or_default() += 1;
+        } else {
+            running[at].close();
+        }
+        if model.is_split && dice.below(3) == 0 {
+            late(&folder, &mut model, &mut dice);
+            *tally.entry("late rows").or_default() += 1;
+        }
     }
     std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Undoes the newest change of a row, when it is one of a transaction.
+fn undo(
+    running: &mut Running,
+    build: Build,
+    model: &mut Model,
+    key: (&'static str, String),
+    by: &str,
+    tally: &mut BTreeMap<&'static str, u64>,
+) {
+    let Some(changes) = model.changes.get_mut(&key) else {
+        return;
+    };
+    match changes.last() {
+        Some(Some((tx, before))) => {
+            running.undo(tx, by).unwrap();
+            if let Some(before) = before {
+                model.rows.insert(key.clone(), before.clone());
+            } else {
+                model.rows.remove(&key);
+                model.deleted.insert(key.clone());
+            }
+            let (_, major) = home(build, key.0).unwrap();
+            if !tx.starts_with(&format!("{major}-")) {
+                *tally.entry("undone over a raise").or_default() += 1;
+            }
+            changes.pop();
+            *tally.entry("undone").or_default() += 1;
+        }
+        Some(None) => {
+            // Somebody wrote after it.
+            let Some((tx, _)) = changes.iter().flatten().next_back() else {
+                return;
+            };
+            running.undo(tx, by).unwrap_err();
+            *tally.entry("undos refused").or_default() += 1;
+        }
+        None => {}
+    }
+}
+
+/// Writes a row as an older build on another node does, which knows only the
+/// old name of its type.
+fn late(folder: &Path, model: &mut Model, dice: &mut Dice) {
+    let (old, now, field) =
+        [("Draft", "Page", "body"), ("Tag", "Tag", "label")][usize::from(dice.below(2) == 0)];
+    let id = format!("r{}", dice.below(4));
+    let number = i64::try_from(dice.below(3)).unwrap();
+    let ty = TypeName::new("fixture-notes", old, model.levels["fixture-notes"]);
+    let (quoted, text) = (format!("\"{id}\""), format!("\"{number}\""));
+    common::write_over_row(folder, &ty, &id, &[("id", &quoted), (field, &text)]);
+    let more = Some(0);
+    model.late.insert((old, now, id), Said { number, more });
 }
 
 #[test]

@@ -461,9 +461,9 @@ impl Part {
 impl fmt::Display for File {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Some(major) = self.major() else {
-            return self.starts_at.map_or(Ok(()), |major| {
-                writeln!(formatter, "first major {major}")
-            });
+            return self
+                .starts_at
+                .map_or(Ok(()), |major| writeln!(formatter, "first major {major}"));
         };
         writeln!(formatter, "{ABOUT}\nmajor {major}")?;
         if self.takes_zero {

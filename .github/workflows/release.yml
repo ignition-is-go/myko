@@ -95,6 +95,10 @@ jobs:
           cargo update --workspace
           cargo fmt --all
           bun install
+          # Closes the newest major of each stored-types.txt, and stops here
+          # when a changed type would go out in a release that is not a
+          # breaking one. There is no tag yet. See docs/stored-types.md.
+          MYKO_STORED_TYPES=release cargo test --workspace --test stored_types
           git add -A
           git commit -m "chore(release): v$VERSION"
           git tag "v$VERSION" -m "Release $VERSION"

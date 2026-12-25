@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     io::{BufRead, Write},
     sync::Arc,
+    time::{Duration, SystemTime},
 };
 
 #[cfg(feature = "early")]
@@ -16,8 +17,20 @@ use fixture_notes as _;
 use fixture_tags as _;
 use fixture_unread as _;
 use myko::{
-    common::to_value::ToValue as _, event::MEvent, report::EntityTreeExport, server::DurableStore,
+    command::{CommandContext, CommandHandler as _},
+    common::to_value::ToValue as _,
+    entities::undo::UndoTransaction,
+    event::{MEvent, MEventType},
+    prelude::EventPublishing as _,
+    report::EntityTreeExport,
+    request::RequestContext,
+    server::DurableStore,
     stored,
+    wire::QueryWindow,
+};
+use myko_auth::{
+    AuthError, AuthSession, AuthenticatedIdentity, AuthorizationRequest, Authorizer, Principal,
+    PrincipalKind,
 };
 use myko_node_store::NodeStore;
 use myko_server::MykoServer;
@@ -26,6 +39,38 @@ use serde_json::{Value, json};
 struct Open {
     store: Arc<NodeStore>,
     server: MykoServer,
+}
+
+struct Allow;
+
+impl Authorizer for Allow {
+    fn authorize(
+        &self,
+        _: &AuthenticatedIdentity,
+        _: AuthorizationRequest<'_>,
+    ) -> Result<(), AuthError> {
+        Ok(())
+    }
+}
+
+/// A command of the one user there is, in the transaction `tx`.
+fn command_of(server: &MykoServer, tx: &str) -> CommandContext {
+    let identity = AuthenticatedIdentity {
+        user_id: Some("ann".into()),
+        principal: Principal {
+            issuer: "test".into(),
+            subject: "ann".into(),
+            kind: PrincipalKind::User,
+        },
+        client_id: None,
+        scopes: vec![],
+        delegation: vec![],
+        claims: Value::Null,
+        expires_at: SystemTime::now() + Duration::from_hours(1),
+    };
+    let request = RequestContext::from_client(tx.into(), "socket".into(), server.host_id)
+        .with_auth(Some(AuthSession::new(identity, Arc::new(Allow))));
+    CommandContext::new("Edit".into(), Arc::new(request), Arc::new(server.ctx()))
 }
 
 fn open(folder: &str) -> Result<(Open, Value), String> {
@@ -57,11 +102,14 @@ fn open(folder: &str) -> Result<(Open, Value), String> {
 fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
     let command: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
     let text = |name: &str| command[name].as_str().unwrap_or_default();
-    let store = || {
-        open_store
-            .as_ref()
-            .map(|open| &open.store)
-            .ok_or("no store is open")
+    let opened = || open_store.as_ref().ok_or("no store is open");
+    let store = || opened().map(|open| &open.store);
+    let change = |source: String| {
+        let mut event = MEvent::set_from_value(text("type"), command["row"].clone(), &source);
+        if command["del"] == json!(true) {
+            event.change_type = MEventType::DEL;
+        }
+        event
     };
     match text("do") {
         "open" => {
@@ -69,17 +117,76 @@ fn answer(open_store: &mut Option<Open>, line: &str) -> Result<Value, String> {
             *open_store = Some(opened);
             Ok(answer)
         }
-        "set" | "del" => {
-            let source = store()?.host_id().to_string();
-            let mut event = MEvent::set_from_value(text("type"), command["row"].clone(), &source);
-            if text("do") == "del" {
-                event.change_type = myko::event::MEventType::DEL;
-            }
-            store()?
+        // A write of nobody, as a store gets it.
+        "set" => {
+            let Open { store, server } = opened()?;
+            let ty = text("type");
+            let event = change(store.host_id().to_string());
+            let is_del = event.change_type == MEventType::DEL;
+            store
                 .persister()
                 .persist(event)
                 .map_err(|error| error.message)?;
+            let context = server.ctx();
+            let rows = context.registry.get_or_create(ty);
+            let id = command["row"]["id"].as_str().unwrap_or_default();
+            if is_del {
+                rows.remove(&id.into());
+            } else if let Some(parse) = context.handler_registry.item_parser(ty) {
+                let item = parse(command["row"].clone()).map_err(|error| error.to_string())?;
+                rows.insert(item.id(), item);
+            }
             Ok(Value::Null)
+        }
+        // A transaction of one write, by a user.
+        "edit" => {
+            let Open { store, server } = opened()?;
+            let event = change(store.host_id().to_string());
+            let context = command_of(server, text("tx"));
+            let written = context
+                .emit_event_batch(vec![event])
+                .map_err(|error| error.message)?;
+            Ok(json!(written))
+        }
+        "undo" => {
+            let undo = UndoTransaction {
+                transaction_id: text("tx").into(),
+            };
+            undo.execute(command_of(&opened()?.server, text("by")))
+                .map(|_| Value::Null)
+                .map_err(|error| error.message)
+        }
+        "offered" => {
+            store()?.flush()?;
+            let history = store()?.history().ok_or("no history")?;
+            let page = history.user_transaction_page(&"ann".into(), None, 200)?;
+            Ok(page.iter().map(|one| json!(one.transaction_id)).collect())
+        }
+        // The changes of one row that are in its history, and the rows of its
+        // type as they were at a time.
+        "history" => {
+            store()?.flush()?;
+            let history = store()?.history().ok_or("no history")?;
+            let id = command["id"].as_str().unwrap_or_default();
+            let window = QueryWindow {
+                offset: 0,
+                limit: 100,
+            };
+            let key = myko::server::HistoryEntityKey::new(text("type"), id);
+            let page = history.entity_history_page(&key, &window)?;
+            Ok(page.events.iter().map(|one| one.event.item.clone()).collect())
+        }
+        "replay" => {
+            store()?.flush()?;
+            let history = store()?.history().ok_or("no history")?;
+            let context = opened()?.server.ctx();
+            let then = history.replay_to_store(text("until"), &context.handler_registry)?;
+            let rows = then.get(text("type"));
+            let rows = rows.into_iter().flat_map(|all| all.snapshot());
+            Ok(rows
+                .map(|(id, item)| (id.to_string(), item.to_value()))
+                .collect::<serde_json::Map<_, _>>()
+                .into())
         }
         "flush" => store()?.flush().map(|()| Value::Null),
         "close" => {

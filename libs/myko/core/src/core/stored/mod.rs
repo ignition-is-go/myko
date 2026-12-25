@@ -20,23 +20,69 @@
 //!
 //! After that the same command records every change. The test fails until it
 //! was run, and it names each reader that is missing.
+//! `docs/stored-types.md` in the repository says what to do for each change.
+//!
+//! # A major is open until a release has it
+//!
+//! A change opens a major, and more changes go into it. The release closes it
+//! with `MYKO_STORED_TYPES=release`, which runs before the tag is made. A
+//! closed major has a seal over its text and that of all before it, so what a
+//! merge puts into one is refused. The version of the crate decides nothing
+//! here. It only gives a new major its number, and a release its name.
+//!
+//! # A name is of one type for good
+//!
+//! The rows of a type that is gone, or that has another name now, can still be
+//! in a store or arrive from an older build. So no other type gets the name.
 //!
 //! # What a shape is
 //!
 //! It is what serde writes and reads: the name of each field on the wire, its
-//! type, whether it may be missing, its default and its aliases, how an enum
-//! is tagged, its variants, and the same for every type inside, whichever
+//! type, whether it may be missing, the value it then has, its aliases, how an
+//! enum is tagged, its variants, and the same for every type inside, whichever
 //! crate defines it. `#[derive(Stored)]` takes it from the definition, and
 //! `#[myko_item]` and `#[myko_subtype]` derive it.
 //!
-//! The Rust name of a type inside plays no part, nor does the order of fields.
-//! A type whose serde is written by hand has no shape that can be known. Its
-//! author states one, as `#[stored_as("...")]` on the field or with
-//! [`stored_as!`](crate::stored_as), and changes that text when the form
-//! changes. The check fails while one is not stated.
+//! The Rust name of a type inside plays no part, nor does the order of fields
+//! or the order in which the types are found. A type whose serde is written by
+//! hand has no shape that can be known. Its author states one, as
+//! `#[stored_as("...", sample = value)]` or with
+//! [`stored_as!`](crate::stored_as), and the file records the stored text of
+//! the sample.
 //!
-//! Two equal shapes can still differ in meaning, as when a number changes its
-//! unit. Nothing can tell that from the definition.
+//! # What a definition does not show
+//!
+//! Each of these changes what is stored, or what it means, while the fields of
+//! the type stay as they are.
+//!
+//! | Change | |
+//! | --- | --- |
+//! | the value of a default, by its attribute or in the function or `Default` it calls | recorded |
+//! | a field is left out of a row at times, with `skip_serializing_if` | recorded |
+//! | the tag or the name that serde writes for a struct or an enum | recorded |
+//! | aliases, `flatten`, `deny_unknown_fields`, `transparent` | recorded |
+//! | the text of a sample of a form that is stated by hand | recorded |
+//! | a field that is left out and has no default | refused |
+//! | a default that is another value each time | refused, until `#[stored_default("...")]` says what it is |
+//! | a type or a field with its own serde functions, or `from` and `into` two types | refused, until its form is stated |
+//! | a name that another type had | refused |
+//! | two types that say they were the same one | refused, across the crates that a program links |
+//! | an edit of a major that a release has | refused |
+//! | a published crate with an open major | does not compile |
+//! | one reader for a moved type that had two shapes there | refused when the program links the old crate, else silent |
+//! | the unit or the meaning of a value | silent, state it with `stored_as` |
+//! | a form that is stated by hand changes for values that are not its samples | silent |
+//! | a hand-written `impl Stored` that says what is not so | silent |
+//! | the code of a conversion with `from` and `into` one type | silent |
+//! | the code of a deserializer, which reads the same text as another value | silent |
+//! | what a default is that `#[stored_default]` states | silent |
+//! | what is inside a field of any JSON | silent |
+//! | a reader that a release has gives another value | silent, and rows that were raised keep the old one |
+//! | the serde of a type of another crate that this one has a form for | silent, the tests of `kinds.rs` pin those of today |
+//! | the file and its release are both taken back | silent |
+//! | rows of a build of an open major, whose types change again | silent, the store warns at its start |
+//! | the crate has another name | its rows are of no type that is known, which the store counts and logs |
+//! | the order of two flattened types that have a field in common | silent |
 
 mod check;
 mod file;

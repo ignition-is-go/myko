@@ -190,3 +190,51 @@ tuples! {
     (A, B, C, D, E);
     (A, B, C, D, E, F);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use serde::{Serialize, de::DeserializeOwned};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn is<T: Stored + Serialize + DeserializeOwned>(form: &str, text: &Value) {
+        assert_eq!(T::stored(&mut Shapes::default()), form);
+        let read: T = serde_json::from_value(text.clone()).unwrap_or_else(|error| {
+            panic!("{form} does not read {text}: {error}");
+        });
+        assert_eq!(
+            serde_json::to_value(read).ok().as_ref(),
+            Some(text),
+            "{form}"
+        );
+    }
+
+    /// Another crate decides what is stored for these. When one of them stores
+    /// something else, its form here needs another text.
+    #[test]
+    #[allow(clippy::panic, reason = "a test")]
+    fn the_types_of_other_crates_are_stored_as_their_form_says() {
+        is::<Duration>("duration", &json!({ "secs": 1, "nanos": 5 }));
+        is::<std::time::SystemTime>(
+            "system time",
+            &json!({ "secs_since_epoch": 1, "nanos_since_epoch": 5 }),
+        );
+        is::<std::net::IpAddr>("ip", &json!("::1"));
+        is::<std::net::Ipv4Addr>("ipv4", &json!("10.0.0.1"));
+        is::<std::net::Ipv6Addr>("ipv6", &json!("::1"));
+        is::<std::net::SocketAddr>("socket address", &json!("10.0.0.1:80"));
+        is::<uuid::Uuid>("uuid", &json!("6d796b6f-2073-746f-7265-642074797065"));
+        is::<chrono::NaiveDate>("date", &json!("2026-12-24"));
+        is::<chrono::NaiveTime>("time", &json!("10:11:12.500"));
+        is::<chrono::NaiveDateTime>("date and time", &json!("2026-12-24T10:11:12.500"));
+        is::<chrono::DateTime<chrono::Utc>>("instant", &json!("2026-12-24T10:11:12.500Z"));
+        is::<Option<Vec<[u8; 2]>>>("list<[u8; 2]>?", &json!([[1, 2]]));
+        is::<BTreeMap<u8, BTreeSet<char>>>("map<u8, set<char>>", &json!({ "1": ["a"] }));
+        is::<(bool, f64, ())>("(bool, f64, null)", &json!([true, 0.5, null]));
+        #[cfg(feature = "ordered-float")]
+        is::<ordered_float::OrderedFloat<f64>>("f64", &json!(0.5));
+    }
+}

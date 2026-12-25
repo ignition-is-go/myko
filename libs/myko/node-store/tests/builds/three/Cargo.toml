@@ -21,6 +21,7 @@ fixture-notes = { path = "notes" }
 fixture-tags = { path = "tags" }
 fixture-unread = { path = "unread" }
 myko.workspace = true
+myko-auth = { path = "../../../../auth" }
 myko-node-store = { path = "../../.." }
 myko-server = { path = "../../../../server", default-features = false }
 serde_json.workspace = true

@@ -170,7 +170,12 @@ fn a_major_is_above_the_newest_whatever_the_version_scheme() -> Checked {
     const FIRST: &[Reads] = &[reads(1), reads(4)];
     for (made, changed, closed, expected) in [
         ("0.9.0", "0.9.0", "0.10.0", [1, 2, 3]),
-        ("4.0.0-canary.1", "4.0.0-canary.1", "4.0.0-canary.2", [4, 5, 6]),
+        (
+            "4.0.0-canary.1",
+            "4.0.0-canary.1",
+            "4.0.0-canary.2",
+            [4, 5, 6],
+        ),
         ("4.2.0", "4.2.0", "5.0.0", [4, 5, 6]),
         ("0.0.0", "0.0.0", "0.0.0", [1, 2, 3]),
         ("0.0.0-dev", "0.0.0-dev", "0.0.0-dev", [1, 2, 3]),
@@ -206,13 +211,19 @@ fn a_crate_without_versions_follows_the_file() -> Checked {
         &code(version, vec![item::<One>("Note", &[], &[])], &[]),
         &File::default(),
     )?;
-    file = written(&code(version, vec![item::<Two>("Note", FIRST, &[])], &[]), &file)?;
+    file = written(
+        &code(version, vec![item::<Two>("Note", FIRST, &[])], &[]),
+        &file,
+    )?;
     let three = || vec![item::<Three>("Note", FIRST, &[])];
     file = written(&code(version, three(), &[]), &file)?;
     assert_eq!(file.major(), Some(2), "both are of the release to come");
     let file = released(version, three(), &file)?;
     assert_eq!(released(version, three(), &file)?, file);
-    let later = written(&code(version, vec![item::<Two>("Note", &[], &[])], &[]), &file)?;
+    let later = written(
+        &code(version, vec![item::<Two>("Note", &[], &[])], &[]),
+        &file,
+    )?;
     assert_eq!(later.major(), Some(3));
     Ok(())
 }
@@ -242,7 +253,10 @@ fn a_release_of_a_change_says_that_it_breaks() -> Checked {
         let file = written(&code(made, two(), &[]), &first)?;
         assert_eq!(released(now, two(), &file).is_ok(), may, "{made} {now}");
         // What did not change goes out in any release.
-        assert_eq!(released(now, vec![item::<One>("Note", &[], &[])], &first)?, first);
+        assert_eq!(
+            released(now, vec![item::<One>("Note", &[], &[])], &first)?,
+            first
+        );
         // Nor does one go out whose file is not up to date.
         let old = vec![item::<One>("Note", &[], &[])];
         assert!(released("9.0.0", old, &file).is_err());
@@ -338,7 +352,6 @@ fn a_type_that_vanishes_is_accounted_for() -> Checked {
     let wrong = other.problems(&file).concat();
     assert!(wrong.contains("reads(1 = ...))]` on Entry"), "{wrong}");
 
-
     const GONE: &[Gone] = &[Gone {
         name: "Note",
         reads: &[],
@@ -398,7 +411,10 @@ fn a_name_is_never_given_to_another_type() -> Checked {
         item::<One>("Page", &[], WAS_NOTE),
     ];
     let wrong = releases(vec![(note(), &[]), (two, &[])]).unwrap_err();
-    assert!(wrong.concat().contains("both say they were Note"), "{wrong:?}");
+    assert!(
+        wrong.concat().contains("both say they were Note"),
+        "{wrong:?}"
+    );
     // One that was taken is not taken again.
     let later = vec![
         item::<One>("Entry", &[], &[]),
@@ -438,19 +454,28 @@ fn a_type_has_its_own_name_again() -> Checked {
     };
     assert_eq!((source.name.as_str(), source.now), ("Entry", "Note"));
     assert_eq!(linked.took(source), Some(3));
-    assert_eq!(linked.bring(source, 2, "rank", b"3"), Ok(Some(b"3".to_vec())));
+    assert_eq!(
+        linked.bring(source, 2, "rank", b"3"),
+        Ok(Some(b"3".to_vec()))
+    );
 
     // One that was gone comes back only as itself.
     let label = || vec![item::<Tag>("Label", &[], &[])];
     let file = releases(vec![
         (vec![item::<One>("Note", &[], &[])], &[]),
         (label(), GONE_NOTE),
-        (note(FIRST, WAS_NOTE).into_iter().chain(label()).collect(), &[]),
+        (
+            note(FIRST, WAS_NOTE).into_iter().chain(label()).collect(),
+            &[],
+        ),
     ])?;
     assert_eq!(file.major(), Some(3));
     let now = code("0.0.0-dev", note(FIRST, WAS_NOTE), &[]);
     let linked = Linked::new(file, &now, Vec::new());
-    assert_eq!(linked.read("Note", 2, "rank", b"3"), Ok(Some(b"6".to_vec())));
+    assert_eq!(
+        linked.read("Note", 2, "rank", b"3"),
+        Ok(Some(b"6".to_vec()))
+    );
     assert!(linked.sources("notes").is_empty());
     Ok(())
 }
@@ -553,8 +578,18 @@ fn what_changes_a_row_changes_the_shape() -> Checked {
     let plainly = || item::<Plainly>("Note", &[], &[]);
     for (what, old, new, is) in [
         ("a default", one(), plainly(), true),
-        ("its value", plainly(), item::<ByValue>("Note", &[], &[]), true),
-        ("left out", plainly(), item::<LeftOut>("Note", &[], &[]), true),
+        (
+            "its value",
+            plainly(),
+            item::<ByValue>("Note", &[], &[]),
+            true,
+        ),
+        (
+            "left out",
+            plainly(),
+            item::<LeftOut>("Note", &[], &[]),
+            true,
+        ),
         ("a tag", one(), item::<Marked>("Note", &[], &[]), true),
         (
             "its name",
@@ -625,7 +660,14 @@ fn the_file_does_not_depend_on_the_order_of_the_types() -> Checked {
         || item::<HoldsRight>("HoldsRight", &[], &[]),
     ];
     let mut texts = BTreeSet::new();
-    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
         let items = order.into_iter().map(|at: usize| all[at]()).collect();
         let file = written(&code("1.0.0", items, &[]), &File::default())?;
         texts.insert(file.to_string());
@@ -843,7 +885,13 @@ fn a_reader_of_a_moved_type_takes_one_shape() -> Checked {
     let changed = releases(vec![
         (vec![item::<One>("Note", &[], &[])], &[]),
         (vec![item::<Two>("Note", FIRST, &[])], &[]),
-        (label(), &[Gone { name: "Note", reads: FIRST }]),
+        (
+            label(),
+            &[Gone {
+                name: "Note",
+                reads: FIRST,
+            }],
+        ),
     ])?;
     let before = code("0.0.0-dev", label(), &[]);
     let odds = |was, second: &'static [Was]| {

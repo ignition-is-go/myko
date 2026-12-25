@@ -240,9 +240,7 @@ impl Reading<'_> {
                     continue;
                 };
                 let found = match &ty {
-                    Some(ty) => self
-                        .row(ty, &id, place.number)?
-                        .map(|row| (&*name, row)),
+                    Some(ty) => self.row(ty, &id, place.number)?.map(|row| (&*name, row)),
                     None => self.earlier_row(&name, &id, place.number)?,
                 };
                 let Some((name, row)) = found else {

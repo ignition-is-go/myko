@@ -120,8 +120,7 @@ impl Code {
             return None;
         }
         let last = base.latest(name);
-        let is_back =
-            entry.was.contains(last) && (last == name || !self.stored.contains_key(last));
+        let is_back = entry.was.contains(last) && (last == name || !self.stored.contains_key(last));
         let what = if last == name {
             "a type that is gone".to_owned()
         } else {
@@ -159,13 +158,15 @@ impl Code {
             // Either it has the name still, or it is gone and comes back.
             return Ok(old != name || !base.newest().contains_key(name));
         }
-        let takes_last = || self.stored.get(name).is_some_and(|one| one.was.contains(last));
+        let takes_last = || {
+            self.stored
+                .get(name)
+                .is_some_and(|one| one.was.contains(last))
+        };
         if last == name || takes_last() {
             return Ok(false);
         }
-        Err(format!(
-            "{name} says it was {old}, and {old} is now {last}"
-        ))
+        Err(format!("{name} says it was {old}, and {old} is now {last}"))
     }
 
     /// What changed since the newest major of `base`, or why that cannot be

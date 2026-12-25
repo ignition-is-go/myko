@@ -147,7 +147,17 @@ impl Running {
     }
 
     pub fn del(&mut self, ty: &str, id: &str) -> Result<Value, String> {
-        self.ask(&json!({ "do": "del", "type": ty, "row": { "id": id } }))
+        self.ask(&json!({ "do": "set", "del": true, "type": ty, "row": { "id": id } }))
+    }
+
+    /// Writes one row in a transaction of a user.
+    pub fn edit(&mut self, tx: &str, ty: &str, row: &Value, del: bool) -> Result<Value, String> {
+        self.ask(&json!({ "do": "edit", "tx": tx, "type": ty, "row": row, "del": del }))
+    }
+
+    /// Undoes the transaction `tx` in another one, `by`.
+    pub fn undo(&mut self, tx: &str, by: &str) -> Result<Value, String> {
+        self.ask(&json!({ "do": "undo", "tx": tx, "by": by }))
     }
 
     pub fn close(&mut self) {
