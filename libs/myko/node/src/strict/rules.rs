@@ -704,7 +704,19 @@ fn a_proposer_counts_votes_for_its_own_proposal() -> Outcome {
     ] {
         assert_eq!(attempt.voted(&a.line, wrong), None);
     }
-    let done = attempt.voted(&a.line, vote(&one, &x, C)).ok_or("three")?;
+    // One more vote makes the majority, and its signature has to match.
+    let of_c = vote(&one, &x, C);
+    for wrong in [
+        vote(&one, &sets(&a.line, "y")?, C),
+        vote(&term(2, A), &x, C),
+        Vote {
+            signature: vote(&one, &x, D).signature,
+            ..of_c
+        },
+    ] {
+        assert_eq!(attempt.voted(&a.line, wrong), None);
+    }
+    let done = attempt.voted(&a.line, of_c).ok_or("three")?;
     assert_eq!(done.decision, x);
     assert_eq!(done.verify(founding(), a.line.list().1), Ok(()));
     Ok(())

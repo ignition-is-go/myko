@@ -537,6 +537,7 @@ fn only_a_voter_is_told_what_another_reads() -> Outcome {
     let none = Message::Stated {
         owner,
         finished,
+        admission: w.mesh.node(b)?.admission(),
         said: myko_entry::Said::default(),
     };
     let step = w.mesh.node_mut(a)?.answer(b_id, none)?;

@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet, btree_map::Entry as MapEntry};
 use myko_entry::{
     Acceptance, Act, Admission, Authority, Backing, Beside, ChainHead, ChainId, Content, Control,
     Cut, Decided, Decision, DecisionId, Entry, EntryId, Finished, Following, Keeps, KeptVote,
-    KeyRemoval, Leaf, ListChange, ListRefused, Majors, Marked, Message, Motion, NextList, NodeId,
-    NodeList, OtherList, OwnRound, PrincipalId, PublicKey, ReceiptStatement, RecordChange,
+    KeyRemoval, Leaf, ListChange, ListRefused, Majors, Marked, Member, Message, Motion, NextList,
+    NodeId, NodeList, OtherList, OwnRound, PrincipalId, PublicKey, ReceiptStatement, RecordChange,
     RecordId, RecordVersion, RemovalRefused, Root, Round, Said, Salt, SignedReads, Signer,
     StatedReceipts, Strict, Term, WallTime, Wants, is_majority,
 };
@@ -219,6 +219,10 @@ pub struct Deciding {
     uncarried: BTreeMap<DecisionId, Finished>,
     /// The way down from the end of a list that this node is behind.
     pub descents: BTreeMap<PrincipalId, Descent>,
+    /// The admission that each node last said it has. What it accepted under
+    /// another one counts no more (12). It is not stored, and neither is what a
+    /// node accepted.
+    admissions: BTreeMap<NodeId, Admission>,
     /// Notes that the next commit takes along.
     with_next: Vec<Note>,
 }
@@ -541,6 +545,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
         let message = Message::Behind {
             owner,
             finished: voter.line.newest(),
+            admission: self.admission,
         };
         // NOTE(ts): the entries may tell of a newer list than the line does.
         let known = self.engine.newest_list(&owner).map(|(_, nodes)| nodes);
@@ -622,11 +627,34 @@ impl<J: Journal, S: Signer> Node<J, S> {
         if let Message::Leads { from: at, to, .. } = message {
             return Ok(self.shows_the_way(owner, from, at, to)?);
         }
-        if let Message::Stated { finished, said, .. } = message {
+        if let Message::Stated {
+            finished,
+            admission,
+            said,
+            ..
+        } = message
+        {
+            self.deciding.admissions.insert(from, admission);
             return self.hears(owner, from, finished, said);
         }
-        if let Message::Behind { finished, .. } = message {
-            return Ok(self.brings(owner, from, finished)?.into());
+        if let Message::Behind {
+            finished,
+            admission,
+            ..
+        } = message
+        {
+            self.deciding.admissions.insert(from, admission);
+            let mut step = Step::from(self.brings(owner, from, finished)?);
+            let wants_another = self
+                .deciding
+                .tries
+                .get(&owner)
+                .and_then(|trying| trying.wishes.list.as_ref()?.voter(&from))
+                .is_some_and(|member| member.admission != admission);
+            if wants_another {
+                step.join(self.go_on(owner)?);
+            }
+            return Ok(step);
         }
         let Some(seat) = self.seat(owner) else {
             return Ok(Step::default());
@@ -743,6 +771,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 .deciding
                 .known(&owner)
                 .map_or_else(|| DecisionId::founding(&owner), |voter| voter.line.newest()),
+            admission: self.admission,
         }
     }
 
@@ -752,7 +781,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
         self.forgotten.get_or_insert(mark);
         self.renew_admission()?;
         self.deciding.tries.clear();
-        Ok(Outcome::Forgotten(mark).into())
+        // NOTE(ts): what it accepted before counts no more once the others hear
+        // of the new admission.
+        let mut step = Step::from(Outcome::Forgotten(mark));
+        for owner in self.deciding.voters.keys().copied().collect::<Vec<_>>() {
+            step.join(self.catch_up(owner)?);
+        }
+        Ok(step)
     }
 
     /// Whether the entry `id` shows a vote of this node that its journal does
@@ -783,6 +818,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
             .and_then(|seat| seat.forgotten_behind(&decided));
         if let Some(mark) = forgotten {
             let _ = self.forgot(mark)?;
+            // NOTE(ts): nobody sends what that says, so nobody was told.
+            self.deciding.told_behind.clear();
         }
         Ok(())
     }
@@ -1021,6 +1058,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             Message::Stated {
                 owner,
                 finished,
+                admission: self.admission,
                 said,
             },
         ))
@@ -1771,6 +1809,26 @@ impl<J: Journal, S: Signer> Node<J, S> {
                     gathered.accepted_for = Some((list, nodes.clone()));
                     gathered.acceptances.clear();
                 }
+                let has_admission = |member: &Member| {
+                    let now = if member.node == id {
+                        Some(&self.admission)
+                    } else {
+                        self.deciding.admissions.get(&member.node)
+                    };
+                    now.is_none_or(|now| *now == member.admission)
+                };
+                if let Some(voter) = ListChange::left_out(old, nodes, has_admission) {
+                    trying.wishes.list = None;
+                    gathered.accepted_for = None;
+                    trying.asked.retain(|_, (_, wants)| wants.accepts.is_none());
+                    outcomes.push(Outcome::Refused(
+                        DecisionRefused::List(ListRefused::AdmissionReplaced(voter)).into(),
+                    ));
+                    return self.build(owner, outcomes);
+                }
+                gathered
+                    .acceptances
+                    .retain(|node, _| nodes.member(node).is_some_and(has_admission));
                 let by: BTreeSet<NodeId> = gathered.acceptances.keys().copied().collect();
                 if !ListChange::is_accepted(old, nodes, &by) {
                     wants.accepts = Some(nodes.clone());

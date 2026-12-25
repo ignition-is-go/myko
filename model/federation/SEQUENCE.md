@@ -410,6 +410,8 @@ that nobody votes on is 940 bytes. In a decision of 1,000 changes each entry has
   changes to the one that holds the round. Claims are put together in one decision.
 - **A sole voter** decides with one vote, one commit and no message. The code decides each change when it is asked for,
   so several share a commit only when the journal puts commits together. The signature of the entry is one more.
+  Most of its time in memory goes into signatures, two that it makes and two that it checks (measured). It decides as
+  well while an entry of its own line is not written yet, since it can write that entry itself.
 - **A decision that nobody finishes** blocks every strict change of that owner, and nothing else. Any voter with a
   majority in reach finishes it in two round trips.
 

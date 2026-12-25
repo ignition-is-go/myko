@@ -65,8 +65,8 @@ pub mod reference;
 use std::{cell::OnceCell, collections::BTreeMap};
 
 use myko_entry::{
-    Access, Act, ActsBy, Backing, Beside, ChainHead, ChainId, Change, Content, Control, Decided, Leaf,
-    DecisionId, Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Malformed,
+    Access, Act, ActsBy, Backing, Beside, ChainHead, ChainId, Change, Content, Control, Decided,
+    DecisionId, Delivery, Durable, EntryId, Following, Grant, Holder, KeyRemoval, Leaf, Malformed,
     Member, Motion, NodeId, NodeList, Opened, Place, PrincipalId, PublicKey, Receipt, RecordId,
     RecordVersion, Removal, Removed, Roles, Root, RuleSet, Sequence, Span, Statement, Strict,
     WallTime, is_majority,

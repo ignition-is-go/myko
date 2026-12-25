@@ -52,9 +52,9 @@ mod sequence_readers;
 use std::collections::{BTreeMap, BTreeSet};
 
 use myko_entry::{
-    Act, ChainHead, ChainId, Content, Control, Cut, Decision, DecisionId, Delivery, Entry, EntryId,
-    Finished, Keeps, KeptVote, Leaf, Majors, Message, Motion, NodeId, NodeList, Opened, OwnRound,
-    Place, PrincipalId, Promise, RecordVersion, Root, Round, TypeName,
+    Act, Admission, ChainHead, ChainId, Content, Control, Cut, Decision, DecisionId, Delivery,
+    Entry, EntryId, Finished, Keeps, KeptVote, Leaf, ListRefused, Majors, Message, Motion, NodeId,
+    NodeList, Opened, OwnRound, Place, PrincipalId, Promise, RecordVersion, Root, Round, TypeName,
 };
 use myko_journal::{Failure, MemoryJournal, Shelf};
 use myko_node::{
@@ -180,6 +180,9 @@ struct History<J> {
     witness: Who,
     /// Whether a message of each node holds a part of what it hands over.
     in_parts: Vec<bool>,
+    /// The admission that each node last told each other one since that was
+    /// opened.
+    heard: Vec<BTreeMap<NodeId, Admission>>,
     values: u64,
     disks_fail: bool,
     tally: Tally,
@@ -291,6 +294,7 @@ impl<J: Disk> History<J> {
             readers: Readers::new(owner, root, carrier, all),
             witness,
             in_parts,
+            heard: vec![BTreeMap::new(); NODES],
             values: 0,
             disks_fail: true,
             tally: Tally::default(),
@@ -579,6 +583,8 @@ impl<J: Disk> History<J> {
                         .is_some_and(|(_, name)| *name == page.name)
                 }) {
                     self.tally.one("half decided places taken up");
+                } else {
+                    self.leaves_no_list_that_it_knows_dead(at, &list, &proposal.decision)?;
                 }
                 if page.list.is_some() {
                     self.stated_only_here[at] = false;
@@ -635,6 +641,13 @@ impl<J: Disk> History<J> {
                 Learned::Forgotten(mark) => {
                     return Err(format!("{at} is shown {mark:?} without the tool").into());
                 }
+                Learned::Refused(ProposalRefused::Decision(DecisionRefused::List(
+                    ListRefused::AdmissionReplaced(_),
+                ))) => {
+                    self.wishes[at].list = None;
+                    self.tally
+                        .one("lists given up for a voter that was put back");
+                }
                 Learned::Refused(ProposalRefused::Decision(DecisionRefused::Removal(_))) => {
                     self.tally.one("removals that lacked an entry");
                 }
@@ -655,6 +668,37 @@ impl<J: Disk> History<J> {
         Ok(())
     }
 
+    /// A proposer that is free counts nothing that a voter accepted under an
+    /// admission that it replaced, as far as the proposer heard.
+    fn leaves_no_list_that_it_knows_dead(
+        &self,
+        at: usize,
+        list: &str,
+        decision: &Decision,
+    ) -> Outcome {
+        let Some(change) = decision.list() else {
+            return Ok(());
+        };
+        let before = self.lists.get(list).ok_or("an unknown list")?;
+        let page = &self.pages[&named(decision.id())];
+        let after = page.list.as_ref().ok_or("a list")?;
+        let mut left = 0;
+        for (rank, admission) in after {
+            let place = self.rank.iter().position(|one| one == rank);
+            let node = self.ids[place.ok_or("a node")?];
+            let named = change.nodes.voter(&node).ok_or("a voter")?.admission;
+            let is_replaced = self.heard[at].get(&node).is_some_and(|now| *now != named);
+            left += usize::from(!is_replaced);
+            if is_replaced && before.get(rank) != Some(admission) {
+                return Err(format!("{at} adds {place:?}, which has another admission").into());
+            }
+        }
+        if !is_majority(left, after.len()) {
+            return Err(format!("{at} decides on a list that it knows cannot decide").into());
+        }
+        Ok(())
+    }
+
     /// A voter that decides alone takes its first round with the decision.
     fn alone(&mut self, at: usize, finished: &Finished) -> Outcome {
         let list = named(finished.proof.list);
@@ -667,6 +711,7 @@ impl<J: Disk> History<J> {
         if voters > 1 || !is_its_own {
             return Ok(());
         }
+        self.leaves_no_list_that_it_knows_dead(at, &list, &finished.decision)?;
         if self.paper[at]
             .round
             .as_ref()
@@ -794,6 +839,7 @@ impl<J: Disk> History<J> {
         let behind = Message::Behind {
             owner,
             finished: DecisionId::founding(&owner),
+            admission: Admission([7; 16]),
         };
         if node.answer(other, behind).is_ok() || node.finish(owner).is_ok() {
             return Err(format!("{at} spoke after its disk failed").into());
@@ -847,6 +893,7 @@ impl<J: Disk> History<J> {
             None => self.mesh.restart(self.nodes[at])?,
         }
         self.wishes[at] = Wishes::default();
+        self.heard[at].clear();
         self.stated_only_here[at] = false;
         Ok(())
     }
@@ -872,6 +919,12 @@ impl<J: Disk> History<J> {
     /// The lists that may have to decide from here on: the newest that a node
     /// holds, each that is voted for above it or kept, and each that is wanted.
     fn lists_in_play(&self) -> Vec<List> {
+        let mut lists = self.lists_voted_for();
+        lists.extend(self.wishes.iter().filter_map(|wishes| wishes.list.clone()));
+        lists
+    }
+
+    fn lists_voted_for(&self) -> Vec<List> {
         let newest = self.furthest();
         let mut lists = vec![newest.list().1.clone()];
         for (below, votes) in &self.votes {
@@ -884,7 +937,6 @@ impl<J: Disk> History<J> {
         // A vote may be on a disk and with nobody, when the commit failed.
         let kept = self.paper.iter().filter_map(Voter::kept);
         lists.extend(kept.filter_map(|cast| cast.decision.list.clone()));
-        lists.extend(self.wishes.iter().filter_map(|wishes| wishes.list.clone()));
         lists
     }
 
@@ -902,11 +954,15 @@ impl<J: Disk> History<J> {
     /// Whether every list in play still has a majority without `gone`, and
     /// somebody else holds the newest decision.
     fn can_go_on_without(&self, gone: &BTreeSet<usize>) -> bool {
+        self.can_go_on_with(&self.lists_in_play(), gone)
+    }
+
+    fn can_go_on_with(&self, lists: &[List], gone: &BTreeSet<usize>) -> bool {
         let height = self.furthest().line.len();
         let is_held =
             (0..NODES).any(|at| !gone.contains(&at) && self.paper[at].line.len() == height);
         is_held
-            && self.lists_in_play().iter().all(|list| {
+            && lists.iter().all(|list| {
                 let left = list.iter().filter(|(rank, admission)| {
                     let at = self.rank.iter().position(|one| one == *rank);
                     at.is_some_and(|at| {
@@ -917,9 +973,15 @@ impl<J: Disk> History<J> {
             })
     }
 
-    /// The tool puts an older copy of the disk of `at` back.
+    /// The tool puts an older copy of the disk of `at` back. Now and then that
+    /// is a node that a list needs which is wanted and not voted for yet.
     fn put_back(&mut self, at: usize) -> Outcome {
-        if self.backups[at].is_none() || !self.can_go_on_without(&BTreeSet::from([at])) {
+        let lists = if self.dice.chance(40) {
+            self.lists_voted_for()
+        } else {
+            self.lists_in_play()
+        };
+        if self.backups[at].is_none() || !self.can_go_on_with(&lists, &BTreeSet::from([at])) {
             let disk = self.mesh.snapshot(self.nodes[at])?;
             self.backups[at] = Some(disk);
             return Ok(());
@@ -931,6 +993,9 @@ impl<J: Disk> History<J> {
         self.paper[at] = self.on_disk(at)?;
         self.paper[at].admission = admission;
         self.tally.one("disks put back");
+        // It tells the others of its admission.
+        let step = self.mesh.node_mut(self.nodes[at])?.catch_up(self.owner)?;
+        self.sends(at, &step)?;
         self.holds_what_the_page_says(at)
     }
 
@@ -972,6 +1037,9 @@ impl<J: Disk> History<J> {
         };
         let failure = self.set_to_fail(to)?;
         let from_id = self.ids[from];
+        if let Message::Behind { admission, .. } | Message::Stated { admission, .. } = message {
+            self.heard[to].insert(from_id, *admission);
+        }
         let answered = self
             .mesh
             .node_mut(self.nodes[to])?
@@ -1951,6 +2019,11 @@ impl<J: Disk> History<J> {
     fn run(mut self) -> Outcome<Tally> {
         for _ in 0..self.dice.below(300) + 10 {
             self.act()?;
+            // The word of a voter that was put back came too late, or never.
+            if !self.can_go_on_with(&self.lists_voted_for(), &BTreeSet::new()) {
+                self.tally.one("lists that only a recovery key helps");
+                return Ok(self.tally);
+            }
         }
         self.finish()?;
         Ok(self.tally)

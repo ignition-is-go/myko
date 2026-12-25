@@ -9,16 +9,22 @@
 use std::collections::VecDeque;
 
 use myko_entry::{
-    Act, ActsBy, Authority, Change, Content, Control, Majors, Decided, Decision, DecisionId, Delivery, Entry,
-    Finished, Leaf, Link, ListChange, Message, Motion, NodeId, NodeList, Opened, Place, PrincipalId,
-    RecordVersion, Root, Salt, Strict,
+    Act, ActsBy, Authority, Change, Content, Control, Cut, Decided, Decision, DecisionId, Delivery,
+    Entry, Finished, KeyRemoval, Leaf, Link, ListChange, ListRefused, Majors, Message, Motion,
+    NodeId, NodeList, Opened, Place, Receipt, RecordVersion, Roles, Root, Salt, Signs, Strict,
+    WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{
-    Awaiting, Draft, Lapse, Outcome as Learned, Refusal, Removing, Shown, Step, TwoLists, Verdict,
-    WriteError,
+    Awaiting, DecisionRefused, Draft, Lapse, Outcome as Learned, ProposalRefused, Refusal,
+    Removing, Shown, Step, TwoLists, Verdict, WriteError,
 };
 use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, note, relaxed};
+
+const RECEIPTS: Roles = Roles {
+    signs: Signs::Receipts,
+    hosts_proof_page: false,
+};
 
 /// `leaves` as the decision above `below`, with votes of `by` under `list`.
 fn signed(
@@ -485,6 +491,24 @@ fn a_voter_that_is_behind_takes_no_decision_of_the_old_list() -> Outcome {
         assert!(step.outcomes.is_empty(), "{:?}", step.outcomes);
         assert_eq!(w.mesh.node(c)?.newest_decision(owner)?.0, founding);
 
+        // The way down is a chain of hashes, so a says in vain that the change
+        // leads down to its own decision.
+        let mut made_up = forged.decision.step();
+        made_up.below = forged.decision.id();
+        let way = Message::Way {
+            owner,
+            from: second,
+            steps: vec![made_up],
+        };
+        let _ = w.mesh.node_mut(c)?.answer(from, way)?;
+        let message = Message::Decisions {
+            owner,
+            above: vec![forged.clone()],
+            more: false,
+        };
+        let _ = w.mesh.node_mut(c)?.answer(from, message)?;
+        assert_eq!(w.mesh.node(c)?.newest_decision(owner)?.0, founding);
+
         for who in [a, b, c] {
             w.mesh.node_mut(who)?.set_part(part);
         }
@@ -616,7 +640,13 @@ fn size_of(entry: &Entry) -> usize {
 fn a_refusal_for_one_owner_keeps_what_was_signed_for_another() -> Outcome {
     let (mut w, [a, b, c]) = World::trio()?;
     let (owner, project) = (w.owner, w.project);
-    let (alone, root) = second_owner(&mut w, a)?;
+    // The key is removed under the thing of the second owner, so its own engine
+    // refuses what a decides there from now on.
+    let root = second_owner(&mut w, a)?;
+    let key = w.mesh.node(a)?.key();
+    let last = w.mesh.write(a, root, "note", "title", b"the last one")?;
+    let cut = Removing::Here(vec![head_of(&last)?]);
+    let _ = w.mesh.node_mut(a)?.remove_key(root, key, cut)?;
     w.mesh.receipt(a, project)?;
 
     // a is the proposer for the first owner. Its own statement waits for the
@@ -655,9 +685,15 @@ fn a_refusal_for_one_owner_keeps_what_was_signed_for_another() -> Outcome {
         w.mesh.node_mut(a)?.sign_receipt(project),
         Err(WriteError::ReceiptsStated)
     ));
-    // Its own engine refuses a change of the second owner: the key is removed
-    // there, so it writes nothing under the root.
-    refused_alone(&mut w, a, alone, root)?;
+    let draft = relaxed("job", "holder", b"alone")?;
+    let refused = w
+        .mesh
+        .node_mut(a)?
+        .decide(root, (&draft).into(), RecordVersion(1));
+    assert!(
+        matches!(refused, Err(WriteError::NotAccepted(_))),
+        "{refused:?}"
+    );
     // The statement leaves only now, with the proposal.
     for message in to_a {
         let _ = w.mesh.node_mut(a)?.answer(id_b, message)?;
@@ -672,28 +708,10 @@ fn a_refusal_for_one_owner_keeps_what_was_signed_for_another() -> Outcome {
 }
 
 /// Another owner whose only voter is `who`, with a thing.
-fn second_owner(w: &mut World, who: Who) -> Outcome<(PrincipalId, Root)> {
+fn second_owner(w: &mut World, who: Who) -> Outcome<Root> {
     let (owner, _) = w.mesh.found_principal(who, &[(who, EVERY_ROLE)])?;
     let (thing, _) = w.mesh.found_thing(who, owner, &note())?;
-    Ok((owner, Root::Thing(thing)))
-}
-
-fn refused_alone(w: &mut World, who: Who, owner: PrincipalId, root: Root) -> Outcome {
-    let _ = owner;
-    let key = w.mesh.node(who)?.key();
-    let last = w.mesh.write(who, root, "note", "title", b"the last one")?;
-    let cut = Removing::Here(vec![head_of(&last)?]);
-    w.mesh.node_mut(who)?.remove_key(root, key, cut)?;
-    let draft = relaxed("job", "holder", b"alone")?;
-    let refused = w
-        .mesh
-        .node_mut(who)?
-        .decide(root, (&draft).into(), RecordVersion(1));
-    assert!(
-        matches!(refused, Err(WriteError::NotAccepted(_))),
-        "{refused:?}"
-    );
-    Ok(())
+    Ok(Root::Thing(thing))
 }
 
 /// A sole voter was told of a removal with a change of the list, and lacks the
@@ -751,10 +769,14 @@ fn a_sole_voter_does_not_wait_for_an_entry_that_it_can_write() -> Outcome {
         .mesh
         .node_mut(b)?
         .decide(project, motion, RecordVersion(1))?;
-    assert!(matches!(
-        step.outcomes.first(),
-        Some(Learned::Decided { entries, .. }) if entries.is_empty()
-    ), "{:?}", step.outcomes);
+    assert!(
+        matches!(
+            step.outcomes.first(),
+            Some(Learned::Decided { entries, .. }) if entries.is_empty()
+        ),
+        "{:?}",
+        step.outcomes
+    );
     let waiting = w.mesh.node_mut(b)?.uncarried()?;
     assert_eq!(waiting.len(), 2);
     for decision in &waiting {
@@ -762,4 +784,240 @@ fn a_sole_voter_does_not_wait_for_an_entry_that_it_can_write() -> Outcome {
     }
     assert_eq!(verdict(&w, b, &row)?, Verdict::Accepted);
     w.mesh.audited(b)
+}
+
+/// a and b were taken off, and then sign receipts under the first list for one
+/// branch of a forked chain. They are a majority of that list, and they stated
+/// for its end that they had signed none. So the branch is not covered.
+#[test]
+fn voters_that_left_cover_no_branch() -> Outcome {
+    let (mut w, [a, b, c, writer]) = World::with([
+        ("a", EVERY_ROLE),
+        ("b", EVERY_ROLE),
+        ("c", EVERY_ROLE),
+        ("writer", RECEIPTS),
+    ])?;
+    let (owner, project) = (w.owner, w.project);
+    let founding = DecisionId::founding(&owner);
+    let reader = newcomer(&mut w, "reader")?;
+    let unaware = newcomer(&mut w, "unaware")?;
+    for to in [reader, unaware] {
+        sync(&mut w, a, to)?;
+    }
+    let first = w.mesh.write(writer, project, "note", "title", b"1")?;
+    let branch = w.mesh.write(writer, project, "note", "title", b"2")?;
+    let change = w
+        .mesh
+        .change(writer, owner, relaxed("note", "title", b"3")?)?;
+    let twin = w.mesh.forge_at(
+        writer,
+        Place::Next(Link::after(&head_of(&first)?).ok_or("a full chain")?),
+        &Content::Change(Box::new(change)),
+    )?;
+    let left = [(c, EVERY_ROLE), (writer, RECEIPTS)];
+    w.mesh.change_list(c, owner, &left, &[a, b, reader])?;
+    assert_ne!(w.mesh.list_known(reader, owner)?, founding);
+    let mut entries = vec![first, branch.clone(), twin];
+    for by in [a, b] {
+        let heads = vec![head_of(&branch)?];
+        let signer = w.mesh.node(by)?.id();
+        let receipt =
+            Receipt::new(owner, founding, signer, heads, WallTime(1)).ok_or("one chain")?;
+        let content = Content::Receipt(receipt);
+        entries.push(w.mesh.forge_content(by, project, &content)?);
+    }
+    for entry in &entries {
+        for at in [reader, unaware] {
+            w.mesh.deliver(at, entry)?;
+        }
+    }
+    assert!(matches!(verdict(&w, reader, &branch)?, Verdict::Forked(_)));
+    assert_eq!(verdict(&w, unaware, &branch)?, Verdict::Accepted);
+    w.mesh.audited(reader)
+}
+
+/// No voter knew that a key wrote under some thing, so the removal of the key
+/// has no part for it. It holds there all the same, and what the key wrote
+/// there waits.
+#[test]
+fn a_removal_holds_under_a_thing_that_it_does_not_name() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (owner, project) = (w.owner, w.project);
+    let (thing, founding) = w.mesh.found_thing(b, owner, &note())?;
+    let thing = Root::Thing(thing);
+    for who in [a, c] {
+        w.mesh.deliver(who, &founding)?;
+    }
+    let row = w
+        .mesh
+        .forge(a, owner, thing, relaxed("note", "title", b"unseen")?)?;
+    let key = w.mesh.node(a)?.key();
+    let removed = w
+        .mesh
+        .remove_key(b, project, key, Removing::Here(Vec::new()), &[c])?;
+    let removal = removed.first().ok_or("no entry")?;
+    let Opened::Content(Content::Decided(decided)) = removal.open()? else {
+        return Err("a removal is decided".into());
+    };
+    assert_eq!(w.mesh.deliver(c, &row)?, waits_for(decided.decision()));
+    w.mesh.audited(c)
+}
+
+/// The one answer that `at` sends to `message` of `from`.
+fn answered(w: &mut World, at: Who, from: Who, message: Message) -> Outcome<Message> {
+    let from = w.mesh.node(from)?.id();
+    let mut step = w.mesh.node_mut(at)?.answer(from, message)?;
+    match (step.send.pop(), step.send.is_empty()) {
+        (Some((to, message)), true) if to == from => Ok(message),
+        other => Err(format!("one answer: {other:?}").into()),
+    }
+}
+
+/// A sole voter hands its owner over to b. b accepts, and then its disk is put
+/// back. Once the voter hears of the new admission it does not decide with what
+/// b accepted before, however late that arrives. It decides on a list with the
+/// new admission, and b goes on alone.
+///
+/// The word of b may come too late. Then nobody may vote, and only a recovery
+/// key helps.
+#[test]
+fn an_acceptance_is_void_once_its_voter_was_put_back() -> Outcome {
+    for hears_in_time in [true, false] {
+        let (mut w, [a]) = World::with([("a", EVERY_ROLE)])?;
+        let b = newcomer(&mut w, "b")?;
+        let (owner, project) = (w.owner, w.project);
+        let to_b = |w: &World| -> Outcome<NodeList> {
+            Ok(NodeList::new(vec![w.mesh.member(b, EVERY_ROLE)?])?)
+        };
+        let nodes = to_b(&w)?;
+        let mut step = w.mesh.node_mut(a)?.change_list(owner, nodes.clone())?;
+        let (_, ask) = step.send.pop().ok_or("a asks b")?;
+        let accepted = answered(&mut w, b, a, ask)?;
+
+        w.mesh.node_mut(b)?.renew_admission()?;
+        let mut step = w.mesh.node_mut(b)?.catch_up(owner)?;
+        let (_, word) = step.send.pop().ok_or("b tells a")?;
+        let from = w.mesh.node(b)?.id();
+        let sent = if hears_in_time {
+            [word, accepted]
+        } else {
+            [accepted, word]
+        };
+        let mut step = Step::default();
+        for message in sent {
+            step.join(w.mesh.node_mut(a)?.answer(from, message)?);
+        }
+        let is_replaced = |refused: &DecisionRefused| matches!(refused, DecisionRefused::List(ListRefused::AdmissionReplaced(node)) if *node == from);
+        let alone = Motion::from(&relaxed("job", "holder", b"on its own")?);
+        if hears_in_time {
+            assert!(
+                matches!(&step.outcomes[..], [Learned::Refused(ProposalRefused::Decision(why))] if is_replaced(why)),
+                "{:?}",
+                step.outcomes
+            );
+            // Asked for again, the old list is refused by the answer of b.
+            let again = w.mesh.node_mut(a)?.change_list(owner, nodes)?;
+            let (learned, ..) = talk(&mut w, a, again, &[a, b])?;
+            assert!(matches!(&learned[..], [Learned::Refused(_)]), "{learned:?}");
+            let nodes = to_b(&w)?;
+            let step = w.mesh.node_mut(a)?.change_list(owner, nodes)?;
+            let (learned, ..) = talk(&mut w, a, step, &[a, b])?;
+            assert!(
+                learned
+                    .iter()
+                    .any(|one| matches!(one, Learned::Decided { .. }))
+            );
+            sync(&mut w, a, b)?;
+        } else {
+            assert!(matches!(&step.outcomes[..], [Learned::Decided { .. }]));
+            let (_, _, _) = talk(&mut w, a, step, &[a, b])?;
+        }
+        for who in [a, b] {
+            let decides = w
+                .mesh
+                .node_mut(who)?
+                .decide(project, alone.clone(), RecordVersion(1));
+            assert_eq!(decides.is_ok(), hears_in_time && who == b, "{decides:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Another owner removed the key as well. That says nothing under the things
+/// of this one.
+#[test]
+fn a_removal_by_one_owner_leaves_the_things_of_another() -> Outcome {
+    let (mut w, [a, _, c]) = World::trio()?;
+    let project = w.project;
+    let row = w.mesh.write(a, project, "note", "title", b"of the first")?;
+    assert_eq!(w.mesh.deliver(c, &row)?, Verdict::Accepted);
+    let (other, founding) = w
+        .mesh
+        .found_principal(c, &[(c, EVERY_ROLE), (a, RECEIPTS)])?;
+    let key = w.mesh.node(a)?.key();
+    let removed = w.mesh.remove_key(
+        c,
+        Root::Principal(other),
+        key,
+        Removing::Here(Vec::new()),
+        &[],
+    )?;
+    assert_eq!(removed.len(), 1);
+    assert_eq!(verdict(&w, c, &row)?, Verdict::Accepted);
+    assert_eq!(w.mesh.deliver(a, &founding)?, Verdict::Accepted);
+    for entry in &removed {
+        assert_eq!(w.mesh.deliver(a, entry)?, Verdict::Accepted);
+    }
+    let more = w.mesh.write(a, project, "note", "title", b"goes on")?;
+    assert_eq!(w.mesh.deliver(c, &more)?, Verdict::Accepted);
+    w.mesh.audited(c)
+}
+
+/// The list ended, and a removal under it is shown before what places it. What
+/// it cuts waits. It is not cut, since the removal may be one of voters that
+/// left.
+#[test]
+fn a_removal_waits_for_the_part_that_places_it() -> Outcome {
+    let (mut w, [a, b, c]) = World::trio()?;
+    let (owner, project) = (w.owner, w.project);
+    let founding = DecisionId::founding(&owner);
+    let reader = newcomer(&mut w, "reader")?;
+    let row = w.mesh.write(c, project, "note", "title", b"kept")?;
+    assert_eq!(w.mesh.deliver(reader, &row)?, Verdict::Accepted);
+    w.mesh.deliver(a, &row)?;
+    // The true line goes on by a decision that the reader is not shown, and by
+    // a change of the list.
+    let draft = relaxed("job", "holder", b"before the end")?;
+    w.mesh
+        .commit_strict(a, project, &draft, RecordVersion(1), &[b, c])?;
+    let changed = w.mesh.change_list(a, owner, &[(c, EVERY_ROLE)], &[b, c])?;
+    let of_the_owner: Vec<&Entry> = changed
+        .iter()
+        .filter(|entry| is_of_the_owner(&w, entry))
+        .collect();
+    for entry in of_the_owner {
+        w.mesh.deliver(reader, entry)?;
+    }
+    let end = w.mesh.list_known(reader, owner)?;
+    assert_ne!(end, founding);
+
+    let key = w.mesh.node(c)?.key();
+    let removal = KeyRemoval::new(key, Cut::Here(Vec::new()), Vec::new(), Vec::new());
+    let leaf = Leaf {
+        root: project,
+        last_in_root: founding,
+        act: Act::Removal(Box::new(removal)),
+    };
+    let forged = signed(&w, founding, founding, vec![leaf], &[a, b])?;
+    for entry in carried(&w, b, &forged)? {
+        assert_eq!(w.mesh.deliver(reader, &entry)?, waits_for(end));
+    }
+    assert_eq!(verdict(&w, reader, &row)?, waits_for(end));
+    // The rest places it off the line.
+    for entry in &changed {
+        w.mesh.deliver(reader, entry)?;
+    }
+    sync(&mut w, c, reader)?;
+    assert_eq!(verdict(&w, reader, &row)?, Verdict::Accepted);
+    Ok(())
 }

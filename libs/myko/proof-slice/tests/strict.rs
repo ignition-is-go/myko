@@ -618,6 +618,7 @@ fn decisions_go_to_voters_alone() -> Outcome {
         let asked = Message::Behind {
             owner: w.owner,
             finished: myko_entry::DecisionId::founding(&w.owner),
+            admission: w.mesh.node(who)?.admission(),
         };
         let step = w.mesh.node_mut(a)?.answer(from, asked)?;
         let above: usize = step
@@ -635,6 +636,7 @@ fn decisions_go_to_voters_alone() -> Outcome {
     let (owner, root) = (w.owner, w.project);
     let motion = Motion::from(&holds("third")?);
     let taken_off = w.mesh.node(c)?.id();
+    let admission = w.mesh.node(c)?.admission();
     let node = w.mesh.node_mut(a)?;
     let list = node.newest_list_of(&owner)?.ok_or("the owner")?.0;
     let step = node.decide(root, motion, RecordVersion(3))?;
@@ -642,6 +644,7 @@ fn decisions_go_to_voters_alone() -> Outcome {
     let asked = Message::Behind {
         owner,
         finished: list,
+        admission,
     };
     assert_eq!(node.answer(taken_off, asked)?.send, []);
     Ok(())

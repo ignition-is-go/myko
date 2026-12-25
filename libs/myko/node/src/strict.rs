@@ -97,9 +97,9 @@ impl Voter {
 
     /// Its last vote, when that is for the next place.
     pub fn kept(&self) -> Option<&KeptVote> {
-        self.vote.as_ref().filter(|kept| {
-            kept.decision.below() == self.line.newest() && kept.list == self.line.list().0
-        })
+        self.vote
+            .as_ref()
+            .filter(|kept| kept.decision.below() == self.line.newest())
     }
 
     /// Whether it stated its receipts for the next place. It signs none until

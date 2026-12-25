@@ -298,6 +298,9 @@ pub enum ListRefused {
     AcceptedTwice(NodeId),
     #[error("the acceptance of {0} is not for this list, or does not match its key")]
     BadAcceptance(NodeId),
+    /// The proposer heard it. No proof shows that to anybody else.
+    #[error("{0} has another admission by now than the new list names")]
+    AdmissionReplaced(NodeId),
     #[error("{accepted} of the {voters} voters of the new list accepted, which is not a majority")]
     TooFewAccepted { accepted: usize, voters: usize },
     #[error("no majority of the voters in force stated its receipts: {0}")]
@@ -347,6 +350,25 @@ impl ListChange {
                     .member(&member.node)
                     .is_none_or(|was| (was.key, was.admission) != (member.key, member.admission))
         })
+    }
+
+    /// The first voter of `nodes` that keeps it from being decided on for good,
+    /// when only the voters that pass `has_admission` have the admission that
+    /// it names: one that is added, or any when too few are left to vote.
+    #[must_use]
+    pub fn left_out(
+        old: &NodeList,
+        nodes: &NodeList,
+        has_admission: impl Fn(&Member) -> bool,
+    ) -> Option<NodeId> {
+        let voters = || nodes.members().iter().filter(|one| one.roles.votes());
+        let left = voters().filter(|one| has_admission(one)).count();
+        Self::added(old, nodes)
+            .find(|one| !has_admission(one))
+            .or_else(|| {
+                voters().find(|one| !is_majority(left, nodes.voters()) && !has_admission(one))
+            })
+            .map(|one| one.node)
     }
 
     /// Whether these voters are enough of `nodes` to follow `old`.

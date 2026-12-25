@@ -427,6 +427,7 @@ fn every_message(size: usize) -> Outcome {
             Message::Stated {
                 owner: term.owner,
                 finished: term.list,
+                admission: Admission([7; 16]),
                 said: Said {
                     receipts: Some((statement, parts)),
                     ..Said::default()
@@ -478,6 +479,7 @@ fn every_message(size: usize) -> Outcome {
             Message::Stated {
                 owner: term.owner,
                 finished: term.list,
+                admission: Admission([7; 16]),
                 said: Said {
                     reads: vec![(w.project, stated)],
                     ..Said::default()

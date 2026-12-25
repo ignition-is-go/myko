@@ -21,7 +21,7 @@ use crate::{
     list_change::{Acceptance, ReceiptStatement, StatedReceipts},
     mark::{Mark, Marked},
     reads::{SignedReads, read_ready, write_ready},
-    strict::{Ballot, MajorityRefused, NodeList, Round, Vote},
+    strict::{Admission, Ballot, MajorityRefused, NodeList, Round, Vote},
     subject::{Subject, TypeName},
 };
 
@@ -443,10 +443,11 @@ pub enum Message {
         more: bool,
     },
     /// Asks for every decision above this one, the newest that the sender
-    /// holds.
+    /// holds. `admission` is the one that the sender has now.
     Behind {
         owner: PrincipalId,
         finished: DecisionId,
+        admission: Admission,
     },
     /// Asks for statements for the place right above `finished`.
     Ask {
@@ -454,9 +455,12 @@ pub enum Message {
         finished: DecisionId,
         wants: Wants,
     },
+    /// `admission` is the one that the sender has now, also when it says
+    /// nothing else.
     Stated {
         owner: PrincipalId,
         finished: DecisionId,
+        admission: Admission,
         said: Said,
     },
     /// Asks for the entries up to one that a removal of a key names. Whoever
@@ -557,7 +561,14 @@ impl Message {
                     .list(above, |writer, finished| finished.write(writer))
                     .tag(u8::from(*more));
             }
-            Self::Behind { owner, finished } => named(writer.tag(7), owner, finished),
+            Self::Behind {
+                owner,
+                finished,
+                admission,
+            } => {
+                named(writer.tag(7), owner, finished);
+                admission.write(&mut writer);
+            }
             Self::Ask {
                 owner,
                 finished,
@@ -569,9 +580,11 @@ impl Message {
             Self::Stated {
                 owner,
                 finished,
+                admission,
                 said,
             } => {
                 named(writer.tag(9), owner, finished);
+                admission.write(&mut writer);
                 said.write(&mut writer);
             }
             Self::Lacks { owner, head, after } => {
@@ -652,6 +665,7 @@ impl Message {
             7 => Self::Behind {
                 owner: owner(reader)?,
                 finished: decision(reader)?,
+                admission: Admission::read(reader)?,
             },
             8 => Self::Ask {
                 owner: owner(reader)?,
@@ -661,6 +675,7 @@ impl Message {
             9 => Self::Stated {
                 owner: owner(reader)?,
                 finished: decision(reader)?,
+                admission: Admission::read(reader)?,
                 said: Said::read(reader)?,
             },
             10 => Self::Lacks {

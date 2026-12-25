@@ -1207,6 +1207,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
     let says = |said| Message::Stated {
         owner,
         finished,
+        admission: Admission([7; 16]),
         said,
     };
     Ok(vec![
@@ -1242,7 +1243,11 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
             above: vec![below],
             more: true,
         },
-        Message::Behind { owner, finished },
+        Message::Behind {
+            owner,
+            finished,
+            admission: Admission([7; 16]),
+        },
         ask(Wants::default()),
         ask(Wants {
             receipts: Some([root].into()),
@@ -1364,6 +1369,7 @@ fn packages_are_named_once_in_order() -> Outcome {
     let stated = Message::Stated {
         owner: owner(),
         finished: first_list(),
+        admission: Admission([7; 16]),
         said: Said {
             reads: level
                 .ready
