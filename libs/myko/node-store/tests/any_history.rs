@@ -937,6 +937,9 @@ fn kill(folder: &Path, first: u64, lines: u64) -> Vec<Event> {
 fn a_kill_at_any_time_leaves_what_the_model_allows() {
     let kills = count("MYKO_NODE_STORE_ANY_KILLS", 20);
     let folder = common::folder("any-kills");
+    if kills == 0 {
+        return;
+    }
     let (mut answers, mut writes) = (0, 0);
     for round in 0..kills {
         if round % 10 == 0 && folder.exists() {
