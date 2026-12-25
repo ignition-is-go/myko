@@ -148,7 +148,12 @@ impl Case {
         let every = Part::Of(Scope::Root);
         let one = Part::subject(&note(), &Subject::Entity("a".into()));
         for who in [case.source, case.asker] {
-            let part = if who == spare {
+            let part = if who == spare && who == case.asker {
+                // A guest is not believed about what it says of a header. So one
+                // with little room gets such an asker through a run and to
+                // nothing new.
+                dice.pick(&[Part::All, one.clone()])?
+            } else if who == spare {
                 Part::All
             } else if who == case.source {
                 every.clone()
