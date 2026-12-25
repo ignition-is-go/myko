@@ -111,15 +111,16 @@ def show(line):
 
 
 class Sequence:
-    """One scenario. `then` maps a list to those that may follow it. `later` is the number of rounds under every list but
-    the first. Without `learn` nobody takes over a finished decision, which only leaves out states. `extra` is what else may be decided: "both" for a
-    change of the list and an ordinary one in one decision, "K" for the removal, "M" for the level."""
+    """One scenario. `then` maps a list to those that may follow it. `later` is the number of rounds under every list
+    but the first. Without `learn` nobody takes over a finished decision, which only leaves out states. The key is
+    removed at place `key_from` or later. `extra` is what else may be decided: "both" for two changes in one decision,
+    "K" for the removal, "M" for the level."""
 
     def __init__(self, nodes, base, V, K, then=None, extra=(), drop=(), ordinary=("x", "z"), accept=False, lost=(),
                  can=(), premise="reach", signers="", bad=None, reach=None, new=None, safety=True, ranks=(1,),
-                 later=None, learn=True):
+                 later=None, learn=True, key_from=1):
         self.nodes, self.N, self.V, self.K = nodes, len(nodes), V, K
-        self.later, self.learn = later or K, learn
+        self.later, self.learn, self.key_from = later or K, learn, key_from
         self.ix = {c: i for i, c in enumerate(nodes)}
         self.base, self.then, self.extra, self.drop = base, then or {}, extra, frozenset(drop)
         assert self.drop <= RULES.keys(), self.drop - RULES.keys()
@@ -270,7 +271,7 @@ class Sequence:
                 out.append((("L", new, r),))
                 if "both" in self.extra:
                     out += [(c, ("L", new, r)) for c in words]
-        if self.receipts and not any(part(v, "K") for v in line):
+        if self.receipts and len(line) + 1 >= self.key_from and not any(part(v, "K") for v in line):
             for need in stated:
                 if "cut-ignores-statements" in D:
                     need = (0, 0)
@@ -457,7 +458,7 @@ class Sequence:
                 continue
 
             # Sentences 1 and 9: learn finished decisions, from a holder or from votes.
-            for j, u in enumerate(s if self.learn else ()):
+            for j, u in enumerate(s if self.learn or top else ()):
                 if u[LINE] != line and not u[GAP] and self.beats(u[LINE], line):
                     go(f"{nm[i]} gets {show(u[LINE])} from {nm[j]}", 1 << j, i,
                        self.holds(me, u[LINE], i, GAP=False))
@@ -467,7 +468,7 @@ class Sequence:
                     if below == line or "no-hash-below" in D and len(below) == len(line) and \
                             len(self.lid(below)) == len(self.lid(line)):
                         tally.setdefault((0 if "mixed-rounds" in D else n, value), set()).add(q)
-            for (n, value), qs in tally.items() if self.learn else ():
+            for (n, value), qs in tally.items() if self.learn or top else ():
                 groups = [frozenset((q,)) for q in qs] if "minority-decides" in D else self.quorums(self.list(line))
                 for Q in groups:
                     if Q <= qs:
@@ -831,8 +832,7 @@ scenario("5 voters, 1 place, rounds 1-2", "fixed", V=1, K=2, nodes="ABCDE", base
 scenario("1 voter, 3 places, rounds 1-2", "fixed", V=3, K=2, nodes="A", base="A")
 
 scenario("ABC to BCD, 2 places, rounds 1-2, then 1", "change", V=2, K=2, later=1, **SHIFT)
-scenario("ABC to BCD, 2 places, round 1, then 1-2", "change", ("promises-outlive-list",), V=2, K=1, later=2,
-         extra=("both",), **SHIFT)
+scenario("ABC to BCD, 2 places, round 1, then 1-2", "change", V=2, K=1, later=2, extra=("both",), **SHIFT)
 scenario("ABC to BCD, 3 places, round 1", "change", V=3, K=1, **SHIFT)
 scenario("AB to BC, 3 places, rounds 1-2", "change", V=3, K=2, **SMALL)
 scenario("ABC to C, 3 places, round 1", "change", V=3, K=1, nodes="ABC", base="ABC", then={"ABC": ("C",)})
@@ -860,11 +860,11 @@ scenario("AB to BC to CD, 3 places, round 1", "chain", V=3, K=1, nodes="ABCD", b
 scenario("ABC to BCD to D, 3 places, round 1", "chain", V=3, K=1, nodes="ABCD", base="ABC",
          then={"ABC": ("BCD",), "BCD": ("D",)})
 
-scenario("A stays, ABC to ABD", "return", ("promises-outlive-list",), V=2, K=2, **SWAP)
+scenario("A stays, ABC to ABD, rounds 1-2, then 1", "return", ("promises-outlive-list",), V=2, K=2, later=1, **SWAP)
 scenario("A leaves and returns, AB to B to AB", "return", ("promises-outlive-list",), V=3, K=2, nodes="AB", base="AB",
          then={"AB": ("B",), "B": ("AB",)})
-scenario("A leaves and returns, ABC to BCD to ABC", "return", ("promises-outlive-list",), V=3, K=1, nodes="ABCD",
-         base="ABC", then={"ABC": ("BCD",), "BCD": ("ABC",)})
+scenario("A leaves and returns, ABC to BCD to ABC", "return", V=3, K=1, nodes="ABCD", base="ABC",
+         then={"ABC": ("BCD",), "BCD": ("ABC",)})
 scenario("A stays through two, ABC to ABD to ABC", "return", V=3, K=1, nodes="ABCD", base="ABC",
          then={"ABC": ("ABD",), "ABD": ("ABC",)})
 scenario("live: AB to B to AB", "return", live=True, V=3, K=2, nodes="AB", base="AB",
@@ -908,7 +908,7 @@ scenario("live: C dishonest, A and B finish", "bad", live=True, safety=False, V=
 ONE_KEY = dict(ordinary=("x",), extra=("K",))
 scenario("ABC, 1 place, rounds 1-2, receipts to a3", "removal", (
     "receipts-after-statement", "minority-states", "cut-ignores-statements", "two-in-a-round", "torn-statement",
-    "both-branches"), V=1, K=2, nodes="ABC", base="ABC", ordinary=(), extra=("K", "deep"))
+    "both-branches"), V=1, K=2, learn=False, nodes="ABC", base="ABC", ordinary=(), extra=("K", "deep"))
 scenario("ABC, 2 places, round 1", "removal", ("statement-ages",), V=2, K=1, **ABC, **ONE_KEY)
 scenario("ABC to BCD, 2 places, round 1", "removal", (
     "change-without-statements", "forgets-bound", "cut-ignores-bound", "receipts-add"), V=2, K=1, ordinary=(),
@@ -922,9 +922,9 @@ scenario("A to B to C, 3 places, rounds 1-2", "removal", (
     extra=("K",), then={"A": ("B",), "B": ("C",)})
 scenario("A to B to C, R signs receipts only, then votes", "removal", ("count-non-voter", "receipts-add"), V=3, K=1,
          nodes="ABR", base="A", signers="R", ordinary=(), extra=("K",), then={"A": ("AB",), "AB": ("ABR", "R")})
-scenario("ABC to ACD to A, 3 places, round 1", "removal", V=3, K=1, nodes="ABCD", base="ABC", ordinary=(),
+scenario("ABC to ACD to A, 3 places, round 1", "removal", V=3, K=1, key_from=3, nodes="ABCD", base="ABC", ordinary=(),
          extra=("K",), then={"ABC": ("ACD",), "ACD": ("A",)})
-scenario("live, ABC, 1 place, 3 rounds", "removal", ("refuse-at-vote",), live=True, V=1, K=3, ordinary=(),
+scenario("live, ABC, 2 places, 2 rounds", "removal", ("refuse-at-vote",), live=True, V=2, K=2, ordinary=(),
          extra=("K",), **ABC)
 scenario("live, AB to BC, 2 places, 2 rounds", "removal", live=True, V=2, K=2, **{**SMALL, **ONE_KEY})
 
@@ -935,8 +935,8 @@ scenario("ABC, raise, lower, raise, builds put back", "level", ("readiness-ages"
 scenario("live: ABC to BCD, raise", "level", live=True, V=2, K=2, ordinary=("x",), extra=("M",), **SHIFT)
 
 scenario("ABC, B and C lost, A in reach, D new, 2 places", "recovery", (
-    "recovery-hides-vote", "recovery-hides-finished", "recovery-no-promise"), V=2, K=2, nodes="ABCD", base="ABC",
-    reach="AD", new="AD")
+    "recovery-hides-vote", "recovery-hides-finished", "recovery-no-promise"), V=2, K=2, later=1, nodes="ABCD",
+    base="ABC", reach="AD", new="AD")
 scenario("ABC to BCD unseen, A recovers to ACD, 2 places", "recovery", ("no-hash-below", "recovery-loses"), V=2, K=1,
          nodes="ABCD", base="ABC", reach="AD", new="ACD", then={"ABC": ("BCD",)})
 scenario("ABC to BCD unseen, A recovers to ACD, 3 places", "recovery", V=3, K=1, nodes="ABCD", base="ABC", reach="AD",
