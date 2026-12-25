@@ -447,7 +447,8 @@ principal, which it gets as a reader of one root does.
 ## Results
 
 Every number is measured, on a busy machine and with four runs at a time. "Steps" is the length of the shortest trace.
-The runs that are meant to end in a failure say "as meant". A run that stopped at the cap is not a pass.
+The runs that are meant to end in a failure say "as meant". A run that stopped at the cap is not a pass. "Not run in one piece" is explained under "What is not covered", except for the older change
+of the list from the start. That one stands in the table with that change already made.
 
 | group | scenario | states | time | result | one part dropped: how it ends, steps |
 | --- | --- | --- | --- | --- | --- |
@@ -504,12 +505,12 @@ The runs that are meant to end in a failure say "as meant". A run that stopped a
 | removal | ABC, 1 place, rounds 1-2, receipts to a3 | 488,956 | 66 s | pass | `receipts-after-statement` MAJORITY-LOST 8, `minority-states` MAJORITY-LOST 7, `cut-ignores-statements` MAJORITY-LOST 8, `two-in-a-round` SPLIT 8, `torn-statement` MAJORITY-LOST 9, `both-branches` BOTH-STAND 4 |
 | removal | ABC, 1 place, rounds 1-2, a cut here | 208,044 | 40 s | pass | `cut-lists-nothing` SILENT-CUT 8, `receipts-after-statement` MAJORITY-LOST 8 |
 | removal | ABC, 2 places, round 1 | 6,333,172 | 572 s | pass | `statement-ages` MAJORITY-LOST 11 |
-| removal | ABC to BCD, 2 places, round 1 |  |  | not run | `change-without-statements` BOTH-STAND 10, `forgets-bound` BOTH-STAND 12, `cut-ignores-bound` MAJORITY-LOST 16, `receipts-add` BOTH-STAND 13 |
+| removal | ABC to BCD, 2 places, round 1 |  |  | not run in one piece, see above | `change-without-statements` BOTH-STAND 10, `forgets-bound` BOTH-STAND 12, `cut-ignores-bound` MAJORITY-LOST 16, `receipts-add` BOTH-STAND 13 |
 | removal | ABC to BCD, A proposes, then B, promised before | 20,081,208 | 2169 s | pass | none |
 | removal | ABC to BCD, A proposes, then D, promised before | 10,054,837 | 1218 s | pass | none |
-| removal | ABC to BCD, B proposes, then B, promised before |  |  | not run | none |
+| removal | ABC to BCD, B proposes, then B, promised before | 20,081,208 | 3278 s | pass | none |
 | removal | ABC to BCD, B proposes, then C, promised before | 20,081,208 | 1997 s | pass | none |
-| removal | ABC to BCD, B proposes, then D, promised before |  |  | not run | none |
+| removal | ABC to BCD, B proposes, then D, promised before | 20,090,256 | 3218 s | pass | none |
 | removal | AB to ABC, 2 places, round 1 | 545,354 | 34 s | pass | none |
 | removal | ABC to BC, 2 places, round 1 | 3,947,619 | 281 s | pass | none |
 | removal | AB to B, the list and the key in one decision | 93,212 | 5 s | pass | `cut-ignores-statements` MAJORITY-LOST 8 |
@@ -517,7 +518,7 @@ The runs that are meant to end in a failure say "as meant". A run that stopped a
 | removal | A to B to C, 3 places, rounds 1-2 | 278,568 | 23 s | pass | `change-without-statements` BOTH-STAND 5, `forgets-bound` BOTH-STAND 6, `cut-ignores-bound` MAJORITY-LOST 8 |
 | removal | A to B to C, R signs receipts only, then votes | 9,395,498 | 774 s | pass | `count-non-voter` BOTH-STAND 2, `receipts-add` BOTH-STAND 7 |
 | removal | A to B to A to B, 4 places, round 1 | 3,366 | 0 s | pass | none |
-| removal | AB to AC to A, 3 places, rounds 1-2 |  |  | not run | none |
+| removal | AB to AC to A, 3 places, rounds 1-2 |  |  | not run in one piece, see above | none |
 | removal | AB to AC to A, 3 places, round 1 | 54,346 | 3 s | pass | none |
 | removal | asked for, ABC, 2 places, round 1 | 5,030,192 | 377 s | pass | `removal-waits` LATE 6 |
 | removal | live, ABC, 1 place, 3 rounds | 6,423,732 | 288 s | pass | `refuse-at-vote` STUCK 6, `cut-stays-behind` STUCK 2 |
@@ -540,11 +541,11 @@ The runs that are meant to end in a failure say "as meant". A run that stopped a
 | recovery | ABC to BCD unseen, A recovers to ACD, 3 places | 11,855,035 | 1006 s | pass | none |
 | recovery | sole voter A lost, D recovers | 71,710 | 3 s | pass | none |
 | recovery | two recovery keys, ranks 1 and 2 | 81,150 | 6 s | pass | none |
-| recovery | receipts, ABC, B and C lost, new list AD |  |  | not run | `recovery-not-bind` BOTH-STAND 7, `recovery-counts-unnamed` BOTH-STAND 7 |
+| recovery | receipts, ABC, B and C lost, new list AD |  |  | not run in one piece, see above | `recovery-not-bind` BOTH-STAND 7, `recovery-counts-unnamed` BOTH-STAND 7 |
 | recovery | receipts, ABC, B and C lost, A proposes, then A | 4,083,508 | 1100 s | pass | none |
 | recovery | receipts, ABC, B and C lost, A proposes, then D | 4,083,508 | 320 s | pass | none |
-| recovery | receipts, ABC, B and C lost, B proposes, then A |  |  | not run | none |
-| recovery | receipts, ABC, B and C lost, B proposes, then D |  |  | not run | none |
+| recovery | receipts, ABC, B and C lost, B proposes, then A | 16,661,108 | 2454 s | pass | none |
+| recovery | receipts, ABC, B and C lost, B proposes, then D | 16,661,108 | 2334 s | pass | none |
 | recovery | receipts, AB, B lost, new list A | 454,702 | 21 s | pass | none |
 | recovery | AB to B to AB, then a recovery, 4 places | 9,800 | 0 s | pass | none |
 | recovery | a claim, A to B to A, then a recovery, 4 places | 24,588 | 3 s | pass | `recovery-old-promise` RECOVERY-LOST 12 |
@@ -556,7 +557,7 @@ The runs that are meant to end in a failure say "as meant". A run that stopped a
 | restore | AB, B put back, a recovery leaves it out | 7,098 | 0 s | pass | none |
 | restore | B returned, then leaves or is recovered | 2,482 | 0 s | pass | none |
 | restore | ABC, an older change lists B, B put back | 3,013,520 | 323 s | pass | `list-names-no-admission` SPLIT 11 |
-| restore | ABC, an older change lists B, from the start |  |  | not run | `list-names-no-admission` SPLIT 17 |
+| restore | ABC, an older change lists B, from the start |  |  | not run in one piece, see above | `list-names-no-admission` SPLIT 17 |
 | restore | AB, B put back, the key and A bring it back | 131,650 | 6 s | pass | none |
 | restore | A alone, put back, the key brings it back | 63,788 | 3 s | pass | none |
 | order | two lines, every order of keys and votes | 208,362 | 0 s | pass | `recovery-by-place` THIEF-STANDS, `unlisting-blocks` PARTED, `keys-unsigned` THIEF-STANDS |
@@ -569,4 +570,4 @@ The runs that are meant to end in a failure say "as meant". A run that stopped a
 | lease | AB to BC under the holder, one restart | 20,653 | 0 s | pass | none |
 | lease | ABC to CDE under the holder | 2,251,123 | 54 s | pass | `acks-while-list-open` TWO-HOLDERS 17, `acks-add` TWO-HOLDERS 19 |
 
-90 of 90 rule breaks (a group and a part) are caught. The runs took 25,227 s together.
+90 of 90 rule breaks (a group and a part) are caught. The runs took 36,511 s together.

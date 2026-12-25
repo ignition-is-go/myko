@@ -7,7 +7,7 @@ deduplicates states. Both run on one thread.
 | --- | --- | --- |
 | `entity_edge/check.py` | `python3 model/entity_edge/check.py [-v]` | 29 to 43 s |
 | `federation/check.py` | `python3 model/federation/check.py [-v] [model ...]` | see the table below |
-| `federation/sequence.py` | `python3 model/federation/sequence.py [-v] [--jobs=N] [group ...]` | about 8 h, peak 2.5 GB a run, seconds for most groups with `--cap=400000`. See [SEQUENCE.md](federation/SEQUENCE.md), the protocol for strict changes |
+| `federation/sequence.py` | `python3 model/federation/sequence.py [-v] [--jobs=N] [group ...]` | about 10 h, peak 2.5 GB a run, seconds for most groups with `--cap=400000`. See [SEQUENCE.md](federation/SEQUENCE.md), the protocol for strict changes |
 
 ## entity_edge (carried)
 

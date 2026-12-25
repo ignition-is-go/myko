@@ -434,7 +434,8 @@ class Sequence:
         now = self.job(line)[1]
         for drafted in seen:
             was, last = self.job(drafted)
-            if last != now and not ("stale-change" in D and (was or "one-claim" not in self.can)) and not ("names-a-number" in D and len(last) == len(now)):
+            if last != now and not ("stale-change" in D and (was or "one-claim" not in self.can)) and not (
+                    "names-a-number" in D and len(last) == len(now)):
                 continue
             if was is None:
                 out += [("J", "c1", last), ("J", "c2", last)]
@@ -539,7 +540,8 @@ class Sequence:
                         if cut[2] is None:
                             return f"MAJORITY-LOST: the cut {cut[1]} drops {e}, which a majority receipted"
                         if not covers(cut[2], e):
-                            return f"SILENT-CUT: the cut {cut[1]} drops {e}, which a majority receipted, and says nothing"
+                            return (f"SILENT-CUT: the cut {cut[1]} drops {e}, which a majority receipted, and says "
+                                    f"nothing")
         return None
 
     def worked(self, s, lines):
@@ -678,7 +680,8 @@ class Sequence:
 
             if self.accept and not me[ACC] >> me[ADM] & 1 and (self.accept != "back" or me[ADM]) and any(
                     nm[i] in c for cs in self.then.values() for c in cs):
-                go(f"{nm[i]} accepts the next list under its admission {me[ADM]}", 0, i, put(me, ACC=me[ACC] | 1 << me[ADM]))
+                go(f"{nm[i]} accepts the next list under its admission {me[ADM]}", 0, i,
+                   put(me, ACC=me[ACC] | 1 << me[ADM]))
             if i in self.restores and not top:
                 self.restore_steps(i, me, go)
             if self.receipts and not top:
@@ -999,8 +1002,8 @@ ALLOWED = {f"{r}, {s}" for r in ROLES for s in STATES if (r, s) not in FORBIDDEN
 # order: which of two lines stands (19)
 # =============================================================================
 def order_check(m):
-    """Every pair and every triple of lines of one or two places. Key 1 is stolen and key 2 is the owner's. A decision is
-    by votes, or signed by a key, and may take keys off the list. A key that is off signs nothing above.
+    """Every pair and every triple of lines of one or two places. Key 1 is stolen and key 2 is the owner's. A decision
+    is by votes, or signed by a key, and may take keys off the list. A key that is off signs nothing above.
 
     PARTED: neither of two lines stands. LOOP: three stand in a ring. The rest is what the owner relies on, stated as
     single cases and not by the rule: a line that only votes made never stands over a recovery, a line of the stolen key
@@ -1245,7 +1248,8 @@ scenario("receipts, AB, B lost, new list A", "recovery", V=2, K=2, nodes="AB", b
 
 scenario("AB to B to AB, then a recovery, 4 places", "recovery", V=4, K=1, nodes="AB", base="AB", reach="AB", new="AB",
          ordinary=("x",), then={"AB": ("B",), "B": ("AB",)})
-scenario("a claim, A to B to A, then a recovery, 4 places", "recovery", ("recovery-old-promise",), V=4, K=1, nodes="AB", base="A", reach="AB",
+scenario("a claim, A to B to A, then a recovery, 4 places", "recovery", ("recovery-old-promise",), V=4, K=1,
+         nodes="AB", base="A", reach="AB",
          new="A", then={"A": ("B",), "B": ("A",)}, **JOB)
 scenario("R signs receipts only, a recovery", "recovery", V=2, K=1, nodes="AR", base="A", signers="R", reach="AR",
          new="A", **BARE)
