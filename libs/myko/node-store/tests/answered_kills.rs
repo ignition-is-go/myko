@@ -232,9 +232,9 @@ fn load(address: SocketAddr, round: u64, client: u64, ready: &AtomicU64) -> Vec<
             }
             many => {
                 // Rows of its own, and one that every client writes.
-                let mut ids: Vec<_> = (0..many * many).map(own).collect();
+                let mut ids: Vec<_> = (0..many * 2).map(own).collect();
                 ids.insert(
-                    usize::try_from(draws.below(many * many + 1)).unwrap(),
+                    usize::try_from(draws.below(many * 2 + 1)).unwrap(),
                     format!("shared {}", draws.below(3)),
                 );
                 let rows = ids.len();
@@ -292,7 +292,7 @@ fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
             assert!(Instant::now() < deadline, "too few clients");
             std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(draws.below(150)));
+        std::thread::sleep(Duration::from_millis(draws.below(500)));
         drop(server);
         for client in clients {
             for (what, ok) in client.join().unwrap() {

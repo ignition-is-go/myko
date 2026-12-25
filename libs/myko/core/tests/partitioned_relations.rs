@@ -23,7 +23,8 @@ use myko::{
     prelude::{AnyItem, Eventable, ToValue as _},
     server::{
         HandlerRegistry, MutationValidatorRegistration, MykoServerContext, MykoServerRuntime,
-        PartitionKey, PartitionSchema, PersistError, ProposedState, RelationshipManager,
+        NotStored, Operation, OperationId, PartitionKey, PartitionSchema, PersistError,
+        ProposedState, RelationshipManager, StoresOperations, WhenStored,
         persister::{Persister, PersisterRouter},
     },
     store::StoreRegistry,
@@ -226,8 +227,26 @@ struct Log(Arc<Mutex<Vec<MEvent>>>);
 
 impl Persister for Log {
     fn persist(&self, event: MEvent) -> Result<(), PersistError> {
+        let operation = Operation::current().map(|operation| {
+            operation.join(&(Arc::new(AtOnce) as Arc<dyn StoresOperations>));
+            operation.id()
+        });
+        BY_OPERATION.lock().push((operation, event.clone()));
         self.0.lock().push(event);
         Ok(())
+    }
+}
+
+/// Which operation each logged event was a part of. The tests run one at a
+/// time.
+static BY_OPERATION: Mutex<Vec<(Option<OperationId>, MEvent)>> = Mutex::new(Vec::new());
+
+/// A store that has everything on its disk at once.
+struct AtOnce;
+
+impl StoresOperations for AtOnce {
+    fn ended(&self, _id: OperationId, then: WhenStored) {
+        then(Ok(()));
     }
 }
 
@@ -696,6 +715,37 @@ fn a_write_derived_after_its_partition_closes_is_applied_and_logged() {
             .of(PrlNote::ENTITY_NAME_STATIC)
             .contains(&(MEventType::DEL, "n-a".to_owned())),
         "the cascade the folder's delete derived in a is logged"
+    );
+}
+
+#[test]
+fn what_a_write_derives_elsewhere_is_a_part_of_its_operation() {
+    let _serial = SERIAL.lock();
+    let fixture = fixture();
+    fixture.root.set(&note("a", "n-a")).expect("note in a");
+    fixture.root.set(&note("b", "n-b")).expect("note in b");
+    fixture.root.settle();
+    BY_OPERATION.lock().clear();
+
+    let parked = park_worker(&fixture.a);
+    let (deleted, unstored) = Operation::run(|| fixture.root.del(&folder("f")));
+    deleted.expect("delete folder");
+    let (told, answer) = std::sync::mpsc::channel::<Result<(), NotStored>>();
+    unstored.when_stored(move |stored| assert!(told.send(stored).is_ok()));
+    assert!(parked.0.parked(), "a is parked");
+    assert!(
+        answer.recv_timeout(Duration::from_millis(200)).is_err(),
+        "it was answered while a write of it was still to be made"
+    );
+    drop(parked);
+    assert_eq!(answer.recv_timeout(DEADLINE), Ok(Ok(())));
+    let logged = std::mem::take(&mut *BY_OPERATION.lock());
+    assert!(logged.len() >= 3, "{logged:?}");
+    let first = logged.first().and_then(|(operation, _)| *operation);
+    assert!(first.is_some());
+    assert!(
+        logged.iter().all(|(operation, _)| *operation == first),
+        "{logged:?}"
     );
 }
 

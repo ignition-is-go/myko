@@ -22,8 +22,9 @@ use common::{
 };
 use myko::{
     client::{ConnectionStatus, MykoClient},
-    command::CommandId,
+    command::{CommandContext, CommandHandlerRegistration, CommandId},
     hyphae::Gettable as _,
+    request::RequestContext,
     server::{NotStored, Operation, Persister as _},
     wire::MEvent,
 };
@@ -295,6 +296,37 @@ fn a_load_has_what_was_written_since_the_store_opened() {
     assert_eq!(title("new").as_deref(), Some("new"));
     assert_eq!(title("gone"), None);
     drop(server);
+    close(store, &path);
+}
+
+/// A caller inside the process, such as the MCP endpoint without its own way
+/// to wait, runs a command by its name.
+#[test]
+fn a_command_run_by_its_name_returns_once_it_is_stored() {
+    let (store, control, path) = open("answered-by-name", StoreOptions::default());
+    let release = Release(Arc::clone(&control));
+    let server = MykoServer::builder().with_store(store.clone()).build();
+    server.load_store().unwrap();
+    let ctx = Arc::new(server.ctx());
+    let run = move |id: &str| {
+        let command = serde_json::json!({ "id": id, "title": "t" });
+        let request = RequestContext::internal(format!("tx-{id}").into(), ctx.host_id, "test");
+        let context = CommandContext::new("PutNote".into(), Arc::new(request), ctx.clone());
+        let registered = myko::inventory::iter::<CommandHandlerRegistration>
+            .into_iter()
+            .find(|registered| registered.command_id == "PutNote")
+            .unwrap();
+        spawn(move || (registered.factory)().execute_from_value(command, context))
+    };
+    control.set(|disk| disk.hold = true);
+    let answer = run("n1");
+    assert!(answer.recv_timeout(QUIET).is_err(), "it did not wait");
+    control.set(|disk| disk.hold = false);
+    answer.recv_timeout(LIMIT).unwrap().unwrap();
+    control.set(|disk| disk.fail = true);
+    let error = run("n2").recv_timeout(LIMIT).unwrap().unwrap_err();
+    assert!(error.message.contains("may still be stored"), "{error:?}");
+    drop((release, server));
     close(store, &path);
 }
 
