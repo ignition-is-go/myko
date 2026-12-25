@@ -97,6 +97,9 @@ struct Facts {
     /// The entries in the chain of a key under a root that this node cannot
     /// read.
     hidden: BTreeMap<(Root, PublicKey), BTreeSet<(Sequence, EntryId)>>,
+    /// The entries of a key under a root whose proof a statement there accepts,
+    /// and that are hidden, or removals that are not permitted.
+    vouched: BTreeMap<(Root, PublicKey), BTreeSet<(Sequence, EntryId)>>,
     permitted: BTreeSet<EntryId>,
     /// The founding of each root.
     roots: BTreeMap<Root, EntryId>,
@@ -289,6 +292,27 @@ impl Facts {
         } else {
             doubtful.remove(&id);
             waiting.remove(&id);
+        }
+        self.vouch(id);
+    }
+
+    /// Notes whether a kept entry that is hidden, or a removal that waits, has
+    /// the word of a voter on its proof.
+    fn vouch(&mut self, id: EntryId) {
+        let Some(kept) = self.kept.get(&id) else {
+            return;
+        };
+        let (signer, place) = ((kept.root, kept.key), (kept.number, id));
+        let is_vouched = self.proofs.get(&id).into_iter().flatten().any(|by| {
+            self.kept
+                .get(by)
+                .is_some_and(|accepted| accepted.root == kept.root)
+        });
+        let waits = kept.removes().is_some() && !self.permitted.contains(&id);
+        if is_vouched && (kept.is_hidden() || waits) {
+            self.vouched.entry(signer).or_default().insert(place);
+        } else if let Some(vouched) = self.vouched.get_mut(&signer) {
+            vouched.remove(&place);
         }
     }
 
@@ -483,6 +507,7 @@ impl Facts {
                 if let Some(key) = self.kept.get(&id).map(|kept| kept.key) {
                     self.end_wait(&id, (root, key));
                 }
+                self.vouch(id);
             }
             // A lending names nobody until the borrower accepts it.
             Statement::Lending(_) | Statement::NodeKey(_) => {}
@@ -500,6 +525,7 @@ impl Facts {
             Statement::Session(session) => self.permit_session(id, root, session, changed),
             Statement::ProofAccepted(accepted) => {
                 self.proofs.entry(accepted.entry).or_default().insert(id);
+                self.vouch(accepted.entry);
                 changed.push(Asked::Proof(accepted.entry));
             }
         }
@@ -680,6 +706,31 @@ impl View for Facts {
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
         let hidden = self.hidden.get(&(*root, *key))?;
         hidden.first().map(|(_, id)| *id)
+    }
+
+    fn all_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        let hidden = self.hidden.get(&(*root, *key));
+        hidden.into_iter().flatten().map(|(_, id)| *id).collect()
+    }
+
+    fn vouched_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        let signer = (*root, *key);
+        let hidden = self.hidden.get(&signer);
+        let vouched = self.vouched.get(&signer).into_iter().flatten();
+        vouched
+            .filter(|place| hidden.is_some_and(|hidden| hidden.contains(place)))
+            .map(|(_, id)| *id)
+            .collect()
+    }
+
+    fn vouched_waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        let signer = (*root, *key);
+        let waiting = self.waiting.get(&signer);
+        let vouched = self.vouched.get(&signer).into_iter().flatten();
+        vouched
+            .filter(|(_, id)| waiting.is_some_and(|waiting| waiting.contains(id)))
+            .map(|(_, id)| *id)
+            .collect()
     }
 
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {
@@ -1068,10 +1119,7 @@ impl Engine {
             .collect();
         let used = self.facts.used.get(root);
         let ends = used.into_iter().flat_map(BTreeMap::values).flat_map(|id| {
-            session::known_ends(&self.facts, id, owner, |root, key| {
-                let hidden = self.facts.hidden.get(&(*root, *key));
-                hidden.into_iter().flatten().map(|(_, id)| *id).collect()
-            })
+            session::known_ends(&self.facts, id, owner)
         });
         // NOTE(ts): a node whose own chain forked signs nothing more in it, so
         // what one of its receipts names, every later one follows.

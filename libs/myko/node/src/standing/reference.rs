@@ -156,6 +156,13 @@ impl Set {
         })
     }
 
+    /// Whether a permitted statement under `root` accepts the proof in `id`.
+    fn is_vouched(&self, root: &Root, id: &EntryId) -> bool {
+        self.proofs_accepted(id)
+            .iter()
+            .any(|by| self.kept.get(by).is_some_and(|by| by.root == *root))
+    }
+
     fn statements(&self) -> impl Iterator<Item = (&Kept, &Statement)> {
         self.permitted()
             .filter_map(|kept| Some((kept, kept.statement()?)))
@@ -392,12 +399,31 @@ impl View for Set {
     }
 
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId> {
-        self.kept
+        self.all_hidden_in(root, key).first().copied()
+    }
+
+    fn all_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        let mut hidden: Vec<(Sequence, EntryId)> = self
+            .kept
             .values()
             .filter(|kept| kept.root == *root && kept.key == *key && kept.is_hidden())
             .filter(|kept| self.in_chain.contains(&kept.id))
-            .min_by_key(|kept| (kept.number, kept.id))
-            .map(|kept| kept.id)
+            .map(|kept| (kept.number, kept.id))
+            .collect();
+        hidden.sort_unstable();
+        hidden.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn vouched_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        let mut hidden = self.all_hidden_in(root, key);
+        hidden.retain(|id| self.is_vouched(root, id));
+        hidden
+    }
+
+    fn vouched_waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId> {
+        let mut waiting = self.waiting(root, key);
+        waiting.retain(|id| self.is_vouched(root, id));
+        waiting
     }
 
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion> {

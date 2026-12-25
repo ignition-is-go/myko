@@ -56,7 +56,7 @@ pub mod engine;
 pub mod reference;
 pub mod session;
 
-use std::collections::BTreeMap;
+use std::{cell::OnceCell, collections::BTreeMap};
 
 use myko_entry::{
     Access, ActsBy, Authority, CONTROL, ChainHead, ChainId, Change, Content, Control, Decision,
@@ -341,6 +341,18 @@ pub trait View {
     /// The first entry in the chain of `key` under `root` whose content this
     /// node does not know.
     fn hidden_in(&self, root: &Root, key: &PublicKey) -> Option<EntryId>;
+
+    /// All of them, in the order of their numbers.
+    fn all_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
+
+    /// Those of [`Self::all_hidden_in`] whose proof a permitted statement
+    /// under the same root accepts. The key of a session speaks for more than
+    /// its own session only by such a word, so what it hides counts for
+    /// others only with one.
+    fn vouched_hidden_in(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
+
+    /// Those of [`Self::waiting`] whose proof such a statement accepts.
+    fn vouched_waiting(&self, root: &Root, key: &PublicKey) -> Vec<EntryId>;
 
     /// The newest version of `record` that a permitted entry carries.
     fn newest_version(&self, record: &RecordId) -> Option<RecordVersion>;
@@ -1130,18 +1142,19 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
             .filter(|member| counts(member.roles))
             .find_map(|member| view.hidden_in(&kept.root, &member.key))
     };
+    let spares = Spares::new(view, kept, owner);
     // NOTE(ts): every voter signs receipts, so the signers include them.
     let mut asked = [
         rests
             .signers
             .then(|| hidden(owner.nodes, Roles::signs_receipts)),
-        // The owner speaks through a session too.
+        // The owner speaks through a session too, once a voter accepted it.
         rests.voters.then(|| {
             hidden(owner.nodes, Roles::votes).or_else(|| {
                 let sessions = view.session_keys(&owner.id, &owner.id);
                 sessions
                     .iter()
-                    .find_map(|key| view.hidden_in(&kept.root, key))
+                    .find_map(|key| view.vouched_hidden_in(&kept.root, key).first().copied())
             })
         }),
         rests.lender.map(|lender| {
@@ -1149,7 +1162,7 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
         }),
         rests
             .session
-            .map(|session| session::hidden_end(view, &session)),
+            .map(|session| session::hidden_end(view, &session, owner, &spares)),
     ]
     .into_iter()
     .flatten();
@@ -1164,7 +1177,7 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     .or_else(|| match standing.verdict {
         // NOTE(ts): past a fork an entry stands by the word of the voters,
         // also when it rests on no statement.
-        Verdict::Accepted => awaited(view, kept, owner).or_else(|| {
+        Verdict::Accepted => awaited(view, kept, owner, &spares).or_else(|| {
             waiting(view, &kept.root, voting_keys(owner.nodes))
                 .filter(|header| rests.voters && header.is_hidden())
                 .find_map(|header| before_it_links(view, header))
@@ -1187,29 +1200,69 @@ pub fn answer<V: View>(view: &V, kept: &Kept, judged: &Judged) -> Standing {
     standing
 }
 
-/// An entry under `root` that this node holds as a header alone and that may
-/// speak for `id`: one of a voter, or of the principal's own session.
-fn hidden_word_of<V: View>(view: &V, root: &Root, id: &PrincipalId) -> Option<EntryId> {
-    let voters = principal(view, id)
-        .into_iter()
-        .flat_map(|founding| voting_keys(&founding.nodes));
-    let sessions = owner(view, root)
-        .into_iter()
-        .flat_map(|owner| view.session_keys(&owner.id, id));
-    voters
-        .chain(sessions)
-        .find_map(|key| view.hidden_in(root, &key))
+/// What the receipts of voters keep of an entry against whoever is no voter of
+/// the owner.
+///
+/// Such a signer ends a session, or withdraws a statement through one, and
+/// never cuts what a voter confirmed before it knew ([`uncut`]). So an entry of
+/// theirs that this node cannot read, or that waits, leaves the answer as it
+/// is while one voter covers the entry and did not name theirs.
+pub struct Spares<'a, V> {
+    view: &'a V,
+    kept: &'a Kept,
+    owner: Owner<'a>,
+    words: OnceCell<Vec<&'a Kept>>,
+}
+
+impl<'a, V: View> Spares<'a, V> {
+    const fn new(view: &'a V, kept: &'a Kept, owner: Owner<'a>) -> Self {
+        Self {
+            view,
+            kept,
+            owner,
+            words: OnceCell::new(),
+        }
+    }
+
+    /// Whether nothing that `other` says could take the entry back.
+    pub fn from(&self, other: &Kept) -> bool {
+        if votes(self.owner.nodes, &other.key) {
+            return false;
+        }
+        // NOTE(ts): an earlier receipt that this node cannot read may name
+        // what the later one leaves out.
+        let reads_all_before = |signed: &Kept| {
+            self.view
+                .hidden_in(&signed.root, &signed.key)
+                .and_then(|hidden| self.view.kept(&hidden))
+                .is_none_or(|hidden| hidden.number > signed.number)
+        };
+        self.words
+            .get_or_init(|| {
+                first_words(self.view, self.kept)
+                    .into_iter()
+                    .filter(|signed| reads_all_before(signed))
+                    .collect()
+            })
+            .iter()
+            .any(|signed| !knew(self.view, signed, &other.id, &mut Reads::default()))
+    }
 }
 
 /// The entry that a removal held here waits for, when that removal could
 /// withdraw what `kept` rests on once the entry arrives. A header that waits
 /// may be such a removal.
-fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> {
+fn awaited<V: View>(
+    view: &V,
+    kept: &Kept,
+    owner: Owner<'_>,
+    spares: &Spares<'_, V>,
+) -> Option<EntryId> {
     let Body::Read(Content::Change(change)) = &kept.body else {
         return None;
     };
     if let ActsBy::Session { session, .. } = &change.by
-        && let Some(waited) = session::awaited(view, session, owner)
+        && let Some(waited) = session::awaited(view, session, owner, spares)
     {
         return Some(waited);
     }
@@ -1223,22 +1276,23 @@ fn awaited<V: View>(view: &V, kept: &Kept, owner: Owner<'_>) -> Option<EntryId> 
     } else {
         Vec::new()
     };
-    let keys = voting_keys(speakers).chain(sessions);
-    let of_the_statement = waiting(view, &kept.root, keys)
+    let of_the_statement = waiting(view, &kept.root, voting_keys(speakers))
+        .chain(vouched_waiting(view, &kept.root, sessions.into_iter()))
         .filter(|removal| removal.is_hidden() || removal.removes().as_ref() == Some(under))
         .find_map(|removal| before_it_links(view, removal));
     if of_the_statement.is_some() || !matches!(statement, Statement::Lending(_)) {
         return of_the_statement;
     }
     let sessions = view.session_keys(&owner.id, &owner.id);
-    let keys = voting_keys(owner.nodes).chain(sessions);
-    waiting(view, &kept.root, keys).find_map(|removal| {
-        if removal.is_hidden() {
-            before_it_links(view, removal)
-        } else {
-            before_it_ends(view, removal, under, owner)
-        }
-    })
+    waiting(view, &kept.root, voting_keys(owner.nodes))
+        .chain(vouched_waiting(view, &kept.root, sessions.into_iter()))
+        .find_map(|removal| {
+            if removal.is_hidden() {
+                before_it_links(view, removal)
+            } else {
+                before_it_ends(view, removal, under, owner)
+            }
+        })
 }
 
 /// The removals that `keys` signed and that wait for an entry, and the
@@ -1249,6 +1303,16 @@ fn waiting<'a, V: View>(
     keys: impl Iterator<Item = PublicKey> + 'a,
 ) -> impl Iterator<Item = &'a Kept> {
     keys.flat_map(|key| view.waiting(root, &key))
+        .filter_map(|id| view.kept(&id))
+}
+
+/// As [`waiting`], of the keys of sessions: what a voter accepted.
+fn vouched_waiting<'a, V: View>(
+    view: &'a V,
+    root: &'a Root,
+    keys: impl Iterator<Item = PublicKey> + 'a,
+) -> impl Iterator<Item = &'a Kept> {
+    keys.flat_map(|key| view.vouched_waiting(root, &key))
         .filter_map(|id| view.kept(&id))
 }
 
@@ -1751,7 +1815,24 @@ pub fn under<V: View>(
     if !span.is_bounded() || force.lapse.is_some() {
         return force;
     }
-    force.and(in_span(view, kept, id, span, now, reads))
+    force.and(in_span(
+        view,
+        kept,
+        (id, span),
+        Daters::Signers,
+        now,
+        reads,
+    ))
+}
+
+/// Whose receipts say when an entry was there.
+#[derive(Clone, Copy)]
+pub enum Daters {
+    Signers,
+    /// For what is written in a session. Its key lies with a server, and a
+    /// receipt that dates a write back keeps it for good. So the owner of the
+    /// root says it through a node that may speak for them.
+    Voters,
 }
 
 /// One removal, as it bears on an entry.
@@ -1828,12 +1909,18 @@ pub fn uncut<V: View>(view: &V, kept: &Kept, cuts: &[Cut<'_>], reads: &mut Reads
             .last_in(&kept.chain)
             .map(|last| reach(view, Some(last), kept));
         let left = match reached {
-            Some(reached) if !matches!(reached, Reach::Off) || cut.is_the_owners(view, kept) => {
-                left_by(cut, reached)
-            }
-            _ => {
+            Some(Reach::On) => Force::FINAL,
+            Some(reached) if cut.is_the_owners(view, kept) => left_by(cut, reached),
+            reached => {
                 let receipts = finishing.get_or_insert_with(|| first_words(view, kept));
-                finished(view, receipts, cut, reads)
+                let left = finished(view, receipts, cut, reads);
+                // NOTE(ts): the entry it names may never come, and whoever
+                // signed it can name what it likes. So finished work does not
+                // wait to learn where that entry lies.
+                match reached {
+                    Some(reached @ Reach::Unknown) if left.lapse.is_some() => left_by(cut, reached),
+                    _ => left,
+                }
             }
         };
         force = force.and(left);
@@ -1967,27 +2054,39 @@ fn finished<V: View>(view: &V, receipts: &[&Kept], cut: &Cut<'_>, reads: &mut Re
 /// Whether an entry was written inside the span of the statement it rests
 /// on.
 ///
-/// A receipt that counts ([`dates`]), from a receipt signer of the root's owner,
-/// that covers the entry and is dated inside the span says it was. Failing that,
-/// one dated after the end says it was not. Failing both, the node's clock
-/// answers, and that answer is provisional. The writer's own date is never
-/// read.
+/// A receipt that counts ([`dates`]), from one of the `daters` of the root's
+/// owner, that covers the entry and is dated inside the span says it was.
+/// Failing that, one dated after the end says it was not. Failing both, the
+/// node's clock answers, and that answer is provisional. The writer's own date
+/// is never read.
 fn in_span<V: View>(
     view: &V,
     kept: &Kept,
-    statement: &EntryId,
-    span: Span,
+    (statement, span): (&EntryId, Span),
+    daters: Daters,
     now: WallTime,
     reads: &mut Reads,
 ) -> Force {
+    let rests = match daters {
+        Daters::Signers => Rests::SIGNERS,
+        Daters::Voters => Rests::VOTERS,
+    };
+    let counts = |signed: &Kept| match daters {
+        Daters::Signers => true,
+        Daters::Voters => {
+            owner(view, &signed.root).is_ok_and(|owner| votes(owner.nodes, &signed.key))
+        }
+    };
     let expired = Force::lapsed(
         Lapse::Expired {
             statement: *statement,
         },
-        Rests::SIGNERS,
+        rests,
     );
     let mut late = false;
-    for (_, receipt) in covering(view, kept).filter(|(signed, _)| dates(view, signed)) {
+    for (_, receipt) in
+        covering(view, kept).filter(|(signed, _)| counts(signed) && dates(view, signed))
+    {
         if span.is_late(receipt.time) {
             late = true;
         } else if !span.is_early(receipt.time) {
@@ -2009,14 +2108,14 @@ fn in_span<V: View>(
             Lapse::NotYet {
                 statement: *statement,
             },
-            Rests::SIGNERS,
+            rests,
         )
     } else if span.is_late(now) {
         expired
     } else {
         Force {
             provisional: true,
-            rests: Rests::SIGNERS,
+            rests,
             ..Force::FINAL
         }
     }

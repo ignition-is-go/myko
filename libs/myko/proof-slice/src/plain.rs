@@ -1258,7 +1258,7 @@ impl<'p> Set<'p> {
         one: &One,
         (home, id): (Root, EntryId),
         session: &myko_entry::Session,
-        (voters_hide, signers_hide, ends_hide): (bool, bool, bool),
+        (voters_hide, ends_hide): (bool, bool),
     ) -> Cuts {
         let mut cuts = Cuts {
             by_voters: self.is_ended(home, id),
@@ -1279,7 +1279,7 @@ impl<'p> Set<'p> {
                 cuts.lapses.push(ends_hide);
             }
         }
-        self.time_cuts(one, home, id, signers_hide, &mut cuts);
+        self.time_cuts(one, home, id, voters_hide, &mut cuts);
         cuts
     }
 
@@ -1319,7 +1319,11 @@ impl<'p> Set<'p> {
             let named = removal.last().iter().find(|head| head.chain == one.chain);
             match named.map(|head| self.reaches(head, one)) {
                 Some(Some(true)) => {}
-                Some(None) => cuts.for_now = true,
+                // Work that a voter confirmed does not wait to learn where the
+                // named entry lies, unless the owner names it.
+                Some(None) => {
+                    cuts.for_now |= binds || !self.was_finished(one, signed, since, owner);
+                }
                 Some(Some(false)) if binds => cuts.lapses.push(false),
                 None | Some(Some(false)) => {
                     if !self.was_finished(one, signed, since, owner) {
@@ -1382,23 +1386,55 @@ impl<'p> Set<'p> {
 
     /// Whether the node holds an entry under `home` that it cannot read, from
     /// somebody who may end this session or withdraw what it rests on.
-    fn hides_an_end(&self, home: Root, owner: PrincipalId, under: EntryId) -> bool {
-        let Some(Statement::Session(session)) = self.statement(home, under) else {
+    fn hides_an_end(&self, one: &One, home: Root, owner: PrincipalId, under: EntryId) -> bool {
+        self.hides(home, |other| {
+            self.is_an_ender(home, under, owner, other)
+                && self.is_heard_of(home, under, owner, other)
+                && !self.is_spared(one, other, owner)
+        })
+    }
+
+    /// Whether what this ender of the session says counts already. The key of
+    /// another session of the person or of the owner needs a voter for it.
+    fn is_heard_of(&self, home: Root, id: EntryId, owner: PrincipalId, other: &One) -> bool {
+        let Some(Statement::Session(session)) = self.statement(home, id) else {
             return false;
         };
-        let person = self
-            .login(home, session.terms.login)
-            .map(|(person, ..)| person);
-        let edge = self.all.get(&under).map(|by| by.key);
-        self.all.values().any(|other| {
-            Self::is_hidden(other)
-                && other.root == home
-                && self.in_chain.contains(&other.id)
-                && (Some(other.key) == edge
-                    || other.key == session.terms.key
-                    || self.speaks_for(owner, other)
-                    || person.is_some_and(|person| self.speaks_for(person, other)))
-        })
+        other.key == session.terms.key
+            || !self.proof_acceptances(other).is_empty()
+            || self.votes(owner, other.key)
+            || self
+                .login(home, session.terms.login)
+                .is_some_and(|(person, ..)| self.votes(person, other.key))
+            || self.stated(home).any(|(by, statement)| {
+                by.key == other.key
+                    && matches!(statement, Statement::Session(same) if same.terms == session.terms)
+            })
+    }
+
+    /// Whether a voter's receipt keeps the entry whatever `end` turns out to
+    /// say. Its signer is no voter of the owner, that receipt did not name it,
+    /// and neither did one before it that the node can read, which are all.
+    fn is_spared(&self, one: &One, end: &One, owner: PrincipalId) -> bool {
+        !self.votes(owner, end.key)
+            && self.covering(one).iter().any(|(signed, _)| {
+                self.votes(owner, signed.key)
+                    && !self.back_from(signed).iter().any(|earlier| {
+                        self.permitted.contains(&earlier.id)
+                            && matches!(&earlier.says, Some(Content::Receipt(receipt))
+                                if receipt.removals().contains(&end.id))
+                    })
+                    && !self.hides(one.root, |other| {
+                        other.chain == signed.chain && other.number <= signed.number
+                    })
+            })
+    }
+
+    /// Whether an entry of this key speaks for `principal` as things are: a
+    /// voter's does, and one of a session of theirs once a voter accepted it.
+    fn is_heard_for(&self, principal: PrincipalId, other: &One) -> bool {
+        self.votes(principal, other.key)
+            || self.speaks_for(principal, other) && !self.proof_acceptances(other).is_empty()
     }
 
     /// Whether the entry is signed with a key whose word may end the session.
@@ -1428,7 +1464,7 @@ impl<'p> Set<'p> {
 
     /// Whether the node holds an entry that would end the session, or may,
     /// once entries arrive that it does not hold.
-    fn an_end_waits(&self, home: Root, id: EntryId, owner: PrincipalId) -> bool {
+    fn an_end_waits(&self, one: &One, home: Root, id: EntryId, owner: PrincipalId) -> bool {
         let Some(Statement::Session(session)) = self.statement(home, id) else {
             return false;
         };
@@ -1442,40 +1478,26 @@ impl<'p> Set<'p> {
                 end.root == home && !self.permitted.contains(&end.id) && self.may_yet_link(end)
             })
         };
-        // Whether a node of the person signed it cannot be told.
-        let is_a_stranger = self
-            .login(home, session.terms.login)
-            .is_some_and(|(person, ..)| self.principal(person).is_none());
-        let may_be_theirs = is_a_stranger
-            && waiting().any(|end| {
-                matches!(end.says, Some(Content::Statement(_)))
-                    && withdraws(end).is_some_and(|on| {
-                        matches!(self.statement(home, on), Some(Statement::Session(same))
-                            if same.terms == session.terms
-                                && same.terms.key != end.key
-                                && !self.votes(owner, end.key)
-                                && self.all.get(&on).is_some_and(|by| by.key != end.key))
+        waiting()
+            .filter(|end| self.is_an_ender(home, id, owner, end))
+            .filter(|end| self.is_heard_of(home, id, owner, end))
+            .filter(|end| !self.is_spared(one, end, owner))
+            .any(|end| {
+                if Self::is_hidden(end) {
+                    return !self.linked.contains(&end.id);
+                }
+                let waits = !self.linked.contains(&end.id) || !self.is_judged(end);
+                let Some(on) = withdraws(end) else {
+                    return false;
+                };
+                if ends.contains(&on) {
+                    return waits;
+                }
+                self.may_state_it(home, on, session)
+                    && self.all.get(&on).is_none_or(|on| {
+                        self.may_yet_link(on) && (waits || !self.linked.contains(&on.id))
                     })
-            });
-        may_be_theirs
-            || waiting()
-                .filter(|end| self.is_an_ender(home, id, owner, end))
-                .any(|end| {
-                    if Self::is_hidden(end) {
-                        return !self.linked.contains(&end.id);
-                    }
-                    let waits = !self.linked.contains(&end.id) || !self.is_judged(end);
-                    let Some(on) = withdraws(end) else {
-                        return false;
-                    };
-                    if ends.contains(&on) {
-                        return waits;
-                    }
-                    self.may_state_it(home, on, session)
-                        && self.all.get(&on).is_none_or(|on| {
-                            self.may_yet_link(on) && (waits || !self.linked.contains(&on.id))
-                        })
-                })
+            })
     }
 
     /// Whether the node cannot read what the entry says.
@@ -1925,8 +1947,8 @@ impl<'p> Set<'p> {
         let Some(owner) = self.owner(one.root) else {
             return Plain::Waiting;
         };
-        // The owner speaks through a session too.
-        let voters_hide = self.hides(one.root, |other| self.speaks_for(owner, other));
+        // The owner speaks through a session too, once a voter accepted it.
+        let voters_hide = self.hides(one.root, |other| self.is_heard_for(owner, other));
         let down = |hidden: bool| {
             if hidden { Plain::Unproven } else { Plain::Held }
         };
@@ -1977,9 +1999,9 @@ impl<'p> Set<'p> {
         for (home, under) in rests {
             let cuts = match self.statement(home, under) {
                 Some(Statement::Session(session)) => {
-                    let ends_hide = self.hides_an_end(home, owner, under);
-                    unread |= ends_hide || self.an_end_waits(home, under, owner);
-                    let hidden = (voters_hide, signers_hide, ends_hide);
+                    let ends_hide = self.hides_an_end(one, home, owner, under);
+                    unread |= ends_hide || self.an_end_waits(one, home, under, owner);
+                    let hidden = (voters_hide, ends_hide);
                     self.session_leaves(one, (home, under), session, hidden)
                 }
                 stated => {
@@ -2102,7 +2124,7 @@ impl<'p> Set<'p> {
                 return removal.root == one.root
                     && !self.linked.contains(&removal.id)
                     && self.may_yet_link(removal)
-                    && (self.speaks_for(owner, removal)
+                    && (self.is_heard_for(owner, removal)
                         || lender.is_some_and(|lender| self.votes(lender, removal.key)));
             }
             let Some(removed) = withdraws(removal) else {
@@ -2117,11 +2139,11 @@ impl<'p> Set<'p> {
             if removed == under {
                 return !self.linked.contains(&removal.id)
                     && lender.map_or_else(
-                        || self.speaks_for(owner, removal),
+                        || self.is_heard_for(owner, removal),
                         |lender| self.votes(lender, removal.key),
                     );
             }
-            if lender.is_none() || !self.speaks_for(owner, removal) {
+            if lender.is_none() || !self.is_heard_for(owner, removal) {
                 return false;
             }
             let Some(half) = self.all.get(&removed) else {
@@ -2164,12 +2186,19 @@ impl<'p> Set<'p> {
         if start.is_none() && end.is_none() {
             return Some(true);
         }
+        let is_a_session = matches!(self.statement(home, statement), Some(Statement::Session(_)));
+        let may_date = |signed: &One| {
+            !is_a_session
+                || self
+                    .owner(signed.root)
+                    .is_some_and(|owner| self.votes(owner, signed.key))
+        };
         let early = |time: WallTime| start.is_some_and(|start| time < start);
         let late = |time: WallTime| end.is_some_and(|end| time > end);
         let times: Vec<WallTime> = self
             .covering(one)
             .iter()
-            .filter(|(signed, _)| self.dates(signed))
+            .filter(|(signed, _)| self.dates(signed) && may_date(signed))
             .map(|(_, receipt)| receipt.time)
             .collect();
         if times.iter().any(|time| !early(*time) && !late(*time)) {

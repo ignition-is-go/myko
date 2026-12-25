@@ -24,9 +24,10 @@ use myko_entry::{
 use myko_sign_in::token::{BadToken, Claims, check, unexpected_claim};
 
 use super::{
-    Admission, Body, Cut, Force, Kept, NodeId, Owner, Reads, Rests, View, admit, before_it_links,
-    confirmed, counts, designated_as, hidden_word_of, in_force, in_span, is_past_fork, link, named,
-    obstacle, owner, permit, principal, removals, uncut, votes, voting_keys, waiting,
+    Admission, Body, Cut, Daters, Force, Kept, NodeId, Owner, Reads, Rests, Spares, View, admit,
+    before_it_links, confirmed, counts, designated_as, in_force, in_span, is_past_fork, link,
+    named, obstacle, owner, permit, principal, removals, uncut, votes, voting_keys,
+    vouched_waiting, waiting,
 };
 use crate::verdict::{Awaiting, Lapse, Refusal, Verdict};
 
@@ -486,25 +487,44 @@ fn ends_among<'a, V: View>(
         .collect()
 }
 
-/// The keys whose word may end the session `id`: those of its owner's and its
-/// person's voters, those of the sessions of both, and the one that began it.
-///
-/// A person whose founding this node lacks has nodes that it cannot name.
-fn enders<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> BTreeSet<PublicKey> {
-    let same = view.same_session(id);
-    let began = same
+/// The keys whose word may end a session.
+struct Enders {
+    /// Those that end it by their word alone: its own key, the one that began
+    /// it, and those of its owner's and its person's voters.
+    alone: BTreeSet<PublicKey>,
+    /// Those of the other sessions of its owner and its person. What they sign
+    /// ends it once a voter accepted the proof in it, and not before.
+    with_a_voter: BTreeSet<PublicKey>,
+}
+
+/// Who may end the session `id`. A person whose founding this node lacks has
+/// nodes that it cannot name.
+fn enders<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Enders {
+    let session = stated(view, id);
+    let people = || {
+        let person = session.and_then(|session| person_of(view, session));
+        person.into_iter().chain([owner.id])
+    };
+    let alone: BTreeSet<PublicKey> = view
+        .same_session(id)
         .iter()
         .filter_map(|same| view.kept(same))
-        .map(|began| began.key);
-    let person = stated(view, id).and_then(|session| person_of(view, session));
-    let theirs = person.into_iter().chain([owner.id]).flat_map(|id| {
-        principal(view, &id)
-            .into_iter()
-            .flat_map(|founding| voting_keys(&founding.nodes))
-            .chain(view.session_keys(&owner.id, &id))
-            .collect::<Vec<_>>()
-    });
-    began.chain(theirs).collect()
+        .map(|began| began.key)
+        .chain(session.map(|session| session.terms.key))
+        .chain(people().flat_map(|id| {
+            principal(view, &id)
+                .into_iter()
+                .flat_map(|founding| voting_keys(&founding.nodes))
+        }))
+        .collect();
+    let with_a_voter = people()
+        .flat_map(|id| view.session_keys(&owner.id, &id))
+        .filter(|key| !alone.contains(key))
+        .collect();
+    Enders {
+        alone,
+        with_a_voter,
+    }
 }
 
 /// Every entry this node holds that ends the session `id`, or that may do so
@@ -521,13 +541,9 @@ fn enders<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> BTreeSet<PublicK
 /// what it waits for. So a stranger can have an entry named here, once in the
 /// chain of each signer that keeps it.
 ///
-/// `hidden` gives the headers in the chain of a key under the owner's root.
-pub fn known_ends<V: View>(
-    view: &V,
-    id: &EntryId,
-    owner: Owner<'_>,
-    hidden: impl Fn(&Root, &PublicKey) -> Vec<EntryId>,
-) -> Vec<EntryId> {
+/// It names what no voter accepted too. A voter may accept it later, and the
+/// receipt then says that its signer had heard of it.
+pub fn known_ends<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Vec<EntryId> {
     let root = Root::Principal(owner.id);
     let same: Vec<(EntryId, &Session)> = view
         .same_session(id)
@@ -558,8 +574,10 @@ pub fn known_ends<V: View>(
         .iter()
         .filter(|(_, session)| keys.len() > 1 && !said(&session.keys).is_empty())
         .map(|(same, _)| *same);
-    let waits = enders(view, id, owner).into_iter().flat_map(|key| {
-        let hidden = hidden(&root, &key);
+    let enders = enders(view, id, owner);
+    let keys = enders.alone.into_iter().chain(enders.with_a_voter);
+    let waits = keys.flat_map(|key| {
+        let hidden = view.all_hidden_in(&root, &key);
         waiting(view, &root, std::iter::once(key))
             .filter(|removal| {
                 removal.is_hidden()
@@ -620,12 +638,19 @@ fn before_it_is_judged<V: View>(view: &V, removal: &Kept) -> Option<EntryId> {
 }
 
 /// The entry that an end of the session `id` waits for, when this node holds
-/// that end, or a header that may be one.
+/// that end, or a header that may be one, and `spares` leaves it a say.
 ///
-/// NOTE(ts): an end that waits for a voter to accept its proof is not among
-/// these. No entry that anybody could name would show it, and old keys of a
-/// provider can make one that no voter accepts.
-pub fn awaited<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Option<EntryId> {
+/// NOTE(ts): an end made through another session is among these once a voter
+/// accepted its proof. Old keys of a provider can make one that no voter
+/// accepts. A removal by a key that this node cannot place is not among them
+/// either. It may be of a node of the session's person, whose founding is not
+/// here, and it may be of anybody.
+pub fn awaited<V: View>(
+    view: &V,
+    id: &EntryId,
+    owner: Owner<'_>,
+    spares: &Spares<'_, V>,
+) -> Option<EntryId> {
     let root = Root::Principal(owner.id);
     let on: BTreeSet<EntryId> = view
         .same_session(id)
@@ -634,24 +659,15 @@ pub fn awaited<V: View>(view: &V, id: &EntryId, owner: Owner<'_>) -> Option<Entr
         .flatten()
         .collect();
     let unlinked = |kept: &Kept| (!view.is_linked(&kept.id)).then(|| before_it_links(view, kept));
-    // Without the founding of the session's person nobody can tell whether a
-    // removal is by a node of theirs.
-    let maybe_theirs = on
-        .iter()
-        .flat_map(|on| view.removals_said(on))
-        .filter_map(|removal| view.kept(&removal))
-        .filter(|removal| {
-            matches!(
-                permit(view, removal),
-                Err(Verdict::Pending(Awaiting::Founding(_)))
-            )
-        })
-        .find(|removal| removal.root == root && unlinked(removal) != Some(None));
-    if let Some(removal) = maybe_theirs {
-        return Some(removal.id);
-    }
-    let keys = enders(view, id, owner).into_iter();
-    waiting(view, &root, keys).find_map(|removal| {
+    let enders = enders(view, id, owner);
+    let ends = waiting(view, &root, enders.alone.into_iter())
+        .chain(vouched_waiting(
+            view,
+            &root,
+            enders.with_a_voter.into_iter(),
+        ))
+        .filter(|end| !spares.from(end));
+    ends.into_iter().find_map(|removal| {
         let waits = unlinked(removal);
         // It never links, so it never says anything.
         if waits == Some(None) {
@@ -726,7 +742,14 @@ pub fn holds<V: View>(
         }
     }
     let span = Statement::Session(session.clone()).span();
-    force.and(in_span(view, kept, id, span, now, reads))
+    force.and(in_span(
+        view,
+        kept,
+        (id, span),
+        Daters::Voters,
+        now,
+        reads,
+    ))
 }
 
 /// Whether the session `id` holds at `now`: nobody ended it, its key signed
@@ -743,16 +766,20 @@ pub fn holds_now<V: View>(view: &V, id: &EntryId, now: WallTime) -> bool {
         && now <= session.terms.not_after
 }
 
-/// An entry under the owner that this node holds as a header alone, signed by
-/// somebody who may end the session `id`. The session's own key is one of its
-/// person's.
-pub fn hidden_end<V: View>(view: &V, id: &EntryId) -> Option<EntryId> {
-    let began = view.kept(id)?;
-    let Statement::Session(session) = began.statement()? else {
-        return None;
-    };
-    let theirs = |id: &PrincipalId| hidden_word_of(view, &began.root, id);
-    view.hidden_in(&began.root, &began.key)
-        .or_else(|| theirs(&owner(view, &began.root).ok()?.id))
-        .or_else(|| theirs(&person_of(view, session)?))
+/// An entry under the owner that this node holds as a header alone, that may
+/// end the session `id`, and that `spares` leaves a say.
+pub fn hidden_end<V: View>(
+    view: &V,
+    id: &EntryId,
+    owner: Owner<'_>,
+    spares: &Spares<'_, V>,
+) -> Option<EntryId> {
+    let root = Root::Principal(owner.id);
+    let enders = enders(view, id, owner);
+    let alone = enders.alone.iter();
+    let with_a_voter = enders.with_a_voter.iter();
+    alone
+        .flat_map(|key| view.all_hidden_in(&root, key))
+        .chain(with_a_voter.flat_map(|key| view.vouched_hidden_in(&root, key)))
+        .find(|hidden| view.kept(hidden).is_some_and(|hidden| !spares.from(hidden)))
 }
