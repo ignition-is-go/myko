@@ -314,10 +314,12 @@ fn until_answered(answered: &AtomicU64, count: u64, still: Duration) {
 fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
     let kills: u64 = std::env::var(KILLS_ENV).map_or(10, |set| set.parse().unwrap());
     run(
+        "answered-kills",
         kills,
         |_| None,
         |draws, answered| {
-            let count = 1 + draws.below(400);
+            // An unoptimized build signs slowly.
+            let count = 1 + draws.below(if cfg!(debug_assertions) { 40 } else { 400 });
             until_answered(answered, count, LIMIT);
             assert!(answered.load(Ordering::SeqCst) >= count, "no answers");
         },
@@ -330,6 +332,7 @@ fn a_kill_loses_no_answered_command_and_leaves_no_half_of_one() {
 fn a_kill_while_the_disk_hangs_loses_no_answered_command() {
     let hangs: u64 = std::env::var(HANGS_ENV).map_or(4, |set| set.parse().unwrap());
     run(
+        "answered-hangs",
         hangs,
         |draws| Some(Duration::from_millis(draws.below(1500))),
         |_, answered| until_answered(answered, u64::MAX, Duration::from_secs(2)),
@@ -337,6 +340,7 @@ fn a_kill_while_the_disk_hangs_loses_no_answered_command() {
 }
 
 fn run(
+    name: &str,
     kills: u64,
     hang_after: impl Fn(&Draws) -> Option<Duration>,
     until: impl Fn(&Draws, &AtomicU64),
@@ -347,13 +351,13 @@ fn run(
         .build()
         .unwrap();
     let draws = Draws::new(u64::from(std::process::id()));
-    let mut folder = common::folder("answered");
+    let mut folder = common::folder(name);
     let mut sent = Vec::new();
     let (mut answered, mut whole, mut absent) = (0_u64, 0_u64, 0_u64);
     for round in 0..kills {
         if round % KILLS_EACH == 0 {
             let _ = std::fs::remove_dir_all(&folder);
-            folder = common::folder("answered");
+            folder = common::folder(name);
             sent.clear();
         }
         let (server, address) = spawn(&folder, hang_after(&draws));

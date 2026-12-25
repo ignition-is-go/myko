@@ -245,6 +245,8 @@ fn an_answer_that_rests_on_a_permission_just_given_or_taken_waits_for_it() {
         })
     };
     let hold = |hold| control.set(|disk| disk.hold = hold);
+    // With an answer the row of the connection is written too.
+    assert!(ask()(LIMIT).unwrap().is_err());
     store.flush().unwrap();
 
     let release = Release(Arc::clone(&control));

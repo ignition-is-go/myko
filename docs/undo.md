@@ -19,6 +19,14 @@ Applications that scope undo to a domain (for example, one editor's edits) use `
 
 The undo log is maintained in memory as a bounded live list with field-level diffs cached from committed mutations, so read-only history previews update without replaying the event store. `UndoHistoryBoundary` marks where history becomes durable after startup migrations; transactions before the boundary are not offered for undo.
 
+## What an undo waits for
+
+An undo reads what is on the disk. So it first waits until every command that
+wrote before it is at its end and stored, and it holds up nobody meanwhile. It
+then looks whether somebody changed what it read, and reads again if so. The
+predicate of `undo_range_matching` and `undo_latest_matching` can therefore run
+more than once for one transaction, and runs while others write.
+
 ## What a crash leaves
 
 An undo hands its events, its receipt and its end to the store as one group,

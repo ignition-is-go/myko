@@ -88,8 +88,10 @@ fn each_answer_that_rests_on_a_change_waits_until_the_change_is_stored() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.spawn(async move { server.run().await });
     let caller = Caller::connect(address);
-    store.flush().unwrap();
     let glance = |id: &str| caller.ask(&Glance { id: id.into() });
+    // With an answer the row of the connection is written too.
+    assert!(glance("gone")(LIMIT).unwrap().is_ok());
+    store.flush().unwrap();
     let count = || caller.ask(&CountNotes {});
     let put_new = |id: &str| caller.ask(&PutNew { id: id.into() });
     let delete = |id: &str| caller.ask(&DeleteStoreNote { id: id.into() });
