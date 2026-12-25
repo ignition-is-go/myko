@@ -458,7 +458,10 @@ fn an_undo_whose_commit_fails_is_stored_whole_or_not_at_all() {
             });
             let failures = control.failures();
             let refused = life.undo("ann", "edit", "undo");
-            assert!(control.failures() > failures, "the disk did not fail");
+            assert!(
+                control.failures() > failures,
+                "{name} {size}: the disk did not fail, and the answer is {refused:?}"
+            );
             assert!(stored || refused.is_err(), "{refused:?}");
             whole_or_not(&life, &control, size, Some(stored));
             control.set(|disk| disk.fail = false);

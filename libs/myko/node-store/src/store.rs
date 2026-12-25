@@ -2860,6 +2860,9 @@ impl<J: Journal + Send + 'static> Worker<J> {
     fn go_on(&mut self, unit: Unit<OperationId, Work>) {
         let work = Work::Unit(unit);
         self.parked = self.parked.saturating_sub(work.writes());
+        // Before its entries are built, which takes long for a large one: it
+        // waits for no command any more.
+        self.gate.parked(self.parked);
         self.take(work);
     }
 
