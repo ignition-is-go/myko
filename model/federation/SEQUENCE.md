@@ -205,6 +205,35 @@ What would change this judgment:
 - A receipts table that is too large for a change of the list. It has a row for each chain that a voter receipted, as the
   present rules need it too (inferred).
 
+## The histories that broke the other rules
+
+| history | here |
+| --- | --- |
+| 92c80b90, 1 to 9: a vote that hides a later one, a change that arrives twice, two changes in a round, a proposer below its promise, torn steps, receipts taken over or added over lists, a sole voter that skips the check, a number nobody can pass | `fixed`, `change`, `removal`, `climb` |
+| 88f741e8, 1: ABC to C and ABC to BCD, votes of two versions in the wrong order | Cannot be written down. A vote for the next place holds the hash of the one below. `change` |
+| 88f741e8, 2: B is lost after the change is signed, A and C stick | `live`, ABC to ABD |
+| 88f741e8, 3: the tables are dropped | There are no tables |
+| 88f741e8, 4: a mistyped D | `added-by-majority` |
+| Fault 22: only a lost voter held a version that a table names | `live`, ABC to ABD. The others sign the open place again |
+| f0624f8a, 1: a receipt signer that becomes a voter voids a cut | `removal`, R signs receipts only. No receipt voids a vote |
+| f0624f8a, 2: A holds the finished change and may not sign it again | `live`, ABC to ABD. A hands the decision on, and nobody has to sign again |
+| f0624f8a, 3: nobody knows when a voter has moved | Nobody has to know |
+| A voter returns after two changes | `return` |
+
+## What was not checked
+
+- Recovery together with receipts. A recovery cannot have statements from a majority, so two branches could each hold a
+  majority of receipts across it (inferred). The undo window, and a stolen key that signs far back, are not settled.
+- Leases, time, the tree, and more than one key or package.
+- Two changes in one decision only for a list with an ordinary change, and for a list with a removal.
+- That voters judge every kind of change alike. The proof needs it, and the code has to give it.
+- Who holds the round, and what happens when that voter is slow.
+- One dishonest voter of three can split a place, as under the present rules. A vote that it invented is not proved.
+
 ## Results
+
+Every number is measured, on a busy machine and with several runs at a time. "Steps" is the length of the shortest
+trace. A run that is meant to fail says so in the text of ROUNDS.md: three `live` runs end in STUCK, and the `bad` runs
+end in a split.
 
 RESULTS

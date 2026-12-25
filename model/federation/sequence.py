@@ -932,15 +932,15 @@ scenario("ABC to BCD, raise, lower, raise", "level", ("level-without-majority", 
          ordinary=(), extra=("M",), **SHIFT)
 scenario("ABC, raise, lower, raise, builds put back", "level", ("readiness-ages",), V=3, K=1, ordinary=(),
          extra=("M",), can=("back",), **ABC)
-scenario("live: ABC to BCD, raise", "level", live=True, V=2, K=2, ordinary=("x",), extra=("M",), **SHIFT)
+scenario("live: ABC to BCD, raise", "level", live=True, V=2, K=2, ordinary=(), extra=("M",), **SHIFT)
 
 scenario("ABC, B and C lost, A in reach, D new, 2 places", "recovery", (
     "recovery-hides-vote", "recovery-hides-finished", "recovery-no-promise"), V=2, K=2, later=1, nodes="ABCD",
     base="ABC", reach="AD", new="AD")
 scenario("ABC to BCD unseen, A recovers to ACD, 2 places", "recovery", ("no-hash-below", "recovery-loses"), V=2, K=1,
          nodes="ABCD", base="ABC", reach="AD", new="ACD", then={"ABC": ("BCD",)})
-scenario("ABC to BCD unseen, A recovers to ACD, 3 places", "recovery", V=3, K=1, nodes="ABCD", base="ABC", reach="AD",
-         new="ACD", then={"ABC": ("BCD",)})
+scenario("ABC to BCD unseen, A recovers to ACD, 3 places", "recovery", V=3, K=1, ordinary=("x",), nodes="ABCD",
+         base="ABC", reach="AD", new="ACD", then={"ABC": ("BCD",)})
 scenario("sole voter A lost, D recovers", "recovery", V=3, K=2, nodes="AD", base="A", reach="D", new="D")
 scenario("two recovery keys, ranks 1 and 2", "recovery", V=2, K=1, nodes="ABCD", base="ABC", reach="AD", new="AD",
          ranks=(1, 2))
@@ -948,7 +948,7 @@ scenario("two recovery keys, ranks 1 and 2", "recovery", V=2, K=1, nodes="ABCD",
 for marked in (False, True):
     scenario(f"B restored, {'marked by the tool' if marked else 'shown its signatures'}", "restore",
              () if marked else ("restore-unnoticed", "restore-noticed-late", "restore-own-vote"), cls=Restored,
-             marked=marked, V=2, K=2)
+             marked=marked, V=2, K=2, later=1, ordinary=("x",))
 
 
 # The two checks of rounds.py that do not change: the step of a round number (4), and what a receiver checks (9, 10).
