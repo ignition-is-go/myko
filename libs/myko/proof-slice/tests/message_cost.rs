@@ -22,12 +22,13 @@ use std::{
 };
 
 use myko_entry::{
-    ActsBy, Authority, Cast, ChainHead, ChainId, Change, Content, Control, Decision, Declined,
-    Delivery, Edit, EntryId, FieldEdit, FieldEdits, Finished, Following, FoundPrincipal, Incoming,
-    Keypair, LatestVote, ListProposal, ListVersion, Majors, Member, Message, Millis, Motion,
-    NodeId, NodeList, Payload, Promise, Promised, Proposal, Receipt, RecordId, RecordVersion,
-    Removal, Removed, Root, Round, Seen, Sequence, SignedReads, Signer as _, Statement, Subject,
-    Term, Vote, WallTime,
+    Acceptance, Act, ActsBy, Admission, Authority, Beside, ChainHead, ChainId, Change, Content,
+    Control, Decided, Decision, DecisionId, Delivery, Edit, EntryId, FieldEdit, FieldEdits,
+    Finished, Following, FoundPrincipal, Kept, Keypair, Leaf, ListChange, Majors, Member, Message,
+    Motion, NodeId, NodeList, Payload, Promise, Proof, Proposal, Receipt, ReceiptStatement,
+    RecordChange, RecordVersion, Removal, Removed, Root, Round, Said, Salt, Seen, Sequence,
+    SignedReads, Signer as _, StatedReceipts, Statement, Strict, Subject, Term, Vote, WallTime,
+    Wants,
 };
 use myko_journal::Journal as _;
 use myko_proof_slice::{EVERY_ROLE, Outcome, UNSEEN, Who, World, note};
@@ -183,7 +184,8 @@ fn level(packages: usize, length: usize) -> Outcome<(Motion, Majors)> {
     Ok((motion, majors))
 }
 
-/// A round of voter `a` on a record, for shapes that the voter `b` is sent.
+/// A round of voter `a` for the first place, for shapes that the voter `b` is
+/// sent.
 struct Asked<'w> {
     w: &'w World,
     a: Who,
@@ -191,41 +193,49 @@ struct Asked<'w> {
 }
 
 impl Asked<'_> {
-    fn new(w: &World, a: Who, record: RecordId) -> Outcome<Asked<'_>> {
+    fn new(w: &World, a: Who) -> Outcome<Asked<'_>> {
         let round = Round {
             number: 1,
             proposer: w.mesh.node(a)?.id(),
         };
-        Ok(Asked {
-            w,
-            a,
-            term: Term {
-                owner: w.owner,
-                record,
-                list: ListVersion::FIRST,
-                round,
-            },
-        })
+        let list = DecisionId::founding(&w.owner);
+        let term = Term {
+            owner: w.owner,
+            list,
+            round,
+        };
+        Ok(Asked { w, a, term })
     }
 
-    fn vote(&self, motion: &Motion, by: Who) -> Outcome<Vote> {
-        let ballot = motion.ballot(
-            self.w.owner,
-            self.w.project,
-            RecordVersion(1),
-            ListVersion::FIRST,
-        );
+    /// The first place with each of `motions` as a first version.
+    fn decision(&self, motions: Vec<Motion>) -> Outcome<Decision> {
+        let last = self.term.list;
+        let leaves = motions
+            .into_iter()
+            .map(|motion| Leaf {
+                root: self.w.project,
+                last_in_root: last,
+                act: Act::Change(Box::new(RecordChange {
+                    last,
+                    version: RecordVersion(1),
+                    motion,
+                })),
+            })
+            .collect();
+        Ok(Decision::new(self.w.owner, last, Salt([1; 32]), leaves).ok_or("other changes")?)
+    }
+
+    fn vote(&self, decision: &Decision, by: Who) -> Outcome<Vote> {
         let id = self.w.mesh.node(by)?.id();
-        Ok(ballot.vote(&self.term.round, id, UNSEEN, &self.w.mesh.key(by)?))
+        let ballot = self.term.ballot(decision.id());
+        Ok(ballot.vote(id, UNSEEN, &self.w.mesh.key(by)?))
     }
 
-    fn proposal(&self, motion: Motion, promises: Vec<Promise>) -> Outcome<Message> {
-        let vote = self.vote(&motion, self.a)?;
+    fn proposal(&self, decision: Decision, promises: Vec<Promise>) -> Outcome<Message> {
+        let vote = self.vote(&decision, self.a)?;
         Ok(Message::Propose(Box::new(Proposal {
-            term: self.term.clone(),
-            record: RecordVersion(1),
-            motion,
-            below: None,
+            term: self.term,
+            decision,
             promises,
             vote,
         })))
@@ -233,15 +243,30 @@ impl Asked<'_> {
 
     fn promise(&self, by: Who) -> Outcome<Promise> {
         let id = self.w.mesh.node(by)?.id();
-        Ok(self.term.promise(id, None, UNSEEN, &self.w.mesh.key(by)?))
+        let key = self.w.mesh.key(by)?;
+        Ok(self.term.promise(id, self.term.list, None, UNSEEN, &key))
+    }
+
+    fn finished(&self, decision: Decision, votes: Vec<Vote>) -> Finished {
+        Finished {
+            decision,
+            proof: Proof::new(self.term.list, self.term.round, votes),
+        }
     }
 }
 
-fn finished(motion: &Motion, votes: Vec<Vote>, round: Round) -> Finished {
-    Finished {
-        motion: motion.clone(),
-        decision: Decision::new(RecordVersion(1), ListVersion::FIRST, round, votes),
-    }
+/// The entry form of a decision of one change.
+fn strict(decision: &Decision, proof: &Proof) -> Outcome<Strict> {
+    let (leaf, backing) = decision.shown(proof).pop().ok_or("one change")?;
+    let Act::Change(change) = leaf.act else {
+        return Err("a change".into());
+    };
+    Ok(Strict {
+        last_in_root: leaf.last_in_root,
+        last: change.last,
+        version: change.version,
+        backing,
+    })
 }
 
 /// Hands `to` the bytes of `message`, and holds it to the bound.
@@ -272,11 +297,10 @@ fn every_message(size: usize) -> Outcome {
     // A signature in a list takes about 230 bytes, and an empty promise 240.
     let many = half / 240;
     let plain = motion(&name, fields(vec![field("f".into(), 1, 0)])?);
-    let record = plain.record(w.project);
     let mut sent: Vec<(&str, Message)> = Vec::new();
     {
-        let asked = Asked::new(&w, a, record)?;
-        let term = asked.term.clone();
+        let asked = Asked::new(&w, a)?;
+        let term = asked.term;
         let own = asked.promise(a)?;
         let of_strangers: Vec<_> = (0..many)
             .map(|number| Promise {
@@ -292,14 +316,19 @@ fn every_message(size: usize) -> Outcome {
                 signature: promise.signature,
             })
             .collect();
-        sent.push(("prepare", Message::Prepare { term: term.clone() }));
+        let one = asked.decision(vec![plain.clone()])?;
+        let prepare = Message::Prepare {
+            term,
+            finished: term.list,
+        };
+        sent.push(("prepare", prepare));
         sent.push((
             "one promise again and again",
-            asked.proposal(plain.clone(), vec![own; many])?,
+            asked.proposal(one.clone(), vec![own; many])?,
         ));
         sent.push((
             "promises of strangers",
-            asked.proposal(plain.clone(), of_strangers)?,
+            asked.proposal(one.clone(), of_strangers)?,
         ));
         let long = motion(
             "short",
@@ -308,119 +337,190 @@ fn every_message(size: usize) -> Outcome {
                 field("g".into(), 1, half / 90),
             ])?,
         );
+        let ready = (0..many)
+            .map(|number| {
+                let reads = Majors::new([("p".into(), 1)].into()).ok_or("a package")?;
+                Ok(SignedReads {
+                    voter: stranger_id(number),
+                    reads,
+                    mark: UNSEEN.into(),
+                    signature: own.signature,
+                }
+                .sealed())
+            })
+            .collect::<Outcome<_>>()?;
         let with_ready = Motion {
-            ready: sorted(
-                (0..many)
-                    .map(|number| {
-                        let reads = Majors::new([("p".into(), 1)].into()).ok_or("a package")?;
-                        Ok(SignedReads {
-                            voter: stranger_id(number),
-                            reads,
-                            mark: UNSEEN,
-                            signature: own.signature,
-                        })
-                    })
-                    .collect::<Outcome<_>>()?,
-            ),
+            ready: sorted(ready),
             ..plain.clone()
         };
         sent.push((
             "statements beside a change that needs none",
-            asked.proposal(with_ready, vec![own])?,
+            asked.proposal(asked.decision(vec![with_ready])?, vec![own])?,
         ));
-        let proof = finished(&plain, votes, term.round);
+        let told = |above| Message::Decisions {
+            owner: term.owner,
+            above,
+        };
+        let forged = asked.finished(one.clone(), votes);
         sent.push((
-            "a finished version with votes of strangers",
-            Message::Declined {
-                term: term.clone(),
-                why: Declined::Finished(Box::new(proof)),
-            },
+            "a finished decision with votes of strangers",
+            told(vec![forged]),
         ));
-        let latest = LatestVote {
-            record: RecordVersion(1),
-            list: ListVersion::FIRST,
+        let empty = asked.finished(asked.decision(Vec::new())?, vec![asked.vote(&one, a)?]);
+        sent.push((
+            "one empty decision again and again",
+            told(vec![empty; size / 600]),
+        ));
+        let long = asked.decision(vec![long])?;
+        let kept = Kept {
             round: term.round,
-            change: long.hash(),
+            decision: long.id(),
         };
         sent.push((
             "a promise that shows a long change",
             Message::Promised {
-                term: term.clone(),
-                promised: Box::new(Promised {
-                    promise: term.promise(own.voter, Some(latest), UNSEEN, &w.mesh.key(a)?),
-                    motion: Some(long.clone()),
-                    finished: None,
-                }),
+                term,
+                promise: term.promise(own.voter, term.list, Some(kept), UNSEEN, &w.mesh.key(a)?),
+                kept: Some(Box::new(long.clone())),
             },
         ));
         sent.push((
             "a vote",
             Message::Voted {
                 term,
-                vote: asked.vote(&plain, a)?,
+                decision: one.id(),
+                vote: asked.vote(&one, a)?,
             },
+        ));
+        let small = (0..half / 400)
+            .map(|number| {
+                let edit = fields(vec![field("f".into(), 1, 0)])?;
+                Ok(motion(&format!("n{number}"), edit))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        let promises = vec![own, asked.promise(c)?];
+        sent.push((
+            "many small changes in one decision",
+            asked.proposal(asked.decision(small)?, promises.clone())?,
         ));
         // Valid, and decided on.
         sent.push((
             "a proposal that is signed",
-            asked.proposal(plain, vec![own, asked.promise(c)?])?,
+            asked.proposal(one, promises.clone())?,
         ));
-        let long_asked = Asked::new(&w, a, long.record(w.project))?;
-        let promises = vec![long_asked.promise(a)?, long_asked.promise(c)?];
         sent.push((
             "a long proposal that is signed",
-            long_asked.proposal(long, promises)?,
+            asked.proposal(long, promises)?,
+        ));
+        let parts: Vec<_> = (0..4)
+            .map(|number| {
+                let heads = (0..half / 720).map(|at| head(number * size + at)).collect();
+                StatedReceipts::new(Salt([1; 32]), w.project, None, heads)
+            })
+            .collect();
+        let id = w.mesh.node(a)?.id();
+        let key = w.mesh.key(a)?;
+        let statement = ReceiptStatement::sign(term.owner, term.list, id, &parts, UNSEEN, &key);
+        sent.push((
+            "many heads that nobody asked for",
+            Message::Stated {
+                owner: term.owner,
+                finished: term.list,
+                said: Said {
+                    receipts: Some((statement, parts)),
+                    ..Said::default()
+                },
+            },
+        ));
+        sent.push((
+            "a question of a list of strangers",
+            Message::Ask {
+                owner: term.owner,
+                finished: term.list,
+                wants: Wants {
+                    accepts: Some(strangers(0, many)?),
+                    ..Wants::default()
+                },
+            },
         ));
     }
     for (packages, length) in [(1, size), (size / 40, 16)] {
         let (motion, majors) = level(packages, length)?;
-        let asked = Asked::new(&w, a, motion.record(w.project))?;
-        let term = asked.term.clone();
+        let asked = Asked::new(&w, a)?;
+        let term = asked.term;
         let sign = |who: Who| -> Outcome<SignedReads> {
             let id = w.mesh.node(who)?.id();
+            let following = Following {
+                owner: w.owner,
+                root: w.project,
+                last: term.list,
+            };
+            let key = w.mesh.key(who)?;
             Ok(SignedReads::sign(
-                &Following::below(w.owner, w.project, RecordVersion(1)),
+                &following,
                 id,
                 majors.clone(),
                 UNSEEN,
-                &w.mesh.key(who)?,
+                &key,
             ))
         };
-        let ready = sorted(vec![sign(a)?, sign(c)?]);
+        let stated = sign(a)?;
+        let ready = sorted(vec![stated.clone().sealed(), sign(c)?.sealed()]);
         let promises = vec![asked.promise(a)?, asked.promise(c)?];
-        let stated = ready.first().cloned();
-        let whole = Motion {
-            ready: ready.clone(),
-            ..motion.clone()
-        };
-        let votes = vec![asked.vote(&whole, a)?, asked.vote(&whole, c)?];
-        let below = finished(&whole, votes, term.round);
+        let whole = asked.decision(vec![Motion { ready, ..motion }])?;
         sent.push((
             "a level with its statements",
-            asked.proposal(Motion { ready, ..motion }, promises)?,
+            asked.proposal(whole, promises)?,
         ));
         sent.push((
             "what a voter reads",
-            Message::Reads {
-                term: term.clone(),
-                stated,
+            Message::Stated {
+                owner: term.owner,
+                finished: term.list,
+                said: Said {
+                    reads: vec![(w.project, stated)],
+                    ..Said::default()
+                },
             },
         ));
-        for below in [None, Some(Box::new(below))] {
-            sent.push((
-                "a question of what it reads",
-                Message::AskReads {
-                    term: term.clone(),
-                    packages: majors.get().keys().cloned().collect(),
-                    below,
+        let packages = majors.get().keys().cloned().collect();
+        sent.push((
+            "a question of what it reads",
+            Message::Ask {
+                owner: term.owner,
+                finished: term.list,
+                wants: Wants {
+                    reads: [(w.project, packages)].into(),
+                    ..Wants::default()
                 },
-            ));
-        }
+            },
+        ));
     }
     for (what, message) in &sent {
         hand(&mut w, a, b, what, message)?;
     }
     Ok(())
+}
+
+/// A list of `count` voters that nobody knows, from `first` on.
+fn strangers(first: usize, count: usize) -> Outcome<NodeList> {
+    let members = (first..first + count)
+        .map(|number| Member {
+            node: stranger_id(number),
+            key: stranger(number).public(),
+            roles: EVERY_ROLE,
+            admission: Admission([0; 16]),
+        })
+        .collect();
+    Ok(NodeList::new(members)?)
+}
+
+fn head(number: usize) -> ChainHead {
+    ChainHead {
+        chain: chain_id(number),
+        number: Sequence::FIRST,
+        entry: entry_id(number),
+    }
 }
 
 #[test]
@@ -440,10 +540,10 @@ fn a_small_question_costs_what_its_answer_carries() -> Outcome {
     for (value, seen) in [(1 << 21, 0), (1, (1 << 21) / 90)] {
         let (mut w, [a, b, c]) = World::trio()?;
         let long = motion("note", fields(vec![field("f".into(), value, seen)])?);
-        let asked = Asked::new(&w, a, long.record(w.project))?;
-        let mut term = asked.term.clone();
+        let asked = Asked::new(&w, a)?;
+        let mut term = asked.term;
         let promises = vec![asked.promise(a)?, asked.promise(c)?];
-        let proposal = asked.proposal(long, promises)?;
+        let proposal = asked.proposal(asked.decision(vec![long])?, promises)?;
         let a_id = w.mesh.node(a)?.id();
         let voted = w.mesh.node_mut(b)?.answer(a_id, proposal)?;
         assert!(matches!(voted.send[..], [(_, Message::Voted { .. })]));
@@ -456,7 +556,11 @@ fn a_small_question_costs_what_its_answer_carries() -> Outcome {
         assert_eq!(before.len(), 1);
         for number in 2..5 {
             term.round.number = number;
-            let bytes = Message::Prepare { term: term.clone() }.encode();
+            let bytes = Message::Prepare {
+                term,
+                finished: term.list,
+            }
+            .encode();
             for is_new in [true, false] {
                 let node = w.mesh.node_mut(b)?;
                 let (step, held, taken) =
@@ -480,20 +584,14 @@ fn a_small_question_costs_what_its_answer_carries() -> Outcome {
         // It stands after a restart: the round, and the change it signed.
         w.mesh.restart(b)?;
         term.round.number = 6;
-        let step = w
-            .mesh
-            .node_mut(b)?
-            .answer(a_id, Message::Prepare { term })?;
-        let [
-            (
-                _,
-                Message::Declined {
-                    why: Declined::At(Some(own)),
-                    ..
-                },
-            ),
-        ] = step.send.as_slice()
-        else {
+        let step = w.mesh.node_mut(b)?.answer(
+            a_id,
+            Message::Prepare {
+                term,
+                finished: term.list,
+            },
+        )?;
+        let [(_, Message::Outranked { own: Some(own), .. })] = step.send.as_slice() else {
             return Err(format!("it says its own round: {step:?}").into());
         };
         assert_eq!(own.number, 4);
@@ -536,10 +634,10 @@ fn a_decision_costs_a_small_multiple_of_its_messages() -> Outcome {
         }
         assert_eq!(
             w.mesh
-                .node(a)?
-                .newest(&long.record(project))?
-                .map(|one| one.version()),
-            Some(RecordVersion(version))
+                .node_mut(a)?
+                .last_change(&long.record(project))?
+                .version,
+            RecordVersion(version)
         );
     }
     Ok(())
@@ -553,7 +651,10 @@ fn change(w: &World, by: Who, motion: Motion, authority: Authority) -> Outcome<C
         authority,
     };
     let change: Change = w.mesh.change(by, w.owner, draft)?;
-    assert_eq!(change.by, ActsBy::Designation(ListVersion::FIRST));
+    assert_eq!(
+        change.by,
+        ActsBy::Designation(DecisionId::founding(&w.owner))
+    );
     Ok(Content::Change(Box::new(change)))
 }
 
@@ -562,87 +663,99 @@ fn every_entry(size: usize) -> Outcome {
     let half = size / 2;
     let many = half / 240;
     let long = "n".repeat(half);
-    let signature = Asked::new(
-        &w,
-        a,
-        motion("x", Edit::Remove(Seen::default())).record(w.project),
-    )?
-    .promise(a)?
-    .signature;
+    let asked = Asked::new(&w, a)?;
+    let signature = asked.promise(a)?.signature;
     let votes = |count: usize| -> Vec<Vote> {
         (0..count)
             .map(|number| Vote {
                 voter: stranger_id(number),
-                mark: UNSEEN,
+                mark: UNSEEN.into(),
                 signature,
             })
             .collect()
     };
-    let round = Round {
-        number: 1,
-        proposer: w.mesh.node(a)?.id(),
-    };
-    let decision = |votes| Decision::new(RecordVersion(1), ListVersion::FIRST, round, votes);
+    let founding = asked.term.list;
+    let proof = |count| Proof::new(founding, asked.term.round, votes(count));
     let short = || fields(vec![field("f".into(), 1, 0)]);
-    let head = |number| ChainHead {
-        chain: chain_id(number),
-        number: Sequence::FIRST,
-        entry: entry_id(number),
-    };
     let heads = |count: usize| (0..count).map(head).collect::<Vec<_>>();
-    let members = |count: usize| -> Outcome<NodeList> {
-        let members = (0..count)
-            .map(|number| Member {
-                node: stranger_id(number),
-                key: stranger(number).public(),
-                roles: EVERY_ROLE,
-            })
-            .collect();
-        Ok(NodeList::new(members)?)
-    };
     let (raise, majors) = level(half / 40, 16)?;
     let ready = sorted(
         (0..4)
             .map(|number| SignedReads {
                 voter: stranger_id(number),
                 reads: majors.clone(),
-                mark: UNSEEN,
+                mark: UNSEEN.into(),
                 signature,
             })
+            .map(SignedReads::sealed)
             .collect(),
     );
-    let proposal = ListProposal {
-        owner: w.owner,
-        from: ListVersion::FIRST,
-        nodes: members(many)?,
-    };
-    let cast = Cast {
-        ty: note(),
-        subject: Subject::Entity(long.as_str().into()),
-        record: RecordVersion(1),
-        change: motion("x", short()?).hash(),
-    };
-    let outgoing: Vec<_> = (0..many.min(64))
+    // A decision that changes the list to strangers, with their acceptances
+    // and with what as many state of their receipts.
+    let nodes = strangers(0, many)?;
+    let some = many.min(64);
+    let acceptances = (0..some)
         .map(|number| {
-            let casts = if number == 0 {
-                vec![cast.clone()]
-            } else {
-                vec![]
-            };
-            proposal.outgoing(stranger_id(number), casts, &stranger(number))
+            let member = nodes.member(&stranger_id(number)).ok_or("a member")?;
+            let key = stranger(number);
+            Ok(Acceptance::sign(
+                w.owner, founding, &nodes, member, UNSEEN, &key,
+            ))
         })
-        .collect();
-    let list_change = proposal.signed(
-        outgoing,
-        votes(many)
-            .into_iter()
-            .map(
-                |Vote {
-                     voter, signature, ..
-                 }| Incoming { voter, signature },
-            )
-            .collect(),
-    );
+        .collect::<Outcome<Vec<_>>>()?;
+    let mut stated = Vec::new();
+    let mut statements = Vec::new();
+    for number in 0..some {
+        let parts = vec![StatedReceipts::new(
+            Salt([1; 32]),
+            Root::Principal(w.owner),
+            None,
+            (0..half / 180 / some.max(1)).map(head).collect(),
+        )];
+        let id = stranger_id(number);
+        let key = stranger(number);
+        statements.push(ReceiptStatement::sign(
+            w.owner, founding, id, &parts, UNSEEN, &key,
+        ));
+        stated.extend(parts.into_iter().map(|part| (id, part)));
+    }
+    let of_the_list = Decision::new(
+        w.owner,
+        founding,
+        Salt([1; 32]),
+        [
+            Act::List(Box::new(ListChange::new(nodes, acceptances, statements))),
+            Act::Beside(Beside::new(stated)),
+        ]
+        .into_iter()
+        .map(|act| Leaf {
+            root: Root::Principal(w.owner),
+            last_in_root: founding,
+            act,
+        })
+        .collect(),
+    )
+    .ok_or("two changes")?;
+    let mut parts = of_the_list
+        .shown(&proof(many))
+        .into_iter()
+        .map(|(leaf, backing)| {
+            Content::Decided(Box::new(Decided {
+                owner: w.owner,
+                leaf,
+                backing,
+            }))
+        });
+    let (one_part, other_part) = (parts.next().ok_or("two")?, parts.next().ok_or("two")?);
+    let long_strict = strict(
+        &asked.decision(vec![motion(&long, short()?)])?,
+        &proof(many),
+    )?;
+    let raised = Motion {
+        ready: ready.clone(),
+        ..raise.clone()
+    };
+    let raise_strict = strict(&asked.decision(vec![raised])?, &proof(2))?;
     let relaxed = |motion| change(&w, a, motion, Authority::Relaxed);
     let contents = [
         (
@@ -676,7 +789,7 @@ fn every_entry(size: usize) -> Outcome {
                 &w,
                 a,
                 motion(&long, short()?),
-                Authority::Strict(decision(votes(many))),
+                Authority::Strict(Box::new(long_strict)),
             )?,
         ),
         (
@@ -686,7 +799,7 @@ fn every_entry(size: usize) -> Outcome {
                 a,
                 raise,
                 Authority::Level {
-                    decision: decision(votes(2)),
+                    decision: Box::new(raise_strict),
                     ready,
                 },
             )?,
@@ -694,18 +807,17 @@ fn every_entry(size: usize) -> Outcome {
         (
             "a founding",
             Content::FoundPrincipal(FoundPrincipal {
-                nodes: members(many)?,
-                recovery: Vec::new(),
-                undo_window: Millis(0),
+                nodes: strangers(0, many)?,
             }),
         ),
-        ("a change of the list", Content::ChangeNodes(list_change)),
+        ("one part of a change of the list", one_part),
+        ("the other part", other_part),
         (
             "a receipt",
             Content::Receipt(
                 Receipt::new(
                     w.owner,
-                    ListVersion::FIRST,
+                    founding,
                     w.mesh.node(a)?.id(),
                     heads(size / 180),
                     WallTime(1),
@@ -721,8 +833,11 @@ fn every_entry(size: usize) -> Outcome {
             ))),
         ),
     ];
-    let root: Root = w.project;
     for (what, content) in contents {
+        let root: Root = match &content {
+            Content::Decided(_) => Root::Principal(w.owner),
+            _ => w.project,
+        };
         let entry = w.mesh.forge_content(a, root, &content)?;
         let bytes = Delivery::Full(entry).encode();
         let node = w.mesh.node_mut(b)?;
@@ -741,49 +856,41 @@ fn an_entry_costs_a_small_multiple_of_its_bytes() -> Outcome {
     Ok(())
 }
 
-/// A change of the list is checked by the list before it, in the entry crate
-/// alone so far.
+/// A decision that changes the list is checked by the list before it, with
+/// every acceptance and every statement of receipts.
 #[test]
 fn a_change_of_the_list_is_checked_at_the_cost_of_its_bytes() -> Outcome {
-    for (signers, name) in [(3, 1 << 20), (200, 1 << 16)] {
-        let members = |from: usize| -> Outcome<NodeList> {
-            let members = (from..from + signers)
-                .map(|number| Member {
-                    node: stranger_id(number),
-                    key: stranger(number).public(),
-                    roles: EVERY_ROLE,
-                })
-                .collect();
-            Ok(NodeList::new(members)?)
-        };
-        let (old, new) = (members(0)?, members(1_000)?);
-        let proposal = ListProposal {
-            owner: World::trio()?.0.owner,
-            from: ListVersion::FIRST,
-            nodes: new,
-        };
-        let cast = Cast {
-            ty: note(),
-            subject: Subject::Entity("n".repeat(name).as_str().into()),
-            record: RecordVersion(1),
-            change: motion("x", Edit::Remove(Seen::default())).hash(),
-        };
-        let outgoing: Vec<_> = (0..signers)
+    for (signers, heads) in [(3, (1 << 20) / 180), (200, 40)] {
+        let (old, new) = (strangers(0, signers)?, strangers(1_000, signers)?);
+        let owner = World::trio()?.0.owner;
+        let founding = DecisionId::founding(&owner);
+        let acceptances = (1_000..1_000 + signers)
             .map(|number| {
-                let casts = if number == 0 {
-                    vec![cast.clone()]
-                } else {
-                    vec![]
-                };
-                proposal.outgoing(stranger_id(number), casts, &stranger(number))
+                let member = new.member(&stranger_id(number)).ok_or("a member")?;
+                let key = stranger(number);
+                Ok(Acceptance::sign(
+                    owner, founding, &new, member, UNSEEN, &key,
+                ))
             })
-            .collect();
-        let incoming: Vec<_> = (1_000..1_000 + signers)
-            .map(|number| proposal.incoming(stranger_id(number), &outgoing, &stranger(number)))
-            .collect();
-        let whole = proposal.signed(outgoing, incoming);
-        let sent = name + signers * 600;
-        let (verified, held, taken) = cost(|| whole.verify(&old));
+            .collect::<Outcome<Vec<_>>>()?;
+        let (mut statements, mut stated) = (Vec::new(), Vec::new());
+        for number in 0..signers {
+            let heads = (0..heads).map(head).collect();
+            let root = Root::Principal(owner);
+            let parts = vec![StatedReceipts::new(Salt([1; 32]), root, None, heads)];
+            let (id, key) = (stranger_id(number), stranger(number));
+            statements.push(ReceiptStatement::sign(
+                owner, founding, id, &parts, UNSEEN, &key,
+            ));
+            stated.extend(parts.into_iter().map(|part| (id, part)));
+        }
+        let whole = ListChange::new(new, acceptances, statements);
+        let beside = Beside::new(stated);
+        let sent = signers * (heads * 180 + 600);
+        let (verified, held, taken) = cost(|| {
+            let beside = [(Root::Principal(owner), &beside)];
+            whole.verify(owner, founding, founding, &old, beside)
+        });
         verified?;
         is_small("a change of the list, checked", sent, held, taken);
     }

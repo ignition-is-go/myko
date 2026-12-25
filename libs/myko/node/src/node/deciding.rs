@@ -2152,7 +2152,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 trying
                     .asked
                     .get(node)
-                    .is_none_or(|(_, wants)| trying.gathered.has(wants, node))
+                    .is_none_or(|(_, wants)| trying.has(wants, node))
             });
         }
         let missing = self
@@ -2234,20 +2234,27 @@ impl<J: Journal, S: Signer> Node<J, S> {
     }
 }
 
-impl Gathered {
-    /// Whether `node` said all of `wants`.
-    fn has(&self, wants: &Wants, node: &NodeId) -> bool {
-        (wants.receipts.is_none() || self.receipts.contains_key(node))
-            && (wants.accepts.is_none() || self.acceptances.contains_key(node))
-            && wants.reads.keys().all(|root| {
-                self.reads
-                    .get(root)
-                    .is_some_and(|stated| stated.contains_key(node))
-            })
-    }
-}
-
 impl Trying {
+    /// Whether `node` said all of `wants`. One that reads less than a level
+    /// that this node wants did not.
+    fn has(&self, wants: &Wants, node: &NodeId) -> bool {
+        let gathered = &self.gathered;
+        let reads = |root: &Root| {
+            let stated = gathered.reads.get(root).and_then(|by| by.get(node));
+            stated.is_some_and(|stated| {
+                self.wishes
+                    .changes
+                    .iter()
+                    .filter(|(record, _)| record.root() == *root)
+                    .filter_map(|(_, (_, motion))| motion.levels())
+                    .all(|levels| stated.reads.cover(&levels))
+            })
+        };
+        (wants.receipts.is_none() || gathered.receipts.contains_key(node))
+            && (wants.accepts.is_none() || gathered.acceptances.contains_key(node))
+            && wants.reads.keys().all(reads)
+    }
+
     /// Takes what `from` stated for the place above the newest decision of
     /// `line`. What is not signed by it, or not asked for, is left out.
     fn take(&mut self, line: &Line, from: NodeId, said: Said) -> Vec<Outcome> {
