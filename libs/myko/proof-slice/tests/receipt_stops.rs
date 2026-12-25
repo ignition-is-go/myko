@@ -46,9 +46,13 @@ fn after(entry: &Entry) -> Outcome<Place> {
 fn a_node_says_where_its_receipts_stop_and_since_when() -> Outcome {
     let (mut w, [a, _, c]) = World::trio()?;
     let project = w.project;
+    let early = w.mesh.write(a, project, "x", "f", b"0")?;
     let first = w.mesh.write(a, project, "x", "f", b"1")?;
     let second = w.mesh.write(a, project, "x", "f", b"2")?;
     let third = w.mesh.write(a, project, "x", "f", b"3")?;
+    w.mesh.set_now(50);
+    w.mesh.deliver(c, &early)?;
+    w.mesh.receipt(c, project)?;
     w.mesh.set_now(100);
     w.mesh.deliver(c, &first)?;
     assert_eq!(stops(&w, c)?, Vec::new());
@@ -105,6 +109,8 @@ fn a_stop_says_what_is_missing() -> Outcome {
     w.mesh.set_now(100);
     w.mesh.deliver(c, &late)?;
     w.mesh.set_now(200);
+    // The node reads its clock at a call that can change it.
+    w.mesh.deliver(c, &first)?;
     let stop = only(&w, c)?;
     assert_eq!((stop.entry, stop.since), (id(&late), WallTime(100)));
     assert!(matches!(
@@ -159,6 +165,57 @@ fn a_stop_says_what_is_missing() -> Outcome {
     let stop = only(&w, c)?;
     assert!(matches!(stop.by, StoppedBy::Fork(_)));
     assert!([id(&twin), id(&lost)].contains(&stop.entry));
+    Ok(())
+}
+
+/// A write names a removal that has no place in its chain yet. What it removes
+/// is refused for good, so nothing that arrives permits the write or the
+/// removal. The receipt covers the write, and neither stops a chain.
+#[test]
+fn a_right_that_is_refused_for_good_waits_for_no_place() -> Outcome {
+    let (mut w, [a, _, c]) = World::trio()?;
+    let stranger = w.mesh.start("stranger")?;
+    w.join(stranger)?;
+    let project = w.project;
+    let grant = stated(
+        &w,
+        stranger,
+        Place::First {
+            key: w.mesh.node(stranger)?.key(),
+            opens: Opens::Under(project),
+        },
+        Statement::Grant(Grant {
+            holder: Holder::Node(w.mesh.node(stranger)?.id()),
+            access: myko_entry::Access::Write,
+            scope: Scope::Subject {
+                ty: note(),
+                subject: Subject::Entity("x".into()),
+            },
+            not_before: None,
+            not_after: None,
+        }),
+    )?;
+    // A grant names the key, so the chain is in the receipts.
+    let naming = w.mesh.grant(a, project, stranger, "note")?;
+    let lost = w.mesh.write(a, project, "x", "f", b"lost")?;
+    let removal = Removal::new(Removed::Statement(grant.header().id()), Vec::new())
+        .ok_or("a removal names each chain once")?;
+    let removal = stated(&w, a, after(&lost)?, Statement::Removal(removal))?;
+    let mut change = w
+        .mesh
+        .change(stranger, w.owner, relaxed("x", "f", b"no")?)?;
+    change.by = ActsBy::Statement(removal.header().id());
+    let change = Content::Change(Box::new(change));
+    let write = w.mesh.forge_at(stranger, after(&grant)?, &change)?;
+    for entry in [&naming, &grant, &removal, &write] {
+        w.mesh.deliver(c, entry)?;
+    }
+    assert_eq!(stops(&w, c)?, Vec::new());
+    let receipt = w.mesh.receipt(c, project)?;
+    let Opened::Content(Content::Receipt(receipt)) = receipt.open()? else {
+        return Err("a receipt".into());
+    };
+    assert!(receipt.heads().contains(&head_of(&write)?));
     Ok(())
 }
 

@@ -1165,7 +1165,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
     /// The chains under `root` that a receipt of this node does not cover to
     /// their end: at which entry each stops, since when, and what is missing.
     /// Work past such an entry is never finished by this node's word. An
-    /// operator reads it. Nothing is logged for it.
+    /// operator reads it. Nothing is logged for it. An entry that is refused for
+    /// good stops nothing, with or without its place in its chain.
     ///
     /// It says the same on a node that signs no receipts, of the receipts that
     /// one would sign that holds what this node does. It looks at every chain

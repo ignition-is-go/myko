@@ -656,12 +656,15 @@ pub fn is_judged<V: View>(view: &V, kept: &Kept) -> bool {
 /// [`is_judged`].
 ///
 /// Where the right rests on a statement that waits as well, the answer is what
-/// the last of them waits for.
+/// the last of them waits for, or the place in its chain that the first of
+/// them lacks. A statement that is refused for good settles the right whether
+/// or not those before it have their places.
 pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
     if view.is_permitted(&kept.id) {
         return None;
     }
     let mut at = kept;
+    let mut unlinked = None;
     loop {
         let verdict = match admit(view, at) {
             Admission::Permitted => None,
@@ -671,30 +674,32 @@ pub fn obstacle<V: View>(view: &V, kept: &Kept) -> Option<StoppedBy> {
         if matches!(&verdict, Some(Verdict::Refused(refusal)) if refusal.is_for_good()) {
             return None;
         }
-        if let Err(Verdict::Pending(awaiting)) = link(view, at) {
-            return Some(StoppedBy::Awaiting(awaiting));
+        if unlinked.is_none()
+            && let Err(Verdict::Pending(awaiting)) = link(view, at)
+        {
+            unlinked = Some(StoppedBy::Awaiting(awaiting));
         }
-        return Some(match verdict {
-            Some(Verdict::Pending(Awaiting::Statement(on))) => {
-                if let Some(statement) = view.kept(&on) {
-                    at = statement;
-                    continue;
-                }
-                StoppedBy::Awaiting(Awaiting::Statement(on))
-            }
+        if let Some(Verdict::Pending(Awaiting::Statement(on))) = &verdict
+            && let Some(statement) = view.kept(on)
+        {
+            at = statement;
+            continue;
+        }
+        return Some(unlinked.unwrap_or_else(|| match verdict {
             Some(Verdict::Pending(awaiting)) => StoppedBy::Awaiting(awaiting),
             Some(Verdict::Unjudged(missing)) => StoppedBy::Unjudged(missing),
             Some(Verdict::Refused(refusal)) => match (&refusal, &at.body) {
-                (Refusal::NoAcceptance, Body::Read(Content::Change(change))) => rests_on(change)
-                    .map_or(StoppedBy::Refused(refusal), |lending| {
+                (Refusal::NoAcceptance, Body::Read(Content::Change(change))) => {
+                    rests_on(change).map_or(StoppedBy::Refused(refusal), |lending| {
                         StoppedBy::Acceptance(*lending)
-                    }),
+                    })
+                }
                 _ => StoppedBy::Refused(refusal),
             },
             Some(Verdict::Withheld) => StoppedBy::Awaiting(Awaiting::Content(at.id)),
             // It has no place in its chain, and no arrival gives it one.
             _ => StoppedBy::Awaiting(Awaiting::Statement(at.id)),
-        });
+        }));
     }
 }
 
