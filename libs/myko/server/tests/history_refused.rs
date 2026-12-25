@@ -12,8 +12,16 @@ use tokio_tungstenite::tungstenite::Message;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[tokio::test]
-async fn a_request_for_a_history_that_is_not_there_gets_an_error() -> TestResult {
+#[test]
+fn a_request_for_a_history_that_is_not_there_gets_an_error() -> TestResult {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let asked = runtime.block_on(ask());
+    // A connection that is cut off can leave a thread that still ends.
+    runtime.shutdown_background();
+    asked
+}
+
+async fn ask() -> TestResult {
     let server = Arc::new(MykoServer::builder().build());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
@@ -70,6 +78,26 @@ async fn a_request_for_a_history_that_is_not_there_gets_an_error() -> TestResult
         assert_eq!(&*error.tx, tx);
         assert!(!error.message.is_empty());
     }
+    let message = json!({
+        "event": "ws:m:report",
+        "data": {"report": {"clientId": 7, "tx": "report"}, "reportId": "ClientStatus"},
+    });
+    socket
+        .send(Message::Text(message.to_string().into()))
+        .await?;
+    let error = loop {
+        let frame = timeout(Duration::from_secs(20), socket.next())
+            .await
+            .map_err(|_| "report: no answer")?
+            .ok_or("the socket closed")??;
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        if let MykoMessage::ReportError(error) = serde_json::from_str(&text)? {
+            break error;
+        }
+    };
+    assert_eq!(&*error.tx, "report");
     serving.abort();
     Ok(())
 }

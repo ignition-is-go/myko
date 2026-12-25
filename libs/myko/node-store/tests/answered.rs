@@ -131,6 +131,8 @@ fn a_disk_that_fails_answers_with_an_error_and_the_change_can_still_be_stored() 
             panic!("{id}: {answer:?}");
         };
         assert!(why.contains("refused the commit"), "{why}");
+        // The disk said so, and nobody waited for the limit.
+        assert!(!why.contains(FLUSH_TIMEOUT_ENV), "{why}");
     }
     control.set(|disk| disk.fail = false);
     ok(&operate(&store, vec![note("n3")]));
@@ -186,7 +188,7 @@ fn a_store_that_closes_answers_everybody_who_waits() {
             began.send(()).unwrap();
             goes.recv().unwrap();
         });
-        unstored.wait()
+        answer_of(unstored).recv_timeout(LIMIT)
     });
     begins.recv().unwrap();
     let refused = {
@@ -197,7 +199,7 @@ fn a_store_that_closes_answers_everybody_who_waits() {
     assert!(answer.recv_timeout(LIMIT).unwrap().is_err());
     go.send(()).unwrap();
     let late = runs.recv_timeout(LIMIT).unwrap();
-    assert!(matches!(late, Err(NotStored::Unknown(_))), "{late:?}");
+    assert!(matches!(late, Ok(Err(NotStored::Unknown(_)))), "{late:?}");
     drop(release);
     std::fs::remove_dir_all(&path).unwrap();
 }
@@ -228,6 +230,9 @@ fn the_rows_of_an_operation_are_in_one_commit_and_only_its_followers_wait() {
     assert_eq!(control.ids(), ["beside", "live"]);
     // It must not come before what the row had.
     let follows = operate(&store, vec![titled("shared", "second"), note("with it")]);
+    // Nobody asks about this one, and it keeps its place all the same.
+    let persister = store.persister();
+    persister.persist(titled("shared", "third")).unwrap();
     waits(&follows);
     assert_eq!(control.ids(), ["beside", "live"]);
     let commits = store.status().commits;
@@ -237,7 +242,9 @@ fn the_rows_of_an_operation_are_in_one_commit_and_only_its_followers_wait() {
     assert_eq!(store.status().commits, commits + 1);
     assert_eq!(
         control.ids(),
-        ["beside", "live", "shared", "shared", "with it", "own"]
+        [
+            "beside", "live", "shared", "shared", "with it", "shared", "own"
+        ]
     );
     close(store, &path);
 }

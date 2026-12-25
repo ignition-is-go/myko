@@ -2163,6 +2163,14 @@ impl WsHandler {
                     error,
                     serde_json::to_string(&wrapped.query).unwrap_or_default()
                 );
+                let refused = MykoMessage::QueryError(myko::wire::QueryError::new(
+                    &*tx_id,
+                    &*query_id,
+                    format!("Failed to parse query: {error}"),
+                ));
+                if let Err(error) = message_context.priority_tx.try_send(refused) {
+                    message_context.drop_logger.on_drop("QueryError", &error);
+                }
                 return;
             }
         };
@@ -2695,12 +2703,22 @@ impl WsHandler {
                             },
                         );
                     }
-                    Err(error) => tracing::error!(
-                        "Failed to parse report {}: {} | payload: {}",
-                        report_id,
-                        error,
-                        serde_json::to_string(&wrapped.report).unwrap_or_default()
-                    ),
+                    Err(error) => {
+                        tracing::error!(
+                            "Failed to parse report {}: {} | payload: {}",
+                            report_id,
+                            error,
+                            serde_json::to_string(&wrapped.report).unwrap_or_default()
+                        );
+                        let refused = MykoMessage::ReportError(myko::wire::ReportError::new(
+                            &*tx,
+                            &*report_id,
+                            format!("Failed to parse report: {error}"),
+                        ));
+                        if let Err(error) = message_context.priority_tx.try_send(refused) {
+                            message_context.drop_logger.on_drop("ReportError", &error);
+                        }
+                    }
                 }
             }
             MykoMessage::Event(event) => {

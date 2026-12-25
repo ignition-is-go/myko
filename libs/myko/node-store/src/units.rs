@@ -312,6 +312,16 @@ mod tests {
     }
 
     #[test]
+    fn what_is_released_takes_what_it_follows_along() {
+        let mut units = Test::new();
+        units.add(Some(1), vec!['a'], vec![1]);
+        units.add(Some(2), vec!['a', 'b'], vec![2]);
+        units.add(Some(3), vec!['c'], vec![3]);
+        assert_eq!(items(units.release_of(&['b'])), (vec![], vec![1, 2]));
+        assert_eq!(items(units.end(3)), (vec![3], vec![3]));
+    }
+
+    #[test]
     fn only_what_waits_for_an_operation_is_ever_due() {
         let mut units = Test::new();
         let limit = Duration::from_secs(5);
