@@ -63,10 +63,16 @@
 //! transaction is at its end when the session said so after its last part, or
 //! is over.
 //!
+//! A change of a major above the level of the root shows nothing yet and
+//! replaces nothing. It takes nothing back and is in nobody's way. It is in the
+//! list, and it can be undone once the level is there. A change of an older
+//! major takes back nothing newer.
+//!
 //! # A user's transaction
 //!
-//! The first statement of a chain that it is at its end is final there. What the chain says with the same id and user later is no part
-//! of it, and counts as a change of its own.
+//! The first statement of a chain that it is at its end is final there. What
+//! the chain says with the same id and user later is no part of it, and counts
+//! as a change of its own.
 //!
 //! # Late entries
 //!

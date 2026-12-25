@@ -321,6 +321,8 @@ An owner with one node is let off the rule about the proof page. Then the same m
 - Two sessions that write one field are undone from the last one back. Of two values written at once, the undo of one leaves the other. Two rows that one person made at once are never in each other's way.
 - An undo is a transaction, so any session of the person undoes it.
 - What somebody else wrote in the row since is in the way, and the refusal names an entry of theirs.
+- Only a change that replaces an entry takes it back. So an undo at a major above the root's level, or below the major of the entry, takes nothing back.
+- A value to put back that was written below the level needs a reader of the type, and a node has none. The undo is refused with `OlderMajor`. The person may ask for one that leaves the field empty (`Older::Empty`).
 - A node that holds a part as a header alone names it (`Refusal::Lacks`). The person may undo what is here (`Parts::Held`), and the rest when it arrives. A node that holds neither the part nor the statement that ends the transaction cannot tell, and shows the transaction as not at its end, or without that part once the session is over.
 - Work that no voter confirmed before the session's time ran out does not stand, so there is nothing to undo.
 
@@ -787,7 +789,7 @@ A copy of a `MemoryJournal` is a copy of the disk as it was. A case uses that to
 - **A fork still takes back a settled answer.** A second entry with one number holds back what lies past it. So a settled write can be held again when a twin of it arrives, of the statement it rests on, or of a receipt it needs. The shortest history is a write and its twin.
 - **A fork can bring back an expired write.** A receipt dated after the end holds a write as expired. A fork of its signer's chain takes that receipt out of force, unless a majority covers it, or a voter named it and its signer has no vote. Then the node's clock answers again. A node whose clock is before the end then shows the write for now. No removal is undone by it.
 - **A holder of headers names more than removals.** It cannot tell a voter's withheld write from a removal, so its receipts name each such header once, at 85 bytes.
-- **The end of something under another root.** A name in a receipt is an entry id and no root. So a receipt can name an entry that ends work here and lies under another root. No rule in this crate needs that yet.
+- **The end of something under another root.** A name in a receipt is an entry id and no root. So a receipt can name an entry that ends work here and lies under another root. The ends of sessions are such names, and they have a list of their own. No other rule needs that yet.
 - **A write that waits for good stops the receipts of its chain.** Nothing tells a statement that is lost from one that is late. The unit that limits quarantine may settle when to give up.
 - **A signer with no vote can expire by a fork what no voter saw.** It forks its chain before a voter named the receipt that dated a write. The write then stands by the clock, or by the next receipt in time.
 - **A lending is accepted under the borrower's root because it is well formed.** Its signer is a voter of the lender it names, and nothing asks whether the borrower knows that lender. It lets nobody act until the borrower accepts it, but it sits in the borrower's root without waiting, as a node key statement did before this round.

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use myko::item::item_origin;
 use myko_entry::{
     Access, ActsBy, Authority, ChainId, Change, Content, Delivery, Edit, EntityRef, Entry, EntryId,
-    FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Holder, IssuerKeys,
+    FieldEdit, FieldEdits, Finish, FinishedInSession, FinishedParts, Grant, Height, Holder, IssuerKeys,
     Login, Millis, NodeId, Operation, Origin, Payload, PrincipalId, RecordVersion, Removal,
     Removed, Right, Root, Scope, Seen, SessionTerms, SignInPage, Signer as _, SignsInFor,
     Statement, Subject, TypeName, Undoes, WallTime,
@@ -1322,6 +1322,29 @@ fn an_older_value_below_a_change_keeps_nobody_from_undoing_it() -> Outcome {
     let node = town.w.mesh.node_mut(tab.node)?;
     undo(node, project, tab.session, &asked)?;
     assert_eq!(town.shown(tab.node, "n", "title")?, None);
+    Ok(())
+}
+
+/// Of two values that did not know each other the undo writes the one that was
+/// displayed. When that one is of an older major, its bytes are of another
+/// shape, so they are not written at the level.
+#[test]
+fn an_older_value_of_two_is_not_written_at_the_level() -> Outcome {
+    let mut town = Town::new()?;
+    let tab = town.sign_in("tab", 0, 0)?;
+    let ty = TypeName { major: 0, ..note() };
+    let draft = set(ty, "n", &[("title", "x")])?;
+    let mut older = town.change(tab, draft, Some(origin("older", None)))?;
+    let high = Height::new(9).ok_or("a height")?;
+    older.edit = older.edit.map_seen(|_, seen| seen.clone().at(high));
+    town.title(tab, "beside", "one")?;
+    let older = town.forge(tab, &Content::Change(Box::new(older)))?;
+    assert_eq!(town.w.mesh.deliver(tab.node, &older)?, Verdict::Accepted);
+    assert!(town.shown(tab.node, "n", "title").is_err(), "a collision");
+    town.title(tab, "edit", "two")?;
+    let refused = town.undo(tab, &tab.did("edit"), "u")?;
+    assert!(matches!(refused, Err(UndoRefused::OlderMajor(_))));
+    assert_eq!(town.shown(tab.node, "n", "title")?.as_deref(), Some("two"));
     Ok(())
 }
 

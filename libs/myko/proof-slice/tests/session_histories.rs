@@ -1788,6 +1788,7 @@ fn held_back(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outco
         }
     }
     let mut confirmed: Vec<Confirmed> = Vec::new();
+    let mut receipts: Vec<Entry> = Vec::new();
     let mut failures = BTreeSet::new();
     let rounds = 5_usize;
     for round in 0..rounds {
@@ -1795,7 +1796,7 @@ fn held_back(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outco
         history.w.mesh.set_now(dice.pick(&CLOCKS)?);
         dice.shuffle(&mut order);
         for at in &nodes {
-            for _ in 0..3 {
+            for _ in 0..if is_shown { 8 } else { 3 } {
                 for made in &order {
                     let id = made.entry.header().id();
                     if !is_shown && held.contains(&id) {
@@ -1806,6 +1807,9 @@ fn held_back(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outco
                         history.w.mesh.deliver(*at, &made.entry)?;
                     }
                 }
+            }
+            for receipt in receipts.iter().filter(|_| is_shown) {
+                history.w.mesh.deliver(*at, receipt)?;
             }
             history.w.mesh.expire(*at)?;
         }
@@ -1824,6 +1828,7 @@ fn held_back(history: &mut History, dice: &mut Dice, tally: &mut Tally) -> Outco
                 for other in &nodes {
                     history.w.mesh.deliver(*other, &receipt)?;
                 }
+                receipts.push(receipt);
             }
         }
         failures.extend(still_there(history, &nodes, (&confirmed, is_shown), tally)?);
@@ -1874,6 +1879,29 @@ fn a_voter_forked(history: &History) -> bool {
     })
 }
 
+/// Whether the signer of `receipt` names `end` there or in an earlier one. Then
+/// it confirms nothing against that end, though it lost the end itself.
+fn named_before<J: Journal, S: Signer>(
+    node: &Node<J, S>,
+    receipt: &EntryId,
+    end: &EntryId,
+) -> Outcome<bool> {
+    let signed = node.journal().entry(receipt)?.ok_or("a held receipt")?;
+    let mut at = Some(Sequence::FIRST);
+    while let Some(number) = at.filter(|number| *number <= signed.number()) {
+        for record in node.journal().at(&signed.header().chain(), number)? {
+            if let Delivery::Full(entry) = record.delivery()
+                && let Opened::Content(Content::Receipt(said)) = entry.open()?
+                && said.ends().contains(end)
+            {
+                return Ok(true);
+            }
+        }
+        at = number.next();
+    }
+    Ok(false)
+}
+
 /// Fails for each change that a voter confirmed and that a node no longer
 /// shows, though it holds the receipt.
 fn still_there(
@@ -1891,6 +1919,16 @@ fn still_there(
                 Ok(record.is_some_and(|one| matches!(one.delivery(), Delivery::Full(_))))
             };
             if !holds(&one.receipt)? || !holds(&one.entry)? {
+                continue;
+            }
+            // A receipt says nothing before every entry of its chain is here.
+            let receipt = node.standing_of(&one.receipt).ok_or("a held receipt")?;
+            if !receipt.in_chain {
+                tally.count(if is_shown {
+                    "held back: a receipt that waits for its chain at the end"
+                } else {
+                    "held back: a receipt that waits for its chain"
+                });
                 continue;
             }
             let standing = node.standing_of(&one.entry).ok_or("a held entry")?;
@@ -1916,7 +1954,9 @@ fn still_there(
                         .chain(history.pages.iter().map(|(id, _)| id))
                         .chain(history.issuer_keys.iter().map(|(id, _)| id))
                         .any(|id| id == statement);
-                    if !ends {
+                    if named_before(node, &one.receipt, removal)? {
+                        tally.count("held back: its voter had named the end");
+                    } else if !ends {
                         tally.count("held back: gone with a grant that was withdrawn");
                     } else if is_a_cut(history, removal)? {
                         tally.count("held back: gone by a removal that says where to cut");

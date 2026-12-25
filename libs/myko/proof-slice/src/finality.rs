@@ -327,6 +327,15 @@ fn doubt(
     {
         return Some("still shown, beside a removal whose proof is accepted now");
     }
+    // A voter accepted an entry that is a header here. It may be a removal.
+    if let Some(lacked) = &stands.lacks
+        && set
+            .get(lacked)
+            .is_some_and(|lacked| matches!(lacked.delivery(), Delivery::Withheld(_)))
+        && accepted_with(set, arrival).contains(lacked)
+    {
+        return Some("still shown, beside a header that a voter accepted now");
+    }
     // A header lay here, and now its signer has a session. So it may speak for
     // the person of that session.
     if let Some(lacked) = &stands.lacks
