@@ -525,7 +525,7 @@ mod tests {
     use std::error::Error;
 
     use myko_entry::{
-        Durable, FoundPrincipal, FoundThing, Keypair, Member, Millis, NodeList, Opens, Place,
+        Admission, Durable, FoundPrincipal, FoundThing, Keypair, Member, NodeList, Opens, Place,
         Placed, Roles, RootKind, RuleSet, Salt, Signer as _, Signs, Starts, Unsigned, Unverified,
     };
 

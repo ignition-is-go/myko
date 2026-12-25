@@ -228,28 +228,11 @@ fn finished(line: &Line, decision: &Decision, signers: &[u8]) -> Finished {
 /// Has `node` vote with what `voter` keeps, and keeps what it has to.
 fn votes(voter: &mut Voter, node: u8, proposal: &Proposal) -> Result<(), Unsigned> {
     let (round, kept, vote) = seat(voter, node).vote(proposal, NOW)?;
-    assert_eq!(
-        vote,
-        self::vote(&proposal.term, &proposal.decision, node).marked(vote.mark, proposal, node)
-    );
+    let ballot = proposal.term.ballot(proposal.decision.id());
+    assert!(ballot.is_voted(&vote, &key(node).public()));
     voter.round = Some(round);
     voter.vote = Some(kept);
     Ok(())
-}
-
-trait Again {
-    fn marked(self, mark: Marked, proposal: &Proposal, node: u8) -> Self;
-}
-
-impl Again for Vote {
-    /// The same vote under another mark, as `node` signs it.
-    fn marked(self, mark: Marked, proposal: &Proposal, node: u8) -> Self {
-        let mark = mark.mark().unwrap_or(MARK);
-        proposal
-            .term
-            .ballot(proposal.decision.id())
-            .vote(id(node), mark, &key(node))
-    }
 }
 
 /// Has `node` promise `term`, and keeps the round.
@@ -953,14 +936,22 @@ fn a_voter_knows_a_signature_that_its_journal_lost() -> Outcome {
     assert_eq!(b.forgotten_in(&forge(&one, &x, free(&one, &[A, C]))?), None);
     let by_b = finished(&voter.line, &x, &[B, C]);
     assert_eq!(b.forgotten_by(&by_b), Some(lost));
-    let mut forged = by_b.clone();
-    let votes: Vec<_> = by_b.proof.votes().iter().map(|vote| Vote {
-        signature: by_b.proof.votes()[0].signature,
-        ..*vote
-    });
-    forged.proof = Proof::new(founding(), one.round, votes);
-    let told = b.forgotten_by(&forged);
-    assert!(told.is_none() || by_b.proof.votes()[0].voter == id(B));
+    let by_another = vote(&one, &sets(&voter.line, "y")?, B).signature;
+    let votes = by_b.proof.votes().iter();
+    let forged = Finished {
+        proof: Proof::new(
+            founding(),
+            by_b.proof.round,
+            votes
+                .map(|vote| Vote {
+                    signature: by_another,
+                    ..*vote
+                })
+                .collect(),
+        ),
+        decision: x.clone(),
+    };
+    assert_eq!(b.forgotten_by(&forged), None);
     let put_back = Seat {
         admission: PUT_BACK,
         ..b

@@ -966,9 +966,10 @@ fn wrote<'a>(
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
     use myko_entry::{
-        ActsBy, Authority, Backing, Change, DecisionId, FieldEdit, FieldEdits, Group, Keypair,
-        MigrationId, NodeId, Opens, Payload, Place, Placed, PrincipalId, Proof, Round, RuleSet,
-        Salt, Signer as _, Starts, Strict, Unsigned, Unverified, WallTime,
+        Act, ActsBy, Authority, Change, Decision, DecisionId, FieldEdit, FieldEdits, Group,
+        Keypair, Leaf, MigrationId, Motion, NodeId, Opens, Payload, Place, Placed, PrincipalId,
+        Proof, RecordChange, Round, RuleSet, Salt, Signer as _, Starts, Strict, Unsigned,
+        Unverified, WallTime,
     };
 
     use super::*;
@@ -1028,28 +1029,57 @@ mod tests {
             }
             _ => Group([0; 16]),
         };
-        let content = Content::Change(Box::new(Change {
-            writer: NodeId::of_first_key(&key.public()),
-            made_for: owner,
-            by: ActsBy::Designation(DecisionId::founding(&owner)),
-            group,
-            origin: None,
-            ty: TypeName::new("state-check", "Note", major),
-            subject: Subject::Entity(subject.into()),
-            edit,
-            authority: decided.map_or(Authority::Relaxed, |version| {
+        let (ty, subject) = (
+            TypeName::new("state-check", "Note", major),
+            Subject::Entity(subject.into()),
+        );
+        let founding = DecisionId::founding(&owner);
+        let authority = match decided {
+            None => Authority::Relaxed,
+            Some(version) => {
+                let change = RecordChange {
+                    last: founding,
+                    version,
+                    motion: Motion {
+                        ty: ty.clone(),
+                        subject: subject.clone(),
+                        edit: edit.clone(),
+                        ready: Vec::new(),
+                    },
+                };
+                let leaf = Leaf {
+                    root,
+                    last_in_root: founding,
+                    act: Act::Change(Box::new(change)),
+                };
                 let round = Round {
                     number: 1,
                     proposer: NodeId::of_first_key(&key.public()),
                 };
-                let founding = DecisionId::founding(&owner);
+                let decision = Decision::new(owner, founding, Salt([0; 32]), vec![leaf]);
+                let shown =
+                    decision
+                        .ok_or("a decision")?
+                        .shown(&Proof::new(founding, round, Vec::new()));
+                let (_, backing) = shown.into_iter().next().ok_or("one change")?;
                 Authority::Strict(Box::new(Strict {
                     last_in_root: founding,
                     last: founding,
                     version,
-                    backing: Backing::unproved(founding, Proof::new(founding, round, Vec::new())),
+                    backing,
                 }))
-            }),
+            }
+        };
+        let content = Content::Change(Box::new(Change {
+            writer: NodeId::of_first_key(&key.public()),
+            made_for: owner,
+            by: ActsBy::Designation(founding),
+            group,
+            origin: None,
+            ty,
+            subject,
+            edit,
+            authority,
             fresh_proof: None,
             time: WallTime(0),
         }));
