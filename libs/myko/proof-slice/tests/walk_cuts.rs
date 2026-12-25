@@ -355,7 +355,13 @@ fn a_source_that_came_to_its_end_begins_at_the_start_again() -> Outcome {
     assert_eq!(walk.end(), Some(End::Through));
     // The end of one source takes no place from the other.
     let other = s.w.mesh.node(gone)?.key();
-    assert!(s.w.mesh.node(to)?.walk(root, other)?.is_resumed());
+    let node = s.w.mesh.node(to)?;
+    let mut walk = node.walk(root, other)?;
+    let ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+    assert!(matches!(
+        Ask::decode(&ask)?,
+        Ask::Entries { after: Some(_), .. }
+    ));
     let new = s.write_first(two)?;
     s.w.mesh.restart(to)?;
     let mut walk = s.w.mesh.node(to)?.walk(root, source)?;

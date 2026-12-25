@@ -936,6 +936,55 @@ fn entries_that_come_before_a_branch_that_was_given_cost_little() -> Outcome {
     Ok(())
 }
 
+/// A reply can say one thing of all that was asked as often as it has room
+/// for. The asker takes each once.
+#[test]
+fn what_a_reply_says_again_costs_little() -> Outcome {
+    let (mut w, [a, b, _], _) = lied_to(1)?;
+    let writer = Writer::new(&mut w, a, 5)?;
+    let line = changes_of(&w, a, &writer.key, 4_000, None)?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    // Every other one is a header alone, so each is a run of its own.
+    for pair in line.chunks(2) {
+        if let [withheld, whole] = pair {
+            w.mesh.deliver_header(b, withheld)?;
+            w.mesh.deliver(b, whole)?;
+        }
+    }
+    let last = head_of(line.last().ok_or("a last one")?)?;
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    let room = 1 << 20;
+    let _ask = node.ask(&mut walk, room)?.ok_or("nothing to ask")?;
+    let nothing = page(Vec::new(), Vec::new(), false).encode();
+    node.take_reply(&mut walk, &nothing)?;
+    let ask = node
+        .ask(&mut walk, room)?
+        .ok_or("no headers to ask about")?;
+    let Ask::Named { runs, .. } = Ask::decode(&ask)? else {
+        return Err("it asks about no header".into());
+    };
+    let asked: usize = runs.iter().map(|(_, runs)| runs.len()).sum();
+    assert!(asked >= 2_000, "{asked}");
+    let all = vec![(0, u64::MAX)];
+    let reply = Reply::Named {
+        entries: Vec::new(),
+        by: vec![last],
+        outside: vec![(0, all.clone()); 20_000],
+        labels: vec![(None, all); 20_000],
+        done: 1,
+    }
+    .encode();
+    let began = std::time::Instant::now();
+    node.take_reply(&mut walk, &reply)?;
+    let took = began.elapsed();
+    println!("40000 statements took {took:?}");
+    assert!(took.as_secs() < 2, "{took:?}");
+    Ok(())
+}
+
 /// Entries that `who` signs with its own key after `last`, whatever lets it.
 fn own_changes(w: &World, who: Who, count: u32, last: Option<ChainHead>) -> Outcome<Vec<Entry>> {
     changes_of(w, who, &w.mesh.key(who)?, count, last)
