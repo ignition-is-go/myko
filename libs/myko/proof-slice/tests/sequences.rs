@@ -1040,8 +1040,16 @@ impl<J: Disk> History<J> {
         };
         let failure = self.set_to_fail(to)?;
         let from_id = self.ids[from];
-        if let Message::Behind { admission, .. } | Message::Stated { admission, .. } = message {
-            self.heard[to].insert(from_id, *admission);
+        match message {
+            Message::Stated {
+                admission, said, ..
+            } if said.acceptance.is_some() => {
+                self.heard[to].entry(from_id).or_insert(*admission);
+            }
+            Message::Behind { admission, .. } | Message::Stated { admission, .. } => {
+                self.heard[to].insert(from_id, *admission);
+            }
+            _ => {}
         }
         let answered = self
             .mesh

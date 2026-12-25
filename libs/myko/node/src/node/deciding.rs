@@ -631,7 +631,14 @@ impl<J: Journal, S: Signer> Node<J, S> {
             ..
         } = message
         {
-            self.deciding.admissions.insert(from, admission);
+            // NOTE(ts): an acceptance may arrive after the word that its voter
+            // was put back, so it is no newer word itself.
+            let heard = self.deciding.admissions.entry(from);
+            if said.acceptance.is_some() {
+                heard.or_insert(admission);
+            } else {
+                heard.insert_entry(admission);
+            }
             return self.hears(owner, from, finished, said);
         }
         if let Message::Behind {
