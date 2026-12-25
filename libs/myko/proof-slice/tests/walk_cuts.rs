@@ -771,33 +771,32 @@ fn walks_that_are_always_cut_come_to_the_end() -> Outcome {
     Ok(())
 }
 
-/// A walk that is cut with one header left to ask about, which another source
-/// then explains, is not over without a reply. The next one goes through all.
+/// Walks from a source that explains nothing stay among the headers. Once
+/// another source explained them, the next walk from the first one is not over
+/// without a reply, wherever it was cut.
 #[test]
 fn a_walk_that_was_left_with_nothing_to_ask_begins_again() -> Outcome {
-    let mut s = setting(8)?;
-    let (root, [one, two], to) = (s.w.project, s.sources, s.cut);
-    let part = Part::subject(&note(), &Subject::Entity("a".into()));
-    s.w.mesh.node_mut(to)?.want(root, [part])?;
-    let source = s.w.mesh.node(one)?.key();
-    // The pass after the end is cut as well, so each stop there is left once.
-    for replies in 0..12 {
-        let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
-        window(&mut s.w, &mut walk, one, to)?;
-        if walk.is_done() {
-            assert!(replies > 0);
-            break;
-        }
-        uncut(&mut s.w, two, to)?;
-        for number in 0..3 {
+    for replies in 0..40 {
+        let mut s = setting(24)?;
+        s.w.mesh.unaudited = true;
+        let (root, [one, _]) = (s.w.project, s.sources);
+        let relay = guest(&mut s.w, one, "relay")?;
+        let to = guest(&mut s.w, one, "asker")?;
+        let everything = Part::Of(Scope::Root);
+        s.w.mesh.node_mut(relay)?.want(root, [everything])?;
+        uncut(&mut s.w, one, relay)?;
+        let part = Part::subject(&note(), &Subject::Entity("a".into()));
+        s.w.mesh.node_mut(to)?.want(root, [part])?;
+        let source = s.w.mesh.node(relay)?.key();
+        for _ in 0..replies {
             let mut walk = s.w.mesh.node(to)?.walk(root, source)?;
-            assert!(!walk.is_done(), "walk {number} after {replies} replies");
-            assert!(s.w.mesh.node(to)?.ask(&mut walk, ROOM)?.is_some());
+            window(&mut s.w, &mut walk, relay, to)?;
         }
+        uncut(&mut s.w, one, to)?;
+        let node = s.w.mesh.node(to)?;
+        let mut walk = node.walk(root, source)?;
+        assert!(!walk.is_done(), "after {replies} replies");
+        assert!(node.ask(&mut walk, ROOM)?.is_some());
     }
-    let new = s.write_first(one)?;
-    uncut(&mut s.w, one, to)?;
-    let told = s.w.mesh.node(to)?.missing(&root)?;
-    assert_eq!(told, [], "{new}");
     Ok(())
 }

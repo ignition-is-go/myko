@@ -419,6 +419,42 @@ fn a_chain_that_nobody_named_leaves_every_answer_as_sure_as_it_was() -> Outcome 
     Ok(())
 }
 
+/// An entry can come out of its place before anything names its signer. The
+/// walk that names the signer asks for what comes before the entry, though it
+/// went past the chain already.
+#[test]
+fn a_chain_that_is_named_after_the_walk_passed_it_is_asked_for() -> Outcome {
+    let mut early = 0_u32;
+    for number in 0..8 {
+        let (mut w, [a, _]) = World::pair()?;
+        let guest = guest(&mut w, a, "guest", &["a"])?;
+        let writer = w.mesh.start(&format!("writer {number}"))?;
+        w.join(writer)?;
+        let grant = w.mesh.grant(a, w.project, writer, "c")?;
+        let mut last = None;
+        for value in [b"one", b"two"] {
+            let draft = relaxed("c", "title", value)?;
+            let entry = w.mesh.write_under(writer, &grant, w.project, &draft)?;
+            assert_eq!(w.mesh.deliver(a, &entry)?, Verdict::Accepted);
+            last = Some(entry);
+        }
+        let last = last.ok_or("written")?;
+        let owner = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+        early += u32::from(last.header().chain() < owner);
+        want(&mut w, guest, &[Part::All])?;
+        w.mesh.deliver(guest, &last)?;
+        walk(&mut w, a, guest)?;
+        let gaps = gaps(&w, guest, &Part::All)?;
+        let is_apart = |gap: &Gap| matches!(gap, Gap::Unjudged(_));
+        assert!(!gaps.iter().any(is_apart), "{number}: {gaps:?}");
+    }
+    assert!(
+        early > 0,
+        "no chain comes before the one that names its signer"
+    );
+    Ok(())
+}
+
 /// A node of the owner may give headers of a chain whose signer this node was
 /// shown no name for. A later header there that nobody explained can hide a
 /// change to what is copied.

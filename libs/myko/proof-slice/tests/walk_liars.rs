@@ -7,11 +7,12 @@
 mod writers;
 
 use myko_entry::{
-    ActsBy, Ask, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId, Keypair,
-    ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _, WallTime,
+    ActsBy, Ask, Bookmark, ChainHead, ChainId, Content, Delivery, EntityRef, Entry, EntryId,
+    Keypair, ListVersion, Opens, Part, Place, Placing, Receipt, Reply, Sequence, Signer as _, Stop,
+    WallTime,
 };
-use myko_journal::Journal as _;
-use myko_node::{End, Fault, Limits};
+use myko_journal::{Journal as _, Note};
+use myko_node::{End, Fault, Limits, Verdict};
 use myko_proof_slice::{Outcome, Who, World, head_of, note, relaxed};
 use writers::{Writer, guest};
 
@@ -289,6 +290,359 @@ fn an_entry_that_is_believed_later_gives_its_room_back() -> Outcome {
     w.mesh.relay(a, b, &signer, None)?;
     give(&mut w)?;
     assert_eq!(held(&w)?, 4);
+    Ok(())
+}
+
+/// The room that an entry took is there for others once it is believed.
+#[test]
+fn an_entry_that_is_believed_later_leaves_its_room_to_others() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let mut named = Vec::new();
+    for number in 10..12 {
+        let mut writer = Writer::new(&mut w, a, number)?;
+        writer.write(&mut w, &[a], "a")?;
+        named.push(writer.last.ok_or("written")?);
+    }
+    let others = vec![stray(&w, liar, 1)?, stray(&w, liar, 2)?];
+    let size = |entry: &Entry| Delivery::Full(entry.clone()).encode().len();
+    let largest = named.iter().chain(&others).map(size).max();
+    let limits = Limits {
+        idle: 10,
+        unproved: largest.ok_or("one")?.saturating_mul(2),
+    };
+    let give = |w: &mut World, some: &[Entry]| -> Outcome<usize> {
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, limits)?;
+        let mut some = some.to_vec();
+        some.sort_by_key(|entry| entry.header().chain());
+        let held: Vec<EntryId> = some.iter().map(|entry| entry.header().id()).collect();
+        let some = some.into_iter().map(|one| Delivery::Full(one).encode());
+        assert!(node.ask(&mut walk, ROOM)?.is_some());
+        let reply = page(some.collect(), Vec::new(), false);
+        node.take_reply(&mut walk, &reply.encode())?;
+        let mut count = 0_usize;
+        for id in held {
+            count = count.saturating_add(usize::from(node.verdict_of(&id)?.is_some()));
+        }
+        Ok(count)
+    };
+    assert_eq!(give(&mut w, &named)?, 2);
+    assert_eq!(give(&mut w, &others)?, 0, "the room is used up");
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    assert_eq!(give(&mut w, &others)?, 2);
+    Ok(())
+}
+
+/// Gives each of `news` in a reply, and after each one a reply that brings
+/// nothing. Says how many replies the walk took, and how it ended.
+fn by_turns(w: &mut World, b: Who, source: Who, news: &[Entry]) -> Outcome<(usize, Option<End>)> {
+    let source = w.mesh.node(source)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let limits = Limits {
+        idle: 10,
+        unproved: 1 << 20,
+    };
+    let mut walk = node.walk_within(w.project, source, limits)?;
+    let mut replies = 0_usize;
+    for one in news {
+        for _ in 0..2 {
+            if node.ask(&mut walk, ROOM)?.is_none() {
+                return Ok((replies, walk.end()));
+            }
+            let reply = page(vec![Delivery::Full(one.clone()).encode()], Vec::new(), true);
+            node.take_reply(&mut walk, &reply.encode())?;
+            replies = replies.saturating_add(1);
+        }
+    }
+    Ok((replies, walk.end()))
+}
+
+/// A stranger that the asker has room for costs nothing and earns nothing, so
+/// strangers do not make up for replies that bring nothing.
+#[test]
+fn strangers_do_not_pay_for_replies_that_bring_nothing() -> Outcome {
+    let (mut w, [_, b, liar], _) = lied_to(1)?;
+    let mut news = Vec::new();
+    for number in 0..40 {
+        news.push(stray(&w, liar, number)?);
+    }
+    let (replies, end) = by_turns(&mut w, b, liar, &news)?;
+    assert_eq!(end, Some(End::Fault(Fault::NothingBelieved)));
+    assert!(replies < 40, "{replies} replies");
+    Ok(())
+}
+
+/// An entry that is believed pays for one reply that brings nothing. So a
+/// source that brings something half of the time is not left.
+#[test]
+fn entries_that_are_believed_pay_for_replies_that_bring_nothing() -> Outcome {
+    let (mut w, [a, b, liar], all) = lied_to(1)?;
+    let first = all.first().ok_or("one")?.header().chain();
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    let mut news = Vec::new();
+    for number in 0..40 {
+        let title = format!("{number}");
+        news.push(w.mesh.write(a, w.project, "a", "title", title.as_bytes())?);
+    }
+    assert!(news.iter().all(|entry| entry.header().chain() != first));
+    let (replies, end) = by_turns(&mut w, b, liar, &news)?;
+    assert_eq!((replies, end), (80, None));
+    Ok(())
+}
+
+/// A node of the owner can hold what is refused, and hands it on. That takes
+/// up no room, since the owner answers for it.
+#[test]
+fn a_node_of_the_owner_is_charged_for_nothing() -> Outcome {
+    let (mut w, [a, b, liar], _) = lied_to(1)?;
+    let grant = w.mesh.grant(a, w.project, liar, "a")?;
+    let mut change = w
+        .mesh
+        .change(liar, w.owner, relaxed("b", "title", b"mine")?)?;
+    change.by = ActsBy::Statement(grant.header().id());
+    let entry = w
+        .mesh
+        .forge_content(liar, w.project, &Content::Change(Box::new(change)))?;
+    let signer = ChainId::of(&w.mesh.node(a)?.key(), &w.project);
+    w.mesh.relay(a, b, &signer, None)?;
+    let source = w.mesh.node(a)?.key();
+    let node = w.mesh.node_mut(b)?;
+    let limits = Limits {
+        idle: 10,
+        unproved: 0,
+    };
+    let mut walk = node.walk_within(w.project, source, limits)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    let reply = page(
+        vec![Delivery::Full(entry.clone()).encode()],
+        Vec::new(),
+        false,
+    );
+    node.take_reply(&mut walk, &reply.encode())?;
+    let verdict = node.verdict_of(&entry.header().id())?;
+    assert!(matches!(verdict, Some(Verdict::Refused(_))), "{verdict:?}");
+    Ok(())
+}
+
+/// The place of one walk that was cut, as the disk has it.
+fn place(w: &World, who: Who) -> Outcome<Bookmark> {
+    let notes: Vec<Note> = w.mesh.node(who)?.journal().notes()?;
+    let is_place = |note: &&Note| {
+        let kind = note.name.split(|byte| *byte == 0).nth(1);
+        kind.and_then(<[u8]>::first) == Some(&b'b')
+    };
+    let mut places = notes.iter().filter(is_place);
+    let place = places.next().ok_or("no place")?;
+    assert!(places.next().is_none(), "one place");
+    Ok(Bookmark::decode(&place.value)?)
+}
+
+/// A source that is not believed goes far with one reply that brings nothing,
+/// and says that it knows every part. Its place says nothing of the parts, and
+/// a walk from a node of the owner does not begin there.
+#[test]
+fn the_place_of_a_source_that_is_not_believed_is_its_own() -> Outcome {
+    let (mut w, [a, b, liar], all) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let held = Delivery::Full(all.first().ok_or("one")?.clone()).encode();
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    let reply = Reply::Entries {
+        entries: vec![held],
+        walked: vec![u64::MAX],
+        heads: Vec::new(),
+        more: true,
+    };
+    node.take_reply(&mut walk, &reply.encode())?;
+    let Stop::Entries { after, walked, .. } = place(&w, b)?.place else {
+        return Err("another place".into());
+    };
+    assert!(after.is_some(), "the walk went on");
+    assert!(walked.is_none_or(|walked| walked.is_empty()));
+    let believed = w.mesh.node(a)?.key();
+    let node = w.mesh.node(b)?;
+    for (from, begins) in [(believed, true), (source, false)] {
+        let mut walk = node.walk(w.project, from)?;
+        let ask = node.ask(&mut walk, ROOM)?.ok_or("no ask")?;
+        let Ask::Entries { after, .. } = Ask::decode(&ask)? else {
+            return Err("another ask".into());
+        };
+        assert_eq!(after.is_none(), begins);
+    }
+    Ok(())
+}
+
+/// What a source spent is noted where its walk was cut. So one that is cut
+/// after each reply is found out as well.
+#[test]
+fn replies_that_bring_nothing_are_counted_over_walks_that_are_cut() -> Outcome {
+    let (mut w, [_, b, liar], all) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let held = Delivery::Full(all.first().ok_or("one")?.clone()).encode();
+    let reply = page(vec![held], Vec::new(), true).encode();
+    for _ in 0..30 {
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, FEW)?;
+        if node.ask(&mut walk, ROOM)?.is_some() {
+            node.take_reply(&mut walk, &reply)?;
+        }
+        if walk.end() == Some(End::Fault(Fault::NothingBelieved)) {
+            return Ok(());
+        }
+        w.mesh.restart(b)?;
+    }
+    Err("the source is never left".into())
+}
+
+/// An entry that was given and could not be taken is remembered where a walk
+/// is cut, so the walk that goes on there is not through.
+#[test]
+fn an_entry_that_was_not_taken_is_remembered_over_a_cut() -> Outcome {
+    let (mut w, [a, b, liar], all) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let mut writer = Writer::new(&mut w, a, 5)?;
+    writer.write(&mut w, &[a], "a")?;
+    writer.write(&mut w, &[a], "a")?;
+    // Its chain cannot be told without the first one.
+    let second = Delivery::Full(writer.last.ok_or("two")?).encode();
+    let held = Delivery::Full(all.first().ok_or("one")?.clone()).encode();
+    let nothing = |ask: &[u8]| -> Outcome<Vec<u8>> {
+        Ok(match Ask::decode(ask)? {
+            Ask::Entries { .. } => page(Vec::new(), Vec::new(), false),
+            Ask::Named { .. } => Reply::Named {
+                entries: Vec::new(),
+                by: Vec::new(),
+                outside: Vec::new(),
+                labels: Vec::new(),
+                done: u64::MAX,
+            },
+        }
+        .encode())
+    };
+    let node = w.mesh.node_mut(b)?;
+    let mut walk = node.walk(w.project, source)?;
+    assert!(node.ask(&mut walk, ROOM)?.is_some());
+    node.take_reply(
+        &mut walk,
+        &page(vec![held.clone()], Vec::new(), true).encode(),
+    )?;
+    // The next one comes to the end and begins again, and is cut there.
+    let mut walk = node.walk(w.project, source)?;
+    let mut is_again = false;
+    while let Some(ask) = node.ask(&mut walk, ROOM)? {
+        is_again = matches!(Ask::decode(&ask)?, Ask::Entries { after: None, .. });
+        if is_again {
+            break;
+        }
+        node.take_reply(&mut walk, &nothing(&ask)?)?;
+    }
+    assert!(is_again, "it goes through all of it");
+    let reply = page(vec![second, held], Vec::new(), true);
+    node.take_reply(&mut walk, &reply.encode())?;
+    let mut walk = node.walk(w.project, source)?;
+    while let Some(ask) = node.ask(&mut walk, ROOM)? {
+        node.take_reply(&mut walk, &nothing(&ask)?)?;
+    }
+    assert_eq!(walk.end(), Some(End::BrokenOff));
+    Ok(())
+}
+
+/// An answer about headers that gets past none of what was asked is none that
+/// a node gives.
+#[test]
+fn an_answer_about_nothing_that_was_asked_is_a_fault() -> Outcome {
+    let (mut w, [a, _]) = World::pair()?;
+    w.mesh.unaudited = true;
+    let asker = guest(&mut w, a, "asker")?;
+    let part = Part::subject(&note(), &myko_entry::Subject::Entity("a".into()));
+    w.mesh.write(a, w.project, "b", "title", b"one")?;
+    w.mesh.node_mut(asker)?.want(w.project, [part])?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(asker)?.walk(w.project, source)?;
+    while let Some(ask) = w.mesh.node(asker)?.ask(&mut walk, ROOM)? {
+        if matches!(Ask::decode(&ask)?, Ask::Named { .. }) {
+            let reply = Reply::Named {
+                entries: Vec::new(),
+                by: Vec::new(),
+                outside: Vec::new(),
+                labels: Vec::new(),
+                done: 0,
+            };
+            let node = w.mesh.node_mut(asker)?;
+            node.take_reply(&mut walk, &reply.encode())?;
+            assert_eq!(walk.end(), Some(End::Fault(Fault::NoAnswer)));
+            return Ok(());
+        }
+        w.mesh.step(&mut walk, a, asker, ROOM, |_| ())?;
+    }
+    Err("no header was asked about".into())
+}
+
+/// A last page with bytes that nobody can read is asked for again.
+#[test]
+fn a_last_page_that_came_damaged_is_asked_for_again() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    for value in [b"one", b"two"] {
+        w.mesh.write(a, w.project, "a", "title", value)?;
+    }
+    w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+    let source = w.mesh.node(a)?.key();
+    let mut walk = w.mesh.node(b)?.walk(w.project, source)?;
+    let mut is_damaged = false;
+    let mesh = &mut w.mesh;
+    let damage = |_: &Ask, reply: &mut Reply| {
+        if let Reply::Entries { entries, more, .. } = reply
+            && !*more
+            && !is_damaged
+            && let Some(last) = entries.last_mut()
+        {
+            *last = vec![0];
+            is_damaged = true;
+        }
+    };
+    let mut damage = damage;
+    while mesh
+        .step_changed(&mut walk, a, b, ROOM, |_| (), &mut damage)?
+        .is_some()
+    {}
+    assert!(is_damaged);
+    assert_eq!(walk.end(), Some(End::Through));
+    let held = |who| -> Outcome<usize> { Ok(w.mesh.node(who)?.journal().records().count()) };
+    assert_eq!(held(b)?, held(a)?);
+    Ok(())
+}
+
+/// A node that stops copying forgets what it charged to a source.
+#[test]
+fn a_node_that_stops_copying_gives_the_room_back() -> Outcome {
+    let (mut w, [_, b, liar], _) = lied_to(1)?;
+    let source = w.mesh.node(liar)?.key();
+    let some = [stray(&w, liar, 1)?, stray(&w, liar, 2)?];
+    let size = |entry: &Entry| Delivery::Full(entry.clone()).encode().len();
+    let limits = Limits {
+        idle: 10,
+        unproved: some.iter().map(size).max().ok_or("one")?,
+    };
+    for (turn, entry) in some.iter().enumerate() {
+        if turn == 1 {
+            w.mesh.node_mut(b)?.stop_copying(w.project)?;
+            w.mesh.node_mut(b)?.want(w.project, [Part::All])?;
+        }
+        let node = w.mesh.node_mut(b)?;
+        let mut walk = node.walk_within(w.project, source, limits)?;
+        assert!(node.ask(&mut walk, ROOM)?.is_some());
+        let reply = page(
+            vec![Delivery::Full(entry.clone()).encode()],
+            Vec::new(),
+            false,
+        );
+        node.take_reply(&mut walk, &reply.encode())?;
+        assert!(node.verdict_of(&entry.header().id())?.is_some(), "{turn}");
+    }
     Ok(())
 }
 
