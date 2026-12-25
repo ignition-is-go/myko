@@ -47,9 +47,10 @@ a link that shows a public view too. The WebSocket and MCP answer 403. A browser
 tells the page only that the connection failed. The log names the origin.
 
 - Documents about sign-in are served under any name, so the page can start it.
-- A server that serves nobody without sign-in answers 401 as before. Only the
-  MCP requests that come before the sign-in, such as `initialize` and
-  `tools/list`, get 403.
+- A server that serves nobody without sign-in answers 401 as before. Only MCP
+  requests that a page sends before the sign-in, such as `initialize` and
+  `tools/list`, get 403. A program that names no origin gets its answer as
+  before.
 - The session of a connection is fixed when it opens. After signing in, the
   client connects again with its token and is served.
 - A connection ends when its token expires. It does not go on as an anonymous
