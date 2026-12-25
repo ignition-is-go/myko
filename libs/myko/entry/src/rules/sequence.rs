@@ -1210,7 +1210,7 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         admission: Admission([7; 16]),
         said,
     };
-    Ok(vec![
+    let mut all = vec![
         Message::Prepare { term, finished },
         Message::Promised {
             term,
@@ -1267,6 +1267,19 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
                 &key(1),
             )),
         }),
+    ];
+    all.extend(handed_over(x.id(), x.step(), finished)?);
+    Ok(all)
+}
+
+/// The messages that hand over entries, and the way down the line.
+fn handed_over(
+    from: DecisionId,
+    step: StepDown,
+    finished: DecisionId,
+) -> Result<Vec<Message>, Box<dyn Error>> {
+    let owner = owner();
+    Ok(vec![
         Message::Lacks {
             owner,
             head: head("one", 2)?,
@@ -1279,13 +1292,13 @@ fn messages() -> Result<Vec<Message>, Box<dyn Error>> {
         },
         Message::Leads {
             owner,
-            from: x.id(),
+            from,
             to: finished,
         },
         Message::Way {
             owner,
-            from: x.id(),
-            steps: vec![x.step()],
+            from,
+            steps: vec![step],
         },
     ])
 }
@@ -1341,7 +1354,7 @@ fn messages_reproduce_their_vector() -> Outcome {
     }
     assert_eq!(
         Digest::of("vector", &all).to_string(),
-        "blake3:1959e479ac3dfb3de81d0c9b8ce6865c1d3b98726a6e14ce41b2ab95719e915f"
+        "blake3:8e9b2f6e0ad8e7fb6e866f888feed6dfb0cc59a4d6a0ddfe0f2ca89aea01a3b3"
     );
     Ok(())
 }

@@ -239,7 +239,9 @@ impl Voters {
         };
         match asked {
             Ok(step) => Ok(Some(step)),
-            Err(myko_node::WriteError::NotAVoter) => Ok(None),
+            // The founder of the thing left the list, and the entry that names
+            // the thing in that change did not come here yet.
+            Err(myko_node::WriteError::NotAVoter | myko_node::WriteError::Level(_)) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }

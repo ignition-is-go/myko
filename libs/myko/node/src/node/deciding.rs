@@ -14,9 +14,9 @@ use myko_entry::{
     Acceptance, Act, Admission, Authority, Backing, Beside, ChainHead, ChainId, Content, Control,
     Cut, Decided, Decision, DecisionId, Entry, EntryId, Finished, Following, Keeps, KeptVote,
     KeyRemoval, Leaf, ListChange, ListRefused, Majors, Marked, Member, Message, Motion, NextList,
-    NodeId, NodeList, OtherList, OwnRound, PrincipalId, PublicKey, ReceiptStatement, RecordChange,
-    RecordId, RecordVersion, RemovalRefused, Root, Round, Said, Salt, SignedReads, Signer,
-    StatedReceipts, Strict, Term, WallTime, Wants, is_majority,
+    NodeId, NodeList, OtherList, OwnRound, PrincipalId, Promise, PublicKey, ReceiptStatement,
+    RecordChange, RecordId, RecordVersion, RemovalRefused, Root, Round, Said, Salt, SignedReads,
+    Signer, StatedReceipts, Strict, Term, Vote, WallTime, Wants, is_majority,
 };
 use myko_journal::{Journal, JournalError, Note};
 
@@ -681,52 +681,13 @@ impl<J: Journal, S: Signer> Node<J, S> {
                 term,
                 promise,
                 kept,
-            } => {
-                let is_known = seat.voter.line.place_of(&promise.finished).is_some();
-                let is_from = promise.voter == from;
-                let mut step = Step::default();
-                if !is_known {
-                    step.join(self.falls_behind(owner, from));
-                }
-                let (voters, tries) = (&self.deciding.voters, &mut self.deciding.tries);
-                let Some((voter, attempt)) = voters
-                    .get(&owner)
-                    .zip(tries.get_mut(&owner).and_then(|one| one.attempt.as_mut()))
-                else {
-                    return Ok(step);
-                };
-                if attempt.term != term {
-                    return Ok(self.lift(owner, from, &term, Some(term.round)));
-                }
-                if is_from && attempt.promised(&voter.line, &promise, kept.map(|kept| *kept)) {
-                    step.join(self.go_on(owner)?);
-                }
-                Ok(step)
-            }
+            } => self.takes_a_promise(owner, from, term, &promise, kept.map(|kept| *kept)),
             Message::Outranked { term, own } => Ok(self.lift(owner, from, &term, own)),
             Message::Voted {
                 term,
                 decision,
                 vote,
-            } => {
-                let (voters, tries) = (&self.deciding.voters, &mut self.deciding.tries);
-                let finished = voters
-                    .get(&owner)
-                    .zip(tries.get_mut(&owner).and_then(|one| one.attempt.as_mut()))
-                    .filter(|(voter, attempt)| {
-                        attempt.term == term
-                            && vote.voter == from
-                            && attempt.proposal().is_some_and(|proposal| {
-                                proposal.decision.id() == decision
-                                    && proposal.decision.below() == voter.line.newest()
-                            })
-                    })
-                    .and_then(|(voter, attempt)| attempt.voted(&voter.line, vote));
-                finished.map_or_else(
-                    || Ok(Step::default()),
-                    |finished| self.decided(owner, finished),
-                )
-            }
+            } => self.takes_a_vote(owner, from, term, decision, vote),
             Message::Lacks { head, after, .. } => {
                 Ok(self.brings_entries(owner, from, head, after)?)
             }
@@ -739,6 +700,64 @@ impl<J: Journal, S: Signer> Node<J, S> {
             | Message::Leads { .. }
             | Message::Way { .. } => Ok(Step::default()),
         }
+    }
+
+    fn takes_a_promise(
+        &mut self,
+        owner: PrincipalId,
+        from: NodeId,
+        term: Term,
+        promise: &Promise,
+        kept: Option<Decision>,
+    ) -> Result<Step, WriteError> {
+        let is_known = self
+            .seat(owner)
+            .is_some_and(|seat| seat.voter.line.place_of(&promise.finished).is_some());
+        let mut step = Step::default();
+        if !is_known {
+            step.join(self.falls_behind(owner, from));
+        }
+        let (voters, tries) = (&self.deciding.voters, &mut self.deciding.tries);
+        let Some((voter, attempt)) = voters
+            .get(&owner)
+            .zip(tries.get_mut(&owner).and_then(|one| one.attempt.as_mut()))
+        else {
+            return Ok(step);
+        };
+        if attempt.term != term {
+            return Ok(self.lift(owner, from, &term, Some(term.round)));
+        }
+        if promise.voter == from && attempt.promised(&voter.line, promise, kept) {
+            step.join(self.go_on(owner)?);
+        }
+        Ok(step)
+    }
+
+    fn takes_a_vote(
+        &mut self,
+        owner: PrincipalId,
+        from: NodeId,
+        term: Term,
+        decision: DecisionId,
+        vote: Vote,
+    ) -> Result<Step, WriteError> {
+        let (voters, tries) = (&self.deciding.voters, &mut self.deciding.tries);
+        let finished = voters
+            .get(&owner)
+            .zip(tries.get_mut(&owner).and_then(|one| one.attempt.as_mut()))
+            .filter(|(voter, attempt)| {
+                attempt.term == term
+                    && vote.voter == from
+                    && attempt.proposal().is_some_and(|proposal| {
+                        proposal.decision.id() == decision
+                            && proposal.decision.below() == voter.line.newest()
+                    })
+            })
+            .and_then(|(voter, attempt)| attempt.voted(&voter.line, vote));
+        finished.map_or_else(
+            || Ok(Step::default()),
+            |finished| self.decided(owner, finished),
+        )
     }
 
     /// Asks `from` for the decisions that `message` shows it to hold and that
@@ -788,7 +807,8 @@ impl<J: Journal, S: Signer> Node<J, S> {
         // NOTE(ts): what it accepted before counts no more once the others hear
         // of the new admission.
         let mut step = Step::from(Outcome::Forgotten(mark));
-        for owner in self.deciding.voters.keys().copied().collect::<Vec<_>>() {
+        let owners: Vec<_> = self.deciding.voters.keys().copied().collect();
+        for owner in owners {
             step.join(self.catch_up(owner)?);
         }
         Ok(step)
@@ -2047,6 +2067,22 @@ impl<J: Journal, S: Signer> Node<J, S> {
         Ok(KeyRemoval::new(key, cut, last, shown))
     }
 
+    /// Whether something is wished for, no round of this node is live, and other
+    /// voters are there to ask. Only a change of the list ends the round of a
+    /// proposer that just finished a place, and nobody contends for the new one
+    /// yet.
+    fn can_begin(&self, owner: PrincipalId) -> bool {
+        let voter = self.deciding.voters.get(&owner);
+        let is_live = |attempt: &Attempt| voter.is_some_and(|voter| attempt.is_live(voter));
+        let waits = self.deciding.tries.get(&owner).is_some_and(|trying| {
+            !trying.wishes.is_empty() && !trying.attempt.as_ref().is_some_and(is_live)
+        });
+        waits
+            && self
+                .seat(owner)
+                .is_some_and(|seat| seat.votes() && !seat.is_alone())
+    }
+
     /// Takes a decision that this node's votes finished: into its line, its
     /// journal and entries, and to the other voters. Then it goes on to what
     /// else it was asked for.
@@ -2142,22 +2178,7 @@ impl<J: Journal, S: Signer> Node<J, S> {
             }],
         };
         step.outcomes.extend(self.drop_overtaken(owner));
-        // NOTE(ts): only a change of the list ends the round of a proposer
-        // that just finished a place, and nobody contends for the new one yet.
-        let begins = (is_mine || decision.list().is_some())
-            && self.deciding.tries.get(&owner).is_some_and(|trying| {
-                !trying.wishes.is_empty()
-                    && trying.attempt.as_ref().is_none_or(|attempt| {
-                        !self
-                            .deciding
-                            .voters
-                            .get(&owner)
-                            .is_some_and(|voter| attempt.is_live(voter))
-                    })
-            })
-            && self
-                .seat(owner)
-                .is_some_and(|seat| seat.votes() && !seat.is_alone());
+        let begins = (is_mine || decision.list().is_some()) && self.can_begin(owner);
         step.join(if begins {
             self.begin(owner)?
         } else {

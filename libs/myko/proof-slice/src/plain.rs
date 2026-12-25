@@ -1315,26 +1315,11 @@ impl Set {
                 _ => None,
             };
             let halves = lending.map_or_else(Vec::new, |_| self.acceptances(one.root, under));
-            // Which removals cut it, and whether a receipt could still show
-            // that it was finished before.
-            let mut cuts = Vec::new();
-            for removed in std::iter::once(under).chain(halves.iter().map(|half| half.id)) {
-                for (signed, removal) in self.removals(one.root, removed) {
-                    let named = removal.last().iter().find(|head| head.chain == one.chain);
-                    match named {
-                        None => {
-                            if !self.was_finished(one, signed) {
-                                cuts.push(voters_hide);
-                            }
-                        }
-                        Some(head) => match self.reaches(head, one) {
-                            Some(true) => {}
-                            Some(false) => cuts.push(false),
-                            None => for_now = true,
-                        },
-                    }
-                }
-            }
+            let removed: Vec<_> = std::iter::once(under)
+                .chain(halves.iter().map(|half| half.id))
+                .collect();
+            let (cuts, waits) = self.cut_by_a_removal(one, &removed, voters_hide);
+            for_now |= waits;
             if !cuts.is_empty() {
                 return down(cuts.iter().all(|undone| *undone));
             }
@@ -1365,6 +1350,31 @@ impl Set {
             (false, true) if a_voter_covers() => Plain::Covered,
             _ => Plain::ForNow,
         }
+    }
+
+    /// Which removals of these statements cut the entry, each with whether a
+    /// receipt could still show that it was finished before. And whether it is
+    /// not known yet of one that names its chain.
+    fn cut_by_a_removal(
+        &self,
+        one: &One,
+        removed: &[EntryId],
+        voters_hide: bool,
+    ) -> (Vec<bool>, bool) {
+        let (mut cuts, mut waits) = (Vec::new(), false);
+        for removed in removed {
+            for (signed, removal) in self.removals(one.root, *removed) {
+                let named = removal.last().iter().find(|head| head.chain == one.chain);
+                match named.map(|head| self.reaches(head, one)) {
+                    None if self.was_finished(one, signed) => {}
+                    None => cuts.push(voters_hide),
+                    Some(Some(true)) => {}
+                    Some(Some(false)) => cuts.push(false),
+                    Some(None) => waits = true,
+                }
+            }
+        }
+        (cuts, waits)
     }
 
     /// Whether the entry is a write under a lending that is refused for want

@@ -1644,12 +1644,12 @@ fn stated_end<V: View>(
     let Some(beside) = view.beside(root, &ended) else {
         return Some(Sequence::FIRST);
     };
-    let last = beside
+    let receipt = beside
         .stated_by(node)?
         .receipt
         .filter(|receipt| view.is_linked(receipt))
         .and_then(|receipt| view.kept(&receipt));
-    last.map_or(Some(Sequence::FIRST), |last| last.number.next())
+    receipt.map_or(Some(Sequence::FIRST), |receipt| receipt.number.next())
 }
 
 /// Whether `kept` sits at or past the fork of its chain.

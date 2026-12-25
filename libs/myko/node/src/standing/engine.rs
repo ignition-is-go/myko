@@ -631,10 +631,9 @@ impl View for Facts {
             at = self.placed.next(&at)?;
             Some((at, self.kept.get(self.lists.get(&at)?)?.list()?))
         });
-        match founding {
-            Some(first) => std::iter::once(first).chain(later).collect(),
-            None => Vec::new(),
-        }
+        founding.map_or_else(Vec::new, |first| {
+            std::iter::once(first).chain(later).collect()
+        })
     }
 
     fn next_list(&self, list: &DecisionId) -> Option<DecisionId> {

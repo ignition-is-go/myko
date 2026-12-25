@@ -263,11 +263,11 @@ pub fn read_option<'a, T>(
 }
 
 pub fn hex(bytes: &[u8]) -> String {
-    const fn digit(nibble: u8) -> char {
-        match nibble {
-            0..=9 => b'0'.wrapping_add(nibble) as char,
-            _ => b'a'.wrapping_add(nibble.wrapping_sub(10)) as char,
-        }
+    fn digit(nibble: u8) -> char {
+        char::from(match nibble {
+            0..=9 => b'0'.wrapping_add(nibble),
+            _ => b'a'.wrapping_add(nibble.wrapping_sub(10)),
+        })
     }
     // NOTE(ts): most of what is signed or hashed names something by its hash,
     // so this runs often. The formatter takes many times as long.

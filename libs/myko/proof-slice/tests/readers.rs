@@ -4,7 +4,11 @@
 //! A decision counts under the list in force at its place, and nowhere else.
 //! So voters that were taken off cannot make anybody believe them.
 
-#![allow(clippy::panic_in_result_fn)]
+#![allow(
+    clippy::panic_in_result_fn,
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing
+)]
 
 use std::collections::VecDeque;
 
@@ -55,7 +59,7 @@ fn carried(w: &World, by: Who, finished: &Finished) -> Outcome<Vec<Entry>> {
                         last_in_root: leaf.last_in_root,
                         last: change.last,
                         version: change.version,
-                        backing: backing.clone(),
+                        backing,
                     })),
                 };
                 let founding = DecisionId::founding(&w.owner);
@@ -112,7 +116,7 @@ fn newcomer(w: &mut World, name: &str) -> Outcome<Who> {
     Ok(who)
 }
 
-fn waits_for(on: DecisionId) -> Verdict {
+const fn waits_for(on: DecisionId) -> Verdict {
     Verdict::Pending(Awaiting::Decisions(on))
 }
 
@@ -1095,15 +1099,15 @@ fn a_removal_shown_first_does_not_hide_the_new_list() -> Outcome {
     let removal = entries
         .iter()
         .find(|entry| shows(entry, |act| matches!(act, Act::Removal(_))));
-    let list = entries
+    let new_list = entries
         .iter()
         .find(|entry| shows(entry, |act| matches!(act, Act::List(_))));
     // Two others carry them, each in its own chain.
-    let shown = [
+    let by_others = [
         (b, removal.ok_or("the removal")?),
-        (c, list.ok_or("the list")?),
+        (c, new_list.ok_or("the list")?),
     ];
-    for (by, entry) in shown {
+    for (by, entry) in by_others {
         let Opened::Content(content) = entry.open()? else {
             return Err("it is read".into());
         };

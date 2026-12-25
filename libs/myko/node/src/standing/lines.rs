@@ -335,7 +335,7 @@ impl Lines {
             at = match way {
                 None => made.below,
                 Some(root) => match made.roots.get(&root) {
-                    Some(last) => *last,
+                    Some(below) => *below,
                     None => break false,
                 },
             };

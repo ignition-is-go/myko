@@ -178,7 +178,8 @@ fn a_vote_given_again_is_counted_again() -> Outcome {
 }
 
 /// A voter is put back to a backup from before it promised, voted and said
-/// what it reads. Whatever shows it one of those is named, and gets no answer.
+/// what it reads. Whatever shows it one of those is named, and nothing is
+/// signed for it.
 /// It then votes, promises and states nothing, also after a restart, until a
 /// new list names its new admission.
 #[test]
@@ -222,7 +223,13 @@ fn a_restored_voter_is_told_by_its_own_signature() -> Outcome {
             _ => None,
         });
         let mark = named.ok_or_else(|| format!("{shown:?} is taken: {step:?}"))?;
-        assert!(step.send.is_empty() && marks.contains(&mark.sealed()));
+        assert!(marks.contains(&mark.sealed()));
+        // It says only where it stands, and its new admission with that.
+        let now_has = w.mesh.node(b)?.admission();
+        assert!(step.send.iter().all(|(_, one)| matches!(
+            one,
+            Message::Behind { admission, .. } if *admission == now_has
+        )));
         assert_eq!(w.mesh.node(b)?.forgotten(), Some(mark));
         for _ in 0..2 {
             assert_ne!(w.mesh.node(b)?.admission(), admission);

@@ -1474,13 +1474,13 @@ impl<J: Disk> History<J> {
             return Ok(());
         }
         // One of them, or all in the order that they were written.
-        let one = self.dice.below(length);
-        let heard = if self.dice.chance(60) {
-            vec![from[one].clone()]
+        let last = self.dice.below(length);
+        let handed = if self.dice.chance(60) {
+            vec![from[last].clone()]
         } else {
-            from[..=one].to_vec()
+            from[..=last].to_vec()
         };
-        for entry in &heard {
+        for entry in &handed {
             self.readers.hand(&mut self.mesh, at, entry)?;
         }
         if self.dice.chance(10) {
