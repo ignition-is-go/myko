@@ -104,8 +104,16 @@ pub fn slow_disk(folder: &Path, millis: u64) -> Outcome {
 
 const SLOW_DISK: &str = "slow-disk";
 
-/// A journal that takes longer to store than its disk does.
-pub struct Disk(RedbJournal, Duration);
+/// A journal that takes longer to store than its disk does, and fails while
+/// there is a file at the path.
+pub struct Disk(RedbJournal, Duration, PathBuf);
+
+const BROKEN_DISK: &str = "broken-disk";
+
+/// Has the disk of every node in `folder` store nothing more.
+pub fn break_disk(folder: &Path) -> Outcome {
+    Ok(std::fs::write(folder.join(BROKEN_DISK), "")?)
+}
 
 impl Journal for Disk {
     fn start(&mut self) -> Result<Starts, JournalError> {
@@ -118,6 +126,9 @@ impl Journal for Disk {
         notes: Vec<NoteEdit>,
     ) -> Result<(), JournalError> {
         std::thread::sleep(self.1);
+        if self.2.exists() {
+            return Err(JournalError("the disk is broken".into()));
+        }
         self.0.commit_noted(batch, notes)
     }
 
@@ -176,7 +187,8 @@ pub async fn start(
             .map_err(|error| myko_journal::JournalError(error.to_string()))?;
         let millis = std::fs::read_to_string(path.with_file_name(SLOW_DISK));
         let millis = millis.ok().and_then(|text| text.parse().ok()).unwrap_or(0);
-        let journal = Disk(journal, Duration::from_millis(millis));
+        let broken = path.with_file_name(BROKEN_DISK);
+        let journal = Disk(journal, Duration::from_millis(millis), broken);
         let mut hub = Hub::open(
             Identity::first(keys(number)),
             journal,
@@ -516,7 +528,7 @@ impl Opened {
             reply_bytes: 1 << 20,
             asks: 8,
             answer_ms: 0,
-            kinds: Vec::new(),
+            kinds: vec!["test/echo/1".into()],
         };
         self.send(&myko_peer::Frame::Terms(terms)).await?;
         for _ in 0..3 {

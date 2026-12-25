@@ -36,9 +36,6 @@ use crate::{
 /// will send takes no memory.
 const STEP: usize = 64 * 1024;
 
-/// How many streams a peer opens besides the first.
-const OTHERS: u32 = 3;
-
 /// Closes a connection whose other end proved no key. It is told the same
 /// whatever the cause.
 pub fn refuse(connection: &Connection) {
@@ -87,8 +84,6 @@ pub async fn run<J: Journal, S: Signer>(
     } else {
         (theirs, mine)
     };
-    connection.set_max_concurrent_uni_streams(VarInt::from_u32(0));
-    connection.set_max_concurrent_bi_streams(VarInt::from_u32(u32::from(!is_dialer)));
     let Some(binding) = binding(&connection, from, to) else {
         refuse(&connection);
         return false;
@@ -211,8 +206,6 @@ impl<J: Journal, S: Signer> Line<'_, J, S> {
                 },
             }
         }
-        self.connection
-            .set_max_concurrent_uni_streams(VarInt::from_u32(OTHERS));
         let is_taken = Each::default();
         let Each {
             live, walk, bulk, ..
@@ -223,6 +216,9 @@ impl<J: Journal, S: Signer> Line<'_, J, S> {
             () = self.open(Channel::Bulk, bulk) => {}
             () = self.take(&is_taken, early.pop_front()) => {}
             () = self.take(&is_taken, early.pop_front()) => {}
+            () = self.take(&is_taken, early.pop_front()) => {}
+            // NOTE(ts): one more than there are channels for. It is a second
+            // one of some channel, or none of them, and ends the connection.
             () = self.take(&is_taken, early.pop_front()) => {}
         }
     }

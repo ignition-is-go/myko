@@ -4,13 +4,16 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 use common::{Opened, Outcome, Station, Stranger, scratch, station, until};
-use iroh::endpoint::SendStream;
+use iroh::endpoint::{ConnectionError, SendStream};
 use myko_entry::{Keypair, Signer as _};
-use myko_iroh::Options;
-use myko_peer::{About, Channel, Frame, kind};
+use myko_iroh::{Error, Options};
+use myko_peer::{About, Channel, Closing, Frame, kind};
 
 const MOST: Duration = Duration::from_secs(20);
 
@@ -68,7 +71,7 @@ async fn a_connection_has_the_streams_that_it_should_and_no_other() -> Outcome {
     streams.pop().ok_or("no stream")?.finish()?;
     assert!(is_cut(&opened, 3000).await, "a stream ended");
     // Neither the first channel, nor one twice, nor one that is none.
-    for numbers in [vec![0], vec![1, 1], vec![9]] {
+    for numbers in [vec![0], vec![1, 1], vec![9], vec![1, 2, 3, 1]] {
         let opened = guest(&one, 3).await?;
         let mut streams = Vec::new();
         for number in &numbers {
@@ -207,5 +210,105 @@ async fn a_peer_gains_no_turn_by_using_more_channels() -> Outcome {
         assert!(single > 20, "{single}");
         assert!(all < single.saturating_mul(3) / 2, "{all} beside {single}");
     }
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_channel_goes_ahead_and_the_others_take_turns() -> Outcome {
+    let folder = scratch()?;
+    let one = station(folder.path(), 0, 0, Options::default()).await?;
+    let mut opened = guest(&one, 8).await?;
+    let key = Keypair::from_seed(&[8; 32]).public();
+    one.handle.name(key, About::Everything).await?;
+    let asks = |from: u64, count: u64| -> Outcome<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for id in from..from.saturating_add(count) {
+            bytes.extend(frame(&Frame::Ask {
+                id,
+                kind: common::SLOW.into(),
+                body: vec![100],
+            })?);
+        }
+        Ok(bytes)
+    };
+    let mut streams = Vec::new();
+    for channel in [Channel::Live, Channel::Walk, Channel::Bulk] {
+        let mut stream = stream(&opened, channel.number()).await?;
+        let from = u64::from(channel.number()) * 10;
+        stream.write_all(&asks(from, 4)?).await?;
+        streams.push(stream);
+    }
+    // All of them are here by now, and the second turn is not over.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    opened.send.write_all(&asks(0, 1)?).await?;
+    // The answers leave in the order in which the asks had their turns.
+    let mut order = Vec::new();
+    while order.len() < 13 {
+        if let Frame::Answer { id, .. } = opened.hear().await? {
+            order.push(id);
+        }
+    }
+    let first = order.iter().position(|id| *id == 0).ok_or("no answer")?;
+    assert!(first <= 3, "{order:?}");
+    let others: Vec<_> = order.iter().filter(|id| **id > 0).collect();
+    for three in others.chunks_exact(3) {
+        let channels: BTreeSet<_> = three.iter().map(|id| *id / 10).collect();
+        assert_eq!(channels.len(), 3, "{order:?}");
+    }
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_ends_though_the_peer_never_falls_silent() -> Outcome {
+    let folder = scratch()?;
+    let mut options = Options {
+        tick_ms: 20,
+        ..Options::default()
+    };
+    options.peer.answer_ms = 500;
+    let one = station(folder.path(), 0, 0, options).await?;
+    let mut opened = guest(&one, 9).await?;
+    let key = Keypair::from_seed(&[9; 32]).public();
+    one.handle.name(key, About::Everything).await?;
+    let asked = {
+        let handle = one.handle.clone();
+        tokio::spawn(async move { handle.ask(key, "test/echo/1", vec![1]).await })
+    };
+    let tell = Frame::Tell {
+        kind: kind::VOTE.into(),
+        body: vec![1],
+    };
+    let since = Instant::now();
+    while !asked.is_finished() && since.elapsed() < MOST {
+        opened.send(&tell).await.ok();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let took = since.elapsed();
+    assert_eq!(asked.await??, None);
+    assert!(
+        took >= Duration::from_millis(400),
+        "it was not asked: {took:?}"
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    one.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_stopped_says_so_to_its_peers_and_its_program() -> Outcome {
+    let folder = scratch()?;
+    let one = station(folder.path(), 0, 0, Options::default()).await?;
+    let (_, project) = one.found(1).await?;
+    let opened = guest(&one, 10).await?;
+    common::break_disk(folder.path())?;
+    assert!(one.write(project, "a", b"lost").await.is_err());
+    let error = tokio::time::timeout(MOST, opened.connection.closed()).await?;
+    let ConnectionError::ApplicationClosed(closed) = error else {
+        return Err(error.into());
+    };
+    assert_eq!(closed.reason, Closing::Stopped.to_string().as_bytes());
+    let stopped = |error: Option<Error>| matches!(error, Some(Error::Stopped(_)));
+    assert!(stopped(one.handle.peers().await.err()));
+    assert!(stopped(one.handle.known_front(project).await.err()));
+    assert!(stopped(one.handle.with(|_| ()).await.err()));
     one.stop().await
 }

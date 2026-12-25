@@ -31,7 +31,7 @@ One thread owns the node, since a journal write blocks. Everything else hands it
 
 While the thread is kept by one piece of work, it hears nobody. Of such a time only two ticks count against a peer that owes an answer.
 
-When the journal fails, the thread closes every connection with that cause and sends nothing more. Every later call of `Peering` that asks the node something answers with `Error::Stopped`, so nothing reads like a node that holds nothing. A peer dials on, and is let in once the node is opened again.
+When the journal fails, the thread closes every connection with that cause and sends nothing more. Every later read of it, as with `Peering::with` and `Peering::peers`, answers with `Error::Stopped`, so nothing reads like a node that holds nothing. A peer dials on, and is let in once the node is opened again.
 
 A peer that was given to `dial` is dialed whenever it is not connected. After a connection was lost the wait is `dial_first_ms`. It doubles while the dials fail. It is as at first when a dial got through, when the peer called, when this node's own addresses change, when `dial` names another address and by `nudge`.
 
