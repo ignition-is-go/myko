@@ -521,12 +521,16 @@ impl<J: Journal, S: Signer> Node<J, S> {
         }
         for (package, to) in motion.levels().iter().flat_map(Majors::get) {
             self.build.may_sign(package, *to)?;
-            if let Some(at) = self.levels.of(root, package)
-                && *to < at.level
-            {
+            // NOTE(ts): a voter may hold the decision and not its entry yet.
+            let owner = self.engine.owner(root).ok().map(|owner| owner.id);
+            let decided = owner
+                .and_then(|owner| self.deciding.known(&owner))
+                .and_then(|voter| voter.line.level_of(root, package));
+            let shown = self.levels.of(root, package).map(|at| at.level);
+            if let Some(level) = decided.max(shown).filter(|level| to < level) {
                 return Err(LevelRefused::NotARaise {
                     package: package.clone(),
-                    level: at.level,
+                    level,
                 });
             }
         }

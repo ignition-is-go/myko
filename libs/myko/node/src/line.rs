@@ -312,16 +312,18 @@ impl Line {
             .map_err(DecisionRefused::NotReady)
     }
 
+    /// The level of `package` under `root` that a decision set last.
+    pub fn level_of(&self, root: &Root, package: &str) -> Option<u32> {
+        self.levels.get(root)?.get(package).copied()
+    }
+
     fn lowers(&self, root: &Root, change: &RecordChange) -> bool {
-        let Some(decided) = self.levels.get(root) else {
-            return false;
-        };
         change
             .motion
             .levels()
             .iter()
             .flat_map(Majors::get)
-            .any(|(package, to)| decided.get(package).is_some_and(|was| to < was))
+            .any(|(package, to)| self.level_of(root, package).is_some_and(|was| *to < was))
     }
 
     fn admits_list(&self, decision: &Decision) -> Result<(), DecisionRefused> {
