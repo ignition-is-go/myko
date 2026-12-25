@@ -61,7 +61,6 @@ RULES = {
     "receipts-after-statement": (11, "a voter that stated its receipts signs none until it holds that place"),
     "statement-ages": (11, "a statement of receipts counts for the one place that it names"),
     "minority-states": (11, "a majority stated its receipts"),
-    "stops-for-good": (11, "a voter signs receipts again when the place went to another decision"),
     "receipts-add": (12, "receipts under two lists do not add up"),
     "count-non-voter": (12, "a receipt counts only when its signer votes on the list it names"),
     "both-branches": (12, "a voter signs receipts for one branch only"),
@@ -595,7 +594,7 @@ class Sequence:
         voter = i in self.list(line)
         if not (voter or i in self.signers) or any(part(v, "K") for v in line):
             return
-        if any(at == line or "stops-for-good" in D for at, _ in me[STMT]) and "receipts-after-statement" not in D:
+        if any(at == line for at, _ in me[STMT]) and "receipts-after-statement" not in D:
             return
         at = self.lid(line)
         held = self.own(me) if "forgets-bound" in D else join((self.own(me), self.bound(line)))
@@ -726,11 +725,7 @@ class Sequence:
         lists = {self.list(w[0] + (w[2],)) for v in s for w in v[VOTES] if len(w[0]) >= len(line) and part(w[2], "L")}
         if self.prem == "old-may-leave" and lists:
             return all(map(many, lists))
-        if not many(self.list(line)) or not all(map(many, lists)):
-            return False
-        if "M" in self.extra or not self.accept:
-            return True
-        return True
+        return many(self.list(line)) and all(map(many, lists))
 
     def done(self, s):
         return sum(1 << i for i, v in enumerate(s) if i != self.bad and len(v[LINE]) >= self.V and not v[GAP])
@@ -860,7 +855,7 @@ scenario("AB to BC to CD, 3 places, round 1", "chain", V=3, K=1, nodes="ABCD", b
 scenario("ABC to BCD to D, 3 places, round 1", "chain", V=3, K=1, nodes="ABCD", base="ABC",
          then={"ABC": ("BCD",), "BCD": ("D",)})
 
-scenario("A stays, ABC to ABD, rounds 1-2, then 1", "return", ("promises-outlive-list",), V=2, K=2, later=1, **SWAP)
+scenario("A stays, ABC to ABD, rounds 1-2, then 1", "return", V=2, K=2, later=1, **SWAP)
 scenario("A leaves and returns, AB to B to AB", "return", ("promises-outlive-list",), V=3, K=2, nodes="AB", base="AB",
          then={"AB": ("B",), "B": ("AB",)})
 scenario("A leaves and returns, ABC to BCD to ABC", "return", V=3, K=1, nodes="ABCD", base="ABC",

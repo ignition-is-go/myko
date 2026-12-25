@@ -227,6 +227,8 @@ What would change this judgment:
 - Leases, time, the tree, and more than one key or package.
 - Two changes in one decision only for a list with an ordinary change, and for a list with a removal.
 - That voters judge every kind of change alike. The proof needs it, and the code has to give it.
+- That a voter signs receipts again when the place went to another decision (11). Without it nothing splits, and a
+  fork may wait for its removal (argued).
 - Who holds the round, and what happens when that voter is slow.
 - One dishonest voter of three can split a place, as under the present rules. A vote that it invented is not proved.
 
