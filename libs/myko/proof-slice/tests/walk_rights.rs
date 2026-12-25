@@ -10,11 +10,12 @@ use std::collections::BTreeSet;
 
 use myko_entry::{
     Access, ActsBy, ChainHead, Content, Delivery, Entry, EntryId, Grant, Holder, Link, ListVersion,
-    Opens, Part, Place, Receipt, Removal, Removed, Reply, Scope, Signer as _, Statement, WallTime,
+    Opens, Part, Place, Receipt, Removal, Removed, Reply, Roles, Root, Scope, Signer as _, Signs,
+    Statement, WallTime,
 };
 use myko_journal::Journal as _;
 use myko_node::{End, Gap, Limits, Verdict};
-use myko_proof_slice::{Outcome, Who, World, head_of, relaxed};
+use myko_proof_slice::{EVERY_ROLE, Outcome, Who, World, head_of, relaxed};
 use writers::{Writer, guest};
 
 const ROOM: usize = 16_384;
@@ -241,6 +242,153 @@ fn a_removal_that_a_receipt_names_is_a_gap_until_it_comes() -> Outcome {
     assert!(gaps(&w, b)?.contains(&gap));
     w.mesh.walk(a, b, w.project)?;
     assert_eq!(gaps(&w, b)?, BTreeSet::new());
+    Ok(())
+}
+
+/// What a node has of some headers that a source gave.
+#[derive(Debug, PartialEq, Eq)]
+struct Worth {
+    kept: usize,
+    noted: usize,
+    charged: usize,
+    is_gap: bool,
+}
+
+/// Gives the headers of `all` to `to`, and says what became of them.
+fn worth(w: &mut World, liar: Who, to: Who, root: Root, all: &[Entry]) -> Outcome<Worth> {
+    let before = [notes_of(w, to, b'o')?, notes_of(w, to, b'c')?];
+    assert_eq!(w.mesh.node(to)?.missing(&root)?, []);
+    let source = w.mesh.node(liar)?.key();
+    let node = w.mesh.node_mut(to)?;
+    let mut walk = node.walk_within(root, source, Limits::default())?;
+    let _ask = node.ask(&mut walk, ROOM)?.ok_or("nothing to ask")?;
+    let headers = all
+        .iter()
+        .map(|entry| Delivery::Withheld(entry.header().clone()).encode());
+    let reply = Reply::Entries {
+        entries: headers.collect(),
+        walked: Vec::new(),
+        heads: Vec::new(),
+        more: true,
+    };
+    node.take_reply(&mut walk, &reply.encode())?;
+    let node = w.mesh.node(to)?;
+    let mut kept = 0;
+    for entry in all {
+        kept += usize::from(node.verdict_of(&entry.header().id())?.is_some());
+    }
+    Ok(Worth {
+        kept,
+        noted: notes_of(w, to, b'o')? - before[0],
+        charged: notes_of(w, to, b'c')? - before[1],
+        is_gap: !w.mesh.node(to)?.missing(&root)?.is_empty(),
+    })
+}
+
+/// A header is worth what its signer may do at that point of its chain.
+#[test]
+fn a_header_is_worth_what_its_signer_may_do() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let root = w.project;
+    let mut signers = Vec::new();
+    for name in ["liar", "writer", "ended", "cut", "helper", "reader"] {
+        let who = w.mesh.start(name)?;
+        w.join(who)?;
+        signers.push(who);
+    }
+    let [liar, writer, ended, cut, helper, reader] = signers[..] else {
+        return Err("six signers".into());
+    };
+    let far = WallTime(u64::MAX - 1);
+    let statements = [
+        (writer, w.mesh.grant(a, root, writer, "a")?),
+        (ended, w.mesh.grant(a, root, ended, "a")?),
+        (cut, w.mesh.grant(a, root, cut, "a")?),
+        (helper, w.mesh.acts_for(a, root, helper, far)?),
+        (reader, w.mesh.grant(a, root, liar, "a")?),
+    ];
+    let mut lines = Vec::new();
+    for (who, statement) in &statements {
+        lines.push(signed(&w, *who, statement.header().id(), 4)?);
+    }
+    let [by_writer, by_ended, by_cut, by_helper, by_stranger] = &lines[..] else {
+        return Err("five lines".into());
+    };
+    for (who, line) in [(1, &by_ended[1..2]), (2, &[]), (3, &[])] {
+        let (_, statement) = &statements[who];
+        let last = line.iter().map(head_of).collect::<Outcome<_>>()?;
+        let removal = Removal::new(Removed::Statement(statement.header().id()), last);
+        let removal = Statement::Removal(removal.ok_or("one head")?);
+        w.mesh.node_mut(a)?.state(root, removal)?;
+    }
+    let before = w.mesh.snapshot(b)?;
+    for (name, line, kept, noted, charged, is_gap) in [
+        ("may write", by_writer, 4, 0, 0, true),
+        ("could write up to the second", by_ended, 2, 1, 0, true),
+        // These removals name no last entry. So a receipt that comes later
+        // can say that some of the work was finished.
+        ("could write", by_cut, 4, 0, 4, false),
+        ("acted for the owner", by_helper, 4, 0, 4, false),
+        ("a stranger", by_stranger, 4, 0, 4, false),
+    ] {
+        w.mesh.roll_back(b, before.clone())?;
+        w.mesh.node_mut(b)?.want(root, [Part::All])?;
+        w.mesh.walk(a, b, root)?;
+        let is = Worth {
+            kept,
+            noted,
+            charged,
+            is_gap,
+        };
+        assert_eq!(worth(&mut w, liar, b, root, line)?, is, "{name}");
+    }
+    Ok(())
+}
+
+/// A voter of a lender may take back what it lent. So its header can hide a
+/// removal. One of another node of the lender is of a stranger here.
+#[test]
+fn a_header_of_a_voter_that_lent_a_node_is_a_gap() -> Outcome {
+    let (mut w, [a, b]) = World::pair()?;
+    let root = Root::Principal(w.owner);
+    let (lender, voter, host) = (
+        w.mesh.start("lender")?,
+        w.mesh.start("voter")?,
+        w.mesh.start("host")?,
+    );
+    let hosts = Roles {
+        signs: Signs::Nothing,
+        hosts_proof_page: true,
+    };
+    let members = [(lender, EVERY_ROLE), (voter, EVERY_ROLE), (host, hosts)];
+    let (id, founding) = w.mesh.found_principal(lender, &members)?;
+    w.join(lender)?;
+    let offer = w.mesh.lend(lender, w.owner)?;
+    w.mesh.node_mut(a)?.want(Root::Principal(id), [])?;
+    w.mesh.node_mut(b)?.want(root, [Part::All])?;
+    w.mesh.walk(lender, a, root)?;
+    w.mesh.deliver(a, &founding)?;
+    w.mesh.deliver(a, &offer)?;
+    w.mesh.accept_lending(a, &offer)?;
+    w.mesh.walk(a, b, root)?;
+    let removal = Removal::new(Removed::Statement(offer.header().id()), Vec::new());
+    let removal = Statement::Removal(removal.ok_or("no head")?);
+    let removal = Content::Statement(Box::new(removal));
+    for (who, is_gap) in [(host, false), (voter, true)] {
+        let first = Place::First {
+            key: w.mesh.node(who)?.key(),
+            opens: Opens::Under(root),
+        };
+        let key = w.mesh.key(who)?;
+        let entry = w.mesh.forge_with_key(&key, who, first, &removal)?;
+        let is = Worth {
+            kept: 1,
+            noted: 0,
+            charged: usize::from(!is_gap),
+            is_gap,
+        };
+        assert_eq!(worth(&mut w, lender, b, root, &[entry])?, is);
+    }
     Ok(())
 }
 

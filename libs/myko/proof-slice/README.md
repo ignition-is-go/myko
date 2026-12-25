@@ -586,8 +586,8 @@ An entry counts when its signer may write there, all before it in its chain is h
 **Who may write.** `Engine::right` answers it for an entry before anything is kept.
 
 - Yes: the signer is a node of the owner, or a statement that is in force there lets it write.
-- No: something names the signer, and nothing lets it write there for good. A grant to read is such a name. So is a grant to write that was removed, for all that comes after its end.
-- Open: nothing names the signer, or what this node holds does not settle it. An entry that comes later can.
+- No: something names the signer, and nothing will let it write at that point. A grant to read is such a name. So is a grant to write whose removal names the last entry that it leaves, for all that comes after that one.
+- Open: nothing names the signer, or what this node holds does not settle it. A removal that names no last entry is such a case, since a receipt that comes later can say that work was finished. An entry of an open signer takes room, earns nothing and is no gap.
 
 An entry of a signer without the right earns nothing. Its header is not kept. The asker keeps one note for the chain, with the signer and the furthest entry that it was given. Such a chain is no gap, and `Answer::left_out` names it. When its signer gets the right, the chain is a gap (`Gap::Behind`) and the next walk asks for it. The note goes when all that it is of is held.
 
@@ -1384,6 +1384,13 @@ Each rule that `myko-entry` and `myko-node` enforce on signed bytes and on entri
 | 648 | myko-node | A walk ends `Through` when a removal arrives in the middle of it, and the entries it leaves count | `a_removal_that_arrives_in_the_middle_of_a_walk` (`tests/walk_rights.rs`) | yes |
 | 649 | myko-node | A removal that a receipt names is a gap until it is held | `a_removal_that_a_receipt_names_is_a_gap_until_it_comes` (`tests/walk_rights.rs`) | yes |
 | 650 | myko-node | The two foundings of a root need no room | `the_foundings_need_no_room` (`tests/walk_rights.rs`) | yes |
+| 651 | myko-node | A header is worth what its signer may do at that point of its chain | `a_header_is_worth_what_its_signer_may_do` (`tests/walk_rights.rs`) | yes |
+| 652 | myko-node | A header of a voter that lent a node is a gap | `a_header_of_a_voter_that_lent_a_node_is_a_gap` (`tests/walk_rights.rs`) | yes |
+| 653 | myko-node | What fits by the end of a pass is asked for again in the same walk | `an_entry_that_fits_by_the_end_of_a_pass_is_asked_for_again` (`tests/walk_liars.rs`) | yes |
+| 654 | myko-node | More entries without a place than there is room to remember keep a walk from being through | `more_than_a_walk_can_remember_keeps_it_from_being_through` (`tests/walk_liars.rs`) | yes |
+| 655 | myko-node | What an unbelieved source says of a header needs room by its length | `a_long_name_needs_room` (`tests/walk_liars.rs`) | yes |
+| 656 | myko-node | A source that came to its end begins at the first chain again, while another one has a place | `a_source_that_came_to_its_end_begins_at_the_start_again` (`tests/walk_cuts.rs`) | yes |
+| 657 | myko-node | An ask names about twice what the last reply got through | `an_ask_names_about_as_much_as_a_reply_has_room_for` (`tests/walks.rs`) | yes |
 
 Rows 91 to 120 were broken in a scratch copy, one at a time, and the named test was run. There were 40 breaks, since some rows can be broken in more than one way, such as the delete half and the removal half of row 97. All 40 made their named test fail (measured).
 
